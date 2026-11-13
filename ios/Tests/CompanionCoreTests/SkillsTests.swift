@@ -126,7 +126,7 @@ final class SkillsTests: XCTestCase {
 
     func testProvenanceUsesTheOwnersClock() throws {
         let skill = try XCTUnwrap(JSONDecoder().decode(SkillsResponse.self, from: Data(listing.utf8)).skills.first)
-        XCTAssertEqual(SkillsDisplay.rowView(skill, opened: true, busy: false).provenance, "Imported from anthropics/skills on Oct 9, 2026, 3:15pm.")
+        XCTAssertEqual(SkillsDisplay.rowView(skill, opened: true, busy: false).provenance, "Imported from anthropics/skills on Oct 9, 2026, 3:15 PM.")
         XCTAssertEqual(SkillsDisplay.importedAtLabel("garbage"), "an unknown date")
     }
 
@@ -220,7 +220,7 @@ final class SharedMemoryStatusTests: XCTestCase {
         XCTAssertEqual(ready.routeLabel, "Recall service")
         XCTAssertEqual(ready.pointsLabel, "12,345 points")
         XCTAssertEqual(ready.collection, "agent-memory")
-        XCTAssertEqual(ready.lastSuccessLabel, "Oct 9, 2026, 3:15pm")
+        XCTAssertEqual(ready.lastSuccessLabel, "Oct 9, 2026, 3:15 PM")
         XCTAssertNil(ready.accessWarning)
     }
 
