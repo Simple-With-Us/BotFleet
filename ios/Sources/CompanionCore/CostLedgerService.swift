@@ -237,6 +237,20 @@ public actor CostLedgerService {
         return overflow ? Int.max : sum
     }
 
+    private static func saturatingAdd(_ lhs: Double, _ rhs: Double) -> Double {
+        let sum = lhs + rhs
+        guard sum.isFinite else {
+            return sum.sign == .minus ? -Double.greatestFiniteMagnitude : Double.greatestFiniteMagnitude
+        }
+        return sum
+    }
+
+    private static func sumCosts(_ entries: [CostLedgerEntry]) -> Double {
+        entries.reduce(0.0) { partial, entry in
+            Self.saturatingAdd(partial, entry.estimatedCostUSD)
+        }
+    }
+
     /// Records a single metered call idempotently by `entry.id`.
     public func record(_ entry: CostLedgerEntry, now: Date = Date()) throws {
         guard !entry.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -317,7 +331,7 @@ public actor CostLedgerService {
             input = Self.saturatingAdd(input, item.inputTokens)
             output = Self.saturatingAdd(output, item.outputTokens)
             cached = Self.saturatingAdd(cached, item.cachedInputTokens)
-            cost += item.estimatedCostUSD
+            cost = Self.saturatingAdd(cost, item.estimatedCostUSD)
         }
         return CostLedgerTotals(
             entryCount: filtered.count,
@@ -338,7 +352,7 @@ public actor CostLedgerService {
         forBotId botId: String? = nil
     ) -> Double {
         let windowEntries = rollingWindowEntries(windowSeconds: windowSeconds, now: now, forBotId: botId)
-        return windowEntries.reduce(0.0) { $0 + $1.estimatedCostUSD }
+        return Self.sumCosts(windowEntries)
     }
 
     /// Checks whether current rolling spend stays strictly below `ceiling.maxSpendUSD`,
@@ -356,7 +370,7 @@ public actor CostLedgerService {
             return .allowed(remainingUSD: .infinity)
         }
         let windowEntries = rollingWindowEntries(windowSeconds: ceiling.windowSeconds, now: now, forBotId: botId)
-        let spent = windowEntries.reduce(0.0) { $0 + $1.estimatedCostUSD }
+        let spent = Self.sumCosts(windowEntries)
         guard ceiling.windowSeconds.isFinite,
               ceiling.windowSeconds > 0,
               ceiling.minPricedShare.isFinite,

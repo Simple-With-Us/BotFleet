@@ -304,8 +304,9 @@ struct NativeMacServicesParityTests {
             #expect(unconfiguredVerdict == .allowed(remainingUSD: .infinity))
         }
 
-        // Token totals saturate at Int.max rather than trapping on overflow.
+        // Token counts and USD sums saturate cleanly rather than trapping or overflowing to +infinity.
         let saturatingLedger = CostLedgerService()
+        let hugeHalfCost = Double.greatestFiniteMagnitude * 0.75
         try await saturatingLedger.record(CostLedgerEntry(
             id: "sat-1",
             botId: "bot-sat",
@@ -315,7 +316,7 @@ struct NativeMacServicesParityTests {
             inputTokens: Int.max - 5,
             outputTokens: Int.max - 2,
             cachedInputTokens: Int.max - 1,
-            estimatedCostUSD: 0.10,
+            estimatedCostUSD: hugeHalfCost,
             isPriced: true,
             recordedAt: t0.timeIntervalSince1970
         ), now: t0)
@@ -328,7 +329,7 @@ struct NativeMacServicesParityTests {
             inputTokens: 100,
             outputTokens: 50,
             cachedInputTokens: 20,
-            estimatedCostUSD: 0.10,
+            estimatedCostUSD: hugeHalfCost,
             isPriced: true,
             recordedAt: t0.addingTimeInterval(1).timeIntervalSince1970
         ), now: t0)
@@ -336,6 +337,17 @@ struct NativeMacServicesParityTests {
         #expect(saturatedTotals.inputTokens == Int.max)
         #expect(saturatedTotals.outputTokens == Int.max)
         #expect(saturatedTotals.cachedInputTokens == Int.max)
+        #expect(saturatedTotals.totalCostUSD.isFinite)
+        #expect(saturatedTotals.totalCostUSD == Double.greatestFiniteMagnitude)
+        let saturatedRolling = await saturatingLedger.rollingSpend(windowSeconds: 600, now: t0.addingTimeInterval(2), forBotId: "bot-sat")
+        #expect(saturatedRolling.isFinite)
+        #expect(saturatedRolling == Double.greatestFiniteMagnitude)
+        let saturatedAdmission = await saturatingLedger.checkAdmission(
+            ceiling: RollingSpendCeiling(windowSeconds: 600, maxSpendUSD: Double.greatestFiniteMagnitude, minPricedShare: 0.5),
+            now: t0.addingTimeInterval(2),
+            forBotId: "bot-sat"
+        )
+        #expect(saturatedAdmission == .exceeded(spentUSD: Double.greatestFiniteMagnitude, ceilingUSD: Double.greatestFiniteMagnitude))
     }
 
     // MARK: - NativeFaultBannerStore (BF-2618)
