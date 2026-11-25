@@ -6,6 +6,8 @@ public enum NativeEngineDriverFactoryError: LocalizedError, Equatable, Sendable 
     case noNativeDriver(engineId: String)
     /// The matrix row names no executable to launch.
     case missingExecutable(engineId: String)
+    /// No platform process launcher is available (for example off macOS without an override).
+    case processLauncherUnavailable(engineId: String)
 
     public var errorDescription: String? {
         switch self {
@@ -13,6 +15,8 @@ public enum NativeEngineDriverFactoryError: LocalizedError, Equatable, Sendable 
             return "Engine '\(engineId)' has no native Swift driver yet."
         case .missingExecutable(let engineId):
             return "Engine '\(engineId)' names no executable."
+        case .processLauncherUnavailable(let engineId):
+            return "No process launcher is available on this platform for engine '\(engineId)'."
         }
     }
 }
@@ -36,11 +40,15 @@ public enum NativeEngineDriverFactory {
         launcher: any EngineProcessLauncher,
         executableOverride: String? = nil
     ) throws -> any EngineDriver {
-        let descriptor = EngineMatrixRegistry.descriptor(for: id)
         guard supports(id) else {
             throw NativeEngineDriverFactoryError.noNativeDriver(engineId: id.rawValue)
         }
-        guard let executable = executableOverride ?? descriptor.executable, !executable.isEmpty else {
+        let descriptor = EngineMatrixRegistry.descriptor(for: id)
+        guard let rawExecutable = executableOverride ?? descriptor.executable else {
+            throw NativeEngineDriverFactoryError.missingExecutable(engineId: id.rawValue)
+        }
+        let executable = rawExecutable.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !executable.isEmpty else {
             throw NativeEngineDriverFactoryError.missingExecutable(engineId: id.rawValue)
         }
         switch id {
@@ -63,22 +71,27 @@ public enum NativeEngineDriverFactory {
 }
 
 extension NativeMacCompanionRuntime {
-    /// Registers a bot on a matrix engine with its real native driver, on the runtime's own
-    /// owned-process launcher.  Fails closed when the engine has no native driver or no launcher exists
-    /// (off macOS).
+    /// Registers a bot on a matrix engine with its real native driver, on `launcherOverride` or the runtime's
+    /// own owned-process launcher.  Preserves `profile.modelId` (`nil` lets each driver apply its verified
+    /// session/default model selection instead of forcing a matrix placeholder id).  Fails closed with
+    /// `.noNativeDriver` for unsupported engines and `.processLauncherUnavailable` when no launcher exists.
     public func registerBot(
         _ profile: MacBotExecutionProfile,
-        matrixEngine id: EngineMatrixID
+        matrixEngine id: EngineMatrixID,
+        launcherOverride: (any EngineProcessLauncher)? = nil
     ) async throws {
-        guard let launcher = ownedProcessLauncher else {
+        guard NativeEngineDriverFactory.supports(id) else {
             throw NativeEngineDriverFactoryError.noNativeDriver(engineId: id.rawValue)
+        }
+        guard let launcher = launcherOverride ?? ownedProcessLauncher else {
+            throw NativeEngineDriverFactoryError.processLauncherUnavailable(engineId: id.rawValue)
         }
         let driver = try NativeEngineDriverFactory.makeDriver(for: id, launcher: launcher)
         let resolved = MacBotExecutionProfile(
             id: profile.id,
             threadId: profile.threadId,
             engineId: driver.engineId,
-            modelId: profile.modelId ?? EngineMatrixRegistry.descriptor(for: id).defaultModel
+            modelId: profile.modelId
         )
         try await registerBot(resolved, driver: driver)
     }
