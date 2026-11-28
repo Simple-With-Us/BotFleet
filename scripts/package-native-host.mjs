@@ -42,7 +42,7 @@ export async function nativeHostNotaryCredentials({ env = process.env, fetchImpl
     }
     const encoded = values.get(names[0]).replace(/\r?\n/g, "");
     const p8 = Buffer.from(encoded, "base64");
-    if (p8.toString("base64") !== encoded || !p8.toString("utf8").includes(("-----BEGIN " + "PRIVATE KEY-----"))) refused();
+    if (p8.toString("base64") !== encoded || !p8.toString("utf8").includes("-----BEGIN PRIVATE KEY-----")) refused();
     return { p8, keyId: values.get(names[1]), issuerId: values.get(names[2]) };
   } catch { refused(); }
 }
