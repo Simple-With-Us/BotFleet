@@ -4,7 +4,8 @@ import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { encodeHostIdentity, HOST_CAPABILITIES, HOST_CODE_ID, inspectHostMachO, sha256File, verifyNativeHostArtifact } from "./native-host-artifact.mjs";
+import { NATIVE_UPDATE_PROJECT as NATIVE_RELEASE_PROJECT } from "./native-update-release-config.mjs";
+import { encodeHostIdentity, HOST_CAPABILITIES, HOST_CODE_ID, hostArtifactName, inspectHostMachO, sha256File, verifyNativeHostArtifact } from "./native-host-artifact.mjs";
 
 const UNPACKAGED_RUNTIME_PRODUCT = /\.(bundle|resources|framework|xcframework|dylib|so)$/i;
 function refused() { throw new Error("Native host packaging refused; no distributable artifact was accepted."); }
@@ -17,19 +18,31 @@ export function runHostPackagingCommand(command, args, options = {}) {
   return result.stdout ?? "";
 }
 
+// The notarization credentials are read where the native release lane's read
+// token can reach them.  INFISICAL_NATIVE_RELEASE_READ_TOKEN is scoped to
+// exactly prod /botfleet-server, and the fetcher refuses a token whose scope
+// does not match the folder it is asked for, so a read at the project root can
+// only be refused there.  The app's own notarization step loads the same trio
+// from this folder, so the host is notarized with what notarizes the app
+// beside it.
+// The project is the one the native update release already names, so the id
+// is read from there rather than written a second time here.
+const NATIVE_RELEASE_FOLDER = "/botfleet-server";
+
 export async function nativeHostNotaryCredentials({ env = process.env, fetchImpl = fetch } = {}) {
   const token = String(env.INFISICAL_NATIVE_RELEASE_READ_TOKEN ?? "").trim();
   if (!token) {
     console.error("INFISICAL_NATIVE_RELEASE_READ_TOKEN is not set; notarization credentials cannot be read.");
     refused();
   }
+  // The three names the app's own notarization step reads, kept local to this read.
+  const names = ["APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID"];
   try {
     const helper = await import("./infisical-fetch.mjs");
     // The dependency on published #1551 fails closed on the older unscoped helper.
     if (!helper.verifyServiceTokenMetadata || !helper.isUnresolvedReference) refused();
-    const names = ["APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID"];
     const values = await helper.listSecretsRaw({ siteUrl: "https://app.infisical.com", token,
-      projectId: "836aebe2-c8f7-4e09-978e-7e3e82500bce", environment: "prod", secretPath: "/",
+      projectId: NATIVE_RELEASE_PROJECT, environment: "prod", secretPath: NATIVE_RELEASE_FOLDER,
       names, fetchImpl, log: () => {} });
     for (const name of names) {
       if (values.get(name) && !helper.isUnresolvedReference(values.get(name))) continue;
@@ -61,11 +74,18 @@ export async function packageNativeHost({ repoRoot, output, build, unsignedDevel
     marketingVersion: "0.1.0", capabilities: HOST_CAPABILITIES,
     distribution: unsignedDevelopment ? "unsigned-development" : "developer-id", sourceDirty };
   const stamp = encodeHostIdentity(identity);
-  const notaryCredentials = unsignedDevelopment ? null : await readCredentials();
+  // The credentials are read before anything is built, so a grant that does not
+  // reach the folder stops the job here and names the stage, instead of after
+  // two release builds and with nothing to say where it stopped.
+  let artifact, accepted = false, safeCleanup = true, stage = "source export", notaryCredentials = null;
+  if (!unsignedDevelopment) {
+    stage = "notarization credentials";
+    try { notaryCredentials = await readCredentials(); }
+    catch (error) { console.error(`Native host packaging stopped at ${stage}.`); throw error; }
+  }
   mkdirSync(destination, { mode: 0o700 }); // Exclusive reservation: an existing destination is never replaced.
   const owned = lstatSync(destination), work = mkdtempSync(join(destination, ".work-"));
   const payload = join(destination, "payload"), binary = join(payload, "bin", HOST_CODE_ID);
-  let artifact, accepted = false, safeCleanup = true, stage = "source export";
   try {
     mkdirSync(join(payload, "bin"), { recursive: true, mode: 0o755 });
     const source = join(work, "source"); mkdirSync(source);
@@ -111,10 +131,10 @@ export async function packageNativeHost({ repoRoot, output, build, unsignedDevel
         unsignedDevelopment, inspectSignature });
       if (JSON.stringify(relocated.files) !== JSON.stringify(verified.files)) refused();
     };
-    const stem = `BotFleetNativeHost-0.1.0-${build}`;
+    const name = hostArtifactName(build, unsignedDevelopment);
     if (unsignedDevelopment) {
       stage = "unsigned archive and relocation";
-      artifact = join(destination, `${stem}-UNSIGNED.zip`);
+      artifact = join(destination, name);
       run("/usr/bin/ditto", ["-c", "-k", "--keepParent", payload, artifact]);
       const relocated = join(work, "relocated"); mkdirSync(relocated);
       run("/usr/bin/ditto", ["-x", "-k", artifact, relocated]);
@@ -122,7 +142,7 @@ export async function packageNativeHost({ repoRoot, output, build, unsignedDevel
     } else {
       stage = "signed disk image and notarization";
       const credentials = notaryCredentials;
-      artifact = join(destination, `${stem}.dmg`);
+      artifact = join(destination, name);
       run("/usr/bin/hdiutil", ["create", "-volname", HOST_CODE_ID, "-srcfolder", payload, "-ov", "-format", "UDZO", artifact]);
       const signing = ["--force", "--sign", signIdentity, "--timestamp"];
       if (keychain) signing.push("--keychain", keychain);
