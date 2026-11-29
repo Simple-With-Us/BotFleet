@@ -875,7 +875,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// Opens the product's documentation in the default browser.
+    /// Opens the documentation in the default browser.
     public func openDocumentation() {
         #if os(macOS)
         NSWorkspace.shared.open(MacMenuDestinations.documentation)
