@@ -908,6 +908,123 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         #endif
     }
 
+    /// Says what a fleet action did, where the sidebar shows fleet actions.
+    /// A failure is `fleetActionErrorMessage`; this is the other outcome, and
+    /// the next action clears it.
+    @Published public private(set) var fleetActionNotice: String?
+
+    /// True while an export waits on the harness or on the save panel, so
+    /// File's two export rows cannot run at once.
+    @Published public private(set) var isExporting = false
+
+    /// Whether File's exports can run now.  Both read what the harness
+    /// holds, every bot and every conversation, so the window has to be on a
+    /// connected harness.  On the native engine, which answers This Mac when
+    /// the harness is uninstalled (BF-2705), there is no export route yet.
+    public var canExportFiles: Bool {
+        nativeChat == nil && client != nil && status.isConnected && !isExporting
+    }
+
+    /// File › Export Bots…: every bot as one playbook, saved where the panel
+    /// says.  Cancelling the panel saves nothing and says nothing.
+    public func exportBots() async {
+        guard canExportFiles, let client else { return }
+        isExporting = true
+        defer { isExporting = false }
+        fleetActionErrorMessage = nil
+        do {
+            let playbook = try await client.exportPlaybook()
+            guard try await save(Data(playbook.markdown.utf8), name: playbook.fileName, type: Self.markdownType) else { return }
+            fleetActionNotice = MacFileExports.savedNotice(botCount: playbook.members)
+        } catch is CancellationError {
+        } catch {
+            fleetActionErrorMessage = "Exporting bots failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// File › Export All Conversations…: every conversation on the host as
+    /// one JSON file, saved where the panel says.
+    public func exportAllConversations() async {
+        guard canExportFiles, let client else { return }
+        isExporting = true
+        defer { isExporting = false }
+        fleetActionErrorMessage = nil
+        do {
+            let conversations = try await client.exportConversations()
+            guard try await save(conversations.file, name: conversations.fileName, type: .json) else { return }
+            fleetActionNotice = MacFileExports.savedNotice(conversationCount: conversations.conversationCount)
+        } catch is CancellationError {
+        } catch {
+            fleetActionErrorMessage = "Exporting conversations failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Markdown as a file type.  `UTType.markdown` itself is newer than the
+    /// systems this app runs on.
+    private static let markdownType = UTType(filenameExtension: "md") ?? .plainText
+
+    /// Asks where to save `contents` and writes it there, as a sheet on the
+    /// window when there is one.  False when the panel was cancelled, which
+    /// is not a failure.
+    private func save(_ contents: Data, name: String, type: UTType) async throws -> Bool {
+        #if os(macOS)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = name
+        panel.allowedContentTypes = [type]
+        panel.canCreateDirectories = true
+        let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
+            if let mainWindow {
+                panel.beginSheetModal(for: mainWindow) { continuation.resume(returning: $0) }
+            } else {
+                panel.begin { continuation.resume(returning: $0) }
+            }
+        }
+        guard response == .OK, let url = panel.url else { return false }
+        try contents.write(to: url, options: .atomic)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// True while the sheet that makes a room is open.  File › New Room…
+    /// opens it, and the window owns the sheet.
+    @Published public var isPresentingNewRoom = false
+
+    /// Whether File › New Room… can open its sheet now: a harness answers,
+    /// which is where a room is made.  The native engine, which answers This
+    /// Mac when the harness is uninstalled, makes bots only.
+    public var canCreateRoom: Bool { nativeChat == nil && client != nil && status.isConnected }
+
+    /// Makes a room on the connected harness and shows it, the way the phone
+    /// does.  The harness does not broadcast a room it just made, so the new
+    /// one is folded in rather than waited for.  A refusal comes back as the
+    /// error, for the sheet to show.
+    @discardableResult
+    public func createRoom(
+        name: String?,
+        memberIds: [String],
+        cwd: String? = nil,
+        bulletin: String? = nil,
+        defaultResponder: GroupResponder? = nil
+    ) async throws -> Room {
+        guard let client else { throw MacNewRoomForm.Error.noHarness }
+        let room = try await client.createRoom(
+            name: name,
+            memberIds: memberIds,
+            cwd: cwd,
+            bulletin: bulletin,
+            defaultResponder: defaultResponder
+        )
+        state.apply(.room(room))
+        // A room shows its own conversation, not one a bot was showing.
+        selectedThreadId = nil
+        selection = .room(room.id)
+        syncViewedThreadPin()
+        fleetActionErrorMessage = nil
+        return room
+    }
+
     // MARK: - Notifications
 
     /// Turns a harness notify frame into the candidate event the coordinator
