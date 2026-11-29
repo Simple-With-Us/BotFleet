@@ -71,7 +71,7 @@ Every agent session must start with systematic orientation before touching code:
    AGENT_SEAT=<SEAT> simple-board whoami
    AGENT_SEAT=<SEAT> simple-board list --team <TEAM> --status in_progress --limit 25
    ```
-   Hosted remote mode has no `stats`, takes one `--status` at a time with `--team` (not `--app`), and needs `SIMPLE_BOARD_REMOTE_WRITES=1` for writes; see the hosted-mode paragraph in the BotFleet repo `AGENTS.md` § Linear Comes First.
+   Hosted remote mode has no `stats`, takes one `--status` at a time with `--team` (not `--app`), and needs `SIMPLE_BOARD_REMOTE=1` for reads and `SIMPLE_BOARD_REMOTE=1 SIMPLE_BOARD_REMOTE_WRITES=1` for writes; see the hosted-mode paragraph in the BotFleet repo `AGENTS.md` § Linear Comes First.
    Effort logs are archived — use Linear (`simple-board` or simple-tools `linear_list` when mounted), not `~/apps/*EFFORT-LOG.md` or `docs/EFFORT-LOG.md`, for open work.
 
 ---
@@ -92,7 +92,7 @@ git -C /Users/jay/Code/<Repo> worktree add -b <seat>/<feature-slug> ~/apps/<app>
 Before starting substantial work, reserve your lane on Linear and Zulip:
 
 1. **Linear (`simple-board claim` / `simple-board file`):**
-   - Claim or file the issue In Progress under your seat with a concise objective.  Hosted `claim` takes only `--by`, so record the branch and worktree in a follow-up `simple-board comment`.  A hosted session carries the seat and the write switch on every call, so that comment is `AGENT_SEAT="$AGENT_SEAT" SIMPLE_BOARD_REMOTE_WRITES=1 simple-board comment <id> --by "$AGENT_SEAT" --text "<lane> @ <branch>"`.  Hosted `file` needs `--app` or the issue lands in OPS.
+   - Claim or file the issue In Progress under your seat with a concise objective.  Hosted `claim` takes only `--by`, so record the branch and worktree in a follow-up `simple-board comment`.  A hosted session carries the seat and the write switch on every call, so that comment is `AGENT_SEAT="$AGENT_SEAT" SIMPLE_BOARD_REMOTE=1 SIMPLE_BOARD_REMOTE_WRITES=1 simple-board comment <id> --by "$AGENT_SEAT" --session "<session id>" --text "<lane> @ <branch>"`.  Hosted `file` needs `--app` or the issue lands in OPS.
    - Do not edit archived effort logs (`~/apps/*-EFFORT-LOG.md` or repo `docs/EFFORT-LOG.md`).
 2. **GitHub Issue (when applicable):**
    - Link your branch to the corresponding GitHub Issue or create one.
