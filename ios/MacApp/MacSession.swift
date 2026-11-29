@@ -103,6 +103,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public let servers: ServersCoordinator
     public let resources: ResourcesCoordinator
     private var placementTelling = Set<AnyCancellable>()
+    private var serversTelling = Set<AnyCancellable>()
 
     // Lifecycle & Remote Wake state (BF-2497)
     @Published public var lifecycleSettings = MacLifecycleSettings()
@@ -411,6 +412,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             self?.companionListenerState = state
         }
         self.tellTheListenerThePlacement()
+        // A surface that reads the servers through the session, like the
+        // Fleet menu's list of servers (BF-2721), has to hear when they
+        // change:  a nested object's changes do not reach an observer of the
+        // object that holds it.
+        self.servers.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &serversTelling)
         // Registering the notification categories is not asking for
         // permission:  the permission prompt stays lazy, at the first event
         // that actually needs the person.

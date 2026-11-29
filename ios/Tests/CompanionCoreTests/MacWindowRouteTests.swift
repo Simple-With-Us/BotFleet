@@ -73,6 +73,52 @@ final class MacWindowRouteTests: XCTestCase {
         XCTAssertNil(MacWindowRoute.launchRecord(hosts: [.thisMac, untested], placement: placement))
     }
 
+    // MARK: - The servers the Fleet menu can switch to
+
+    func testTheSwitchMenuListsTestedServersInNameOrder() throws {
+        let zulu = try server(name: "Zulu")
+        let alpha = try server(name: "alpha")
+        let untested = try server(name: "Middle", tested: false)
+        XCTAssertEqual(
+            MacWindowRoute.switchableServers(in: [.thisMac, zulu, alpha, untested]).map(\.name),
+            ["alpha", "Zulu"]
+        )
+    }
+
+    func testNamesThatDifferOnlyByCaseKeepTheirIdOrder() throws {
+        let first = try server(id: "11111111-1111-1111-1111-111111111111", name: "Fleet")
+        let second = try server(id: "22222222-2222-2222-2222-222222222222", name: "fleet")
+        XCTAssertEqual(MacWindowRoute.switchableServers(in: [second, first]).map(\.id), [first.id, second.id])
+    }
+
+    func testTheSwitchMenuIsEmptyWithOnlyThisMac() {
+        XCTAssertTrue(MacWindowRoute.switchableServers(in: [.thisMac]).isEmpty)
+    }
+
+    // MARK: - What the switch menu calls a server
+
+    func testAServerThatSharesANameIsListedWithItsAddress() throws {
+        let first = try server(id: "11111111-1111-1111-1111-111111111111", name: "Fleet")
+        let second = try server(id: "22222222-2222-2222-2222-222222222222", name: "fleet")
+        let hosts: [HostRecord] = [.thisMac, first, second]
+        let label = MacWindowRoute.menuLabel(first, in: hosts)
+        XCTAssertEqual(label, "Fleet (\(first.origin.url.absoluteString))")
+        XCTAssertEqual(MacWindowRoute.menuLabel(second, in: hosts), "fleet (\(second.origin.url.absoluteString))")
+    }
+
+    func testANameNoOtherListedServerSharesStaysAlone() throws {
+        let fleet = try server(name: "Fleet")
+        let other = try server(name: "Other")
+        XCTAssertEqual(MacWindowRoute.menuLabel(fleet, in: [.thisMac, fleet, other]), "Fleet")
+        XCTAssertEqual(MacWindowRoute.menuLabel(fleet, in: [.thisMac, fleet]), "Fleet")
+    }
+
+    func testAnUntestedServerWithTheSameNameDoesNotForceAnAddress() throws {
+        let listed = try server(name: "Fleet")
+        let untested = try server(name: "Fleet", tested: false)
+        XCTAssertEqual(MacWindowRoute.menuLabel(listed, in: [.thisMac, listed, untested]), "Fleet")
+    }
+
     // MARK: - What ends a server connection
 
     func testARefusedCredentialEndsTheConnectionAndANetworkFailureRetries() {

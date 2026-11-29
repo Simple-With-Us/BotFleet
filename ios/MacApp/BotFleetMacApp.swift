@@ -132,10 +132,23 @@ struct BotFleetMacApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command])
 
-                //  The window shows one host at a time (BF-2721).  A server is
-                //  chosen in Settings › Servers; this is the way back.
+                //  The window shows one host at a time (BF-2721).  This is the
+                //  way back from a server, and the menu under it moves the
+                //  window to another tested server without a trip through
+                //  Settings › Servers, where a server is tested.
                 if session.shownHost.isServer {
                     Button("Show This Mac In The Window") { session.connect() }
+                }
+                let switchableServers = MacWindowRoute.switchableServers(in: session.servers.hosts)
+                if !switchableServers.isEmpty {
+                    Menu("Show A Server In The Window") {
+                        ForEach(switchableServers) { host in
+                            Button(MacWindowRoute.menuLabel(host, in: session.servers.hosts)) {
+                                session.connect(host: host)
+                            }
+                            .disabled(session.shownHost.shows(host))
+                        }
+                    }
                 }
 
                 Button("Stop Active Turn") {
