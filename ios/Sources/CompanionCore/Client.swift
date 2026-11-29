@@ -572,6 +572,31 @@ public struct CompanionClient: Sendable {
         throw APIError.status(code: http.statusCode, message: message)
     }
 
+    /// A route only the Mac window builds, such as the exports in
+    /// `MacFileExports.swift`.  It goes by the same address, token, gate
+    /// credential and origin fence as every other call.  The path arrives as
+    /// an argument rather than written here, so this file stays the list of
+    /// routes the paired phone can reach;  the test that reads it also holds
+    /// every caller of this method inside a file the phone does not compile.
+    /// `timeout` is the idle interval in seconds;  an export that reads the
+    /// whole store before its first byte takes a longer one.
+    func computerRoute(
+        _ method: String,
+        _ path: String,
+        body: Data? = nil,
+        timeout: TimeInterval = 20
+    ) async throws -> Data {
+        var request = try makeRequest(method, path)
+        request.timeoutInterval = timeout
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
+        let (data, response) = try await perform(request)
+        try Self.check(response, data)
+        return data
+    }
+
     // MARK: - Pairing
 
     /// Redeem a one-time pairing credential for a device token. The only call
