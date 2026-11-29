@@ -55,7 +55,7 @@ public enum MacNewRoomForm {
         }
         return Submission(
             name: name,
-            memberIds: roster.filter(members.contains),
+            memberIds: ordered,
             cwd: cwd,
             bulletin: bulletin,
             defaultResponder: responder
