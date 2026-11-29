@@ -1057,6 +1057,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation = connectionGeneration
         Task { [weak self] in
             guard let self else { return }
+            // The window opens on the server the applied placement names under
+            // serverFirst, and on This Mac otherwise (BF-2721).
             await MacLocalConnectionBootstrap.run(
                 loadHosts: {
                     await self.servers.load()
