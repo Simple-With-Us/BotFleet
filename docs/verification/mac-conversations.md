@@ -43,3 +43,7 @@ The tests use the paged fleet fixture and decode their own records.   They open
 5. Once the bot is idle, choose the other conversation again and use Switch to This Conversation.   It becomes the active one and the composer is back.
 6. With the other conversation on screen, use Fleet › Stop Active Turn.  The turn in the bot's active conversation stops, on a harness and on This Mac without one.
 7. Delete the other conversation from the phone or the web while it is on screen.  At the next roster refresh the window returns to the active conversation.
+8. With the bot still working and the other conversation on screen, type a message and send it.  It appears at once as a line waiting in this conversation, with Take Back;  the bot's active conversation keeps streaming, and the message runs when that turn ends.
+9. Take Back removes a waiting line before it runs.
+10. With the bot idle, send from the other conversation.  It becomes the bot's active conversation, the bar goes away, and the message goes as an ordinary send.
+11. On This Mac without a harness, the other conversation has no composer under its bar.
