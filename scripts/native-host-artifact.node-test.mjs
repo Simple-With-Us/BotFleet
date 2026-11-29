@@ -251,7 +251,7 @@ async function packageSignedHost({ attachAnswers, ejectFails = false }) {
   mkdirSync(repo);
   const calls = [];
   const probeSpawn = (command, args) => {
-    calls.push([command, ...args]);
+    calls.push(["probe", command, ...args]);
     return { status: args[1] === "attach" && !attachAnswers ? 1 : 0 };
   };
   let ejectAttempts = 0;
@@ -261,7 +261,7 @@ async function packageSignedHost({ attachAnswers, ejectFails = false }) {
     writeFileSync(join(mountPoint, "bin", "BotFleetNativeHost"), universal(), { mode: 0o755 });
   };
   const run = (command, args) => {
-    calls.push([command, ...args]);
+    calls.push(["run", command, ...args]);
     if (command === "git") return args.includes("rev-parse") ? `${source}\n` : "";
     if (command === "swift") {
       if (!args.includes("--show-bin-path")) return "";
@@ -296,7 +296,7 @@ async function packageSignedHost({ attachAnswers, ejectFails = false }) {
     return { receipt, calls };
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
-const saw = (calls, command, ...verbs) => calls.some(([c, ...rest]) => c === command && verbs.every((v, i) => rest[i] === v));
+const saw = (calls, command, ...verbs) => calls.some(([kind, c, ...rest]) => kind === "run" && c === command && verbs.every((v, i) => rest[i] === v));
 test("signed packaging falls back to hdiutil attach when only diskutil create answers", async () => {
   const { receipt, calls } = await packageSignedHost({ attachAnswers: false });
   assert.equal(receipt.distributable, true);
