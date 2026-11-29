@@ -556,8 +556,9 @@ struct MacDetailChatView: View {
                 Divider()
 
                 if let task = session.viewedThread {
-                    // Another conversation is read-only until it is made
-                    // active (BF-2727): the composer stays on the active one.
+                    // Another conversation has its own send route (BF-2727):
+                    // a harness queues a message here while the bot works, and
+                    // the native engine keeps the conversation read-only.
                     MacViewingThreadBanner(task: task)
                 } else {
                     if let bot = session.activeBot, session.activeRoom == nil {
