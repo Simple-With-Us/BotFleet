@@ -5,7 +5,7 @@ BF-2729.  The native Mac app's menu bar carries what the window can do.  The Ele
 ## What Each Menu Has
 
 - **BotFleet:**  About BotFleet, Settings (⌘,), Services, Hide, Quit.
-- **File:**  New Bot… (⌘N), the action the sidebar's add button runs;  Open Data Folder, the folder this app keeps its data in on this Mac (its home folder's `.botfleet` unless the app was given another);  Close Window (⌘W), the menu's own.
+- **File:**  New Bot… (⌘N), the action the sidebar's add button runs;  New Thread… (⌘T), a new conversation on the selected bot, which the window then shows;  Open Data Folder, the folder this app keeps its data in on this Mac (its home folder's `.botfleet` unless the app was given another), opened in Finder;  Close Window (⌘W), the menu's own.
 - **Edit, View, Window:**  the system's, with the sidebar and full-screen rows.
 - **Fleet:**  Reconnect, Show This Mac In The Window and Show A Server In The Window, Stop Active Turn, Stop Desktop Control (Emergency Stop), Shut Down Server & Local VM, Start Shared VM, Stop Local VMs, Start Server, and the Settings sections.
 - **BotFleet › Check For Updates.**
