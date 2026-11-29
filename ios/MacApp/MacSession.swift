@@ -928,6 +928,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
         self.host = connection.host
         self.port = connection.port
+        show(route)
         disconnect()
 
         // BF-2705: with the Node harness's LaunchAgent gone nothing listens
