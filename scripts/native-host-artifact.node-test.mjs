@@ -256,6 +256,7 @@ async function packageSignedHost({ attachAnswers, ejectFails = false }) {
   };
   let ejectAttempts = 0;
   const mountPayload = (mountPoint) => {
+    chmodSync(mountPoint, 0o755); // A mounted image presents its own root modes, not the placeholder's.
     mkdirSync(join(mountPoint, "bin"), { recursive: true, mode: 0o755 });
     writeFileSync(join(mountPoint, "bin", "BotFleetNativeHost"), universal(), { mode: 0o755 });
   };
