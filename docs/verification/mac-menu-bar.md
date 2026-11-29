@@ -15,7 +15,7 @@ The native app keeps no log folder:  it writes to the system log, which Console 
 
 ## The Two Exports
 
-Both read the host the window shows, This Mac's harness or a server, and save a file where the save panel says.  Cancelling the panel saves nothing and says nothing;  a saved file is announced where the sidebar shows fleet actions, and a refusal is shown there in red.
+Both read the host the window shows, This Mac's harness or a server, and save a file where the save panel says.{G}The panel is a sheet on the window while the window is on screen, and stands alone while the window is closed or in the Dock, since the File menu works then too.{G}Cancelling the panel saves nothing and says nothing;  a saved file is announced where the sidebar shows fleet actions, and a refusal is shown there in red.
 
 - **Export Bots…** asks `POST /api/teams/export` for the package and saves it as `<team name>.md`, the name in lower-case words joined by hyphens, or `botfleet-team.md` when the team has no name.  It is the file the desktop app saved from the same route.
 - **Export All Conversations…** asks `GET /api/transcripts/export` and saves the answer as `botfleet-conversations-<date>.json`, dated by the harness's own stamp.  Line breaks and two spaces of indentation are added for reading;  a string's bytes, a number and the key order are the harness's own.  It is export only, as before:  a transcript is tied to the machine that made it.
