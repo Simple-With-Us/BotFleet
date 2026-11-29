@@ -35,3 +35,5 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 2. File › Open Data Folder opens the data folder itself in Finder, hidden folder or not.
 3. File › Close Window (⌘W) still closes the window.
 4. Help › BotFleet Documentation opens the product's site in the default browser.
+5. Select a bot that is idle and press ⌘T.  A new conversation opens on it and the window shows it, under Main Thread in the middle column.
+6. With a room selected, a working bot, or no harness, New Thread… is off.
