@@ -964,8 +964,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private static let markdownType = UTType(filenameExtension: "md") ?? .plainText
 
     /// Asks where to save `contents` and writes it there, as a sheet on the
-    /// window when there is one.  False when the panel was cancelled, which
-    /// is not a failure.
+    /// window while the window is on screen and as a panel of its own
+    /// otherwise.  False when the panel was cancelled, which is not a failure.
     private func save(_ contents: Data, name: String, type: UTType) async throws -> Bool {
         #if os(macOS)
         let panel = NSSavePanel()
