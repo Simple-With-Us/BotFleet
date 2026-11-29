@@ -232,6 +232,14 @@ struct MacSidebarView: View {
                     .padding(.horizontal, 12)
                     .padding(.bottom, 8)
                     .accessibilityLabel("Fleet action failed: \(fleetError)")
+            } else if let fleetNotice = session.fleetActionNotice {
+                Text(fleetNotice)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+                    .accessibilityLabel("Fleet action finished: \(fleetNotice)")
             }
         }
         .task { await session.refreshModelWindows() }
