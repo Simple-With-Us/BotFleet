@@ -3437,7 +3437,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             })().catch(failPost);
             break;
           }
-          postMessage();
+          void postMessage().catch(failPost);
           break;
         }
         case "editMessage":
