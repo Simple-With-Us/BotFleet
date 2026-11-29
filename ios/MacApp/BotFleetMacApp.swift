@@ -115,6 +115,27 @@ struct BotFleetMacApp: App {
             SidebarCommands()
             NativeUpdatesCommands(service: updater.service)
 
+            //  The File menu's New Window never made sense for one window.
+            //  The group is the action the sidebar's add button runs, and the
+            //  folder this app keeps its data in (BF-2729).  Close Window
+            //  is the menu's own and stays.
+            CommandGroup(replacing: .newItem) {
+                Button("New Bot…") {
+                    Task { @MainActor in await session.createBot() }
+                }
+                .keyboardShortcut("n", modifiers: [.command])
+                .disabled(session.isCreatingBot || !session.status.isConnected)
+                Button("Open Data Folder") {
+                    session.openDataFolder()
+                }
+            }
+
+            CommandGroup(after: .help) {
+                Button("BotFleet Documentation") {
+                    session.openDocumentation()
+                }
+            }
+
             CommandGroup(replacing: .appInfo) {
                 Button("About BotFleet") {
                     NSApplication.shared.orderFrontStandardAboutPanel(
