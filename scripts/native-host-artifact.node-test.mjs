@@ -256,7 +256,7 @@ async function packageSignedHost({ attachAnswers, ejectFails = false }) {
   };
   let ejectAttempts = 0;
   const mountPayload = (mountPoint) => {
-    mkdirSync(join(mountPoint, "bin"), { recursive: true });
+    mkdirSync(join(mountPoint, "bin"), { recursive: true, mode: 0o755 });
     writeFileSync(join(mountPoint, "bin", "BotFleetNativeHost"), universal(), { mode: 0o755 });
   };
   const run = (command, args) => {
