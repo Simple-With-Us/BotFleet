@@ -834,8 +834,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         policyStore.dataDir
     }
 
-    /// Shows the data folder in Finder, making it first if this Mac has
-    /// written nothing yet.
+    /// Opens the data folder in Finder, making it first if this Mac has
+    /// written nothing yet.  The folder is opened itself rather than
+    /// revealed in its parent: it is a hidden folder by default, and a
+    /// reveal would only show the home folder.
     public func openDataFolder() {
         #if os(macOS)
         let folder = policyStore.dataDir
