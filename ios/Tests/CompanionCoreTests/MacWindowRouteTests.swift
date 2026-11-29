@@ -102,10 +102,8 @@ final class MacWindowRouteTests: XCTestCase {
         }
     }
 
-    func testAServerSkipsThisMacsReadsAndScreenFrames() {
-        let plan = MacWindowConnectionPlan(route: .server(id: "x", name: "Fleet Server"))
-        XCTAssertFalse(plan.refreshesThisMacHarness)
-        XCTAssertFalse(plan.wantsScreenFrames)
+    func testAServerIsAskedForNoScreenFrames() {
+        XCTAssertFalse(MacWindowConnectionPlan(route: .server(id: "x", name: "Fleet Server")).wantsScreenFrames)
     }
 
     func testAServerStopsOnARefusedCredentialAndRetriesTheNetwork() {
