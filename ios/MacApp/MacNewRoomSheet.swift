@@ -42,7 +42,6 @@ struct MacNewRoomSheet: View {
                 // Only members can be the lead, and the harness refuses the
                 // mode without one, so there is no "none" to pick.
                 Picker("Lead Bot", selection: $leadBotId) {
-                    Text("None").tag("")
                     ForEach(bots.filter { members.contains($0.id) }) { bot in
                         Text(bot.name).tag(bot.id)
                     }
