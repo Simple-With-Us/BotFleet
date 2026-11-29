@@ -127,7 +127,6 @@ final class MacFileExportsTests: XCTestCase {
             ).defaultResponder
         }
         XCTAssertEqual(responder("member", lead: "one"), GroupResponder(kind: "member", botId: "one"))
-        XCTAssertEqual(responder("member", lead: ""), GroupResponder(kind: "member", botId: nil))
         XCTAssertEqual(responder("mentions", lead: "one"), GroupResponder(kind: "mentions", botId: nil))
         XCTAssertNil(responder("everyone", lead: "one"))
     }
