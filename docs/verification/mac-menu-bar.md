@@ -11,7 +11,22 @@ BF-2729.  The native Mac app's menu bar carries what the window can do.  The El
 - **BotFleet › Check For Updates.**
 - **Help:**  BotFleet Documentation, the repository's README and `docs` folder in the default browser, beside the system's search field.  That is where the Electron app's Help item went;  the product's site is a landing page with no documentation on it today.
 
-The native app keeps no log folder:  it writes to the system log, which Console shows under the app's name.  Open Logs Folder is therefore not carried over as it was.
+The native app keeps no log folder:  it writes to the system log, which Console shows under the app's name.  Open Logs Folder is therefore not carried over as it was.
+
+## The Two Exports
+
+Both read the host the window shows, This Mac's harness or a server, and save a file where the save panel says.  Cancelling the panel saves nothing and says nothing;  a saved file is announced where the sidebar shows fleet actions, and a refusal is shown there in red.
+
+- **Export Bots…** asks `POST /api/teams/export` for the package and saves it as `<team name>.md`, the name in lower-case words joined by hyphens, or `botfleet-team.md` when the team has no name.  It is the file the desktop app saved from the same route.
+- **Export All Conversations…** asks `GET /api/transcripts/export` and saves the answer as `botfleet-conversations-<date>.json`, dated by the harness's own stamp.  Line breaks and two spaces of indentation are added for reading;  a string's bytes, a number and the key order are the harness's own.  It is export only, as before:  a transcript is tied to the machine that made it.
+
+The paired phone is refused both routes by the sidecar on purpose, because a playbook is imported and exported on the computer.  So both are built in `MacFileExports.swift`, which compiles on the Mac only, and reach the harness through `CompanionClient.computerRoute`, a transport that takes its path as an argument.  `Client.swift` stays the list of routes the phone can reach, and the parity test holds the line three ways:  the file is wrapped whole in `#if os(macOS)`, each of its routes is one the sidecar refuses, and no file the phone compiles calls the transport.
+
+Both rows are off while the window is on the native engine, which answers This Mac when the harness is uninstalled (BF-2705):  that engine keeps its own store and has no export route yet.  They are off too while the window is not connected, and while one export is already running.{G}The native engine's own export is BF-2730.
+
+## New Room
+
+File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  The row is off on the native engine, which makes bots only;{G}rooms and a second conversation there are BF-2732.
 
 ## Isolated Recipe
 
