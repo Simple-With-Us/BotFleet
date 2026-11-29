@@ -1,0 +1,37 @@
+# The Mac Menu Bar
+
+BF-2729.  The native Mac app's menu bar carries what the window can do.  The Electron app's File and Help menus had items the first native release left out;  this is the first slice that brings them back, and the rest is listed on the row.
+
+## What Each Menu Has
+
+- **BotFleet:**  About BotFleet, Settings (⌘,), Services, Hide, Quit.
+- **File:**  New Bot… (⌘N), the action the sidebar's add button runs;  Open Data Folder, the folder this app keeps its data in on this Mac (its home folder's `.botfleet` unless the app was given another);  Close Window (⌘W), the menu's own.
+- **Edit, View, Window:**  the system's, with the sidebar and full-screen rows.
+- **Fleet:**  Reconnect, Show This Mac In The Window and Show A Server In The Window, Stop Active Turn, Stop Desktop Control (Emergency Stop), Shut Down Server & Local VM, Start Shared VM, Stop Local VMs, Start Server, and the Settings sections.
+- **BotFleet › Check For Updates.**
+- **Help:**  BotFleet Documentation, the product's site in the default browser, beside the system's search field.
+
+The native app keeps no log folder:  it writes to the system log, which Console shows under the app's name.  Open Logs Folder is therefore not carried over as it was.
+
+## Isolated Recipe
+
+Run on a Mac with the repository's Swift toolchain:
+
+```sh
+# Where the Help item leads.
+swift test --package-path ios --filter 'MacMenuDestinationsTests'
+
+# The window builds with the menus.
+cd ios && xcodegen generate
+xcodebuild -project BotFleet.xcodeproj -scheme BotFleetMac -configuration Debug \
+  -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+```
+
+Native Mac UI is verified through code review and CI, per the repository rule.
+
+## On An Installed App
+
+1. File › New Bot… (⌘N) adds a bot exactly as the sidebar's plus does, and is off when the sidebar's plus is off.
+2. File › Open Data Folder shows the data folder in Finder.
+3. File › Close Window (⌘W) still closes the window.
+4. Help › BotFleet Documentation opens the product's site in the default browser.
