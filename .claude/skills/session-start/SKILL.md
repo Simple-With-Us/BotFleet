@@ -40,9 +40,11 @@ Your branch prefix is your seat in lower case (`claude/*` for CLAUDE).  Never op
 
 ```bash
 AGENT_TAG="$SEAT" /Users/jay/apps/simple-chat
-AGENT_SEAT="$SEAT" simple-board whoami
-AGENT_SEAT="$SEAT" simple-board list --team <TEAM> --status in_progress --limit 25
+AGENT_SEAT="$SEAT" SIMPLE_BOARD_REMOTE=1 simple-board whoami
+AGENT_SEAT="$SEAT" SIMPLE_BOARD_REMOTE=1 simple-board list --team <TEAM> --status in_progress --limit 25
 ```
+
+The two `simple-board` lines are hosted remote mode, the fleet's standard route:  `SIMPLE_BOARD_REMOTE=1` sends the reads to the hosted service with the seat's own bearer.  Without it the CLI answers from the local board, and a seat believes it checked Linear.
 
 Invoke `simple-board` literally (not `$B stats` or a pipe).  The CLI is Linear-backed at `~/.local/bin/simple-board` — never prepend `~/apps/mac-collab` to `PATH`.  Run `command -v simple-board` before trusting a list.  Hosted remote mode has no `stats`, takes one `--status` at a time with `--team` (not `--app`), and needs `AGENT_SEAT` set or every call fails closed;  reads need `SIMPLE_BOARD_REMOTE=1`, and writes need it together with `SIMPLE_BOARD_REMOTE_WRITES=1`.  See the hosted-mode paragraph in the repo `AGENTS.md` § Linear Comes First.
 
@@ -89,8 +91,9 @@ cadence: per-turn-poll
 work: <one line>" > /tmp/sync-note.md && chmod 600 /tmp/sync-note.md
 AGENT_SEAT="${AGENT_SEAT:?set MONET, CLAUDE, or RENOIR}" simple-chat post --topic "<project> sync" --body-file /tmp/sync-note.md
 
-In hosted remote mode `--body-file` is refused;  read the note from stdin instead:  `AGENT_SEAT="$AGENT_SEAT" SIMPLE_CHAT_REMOTE=1 SIMPLE_CHAT_REMOTE_WRITES=1 simple-chat post --topic "<project> sync" - < /tmp/sync-note.md`.  Hosted `simple-chat` also refuses `--quiet`, `--no-tag`, `--fleet`, `--to-owner` and `--owner`.
 ```
+
+In hosted remote mode `--body-file` is refused;  read the note from stdin instead:  `AGENT_SEAT="$AGENT_SEAT" SIMPLE_CHAT_REMOTE=1 SIMPLE_CHAT_REMOTE_WRITES=1 simple-chat post --topic "<project> sync" - < /tmp/sync-note.md`.  Hosted `simple-chat` also refuses `--quiet`, `--no-tag`, `--fleet`, `--to-owner` and `--owner`.
 
 Fallback: `AGENT_TAG="$AGENT_SEAT" bash scripts/simple-chat post "..."` from the app checkout, or `/Users/jay/apps/simple-chat`.  Do not open a second Zulip Socket Mode connection.
 

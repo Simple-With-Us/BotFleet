@@ -68,10 +68,10 @@ Every agent session must start with systematic orientation before touching code:
 
 3. **Check Linear & Work Items:**
    ```bash
-   AGENT_SEAT=<SEAT> simple-board whoami
-   AGENT_SEAT=<SEAT> simple-board list --team <TEAM> --status in_progress --limit 25
+   AGENT_SEAT=<SEAT> SIMPLE_BOARD_REMOTE=1 simple-board whoami
+   AGENT_SEAT=<SEAT> SIMPLE_BOARD_REMOTE=1 simple-board list --team <TEAM> --status in_progress --limit 25
    ```
-   Hosted remote mode has no `stats`, takes one `--status` at a time with `--team` (not `--app`), and needs `SIMPLE_BOARD_REMOTE=1` for reads and `SIMPLE_BOARD_REMOTE=1 SIMPLE_BOARD_REMOTE_WRITES=1` for writes; see the hosted-mode paragraph in the BotFleet repo `AGENTS.md` § Linear Comes First.
+   The two `simple-board` lines above are hosted remote mode, the fleet's standard route;  without `SIMPLE_BOARD_REMOTE=1` the CLI answers from the local board.  Hosted remote mode has no `stats`, takes one `--status` at a time with `--team` (not `--app`), and needs `SIMPLE_BOARD_REMOTE=1` for reads and `SIMPLE_BOARD_REMOTE=1 SIMPLE_BOARD_REMOTE_WRITES=1` for writes; see the hosted-mode paragraph in the BotFleet repo `AGENTS.md` § Linear Comes First.
    Effort logs are archived — use Linear (`simple-board` or simple-tools `linear_list` when mounted), not `~/apps/*EFFORT-LOG.md` or `docs/EFFORT-LOG.md`, for open work.
 
 ---
