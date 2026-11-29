@@ -55,6 +55,29 @@ public enum MacWindowRoute: Equatable, Sendable {
         guard applied.mode == .serverFirst, let serverID = applied.serverID else { return nil }
         return hosts.first { $0.id == serverID && !$0.isLocal && $0.hostId != nil }
     }
+
+    /// The servers a menu can switch the window to:  the tested ones, in name
+    /// order.  An untested server has no saved credential to show it with, so
+    /// Settings › Servers stays where a server is tested.  Names that differ
+    /// only by case keep their id order, so the list is the same on every Mac.
+    public static func switchableServers(in hosts: [HostRecord]) -> [HostRecord] {
+        hosts
+            .filter { !$0.isLocal && $0.hostId != nil }
+            .sorted { lhs, rhs in
+                let left = lhs.name.lowercased(), right = rhs.name.lowercased()
+                return left != right ? left < right : lhs.id < rhs.id
+            }
+    }
+
+    /// A server's name for the menu.  Names are not unique, so when another
+    /// listed server shares one, the entry also names its address:  two
+    /// entries that read the same would move the window to different hosts.
+    public static func menuLabel(_ host: HostRecord, in hosts: [HostRecord]) -> String {
+        let sharesName = switchableServers(in: hosts).contains {
+            $0.id != host.id && $0.name.lowercased() == host.name.lowercased()
+        }
+        return sharesName ? "\(host.name) (\(host.origin.url.absoluteString))" : host.name
+    }
 }
 
 /// What one window connection does, decided by the host it shows.
