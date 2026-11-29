@@ -842,7 +842,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         #if os(macOS)
         let folder = policyStore.dataDir
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        NSWorkspace.shared.activateFileViewerSelecting([folder])
+        NSWorkspace.shared.open(folder)
         #endif
     }
 
