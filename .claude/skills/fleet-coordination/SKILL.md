@@ -3,6 +3,8 @@ name: fleet-coordination
 description: Comprehensive master skill for multi-agent fleet operations across all apps and platforms (Antigravity/Gemini, Monet, Claude, Cursor, Grok, Codex, DeepSeek). Use at session start, when claiming work on effort boards, managing pull requests, handling secrets safely, writing owner-facing Apple Notes, ensuring sentence gap compliance, and deploying to production.
 ---
 
+> **Read `AGENTS.md` first (Nov 29, 2026).**  Where this skill and the repository's `AGENTS.md` differ, `AGENTS.md` wins.  Linear is reached through `simple-board`:  the `board` binary, its `~/.local/bin/board` alias and the mac-collab backend are retired write routes.  Zulip is reached through `simple-chat`.  Hosted mode refuses several of the local flags these pages show, so read every bare `board …` command below as `simple-board …` and expect to drop a refused flag.
+
 # Fleet Coordination Protocol (Universal)
 
 > **Shared `~/.claude/skills`.** Monet, Claude/Fable, and (when active) Renoir all load this directory.  Do not treat the word Monet in examples as proof of your seat.  Pin `AGENT_SEAT` / `AGENT_TAG` from the logged-in account before Zulip or `simple-board --by`:

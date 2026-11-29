@@ -2689,6 +2689,22 @@ export const MessagePostResponseSchema = z.union([
   }).strict(),
 ]);
 
+/** Where a composer send goes when the conversation on screen is not the
+ *  bot's active task.  Viewing is passive, and the task switch an ordinary
+ *  send relies on is busy-gated on the server, so while the bot works the
+ *  message travels on the per-context route:  the server queues it on the
+ *  conversation on screen and the active task keeps its turn.  An idle bot
+ *  still switches first, so the conversation the owner just wrote to becomes
+ *  the active one, as it always did. */
+export type SendRoute = "active" | "per-context" | "switch-then-send";
+export function sendRouteFor(
+  bot: { threadId: string; busy?: boolean } | undefined,
+  pinnedThreadId: string | null,
+): SendRoute {
+  if (!bot || !pinnedThreadId || pinnedThreadId === bot.threadId) return "active";
+  return bot.busy ? "per-context" : "switch-then-send";
+}
+
 /** What a message must be for the store and the renderer to trust it.
  *
  * A transcript carries far more than the renderer reads, so the rest passes
@@ -3342,12 +3358,40 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             current.selectedId === action.botId && current.viewedThreadId
               ? current.viewedThreadId
               : null;
+          // Both send routes answer with the same shapes:  a queued message
+          // comes back with its queue id, and anything else is an accepted
+          // post whose frames arrive on the stream.
+          const acceptPost = (body: unknown) => {
+            const parsed = MessagePostResponseSchema.safeParse(body);
+            if (!parsed.success) {
+              throw new Error("Invalid message post response.");
+            }
+            if ("queued" in parsed.data && parsed.data.queued) {
+              rawDispatch({
+                type: "pendingQueued",
+                threadId: parsed.data.threadId,
+                queueId: parsed.data.queueId,
+                text: action.text,
+                rawText: action.rawText,
+                reply: action.reply,
+                attachments: action.attachments ?? [],
+                at: sentAt,
+              });
+            }
+          };
+          const failPost = (error: unknown) => {
+            showError(error);
+            action.onError?.(error instanceof Error ? error.message : String(error));
+          };
           // `threadId` is sent only after this client has just switched the
           // server task, when the id is known to be current. On the ordinary
           // path the snapshot in `liveBot.threadId` can already be stale — a
           // routine, another client, or an automation may have switched — and
           // the server then 409s instead of delivering. Omitting it lets the
           // server use the active thread.
+          const postAndAccept = async (url: string, body: string) => {
+            acceptPost(await api(url, { method: "POST", body }));
+          };
           const postMessage = (threadId?: string) => {
             const body: {
               text: string;
@@ -3360,59 +3404,40 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             };
             if (threadId) body.threadId = threadId;
             if (action.busyDelivery) body.busyDelivery = action.busyDelivery;
-            void api(`/api/bots/${action.botId}/messages`, {
-              method: "POST",
-              body: JSON.stringify(body),
-            })
-              .then((body: unknown) => {
-                const parsed = MessagePostResponseSchema.safeParse(body);
-                if (!parsed.success) {
-                  throw new Error("Invalid message post response.");
-                }
-                if ("queued" in parsed.data && parsed.data.queued) {
-                  rawDispatch({
-                    type: "pendingQueued",
-                    threadId: parsed.data.threadId,
-                    queueId: parsed.data.queueId,
-                    text: action.text,
-                    rawText: action.rawText,
-                    reply: action.reply,
-                    attachments: action.attachments ?? [],
-                    at: sentAt,
-                  });
-                }
-              })
-              .catch((error) => {
-                showError(error);
-                action.onError?.(error instanceof Error ? error.message : String(error));
-              });
+            return postAndAccept(`/api/bots/${action.botId}/messages`, JSON.stringify(body));
           };
-          if (liveBot && pinnedThreadId && pinnedThreadId !== liveBot.threadId) {
-            // `messages=0` skips the transcript. This path only checks the
-            // active thread id; the bot frame carries the new messages.
-            void api(`/api/bots/${action.botId}/tasks/${pinnedThreadId}?messages=0`, { method: "POST" })
-              .then((body: unknown) => {
-                const parsed = TaskSwitchResponseSchema.safeParse(body);
-                if (
-                  !parsed.success
-                  || parsed.data.bot.id !== action.botId
-                  || parsed.data.bot.threadId !== pinnedThreadId
-                ) {
-                  throw new Error("Could not open the thread on screen before sending.");
-                }
-                rawDispatch({
-                  type: "taskSwitched",
-                  bot: { id: parsed.data.bot.id, threadId: parsed.data.bot.threadId },
-                });
-                postMessage(pinnedThreadId);
-              })
-              .catch((error) => {
-                showError(error);
-                action.onError?.(error instanceof Error ? error.message : String(error));
-              });
+          const route = sendRouteFor(liveBot, pinnedThreadId);
+          if (route === "per-context") {
+            // The per-context route queues the message on the conversation on
+            // screen and leaves the bot's active task alone.
+            void postAndAccept(
+              `/api/bots/${action.botId}/threads/${pinnedThreadId}/messages`,
+              JSON.stringify({ text: action.text, replyToId: action.replyToId }),
+            ).catch(failPost);
             break;
           }
-          postMessage();
+          if (route === "switch-then-send") {
+            // `messages=0` skips the transcript. This path only checks the
+            // active thread id; the bot frame carries the new messages.
+            void (async () => {
+              const body = await api(`/api/bots/${action.botId}/tasks/${pinnedThreadId}?messages=0`, { method: "POST" });
+              const parsed = TaskSwitchResponseSchema.safeParse(body);
+              if (
+                !parsed.success
+                || parsed.data.bot.id !== action.botId
+                || parsed.data.bot.threadId !== pinnedThreadId
+              ) {
+                throw new Error("Could not open the thread on screen before sending.");
+              }
+              rawDispatch({
+                type: "taskSwitched",
+                bot: { id: parsed.data.bot.id, threadId: parsed.data.bot.threadId },
+              });
+              await postMessage(pinnedThreadId);
+            })().catch(failPost);
+            break;
+          }
+          void postMessage().catch(failPost);
           break;
         }
         case "editMessage":

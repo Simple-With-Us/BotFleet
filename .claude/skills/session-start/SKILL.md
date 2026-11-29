@@ -4,6 +4,8 @@ description: >-
   Start every Monet session on this Mac — poll Zulip, read THE BOARD, settle your seat (a launcher's assignment first), pick the seat worktree, then triple-claim before editing. Use at session start, after a resume, when switching apps, or whenever you are about to begin substantial work. Monet (not Claude) — never skip this for "just a small fix."
 ---
 
+> **Read `AGENTS.md` first (Nov 29, 2026).**  Where this skill and the repository's `AGENTS.md` differ, `AGENTS.md` wins.  Linear is reached through `simple-board`:  the `board` binary, its `~/.local/bin/board` alias and the mac-collab backend are retired write routes.  Zulip is reached through `simple-chat`.  Hosted mode refuses several of the local flags these pages show, so read every bare `board …` command below as `simple-board …` and expect to drop a refused flag.
+
 # Session start (MONET)
 
 > **Shared `~/.claude/skills`.** Monet, Claude/Fable, and (when active) Renoir all load this directory.  Do not treat the word Monet in examples as proof of your seat.  Pin `AGENT_SEAT` / `AGENT_TAG` from the logged-in account before Zulip or `simple-board --by`:

@@ -94,3 +94,31 @@ A machine with no Playwright browser can run the same spec against the installed
 - Two held room messages that the server refuses come back together in the box.
 
 Before the fix, nine of these eleven failed: the restore cases with an empty box, and the held-message cases with the first message lost.  The two that passed are the controls for an accepted send.
+
+## Sending Into A Viewed Conversation While The Bot Works
+
+The composer on a conversation that is only being viewed used to switch the bot's task before sending.  The server refuses a switch while the bot works, so that send failed with the task conflict.  It now queues on the conversation on screen through the per-context route, and the bot's active task keeps its turn.
+
+### Steps
+
+```sh
+# Unit seam: which route a send takes for an idle bot, a working bot, the
+# active conversation and no pin at all, beside the active path's own tests.
+pnpm exec vitest run src/state/store.viewed-thread-send.test.ts src/state/store.send-failure.test.tsx
+
+# The server half: the per-context route queues while the bot works, and
+# reads never consult busy.
+pnpm exec vitest run server/per-context-send.test.ts
+```
+
+In an isolated fixture (see Setup above), give a bot a second task, start a turn in the first, open the second and type into it.
+
+### Expected Evidence
+
+- The request goes to `POST /api/bots/:id/threads/:threadId/messages`, and nothing calls the task switch.
+- The answer is `202` with `queued: true`, and the pending chip stands under the conversation on screen.
+- The active conversation keeps streaming, and when its turn ends the queued message runs on its own conversation.
+- An idle bot still switches the task first, exactly as before.
+- The active conversation's send is unchanged:  `src/state/store.send-failure.test.tsx` still posts to `/api/bots/:id/messages`.
+
+The iPhone composer stays read-only on a viewed conversation until its own client for the route lands (BF-2726).

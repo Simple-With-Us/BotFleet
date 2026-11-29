@@ -78,3 +78,5 @@ The tests prove the producer.  They do not prove the controls work: a marker sa
 ## Where It Stands
 
 Measured on main at `43e8333168`, Nov 24: `owner-decision` holds.  `landed-implementation` does not.  Six of the eight controls are there, and the fenced start and the saved servers import are not (BF-2700, BF-2702). No attestation of the Muster disposition is recorded.  No receipt can be produced until both change, and the producer says so rather than writing one.
+
+Measured on main at `34d3ac16e`, Nov 29:  `owner-decision` holds and `landed-implementation` holds.  All eight controls are there (BF-2700 and BF-2702 landed).  `muster-disposition` is still the acceptance owner's attestation, so no receipt can be produced until it is recorded;  the producer says so rather than writing one.
