@@ -219,6 +219,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Whether the current connection is the native one, from the moment it
     /// starts, so an installed-state read does not start it twice.
     private var isNativeConnection = false
+    /// Which host the window shows (BF-2721): This Mac, or a server reached
+    /// through the owner gate.  It stays put through a disconnect, so
+    /// reconnecting knows what to come back to.
+    @Published public private(set) var shownHost: MacWindowRoute = .thisMac
+    /// True from launch until the startup route has been chosen.  The
+    /// installed-state read at launch must not connect This Mac ahead of a
+    /// server the applied placement names.
+    private var launchRoutePending = false
     /// Native turns the window is reading, by thread, so Stop cancels the
     /// one in the open thread.  The id keeps a finished turn from removing
     /// a newer one on the same thread.
@@ -909,13 +917,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public func connect(host record: HostRecord) {
-        // Remote enrollment does not opt the app into remote chat or actions.
-        guard record.isLocal, let connection = try? record.companionConnection() else {
+        let route = MacWindowRoute.route(for: record)
+        if route.isServer {
+            connectServer(record)
+            return
+        }
+        guard let connection = try? record.companionConnection() else {
             status = .failed("Choose This Mac to connect.")
             return
         }
         self.host = connection.host
         self.port = connection.port
+        show(route)
         disconnect()
 
         // BF-2705: with the Node harness's LaunchAgent gone nothing listens
@@ -947,6 +960,72 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    /// Reconnects to the host the window shows: the server it last showed, or
+    /// This Mac.
+    public func reconnect() {
+        if case .server(let id, _) = shownHost, let record = servers.hosts.first(where: { $0.id == id }) {
+            connect(host: record)
+        } else {
+            connect()
+        }
+    }
+
+    /// Points the window at a host.  Changing hosts empties the window first:
+    /// bots and threads shown for one host must not linger under another's
+    /// name while the next one loads.
+    private func show(_ route: MacWindowRoute) {
+        if shownHost != route {
+            state = CompanionState()
+            selection = nil
+            selectedThreadId = nil
+        }
+        shownHost = route
+    }
+
+    /// Shows a server in the window (BF-2721).
+    ///
+    /// The route is the owner gate in front of the server, dialed with the
+    /// credential the owner enrolled when the server was tested.  It is the
+    /// harness API, so the window lists, reads, sends and adds on the server
+    /// as it does on This Mac.  `host` and `port` are left on This Mac: the
+    /// clients built from them ask the lifecycle and control routes, which
+    /// only the harness on This Mac answers.
+    private func connectServer(_ record: HostRecord) {
+        let route = MacWindowRoute.route(for: record)
+        show(route)
+        disconnect()
+        status = .connecting
+        servers.connectedRecordID = record.id
+        let generation = connectionGeneration
+        streamTask = Task { [weak self] in
+            await self?.runServerConnection(record: record, route: route, generation: generation)
+        }
+    }
+
+    private func runServerConnection(record: HostRecord, route: MacWindowRoute, generation: UUID) async {
+        // The keychain can wait for the system, so the credential is read off
+        // the synchronous path; a disconnect or a switch to another host
+        // while it loads wins.
+        let credential = await servers.credential(for: record)
+        guard connectionGeneration == generation, !Task.isCancelled else { return }
+        guard let credential else {
+            servers.connectedRecordID = nil
+            status = .failed(MacServerWindowPolicy.credentialMissing)
+            syncSystemSurfaces(force: true)
+            return
+        }
+        guard let connection = try? record.companionConnection() else {
+            servers.connectedRecordID = nil
+            status = .failed(MacServerWindowPolicy.addressInvalid)
+            syncSystemSurfaces(force: true)
+            return
+        }
+        let client = CompanionClient(connection: connection, token: nil, gateCredential: credential)
+        self.client = client
+        await runConnectionLoop(client: client, endpoint: route.endpointLabel(thisMacLabel: record.origin.url.absoluteString),
+                                generation: generation, route: route)
+    }
+
     /// Called once when the desktop app is deliberately launched.
     ///
     /// The launch clears the deliberate-stop sentinel so the launchd wrapper is
@@ -954,6 +1033,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public func launch() {
         guard !hasLaunched else { return }
         hasLaunched = true
+        launchRoutePending = true
         _ = try? policyStore.clearStoppedMarker(for: .appLaunch)
         // The native companion listener starts with the app when the
         // setting is on; off by default, so this is a no-op today.
@@ -977,14 +1057,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation = connectionGeneration
         Task { [weak self] in
             guard let self else { return }
+            // The window opens on the server the applied placement names under
+            // serverFirst, and on This Mac otherwise (BF-2721).
             await MacLocalConnectionBootstrap.run(
                 loadHosts: {
                     await self.servers.load()
                     return self.servers.isLoaded ? self.servers.hosts : nil
                 },
                 isCurrent: { self.connectionGeneration == generation && !self.didDeliberatelyStopServer },
+                prefer: { MacWindowRoute.launchRecord(hosts: $0, placement: self.servers.placement) },
                 connect: { self.connect(host: $0) }
             )
+            self.launchRoutePending = false
         }
     }
 
@@ -1195,7 +1279,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         syncSystemSurfaces(force: true)
     }
 
-    private func runConnectionLoop(client: CompanionClient, endpoint: String, generation: UUID) async {
+    /// `route` is the host being shown; `MacWindowConnectionPlan` says what
+    /// that changes (BF-2721).
+    private func runConnectionLoop(client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac) async {
+        let plan = MacWindowConnectionPlan(route: route)
         while !Task.isCancelled && connectionGeneration == generation {
             do {
                 // The roster snapshot and the lifecycle settings are fetched once
@@ -1214,6 +1301,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     },
                     refreshLifecycleSettings: { [weak self] in
                         guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
+                        // These reads address the harness on This Mac whatever
+                        // host is shown, so they run on every route (BF-2721).
                         await self.refreshLifecycleSettings()
                         // The policy read is a couple of file stats and
                         // rides here;  the status read can take the harness
@@ -1231,7 +1320,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 self.reconnectAttempt = 0
                 self.syncSystemSurfaces(force: true)
 
-                let stream = try client.events(since: state.cursor, screens: true)
+                let stream = try client.events(since: state.cursor, screens: plan.wantsScreenFrames)
                 for try await frame in stream {
                     if Task.isCancelled || connectionGeneration != generation { break }
                     self.state.apply(frame)
@@ -1246,6 +1335,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 }
             } catch {
                 if Task.isCancelled || connectionGeneration != generation { break }
+                if let terminal = plan.terminalFailure(after: error) {
+                    // Asking again changes nothing for this failure, so the
+                    // window says what happened and stops.
+                    servers.connectedRecordID = nil
+                    status = .failed(terminal)
+                    syncSystemSurfaces(force: true)
+                    break
+                }
                 reconnectAttempt += 1
                 let baseBackoff = min(Double(reconnectAttempt) * 1.5, 10.0)
                 let jitter = Double.random(in: -0.2...0.2) * baseBackoff
@@ -1616,8 +1713,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard !Task.isCancelled else { return }
         installedServerState = state
         // BF-2705: a harness found uninstalled after the window connected
-        // (or failed to) moves This Mac's chat onto the native engine.
-        if harnessIsUninstalled, !isNativeConnection, servers.connectedRecordID != nil {
+        // (or failed to) moves This Mac's chat onto the native engine.  Only
+        // while This Mac is the host shown (BF-2721) and only once launch has
+        // chosen its route: a server's window is never replaced by this.
+        if harnessIsUninstalled, !isNativeConnection, !launchRoutePending,
+           servers.connectedRecordID == HostRecord.localID {
             connect()
         }
     }

@@ -15,13 +15,16 @@ private enum ServerEditor: Identifiable {
 
 struct MacServersSettings: View {
     @ObservedObject var coordinator: ServersCoordinator
+    /// The host the chat window shows right now (BF-2721).
+    let shown: MacWindowRoute
     let onLocalSaved: (HostRecord) -> Void
+    let onShow: (HostRecord) -> Void
     @State private var editor: ServerEditor?
     @State private var removing: HostRecord?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("This Mac runs your bots.\u{00A0} Testing a saved server checks its connection.")
+            Text("This Mac runs your bots, or a saved server does.\u{00A0} Show a server in the window to chat with its bots.")
                 .font(.callout).foregroundStyle(.secondary)
             //  This Mac IS a host, so the empty state belongs to an empty
             //  list.  The old check asked whether every host is local and
@@ -57,6 +60,16 @@ struct MacServersSettings: View {
                                         .help(coordinator.removalReason(host) ?? "Forget the address and token")
                                 }
                             }
+                            // The window shows one host at a time (BF-2721).  A
+                            // server connects with the token saved when it was
+                            // tested, so one never tested cannot be shown yet.
+                            HStack {
+                                let isShown = shown.shows(host)
+                                let untested = !host.isLocal && host.hostId == nil
+                                Button(isShown ? "Shown In The Window" : "Show In The Window") { onShow(host) }
+                                    .disabled(isShown || untested)
+                                    .help(showHelp(host, untested: untested))
+                            }
                             if !host.isLocal, let reason = coordinator.removalReason(host) {
                                 Text(reason).font(.caption).foregroundStyle(.secondary)
                             }
@@ -85,6 +98,13 @@ struct MacServersSettings: View {
         } message: {
             Text("Removing this server keeps its finished job history on this Mac and forgets its address and token.")
         }
+    }
+
+    private func showHelp(_ host: HostRecord, untested: Bool) -> String {
+        if untested { return "Test this server first: the window connects with the token saved for it." }
+        return host.isLocal
+            ? "Chat with the bots on this Mac."
+            : "Chat with this server's bots.\u{00A0} Nothing of it runs on this Mac."
     }
 }
 
