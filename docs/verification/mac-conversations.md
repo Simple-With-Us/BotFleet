@@ -15,7 +15,11 @@ swift test --package-path ios --filter 'MacThreadListTests'
 # The store's page pin that keeps a read conversation through a roster refresh.
 swift test --package-path ios --filter 'ThreadViewTests'
 
-# The window builds with the list and the bar.
+# Where a send goes from another conversation, and the client's
+# per-context route with the harness's queued answer.
+swift test --package-path ios --filter 'MacThreadListTests|TaskSafetyClientTests'
+
+# The window builds with the list, the bar, the composer and the waiting lines.
 cd ios && xcodegen generate
 xcodebuild -project BotFleet.xcodeproj -scheme BotFleetMac -configuration Debug \
   -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
