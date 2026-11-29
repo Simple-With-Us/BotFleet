@@ -472,6 +472,9 @@ struct MacViewingThreadBanner: View {
                     .foregroundColor(.secondary)
             }
             Spacer(minLength: 0)
+            if session.viewedThreadPageIsMissing {
+                Button("Try Again") { session.viewThread(task) }
+            }
             Button("Back to Active Conversation") { session.showActiveThread() }
             Button("Switch to This Conversation") {
                 Task { await session.switchToViewedThread() }
