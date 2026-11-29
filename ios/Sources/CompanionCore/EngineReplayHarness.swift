@@ -805,6 +805,88 @@ public enum EngineReplayHarness {
         )
     }
 
+    /// A session already on the requested model skips the switch:  the model
+    /// option advertises only a `currentValue` with an empty option list, no
+    /// `set_config_option` runs, and the turn proceeds on it.
+    public static func cursorSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-current",
+            botId: "bot-cursor",
+            prompt: "Run on the session's own current model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-skips-already-selected-model",
+            family: .cursor,
+            title: "Cursor skips the model switch when the session is already on it",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-current","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-current","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered without a model switch."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":11}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-current"),
+                .textDelta("Answered without a model switch."),
+                .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
+            ]
+        )
+    }
+
+    /// A bare picker id finds the model-id segment of a prefixed advertised
+    /// wire value, and the prefixed value goes back verbatim.
+    public static func cursorSelectsPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-prefixed",
+            botId: "bot-cursor",
+            prompt: "Run with the prefixed advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-sets-prefixed-advertised-model",
+            family: .cursor,
+            title: "Cursor sends the prefixed advertised value verbatim for a bare picker id",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-prefixed","configOptions":[{"id":"model","currentValue":"m:cursor:composer-2.5:v","options":[{"value":"m:cursor:composer-2.5:v","name":"Composer 2.5"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"m:cursor:composer-2.5:v"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-prefixed","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the prefixed model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":95,"outputTokens":15}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-prefixed"),
+                .configUpdated(key: "model", value: "m:cursor:composer-2.5:v"),
+                .textDelta("Answered on the prefixed model."),
+                .completed(stopReason: "end_turn", inputTokens: 95, outputTokens: 15)
+            ]
+        )
+    }
+
     public static func grokMismatchedToolOwnerFixture() -> EngineReplayFixture {
         let identity = NativeToolIdentity(
             hostId: "mac:test",

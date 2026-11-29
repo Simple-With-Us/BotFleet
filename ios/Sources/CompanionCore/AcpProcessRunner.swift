@@ -71,9 +71,13 @@ public enum MuseModelSelection: Equatable, Sendable {
 /// Outcome of matching a requested model against the `model` config option a
 /// Cursor session advertised.
 public enum CursorModelSelection: Equatable, Sendable {
-    /// The session advertises no `model` config option:  the switch is skipped
-    /// and the session keeps the CLI's own default model.
+    /// The session advertises no `model` config option, or an empty option
+    /// list that can neither confirm nor deny the request:  the switch is
+    /// skipped and the session keeps the CLI's own default model.
     case unsupported
+    /// The session is already on the requested model (advertised as its
+    /// `currentValue`):  no switch is needed.
+    case alreadySelected
     /// The advertised wire value for the requested model, sent back verbatim.
     case wireValue(String)
 }
@@ -380,8 +384,9 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
 
                 if kind == .cursor, let modelId = input.modelId, !modelId.isEmpty {
                     switch try Self.resolveCursorModelSelection(requestedModel: modelId, sessionReply: sessionReply) {
-                    case .unsupported:
-                        // The session advertises no `model` option, so it keeps the CLI's own default.
+                    case .unsupported, .alreadySelected:
+                        // No option list to check, or the session is already
+                        // on the requested model:  the switch is skipped.
                         break
                     case .wireValue(let wireValue):
                         try await coordinator.applyConfigOption(
@@ -552,31 +557,49 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     /// Resolves a requested model against the `model` config option a Cursor
     /// session advertised in `session/new` or `session/load`.
     ///
-    /// Cursor rides the standard ACP config-option contract with no wire
-    /// format of its own to decode, so the request is matched against what
-    /// the session advertised — the advertised value, its display name, or a
-    /// prefixed wire value's model id — and the advertised value goes back
-    /// verbatim;  nothing is synthesized.  A session that advertises no
-    /// `model` option keeps the CLI's own default and the switch is skipped;
-    /// a session that advertises options but not the requested model fails
-    /// the turn, the same closed behavior as the mcode and grok resolvers,
-    /// so an explicit model selection is never silently dropped (`BF-2709`).
+    /// Cursor rides the standard ACP config-option contract, so the request
+    /// is matched against what the session advertised:  the advertised
+    /// value, its display name, or the model-id segment of a prefixed wire
+    /// value (`m:<provider>:<modelId>:…`, the shape the mcode decoder
+    /// handles).  The advertised value goes back verbatim;  nothing is
+    /// synthesized.  A session already on the requested model skips the
+    /// switch (the grok `currentModelId` guard);  a session with no option
+    /// list, or an empty one, keeps the CLI's own default rather than
+    /// refusing what cannot be checked.  Only a session that advertises a
+    /// non-empty option list which omits the request fails the turn, so an
+    /// explicit selection the CLI offers is never silently dropped
+    /// (`BF-2709`).
     public static func resolveCursorModelSelection(
         requestedModel: String,
         sessionReply: [String: Any]
     ) throws -> CursorModelSelection {
         guard let configOptions = sessionReply["configOptions"] as? [[String: Any]],
-              let modelOption = configOptions.first(where: { ($0["id"] as? String) == "model" }),
-              let options = modelOption["options"] as? [[String: Any]] else {
+              let modelOption = configOptions.first(where: { ($0["id"] as? String) == "model" }) else {
             return .unsupported
         }
 
         let wanted = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // The session may already be on the requested model and advertise it
+        // only as its current value, so the no-op check runs before any
+        // option matching.
+        if let current = modelOption["currentValue"] as? String, !current.isEmpty,
+           current.lowercased() == wanted {
+            return .alreadySelected
+        }
+
+        let options = modelOption["options"] as? [[String: Any]] ?? []
+        guard !options.isEmpty else {
+            // An empty option list can neither confirm nor deny the request:
+            // the CLI keeps its own default rather than failing the turn.
+            return .unsupported
+        }
+
         for option in options {
             let wireValue = option["value"] as? String
             let candidates = [
                 wireValue,
                 option["name"] as? String,
+                wireValue.flatMap(Self.prefixedModelId),
             ].compactMap { $0?.lowercased() }
             if candidates.contains(wanted) {
                 guard let wireValue, !wireValue.isEmpty else {
@@ -596,6 +619,17 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
             code: "unknown_model",
             message: "Cursor does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
         )
+    }
+
+    /// The model-id segment of a prefixed ACP wire value
+    /// (`m:<providerId>:<modelId>:…`), or nil when the value carries no such
+    /// prefix.  Matching reads that segment so a picker id spelled without
+    /// the prefix still finds the advertised option.
+    private static func prefixedModelId(_ wireValue: String) -> String? {
+        let segments = wireValue.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard segments.count >= 3 else { return nil }
+        let modelId = segments[2]
+        return modelId.isEmpty ? nil : modelId
     }
 
     /// Resolves a Muse picker id against the adapter's advertised `model` config option.

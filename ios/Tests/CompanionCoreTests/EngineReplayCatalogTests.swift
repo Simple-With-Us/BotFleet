@@ -77,10 +77,10 @@ struct EngineReplayCatalogTests {
             #expect(corpus.count >= 20)
             ids.append(contentsOf: corpus.map(\.id))
         }
-        // The standalone fixtures add eleven more on top of the numbered corpus,
+        // The standalone fixtures add thirteen more on top of the numbered corpus,
         // and no fixture id repeats:  a duplicate id would make one
         // fixture's result overwrite another's in the report.
-        #expect(ids.count == 151)
+        #expect(ids.count == 153)
         #expect(Set(ids).count == ids.count)
     }
 
@@ -163,12 +163,13 @@ struct EngineReplayCatalogTests {
     @Test("Every fixture behind the Cursor family holds")
     func cursorFamilyHolds() async throws {
         // Cursor rides the runner's vanilla ACP path (`BF-2709`), so the
-        // numbered corpus covers the ordinary turns and the two standalone
+        // numbered corpus covers the ordinary turns and the four standalone
         // fixtures cover the model selection:  the advertised selection
-        // applies and the unadvertised one fails closed, all through
-        // `cursor-agent acp` spawn facts.
+        // applies, the prefixed one sends its value verbatim, the
+        // already-selected one skips the switch, and the unadvertised one
+        // fails closed — all through `cursor-agent acp` spawn facts.
         let outcomes = await EngineReplayCatalog.measureFamily(.cursor)
-        #expect(outcomes.count == 22)
+        #expect(outcomes.count == 24)
         for outcome in outcomes {
             #expect(outcome.executable == "cursor-agent", "\(outcome.fixtureId) drove the wrong executable")
             #expect(outcome.passed, "\(outcome.fixtureId) failed: \(outcome.failureReason ?? "no reason given")")

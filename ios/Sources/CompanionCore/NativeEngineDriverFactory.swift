@@ -92,8 +92,24 @@ extension NativeMacCompanionRuntime {
             id: profile.id,
             threadId: profile.threadId,
             engineId: driver.engineId,
-            modelId: profile.modelId ?? EngineMatrixRegistry.descriptor(for: id).defaultModel
+            modelId: profile.modelId ?? Self.fallbackModel(for: id)
         )
         try await registerBot(resolved, driver: driver)
+    }
+
+    /// The model a turn runs on when the bot saved none:  the matrix default
+    /// for the engines whose CLI selection contract is verified, and none for
+    /// Cursor (`BF-2709`).  Cursor Agent owns its own default, and its model
+    /// list has not been verified against a live CLI, so a fabricated
+    /// `composer-2.5` could fail every turn of a bot that never chose a
+    /// model;  with no requested model the session keeps the CLI's own
+    /// default, and a saved model still resolves through the advertised
+    /// options fail-closed.
+    private static func fallbackModel(for id: EngineMatrixID) -> String? {
+        switch id {
+        case .cursor: return nil
+        default: return EngineMatrixRegistry.descriptor(for: id).defaultModel
+        }
+    }
     }
 }
