@@ -39,6 +39,33 @@ final class MacLocalConnectionBootstrapTests: XCTestCase {
         await launch.value
         XCTAssertEqual(connected, [local])
     }
+    // BF-2721: startup may show a server instead of This Mac.
+    func testStartupShowsThePreferredServerWhenItDials() async throws {
+        let remote = HostRecord(name: "Fixture", origin: try HostOrigin("https://fixture.test"))
+        var local = HostRecord.thisMac; local.origin = try HostOrigin("http://127.0.0.1:17893")
+        var connected: [HostRecord] = []
+        await MacLocalConnectionBootstrap.run(loadHosts: { [remote, local] }, isCurrent: { true },
+            prefer: { hosts in hosts.first { $0.id == remote.id } },
+            connect: { connected.append($0) })
+        XCTAssertEqual(connected, [remote])
+    }
+    func testAPreferredRecordThatCannotDialFallsBackToThisMac() async throws {
+        // A remote record needs a UUID id to dial; this one cannot.
+        let broken = HostRecord(id: "not-a-uuid", name: "Broken", origin: try HostOrigin("https://broken.test"))
+        var local = HostRecord.thisMac; local.origin = try HostOrigin("http://127.0.0.1:17893")
+        var connected: [HostRecord] = []
+        await MacLocalConnectionBootstrap.run(loadHosts: { [broken, local] }, isCurrent: { true },
+            prefer: { _ in broken },
+            connect: { connected.append($0) })
+        XCTAssertEqual(connected, [local])
+    }
+    func testNoPreferenceStillShowsThisMac() async throws {
+        let remote = HostRecord(name: "Fixture", origin: try HostOrigin("https://fixture.test"))
+        var connected: [HostRecord] = []
+        await MacLocalConnectionBootstrap.run(loadHosts: { [remote, .thisMac] }, isCurrent: { true },
+            prefer: { _ in nil }, connect: { connected.append($0) })
+        XCTAssertEqual(connected, [.thisMac])
+    }
     func testFailedOrAnchorlessLoadAndCancelledStartupRemainDisconnected() async throws {
         let remote = HostRecord(name: "Fixture", origin: try HostOrigin("https://fixture.test"))
         let cases: [[HostRecord]?] = [nil, [remote]]
