@@ -79,7 +79,7 @@ struct EngineRunnerAndSupervisorTests {
     func antigravityReplayCorpusParity() async throws {
         let fixtures = EngineReplayHarness.antigravityFixtures()
         #expect(fixtures.count == 20)
-        #expect(EngineReplayHarness.allFixtures().count == 120)
+        #expect(EngineReplayHarness.allFixtures().count == 140)
 
         for fixture in fixtures {
             let result = try await EngineReplayHarness.runFixture(fixture)
