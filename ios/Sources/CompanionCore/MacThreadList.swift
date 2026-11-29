@@ -75,4 +75,19 @@ public enum MacThreadList {
         guard hasHarness else { return .readOnly }
         return busy ? .perContext : .switchThenSend
     }
+
+    /// The conversation Stop interrupts.  It is the one on screen while a
+    /// turn runs there, since a message sent into a conversation the harness
+    /// found idle starts its turn in that conversation; and otherwise the
+    /// bot's active conversation while another one is being read, or the one
+    /// on screen.
+    public static func stopTarget(
+        onScreen: String?,
+        screenIsStreaming: Bool,
+        otherThreadShown: Bool,
+        activeThread: String?
+    ) -> String? {
+        if let onScreen, screenIsStreaming { return onScreen }
+        return otherThreadShown ? activeThread : onScreen
+    }
 }
