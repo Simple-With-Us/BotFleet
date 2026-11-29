@@ -1068,6 +1068,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 prefer: { MacWindowRoute.launchRecord(hosts: $0, placement: self.servers.placement) },
                 connect: { self.connect(host: $0) }
             )
+            self.launchRoutePending = false
         }
     }
 
