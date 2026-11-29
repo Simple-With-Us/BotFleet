@@ -73,6 +73,28 @@ final class MacWindowRouteTests: XCTestCase {
         XCTAssertNil(MacWindowRoute.launchRecord(hosts: [.thisMac, untested], placement: placement))
     }
 
+    // MARK: - The servers the Fleet menu can switch to
+
+    func testTheSwitchMenuListsTestedServersInNameOrder() throws {
+        let zulu = try server(name: "Zulu")
+        let alpha = try server(name: "alpha")
+        let untested = try server(name: "Middle", tested: false)
+        XCTAssertEqual(
+            MacWindowRoute.switchableServers(in: [.thisMac, zulu, alpha, untested]).map(\.name),
+            ["alpha", "Zulu"]
+        )
+    }
+
+    func testNamesThatDifferOnlyByCaseKeepTheirIdOrder() throws {
+        let first = try server(id: "11111111-1111-1111-1111-111111111111", name: "Fleet")
+        let second = try server(id: "22222222-2222-2222-2222-222222222222", name: "fleet")
+        XCTAssertEqual(MacWindowRoute.switchableServers(in: [second, first]).map(\.id), [first.id, second.id])
+    }
+
+    func testTheSwitchMenuIsEmptyWithOnlyThisMac() {
+        XCTAssertTrue(MacWindowRoute.switchableServers(in: [.thisMac]).isEmpty)
+    }
+
     // MARK: - What ends a server connection
 
     func testARefusedCredentialEndsTheConnectionAndANetworkFailureRetries() {
