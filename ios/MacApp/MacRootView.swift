@@ -376,6 +376,27 @@ struct MacThreadListView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
+                        // A bot's other conversations, opened on the phone or
+                        // the web, are listed beside its Main Thread and read
+                        // without moving the bot's active one (BF-2727).
+                        ForEach(session.activeBot.map(MacThreadList.otherThreads(of:)) ?? [], id: \.threadId) { task in
+                            Button {
+                                session.viewThread(task)
+                            } label: {
+                                HStack {
+                                    Label(MacThreadList.title(task), systemImage: "bubble")
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if session.selectedThreadId == task.threadId {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption)
+                                            .foregroundColor(.accentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(MacThreadList.title(task))
+                        }
                     }
 
                     if let threadId = session.activeThreadId, let jobs = session.state.jobsByThread[threadId], !jobs.isEmpty {
@@ -411,6 +432,62 @@ struct MacThreadListView: View {
     }
 }
 
+/// The bar over the transcript while the window reads one of a bot's other
+/// conversations (BF-2727).  It names what is on screen and the ways on: a
+/// retry when the conversation's page could not be read, back to the active
+/// conversation, or, where a harness can move it and the bot is idle, making
+/// this one active.
+struct MacViewingThreadBanner: View {
+    @EnvironmentObject private var session: MacSession
+    let task: BotTask
+
+    private var bot: Bot? { session.activeBot }
+
+    private var note: String {
+        if session.viewedThreadPageIsMissing {
+            return "This conversation could not be loaded."
+        }
+        if bot?.busy == true {
+            return "\(bot?.name ?? "The bot") is working in its active conversation, so this one is read-only here."
+        }
+        return "This is not the active conversation, so it is read-only here."
+    }
+
+    private var switchHelp: String {
+        if bot?.busy == true { return "Let this turn finish first" }
+        if session.canSwitchViewedThread { return "Make this the conversation the bot answers in" }
+        return "The native engine keeps the active conversation where it is"
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye")
+                .foregroundColor(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Viewing “\(MacThreadList.title(task))”")
+                    .font(.subheadline)
+                Text(note)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Spacer(minLength: 0)
+            if session.viewedThreadPageIsMissing {
+                Button("Try Again") { session.viewThread(task) }
+            }
+            Button("Back to Active Conversation") { session.showActiveThread() }
+            Button("Switch to This Conversation") {
+                Task { await session.switchToViewedThread() }
+            }
+            .disabled(!session.canSwitchViewedThread)
+            .help(switchHelp)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.secondary.opacity(0.08))
+    }
+}
+
 // MARK: - Detail Chat View
 
 struct MacDetailChatView: View {
@@ -437,7 +514,7 @@ struct MacDetailChatView: View {
                                 )
                                 .id(message.id)
                             }
-                            if let bot = session.activeBot, session.activeRoom == nil {
+                            if let bot = session.activeBot, session.activeRoom == nil, !session.isViewingOtherThread {
                                 MacContextNoteBanner(bot: bot, threadId: bot.threadId)
                             }
 
@@ -472,12 +549,18 @@ struct MacDetailChatView: View {
 
                 Divider()
 
-                if let bot = session.activeBot, session.activeRoom == nil {
-                    MacContextMeterStrip(bot: bot, threadId: bot.threadId)
-                }
+                if let task = session.viewedThread {
+                    // Another conversation is read-only until it is made
+                    // active (BF-2727): the composer stays on the active one.
+                    MacViewingThreadBanner(task: task)
+                } else {
+                    if let bot = session.activeBot, session.activeRoom == nil {
+                        MacContextMeterStrip(bot: bot, threadId: bot.threadId)
+                    }
 
-                // Composer Bar with Native Voice Dictation
-                MacComposerBar(inputText: $inputText)
+                    // Composer Bar with Native Voice Dictation
+                    MacComposerBar(inputText: $inputText)
+                }
             } else {
                 VStack(spacing: 12) {
                     Spacer()

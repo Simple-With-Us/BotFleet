@@ -80,7 +80,9 @@ public protocol MacSessionSourceProtocol: AnyObject {
 
 @MainActor
 public final class MacSession: ObservableObject, MacSessionSourceProtocol {
-    @Published public var state: CompanionState = CompanionState()
+    @Published public var state: CompanionState = CompanionState() {
+        didSet { reconcileViewedThreadPick() }
+    }
     @Published public var status: MacConnectionStatus = .disconnected
     @Published public var selection: SidebarSelection? {
         didSet {
@@ -787,6 +789,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private func reconcileWaitingThreadPin() {
         if waitingThreadPin.dropIfSelectionMoved(toBotId: selectedBotId) {
             selectedThreadId = nil
+            syncViewedThreadPin()
             return
         }
         // A thread picked under another bot must not stay active when the
@@ -794,20 +797,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // picked thread, so without this the transcript keeps showing the
         // previous bot's conversation under the new bot's name.  The picked
         // thread survives only while it is the selected bot's own main
-        // thread or the thread the menubar pinned for that bot.  A selected
-        // bot the roster does not know (deleted, or a pick carried over
-        // from before a reconnect) keeps no pick either: every legitimate
-        // in-session pick is made while its bot is in the roster or pinned
-        // for it, so an unknown bot means the pick is stale, not pending.
+        // thread, one of its other conversations (BF-2727), or the thread
+        // the menubar pinned for that bot.  A selected bot the roster does
+        // not know (deleted, or a pick carried over from before a
+        // reconnect) keeps no pick either: every legitimate in-session pick
+        // is made while its bot is in the roster or pinned for it, so an
+        // unknown bot means the pick is stale, not pending.
         if case .bot(let botId) = selection, let picked = selectedThreadId {
             let bot = state.bots.first(where: { $0.id == botId })
             let keepsPick = bot.map { picked == $0.threadId } ?? false
                 || waitingThreadPin.threadId == picked
                 || (bot == nil && waitingThreadPin.botId == botId)
+                || MacThreadList.isOtherThread(picked, of: bot)
             if !keepsPick {
                 selectedThreadId = nil
             }
         }
+        syncViewedThreadPin()
     }
 
     /// Pauses or resumes every bot.
@@ -1486,7 +1492,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// cancels the engine turn under it, and the window clears its own live
     /// bubble because no more frames will come to clear it.
     private func stopNativeTurn() {
-        guard let threadId = activeThreadId, let turn = nativeTurns.removeValue(forKey: threadId) else { return }
+        // The turn that can be stopped is the bot's active one, also while
+        // the window reads another of its conversations.
+        let threadId = isViewingOtherThread ? activeBot?.threadId : activeThreadId
+        guard let threadId, let turn = nativeTurns.removeValue(forKey: threadId) else { return }
         turn.task.cancel()
         state.clearStream(threadId)
         syncSystemSurfaces()
@@ -1494,6 +1503,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @discardableResult
     public func sendMessage(_ text: String) async -> Bool {
+        // Another conversation is read-only until it is made active: the
+        // message route answers only the active one.
+        guard !isViewingOtherThread else { return false }
         if let nativeChat { return await sendNative(text, chat: nativeChat) }
         guard let client = client, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         guard let threadId = activeThreadId else { return false }
@@ -1532,9 +1544,149 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         activeBot?.threadId
     }
 
-    /// Selects the active bot's main thread in the conversation list.
+    /// Selects the active bot's main thread in the conversation list, and
+    /// leaves any other conversation the window was reading.  Nil when no
+    /// bot is selected.
     public func selectMainThread() {
         selectedThreadId = activeMainThreadId
+        syncViewedThreadPin()
+    }
+
+    // MARK: - Other Conversations (BF-2727)
+
+    /// True while the window shows one of the active bot's other
+    /// conversations.  Reading is passive: the bot keeps working in its
+    /// active conversation, and nothing is sent from the window until that
+    /// conversation is made active.
+    public var isViewingOtherThread: Bool {
+        MacThreadList.isOtherThread(selectedThreadId, of: activeBot)
+    }
+
+    /// The conversation being read, when the window shows one of the active
+    /// bot's others.
+    public var viewedThread: BotTask? {
+        guard let picked = selectedThreadId, let bot = activeBot else { return nil }
+        return (bot.tasks ?? []).first { $0.threadId == picked && picked != bot.threadId }
+    }
+
+    /// Shows one of the active bot's other conversations, reading its first
+    /// page when the window does not hold it yet.  A conversation of another
+    /// bot, and the active bot's own active conversation, are not opened
+    /// here: the first is not this bot's to show, and the second is the Main
+    /// Thread row.
+    public func viewThread(_ task: BotTask) {
+        guard let bot = activeBot, MacThreadList.isOtherThread(task.threadId, of: bot) else { return }
+        selectedThreadId = task.threadId
+        syncViewedThreadPin()
+    }
+
+    /// Returns from another conversation to the active bot's active one.
+    public func showActiveThread() {
+        selectMainThread()
+    }
+
+    /// Makes the conversation on screen the bot's active one.  Only a
+    /// harness can move it, and only while the bot is idle; on the native
+    /// engine the window can read other conversations but not move the
+    /// active one.  A refusal is reported in `fleetActionErrorMessage`.
+    @discardableResult
+    public func switchToViewedThread() async -> Bool {
+        guard let task = viewedThread, let bot = activeBot, let client, bot.busy != true else { return false }
+        do {
+            state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: task.threadId)))
+            syncViewedThreadPin()
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Whether the conversation on screen can be made the bot's active one
+    /// from here: a harness can move it while the bot is idle, and the
+    /// native engine cannot.
+    public var canSwitchViewedThread: Bool {
+        nativeChat == nil && client != nil && activeBot?.busy != true && isViewingOtherThread
+    }
+
+    /// Keeps the store's page pin for a conversation being read in step with
+    /// the window's pick, so a roster refresh keeps the page on screen and
+    /// drops the one that is not.  A pin whose page the window does not hold,
+    /// because it was never read or its read failed, starts that page's read,
+    /// so choosing the same conversation again retries.
+    private var syncingViewedThreadPin = false
+    private func syncViewedThreadPin() {
+        guard !syncingViewedThreadPin else { return }
+        syncingViewedThreadPin = true
+        defer { syncingViewedThreadPin = false }
+        guard let viewedId = isViewingOtherThread ? selectedThreadId : nil else {
+            if let stale = state.viewedBotId, state.viewedThreadId != nil {
+                state.viewThread(botId: stale, threadId: nil)
+            }
+            return
+        }
+        guard let bot = activeBot else { return }
+        let pinnedHere = state.viewedBotId == bot.id && state.viewedThreadId == viewedId
+        let held = state.loadedThread[viewedId] == true
+        let inFlight = state.loadingThread[viewedId] == true
+        if !MacThreadList.pageNeedsReading(pinnedHere: pinnedHere, loaded: held, inFlight: inFlight) { return }
+        // A pin left under another bot is dropped by its own owner: the
+        // store clears a pin only for the bot that holds it.
+        if let stale = state.viewedBotId, stale != bot.id, state.viewedThreadId != nil {
+            state.viewThread(botId: stale, threadId: nil)
+        }
+        if state.viewThread(botId: bot.id, threadId: viewedId) {
+            Task { await loadViewedThread(viewedId) }
+        }
+    }
+
+    /// A conversation on screen that the roster no longer lists takes the
+    /// window back to the bot's active one, so the composer never stands
+    /// over a conversation that is gone and nothing is sent to it.  A thread
+    /// the menubar pinned for this bot is not the roster's to drop.
+    private func reconcileViewedThreadPick() {
+        guard case .bot(let botId) = selection, let picked = selectedThreadId else { return }
+        guard let bot = state.bots.first(where: { $0.id == botId }),
+              !MacThreadList.lists(picked, of: bot),
+              waitingThreadPin.threadId != picked else { return }
+        selectedThreadId = nil
+        syncViewedThreadPin()
+    }
+
+    /// True when the conversation on screen has no page and no read in
+    /// flight: its first page failed.  Choosing the conversation again
+    /// retries the read.
+    public var viewedThreadPageIsMissing: Bool {
+        guard let viewedId = viewedThread?.threadId else { return false }
+        return state.loadedThread[viewedId] != true
+            && state.loadingThread[viewedId] != true
+            && (state.messages[viewedId] ?? []).isEmpty
+    }
+
+    /// Reads a conversation's first page from whichever host the window is
+    /// on: the native store on This Mac without a harness, and the harness
+    /// API everywhere else.  A failed read keeps the pick and says so
+    /// through the store, the way a failed page does on the phone.
+    private func loadViewedThread(_ threadId: String) async {
+        if let nativeChat {
+            do {
+                let page = try await nativeChat.recentTranscript(threadId: threadId)
+                state.threadTranscriptLoaded(threadId: threadId, messages: page.messages, hasMore: page.hasMore)
+            } catch {
+                state.threadTranscriptFailed(threadId: threadId)
+            }
+            return
+        }
+        guard let client else {
+            state.threadTranscriptFailed(threadId: threadId)
+            return
+        }
+        do {
+            let page = try await client.messages(threadId: threadId, limit: 200)
+            state.threadTranscriptLoaded(threadId: threadId, messages: page.messages, hasMore: page.hasMore)
+        } catch {
+            state.threadTranscriptFailed(threadId: threadId)
+        }
     }
 
     /// Creates a bot through the native chat service when running without a
@@ -1578,7 +1730,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return
         }
         guard let client = client else { return }
-        guard let threadId = activeThreadId else { return }
+        // The turn that can be stopped is the bot's active one, also while
+        // the window reads another of its conversations.
+        let threadId = isViewingOtherThread ? activeBot?.threadId : activeThreadId
+        guard let threadId else { return }
         do {
             if let bot = activeBot {
                 try await client.interrupt(botId: bot.id, threadId: threadId)

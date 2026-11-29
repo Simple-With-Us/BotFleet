@@ -151,6 +151,13 @@ public struct NativeDesktopChat: Sendable {
         self.source = NativeDesktopFleetSource(database: database)
     }
 
+    /// One stored conversation's newest messages, in the window's shape, for
+    /// the Mac window's list of a bot's other conversations (BF-2727).  The
+    /// same read the fleet snapshot gives each bot's active conversation.
+    public func recentTranscript(threadId: String) async throws -> (messages: [Message], hasMore: Bool) {
+        try await source.recentTranscript(threadId: threadId)
+    }
+
     /// Waits for the stored bots to register, moves each registered bot onto
     /// the native runtime, then reads the fleet.  A bot that cannot move is
     /// named in `cutoverSkipped` and costs no other bot its move.  Throws only
