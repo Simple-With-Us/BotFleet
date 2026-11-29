@@ -111,8 +111,9 @@ describe("the routes only the Mac window builds", () => {
 
   it("reach the harness from no file the phone compiles", () => {
     // Every caller of the computer-only transport outside the client itself
-    // is in a macOS-only file, in each tree the phone builds.
-    const trees = ["Sources/CompanionCore", "App", "Widgets"];
+    // is in a macOS-only file, in each tree the phone builds.  `Shared` is
+    // compiled into the iOS app and its widget by ios/project.yml.
+    const trees = ["Sources/CompanionCore", "App", "Widgets", "Shared"];
     const callers = trees.flatMap((tree) =>
       readdirSync(join(HERE, "..", "..", "ios", tree))
         // The client declares the transport;  it calls it nowhere.
