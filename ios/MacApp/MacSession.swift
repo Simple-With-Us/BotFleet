@@ -1539,7 +1539,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         activeBot?.threadId
     }
 
-    /// Selects the active bot's main thread in the conversation list.
+    /// Selects the active bot's main thread in the conversation list, and
+    /// leaves any other conversation the window was reading.  Nil when no
+    /// bot is selected.
     public func selectMainThread() {
         selectedThreadId = activeMainThreadId
     }
