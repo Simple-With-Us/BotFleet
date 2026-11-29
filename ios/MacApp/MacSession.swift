@@ -1635,8 +1635,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         if let stale = state.viewedBotId, stale != bot.id, state.viewedThreadId != nil {
             state.viewThread(botId: stale, threadId: nil)
         }
-        guard let bot = activeBot else { return }
-        if state.viewThread(botId: bot.id, threadId: viewedId), let viewedId {
+        if state.viewThread(botId: bot.id, threadId: viewedId) {
             Task { await loadViewedThread(viewedId) }
         }
     }
