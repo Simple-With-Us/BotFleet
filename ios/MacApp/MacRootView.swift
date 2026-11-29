@@ -560,6 +560,35 @@ struct MacDetailChatView: View {
                     // a harness queues a message here while the bot works, and
                     // the native engine keeps the conversation read-only.
                     MacViewingThreadBanner(task: task)
+                    if session.viewedThreadQueuedSends.isEmpty == false {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(session.viewedThreadQueuedSends, id: \.queueId) { entry in
+                                HStack(spacing: 8) {
+                                    Image(systemName: "clock")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                    Text(entry.text)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Button("Take Back") {
+                                        Task { await session.cancelQueuedInViewedThread(entry.queueId) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.caption)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 4)
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel("Waiting in this conversation: \(entry.text)")
+                            }
+                        }
+                    }
+                    if session.viewedThreadSendRoute != .readOnly {
+                        MacComposerBar(inputText: $inputText)
+                    }
                 } else {
                     if let bot = session.activeBot, session.activeRoom == nil {
                         MacContextMeterStrip(bot: bot, threadId: bot.threadId)
