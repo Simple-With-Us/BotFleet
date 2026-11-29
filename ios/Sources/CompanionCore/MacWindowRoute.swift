@@ -59,11 +59,12 @@ public enum MacWindowRoute: Equatable, Sendable {
 
 /// What one window connection does, decided by the host it shows.
 ///
-/// This Mac keeps exactly the behavior it had: it reads the harness's
-/// lifecycle settings, startup policy and control status after hydrating,
-/// asks the event stream for screen frames, and retries every failure.  A
-/// server skips the three reads and the screen frames, and gives up on a
-/// failure that asking again cannot change.
+/// The reads that follow a hydrated roster (the lifecycle settings, the
+/// startup policy and the control status) always address the harness on This
+/// Mac, whichever host the window shows, so they stay on every route and are
+/// never what a route changes.  A route changes two things: whether the event
+/// stream is asked for screen frames, and whether a failure ends the
+/// connection instead of being retried.
 public struct MacWindowConnectionPlan: Equatable, Sendable {
     public let route: MacWindowRoute
     public init(route: MacWindowRoute) { self.route = route }
