@@ -432,6 +432,55 @@ struct MacThreadListView: View {
     }
 }
 
+/// The bar over the transcript while the window reads one of a bot's other
+/// conversations (BF-2727).  It names what is on screen and the two ways on:
+/// back to the active conversation, or, where a harness can move it and the
+/// bot is idle, making this one active.
+struct MacViewingThreadBanner: View {
+    @EnvironmentObject private var session: MacSession
+    let task: BotTask
+
+    private var bot: Bot? { session.activeBot }
+
+    private var note: String {
+        if bot?.busy == true {
+            return "\(bot?.name ?? "The bot") is working in its active conversation, so this one is read-only here."
+        }
+        return "This is not the active conversation, so it is read-only here."
+    }
+
+    private var switchHelp: String {
+        if bot?.busy == true { return "Let this turn finish first" }
+        if session.canSwitchViewedThread { return "Make this the conversation the bot answers in" }
+        return "The native engine keeps the active conversation where it is"
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye")
+                .foregroundColor(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Viewing “\(MacThreadList.title(task))”")
+                    .font(.subheadline)
+                Text(note)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button("Back to Active Conversation") { session.showActiveThread() }
+            Button("Switch to This Conversation") {
+                Task { await session.switchToViewedThread() }
+            }
+            .disabled(!session.canSwitchViewedThread)
+            .help(switchHelp)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.secondary.opacity(0.08))
+    }
+}
+
 // MARK: - Detail Chat View
 
 struct MacDetailChatView: View {
