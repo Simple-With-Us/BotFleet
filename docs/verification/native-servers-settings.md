@@ -9,7 +9,7 @@ The app starts on This Mac, or on the server that an applied `serverFirst` place
 Run on a Mac with the repository's Swift toolchain:
 
 ```sh
-swift test --package-path ios --filter 'ServersCoordinatorTests|SavedHostsTests|ServerHandshakeTests|MacPhase3VoiceSystemUITests|MacLocalConnectionBootstrapTests|JobsTests'
+swift test --package-path ios --filter 'ServersCoordinatorTests|SavedHostsTests|ServerHandshakeTests|MacPhase3VoiceSystemUITests|MacLocalConnectionBootstrapTests|MacWindowRouteTests|JobsTests'
 ```
 
 The fixtures use private temporary host stores, fake credentials and a stub URL protocol.  They never open the real Keychain, start a server, contact the running harness, or change its data.  The coordinator fixtures check pinning, credential failure compensation, partial removal failure, current-connection/controller/lease/selection refusals, and stale handshake completion after rename, removal, cancellation and local edits.  A suspended metadata commit proves that Cancel cannot invalidate an enrollment in its committing phase.  An unrelated suspended settings mutation produces an explicit retest message.
