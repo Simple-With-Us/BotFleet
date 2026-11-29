@@ -68,6 +68,16 @@ public enum MacWindowRoute: Equatable, Sendable {
                 return left != right ? left < right : lhs.id < rhs.id
             }
     }
+
+    /// A server's name for the menu.  Names are not unique, so when another
+    /// listed server shares one, the entry also names its address:  two
+    /// entries that read the same would move the window to different hosts.
+    public static func menuLabel(_ host: HostRecord, in hosts: [HostRecord]) -> String {
+        let sharesName = switchableServers(in: hosts).contains {
+            $0.id != host.id && $0.name.lowercased() == host.name.lowercased()
+        }
+        return sharesName ? "\(host.name) (\(host.origin.url.absoluteString))" : host.name
+    }
 }
 
 /// What one window connection does, decided by the host it shows.
