@@ -3406,7 +3406,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (action.busyDelivery) body.busyDelivery = action.busyDelivery;
             return postAndAccept(`/api/bots/${action.botId}/messages`, JSON.stringify(body));
           };
-          if (liveBot && pinnedThreadId && pinnedThreadId !== liveBot.threadId) {
+          const route = sendRouteFor(liveBot, pinnedThreadId);
+          if (route === "per-context") {
+            // The per-context route queues the message on the conversation on
+            // screen and leaves the bot's active task alone.
+            void postAndAccept(
+              `/api/bots/${action.botId}/threads/${pinnedThreadId}/messages`,
+              JSON.stringify({ text: action.text, replyToId: action.replyToId }),
+            ).catch(failPost);
+            break;
+          }
+          if (route === "switch-then-send") {
             // `messages=0` skips the transcript. This path only checks the
             // active thread id; the bot frame carries the new messages.
             void api(`/api/bots/${action.botId}/tasks/${pinnedThreadId}?messages=0`, { method: "POST" })
