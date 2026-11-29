@@ -1033,6 +1033,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public func launch() {
         guard !hasLaunched else { return }
         hasLaunched = true
+        launchRoutePending = true
         _ = try? policyStore.clearStoppedMarker(for: .appLaunch)
         // The native companion listener starts with the app when the
         // setting is on; off by default, so this is a no-op today.
