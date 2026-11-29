@@ -31,6 +31,7 @@ The tests use the paged fleet fixture and decode their own records.   They open
 
 - `MacThreadListTests` passes twelve cases:  other conversations newest first with the active one left out, a conversation with no activity placed by when it was opened, two with the same moment keeping their id order, one conversation or none listing nothing, the list never changing the bot, an unnamed conversation reading as Untitled Thread, only the active bot's other conversations counting, what the roster still lists (so a removed conversation takes the window back), and when a page is read (so a failed first page is retried).
 - `ThreadViewTests` passes twenty cases, including the ones that keep a read page through a re-hydrate and drop it when its conversation is gone.
+- `MacThreadListTests` covers the send route too (a working bot queues, an idle bot switches first, the native engine stays read-only), and `TaskSafetyClientTests` checks that a send into another conversation takes `POST /api/bots/:id/threads/:threadId/messages` and reads the harness's queued answer.
 - The unsigned `BotFleetMac` build succeeds.
 
 ## On An Installed App
