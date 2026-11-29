@@ -77,6 +77,7 @@ read, never as proof the tree matches it.
   transcript reads; view-instead-of-switch) are the fix and are
   unbuilt.  Until they land, the BF-2444 source complaint stands on
   iOS and web.
+- **Correction (Nov 29, ZC).**  The two items named above are on main;  what remains from Slice 0 is sending into a viewed conversation, and the native Mac window cannot open a bot's other conversations at all.  See Corrections at the end of this register.
 - **Verification reach:** Bitrig previews only its registered project
   folder (the integration checkout), never a fleet lane worktree, so
   lane UI work cannot be shown through `bitrig preview` today.  Lane
