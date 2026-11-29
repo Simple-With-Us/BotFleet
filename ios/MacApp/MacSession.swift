@@ -219,6 +219,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Whether the current connection is the native one, from the moment it
     /// starts, so an installed-state read does not start it twice.
     private var isNativeConnection = false
+    /// Which host the window shows (BF-2721): This Mac, or a server reached
+    /// through the owner gate.  It stays put through a disconnect, so
+    /// reconnecting knows what to come back to.
+    @Published public private(set) var shownHost: MacWindowRoute = .thisMac
+    /// True from launch until the startup route has been chosen.  The
+    /// installed-state read at launch must not connect This Mac ahead of a
+    /// server the applied placement names.
+    private var launchRoutePending = false
     /// Native turns the window is reading, by thread, so Stop cancels the
     /// one in the open thread.  The id keeps a finished turn from removing
     /// a newer one on the same thread.
