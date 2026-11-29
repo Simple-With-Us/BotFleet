@@ -268,7 +268,12 @@ struct BotFleetMacApp: App {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         } else if section == .servers {
-                            MacServersSettings(coordinator: session.servers) { session.connect(host: $0) }
+                            MacServersSettings(
+                                coordinator: session.servers,
+                                shown: session.shownHost,
+                                onLocalSaved: { session.connect(host: $0) },
+                                onShow: { session.connect(host: $0) }
+                            )
                         } else if section == .lifecycle {
                             MacLifecycleSettingsView(session: session)
                         } else if section == .resources {
