@@ -30,7 +30,9 @@ public enum MacNewRoomForm {
 
     /// The one request the sheet sends, so a refusal leaves no room behind.
     /// Members keep the roster's order.  Everyone responds unless a mode says
-    /// otherwise, and only a lead bot carries a bot.
+    /// otherwise, and only a lead bot carries a bot.  A lead bot is always a
+    /// member, the one picked or the first member when none is, because the
+    /// harness refuses the lead-bot mode without one.
     public static func submission(
         name: String,
         roster: [String],
