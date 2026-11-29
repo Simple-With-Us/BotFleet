@@ -116,9 +116,10 @@ struct BotFleetMacApp: App {
             NativeUpdatesCommands(service: updater.service)
 
             //  The File menu's New Window never made sense for one window.
-            //  The group is the action the sidebar's add button runs, and the
-            //  folder this app keeps its data in (BF-2729).  Close Window
-            //  is the menu's own and stays.
+            //  The group is what the window can start:  the action the
+            //  sidebar's add button runs, a new conversation on the selected
+            //  bot, and the folder this app keeps its data in (BF-2729).
+            //  Close Window is the menu's own and stays.
             CommandGroup(replacing: .newItem) {
                 Button("New Bot…") {
                     Task { @MainActor in await session.createBot() }
