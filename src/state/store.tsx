@@ -2689,6 +2689,22 @@ export const MessagePostResponseSchema = z.union([
   }).strict(),
 ]);
 
+/** Where a composer send goes when the conversation on screen is not the
+ *  bot's active task.  Viewing is passive, and the task switch an ordinary
+ *  send relies on is busy-gated on the server, so while the bot works the
+ *  message travels on the per-context route:  the server queues it on the
+ *  conversation on screen and the active task keeps its turn.  An idle bot
+ *  still switches first, so the conversation the owner just wrote to becomes
+ *  the active one, as it always did. */
+export type SendRoute = "active" | "per-context" | "switch-then-send";
+export function sendRouteFor(
+  bot: { threadId: string; busy?: boolean } | undefined,
+  pinnedThreadId: string | null,
+): SendRoute {
+  if (!bot || !pinnedThreadId || pinnedThreadId === bot.threadId) return "active";
+  return bot.busy ? "per-context" : "switch-then-send";
+}
+
 /** What a message must be for the store and the renderer to trust it.
  *
  * A transcript carries far more than the renderer reads, so the rest passes
