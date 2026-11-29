@@ -1680,6 +1680,63 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             && (state.messages[viewedId] ?? []).isEmpty
     }
 
+    /// Where a composer send goes while another conversation is on screen
+    /// (BF-2727); nil when the bot's active conversation is the one shown.
+    /// On the native engine the window can read other conversations but
+    /// not send into them.
+    public var viewedThreadSendRoute: MacThreadList.SendRoute? {
+        guard isViewingOtherThread else { return nil }
+        return MacThreadList.sendRoute(hasHarness: nativeChat == nil, busy: activeBot?.busy == true)
+    }
+
+    /// Sends into the conversation on screen through the per-context route.
+    /// While the bot works the harness queues the message there, and the
+    /// window holds it as a queued line until it runs; an idle bot starts
+    /// the turn in that conversation.  A refusal is reported in
+    /// `fleetActionErrorMessage`.
+    private func sendToViewedThread(_ text: String) async -> Bool {
+        guard let bot = activeBot, let task = viewedThread, let client,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        isSending = true
+        defer { isSending = false }
+        do {
+            let result = try await client.send(
+                text: text,
+                toBot: bot.id,
+                otherThread: task.threadId,
+                idempotencyKey: UUID().uuidString
+            )
+            if result.queued == true, let queueId = result.queueId {
+                state.rememberPendingQueued(threadId: task.threadId, queueId: queueId, text: text)
+            }
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// The messages queued on the conversation on screen, waiting for the
+    /// bot's turn to end.
+    public var viewedThreadQueuedSends: [QueuedSend] {
+        guard let viewedId = viewedThread?.threadId else { return [] }
+        return state.pendingQueued[viewedId] ?? []
+    }
+
+    /// Takes a queued message back from the conversation on screen.
+    @discardableResult
+    public func cancelQueuedInViewedThread(_ queueId: String) async -> Bool {
+        guard let bot = activeBot, let task = viewedThread, let client else { return false }
+        do {
+            try await client.cancelQueued(botId: bot.id, queueId: queueId)
+            state.cancelPendingQueued(threadId: task.threadId, queueId: queueId)
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
     /// Reads a conversation's first page from whichever host the window is
     /// on: the native store on This Mac without a harness, and the harness
     /// API everywhere else.  A failed read keeps the pick and says so
