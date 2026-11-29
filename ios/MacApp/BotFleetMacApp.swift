@@ -139,6 +139,15 @@ struct BotFleetMacApp: App {
                 if session.shownHost.isServer {
                     Button("Show This Mac In The Window") { session.connect() }
                 }
+                let switchableServers = MacWindowRoute.switchableServers(in: session.servers.hosts)
+                if !switchableServers.isEmpty {
+                    Menu("Show A Server In The Window") {
+                        ForEach(switchableServers) { host in
+                            Button(host.name) { session.connect(host: host) }
+                                .disabled(session.shownHost.shows(host))
+                        }
+                    }
+                }
 
                 Button("Stop Active Turn") {
                     Task { await session.stopActiveTurn() }
