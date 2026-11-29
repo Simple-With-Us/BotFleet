@@ -840,6 +840,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         #endif
     }
 
+    /// True while File › New Thread… waits on the harness, so a second ⌘T
+    /// cannot start a second conversation before the first answers.
+    @Published public private(set) var isCreatingThread = false
+
     /// Whether File › New Thread… can run now: a bot is selected rather
     /// than a room, a harness answers, and the bot is idle.  The native
     /// engine keeps each bot to its main conversation, and a harness refuses
