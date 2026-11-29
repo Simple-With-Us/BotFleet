@@ -46,7 +46,7 @@ At launch the window opens on the server the applied `serverFirst` placement nam
 
 ### Isolated Recipe
 
-The route, the launch choice and the per-connection plan are pure types in CompanionCore and run in the command above (`MacWindowRouteTests`).  They cover: the servers the Fleet menu lists (the tested ones, in name order), the route for This Mac and for a server, which records a route shows, the pill label, following an applied `serverFirst` placement, ignoring a selection that was saved but never applied, every other placement, never opening on an untested server, This Mac keeping everything it did, a server asked for no screen frames, and a server stopping on a refused credential while still retrying a network failure.  The bootstrap fixtures also cover a preferred server that dials, one that cannot dial and falls back to This Mac, and no preference at all.
+The route, the launch choice and the per-connection plan are pure types in CompanionCore and run in the command above (`MacWindowRouteTests`).  They cover: the servers the Fleet menu lists (the tested ones, in name order, and what a shared name is called), the route for This Mac and for a server, which records a route shows, the pill label, following an applied `serverFirst` placement, ignoring a selection that was saved but never applied, every other placement, never opening on an untested server, This Mac keeping everything it did, a server asked for no screen frames, and a server stopping on a refused credential while still retrying a network failure.  The bootstrap fixtures also cover a preferred server that dials, one that cannot dial and falls back to This Mac, and no preference at all.
 
 ### On An Installed App
 
