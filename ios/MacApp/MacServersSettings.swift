@@ -24,7 +24,7 @@ struct MacServersSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("This Mac runs your bots.\u{00A0} Testing a saved server checks its connection.")
+            Text("This Mac runs your bots, or a saved server does.\u{00A0} Show a server in the window to chat with its bots.")
                 .font(.callout).foregroundStyle(.secondary)
             //  This Mac IS a host, so the empty state belongs to an empty
             //  list.  The old check asked whether every host is local and
