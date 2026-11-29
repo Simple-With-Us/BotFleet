@@ -22,6 +22,6 @@ public enum MacLocalConnectionBootstrap {
             (try? record.companionConnection()) != nil ? record : nil
         }
         // No suspension between eligibility and connecting: a disconnect wins.
-        connect(local)
+        connect(preferred ?? local)
     }
 }
