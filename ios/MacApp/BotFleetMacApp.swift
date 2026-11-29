@@ -252,7 +252,7 @@ struct BotFleetMacApp: App {
                                         } label: {
                                             Text(session.isShuttingDownServer ? "Shutting Down…" : "Shut Down Server & Local VM")
                                         }
-                                        .disabled(session.isShuttingDownServer)
+                                        .disabled(session.isShuttingDownServer || session.shownHost.isServer)
 
                                         Spacer()
                                     }
