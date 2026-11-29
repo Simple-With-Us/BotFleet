@@ -101,6 +101,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public let servers: ServersCoordinator
     public let resources: ResourcesCoordinator
     private var placementTelling = Set<AnyCancellable>()
+    private var serversTelling = Set<AnyCancellable>()
 
     // Lifecycle & Remote Wake state (BF-2497)
     @Published public var lifecycleSettings = MacLifecycleSettings()
