@@ -433,9 +433,10 @@ struct MacThreadListView: View {
 }
 
 /// The bar over the transcript while the window reads one of a bot's other
-/// conversations (BF-2727).  It names what is on screen and the two ways on:
-/// back to the active conversation, or, where a harness can move it and the
-/// bot is idle, making this one active.
+/// conversations (BF-2727).  It names what is on screen and the ways on: a
+/// retry when the conversation's page could not be read, back to the active
+/// conversation, or, where a harness can move it and the bot is idle, making
+/// this one active.
 struct MacViewingThreadBanner: View {
     @EnvironmentObject private var session: MacSession
     let task: BotTask
