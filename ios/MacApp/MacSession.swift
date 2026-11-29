@@ -917,8 +917,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public func connect(host record: HostRecord) {
-        // Remote enrollment does not opt the app into remote chat or actions.
-        guard record.isLocal, let connection = try? record.companionConnection() else {
+        let route = MacWindowRoute.route(for: record)
+        if route.isServer {
+            connectServer(record)
+            return
+        }
+        guard let connection = try? record.companionConnection() else {
             status = .failed("Choose This Mac to connect.")
             return
         }
