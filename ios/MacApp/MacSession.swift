@@ -826,6 +826,31 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         presentSettingsScene()
     }
 
+    // MARK: - Where The Menu Bar Leads (BF-2729)
+
+    /// Where this app keeps its data on this Mac: what File › Open Data
+    /// Folder shows.
+    public var dataDirectory: URL {
+        policyStore.dataDir
+    }
+
+    /// Shows the data folder in Finder, making it first if this Mac has
+    /// written nothing yet.
+    public func openDataFolder() {
+        #if os(macOS)
+        let folder = policyStore.dataDir
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([folder])
+        #endif
+    }
+
+    /// Opens the product's documentation in the default browser.
+    public func openDocumentation() {
+        #if os(macOS)
+        NSWorkspace.shared.open(MacMenuDestinations.documentation)
+        #endif
+    }
+
     // MARK: - Notifications
 
     /// Turns a harness notify frame into the candidate event the coordinator
