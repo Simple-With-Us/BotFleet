@@ -1668,6 +1668,20 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         syncViewedThreadPin()
     }
 
+    /// The conversation Stop interrupts: the one on screen while a turn
+    /// runs there (a send into a conversation the harness found idle starts
+    /// its turn in that conversation), and otherwise the bot's active
+    /// conversation while another one is being read.
+    private var interruptTargetThreadId: String? {
+        let onScreen = activeThreadId
+        return MacThreadList.stopTarget(
+            onScreen: onScreen,
+            screenIsStreaming: onScreen.map { state.streaming[$0] != nil } ?? false,
+            otherThreadShown: isViewingOtherThread,
+            activeThread: activeBot?.threadId
+        )
+    }
+
     /// True when the conversation on screen has no page and no read in
     /// flight: its first page failed.  Choosing the conversation again
     /// retries the read.
