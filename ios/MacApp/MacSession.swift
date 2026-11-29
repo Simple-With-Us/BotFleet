@@ -972,6 +972,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         panel.nameFieldStringValue = name
         panel.allowedContentTypes = [type]
         panel.canCreateDirectories = true
+        // The window stays registered after it is closed (BF-2497 keeps the
+        // app running), so its presence is not proof a sheet would be seen.
+        let asSheet = MacFileExports.presentsAsSheet(
+            windowPresent: mainWindow != nil,
+            windowVisible: mainWindow?.isVisible == true,
+            windowMiniaturized: mainWindow?.isMiniaturized == true
+        )
         let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
             if let mainWindow {
                 panel.beginSheetModal(for: mainWindow) { continuation.resume(returning: $0) }
