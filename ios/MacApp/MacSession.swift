@@ -7,6 +7,7 @@ import CompanionCore
 #if os(macOS)
 import AppKit
 import UserNotifications
+import UniformTypeIdentifiers
 #endif
 
 public enum MacConnectionStatus: Equatable, Sendable {
