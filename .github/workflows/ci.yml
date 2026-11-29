@@ -210,7 +210,10 @@ jobs:
     # This job is not a ruleset context.  It runs only when the classifier
     # says iOS work is in scope, and every step is the real build.
     runs-on: xcode-27
-    timeout-minutes: 25
+    # A cold simulator boot on this image takes six minutes, and the TV-Face
+    # step waits eight for it, so the job needs more than the 25 minutes the
+    # build and the Swift tests used to need.
+    timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
     steps:
@@ -274,6 +277,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.mac_app_changed == 'true' }}
     runs-on: xcode-27
+    # No simulator runs in this job: checkout, the Xcode assert, xcodegen,
+    # the drift gate and the unsigned macOS build.  The 25 minutes it needs
+    # is unchanged.
     timeout-minutes: 25
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer

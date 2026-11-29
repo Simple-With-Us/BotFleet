@@ -5,16 +5,23 @@
 # `xcrun simctl boot` fails often enough on a busy hosted runner to matter,
 # and the form this replaces discarded the boot command's own error, so a
 # device that never started booting was polled for four minutes and then
-# reported as a boot timeout.  Here the last boot error is kept, the boot is
-# retried a bounded number of times, and a device the boot command refused
-# fails at once with the reason instead of waiting out the deadline.
+# reported as a boot timeout.  Two failure shapes are handled here:
+#
+#   - the boot command is refused, and its own error names why; and
+#   - the boot command reports success and the device still stays down,
+#     which is what the hosted `xcode-27` image does under load.
+#
+# The second shape gets a re-kick of the boot command and the rest of the
+# budget, because a device that is slow to start is not a device that failed.
+# The wait is bounded, and every failure names the state the device was in.
 #
 # Usage: ios-simulator-boot.sh <udid> [timeout_seconds]
 set -euo pipefail
 
 UDID="${1:?usage: ios-simulator-boot.sh <udid> [timeout_seconds]}"
-TIMEOUT="${2:-240}"
+TIMEOUT="${2:-360}"
 ATTEMPTS="${IOS_SIM_BOOT_ATTEMPTS:-3}"
+RETRY_AFTER="${IOS_SIM_BOOT_RETRY_AFTER:-60}"
 POLL_SECONDS="${IOS_SIM_BOOT_POLL_SECONDS:-5}"
 
 # BSD mktemp only replaces trailing X's, so the template ends with them.
@@ -33,43 +40,73 @@ print(matches[0]["state"])
 STATE
 }
 
+DEADLINE=$(( $(date +%s) + TIMEOUT ))
 LAST_ERROR=""
-for attempt in $(seq 1 "$ATTEMPTS"); do
+STATE="unknown"
+attempt=0
+while (( $(date +%s) < DEADLINE )); do
+  attempt=$(( attempt + 1 ))
+  # The boot command's own error is kept: a refusal is named, not guessed at.
   if OUTPUT="$(xcrun simctl boot "$UDID" 2>&1)"; then
     LAST_ERROR=""
-    break
+  else
+    case "$OUTPUT" in
+      # A device that is already booting or already booted is not a refusal:
+      # the wait below is what tells those two apart from a failed boot.
+      *"current state: Booted"*|*"current state: Booting"*)
+        LAST_ERROR=""
+        ;;
+      *)
+        LAST_ERROR="$OUTPUT"
+        ;;
+    esac
   fi
-  # A device that is already booting or already booted is not a failure: the
-  # wait below is what tells those two apart from a refused boot.
-  case "$OUTPUT" in
-    *"current state: Booted"*|*"current state: Booting"*)
-      LAST_ERROR=""
-      break
-      ;;
-  esac
-  LAST_ERROR="$OUTPUT"
-  echo "ios-simulator-boot: simctl boot attempt $attempt of $ATTEMPTS failed: $OUTPUT" >&2
-  xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
-  sleep "$POLL_SECONDS"
+
+  # Give this attempt its window, then decide whether to re-kick the boot.
+  if [[ -n "$LAST_ERROR" ]]; then
+    # A refused boot never began booting: the state check below names the
+    # attempt on the next poll and the outer loop kicks the boot again, so
+    # no retry window is spent on a device that cannot start.
+    ATTEMPT_DEADLINE=$(date +%s)
+  elif (( attempt >= ATTEMPTS )); then
+    # The last attempt is spent, so the rest of the budget is the only thing
+    # left to give a slow device.
+    ATTEMPT_DEADLINE=$DEADLINE
+  else
+    ATTEMPT_DEADLINE=$(( $(date +%s) + RETRY_AFTER ))
+  fi
+
+  while true; do
+    xcrun simctl list -j devices > "$DEVICES_JSON"
+    STATE="$(device_state)"
+    [[ "$STATE" == "Booted" ]] && break
+    NOW=$(date +%s)
+    if (( NOW >= DEADLINE )); then
+      echo "ios-simulator-boot: simulator $UDID not Booted after ${TIMEOUT}s (state: ${STATE:-unknown}; boot attempts: $attempt; last boot error: ${LAST_ERROR:-none})" >&2
+      exit 1
+    fi
+    if [[ "$STATE" == "Shutdown" ]] && (( NOW >= ATTEMPT_DEADLINE )); then
+      if [[ -n "$LAST_ERROR" ]]; then
+        if (( attempt >= ATTEMPTS )); then
+          echo "ios-simulator-boot: simulator $UDID never started booting: $LAST_ERROR" >&2
+          exit 1
+        fi
+        echo "ios-simulator-boot: simctl boot attempt $attempt of $ATTEMPTS failed: $LAST_ERROR" >&2
+      elif (( attempt >= ATTEMPTS )); then
+        ATTEMPT_DEADLINE=$DEADLINE
+      else
+        # The boot command reported success and the device stayed down: kick
+        # the boot again and keep waiting.
+        echo "ios-simulator-boot: simulator $UDID stayed $STATE after a successful boot command; booting it again" >&2
+      fi
+      [[ "$ATTEMPT_DEADLINE" == "$DEADLINE" ]] || break
+    fi
+    sleep "$POLL_SECONDS"
+  done
+  [[ "$STATE" == "Booted" ]] && break
 done
 
-# A freshly created device is the slowest to boot, so the wait is bounded and
-# the failure names the state the device was actually in.
-DEADLINE=$(( $(date +%s) + TIMEOUT ))
-while true; do
-  xcrun simctl list -j devices > "$DEVICES_JSON"
-  STATE="$(device_state)"
-  [[ "$STATE" == "Booted" ]] && break
-  # The boot command refused and the device is still down, so it never began
-  # booting: waiting out the deadline would only turn a named failure into a
-  # timeout.
-  if [[ "$STATE" == "Shutdown" && -n "$LAST_ERROR" ]]; then
-    echo "ios-simulator-boot: simulator $UDID never started booting: $LAST_ERROR" >&2
-    exit 1
-  fi
-  if (( $(date +%s) >= DEADLINE )); then
-    echo "ios-simulator-boot: simulator $UDID not Booted after ${TIMEOUT}s (state: ${STATE:-unknown})" >&2
-    exit 1
-  fi
-  sleep "$POLL_SECONDS"
-done
+if [[ "$STATE" != "Booted" ]]; then
+  echo "ios-simulator-boot: simulator $UDID not Booted after ${TIMEOUT}s (state: ${STATE:-unknown}; boot attempts: $attempt; last boot error: ${LAST_ERROR:-none})" >&2
+  exit 1
+fi

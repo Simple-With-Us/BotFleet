@@ -1,6 +1,6 @@
 // Drives scripts/ios-simulator-boot.sh against a fake `xcrun`, so the boot
-// retry, the refused-boot failure and the bounded wait are proven on any
-// host, with no Mac and no Simulator involved.
+// retry, the refused-boot failure, the re-kick of a device that stays down
+// and the bounded wait are proven on any host, with no Mac and no Simulator.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,8 +13,10 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = join(ROOT, "scripts/ios-simulator-boot.sh");
 const SCREENSHOT = readFileSync(join(ROOT, "scripts/ios-tvface-screenshot.sh"), "utf8");
 
-// The fake refuses a set number of boots and reports the device Booted only
-// after a boot that worked, which is what the hosted runner does.
+// The fake refuses a set number of boots, and the device reports Booted
+// only after a set number of boot commands, which is what the hosted runner
+// does: sometimes the boot command is refused, and sometimes it reports
+// success while the device stays down.
 const FAKE_XCRUN = `#!/usr/bin/env bash
 set -u
 DIR="\${FAKE_XCRUN_DIR:?}"
@@ -36,7 +38,7 @@ case "\${1:-} \${2:-}" in
     ;;
   "simctl list")
     state="Shutdown"
-    if [[ "\${FAKE_XCRUN_NEVER_BOOTED:-0}" != "1" && "$count" -gt "\${FAKE_XCRUN_BOOT_FAILURES:-0}" ]]; then
+    if [[ "$count" -ge "\${FAKE_XCRUN_BOOTS_BEFORE_BOOTED:-0}" ]]; then
       state="Booted"
     fi
     printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{"udid":"FAKE-UDID","state":"%s","isAvailable":true}]}}\\n' "$state"
@@ -46,7 +48,14 @@ esac
 exit 0
 `;
 
-function runBoot({ failures = 0, neverBooted = false, timeout = "240", attempts = null, poll = "1" } = {}) {
+function runBoot({
+  failures = 0,
+  bootsBeforeBooted = null,
+  timeout = "240",
+  attempts = null,
+  poll = "1",
+  retryAfter = "1",
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ios-sim-boot-"));
   try {
     writeFileSync(join(dir, "xcrun"), FAKE_XCRUN);
@@ -56,8 +65,11 @@ function runBoot({ failures = 0, neverBooted = false, timeout = "240", attempts 
       PATH: `${dir}:${process.env.PATH}`,
       FAKE_XCRUN_DIR: dir,
       FAKE_XCRUN_BOOT_FAILURES: String(failures),
-      FAKE_XCRUN_NEVER_BOOTED: neverBooted ? "1" : "0",
+      FAKE_XCRUN_BOOTS_BEFORE_BOOTED: String(
+        bootsBeforeBooted === null ? failures + 1 : bootsBeforeBooted,
+      ),
       IOS_SIM_BOOT_POLL_SECONDS: poll,
+      IOS_SIM_BOOT_RETRY_AFTER: retryAfter,
       ...(attempts ? { IOS_SIM_BOOT_ATTEMPTS: String(attempts) } : {}),
     };
     const started = Date.now();
@@ -81,17 +93,29 @@ test("a boot that keeps failing is named at once instead of waiting out the dead
   assert.match(r.stderr, /never started booting/);
   assert.match(r.stderr, /domain=FakeError/);
   // The old form polled a device that never began booting for the whole
-  // deadline before calling it a timeout.
+  // deadline before calling it a timeout.  A refusal is now named on the
+  // next poll, and this test shortens the retry window to a second, so the
+  // failure arrives in seconds rather than in the production minutes.
   assert.ok(r.elapsedMs < 30_000, `took ${r.elapsedMs}ms`);
 });
 
+test("a device that stays down after a successful boot command is booted again", () => {
+  // The boot command reports success every time, and the device only comes
+  // up after the second boot command: the helper has to kick it again.
+  const r = runBoot({ failures: 0, bootsBeforeBooted: 2 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /stayed Shutdown after a successful boot command; booting it again/);
+});
+
 test("a device that never reports Booted fails with its state and the deadline", () => {
-  const r = runBoot({ neverBooted: true, timeout: "2", poll: "1" });
+  const r = runBoot({ failures: 0, bootsBeforeBooted: 999, timeout: "3", poll: "1" });
   assert.notEqual(r.status, 0);
-  assert.match(r.stderr, /not Booted after 2s \(state: Shutdown\)/);
+  // The attempt count depends on where the deadline falls between two
+  // whole-second timestamps, so the assertion takes either count.
+  assert.match(r.stderr, /not Booted after 3s \(state: Shutdown; boot attempts: [23]; last boot error: none\)/);
 });
 
 test("the screenshot step boots through the helper and no longer swallows the boot error", () => {
-  assert.match(SCREENSHOT, /bash "\$ROOT\/scripts\/ios-simulator-boot\.sh" "\$UDID" 240/);
+  assert.match(SCREENSHOT, /bash "\$ROOT\/scripts\/ios-simulator-boot\.sh" "\$UDID" 480/);
   assert.doesNotMatch(SCREENSHOT, /simctl boot "\$UDID" 2>\/dev\/null/);
 });
