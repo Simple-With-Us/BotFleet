@@ -263,3 +263,5 @@ The native app, `ios/`, the VM image build, `apps/site`, `tools/`, `tv-face/`, a
 ## Rollback
 
 Before Step 5, rollback is `git revert`.  After Step 5 there is no code rollback, only the archive from Step 1: restore the data root, check out the last pre-deletion commit, and boot the Node harness from it.  That path is why Step 1 rehearses it once, while it is still cheap to discover that the archive is incomplete.
+
+**What changed on Nov 27, 2026.**  The owner-directed uninstall removed the installed Node harness's archived release, its launcher and its plists, so the harness half of that path can no longer be run from what is on the Mac.  Rolling the app back today means installing an earlier published native release over the retained user data.  Rolling the data back still uses the archive from Step 1, after confirming that the capture recorded on BF-2515 is where it was recorded.
