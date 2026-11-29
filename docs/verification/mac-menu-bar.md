@@ -9,7 +9,7 @@ BF-2729.  The native Mac app's menu bar carries what the window can do.  The Ele
 - **Edit, View, Window:**  the system's, with the sidebar and full-screen rows.
 - **Fleet:**  Reconnect, Show This Mac In The Window and Show A Server In The Window, Stop Active Turn, Stop Desktop Control (Emergency Stop), Shut Down Server & Local VM, Start Shared VM, Stop Local VMs, Start Server, and the Settings sections.
 - **BotFleet › Check For Updates.**
-- **Help:**  BotFleet Documentation, the product's site in the default browser, beside the system's search field.
+- **Help:**  BotFleet Documentation, the repository's README and `docs` folder in the default browser, beside the system's search field.  That is where the Electron app's Help item went;  the product's site is a landing page with no documentation on it today.
 
 The native app keeps no log folder:  it writes to the system log, which Console shows under the app's name.  Open Logs Folder is therefore not carried over as it was.
 
