@@ -132,6 +132,12 @@ struct BotFleetMacApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command])
 
+                //  The window shows one host at a time (BF-2721).  A server is
+                //  chosen in Settings › Servers; this is the way back.
+                if session.shownHost.isServer {
+                    Button("Show This Mac In The Window") { session.connect() }
+                }
+
                 Button("Stop Active Turn") {
                     Task { await session.stopActiveTurn() }
                 }
