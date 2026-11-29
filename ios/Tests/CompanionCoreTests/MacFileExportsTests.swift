@@ -131,6 +131,22 @@ final class MacFileExportsTests: XCTestCase {
         XCTAssertNil(responder("everyone", lead: "one"))
     }
 
+    func testALeadBotIsAlwaysAMemberSoTheHarnessTakesTheMode() {
+        // The harness refuses the lead-bot mode whose bot is not a member, so
+        // a lead that was never picked, or that just left, becomes the first
+        // member;  with no member the mode is dropped.
+        func lead(members: Set<String>, picked: String) -> String? {
+            MacNewRoomForm.submission(
+                name: "", roster: roster, members: members, responderKind: "member",
+                leadBotId: picked, cwd: "", bulletin: ""
+            ).defaultResponder?.botId
+        }
+        XCTAssertEqual(lead(members: ["two", "three"], picked: ""), "two")
+        XCTAssertEqual(lead(members: ["three", "two"], picked: "one"), "two")
+        XCTAssertEqual(lead(members: ["two"], picked: "three"), "two")
+        XCTAssertNil(lead(members: [], picked: "one"))
+    }
+
     func testAJoiningBotBecomesTheLeadOnlyWhenThereWasNone() {
         XCTAssertEqual(
             MacNewRoomForm.leadBot(toggling: "two", members: ["one", "two"], leadBotId: "", roster: roster), "two"
