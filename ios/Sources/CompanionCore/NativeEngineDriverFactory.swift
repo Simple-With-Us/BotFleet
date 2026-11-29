@@ -111,5 +111,4 @@ extension NativeMacCompanionRuntime {
         default: return EngineMatrixRegistry.descriptor(for: id).defaultModel
         }
     }
-    }
 }
