@@ -1,6 +1,6 @@
 # The Mac Menu Bar
 
-BF-2729.  The native Mac app's menu bar carries what the window can do.  The Electron app's File and Help menus had items the first native release left out;  this is the first slice that brings them back, and the rest is listed on the row.
+BF-2729.  The native Mac app's menu bar carries what the window can do.  The Electron app's File and Help menus had items the first native release left out;  the first slice brought back the ones that start something, and the second brings back the two exports and the new room.  What is still open is listed at the end.
 
 ## What Each Menu Has
 
