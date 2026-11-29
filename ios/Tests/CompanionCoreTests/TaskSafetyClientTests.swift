@@ -127,6 +127,28 @@ final class TaskSafetyClientTests: XCTestCase {
         ])
     }
 
+    func testASendIntoAnotherConversationTakesThePerContextRouteAndReadsTheQueueAnswer() async throws {
+        TaskSafetyRequestStub.reset(
+            statusCode: 202,
+            responseBody: Data(#"{"ok":true,"queued":true,"queueId":"q-viewed","threadId":"task-b"}"#.utf8)
+        )
+
+        let result = try await client.send(
+            text: "When you can",
+            toBot: "bot-1",
+            otherThread: "task-b",
+            idempotencyKey: "viewed-uuid"
+        )
+
+        let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.path, "/api/bots/bot-1/threads/task-b/messages")
+        XCTAssertEqual(try json(request.body), ["idempotencyKey": "viewed-uuid", "text": "When you can"])
+        XCTAssertEqual(result.queued, true)
+        XCTAssertEqual(result.queueId, "q-viewed")
+        XCTAssertEqual(result.threadId, "task-b")
+    }
+
     func testRoomSendBindsDisplayedTaskAndPendingIdempotencyKey() async throws {
         try await client.send(
             text: "Compare options",
