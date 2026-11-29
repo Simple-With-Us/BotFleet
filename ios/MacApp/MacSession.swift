@@ -1498,6 +1498,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @discardableResult
     public func sendMessage(_ text: String) async -> Bool {
+        // Another conversation is read-only until it is made active: the
+        // message route answers only the active one.
+        guard !isViewingOtherThread else { return false }
         if let nativeChat { return await sendNative(text, chat: nativeChat) }
         guard let client = client, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         guard let threadId = activeThreadId else { return false }
