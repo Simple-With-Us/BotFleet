@@ -376,6 +376,27 @@ struct MacThreadListView: View {
                                     .foregroundColor(.secondary)
                             }
                         }
+                        // A bot's other conversations, opened on the phone or
+                        // the web, are listed beside its Main Thread and read
+                        // without moving the bot's active one (BF-2727).
+                        ForEach(session.activeBot.map(MacThreadList.otherThreads(of:)) ?? [], id: \.threadId) { task in
+                            Button {
+                                session.viewThread(task)
+                            } label: {
+                                HStack {
+                                    Label(MacThreadList.title(task), systemImage: "bubble")
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if session.selectedThreadId == task.threadId {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption)
+                                            .foregroundColor(.accentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(MacThreadList.title(task))
+                        }
                     }
 
                     if let threadId = session.activeThreadId, let jobs = session.state.jobsByThread[threadId], !jobs.isEmpty {
