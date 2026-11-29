@@ -1640,6 +1640,29 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    /// A conversation on screen that the roster no longer lists takes the
+    /// window back to the bot's active one, so the composer never stands
+    /// over a conversation that is gone and nothing is sent to it.  A thread
+    /// the menubar pinned for this bot is not the roster's to drop.
+    private func reconcileViewedThreadPick() {
+        guard case .bot(let botId) = selection, let picked = selectedThreadId else { return }
+        guard let bot = state.bots.first(where: { $0.id == botId }),
+              !MacThreadList.lists(picked, of: bot),
+              waitingThreadPin.threadId != picked else { return }
+        selectedThreadId = nil
+        syncViewedThreadPin()
+    }
+
+    /// True when the conversation on screen has no page and no read in
+    /// flight: its first page failed.  Choosing the conversation again
+    /// retries the read.
+    public var viewedThreadPageIsMissing: Bool {
+        guard let viewedId = viewedThread?.threadId else { return false }
+        return state.loadedThread[viewedId] != true
+            && state.loadingThread[viewedId] != true
+            && (state.messages[viewedId] ?? []).isEmpty
+    }
+
     /// Reads a conversation's first page from whichever host the window is
     /// on: the native store on This Mac without a harness, and the harness
     /// API everywhere else.  A failed read keeps the pick and says so
