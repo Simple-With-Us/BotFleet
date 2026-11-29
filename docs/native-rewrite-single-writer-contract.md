@@ -129,7 +129,7 @@ Six items.  Each has a command and an expected output in [the cutover runbook](
 3.  **The Mac app is pointed at the server.**  It reads and writes through the server, and the local `:8799` is no longer its target.
 4.  **Mac-only capability still works.**  Desktop control, screen capture, the Local VM and the iMessage relay are not collateral damage of the cutover; they are the reason the Mac keeps a role.
 5.  **A full day passes with the Mac's harness loaded and unused.**  Every bot answers, every routine fires on schedule, Zulip and Linear round-trip, and the webhook receiver still receives.  That is the `soak-24h-server-writer` evidence:  the server is the writer,  and the Mac's harness is still loaded and serves nothing.  The `soak-24h-no-node` evidence,  which is a full day with the Mac's harness stopped,  belongs to BF-2515 after the retirement.
-6.  **The rollback has been rehearsed once.**  Restoring the Mac's harness against the archived store has been done, not assumed.
+6.  **The rollback has been rehearsed once.**  Restoring the Mac's harness against the archived store has been done, not assumed.  It ran on Nov 26, 2026.  The owner-directed uninstall of Nov 27 later removed the archived release, the launcher and the plists it used, so that rehearsal cannot be repeated from what is on the Mac;  the decommission runbook's Rollback section says what a rollback is now.
 
 Only then does the launch agent get retired.  The decommission runbook's Step 2 makes the same ordering: "**Precondition:** BF-2514 Done, `soak-24h-no-node` asserted, and `app.botfleet.server` confirmed booted out with `launchctl print` showing no job."
 

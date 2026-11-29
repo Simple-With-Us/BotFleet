@@ -109,6 +109,8 @@ Do this while both stores still exist, because it is the only window in which th
 - Record the read-only archive location in BF-2515 before the deletion commit, so the archive is discoverable after the code that wrote it is gone.
 - Rehearse the rollback once: restore the archive into a scratch data root and boot the native app against it.
 
+> **After the cutover (Nov 27, 2026).**  The rehearsal above ran on Nov 26 against the installed Node harness and its launcher, and the owner-directed uninstall on Nov 27 removed the archived release, the launcher and its plists.  That half of the rollback can no longer be repeated from what is on the Mac.  A rollback today has two parts:  installing an earlier published native release over the retained user data, and restoring the read-only archive from Step 1 into a scratch data root after confirming that the capture recorded on BF-2515 is still where it was recorded.  The receipts below are evidence of the rehearsal that was done, not a path that still exists on the Mac.
+
 **The archive and the rehearsal have a producer.**  `scripts/archive-node-store.mjs` captures the Node store into a private capture directory, snapshots its SQLite database through SQLite's own online backup rather than copying a live WAL file, redacts credential shapes out of the text it copies, makes the copy read-only and proves that claim by trying to write to it.  It then restores the archive into a scratch data root, verifies every file against the archive's own hash manifest, and reports the restored store's structural health.  It emits the `rollback` receipt, and the `import` receipt when an import parity report is supplied, in the shape `scripts/decommission-evidence-bundle.mjs` validates.
 
 ```sh
@@ -261,3 +263,5 @@ The native app, `ios/`, the VM image build, `apps/site`, `tools/`, `tv-face/`, a
 ## Rollback
 
 Before Step 5, rollback is `git revert`.  After Step 5 there is no code rollback, only the archive from Step 1: restore the data root, check out the last pre-deletion commit, and boot the Node harness from it.  That path is why Step 1 rehearses it once, while it is still cheap to discover that the archive is incomplete.
+
+**What changed on Nov 27, 2026.**  The owner-directed uninstall removed the installed Node harness's archived release, its launcher and its plists, so the harness half of that path can no longer be run from what is on the Mac.  Rolling the app back today means installing an earlier published native release over the retained user data.  Rolling the data back still uses the archive from Step 1, after confirming that the capture recorded on BF-2515 is where it was recorded.

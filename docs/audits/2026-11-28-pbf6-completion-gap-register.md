@@ -77,6 +77,7 @@ read, never as proof the tree matches it.
   transcript reads; view-instead-of-switch) are the fix and are
   unbuilt.  Until they land, the BF-2444 source complaint stands on
   iOS and web.
+- **Correction (Nov 29, ZC).**  The two items named above are on main;  what remains from Slice 0 is sending into a viewed conversation, and the native Mac window cannot open a bot's other conversations at all.  See Corrections at the end of this register.
 - **Verification reach:** Bitrig previews only its registered project
   folder (the integration checkout), never a fleet lane worktree, so
   lane UI work cannot be shown through `bitrig preview` today.  Lane
@@ -181,3 +182,13 @@ read, never as proof the tree matches it.
    own gated PR; sweep the Dependabot highs.
 5.  Refresh the two stale skills and the hosted-mode examples so the
    next seat starts from true instructions.
+
+## Corrections (Nov 29, ZC)
+
+Checked against `origin/main` at `34d3ac16e` while closing the seat-side items above ([#2263](https://github.com/Simple-With-Us/BotFleet/pull/2263), BF-2723).  The original text stays as it was written;  these rows are what changed.
+
+- **Slice 0 is built on iOS and web.**  The per-thread read is `GET /api/threads/:threadId/messages` (`server/index.ts`, since August).  The iPhone has viewed instead of switching since #1485 (Nov 2), with twenty tests in `ThreadViewTests.swift`;  the web half landed in #1481 and the per-context send route in #1500.  What remains is item 5 on the clients:  the web composer still switches the task before sending on a viewed conversation, which the server refuses while the bot works, and the iPhone composer is read-only on a viewed conversation.  That is **BF-2726**.  Recommended-order step 3 therefore needs BF-2444's four answers for Slices 1 and 2 only.
+- **The Mac does not comply.**  The native Mac window lists the Main Thread, each bot's active conversation and rooms, and nothing in `ios/MacApp` reads `bot.tasks`.  A conversation opened on the phone or the web is invisible there.  That is **BF-2727**.
+- **The draft to publish is `v0.1.0-202611282358-native`**, built from `34d3ac16e` in run 46231697538 and checked by hand (21 checks).  The 1505 draft is a day behind main and lacks the server window (BF-2721).
+- **The high dependency advisories are all transitive**, in `@modelcontextprotocol/sdk`, `body-parser`, `brace-expansion` and `undici`, and each has a patched version inside its declared range.  A lockfile update that moves them was verified in a lane (`pnpm audit` then reports no high advisory;  typecheck and the DSH driver tests pass), but a seat cannot carry a lockfile through the relay:  `pnpm-lock.yaml` is larger than the relay's tree verb takes, and the secret scan matches its integrity lines.  The carriers are Renovate's weekly batch and its monthly lockfile maintenance, which the fleet preset already sets (**BF-2725**).
+- **The two stale skills live under `.claude/skills/`**, not `.agents/skills/` (which is ignored), and `board-ops` teaches the same retired binary;  all three carry a banner since #2263.
