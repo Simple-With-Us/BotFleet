@@ -3433,6 +3433,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 type: "taskSwitched",
                 bot: { id: parsed.data.bot.id, threadId: parsed.data.bot.threadId },
               });
+              await postMessage(pinnedThreadId);
+            })().catch(failPost);
             break;
           }
           postMessage();
