@@ -1691,7 +1691,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return
         }
         guard let client = client else { return }
-        guard let threadId = activeThreadId else { return }
+        // The turn that can be stopped is the bot's active one, also while
+        // the window reads another of its conversations.
+        let threadId = isViewingOtherThread ? activeBot?.threadId : activeThreadId
+        guard let threadId else { return }
         do {
             if let bot = activeBot {
                 try await client.interrupt(botId: bot.id, threadId: threadId)
