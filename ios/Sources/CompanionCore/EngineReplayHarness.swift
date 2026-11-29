@@ -8,6 +8,7 @@ public enum EngineReplayFamily: String, Equatable, Sendable, Codable, CaseIterab
     case grok = "grok"
     case mcode = "mcode"
     case muse = "muse"
+    case cursor = "cursor"
 }
 
 /// A single scripted wire interaction step for deterministic replay testing.
@@ -282,7 +283,7 @@ public actor ScriptedProcessLauncher: EngineProcessLauncher {
 }
 
 /// Harness that executes scrubbed replay fixtures against `AntigravityStreamRunner`, `ClaudeStreamRunner`,
-/// `CodexAppServerRunner`, and `AcpProcessRunner` (Grok, MiniMax `mcode`, Muse) and verifies exact `TurnEvent` parity.
+/// `CodexAppServerRunner`, and `AcpProcessRunner` (Grok, MiniMax `mcode`, Muse, Cursor) and verifies exact `TurnEvent` parity.
 public enum EngineReplayHarness {
     /// Executes a single `EngineReplayFixture` against its corresponding native Swift `EngineDriver`.
     public static func runFixture(_ fixture: EngineReplayFixture) async throws -> EngineReplayResult {
@@ -302,6 +303,8 @@ public enum EngineReplayHarness {
             driver = AcpProcessRunner(harnessKind: .mcode, launcher: launcher)
         case .muse:
             driver = AcpProcessRunner(harnessKind: .muse, launcher: launcher)
+        case .cursor:
+            driver = AcpProcessRunner(harnessKind: .cursor, launcher: launcher)
         }
 
         let stream = try await driver.sendTurn(input: fixture.input)
@@ -326,9 +329,9 @@ public enum EngineReplayHarness {
         )
     }
 
-    /// Returns all 120 scrubbed replay fixtures (20 per engine family across all 6 families).
+    /// Returns all 140 scrubbed replay fixtures (20 per engine family across all 7 families).
     public static func allFixtures() -> [EngineReplayFixture] {
-        antigravityFixtures() + claudeFixtures() + codexFixtures() + grokFixtures() + mcodeFixtures() + museFixtures()
+        antigravityFixtures() + claudeFixtures() + codexFixtures() + grokFixtures() + mcodeFixtures() + museFixtures() + cursorFixtures()
     }
 
     public static func fixtures(for family: EngineReplayFamily) -> [EngineReplayFixture] {
@@ -339,6 +342,7 @@ public enum EngineReplayHarness {
         case .grok: return grokFixtures()
         case .mcode: return mcodeFixtures()
         case .muse: return museFixtures()
+        case .cursor: return cursorFixtures()
         }
     }
 
@@ -1160,12 +1164,19 @@ public enum EngineReplayHarness {
         buildAcpFixtures(for: .muse)
     }
 
+    // MARK: - 7. Cursor Agent ACP Corpus (20 Scrubbed Turn Fixtures)
+
+    public static func cursorFixtures() -> [EngineReplayFixture] {
+        buildAcpFixtures(for: .cursor)
+    }
+
     private static func buildAcpFixtures(for harness: AcpHarnessKind) -> [EngineReplayFixture] {
         let family: EngineReplayFamily
         switch harness {
         case .grok: family = .grok
         case .mcode: family = .mcode
         case .muse: family = .muse
+        case .cursor: family = .cursor
         }
 
         let prefix = harness.rawValue

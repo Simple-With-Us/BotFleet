@@ -198,8 +198,8 @@ func run() async throws {
     }
     let engines = try requestedEngines(in: requestPath)
     // Coverage answers which of the requested ids can ever be measured,
-    // before any fixture runs:  six of the thirteen matrix ids resolve to
-    // a replay family and seven do not, so a packet naming all thirteen
+    // before any fixture runs:  the matrix ids that launch no CLI, or a CLI
+    // no family scripts, can never resolve, so a packet naming one of them
     // can never go green, and the operator should learn that here rather
     // than from a failed run.
     if args.contains("--coverage") {

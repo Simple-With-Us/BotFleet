@@ -26,7 +26,25 @@ struct NativeEngineDriverFactoryTests {
             }
         }
         #expect(!NativeEngineDriverFactory.supports(.grokApi))
-        #expect(!NativeEngineDriverFactory.supports(.cursor))
+        #expect(!NativeEngineDriverFactory.supports(.geminiCli))
+        #expect(!NativeEngineDriverFactory.supports(.dsh))
+        #expect(!NativeEngineDriverFactory.supports(.opencode))
+    }
+
+    @Test("Cursor builds an ACP driver carrying the matrix executable")
+    func cursorBuildsAnAcpDriver() throws {
+        // `BF-2709` made cursor the seventh natively driven engine:  the same
+        // generic `AcpProcessRunner` the other CLI ACP engines ride, with the
+        // matrix row's own `cursor-agent` executable and base arguments.
+        #expect(NativeEngineDriverFactory.supports(.cursor))
+        let driver = try NativeEngineDriverFactory.makeDriver(for: .cursor, launcher: NeverLauncher())
+        #expect(driver.engineId == "cursor")
+        let spec = AcpProcessRunner.buildSpawnSpec(
+            harnessKind: .cursor,
+            input: TurnInput(threadId: "t", botId: "b", prompt: "p", workingDirectory: "/tmp/cursor")
+        )
+        #expect(spec.executable == EngineMatrixRegistry.descriptor(for: .cursor).executable)
+        #expect(spec.arguments == EngineMatrixRegistry.descriptor(for: .cursor).baseArguments)
     }
 
     @Test("An empty executable override is refused")

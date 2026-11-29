@@ -5,12 +5,14 @@ public enum AcpHarnessKind: String, Equatable, Sendable, Codable, CaseIterable {
     case grok = "grok"
     case mcode = "mcode"
     case muse = "muse"
+    case cursor = "cursor"
 
     public var defaultExecutable: String {
         switch self {
         case .grok: return "grok"
         case .mcode: return "mcode"
         case .muse: return "muse-code-acp"
+        case .cursor: return "cursor-agent"
         }
     }
 
@@ -32,6 +34,13 @@ public enum AcpHarnessKind: String, Equatable, Sendable, Codable, CaseIterable {
             return ["acp"]
         case .muse:
             return []
+        case .cursor:
+            // The matrix row's own base arguments (`EngineMatrixRegistry`
+            // `.cursor`, `cursor-agent acp`).  A requested model rides the
+            // session's advertised config options through the generic
+            // `session/set_config_option` path, never argv, because the row
+            // names no argv model flag.
+            return ["acp"]
         }
     }
 }
@@ -141,7 +150,9 @@ public enum GrokAcpAuthMethod {
 }
 
 /// Pure-Swift JSON-RPC 2.0 ACP runner supporting Grok Build (`grok agent stdio`),
-/// MiniMax Code (`mcode acp`), and Muse (`muse-code-acp`).
+/// MiniMax Code (`mcode acp`), Muse (`muse-code-acp`), and Cursor Agent
+/// (`cursor-agent acp`, the vanilla ACP path with no kind-specific branches:
+/// model selection rides the session's advertised config options).
 /// Enforces the double replay gate on `session/load`, round-trip config verification on
 /// `session/set_config_option`, and fail-closed permission handling on `session/request_permission`.
 public actor AcpProcessRunner: EngineQuietActivityReporting {

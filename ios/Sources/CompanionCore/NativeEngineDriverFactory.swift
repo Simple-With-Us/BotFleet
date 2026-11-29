@@ -2,7 +2,7 @@ import Foundation
 
 /// Errors from building a native engine driver out of the 13-engine matrix (`BF-2689`).
 public enum NativeEngineDriverFactoryError: LocalizedError, Equatable, Sendable {
-    /// The engine has no native Swift driver yet (HTTPS API engines and ACP engines other than grok, mcode and muse).
+    /// The engine has no native Swift driver yet (HTTPS API engines and ACP engines other than grok, mcode, muse and cursor).
     case noNativeDriver(engineId: String)
     /// The matrix row names no executable to launch.
     case missingExecutable(engineId: String)
@@ -29,7 +29,7 @@ public enum NativeEngineDriverFactoryError: LocalizedError, Equatable, Sendable 
 public enum NativeEngineDriverFactory {
     /// Engines that have a native driver today.
     public static let supportedEngines: [EngineMatrixID] = [
-        .antigravity, .claude, .codex, .grokAcp, .mcode, .muse,
+        .antigravity, .claude, .codex, .grokAcp, .mcode, .muse, .cursor,
     ]
 
     public static func supports(_ id: EngineMatrixID) -> Bool {
@@ -64,6 +64,12 @@ public enum NativeEngineDriverFactory {
             return AcpProcessRunner(harnessKind: .mcode, engineId: id.rawValue, executable: executable, launcher: launcher)
         case .muse:
             return AcpProcessRunner(harnessKind: .muse, engineId: id.rawValue, executable: executable, launcher: launcher)
+        case .cursor:
+            // Cursor Agent rides the runner's vanilla ACP path: auth is CLI-
+            // managed login (`cursor-agent` owns the credential), and model
+            // selection rides the session's advertised config options, so no
+            // kind-specific branch is needed.
+            return AcpProcessRunner(harnessKind: .cursor, engineId: id.rawValue, executable: executable, launcher: launcher)
         default:
             throw NativeEngineDriverFactoryError.noNativeDriver(engineId: id.rawValue)
         }
