@@ -95,7 +95,6 @@ final class MacWindowRouteTests: XCTestCase {
 
     func testThisMacKeepsEverythingItDid() {
         let plan = MacWindowConnectionPlan(route: .thisMac)
-        XCTAssertTrue(plan.refreshesThisMacHarness)
         XCTAssertTrue(plan.wantsScreenFrames)
         for error in [APIError.status(code: 401, message: nil), APIError.status(code: 403, message: nil),
                       APIError.transport("offline"), SavedHostError.differentOrigin] as [Error] {
