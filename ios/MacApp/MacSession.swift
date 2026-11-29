@@ -1301,7 +1301,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     },
                     refreshLifecycleSettings: { [weak self] in
                         guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
-                        guard plan.refreshesThisMacHarness else { return }
+                        // These reads address the harness on This Mac whatever
+                        // host is shown, so they run on every route (BF-2721).
                         await self.refreshLifecycleSettings()
                         // The policy read is a couple of file stats and
                         // rides here;  the status read can take the harness
