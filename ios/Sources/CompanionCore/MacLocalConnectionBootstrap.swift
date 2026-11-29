@@ -18,6 +18,9 @@ public enum MacLocalConnectionBootstrap {
         guard isCurrent(), !Task.isCancelled,
               let local = hosts?.first(where: \.isLocal),
               (try? local.companionConnection()) != nil else { return }
+        let preferred = prefer?(hosts ?? []).flatMap { record in
+            (try? record.companionConnection()) != nil ? record : nil
+        }
         // No suspension between eligibility and connecting: a disconnect wins.
         connect(local)
     }
