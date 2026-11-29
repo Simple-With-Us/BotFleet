@@ -262,6 +262,7 @@ test("every companion route the Phone tab needs is on the bridge", () => {
     ["GET", "/api/threads/t-1/messages", false],
     ["POST", "/api/threads/t-1/respond", false],
     ["POST", "/api/bots/b-1/interrupt", false],
+    ["POST", "/api/bots/b-1/threads/t-1/messages", false],
     ["GET", "/api/events", false],
   ]) {
     const decision = bridgeRouteDecision(method, url);
