@@ -18,8 +18,8 @@ The native app keeps no log folder:  it writes to the system log, which Console
 Run on a Mac with the repository's Swift toolchain:
 
 ```sh
-# Where the Help item leads.
-swift test --package-path ios --filter 'MacMenuDestinationsTests'
+# Where the Help item leads, and which conversation New Thread opened.
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests'
 
 # The window builds with the menus.
 cd ios && xcodegen generate
