@@ -69,11 +69,6 @@ public struct MacWindowConnectionPlan: Equatable, Sendable {
     public let route: MacWindowRoute
     public init(route: MacWindowRoute) { self.route = route }
 
-    /// Whether to read the lifecycle settings, startup policy and control
-    /// status once the roster has hydrated.  Only the harness on This Mac
-    /// answers those routes.
-    public var refreshesThisMacHarness: Bool { route == .thisMac }
-
     /// Whether the event stream is asked for screen frames.  Screen frames
     /// are This Mac's screen; a server has none to send.
     public var wantsScreenFrames: Bool { route == .thisMac }
