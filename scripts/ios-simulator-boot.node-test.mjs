@@ -108,10 +108,12 @@ test("a device that stays down after a successful boot command is booted again",
 test("a device that never reports Booted fails with its state and the deadline", () => {
   const r = runBoot({ failures: 0, bootsBeforeBooted: 999, timeout: "3", poll: "1" });
   assert.notEqual(r.status, 0);
-  assert.match(r.stderr, /not Booted after 3s \(state: Shutdown; boot attempts: 3; last boot error: none\)/);
+  // The attempt count depends on where the deadline falls between two
+  // whole-second timestamps, so the assertion takes either count.
+  assert.match(r.stderr, /not Booted after 3s \(state: Shutdown; boot attempts: [23]; last boot error: none\)/);
 });
 
 test("the screenshot step boots through the helper and no longer swallows the boot error", () => {
-  assert.match(SCREENSHOT, /bash "\$ROOT\/scripts\/ios-simulator-boot\.sh" "\$UDID" 360/);
+  assert.match(SCREENSHOT, /bash "\$ROOT\/scripts\/ios-simulator-boot\.sh" "\$UDID" 480/);
   assert.doesNotMatch(SCREENSHOT, /simctl boot "\$UDID" 2>\/dev\/null/);
 });
