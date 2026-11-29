@@ -3358,6 +3358,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             current.selectedId === action.botId && current.viewedThreadId
               ? current.viewedThreadId
               : null;
+          // Both send routes answer with the same shapes:  a queued message
+          // comes back with its queue id, and anything else is an accepted
+          // post whose frames arrive on the stream.
+          const acceptPost = (body: unknown) => {
+            const parsed = MessagePostResponseSchema.safeParse(body);
+            if (!parsed.success) {
+              throw new Error("Invalid message post response.");
+            }
+            if ("queued" in parsed.data && parsed.data.queued) {
+              rawDispatch({
+                type: "pendingQueued",
+                threadId: parsed.data.threadId,
+                queueId: parsed.data.queueId,
+                text: action.text,
+                rawText: action.rawText,
+                reply: action.reply,
+                attachments: action.attachments ?? [],
+                at: sentAt,
+              });
+            }
+          };
+          const failPost = (error: unknown) => {
+            showError(error);
+            action.onError?.(error instanceof Error ? error.message : String(error));
+          };
           // `threadId` is sent only after this client has just switched the
           // server task, when the id is known to be current. On the ordinary
           // path the snapshot in `liveBot.threadId` can already be stale — a
