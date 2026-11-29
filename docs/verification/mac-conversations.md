@@ -36,3 +36,5 @@ The tests use the paged fleet fixture and decode their own records.   They open
 3. Choose it.   The transcript shows that conversation, the bar names it, and the composer is gone.  If the page could not be read, the bar says so and offers Try Again.
 4. The first conversation keeps streaming.   Return with Back to Active Conversation or the Main Thread row; the bot is still working there.
 5. Once the bot is idle, choose the other conversation again and use Switch to This Conversation.   It becomes the active one and the composer is back.
+6. With the other conversation on screen, use Fleet › Stop Active Turn.  The turn in the bot's active conversation stops, on a harness and on This Mac without one.
+7. Delete the other conversation from the phone or the web while it is on screen.  At the next roster refresh the window returns to the active conversation.
