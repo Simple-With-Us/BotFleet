@@ -49,6 +49,14 @@ public enum MacThreadList {
         threadId == bot.threadId || (bot.tasks ?? []).contains { $0.threadId == threadId }
     }
 
+    /// The conversation a bot gained between two snapshots of it, in the
+    /// order the newer one lists them; nil when it gained none.  What the
+    /// window shows after File › New Thread… opens one.
+    public static func addedThread(before old: Bot, after new: Bot) -> BotTask? {
+        let known = Set((old.tasks ?? []).map(\.threadId) + [old.threadId])
+        return new.tasks?.first { !known.contains($0.threadId) }
+    }
+
     /// Whether the window must ask the store for the page of the
     /// conversation on screen.  A pin under this bot whose page is held, or
     /// is being read, needs nothing; any other state does, which is what
