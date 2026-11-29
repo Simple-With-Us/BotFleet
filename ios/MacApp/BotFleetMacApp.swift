@@ -154,7 +154,10 @@ struct BotFleetMacApp: App {
                 Button("Shut Down Server & Local VM") {
                     Task { await session.shutDownServerAndLocalVM() }
                 }
-                .disabled(session.isShuttingDownServer)
+                .disabled(session.isShuttingDownServer || session.shownHost.isServer)
+                .help(session.shownHost.isServer
+                      ? "The server controls answer only to the harness on this Mac."
+                      : "Shut down the BotFleet Server and Local VM on this Mac.")
 
                 Button("Start Shared VM") {
                     Task { await session.startSharedVM() }
