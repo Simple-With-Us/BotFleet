@@ -33,8 +33,12 @@ File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name,
 Run on a Mac with the repository's Swift toolchain:
 
 ```sh
-# Where the Help item leads, and which conversation New Thread opened.
-swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests'
+# Where the Help item leads, which conversation New Thread opened, the export
+# file names and indentation, and the room form's rules.
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests'
+
+# The phone cannot reach either export route, and only a Mac-only file builds them.
+pnpm vitest run companion/test/ios-client-parity.test.ts
 
 # The window builds with the menus.
 cd ios && xcodegen generate
