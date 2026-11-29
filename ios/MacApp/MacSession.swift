@@ -1279,7 +1279,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         syncSystemSurfaces(force: true)
     }
 
-    private func runConnectionLoop(client: CompanionClient, endpoint: String, generation: UUID) async {
+    /// `route` is the host being shown; `MacWindowConnectionPlan` says what
+    /// that changes (BF-2721).
+    private func runConnectionLoop(client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac) async {
+        let plan = MacWindowConnectionPlan(route: route)
         while !Task.isCancelled && connectionGeneration == generation {
             do {
                 // The roster snapshot and the lifecycle settings are fetched once
