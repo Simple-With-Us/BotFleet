@@ -132,6 +132,24 @@ struct BotFleetMacApp: App {
                 }
                 .keyboardShortcut("t", modifiers: [.command])
                 .disabled(!session.canCreateThreadOnActiveBot)
+                Button("New Room…") {
+                    session.isPresentingNewRoom = true
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!session.canCreateRoom)
+                .help(session.canCreateRoom
+                    ? "Make a room from the bots on the host in the window."
+                    : "Rooms are made by the BotFleet Server, which is not answering.")
+                Divider()
+                Button("Export Bots…") {
+                    Task { await session.exportBots() }
+                }
+                .disabled(!session.canExportFiles)
+                Button("Export All Conversations…") {
+                    Task { await session.exportAllConversations() }
+                }
+                .disabled(!session.canExportFiles)
+                Divider()
                 Button("Open Data Folder") {
                     session.openDataFolder()
                 }
