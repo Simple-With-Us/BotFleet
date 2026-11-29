@@ -98,7 +98,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public private(set) var isCreatingBot: Bool = false
     /// The last fleet-action failure in the owner's words, shown in the
     /// sidebar.  Nil after any successful fleet action.
-    @Published public var fleetActionErrorMessage: String?
+    @Published public var fleetActionErrorMessage: String? {
+        didSet {
+            // Another action ran, so what the last export said is history.
+            if fleetActionNotice != nil { fleetActionNotice = nil }
+        }
+    }
     @Published public private(set) var host: String = "127.0.0.1"
     @Published public private(set) var port: Int = 8799
     public let servers: ServersCoordinator
