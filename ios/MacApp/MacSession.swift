@@ -1568,10 +1568,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// cancels the engine turn under it, and the window clears its own live
     /// bubble because no more frames will come to clear it.
     private func stopNativeTurn() {
-        // The turn that can be stopped is the bot's active one, also while
-        // the window reads another of its conversations.
-        let threadId = isViewingOtherThread ? activeBot?.threadId : activeThreadId
-        guard let threadId, let turn = nativeTurns.removeValue(forKey: threadId) else { return }
+        guard let threadId = interruptTargetThreadId,
+              let turn = nativeTurns.removeValue(forKey: threadId) else { return }
         turn.task.cancel()
         state.clearStream(threadId)
         syncSystemSurfaces()
@@ -1579,9 +1577,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @discardableResult
     public func sendMessage(_ text: String) async -> Bool {
-        // Another conversation is read-only until it is made active: the
-        // message route answers only the active one.
-        guard !isViewingOtherThread else { return false }
+        // While another conversation is on screen, the send follows that
+        // conversation's route (BF-2727): queued on it, or made active first.
+        if let route = viewedThreadSendRoute {
+            switch route {
+            case .readOnly:
+                return false
+            case .switchThenSend:
+                guard await switchToViewedThread() else { return false }
+            case .perContext:
+                return await sendToViewedThread(text)
+            }
+        }
         if let nativeChat { return await sendNative(text, chat: nativeChat) }
         guard let client = client, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         guard let threadId = activeThreadId else { return false }
@@ -1730,6 +1737,20 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         syncViewedThreadPin()
     }
 
+    /// The conversation Stop interrupts: the one on screen while a turn
+    /// runs there (a send into a conversation the harness found idle starts
+    /// its turn in that conversation), and otherwise the bot's active
+    /// conversation while another one is being read.
+    private var interruptTargetThreadId: String? {
+        let onScreen = activeThreadId
+        return MacThreadList.stopTarget(
+            onScreen: onScreen,
+            screenIsStreaming: onScreen.map { state.streaming[$0] != nil } ?? false,
+            otherThreadShown: isViewingOtherThread,
+            activeThread: activeBot?.threadId
+        )
+    }
+
     /// True when the conversation on screen has no page and no read in
     /// flight: its first page failed.  Choosing the conversation again
     /// retries the read.
@@ -1738,6 +1759,63 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return state.loadedThread[viewedId] != true
             && state.loadingThread[viewedId] != true
             && (state.messages[viewedId] ?? []).isEmpty
+    }
+
+    /// Where a composer send goes while another conversation is on screen
+    /// (BF-2727); nil when the bot's active conversation is the one shown.
+    /// On the native engine the window can read other conversations but
+    /// not send into them.
+    public var viewedThreadSendRoute: MacThreadList.SendRoute? {
+        guard isViewingOtherThread else { return nil }
+        return MacThreadList.sendRoute(hasHarness: nativeChat == nil, busy: activeBot?.busy == true)
+    }
+
+    /// Sends into the conversation on screen through the per-context route.
+    /// While the bot works the harness queues the message there, and the
+    /// window holds it as a queued line until it runs; an idle bot starts
+    /// the turn in that conversation.  A refusal is reported in
+    /// `fleetActionErrorMessage`.
+    private func sendToViewedThread(_ text: String) async -> Bool {
+        guard let bot = activeBot, let task = viewedThread, let client,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        isSending = true
+        defer { isSending = false }
+        do {
+            let result = try await client.send(
+                text: text,
+                toBot: bot.id,
+                otherThread: task.threadId,
+                idempotencyKey: UUID().uuidString
+            )
+            if result.queued == true, let queueId = result.queueId {
+                state.rememberPendingQueued(threadId: task.threadId, queueId: queueId, text: text)
+            }
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// The messages queued on the conversation on screen, waiting for the
+    /// bot's turn to end.
+    public var viewedThreadQueuedSends: [QueuedSend] {
+        guard let viewedId = viewedThread?.threadId else { return [] }
+        return state.pendingQueued[viewedId] ?? []
+    }
+
+    /// Takes a queued message back from the conversation on screen.
+    @discardableResult
+    public func cancelQueuedInViewedThread(_ queueId: String) async -> Bool {
+        guard let bot = activeBot, let task = viewedThread, let client else { return false }
+        do {
+            try await client.cancelQueued(botId: bot.id, queueId: queueId)
+            state.cancelPendingQueued(threadId: task.threadId, queueId: queueId)
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
     }
 
     /// Reads a conversation's first page from whichever host the window is
@@ -1807,10 +1885,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return
         }
         guard let client = client else { return }
-        // The turn that can be stopped is the bot's active one, also while
-        // the window reads another of its conversations.
-        let threadId = isViewingOtherThread ? activeBot?.threadId : activeThreadId
-        guard let threadId else { return }
+        guard let threadId = interruptTargetThreadId else { return }
         do {
             if let bot = activeBot {
                 try await client.interrupt(botId: bot.id, threadId: threadId)

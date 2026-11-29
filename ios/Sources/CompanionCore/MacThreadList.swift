@@ -64,4 +64,38 @@ public enum MacThreadList {
     public static func pageNeedsReading(pinnedHere: Bool, loaded: Bool, inFlight: Bool) -> Bool {
         !(pinnedHere && (loaded || inFlight))
     }
+
+    /// Where a composer send goes while one of a bot's other conversations
+    /// is on screen, which is the rule the web store applies too.
+    public enum SendRoute: Equatable, Sendable {
+        /// The harness queues the message on the conversation on screen, and
+        /// the bot's active conversation keeps its turn.
+        case perContext
+        /// The conversation on screen becomes the bot's active one first,
+        /// then the message goes as an ordinary send.
+        case switchThenSend
+        /// Nothing can be sent from here: the native engine answers only
+        /// the bot's active conversation.
+        case readOnly
+    }
+
+    public static func sendRoute(hasHarness: Bool, busy: Bool) -> SendRoute {
+        guard hasHarness else { return .readOnly }
+        return busy ? .perContext : .switchThenSend
+    }
+
+    /// The conversation Stop interrupts.  It is the one on screen while a
+    /// turn runs there, since a message sent into a conversation the harness
+    /// found idle starts its turn in that conversation; and otherwise the
+    /// bot's active conversation while another one is being read, or the one
+    /// on screen.
+    public static func stopTarget(
+        onScreen: String?,
+        screenIsStreaming: Bool,
+        otherThreadShown: Bool,
+        activeThread: String?
+    ) -> String? {
+        if let onScreen, screenIsStreaming { return onScreen }
+        return otherThreadShown ? activeThread : onScreen
+    }
 }

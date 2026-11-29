@@ -433,10 +433,10 @@ struct MacThreadListView: View {
 }
 
 /// The bar over the transcript while the window reads one of a bot's other
-/// conversations (BF-2727).  It names what is on screen and the ways on: a
-/// retry when the conversation's page could not be read, back to the active
-/// conversation, or, where a harness can move it and the bot is idle, making
-/// this one active.
+/// conversations (BF-2727).  It names what is on screen, says what a send
+/// from here does, and offers the ways on: a retry when the conversation's
+/// page could not be read, back to the active conversation, or, where a
+/// harness can move it and the bot is idle, making this one active.
 struct MacViewingThreadBanner: View {
     @EnvironmentObject private var session: MacSession
     let task: BotTask
@@ -447,10 +447,16 @@ struct MacViewingThreadBanner: View {
         if session.viewedThreadPageIsMissing {
             return "This conversation could not be loaded."
         }
-        if bot?.busy == true {
-            return "\(bot?.name ?? "The bot") is working in its active conversation, so this one is read-only here."
+        switch session.viewedThreadSendRoute {
+        case .readOnly:
+            return bot?.busy == true
+                ? "\(bot?.name ?? "The bot") is working in its active conversation, and this one is read-only here."
+                : "This is not the active conversation, so it is read-only here."
+        case .perContext:
+            return "\(bot?.name ?? "The bot") is working in its active conversation, so a message sent here waits in this one."
+        case .switchThenSend, .none:
+            return "This is not the active conversation; a message sent here makes it the active one."
         }
-        return "This is not the active conversation, so it is read-only here."
     }
 
     private var switchHelp: String {
@@ -550,9 +556,39 @@ struct MacDetailChatView: View {
                 Divider()
 
                 if let task = session.viewedThread {
-                    // Another conversation is read-only until it is made
-                    // active (BF-2727): the composer stays on the active one.
+                    // Another conversation has its own send route (BF-2727):
+                    // a harness queues a message here while the bot works, and
+                    // the native engine keeps the conversation read-only.
                     MacViewingThreadBanner(task: task)
+                    if session.viewedThreadQueuedSends.isEmpty == false {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(session.viewedThreadQueuedSends, id: \.queueId) { entry in
+                                HStack(spacing: 8) {
+                                    Image(systemName: "clock")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                    Text(entry.text)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Button("Take Back") {
+                                        Task { await session.cancelQueuedInViewedThread(entry.queueId) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.caption)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 4)
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel("Waiting in this conversation: \(entry.text)")
+                            }
+                        }
+                    }
+                    if session.viewedThreadSendRoute != .readOnly {
+                        MacComposerBar(inputText: $inputText)
+                    }
                 } else {
                     if let bot = session.activeBot, session.activeRoom == nil {
                         MacContextMeterStrip(bot: bot, threadId: bot.threadId)

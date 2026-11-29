@@ -159,4 +159,19 @@ final class MacThreadListTests: XCTestCase {
         XCTAssertTrue(MacThreadList.pageNeedsReading(pinnedHere: false, loaded: true, inFlight: false), "a pin under another bot does not count")
         XCTAssertTrue(MacThreadList.pageNeedsReading(pinnedHere: false, loaded: false, inFlight: false))
     }
+
+    // MARK: - Where a send goes from another conversation
+
+    func testAWorkingBotQueuesTheMessageInTheConversationOnScreen() {
+        XCTAssertEqual(MacThreadList.sendRoute(hasHarness: true, busy: true), .perContext)
+    }
+
+    func testAnIdleBotMakesTheConversationActiveFirst() {
+        XCTAssertEqual(MacThreadList.sendRoute(hasHarness: true, busy: false), .switchThenSend)
+    }
+
+    func testTheNativeEngineKeepsAnotherConversationReadOnly() {
+        XCTAssertEqual(MacThreadList.sendRoute(hasHarness: false, busy: true), .readOnly)
+        XCTAssertEqual(MacThreadList.sendRoute(hasHarness: false, busy: false), .readOnly)
+    }
 }
