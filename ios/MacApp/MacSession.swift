@@ -1334,6 +1334,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 }
             } catch {
                 if Task.isCancelled || connectionGeneration != generation { break }
+                if let terminal = plan.terminalFailure(after: error) {
+                    // Asking again changes nothing for this failure, so the
+                    // window says what happened and stops.
+                    servers.connectedRecordID = nil
+                    status = .failed(terminal)
+                    syncSystemSurfaces(force: true)
+                    break
+                }
                 reconnectAttempt += 1
                 let baseBackoff = min(Double(reconnectAttempt) * 1.5, 10.0)
                 let jitter = Double.random(in: -0.2...0.2) * baseBackoff
