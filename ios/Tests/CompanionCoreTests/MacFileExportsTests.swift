@@ -90,6 +90,13 @@ final class MacFileExportsTests: XCTestCase {
         XCTAssertThrowsError(try MacFileExports.Conversations(answer: Data("not json".utf8)))
     }
 
+    func testTheSavePanelIsASheetOnlyWhileTheWindowIsOnScreen() {
+        XCTAssertTrue(MacFileExports.presentsAsSheet(windowPresent: true, windowVisible: true, windowMiniaturized: false))
+        XCTAssertFalse(MacFileExports.presentsAsSheet(windowPresent: false, windowVisible: false, windowMiniaturized: false))
+        XCTAssertFalse(MacFileExports.presentsAsSheet(windowPresent: true, windowVisible: false, windowMiniaturized: false))
+        XCTAssertFalse(MacFileExports.presentsAsSheet(windowPresent: true, windowVisible: true, windowMiniaturized: true))
+    }
+
     func testTheNoticeCountsInWords() {
         XCTAssertEqual(MacFileExports.savedNotice(botCount: 1), "1 bot exported.")
         XCTAssertEqual(MacFileExports.savedNotice(botCount: 12), "12 bots exported.")
