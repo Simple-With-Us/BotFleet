@@ -109,8 +109,9 @@ PRODUCTION_HEARTBEAT_WORKFLOWS = frozenset({"Vercel production catch-up"})
 DEFAULT_CHECKIN_MARGIN_MINUTES = 15
 CRON_CHECKIN_MARGIN_OVERRIDES = {
     "Vercel production catch-up": 75,
-    # ci.yml's longest job is macOS 35m; preserve its 20m queueing/reporter buffer.
-    "CI": 55,
+    # ci.yml's longest job is the macOS check at 45m; preserve its 20m
+    # queueing/reporter buffer.
+    "CI": 65,
     # ios-ship.yml's job sets `timeout-minutes: 90`; +15 for queueing and
     # this reporter's own dispatch/run time.
     "iOS TestFlight ship (GitHub-hosted macOS)": 105,
