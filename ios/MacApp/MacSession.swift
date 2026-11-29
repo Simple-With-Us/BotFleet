@@ -879,6 +879,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             let opened = MacThreadList.addedThread(before: bot, after: updated)
             selectedThreadId = opened?.threadId ?? updated.threadId
             syncViewedThreadPin()
+            fleetActionErrorMessage = nil
             return true
         } catch {
             fleetActionErrorMessage = error.localizedDescription
