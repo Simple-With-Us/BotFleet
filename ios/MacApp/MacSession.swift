@@ -1065,6 +1065,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     return self.servers.isLoaded ? self.servers.hosts : nil
                 },
                 isCurrent: { self.connectionGeneration == generation && !self.didDeliberatelyStopServer },
+                prefer: { MacWindowRoute.launchRecord(hosts: $0, placement: self.servers.placement) },
                 connect: { self.connect(host: $0) }
             )
         }
