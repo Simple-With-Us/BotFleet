@@ -850,7 +850,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// bot to its main conversation, and a harness refuses a new one while
     /// the bot works.
     public var canCreateThreadOnActiveBot: Bool {
-        activeBot != nil && activeRoom == nil && nativeChat == nil && client != nil && activeBot?.busy != true
+        activeBot != nil && activeRoom == nil && nativeChat == nil && client != nil
+            && activeBot?.busy != true && !isCreatingThread
     }
 
     /// Opens a new conversation on the active bot and shows it.  A harness
