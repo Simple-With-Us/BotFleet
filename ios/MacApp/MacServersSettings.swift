@@ -60,6 +60,16 @@ struct MacServersSettings: View {
                                         .help(coordinator.removalReason(host) ?? "Forget the address and token")
                                 }
                             }
+                            // The window shows one host at a time (BF-2721).  A
+                            // server connects with the token saved when it was
+                            // tested, so one never tested cannot be shown yet.
+                            HStack {
+                                let isShown = shown.shows(host)
+                                let untested = !host.isLocal && host.hostId == nil
+                                Button(isShown ? "Shown In The Window" : "Show In The Window") { onShow(host) }
+                                    .disabled(isShown || untested)
+                                    .help(showHelp(host, untested: untested))
+                            }
                             if !host.isLocal, let reason = coordinator.removalReason(host) {
                                 Text(reason).font(.caption).foregroundStyle(.secondary)
                             }
