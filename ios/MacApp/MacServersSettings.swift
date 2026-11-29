@@ -15,6 +15,8 @@ private enum ServerEditor: Identifiable {
 
 struct MacServersSettings: View {
     @ObservedObject var coordinator: ServersCoordinator
+    /// The host the chat window shows right now (BF-2721).
+    let shown: MacWindowRoute
     let onLocalSaved: (HostRecord) -> Void
     @State private var editor: ServerEditor?
     @State private var removing: HostRecord?
