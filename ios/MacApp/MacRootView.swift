@@ -444,6 +444,9 @@ struct MacViewingThreadBanner: View {
     private var bot: Bot? { session.activeBot }
 
     private var note: String {
+        if session.viewedThreadPageIsMissing {
+            return "This conversation could not be loaded."
+        }
         if bot?.busy == true {
             return "\(bot?.name ?? "The bot") is working in its active conversation, so this one is read-only here."
         }
