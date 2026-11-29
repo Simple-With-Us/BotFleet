@@ -129,6 +129,14 @@ public enum MacFileExports {
         return out
     }
 
+    /// Whether a save panel should be a sheet on the main window.  A sheet
+    /// needs the window on screen:  with the window closed, or in the Dock,
+    /// the panel has to stand alone, or it would wait unseen for as long as
+    /// the export is open.
+    public static func presentsAsSheet(windowPresent: Bool, windowVisible: Bool, windowMiniaturized: Bool) -> Bool {
+        windowPresent && windowVisible && !windowMiniaturized
+    }
+
     /// What the sidebar says after a playbook was saved.
     public static func savedNotice(botCount: Int) -> String {
         "\(botCount) \(botCount == 1 ? "bot" : "bots") exported."
