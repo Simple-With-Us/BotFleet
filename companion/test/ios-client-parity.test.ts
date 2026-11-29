@@ -13,7 +13,7 @@
 // field a profile save can carry is either on the list or deliberately not
 // sent.  It cannot check a field's VALUE (the harness decides those, see
 // proxy.test.ts) or a screen's wording.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
