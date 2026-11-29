@@ -835,8 +835,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public func openDataFolder() {
         #if os(macOS)
         let folder = policyStore.dataDir
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(folder)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard NSWorkspace.shared.open(folder) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "Finder did not open the folder.",
+                ])
+            }
+            fleetActionErrorMessage = nil
+        } catch {
+            // A folder that cannot be made or opened is said in the place
+            // the sidebar shows fleet actions, not left as a row that did nothing.
+            fleetActionErrorMessage = "The data folder could not be opened: \(error.localizedDescription)"
+        }
         #endif
     }
 
