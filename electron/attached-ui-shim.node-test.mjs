@@ -495,10 +495,10 @@ test("remoteForwardedHeaders sets the remote Host and drops the browser's header
         "x-requested-with": "botfleet",
       },
     },
-    "https://jay-server.boa-roygbiv.ts.net:8799",
+    "https://fleet-server.tail0000.ts.net:8799",
   );
 
-  assert.equal(headers.host, "jay-server.boa-roygbiv.ts.net:8799");
+  assert.equal(headers.host, "fleet-server.tail0000.ts.net:8799");
   assert.equal(headers.origin, undefined);
   assert.equal(headers.referer, undefined);
   assert.equal(headers["sec-fetch-mode"], undefined);
@@ -525,7 +525,7 @@ test("remoteForwardedHeaders keeps connection and upgrade on a websocket upgrade
         "keep-alive": "timeout=5",
       },
     },
-    "https://jay-server.boa-roygbiv.ts.net:8799",
+    "https://fleet-server.tail0000.ts.net:8799",
   );
   assert.equal(headers.connection, "Upgrade");
   assert.equal(headers.upgrade, "websocket");
@@ -849,7 +849,7 @@ test("remoteForwardedHeaders replaces an incoming gate token header", () => {
         [GATE_TOKEN_HEADER]: "a-token-the-renderer-invented",
       },
     },
-    "https://jay-server.boa-roygbiv.ts.net:8799",
+    "https://fleet-server.tail0000.ts.net:8799",
     GATE_TOKEN,
   );
   assert.equal(headers[GATE_TOKEN_HEADER], GATE_TOKEN);
@@ -857,7 +857,7 @@ test("remoteForwardedHeaders replaces an incoming gate token header", () => {
   // Without a configured token, the renderer's header is dropped entirely.
   const dropped = remoteForwardedHeaders(
     { headers: { host: "127.0.0.1:18799", [GATE_TOKEN_HEADER]: "invented" } },
-    "https://jay-server.boa-roygbiv.ts.net:8799",
+    "https://fleet-server.tail0000.ts.net:8799",
   );
   assert.equal(dropped[GATE_TOKEN_HEADER], undefined);
 });

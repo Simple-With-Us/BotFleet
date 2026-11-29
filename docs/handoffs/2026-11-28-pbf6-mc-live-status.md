@@ -40,7 +40,7 @@ the live system and fix this file first.
 | BF-2719 gate-state temp roots | [#2256](https://github.com/Simple-With-Us/BotFleet/pull/2256) merged `db566196`; Linear Done; Zulip topic `BF-2719 Gate-state temp roots` closed out. |
 | P-BF-6 gap register | [#2257](https://github.com/Simple-With-Us/BotFleet/pull/2257) merged `cd31b54b`. |
 | Bitrig “cannot find in scope” errors | Root cause was the stale generated `ios/BotFleet.xcodeproj` (Oct 14) in the Bitrig checkout, not missing code. Fixed with `cd ios && xcodegen generate`, tracked plist restored (checkout clean), one stale Sentry PCM deleted under the Bitrig Builds DerivedData. `bitrig build` succeeds for `BotFleet` (iOS, 50 warnings) and `BotFleetMac` (macOS). `bitrig preview` built nothing: iOS preview paused, no macOS preview shown. |
-| BF server build/start | `jay@jay-server.boa-roygbiv.ts.net` runs `/mnt/fleet-extra/apps/runtime/botfleet-server/code` at `67ee1d7e` = `origin/main`; all three units active, harness `ready: true`, bridge on `127.0.0.1:8797`. Update recipe below. |
+| BF server build/start | `jay@<server host>` runs `$BF_CODE` at `67ee1d7e` = `origin/main`; all three units active, harness `ready: true`, bridge on `127.0.0.1:8797`. Update recipe below. |
 
 ## In Flight (Next Actions In Order)
 
@@ -69,8 +69,8 @@ the live system and fix this file first.
 ## Server Update Recipe (Exact, Reused Twice This Session)
 
 ```bash
-ssh jay@jay-server.boa-roygbiv.ts.net 'sudo BF_ROOT=/mnt/fleet-extra/apps/runtime/botfleet-server BF_CODE=/mnt/fleet-extra/apps/runtime/botfleet-server/code bash /mnt/fleet-extra/apps/runtime/botfleet-server/code/deploy/linux-server/update.sh'
-ssh jay@jay-server.boa-roygbiv.ts.net 'sudo systemctl restart botfleet-companion-bridge.service'
+ssh jay@<server host> 'sudo BF_ROOT=$BF_ROOT BF_CODE=$BF_CODE bash $BF_CODE/deploy/linux-server/update.sh'
+ssh jay@<server host> 'sudo systemctl restart botfleet-companion-bridge.service'
 # verify: git log -1 in .../code equals origin/main, three units active,
 # curl -s http://127.0.0.1:8799/health shows ready:true (allow ~30 s boot)
 ```

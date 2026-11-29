@@ -16,7 +16,7 @@ Three things this contract does not do.
 
 The codebase already has an ownership fence, and it is the wrong shape for this question.  [electron/harness-ownership.mjs](../electron/harness-ownership.mjs#L56) writes `harness-owner.json` into the data root under a file lock: `{ version, pid, port, nonce }`, and refuses a second harness on the **same** data root while the recorded pid is alive.  The liveness test is deliberately fail-closed, so an inaccessible or reused pid is treated as alive (`isAlive` returns true for anything but `ESRCH`).
 
-That fence is exactly right for one machine, and exactly no help across two.  The Mac's harness owns `~/.botfleet` and the server's harness owns `/mnt/fleet-extra/apps/botfleet-server/data`.  Each holds a valid, live ownership record, and neither can see the other's.  Both hosts run the same harness code (`server/index.ts`), against the same store schema, with the same bot ids.  The two writers are therefore not merely two processes; they are two processes writing **the same logical state** under **different paths**.
+That fence is exactly right for one machine, and exactly no help across two.  The Mac's harness owns `~/.botfleet` and the server's harness owns `@BF_ROOT@/data`.  Each holds a valid, live ownership record, and neither can see the other's.  Both hosts run the same harness code (`server/index.ts`), against the same store schema, with the same bot ids.  The two writers are therefore not merely two processes; they are two processes writing **the same logical state** under **different paths**.
 
 Whatever state both hosts can reach is state that can diverge, and today one routine can.
 
@@ -48,15 +48,15 @@ Taken from the live hosts on Mon, Nov 2, 2026.  The Mac is `Mac.Jays.Services`,
 |---|---|
 | Unit | `botfleet-server.service`, `enabled`, `Active: active (running)` since Nov 1, 15:22 |
 | Unit source | [deploy/linux-server/botfleet-server.service.in](../deploy/linux-server/botfleet-server.service.in) |
-| ExecStart | `/mnt/fleet-extra/apps/botfleet-server/node/bin/node --experimental-strip-types /mnt/fleet-extra/Code/BotFleet-server/server/index.ts` |
-| Runtime root | `BF_ROOT=/mnt/fleet-extra/apps/botfleet-server` |
-| State root | `OMB_DATA_DIR=/mnt/fleet-extra/apps/botfleet-server/data`, same file names as the Mac's |
+| ExecStart | `@BF_ROOT@/node/bin/node --experimental-strip-types @BF_CODE@/server/index.ts` |
+| Runtime root | `BF_ROOT=@BF_ROOT@` |
+| State root | `OMB_DATA_DIR=@BF_ROOT@/data`, same file names as the Mac's |
 | Listeners | `127.0.0.1:8799`, `127.0.0.1:8800`, `100.69.77.26:8799` (tailnet) and `[fd7a:…]:8799` |
 | Owner gate | `deploy/linux-server/owner-gate.mjs` in front of the harness on `127.0.0.1:8798`; a tailnet request carries `x-botfleet-gate-token` |
-| Environment | `EnvironmentFile=/mnt/fleet-extra/apps/botfleet-server/config/server.env`, which sets `INFISICAL_PROJECT_ID` and `INFISICAL_TOKEN` |
+| Environment | `EnvironmentFile=@BF_ROOT@/config/server.env`, which sets `INFISICAL_PROJECT_ID` and `INFISICAL_TOKEN` |
 | Infisical | **Configured and live.**  `GET /api/infisical/status` answers `{"infisical":{"configured":true,"enabled":true,"source":"env","projectId":"836aebe2-c8f7-4e09-978e-7e3e82500bce","hasToken":true,"vaultCount":44}}`, with no last error and the same `infisical` wrapper as the Mac's |
 | Zulip bridge | **Enabled.**  The server processed a live inbound message for `BF-Director` on Nov 2 at 22:10 UTC and carries a `data/zulip/` spool that the Mac does not have |
-| Sandbox | `ProtectSystem=strict`, `ReadWritePaths=/mnt/fleet-extra`, `PrivateTmp`, `ProtectControlGroups`, `KillMode=mixed`; the unit also has `AllowedCPUs` and `CPUWeight` drop-ins |
+| Sandbox | `ProtectSystem=strict`, `ReadWritePaths=@BF_VOLUME@`, `PrivateTmp`, `ProtectControlGroups`, `KillMode=mixed`; the unit also has `AllowedCPUs` and `CPUWeight` drop-ins |
 
 ### Where the two writers overlap
 

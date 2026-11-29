@@ -115,7 +115,7 @@ final class MacResourcesSettingsTests: XCTestCase {
         diskFreeBytes: Double? = nil,
         inodesTotal: Double? = 6_000_000,
         inodesFree: Double? = 5_000_000,
-        dataVolume: HostDataVolume? = HostDataVolume(device: "8:16", mountPoint: "/mnt/fleet-extra"),
+        dataVolume: HostDataVolume? = HostDataVolume(device: "8:16", mountPoint: "/data"),
         rootDiskFreeBytes: Double? = nil,
         storage: HostStorageState? = HostStorageState(online: true, dataDevice: "8:16", rootDevice: "8:1")
     ) -> HostCapacitySample {
@@ -349,7 +349,7 @@ final class MacResourcesSettingsTests: XCTestCase {
         let offlineReport = makeReport(sample: offlineSample)
         let offlineDisk = HostResourcesPresentation.resourceRows(for: offlineReport).first { $0.key == "disk" }!
         XCTAssertNotNil(offlineDisk.alert)
-        XCTAssertTrue(offlineDisk.alert!.contains("/mnt/fleet-extra is not mounted"))
+        XCTAssertTrue(offlineDisk.alert!.contains("/data is not mounted"))
         XCTAssertTrue(offlineDisk.alert!.contains("\u{00A0} "))
 
         let cpuRow = HostResourcesPresentation.resourceRows(for: makeReport()).first { $0.key == "cpu" }!
