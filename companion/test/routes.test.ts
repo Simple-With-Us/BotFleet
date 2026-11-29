@@ -116,6 +116,7 @@ describe("what the app may do", () => {
     ["GET", "/api/bots/bot_123/skills"],
     ["GET", "/api/bots/bot_123/skills/pdf-tools"],
     ["PATCH", "/api/bots/bot_123/skills/pdf-tools"],
+    ["POST", "/api/bots/bot_123/threads/thread_1/messages"],
   ];
 
   for (const [method, path] of calls) {
