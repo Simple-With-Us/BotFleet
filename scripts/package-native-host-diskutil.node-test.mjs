@@ -86,23 +86,24 @@ describe("disk-image tool choice (BF-2711)", () => {
       mkdirSync(mounted);
       try {
         exec(diskImageCreateCommand(true, "BF2711TEST", source, artifact));
-        let attachFailed = false;
+        let bodyError;
         try {
           exec(diskImageAttachCommand(true, mounted, artifact));
           assert.equal(readFileSync(join(mounted, "hello.txt"), "utf8"), "bf-2711-roundtrip\n");
         } catch (error) {
-          attachFailed = true;
-          throw error;
-        } finally {
-          // Eject even when attach failed after mounting, so no volume
-          // leaks into later runs; a detach error only counts when the
-          // attach itself succeeded.
-          try {
-            exec(diskImageDetachCommand(true, mounted));
-          } catch (detachError) {
-            if (!attachFailed) throw detachError;
-          }
+          bodyError = error;
         }
+        // Eject even when attach failed after mounting, so no volume
+        // leaks into later runs; a detach error only counts when the
+        // attach itself succeeded.
+        let detachError;
+        try {
+          exec(diskImageDetachCommand(true, mounted));
+        } catch (error) {
+          detachError = error;
+        }
+        if (bodyError) throw bodyError;
+        if (detachError) throw detachError;
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
