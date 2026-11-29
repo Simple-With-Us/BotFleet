@@ -828,12 +828,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     // MARK: - Where The Menu Bar Leads (BF-2729)
 
-    /// Where this app keeps its data on this Mac: what File › Open Data
-    /// Folder shows.
-    public var dataDirectory: URL {
-        policyStore.dataDir
-    }
-
     /// Opens the data folder in Finder, making it first if this Mac has
     /// written nothing yet.  The folder is opened itself rather than
     /// revealed in its parent: it is a hidden folder by default, and a
