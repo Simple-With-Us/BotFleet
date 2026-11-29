@@ -1492,7 +1492,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// cancels the engine turn under it, and the window clears its own live
     /// bubble because no more frames will come to clear it.
     private func stopNativeTurn() {
-        guard let threadId = activeThreadId, let turn = nativeTurns.removeValue(forKey: threadId) else { return }
+        // The turn that can be stopped is the bot's active one, also while
+        // the window reads another of its conversations.
+        let threadId = isViewingOtherThread ? activeBot?.threadId : activeThreadId
+        guard let threadId, let turn = nativeTurns.removeValue(forKey: threadId) else { return }
         turn.task.cancel()
         state.clearStream(threadId)
         syncSystemSurfaces()
