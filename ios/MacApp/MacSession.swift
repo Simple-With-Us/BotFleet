@@ -1612,12 +1612,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public func saveLifecycleSettings(_ settings: MacLifecycleSettings) async {
-        // Saving from a server's window would write This Mac's last-read
-        // values, or defaults, to the harness on This Mac; refuse instead.
-        guard shownHost == .thisMac else {
-            lifecycleErrorMessage = Self.controlClientUnavailableMessage
-            return
-        }
         let previous = lifecycleSettings
         let result = await makeLifecycleClient().saveLifecycleSettings(settings, restoring: previous)
         switch result {
