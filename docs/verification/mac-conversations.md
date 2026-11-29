@@ -33,6 +33,6 @@ The tests use the paged fleet fixture and decode their own records.   They open
 
 1. Give a bot a second conversation from the phone or the web, and start a turn in the first.
 2. Select the bot in the Mac window.   Its middle column lists the second conversation under Main Thread.
-3. Choose it.   The transcript shows that conversation, the bar names it, and the composer is gone.
+3. Choose it.   The transcript shows that conversation, the bar names it, and the composer is gone.  If the page could not be read, the bar says so and offers Try Again.
 4. The first conversation keeps streaming.   Return with Back to Active Conversation or the Main Thread row; the bot is still working there.
 5. Once the bot is idle, choose the other conversation again and use Switch to This Conversation.   It becomes the active one and the composer is back.
