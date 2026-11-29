@@ -41,4 +41,19 @@ public enum MacThreadList {
         guard let threadId, let bot, threadId != bot.threadId else { return false }
         return (bot.tasks ?? []).contains { $0.threadId == threadId }
     }
+
+    /// Whether the bot still lists `threadId`: its active conversation or
+    /// one of its others.  A conversation the roster no longer names is not
+    /// shown, whatever the window picked before.
+    public static func lists(_ threadId: String, of bot: Bot) -> Bool {
+        threadId == bot.threadId || (bot.tasks ?? []).contains { $0.threadId == threadId }
+    }
+
+    /// Whether the window must ask the store for the page of the
+    /// conversation on screen.  A pin under this bot whose page is held, or
+    /// is being read, needs nothing; any other state does, which is what
+    /// makes choosing a conversation again retry a read that failed.
+    public static func pageNeedsReading(pinnedHere: Bool, loaded: Bool, inFlight: Bool) -> Bool {
+        !(pinnedHere && (loaded || inFlight))
+    }
 }
