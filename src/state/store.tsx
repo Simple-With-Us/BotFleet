@@ -3419,25 +3419,19 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           if (route === "switch-then-send") {
             // `messages=0` skips the transcript. This path only checks the
             // active thread id; the bot frame carries the new messages.
-            void api(`/api/bots/${action.botId}/tasks/${pinnedThreadId}?messages=0`, { method: "POST" })
-              .then((body: unknown) => {
-                const parsed = TaskSwitchResponseSchema.safeParse(body);
-                if (
-                  !parsed.success
-                  || parsed.data.bot.id !== action.botId
-                  || parsed.data.bot.threadId !== pinnedThreadId
-                ) {
-                  throw new Error("Could not open the thread on screen before sending.");
-                }
-                rawDispatch({
-                  type: "taskSwitched",
-                  bot: { id: parsed.data.bot.id, threadId: parsed.data.bot.threadId },
-                });
-                postMessage(pinnedThreadId);
-              })
-              .catch((error) => {
-                showError(error);
-                action.onError?.(error instanceof Error ? error.message : String(error));
+            void (async () => {
+              const body = await api(`/api/bots/${action.botId}/tasks/${pinnedThreadId}?messages=0`, { method: "POST" });
+              const parsed = TaskSwitchResponseSchema.safeParse(body);
+              if (
+                !parsed.success
+                || parsed.data.bot.id !== action.botId
+                || parsed.data.bot.threadId !== pinnedThreadId
+              ) {
+                throw new Error("Could not open the thread on screen before sending.");
+              }
+              rawDispatch({
+                type: "taskSwitched",
+                bot: { id: parsed.data.bot.id, threadId: parsed.data.bot.threadId },
               });
             break;
           }
