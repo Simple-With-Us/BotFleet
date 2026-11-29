@@ -845,9 +845,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public private(set) var isCreatingThread = false
 
     /// Whether File › New Thread… can run now: a bot is selected rather
-    /// than a room, a harness answers, and the bot is idle.  The native
-    /// engine keeps each bot to its main conversation, and a harness refuses
-    /// a new one while the bot works.
+    /// than a room, a harness answers, the bot is idle, and no new
+    /// conversation is already on its way.  The native engine keeps each
+    /// bot to its main conversation, and a harness refuses a new one while
+    /// the bot works.
     public var canCreateThreadOnActiveBot: Bool {
         activeBot != nil && activeRoom == nil && nativeChat == nil && client != nil && activeBot?.busy != true
     }
