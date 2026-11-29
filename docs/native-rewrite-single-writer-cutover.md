@@ -1,5 +1,7 @@
 # Single-Writer Cutover And `app.botfleet.server` Retirement Runbook (BF-2514)
 
+Set `BF_TAILNET_URL` from the private deployment inventory in each server, Mac or client shell that runs a tailnet curl below.  Use the tailnet base URL with its port and omit the trailing slash.
+
 The ordered steps that move the BotFleet control plane to a single writer and then retire the Mac's always-on harness.  Read [the single-writer contract](native-rewrite-single-writer-contract.md) first; it states the rule this runbook executes.  Every step here names the command, the expected output and what a failure means.
 
 Nothing in this document has been executed.  As of Nov 2, 2026 the Mac's `app.botfleet.server` LaunchAgent is loaded and running and the server's `botfleet-server.service` is active, and both hosts run the same harness against their own store.
@@ -95,7 +97,7 @@ Those two files are the server's own record, on the server.  The comparison bel
 # its own header from the configuration on standard input.
 for kind in routines webhooks; do
   code="$(curl -s -o /tmp/srv-$kind.json -w '%{http_code}' -m 10 --config - \
-    "http://100.69.77.26:8799/api/$kind" <<EOF
+    "$BF_TAILNET_URL/api/$kind" <<EOF
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 )"
@@ -114,7 +116,7 @@ Expected on Nov 2, 2026: one routine id and nothing else.
 # tailnet behind the owner gate:  a comparison that reuses a list from an earlier
 # step can compare a stale file and look like a pass.
 code="$(curl -s -o /tmp/srv-routines.json -w '%{http_code}' -m 10 --config - \
-  "http://100.69.77.26:8799/api/routines" <<EOF
+  "$BF_TAILNET_URL/api/routines" <<EOF
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 )"
@@ -136,7 +138,7 @@ Expected: `Fleet RAG Nightly Ingest`.  That routine is enabled on both hosts wi
 
 ```bash
 # On the server, over the tailnet, behind the owner gate.
-curl -sf -m 10 --config - http://100.69.77.26:8799/health <<EOF | jq -c .
+curl -sf -m 10 --config - "$BF_TAILNET_URL/health" <<EOF | jq -c .
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 ```
@@ -196,7 +198,7 @@ curl -sf -m 5 http://127.0.0.1:8799/api/routines \
 # its own header from the configuration on standard input.
 for kind in routines webhooks; do
   code="$(curl -s -o /tmp/srv-$kind.json -w '%{http_code}' -m 10 --config - \
-    "http://100.69.77.26:8799/api/$kind" <<EOF
+    "$BF_TAILNET_URL/api/$kind" <<EOF
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 )"
@@ -229,7 +231,7 @@ Expected: `false`.
 
 ```bash
 # On the Mac, after the app has been pointed at the server.
-curl -sf -m 10 --config - http://100.69.77.26:8799/health <<EOF | jq -c .
+curl -sf -m 10 --config - "$BF_TAILNET_URL/health" <<EOF | jq -c .
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 ```
@@ -284,7 +286,7 @@ Run on the Mac.
 ```bash
 # 0. Confirm the gate one more time, on the Mac, immediately before.
 launchctl print gui/$(id -u)/app.botfleet.server | grep -E 'state = |pid = '
-curl -sf -m 10 --config - http://100.69.77.26:8799/health <<EOF | jq -c .
+curl -sf -m 10 --config - "$BF_TAILNET_URL/health" <<EOF | jq -c .
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 ```
@@ -435,7 +437,7 @@ Expected: `active`, and the health object.
 
 ```bash
 # From a client, the app still works.
-curl -sf -m 10 --config - http://100.69.77.26:8799/health <<EOF | jq -c .
+curl -sf -m 10 --config - "$BF_TAILNET_URL/health" <<EOF | jq -c .
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 ```

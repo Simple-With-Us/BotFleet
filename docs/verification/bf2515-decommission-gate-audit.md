@@ -2,9 +2,9 @@
 
 Seat MM   audit, Nov 22 2026   read-only   no product change.
 
-Lane `minimax-bf2515-gate-audit`   branch `minimax/bf2515-gate-audit`   branched from `origin/main` at `ccd2a04c7`.   The integration tree at `/mnt/fleet-extra/Code/BotFleet` was not edited, and nothing was pushed, posted to Linear or Zulip, deleted, installed, started or stopped.
+Lane `minimax-bf2515-gate-audit`   branch `minimax/bf2515-gate-audit`   branched from `origin/main` at `ccd2a04c7`.   The integration tree at `$FLEET_CODE_ROOT/BotFleet` was not edited, and nothing was pushed, posted to Linear or Zulip, deleted, installed, started or stopped.
 
-Runtime was Node 26.13.1 (`/mnt/fleet-extra/apps/scratch/bin/node`), matching the CI runtime   the system node here is 22.22.1 and cannot import the repo's `.ts` modules.
+Runtime was Node 26.13.1 (`$FLEET_APPS_ROOT/scratch/bin/node`), matching the CI runtime   the system node here is 22.22.1 and cannot import the repo's `.ts` modules.
 
 Linear rows were read through this seat's own Linear route (MCP `linear_get_issue` / `linear_show`, identity MM).   The `simple-board` CLI on this host fails closed with `LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET are not set in the environment`   so the repository's own state-refresh path could not read Linear   see finding 1 in section 4.
 
@@ -80,7 +80,7 @@ The calendar floor is set by steps 2, 3 and 12: 24 hours, then a later 24 hours,
 **3. Two test-environment couplings that are not product defects** (recorded because they will fail a seat that runs the suite here, and no code change is proposed):
 
 - `scripts/decommission-gates.node-test.mjs:260`, `:267`, `:358` and `:435` spawn the ambient `node`, and the CLI under test imports `../shared/placement.ts`.   With the system node 22.22.1 on PATH: `TypeError [ERR_UNKNOWN_FILE_EXTENSION]: Unknown file extension ".ts"`, and 2 tests fail.   With the CI runtime Node 26.13.1 first on PATH, the file passes 41 of 41.
-- `deploy/linux-server/retained-fixture.mjs:52-56` requires the fixture root's mode to be exactly `0o700`, but `mkdirSync(root, { mode: 0o700 })` inherits the setgid bit from a group-shared parent.   `/mnt/fleet-extra/apps/scratch` is mode `2700`, so `scripts/emit-linux-retention-receipt.node-test.mjs` fails with "Fixture root must be an owned private real directory".   With `TMPDIR=/tmp` (not setgid) it passes 62 of 62.
+- `deploy/linux-server/retained-fixture.mjs:52-56` requires the fixture root's mode to be exactly `0o700`, but `mkdirSync(root, { mode: 0o700 })` inherits the setgid bit from a group-shared parent.   `$FLEET_APPS_ROOT/scratch` is mode `2700`, so `scripts/emit-linux-retention-receipt.node-test.mjs` fails with "Fixture root must be an owned private real directory".   With `TMPDIR=/tmp` (not setgid) it passes 62 of 62.
 
 No producer script was found to be logically broken.   All 10 decommission test files pass once the two environment couplings above are removed.
 

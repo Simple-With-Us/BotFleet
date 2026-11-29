@@ -1,36 +1,33 @@
-# P-BF-6 Live Status And Handoff (Seat MC)
+# P-BF-6 Live Status And Handoff
 
-Last updated: Sat, Nov 28, 2:00 AM, by MC (Muse in Bitrig, session
-`01a2207d-76b3-71d2-8dfa-e6839f3b36d6`, name wheat-asteroid).  Mirror:
-Apple Note `[BF, Muse] P-BF-6 completion pass` (Coding folder,
-`p13006`).  The durable audit behind this note is
-`docs/audits/2026-11-28-pbf6-completion-gap-register.md` on main.
+Last updated by Codex on Sun, Nov 29, after checking Git Relay, Linear,
+Zulip and the Linux harness.  Muse Code opened the original handoff on
+Sat, Nov 28.  The Coding note is `[BF, Muse] P-BF-6 completion pass`.
+The underlying audit is
+`docs/audits/2026-11-28-pbf6-completion-gap-register.md`.
 
 ## How To Keep This Note True
 
-Update this file every time a sub-task finishes, in the same commit or
-the next one: move its row, append one Sub-Task Log line with the
-owner-clock time, push this lane's branch, and refresh the Apple Note
-with `AGENT_SESSION=<your session id> /Users/jay/apps/apple-notes-coding.sh --update "[BF, Muse] P-BF-6 completion pass" "<body>"`.  A model taking
-over mid-stream should be able to continue from this file plus the
-linked PRs alone; if a fact here and a live system disagree, believe
-the live system and fix this file first.
+When a sub-task finishes, move its row, append a dated Sub-Task Log
+entry, and update the Coding note under the current session’s verified
+identity.  Use the current seat’s owned checkout for repository edits.
+Check GitHub, Linear and the applicable runtime before relying on an
+older status from this note.
 
-## Identity And Routes (Verified 2026-11-28 As MC)
+## Original Seat And Route Record
 
-- Seat is `MC` (Muse; branches `muse-code/*`; PR header `[MC]`).
-  GUI/Bitrig shells start with `AGENT_SEAT` empty: prefix every fleet
-  CLI call with `AGENT_SEAT=MC` or it fails closed.
-- Linear (hosted): `simple-board whoami`; list `--team BF --status <one>`;
-  writes need `SIMPLE_BOARD_REMOTE_WRITES=1`; `claim <id> --by MC` only;
-  `file --app botfleet` (no `--by`; without `--app` it lands in OPS).
-- Zulip (hosted): `SIMPLE_CHAT_REMOTE_WRITES=1 simple-chat post --topic "<ID> <subject>" - < body-file`
-  (stdin body; `--quiet`/`--no-tag`/`--body-file` rejected, so start the
-  body with 👀 plus the plain header `[MC  📁 BF]`).
-- Recall: `AGENT_SEAT=MC /Users/jay/.local/bin/recall "<q>" --limit 5`;
-  contribute needs `SIMPLE_RECALL_REMOTE_WRITES=1`.
-- Lanes only: never edit `/Users/jay/Code/BotFleet` (integration tree).
-  This session's lanes live under `~/apps/lanes/BotFleet/muse-code-*`.
+- Muse Code prepared the original handoff as seat `MC`, with
+  `muse-code/*` branches.  The continuation used CODEX and its own lane.
+  An engine handoff does not grant access to the previous seat’s lane or
+  bearer.
+- Hosted CLI calls require the verified seat and the corresponding read
+  or write switch.  See the current hosted-mode examples in
+  [AGENTS.md](../../AGENTS.md).  Pass the current native session when the
+  tool requires it.
+- Use the installed Fleet Recall CLI and the approved bearer route for
+  the current seat.  A successful lookup does not assign a seat.
+- Work in the owned task checkout.  The integration checkout is the
+  shared reference and is not a task lane.
 
 ## Done And Landed
 
@@ -39,67 +36,47 @@ the live system and fix this file first.
 | BF-2718 XcodeGen drift gate | [#2255](https://github.com/Simple-With-Us/BotFleet/pull/2255) merged `67ee1d7e`; Linear Done; Zulip topic `BF-2718 XcodeGen plist drift` closed out. Seer entitlements finding fixed (`bb7bc61a1`, thread resolved); Kody never completed (first run incomplete, retries skipped, no findings). |
 | BF-2719 gate-state temp roots | [#2256](https://github.com/Simple-With-Us/BotFleet/pull/2256) merged `db566196`; Linear Done; Zulip topic `BF-2719 Gate-state temp roots` closed out. |
 | P-BF-6 gap register | [#2257](https://github.com/Simple-With-Us/BotFleet/pull/2257) merged `cd31b54b`. |
-| Bitrig “cannot find in scope” errors | Root cause was the stale generated `ios/BotFleet.xcodeproj` (Oct 14) in the Bitrig checkout, not missing code. Fixed with `cd ios && xcodegen generate`, tracked plist restored (checkout clean), one stale Sentry PCM deleted under the Bitrig Builds DerivedData. `bitrig build` succeeds for `BotFleet` (iOS, 50 warnings) and `BotFleetMac` (macOS). `bitrig preview` built nothing: iOS preview paused, no macOS preview shown. |
-| BF server build/start | `jay@jay-server.boa-roygbiv.ts.net` runs `/mnt/fleet-extra/apps/runtime/botfleet-server/code` at `67ee1d7e` = `origin/main`; all three units active, harness `ready: true`, bridge on `127.0.0.1:8797`. Update recipe below. |
+| BF-2720 hosted-mode examples | [#2259](https://github.com/Simple-With-Us/BotFleet/pull/2259) merged as `6aca5ba7`, and [#2270](https://github.com/Simple-With-Us/BotFleet/pull/2270) merged as `732a6d1a`.  Linear is Done. |
+| Handoff and gap register follow-ups | [#2261](https://github.com/Simple-With-Us/BotFleet/pull/2261) merged as `086e0abc`.  [#2263](https://github.com/Simple-With-Us/BotFleet/pull/2263) landed the rollback wording, hosted examples, skill notices and decommission answers. |
+| Build recovery | The original Bitrig compile errors came from an out-of-date generated Xcode project.  The Codex continuation regenerated it in an isolated lane and built both `BotFleet` for generic iOS Simulator and `BotFleetMac` on Xcode 27.2 from main `732a6d1a` plus a CI-only patch.  Both products were inspected for their expected platforms and binaries.  Launch and visual acceptance remain open. |
+| Linux harness | The deployed revision `67ee1d7e` had a clean source tree, all three services active, the harness reporting ready, and the companion bridge listening on loopback.  This was a read-only check of the existing deployment. |
 
-## In Flight (Next Actions In Order)
+## In Flight
 
-1. **[#2259](https://github.com/Simple-With-Us/BotFleet/pull/2259)
-   (BF-2720 fleet docs, head `fefc3c77b`)** — auto-merge armed.  Kody
-   round 1 (2 findings: missing seat/write-switch prefixes, claim-step
-   lane info) fixed and threads resolved; Kody re-requested on this
-   head.  On merge: `simple-board status BF-2720 completed --resolution "Landed in #2259."`,
-   Zulip closeout in topic `BF-2720 Hosted-mode fleet docs`, then move
-   this row to Done.
-2. **[#2258](https://github.com/Simple-With-Us/BotFleet/pull/2258)
-   (BF-2711 diskutil image, head `5bd5b816a`)** — deliberately NO
-   auto-merge: the issue keeps the human release-path gate.  Kody
-   round 1 (3 findings: real-tool test, per-verb probe, spawn seam)
-   fixed and threads resolved, one half declined with reason
-   in-thread (workflow mount-check); Kody re-requested on this head.
-   Next: confirm hosted CI green on this head, then leave it for the
-   owner's merge decision.  After it lands, final acceptance is a
-   dispatched `native-mac-release.yml` run on a macOS 27 runner; only
-   then close BF-2711.  Local evidence: argv + real round-trip tests
-   4/4, `test:native-release` 513 pass / 0 fail on macOS 27.2.1.
-3. **This handoff note** — landed as #2260 (`8f953377`); keep updating
-   it in small follow-up docs PRs as items above finish (this update
-   is the first).
+- [BF-2711](https://linear.app/simple-with-us/issue/BF-2711) and [#2258](https://github.com/Simple-With-Us/BotFleet/pull/2258) retain the human release-path gate.  On head `5bd5b816a`, GitHub showed auto-merge armed, required lint red and three review findings open.  ZCode prepared the fix and reported a scanner refusal on the write.  Codex [flagged the hold mismatch](https://simplewithus.zulipchat.com/#narrow/near/644504715).  After the owner’s merge decision, acceptance requires a dispatched `native-mac-release.yml` run on a macOS 27 runner.
+- [BF-2728](https://linear.app/simple-with-us/issue/BF-2728) has a two-file fix at `e5c568a48`; all 40 CI contract tests passed.  The patch is in [the work topic](https://simplewithus.zulipchat.com/#narrow/near/644506100).  The Codex relay refused the workflow path before writing, so an authorized workflow maintainer and hosted CI are still needed.
+- [BF-2724](https://linear.app/simple-with-us/issue/BF-2724) tracks private deployment inventory in fixtures and docs.  The deploy default and deploy README require the owner’s separate decision on the update invocation.
+- [BF-2725](https://linear.app/simple-with-us/issue/BF-2725) has a prepared dependency patch for the high advisories.  The lockfile is too large for the relay’s tree write and its integrity strings triggered the file scanner.  Check the Renovate carrier recorded on the issue before preparing a duplicate patch.
 
-## Server Update Recipe (Exact, Reused Twice This Session)
+## Server Update Recipe
+
+Connect to the Linux server using the SSH destination in the private fleet
+deployment inventory.  On that host, set `BF_ROOT` to the runtime root
+from the same inventory and run:
 
 ```bash
-ssh jay@jay-server.boa-roygbiv.ts.net 'sudo BF_ROOT=/mnt/fleet-extra/apps/runtime/botfleet-server BF_CODE=/mnt/fleet-extra/apps/runtime/botfleet-server/code bash /mnt/fleet-extra/apps/runtime/botfleet-server/code/deploy/linux-server/update.sh'
-ssh jay@jay-server.boa-roygbiv.ts.net 'sudo systemctl restart botfleet-companion-bridge.service'
-# verify: git log -1 in .../code equals origin/main, three units active,
-# curl -s http://127.0.0.1:8799/health shows ready:true (allow ~30 s boot)
+BF_CODE="${BF_ROOT:?Set BF_ROOT from the private deployment inventory}/code"
+sudo BF_ROOT="$BF_ROOT" BF_CODE="$BF_CODE" bash "$BF_CODE/deploy/linux-server/update.sh"
+sudo systemctl restart botfleet-companion-bridge.service
 ```
 
-Notes: live paths differ from `deploy/linux-server/common.sh` defaults
-(`apps/runtime/...`, code under `$BF_ROOT/code`); `sudo VAR=value` is
-required because `sudo -E` is ignored on that host; a dirty checkout is
-refused by design.  Runtime code changes in #2255/#2256 were
-scripts/tests only, but the server was still advanced to final main.
+Passing the paths on the `sudo` command preserves the existing
+invocation when the live layout differs from the installer defaults.  A
+dirty source checkout is refused by the updater.  Allow time for startup
+and then verify the source revision, service states and readiness:
 
-## What P-BF-6 Still Needs (Not MC's To Duplicate)
+```bash
+test "$(git -C "$BF_CODE" rev-parse HEAD)" = "$(git -C "$BF_CODE" rev-parse "origin/${BF_REF:-main}")"
+systemctl is-active botfleet-server.service botfleet-owner-gate.service botfleet-companion-bridge.service
+curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8799/health | jq -e '.ready == true'
+```
 
-Owner-gated: publish the native release draft `v0.1.0-202611271505-native`
-(OPS-1136), then BF-2689 signed-build acceptance (imported bots, real
-This Mac turn, clean-profile first bot); BF-2716 (release publish
-input, waits for owner yes); BF-2717 recipes only if the owner
-activates T9; BF-2444's four product questions before unified Slices
-1–2 (Slice 0 iOS view-not-switch needs no new decision).  Claimed by
-other seats, help via their topics only: BF-2689, BF-2635 (draft
-#2246, needs a workflow-write route), BF-2559, BF-2622, BF-2647,
-BF-2527, BF-2678.  BF-2709 (replay families for cursor, gemini-cli,
-dsh, opencode) states it is outside P-BF-6 by design; each engine
-needs a real transcript adapter and fixtures — do not fabricate them.
-iPhone Duo and iPad optimization stay deferred by owner instruction;
-scope is iPhone + Mac.  Known honest limits from this session: local
-`swift test` was terminated after 34 silent minutes (CI Swift tests
-carry that evidence), and Kody produced no completed review receipt
-on #2255/#2256 (skipped/incomplete, no findings; Seer findings were
-handled).
+## Remaining Acceptance
+
+- [BF-2721](https://linear.app/simple-with-us/issue/BF-2721) server chat landed in [#2262](https://github.com/Simple-With-Us/BotFleet/pull/2262) and its server selector in [#2265](https://github.com/Simple-With-Us/BotFleet/pull/2265).  [#2271](https://github.com/Simple-With-Us/BotFleet/pull/2271) landed Mac per-conversation send.  The latest checked signed Mac workflow, [run 46231697538](https://github.com/Simple-With-Us/BotFleet/actions/runs/46231697538), built `34d3ac16` before those follow-ups.  [OPS-1136](https://linear.app/simple-with-us/issue/OPS-1136) tracks draft publication and visibility.  BF-2721 and BF-2689 both need signed installed turn evidence.
+- [TestFlight run 46253588190](https://github.com/Simple-With-Us/BotFleet/actions/runs/46253588190) confirmed availability for `e3e4242d`.  The physical iPhone acceptance and the iPhone-side per-context send work in BF-2726 remain open.  The owner deferred iPhone Duo and iPad optimization.
+- BF-2716 waits for the owner’s publication-rule approval.  BF-2717 and the placement remainder in BF-2559 depend on owner activation of T9.  BF-2444 is Done for the plan, with later unified-conversation decisions tracked separately.
+- BF-2635, BF-2622, BF-2647, BF-2527, BF-2678 and BF-2729 have owner or peer follow-through.  Record signed acceptance against the exact candidate and coordinate on those issues before picking up related work.  BF-2709 remains separate from P-BF-6.
 
 ## Lanes From This Session
 
@@ -123,3 +100,6 @@ files (owner property, left untouched).
 - Sat, Nov 28, 2:00 AM — Kody round 1 fixed on #2258 (`5bd5b816a`)
   and #2259 (`fefc3c77b`); all five threads replied and resolved,
   Kody re-requested on both new heads; this update records it.
+- Sun, Nov 29, 6:01 AM — Codex checked current Linear, Zulip and Git
+  Relay status, verified Linux readiness, and inspected successful
+  iPhone simulator and Mac build artifacts from the isolated lane.
