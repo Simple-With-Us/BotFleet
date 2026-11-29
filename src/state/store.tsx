@@ -3389,6 +3389,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // routine, another client, or an automation may have switched — and
           // the server then 409s instead of delivering. Omitting it lets the
           // server use the active thread.
+          const postAndAccept = async (url: string, body: string) => {
+            acceptPost(await api(url, { method: "POST", body }));
+          };
           const postMessage = (threadId?: string) => {
             const body: {
               text: string;
