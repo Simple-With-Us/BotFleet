@@ -92,6 +92,7 @@ const PAIRED_PHONE_HARNESS_ROUTE_GROUPS = [
     description: 'messaging a bot: send (into its active conversation or one of its others), cancel, interrupt, mark read, edit, switch branch',
     routes: [
       ['POST', '/api/bots/:id/messages', /^\/api\/bots\/[\w-]+\/messages$/],
+      ['POST', '/api/bots/:id/threads/:id/messages', /^\/api\/bots\/[\w-]+\/threads\/[\w-]+\/messages$/],
       ['DELETE', '/api/bots/:id/queue/:id', /^\/api\/bots\/[\w-]+\/queue\/[\w-]+$/],
       ['POST', '/api/bots/:id/interrupt', /^\/api\/bots\/[\w-]+\/interrupt$/],
       ['POST', '/api/bots/:id/read', /^\/api\/bots\/[\w-]+\/read$/],
