@@ -1497,6 +1497,25 @@ public struct CompanionClient: Sendable {
         )
     }
 
+    /// Sends into one of a bot's other conversations, the conversation on
+    /// screen while the bot keeps its active one.  The harness queues it on
+    /// that conversation while the bot works (`queued == true` with a
+    /// `queueId`), and starts the turn there when the bot is idle, without
+    /// moving the bot's active conversation either way.
+    @discardableResult
+    public func send(
+        text: String,
+        toBot botId: String,
+        otherThread threadId: String,
+        idempotencyKey: String
+    ) async throws -> SendMessageResult {
+        let body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        return try await sendIdempotent(
+            try makeRequest("POST", "/api/bots/\(botId)/threads/\(threadId)/messages", body: body),
+            as: SendMessageResult.self
+        )
+    }
+
     /// Save a recorded WAV as bytes, not as a prompt attachment. The message
     /// send below links the returned path to exactly one conversation row.
     public func uploadRecording(_ data: Data) async throws -> String {
