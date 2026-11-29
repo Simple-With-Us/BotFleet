@@ -4,6 +4,9 @@ import Foundation
 /// window shows: This Mac, or a server the applied placement names (BF-2721).
 @MainActor
 public enum MacLocalConnectionBootstrap {
+    /// `prefer` names a record to show instead of This Mac, or nil to keep
+    /// This Mac.  It is honoured only when that record dials, and only beside
+    /// a valid This Mac record, which stays the anchor to fall back to.
     public static func run(
         loadHosts: () async -> [HostRecord]?,
         isCurrent: () -> Bool,
