@@ -38,6 +38,7 @@ Verification uses these isolated fixtures:
 - [Claude advisor model](claude-advisor.md) — the advisor flag on a turn, and the CLI that cannot run one
 - [Control disposition](control-disposition.md) — the receipt that lets Electron retire: the ruling and the landed controls measured against a commit, and the owner's Muster attestation
 - [Other conversations in the Mac window](mac-conversations.md) — a bot's other conversations listed and read in BotFleetMac without moving its active one
+- [The Mac menu bar](mac-menu-bar.md) — what each BotFleetMac menu has, the File and Help items the Electron app had, and how to check them
 
 ### Test Fixtures
 

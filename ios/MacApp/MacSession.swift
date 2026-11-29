@@ -834,6 +834,74 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         presentSettingsScene()
     }
 
+    // MARK: - Where The Menu Bar Leads (BF-2729)
+
+    /// Opens the data folder in Finder, making it first if this Mac has
+    /// written nothing yet.  The folder is opened itself rather than
+    /// revealed in its parent: it is a hidden folder by default, and a
+    /// reveal would only show the home folder.
+    public func openDataFolder() {
+        #if os(macOS)
+        let folder = policyStore.dataDir
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard NSWorkspace.shared.open(folder) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "Finder did not open the folder.",
+                ])
+            }
+            fleetActionErrorMessage = nil
+        } catch {
+            // A folder that cannot be made or opened is said in the place
+            // the sidebar shows fleet actions, not left as a row that did nothing.
+            fleetActionErrorMessage = "The data folder could not be opened: \(error.localizedDescription)"
+        }
+        #endif
+    }
+
+    /// True while File › New Thread… waits on the harness, so a second ⌘T
+    /// cannot start a second conversation before the first answers.
+    @Published public private(set) var isCreatingThread = false
+
+    /// Whether File › New Thread… can run now: a bot is selected rather
+    /// than a room, a harness answers, the bot is idle, and no new
+    /// conversation is already on its way.  The native engine keeps each
+    /// bot to its main conversation, and a harness refuses a new one while
+    /// the bot works.
+    public var canCreateThreadOnActiveBot: Bool {
+        activeBot != nil && activeRoom == nil && nativeChat == nil && client != nil
+            && activeBot?.busy != true && !isCreatingThread
+    }
+
+    /// Opens a new conversation on the active bot and shows it.  A harness
+    /// also refuses it when the workspace keeps one conversation per bot;
+    /// a refusal is reported in `fleetActionErrorMessage`.
+    @discardableResult
+    public func createThreadOnActiveBot() async -> Bool {
+        guard canCreateThreadOnActiveBot, let bot = activeBot, let client else { return false }
+        isCreatingThread = true
+        defer { isCreatingThread = false }
+        do {
+            let updated = try await client.createTask(botId: bot.id)
+            state.apply(.bot(updated))
+            let opened = MacThreadList.addedThread(before: bot, after: updated)
+            selectedThreadId = opened?.threadId ?? updated.threadId
+            syncViewedThreadPin()
+            fleetActionErrorMessage = nil
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Opens the documentation in the default browser.
+    public func openDocumentation() {
+        #if os(macOS)
+        NSWorkspace.shared.open(MacMenuDestinations.documentation)
+        #endif
+    }
+
     // MARK: - Notifications
 
     /// Turns a harness notify frame into the candidate event the coordinator
@@ -1603,6 +1671,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         do {
             state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: task.threadId)))
             syncViewedThreadPin()
+            fleetActionErrorMessage = nil
             return true
         } catch {
             fleetActionErrorMessage = error.localizedDescription

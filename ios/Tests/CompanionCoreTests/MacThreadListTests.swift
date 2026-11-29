@@ -117,6 +117,35 @@ final class MacThreadListTests: XCTestCase {
         XCTAssertFalse(MacThreadList.lists("b", of: bot))
     }
 
+    // MARK: - The conversation a bot gained
+
+    func testTheConversationABotGainedIsTheOneToShow() throws {
+        let before = try bot(active: "a", tasks: [
+            try task("a", title: "Active", createdAt: 1),
+            try task("b", title: "B", createdAt: 2),
+        ])
+        let after = try bot(active: "c", tasks: [
+            try task("a", title: "Active", createdAt: 1),
+            try task("b", title: "B", createdAt: 2),
+            try task("c", title: "New", createdAt: 3),
+        ])
+        XCTAssertEqual(MacThreadList.addedThread(before: before, after: after)?.threadId, "c")
+    }
+
+    func testABotThatGainedNothingHasNothingToShow() throws {
+        let bot = try bot(active: "a", tasks: [try task("a", title: "Active", createdAt: 1)])
+        XCTAssertNil(MacThreadList.addedThread(before: bot, after: bot))
+    }
+
+    func testTheMainConversationOfABotThatHadNoListedOnesIsNotTheGain() throws {
+        let before = try bot(active: "a", tasks: [])
+        let after = try bot(active: "b", tasks: [
+            try task("a", title: "Main", createdAt: 1),
+            try task("b", title: "New", createdAt: 2),
+        ])
+        XCTAssertEqual(MacThreadList.addedThread(before: before, after: after)?.threadId, "b")
+    }
+
     // MARK: - When a page is read
 
     func testAHeldPageOrOneBeingReadNeedsNothing() {
