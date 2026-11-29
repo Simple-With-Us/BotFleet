@@ -787,6 +787,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private func reconcileWaitingThreadPin() {
         if waitingThreadPin.dropIfSelectionMoved(toBotId: selectedBotId) {
             selectedThreadId = nil
+            syncViewedThreadPin()
             return
         }
         // A thread picked under another bot must not stay active when the
