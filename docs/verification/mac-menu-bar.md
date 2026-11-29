@@ -56,3 +56,15 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 4. Help › BotFleet Documentation opens the repository in the default browser.
 5. Select a bot that is idle and press ⌘T.  A new conversation opens on it and the window shows it, under Main Thread in the middle column.
 6. With a room selected, a working bot, no harness, or a new conversation already on its way, New Thread… is off.
+7. File › Export Bots… opens a save panel named after the team.  Save it and the sidebar says how many bots were exported;  cancel it and nothing is saved or said.  Open the file:  it is the playbook, as Markdown.
+8. File › Export All Conversations… opens a save panel named `botfleet-conversations-<today or yesterday>.json`, by the harness's own clock.  Save it, open it, and check that it is indented JSON with every conversation and that its count matches the sidebar's notice.
+9. With the harness uninstalled, the window not connected, or an export already running, both export rows are off.
+10. File › New Room… (⇧⌘N) opens the sheet.  Pick at least one bot and press Create:  the room appears under Rooms and is shown.  With no bot picked, Create is off;  with no harness, the row is off.
+11. Remove the lead bot of a lead-bot room in the sheet:  the lead moves to the first member left.
+
+## What Is Still Open
+
+- **Import Bots…** is the team library (a preview, project scouting from a folder, and undo), which is a panel rather than a menu action.{G}It is BF-2731.
+- **Open Logs Folder** is not carried over, as above.
+- **View's Automations & Routines, Resource Triggers, Computer Control and Skills & Plugins** were main views in the Electron app and are Settings sections or nothing in the native window;  whether they come back as window sections is the owner's call.
+- **Exports on the native engine** (This Mac with the harness uninstalled) have no route yet, which is BF-2730.{G}That is how the owner's Mac runs today:  no harness is installed on it.
