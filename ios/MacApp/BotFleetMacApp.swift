@@ -127,8 +127,8 @@ struct BotFleetMacApp: App {
             }
 
             CommandMenu("Fleet") {
-                Button("Reconnect to Local Harness") {
-                    session.connect()
+                Button("Reconnect") {
+                    session.reconnect()
                 }
                 .keyboardShortcut("r", modifiers: [.command])
 
