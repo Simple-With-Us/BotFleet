@@ -1663,6 +1663,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         do {
             state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: task.threadId)))
             syncViewedThreadPin()
+            fleetActionErrorMessage = nil
             return true
         } catch {
             fleetActionErrorMessage = error.localizedDescription
