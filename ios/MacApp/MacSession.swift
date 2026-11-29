@@ -811,6 +811,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 selectedThreadId = nil
             }
         }
+        syncViewedThreadPin()
     }
 
     /// Pauses or resumes every bot.
