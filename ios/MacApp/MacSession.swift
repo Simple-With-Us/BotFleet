@@ -1611,8 +1611,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Keeps the store's page pin for a conversation being read in step with
     /// the window's pick, so a roster refresh keeps the page on screen and
-    /// drops the one that is not.  A pin whose page the window does not hold
-    /// starts that page's read.
+    /// drops the one that is not.  A pin whose page the window does not hold,
+    /// because it was never read or its read failed, starts that page's read,
+    /// so choosing the same conversation again retries.
+    private var syncingViewedThreadPin = false
     private func syncViewedThreadPin() {
         let viewedId = isViewingOtherThread ? selectedThreadId : nil
         let owner = viewedId != nil ? activeBot?.id : nil
