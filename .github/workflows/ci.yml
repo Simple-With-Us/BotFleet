@@ -121,9 +121,12 @@ jobs:
     # (typecheck + test (macos-latest) / ubuntu-latest) but must not consume
     # scarce free-plan macOS concurrent slots (2026-10-05 backlog).
     runs-on: ${{ needs.changes.outputs.docs_only == 'true' && 'ubuntu-latest' || matrix.os }}
-    # Host-specific test budget: macOS 35m; Ubuntu 25m.
-    # The full test chain remains enabled on both hosts.
-    timeout-minutes: ${{ matrix.os == 'macos-15' && 35 || 25 }}
+    # Host-specific test budget: the macOS check 45m; the Ubuntu check 35m.
+    # The budget follows matrix.check, not matrix.os.  While the macos-latest
+    # check runs on ubuntu under the temporary arrangement, the os key gives it
+    # the Ubuntu budget, and the chain is cancelled near its last step.  The
+    # full test chain remains enabled on both hosts.
+    timeout-minutes: ${{ matrix.check == 'macos-latest' && 45 || 35 }}
     steps:
       - name: Documentation-only fast path
         if: needs.changes.outputs.docs_only == 'true'

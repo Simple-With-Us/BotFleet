@@ -162,7 +162,7 @@ test("the application checkout keeps full history while filtering blobs within t
   assert.equal(checkout.with.filter, "blob:none");
   assert.equal(checkout.with["fetch-depth"], 0);
   assert.equal(Object.hasOwn(checkout.with, "persist-credentials"), false);
-  assert.equal(job["timeout-minutes"], "${{ matrix.os == 'macos-15' && 35 || 25 }}");
+  assert.equal(job["timeout-minutes"], "${{ matrix.check == 'macos-latest' && 45 || 35 }}");
   assert.equal(job.steps.some((step) => step.run === "pnpm test"), true);
 });
 
@@ -394,17 +394,18 @@ test("the weekly full run is registered with the Sentry cron reporter", () => {
   const testJob = workflow.jobs.test;
   const testMatrix = testJob.strategy.matrix.include;
   // TEMP BF-2066/BF-2627: both required check names run on ubuntu-latest while
-  // hosted macos runners stay unallocated.  Budget is 25 for both until the
-  // macos-15 matrix leg returns.
-  const testTimeoutExpression = "${{ matrix.os == 'macos-15' && 35 || 25 }}";
-  const matrixBudgets = testMatrix.map(({ os, check }) => [
+  // hosted macos runners stay unallocated.  The budget follows the check name,
+  // so the macos-latest check keeps a macOS-grade budget while it runs on
+  // ubuntu, and the ubuntu check gets headroom of its own.
+  const testTimeoutExpression = "${{ matrix.check == 'macos-latest' && 45 || 35 }}";
+  const matrixBudgets = testMatrix.map(({ check }) => [
     check,
-    os === "macos-15" ? 35 : os === "ubuntu-latest" ? 25 : null,
+    check === "macos-latest" ? 45 : 35,
   ]);
   assert.equal(testJob["timeout-minutes"], testTimeoutExpression);
   assert.deepEqual(matrixBudgets, [
-    ["macos-latest", 25],
-    ["ubuntu-latest", 25],
+    ["macos-latest", 45],
+    ["ubuntu-latest", 35],
   ]);
   const otherJobTimeouts = Object.values(workflow.jobs)
     .filter((job) => job !== testJob)
