@@ -554,9 +554,6 @@ struct MacDetailChatView: View {
                     // Composer Bar with Native Voice Dictation
                     MacComposerBar(inputText: $inputText)
                 }
-
-                // Composer Bar with Native Voice Dictation
-                MacComposerBar(inputText: $inputText)
             } else {
                 VStack(spacing: 12) {
                     Spacer()
