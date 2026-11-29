@@ -74,7 +74,7 @@ xcodebuild \
 # Boot the simulator through the shared helper: it retries a boot the runner
 # refused, and names the failure instead of waiting out a deadline on a device
 # that never started booting.
-bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 240
+bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 360
 
 xcrun simctl install "$UDID" "$APP_PATH"
 xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
