@@ -32,6 +32,6 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 ## On An Installed App
 
 1. File › New Bot… (⌘N) adds a bot exactly as the sidebar's plus does, and is off when the sidebar's plus is off.
-2. File › Open Data Folder shows the data folder in Finder.
+2. File › Open Data Folder opens the data folder itself in Finder, hidden folder or not.
 3. File › Close Window (⌘W) still closes the window.
 4. Help › BotFleet Documentation opens the product's site in the default browser.
