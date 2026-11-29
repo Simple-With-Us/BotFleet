@@ -143,8 +143,10 @@ struct BotFleetMacApp: App {
                 if !switchableServers.isEmpty {
                     Menu("Show A Server In The Window") {
                         ForEach(switchableServers) { host in
-                            Button(host.name) { session.connect(host: host) }
-                                .disabled(session.shownHost.shows(host))
+                            Button(MacWindowRoute.menuLabel(host, in: session.servers.hosts)) {
+                                session.connect(host: host)
+                            }
+                            .disabled(session.shownHost.shows(host))
                         }
                     }
                 }
