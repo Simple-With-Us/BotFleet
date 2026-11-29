@@ -74,5 +74,12 @@ Steps 2 and 4 are the owner's and BF-2514's.  This plan schedules them and assu
 
 ## Two open questions for the owners
 
+Answered on Nov 29, 2026 (BF-2723, read from the tree and through a seat's GitHub App).  The original wording of both questions is kept below the answers.
+
+- **The required checks.**  Ruleset `21771270`, the repository ruleset on `main`, requires exactly six contexts:  `typecheck + test (ubuntu-latest)`, `control-plane check + workerd tests + dry run`, `Classify CI scope`, `typecheck + test (macos-latest)`, `Swift tests + iOS build` and `lint`.  Branches need not be up to date (strict is false), the checks are not enforced on create, review threads must be resolved, and merge, squash and rebase are all allowed.  An organization ruleset (`25342652`) adds the same pull-request rules and no checks.  A job is therefore safe to remove only when its context is not one of those six.  The `macos-latest` context is the one that runs on an Ubuntu runner today (the temporary arrangement for BF-2627 and BF-2066), under a 25-minute limit.
+- **The `harness` dependency is dead.**  It is a second checkout of the Clutch repository at commit `93bbbfdb`, added together with `clutch` in #742 on Oct 5.  Nothing imports it (the dsh driver imports `clutch/dsh/...`), `scripts/compile-clutch-dep.mjs` compiles only `clutch`, and no script, path alias or workflow names it.  Removing it is a dependency change with its own pull request, so this plan does not remove it.
+
+The original questions:
+
 - The required-check list of ruleset `21771270` is not determinable from the tree.  No local ruleset file exists, and only the identifier survives, at [ci.yml](../../.github/workflows/ci.yml#L93) and [ci.yml](../../.github/workflows/ci.yml#L186).  The answer to which job has to go depends on it.
 - The `harness` dependency at [package.json](../../package.json#L117) has no import site anywhere in the tree.  Whether it is dead or resolved indirectly needs an owner.
