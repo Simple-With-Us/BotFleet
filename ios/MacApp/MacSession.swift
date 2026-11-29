@@ -1616,13 +1616,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// so choosing the same conversation again retries.
     private var syncingViewedThreadPin = false
     private func syncViewedThreadPin() {
-        let viewedId = isViewingOtherThread ? selectedThreadId : nil
-        let owner = viewedId != nil ? activeBot?.id : nil
-        if state.viewedThreadId == viewedId, state.viewedBotId == owner { return }
-        // A pin left under another bot, or under one that is no longer
-        // selected, is dropped by its own owner: the store clears a pin only
-        // for the bot that holds it.
-        if let stale = state.viewedBotId, stale != owner, state.viewedThreadId != nil {
+        guard !syncingViewedThreadPin else { return }
+        syncingViewedThreadPin = true
+        defer { syncingViewedThreadPin = false }
+        guard let viewedId = isViewingOtherThread ? selectedThreadId : nil else {
+            if let stale = state.viewedBotId, state.viewedThreadId != nil {
+                state.viewThread(botId: stale, threadId: nil)
+            }
+            return
+        }
+        guard let bot = activeBot else { return }
+        let pinnedHere = state.viewedBotId == bot.id && state.viewedThreadId == viewedId
+        let held = state.loadedThread[viewedId] == true
+        let inFlight = state.loadingThread[viewedId] == true
+        if !MacThreadList.pageNeedsReading(pinnedHere: pinnedHere, loaded: held, inFlight: inFlight) { return }
+        // A pin left under another bot is dropped by its own owner: the
+        // store clears a pin only for the bot that holds it.
+        if let stale = state.viewedBotId, stale != bot.id, state.viewedThreadId != nil {
             state.viewThread(botId: stale, threadId: nil)
         }
         guard let bot = activeBot else { return }
