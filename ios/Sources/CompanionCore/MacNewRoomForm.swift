@@ -42,12 +42,17 @@ public enum MacNewRoomForm {
         cwd: String,
         bulletin: String
     ) -> Submission {
-        let responder: GroupResponder? = responderKind == "everyone"
-            ? nil
-            : GroupResponder(
-                kind: responderKind,
-                botId: responderKind == "member" ? (leadBotId.isEmpty ? nil : leadBotId) : nil
-            )
+        let ordered = roster.filter(members.contains)
+        let responder: GroupResponder?
+        switch responderKind {
+        case "mentions":
+            responder = GroupResponder(kind: "mentions")
+        case "member":
+            let lead = members.contains(leadBotId) ? leadBotId : ordered.first
+            responder = lead.map { GroupResponder(kind: "member", botId: $0) }
+        default:
+            responder = nil
+        }
         return Submission(
             name: name,
             memberIds: roster.filter(members.contains),
