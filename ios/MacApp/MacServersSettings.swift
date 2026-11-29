@@ -99,6 +99,13 @@ struct MacServersSettings: View {
             Text("Removing this server keeps its finished job history on this Mac and forgets its address and token.")
         }
     }
+
+    private func showHelp(_ host: HostRecord, untested: Bool) -> String {
+        if untested { return "Test this server first: the window connects with the token saved for it." }
+        return host.isLocal
+            ? "Chat with the bots on this Mac."
+            : "Chat with this server's bots.\u{00A0} Nothing of it runs on this Mac."
+    }
 }
 
 private struct ServerEditorSheet: View {
