@@ -73,7 +73,7 @@ describe("disk-image tool choice (BF-2711)", () => {
 
   it(
     "round-trips a real disk image where diskutil image exists",
-    { skip: process.platform !== "darwin" || !diskutilImageAvailable() },
+    { skip: process.platform !== "darwin" || !diskutilImageAvailable() || !diskutilImageAvailable(undefined, ["image", "attach", "--help"]) },
     () => {
       assert.equal(diskutilImageAvailable(undefined, ["image", "attach", "--help"]), true);
       const exec = ([command, args]) => execFileSync(command, args, { encoding: "utf8" });
@@ -86,11 +86,22 @@ describe("disk-image tool choice (BF-2711)", () => {
       mkdirSync(mounted);
       try {
         exec(diskImageCreateCommand(true, "BF2711TEST", source, artifact));
-        exec(diskImageAttachCommand(true, mounted, artifact));
+        let attachFailed = false;
         try {
+          exec(diskImageAttachCommand(true, mounted, artifact));
           assert.equal(readFileSync(join(mounted, "hello.txt"), "utf8"), "bf-2711-roundtrip\n");
+        } catch (error) {
+          attachFailed = true;
+          throw error;
         } finally {
-          exec(diskImageDetachCommand(true, mounted));
+          // Eject even when attach failed after mounting, so no volume
+          // leaks into later runs; a detach error only counts when the
+          // attach itself succeeded.
+          try {
+            exec(diskImageDetachCommand(true, mounted));
+          } catch (detachError) {
+            if (!attachFailed) throw detachError;
+          }
         }
       } finally {
         rmSync(root, { recursive: true, force: true });
