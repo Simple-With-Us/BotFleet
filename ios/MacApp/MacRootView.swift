@@ -507,7 +507,7 @@ struct MacDetailChatView: View {
                                 )
                                 .id(message.id)
                             }
-                            if let bot = session.activeBot, session.activeRoom == nil {
+                            if let bot = session.activeBot, session.activeRoom == nil, !session.isViewingOtherThread {
                                 MacContextNoteBanner(bot: bot, threadId: bot.threadId)
                             }
 
