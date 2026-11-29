@@ -1597,9 +1597,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public func refreshLifecycleSettings() async {
-        // These are the harness on This Mac's settings; a server's window
-        // shows what was last read for This Mac and never asks the server.
-        guard shownHost == .thisMac else { return }
         let generation = connectionGeneration
         let lifecycleClient = makeLifecycleClient()
         guard let fetched = try? await lifecycleClient.fetchLifecycleSettings() else { return }
