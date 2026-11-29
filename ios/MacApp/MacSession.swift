@@ -1544,6 +1544,110 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// bot is selected.
     public func selectMainThread() {
         selectedThreadId = activeMainThreadId
+        syncViewedThreadPin()
+    }
+
+    // MARK: - Other Conversations (BF-2727)
+
+    /// True while the window shows one of the active bot's other
+    /// conversations.  Reading is passive: the bot keeps working in its
+    /// active conversation, and nothing is sent from the window until that
+    /// conversation is made active.
+    public var isViewingOtherThread: Bool {
+        MacThreadList.isOtherThread(selectedThreadId, of: activeBot)
+    }
+
+    /// The conversation being read, when the window shows one of the active
+    /// bot's others.
+    public var viewedThread: BotTask? {
+        guard let picked = selectedThreadId, let bot = activeBot else { return nil }
+        return (bot.tasks ?? []).first { $0.threadId == picked && picked != bot.threadId }
+    }
+
+    /// Shows one of the active bot's other conversations, reading its first
+    /// page when the window does not hold it yet.  A conversation of another
+    /// bot, and the active bot's own active conversation, are not opened
+    /// here: the first is not this bot's to show, and the second is the Main
+    /// Thread row.
+    public func viewThread(_ task: BotTask) {
+        guard let bot = activeBot, MacThreadList.isOtherThread(task.threadId, of: bot) else { return }
+        selectedThreadId = task.threadId
+        syncViewedThreadPin()
+    }
+
+    /// Returns from another conversation to the active bot's active one.
+    public func showActiveThread() {
+        selectMainThread()
+    }
+
+    /// Makes the conversation on screen the bot's active one.  Only a
+    /// harness can move it, and only while the bot is idle; on the native
+    /// engine the window can read other conversations but not move the
+    /// active one.  A refusal is reported in `fleetActionErrorMessage`.
+    @discardableResult
+    public func switchToViewedThread() async -> Bool {
+        guard let task = viewedThread, let bot = activeBot, let client, bot.busy != true else { return false }
+        do {
+            state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: task.threadId)))
+            syncViewedThreadPin()
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Whether the conversation on screen can be made the bot's active one
+    /// from here: a harness can move it while the bot is idle, and the
+    /// native engine cannot.
+    public var canSwitchViewedThread: Bool {
+        nativeChat == nil && client != nil && activeBot?.busy != true && isViewingOtherThread
+    }
+
+    /// Keeps the store's page pin for a conversation being read in step with
+    /// the window's pick, so a roster refresh keeps the page on screen and
+    /// drops the one that is not.  A pin whose page the window does not hold
+    /// starts that page's read.
+    private func syncViewedThreadPin() {
+        let viewedId = isViewingOtherThread ? selectedThreadId : nil
+        let owner = viewedId != nil ? activeBot?.id : nil
+        if state.viewedThreadId == viewedId, state.viewedBotId == owner { return }
+        // A pin left under another bot, or under one that is no longer
+        // selected, is dropped by its own owner: the store clears a pin only
+        // for the bot that holds it.
+        if let stale = state.viewedBotId, stale != owner, state.viewedThreadId != nil {
+            state.viewThread(botId: stale, threadId: nil)
+        }
+        guard let bot = activeBot else { return }
+        if state.viewThread(botId: bot.id, threadId: viewedId), let viewedId {
+            Task { await loadViewedThread(viewedId) }
+        }
+    }
+
+    /// Reads a conversation's first page from whichever host the window is
+    /// on: the native store on This Mac without a harness, and the harness
+    /// API everywhere else.  A failed read keeps the pick and says so
+    /// through the store, the way a failed page does on the phone.
+    private func loadViewedThread(_ threadId: String) async {
+        if let nativeChat {
+            do {
+                let page = try await nativeChat.recentTranscript(threadId: threadId)
+                state.threadTranscriptLoaded(threadId: threadId, messages: page.messages, hasMore: page.hasMore)
+            } catch {
+                state.threadTranscriptFailed(threadId: threadId)
+            }
+            return
+        }
+        guard let client else {
+            state.threadTranscriptFailed(threadId: threadId)
+            return
+        }
+        do {
+            let page = try await client.messages(threadId: threadId, limit: 200)
+            state.threadTranscriptLoaded(threadId: threadId, messages: page.messages, hasMore: page.hasMore)
+        } catch {
+            state.threadTranscriptFailed(threadId: threadId)
+        }
     }
 
     /// Creates a bot through the native chat service when running without a
