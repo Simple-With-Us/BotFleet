@@ -846,6 +846,33 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         #endif
     }
 
+    /// Whether File › New Thread… can run now: a bot is selected rather
+    /// than a room, a harness answers, and the bot is idle.  The native
+    /// engine keeps each bot to its main conversation, and a harness refuses
+    /// a new one while the bot works.
+    public var canCreateThreadOnActiveBot: Bool {
+        activeBot != nil && activeRoom == nil && nativeChat == nil && client != nil && activeBot?.busy != true
+    }
+
+    /// Opens a new conversation on the active bot and shows it.  A harness
+    /// also refuses it when the workspace keeps one conversation per bot;
+    /// a refusal is reported in `fleetActionErrorMessage`.
+    @discardableResult
+    public func createThreadOnActiveBot() async -> Bool {
+        guard let bot = activeBot, activeRoom == nil, let client else { return false }
+        do {
+            let updated = try await client.createTask(botId: bot.id)
+            state.apply(.bot(updated))
+            let opened = MacThreadList.addedThread(before: bot, after: updated)
+            selectedThreadId = opened?.threadId ?? updated.threadId
+            syncViewedThreadPin()
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
     /// Opens the product's documentation in the default browser.
     public func openDocumentation() {
         #if os(macOS)
