@@ -10,6 +10,7 @@ public enum MacLocalConnectionBootstrap {
     public static func run(
         loadHosts: () async -> [HostRecord]?,
         isCurrent: () -> Bool,
+        prefer: (([HostRecord]) -> HostRecord?)? = nil,
         connect: (HostRecord) -> Void
     ) async {
         guard isCurrent(), !Task.isCancelled else { return }
