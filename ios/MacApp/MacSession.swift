@@ -859,7 +859,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// a refusal is reported in `fleetActionErrorMessage`.
     @discardableResult
     public func createThreadOnActiveBot() async -> Bool {
-        guard let bot = activeBot, activeRoom == nil, let client else { return false }
+        guard canCreateThreadOnActiveBot, let bot = activeBot, let client else { return false }
+        isCreatingThread = true
+        defer { isCreatingThread = false }
         do {
             let updated = try await client.createTask(botId: bot.id)
             state.apply(.bot(updated))
