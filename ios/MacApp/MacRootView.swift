@@ -447,8 +447,15 @@ struct MacViewingThreadBanner: View {
         if session.viewedThreadPageIsMissing {
             return "This conversation could not be loaded."
         }
-        if bot?.busy == true {
-            return "\(bot?.name ?? "The bot") is working in its active conversation, so this one is read-only here."
+        switch session.viewedThreadSendRoute {
+        case .readOnly:
+            return bot?.busy == true
+                ? "\(bot?.name ?? "The bot") is working in its active conversation, and this one is read-only here."
+                : "This is not the active conversation, so it is read-only here."
+        case .perContext:
+            return "\(bot?.name ?? "The bot") is working in its active conversation, so a message sent here waits in this one."
+        case .switchThenSend, .none:
+            return "This is not the active conversation; a message sent here makes it the active one."
         }
         return "This is not the active conversation, so it is read-only here."
     }
