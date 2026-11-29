@@ -89,4 +89,45 @@ final class MacThreadListTests: XCTestCase {
         XCTAssertFalse(MacThreadList.isOtherThread(nil, of: bot))
         XCTAssertFalse(MacThreadList.isOtherThread("b", of: nil))
     }
+
+    // MARK: - What the roster still lists
+
+    func testTheActiveConversationAndTheListedOnesCountAsListed() throws {
+        let bot = try bot(active: "a", tasks: [
+            try task("a", title: "Active", createdAt: 1),
+            try task("b", title: "B", createdAt: 2),
+        ])
+        XCTAssertTrue(MacThreadList.lists("a", of: bot))
+        XCTAssertTrue(MacThreadList.lists("b", of: bot))
+    }
+
+    func testAConversationTheRosterNoLongerNamesIsNotListed() throws {
+        let before = try bot(active: "a", tasks: [
+            try task("a", title: "Active", createdAt: 1),
+            try task("b", title: "B", createdAt: 2),
+        ])
+        let after = try bot(active: "a", tasks: [try task("a", title: "Active", createdAt: 1)])
+        XCTAssertTrue(MacThreadList.lists("b", of: before))
+        XCTAssertFalse(MacThreadList.lists("b", of: after), "a removed conversation takes the window back")
+    }
+
+    func testABotWithNoOtherConversationsListsOnlyItsActiveOne() throws {
+        let bot = try bot(active: "a", tasks: [])
+        XCTAssertTrue(MacThreadList.lists("a", of: bot))
+        XCTAssertFalse(MacThreadList.lists("b", of: bot))
+    }
+
+    // MARK: - When a page is read
+
+    func testAHeldPageOrOneBeingReadNeedsNothing() {
+        XCTAssertFalse(MacThreadList.pageNeedsReading(pinnedHere: true, loaded: true, inFlight: false))
+        XCTAssertFalse(MacThreadList.pageNeedsReading(pinnedHere: true, loaded: false, inFlight: true))
+        XCTAssertFalse(MacThreadList.pageNeedsReading(pinnedHere: true, loaded: true, inFlight: true))
+    }
+
+    func testAFailedPageAndAPinUnderAnotherBotAreReadAgain() {
+        XCTAssertTrue(MacThreadList.pageNeedsReading(pinnedHere: true, loaded: false, inFlight: false), "a failed first page is retried")
+        XCTAssertTrue(MacThreadList.pageNeedsReading(pinnedHere: false, loaded: true, inFlight: false), "a pin under another bot does not count")
+        XCTAssertTrue(MacThreadList.pageNeedsReading(pinnedHere: false, loaded: false, inFlight: false))
+    }
 }
