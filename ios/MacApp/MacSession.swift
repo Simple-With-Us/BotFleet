@@ -980,7 +980,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             windowMiniaturized: mainWindow?.isMiniaturized == true
         )
         let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
-            if let mainWindow {
+            if asSheet, let mainWindow {
                 panel.beginSheetModal(for: mainWindow) { continuation.resume(returning: $0) }
             } else {
                 panel.begin { continuation.resume(returning: $0) }
