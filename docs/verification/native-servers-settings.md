@@ -33,3 +33,24 @@ The native Mac UI is verified by code review and an unsigned `BotFleetMac` build
 The required Linux gate completed before the foundation merge and startup cancellation fix.  Typecheck passed; the full test run exited 1 with 37 failed, 12196 passed and 26 skipped tests across 720 files, taking 2210.37 seconds.  Its complete log is retained as `codex-bf2603-required-gate.log` in the task's external scratch evidence.  Comparing failure headers with `codex-bf2599-test.log` retained all 36 preceding headers and removed none.  The sole added header is `server/index.test.ts > harness HTTP API > holds deferred fallback ownership across targeted and unrelated provider reloads`; its assertion says `instance cleanup writes did not settle within 6000ms`.  This comparison does not establish a cause.
 
 The complete Mac Swift run before the startup fix passed 1029 XCTest cases.  Swift Testing ran 256 cases with one issue: the unchanged `MacCuaDriverTests.swift:174` assertion that active displays must be nonempty returned an empty display list in the validation context.  The full gate is therefore not reported as passing.  After merging the foundation and adding the startup fence, the focused Swift command above passed 91 tests; typecheck, lint baseline and all four placement contract tests also passed.  Unsigned Mac and iOS simulator builds passed against those same Swift sources.  The later peer packaged-owner startup merge changed only its two updater JavaScript files, preserving the Swift source hashes and the telemetry inventory row.  Its scoped updater test file passed all 119 tests after the merge.
+
+## Showing A Server In The Window (BF-2721)
+
+Settings › Servers gives every host a Show In The Window button.  A server connects through the owner gate in front of it, with the credential that Test enrolled for that exact origin, and reaches the same harness API the window uses on This Mac: listing bots, reading a thread, sending a turn, stopping a turn and adding a bot work on the server.  A server that was never tested has no saved credential, so its button stays off and its help says to test it first.
+
+Nothing of the server runs on this Mac.  While a server is shown, a message goes to that server or nowhere; it is never handed to the native engine, and a lost connection is shown as a retry, never replaced by This Mac.  The status pill names the server, as in `Connected (Fleet Server)`.  The window shows one host at a time and empties itself when the host changes, so bots of one host never appear under another's name.  The Fleet menu's Show This Mac In The Window is the way back, and Reconnect (⌘R) reconnects to whichever host is shown.
+
+Three kinds of request stay with the harness on This Mac and are never sent to a server: the lifecycle settings, the startup policy and the server controls.  On a server's window those Settings controls are off, and the event stream is asked for no screen frames.  A server connection ends, instead of retrying, when the gate refuses the saved credential (401 or 403) or the saved record cannot be dialed; a network failure retries with the same backoff as This Mac.
+
+At launch the window opens on the server the applied `serverFirst` placement names, when that server has been tested, and on This Mac otherwise.  The saved selection alone is not followed: `applied` is what the controller confirmed.
+
+### Isolated Recipe
+
+The route, the launch choice and the per-connection plan are pure types in CompanionCore and run in the command above (`MacWindowRouteTests`).  They cover: the route for This Mac and for a server, which records a route shows, the pill label, following an applied `serverFirst` placement, ignoring a selection that was saved but never applied, every other placement, never opening on an untested server, This Mac keeping every behavior it had, a server skipping this Mac's reads and screen frames, and a server stopping on a refused credential while still retrying a network failure.  The bootstrap fixtures also cover a preferred server that dials, one that cannot dial and falls back to This Mac, and no preference at all.
+
+### On An Installed App
+
+1. In Settings › Servers, add the server and choose Test with its token until the row says it was reached.
+2. Choose Show In The Window on that row.  The pill reads `Connected (<server name>)` and the sidebar lists the server's bots.
+3. Send one message to a server bot from the window and read the reply there.
+4. Choose Fleet › Show This Mac In The Window.  The pill names this Mac again and the sidebar lists only this Mac's bots.
