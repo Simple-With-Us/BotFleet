@@ -3404,32 +3404,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             };
             if (threadId) body.threadId = threadId;
             if (action.busyDelivery) body.busyDelivery = action.busyDelivery;
-            void api(`/api/bots/${action.botId}/messages`, {
-              method: "POST",
-              body: JSON.stringify(body),
-            })
-              .then((body: unknown) => {
-                const parsed = MessagePostResponseSchema.safeParse(body);
-                if (!parsed.success) {
-                  throw new Error("Invalid message post response.");
-                }
-                if ("queued" in parsed.data && parsed.data.queued) {
-                  rawDispatch({
-                    type: "pendingQueued",
-                    threadId: parsed.data.threadId,
-                    queueId: parsed.data.queueId,
-                    text: action.text,
-                    rawText: action.rawText,
-                    reply: action.reply,
-                    attachments: action.attachments ?? [],
-                    at: sentAt,
-                  });
-                }
-              })
-              .catch((error) => {
-                showError(error);
-                action.onError?.(error instanceof Error ? error.message : String(error));
-              });
+            return postAndAccept(`/api/bots/${action.botId}/messages`, JSON.stringify(body));
           };
           if (liveBot && pinnedThreadId && pinnedThreadId !== liveBot.threadId) {
             // `messages=0` skips the transcript. This path only checks the
