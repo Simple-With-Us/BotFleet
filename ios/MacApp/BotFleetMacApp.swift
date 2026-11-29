@@ -218,6 +218,8 @@ struct BotFleetMacApp: App {
                                             }
                                         )
                                     )
+                                    //  These are the harness on This Mac's settings (BF-2721).
+                                    .disabled(session.shownHost.isServer)
 
                                     Toggle(
                                         "Keep Server Running When Window Closes",
