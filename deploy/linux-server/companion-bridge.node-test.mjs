@@ -293,6 +293,10 @@ test("routes no shipped client calls are not forwarded, dead or not", () => {
   assert.equal(bridgeRouteDecision("POST", "/api/threads/t-1/respond").ok, true);
   assert.equal(bridgeRouteDecision("POST", "/api/bots/b-1/messages").ok, true);
   assert.equal(bridgeRouteDecision("POST", "/api/bots/b-1/interrupt").ok, true);
+  // A message into one of the bot's other conversations rides the same send
+  // door as the sidecar's list gives it, and only that spelling.
+  assert.equal(bridgeRouteDecision("POST", "/api/bots/b-1/threads/t-1/messages").ok, true);
+  assert.equal(bridgeRouteDecision("PUT", "/api/bots/b-1/threads/t-1/messages").ok, false);
 });
 
 test("unknown paths, wrong methods, and traversal are refused", () => {
