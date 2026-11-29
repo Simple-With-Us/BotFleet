@@ -97,6 +97,13 @@ read, never as proof the tree matches it.
   that the 2026-11-27 uninstall removed.  A rollback today is a fresh
   install from a published artifact plus retained user data, and the
   runbooks should say so wherever they still describe the rehearsal.
+- **The menu bar is close to parity; the native engine is not.**  BF-2729
+  brought back the Electron app's File and Help items.  On a Mac that runs
+  the app's own engine (This Mac with the Node harness uninstalled, which
+  is how the owner's Mac runs on Nov 29) four File rows are off, because
+  they ask for what the harness does and the engine does not have yet:  a
+  second conversation per bot and rooms (BF-2732), and both exports
+  (BF-2730).{G}Import Bots is the team library panel (BF-2731).
 - **Control disposition** (`control-disposition`, BF-2583) remains a
   decommission gate input: `mac-control/` is Swift, but its local
   half was built against the retired `:8799` routes and LaunchAgents,
