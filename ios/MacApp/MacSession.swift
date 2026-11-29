@@ -806,6 +806,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             let keepsPick = bot.map { picked == $0.threadId } ?? false
                 || waitingThreadPin.threadId == picked
                 || (bot == nil && waitingThreadPin.botId == botId)
+                || MacThreadList.isOtherThread(picked, of: bot)
             if !keepsPick {
                 selectedThreadId = nil
             }
