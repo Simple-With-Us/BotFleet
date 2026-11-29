@@ -1721,8 +1721,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard !Task.isCancelled else { return }
         installedServerState = state
         // BF-2705: a harness found uninstalled after the window connected
-        // (or failed to) moves This Mac's chat onto the native engine.
-        if harnessIsUninstalled, !isNativeConnection, servers.connectedRecordID != nil {
+        // (or failed to) moves This Mac's chat onto the native engine.  Only
+        // while This Mac is the host shown (BF-2721) and only once launch has
+        // chosen its route: a server's window is never replaced by this.
+        if harnessIsUninstalled, !isNativeConnection, !launchRoutePending,
+           servers.connectedRecordID == HostRecord.localID {
             connect()
         }
     }
