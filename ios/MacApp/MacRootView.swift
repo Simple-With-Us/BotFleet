@@ -542,8 +542,17 @@ struct MacDetailChatView: View {
 
                 Divider()
 
-                if let bot = session.activeBot, session.activeRoom == nil {
-                    MacContextMeterStrip(bot: bot, threadId: bot.threadId)
+                if let task = session.viewedThread {
+                    // Another conversation is read-only until it is made
+                    // active (BF-2727): the composer stays on the active one.
+                    MacViewingThreadBanner(task: task)
+                } else {
+                    if let bot = session.activeBot, session.activeRoom == nil {
+                        MacContextMeterStrip(bot: bot, threadId: bot.threadId)
+                    }
+
+                    // Composer Bar with Native Voice Dictation
+                    MacComposerBar(inputText: $inputText)
                 }
 
                 // Composer Bar with Native Voice Dictation
