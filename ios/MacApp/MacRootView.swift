@@ -32,6 +32,9 @@ public struct MacRootView: View {
             }
         }
         .navigationTitle(session.activeTitle)
+        .sheet(isPresented: $session.isPresentingNewRoom) {
+            MacNewRoomSheet()
+        }
         .onAppear {
             #if os(macOS)
             session.registerSettingsSceneOpener { openSettings() }
