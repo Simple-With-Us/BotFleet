@@ -240,3 +240,74 @@ test("packaging refuses a symlinked output parent or dangling output before invo
     assert.equal(existsSync(join(repo, "artifact")), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+// The signed branch of packageNativeHost: the create and attach probes are
+// separate, so a host can answer one spelling and not the other, and the
+// detach retries hdiutil when diskutil eject fails.  Both runs below drive
+// the real function with an injected probe and a mocked run, so the signed
+// path is covered without a signing identity or a notary key.
+async function packageSignedHost({ attachAnswers, ejectFails = false }) {
+  const root = mkdtempSync(join(tmpdir(), "bf-host-signed-")), repo = join(root, "repo");
+  mkdirSync(repo);
+  const calls = [];
+  const probeSpawn = (command, args) => {
+    calls.push([command, ...args]);
+    return { status: args[1] === "attach" && !attachAnswers ? 1 : 0 };
+  };
+  let ejectAttempts = 0;
+  const mountPayload = (mountPoint) => {
+    mkdirSync(join(mountPoint, "bin"), { recursive: true });
+    writeFileSync(join(mountPoint, "bin", "BotFleetNativeHost"), universal(), { mode: 0o755 });
+  };
+  const run = (command, args) => {
+    calls.push([command, ...args]);
+    if (command === "git") return args.includes("rev-parse") ? `${source}\n` : "";
+    if (command === "swift") {
+      if (!args.includes("--show-bin-path")) return "";
+      const arch = args[args.indexOf("--arch") + 1], binPath = join(root, `bin-${arch}`);
+      mkdirSync(binPath, { recursive: true });
+      writeFileSync(join(binPath, "BotFleetNativeHost"), thin({ arch }), { mode: 0o755 });
+      return `${binPath}\n`;
+    }
+    if (command === "/usr/bin/lipo") {
+      writeFileSync(args[args.indexOf("-output") + 1], universal(), { mode: 0o755 });
+      return "";
+    }
+    if (command === "/usr/bin/xcrun" && args[0] === "notarytool") return JSON.stringify({ status: "Accepted" });
+    if ((command === "/usr/sbin/diskutil" && args[1] === "create") || (command === "/usr/bin/hdiutil" && args[0] === "create")) {
+      writeFileSync(args[args.length - 1], "fixture-dmg");
+      return "";
+    }
+    if (command === "/usr/sbin/diskutil" && args[1] === "attach") return void mountPayload(args[args.indexOf("--mountPoint") + 1]);
+    if (command === "/usr/bin/hdiutil" && args[0] === "attach") return void mountPayload(args[args.indexOf("-mountpoint") + 1]);
+    if (command === "/usr/sbin/diskutil" && args[0] === "eject") {
+      ejectAttempts += 1;
+      if (ejectFails && ejectAttempts === 1) throw new Error("eject refused");
+      return "";
+    }
+    return "";
+  };
+  try {
+    const receipt = await packageNativeHost({ repoRoot: repo, output: join(root, "artifact"), build,
+      platform: "darwin", signIdentity: "Developer ID Application: Fixture", run, probeSpawn,
+      inspectSignature: signature,
+      readCredentials: async () => ({ p8: "fixture-p8", keyId: "FIXTUREKEY", issuerId: "fixture-issuer" }) });
+    return { receipt, calls };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+const saw = (calls, command, ...verbs) => calls.some(([c, ...rest]) => c === command && verbs.every((v, i) => rest[i] === v));
+test("signed packaging falls back to hdiutil attach when only diskutil create answers", async () => {
+  const { receipt, calls } = await packageSignedHost({ attachAnswers: false });
+  assert.equal(receipt.distributable, true);
+  assert.ok(saw(calls, "/usr/sbin/diskutil", "image", "create"), "create used diskutil");
+  assert.ok(!saw(calls, "/usr/sbin/diskutil", "image", "attach"), "attach did not use diskutil");
+  assert.ok(saw(calls, "/usr/bin/hdiutil", "attach"), "attach fell back to hdiutil");
+  assert.ok(saw(calls, "/usr/bin/hdiutil", "detach"), "detach used hdiutil");
+});
+test("signed packaging retries the detach with hdiutil when diskutil eject fails", async () => {
+  const { receipt, calls } = await packageSignedHost({ attachAnswers: true, ejectFails: true });
+  assert.equal(receipt.distributable, true);
+  assert.ok(saw(calls, "/usr/sbin/diskutil", "image", "attach"), "attach used diskutil");
+  assert.ok(saw(calls, "/usr/sbin/diskutil", "eject"), "detach tried diskutil eject first");
+  assert.ok(saw(calls, "/usr/bin/hdiutil", "detach"), "detach retried with hdiutil");
+});
