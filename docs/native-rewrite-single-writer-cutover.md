@@ -86,7 +86,7 @@ Those two files are the server's own record, on the server.  The comparison bel
 
 ```bash
 # On the Mac (Mac.Jays.Services).  Both lists are produced here,  so comm compares
-# two local files:  a list produced on the server (fleet-hetzner-nbg1) cannot be
+# two local files:  a list produced on the server host cannot be
 # compared with one on the Mac,  and a missing file makes comm print an error and
 # nothing on stdout,  which is what a passing check looks like.
 # The server's list is fetched over the tailnet behind the owner gate,  and the
@@ -95,7 +95,7 @@ Those two files are the server's own record, on the server.  The comparison bel
 # its own header from the configuration on standard input.
 for kind in routines webhooks; do
   code="$(curl -s -o /tmp/srv-$kind.json -w '%{http_code}' -m 10 --config - \
-    "http://100.69.77.26:8799/api/$kind" <<EOF
+    "http://<tailnet address>:8799/api/$kind" <<EOF
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 )"
@@ -114,7 +114,7 @@ Expected on Nov 2, 2026: one routine id and nothing else.
 # tailnet behind the owner gate:  a comparison that reuses a list from an earlier
 # step can compare a stale file and look like a pass.
 code="$(curl -s -o /tmp/srv-routines.json -w '%{http_code}' -m 10 --config - \
-  "http://100.69.77.26:8799/api/routines" <<EOF
+  "http://<tailnet address>:8799/api/routines" <<EOF
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 )"
@@ -136,7 +136,7 @@ Expected: `Fleet RAG Nightly Ingest`.  That routine is enabled on both hosts wi
 
 ```bash
 # On the server, over the tailnet, behind the owner gate.
-curl -sf -m 10 --config - http://100.69.77.26:8799/health <<EOF | jq -c .
+curl -sf -m 10 --config - http://<tailnet address>:8799/health <<EOF | jq -c .
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 ```
@@ -187,7 +187,7 @@ Expected: `false`.
 curl -sf -m 5 http://127.0.0.1:8799/api/routines \
   | jq -r '.routines[]|select(.enabled)|.id' | sort > /tmp/mac-routine-enabled.txt
 # On the Mac (Mac.Jays.Services).  Both lists are produced here,  so comm compares
-# two local files:  a list produced on the server (fleet-hetzner-nbg1) cannot be
+# two local files:  a list produced on the server host cannot be
 # compared with one on the Mac,  and a missing file makes comm print an error and
 # nothing on stdout,  which is what a passing check looks like.
 # The server's list is fetched over the tailnet behind the owner gate,  and the
@@ -196,7 +196,7 @@ curl -sf -m 5 http://127.0.0.1:8799/api/routines \
 # its own header from the configuration on standard input.
 for kind in routines webhooks; do
   code="$(curl -s -o /tmp/srv-$kind.json -w '%{http_code}' -m 10 --config - \
-    "http://100.69.77.26:8799/api/$kind" <<EOF
+    "http://<tailnet address>:8799/api/$kind" <<EOF
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 )"
@@ -229,7 +229,7 @@ Expected: `false`.
 
 ```bash
 # On the Mac, after the app has been pointed at the server.
-curl -sf -m 10 --config - http://100.69.77.26:8799/health <<EOF | jq -c .
+curl -sf -m 10 --config - http://<tailnet address>:8799/health <<EOF | jq -c .
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 ```
@@ -284,7 +284,7 @@ Run on the Mac.
 ```bash
 # 0. Confirm the gate one more time, on the Mac, immediately before.
 launchctl print gui/$(id -u)/app.botfleet.server | grep -E 'state = |pid = '
-curl -sf -m 10 --config - http://100.69.77.26:8799/health <<EOF | jq -c .
+curl -sf -m 10 --config - http://<tailnet address>:8799/health <<EOF | jq -c .
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 ```
@@ -435,7 +435,7 @@ Expected: `active`, and the health object.
 
 ```bash
 # From a client, the app still works.
-curl -sf -m 10 --config - http://100.69.77.26:8799/health <<EOF | jq -c .
+curl -sf -m 10 --config - http://<tailnet address>:8799/health <<EOF | jq -c .
 header = "x-botfleet-gate-token: $BF_GATE_TOKEN"
 EOF
 ```

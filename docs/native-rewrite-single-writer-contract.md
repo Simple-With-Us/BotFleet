@@ -16,13 +16,13 @@ Three things this contract does not do.
 
 The codebase already has an ownership fence, and it is the wrong shape for this question.  [electron/harness-ownership.mjs](../electron/harness-ownership.mjs#L56) writes `harness-owner.json` into the data root under a file lock: `{ version, pid, port, nonce }`, and refuses a second harness on the **same** data root while the recorded pid is alive.  The liveness test is deliberately fail-closed, so an inaccessible or reused pid is treated as alive (`isAlive` returns true for anything but `ESRCH`).
 
-That fence is exactly right for one machine, and exactly no help across two.  The Mac's harness owns `~/.botfleet` and the server's harness owns `/mnt/fleet-extra/apps/botfleet-server/data`.  Each holds a valid, live ownership record, and neither can see the other's.  Both hosts run the same harness code (`server/index.ts`), against the same store schema, with the same bot ids.  The two writers are therefore not merely two processes; they are two processes writing **the same logical state** under **different paths**.
+That fence is exactly right for one machine, and exactly no help across two.  The Mac's harness owns `~/.botfleet` and the server's harness owns `<runtime root>/data`.  Each holds a valid, live ownership record, and neither can see the other's.  Both hosts run the same harness code (`server/index.ts`), against the same store schema, with the same bot ids.  The two writers are therefore not merely two processes; they are two processes writing **the same logical state** under **different paths**.
 
 Whatever state both hosts can reach is state that can diverge, and today one routine can.
 
 ## The Measured Inventory
 
-Taken from the live hosts on Mon, Nov 2, 2026.  The Mac is `Mac.Jays.Services`, reached over the fleet alias `ssh mac`;  the server is `fleet-hetzner-nbg1`.  Those two names are the absolute identities used throughout this document.
+Taken from the live hosts on Mon, Nov 2, 2026.  The Mac is `Mac.Jays.Services`, reached over the fleet alias `ssh mac`;  the server is `<server host>`.  Those two names are the absolute identities used throughout this document.
 
 ### The Mac's writer
 
@@ -38,7 +38,7 @@ Taken from the live hosts on Mon, Nov 2, 2026.  The Mac is `Mac.Jays.Services`,
 | Launch state at survey | Loaded and running: `launchctl print gui/501/app.botfleet.server` reports `state = running`, `runs = 310`, `last exit code = 0` |
 | Launchd job environment | `HOME`, `PATH` and `BOTFLEET_SERVER_ROOT` only, as `launchctl print` reports it |
 | Infisical | **Reports itself off.**  `GET /api/infisical/status` answers `{"infisical":{"configured":false,"enabled":false,"source":"none","projectId":null,"hasClientId":true,"hasClientSecret":false,"vaultCount":0}}`,  because the route wraps the status in `infisical` and returns the secret field rows beside it. |
-| Zulip bridge | **Disabled for all 12 bots.**  The harness's own Infisical status answers `configured: false` and `enabled: false`, so every scoped read is refused before a request is made, and the log repeats every five minutes: `[zulip] <bot>: disabled — cannot read Infisical 9bf7417a-… prod /zulip: Infisical is not configured and turned on for this workspace.` |
+| Zulip bridge | **Disabled for all 12 bots.**  The harness's own Infisical status answers `configured: false` and `enabled: false`, so every scoped read is refused before a request is made, and the log repeats every five minutes: `[zulip] <bot>: disabled — cannot read Infisical <project id> prod /zulip: Infisical is not configured and turned on for this workspace.` |
 | Mac-only capabilities it carries today | The public webhook ingress, the Local VM, the iMessage relay, screen capture and desktop control |
 | Public ingress | `https://botfleet.jays.services` reaches the **Mac's** harness:  `curl -sf https://botfleet.jays.services/api/health` answers `{"app":"botfleet","pid":2369,…}`, which is the Mac's pid and not the server's `2239131`.  The tunnel is the Mac's `cloudflared` process |
 
@@ -48,15 +48,16 @@ Taken from the live hosts on Mon, Nov 2, 2026.  The Mac is `Mac.Jays.Services`,
 |---|---|
 | Unit | `botfleet-server.service`, `enabled`, `Active: active (running)` since Nov 1, 15:22 |
 | Unit source | [deploy/linux-server/botfleet-server.service.in](../deploy/linux-server/botfleet-server.service.in) |
-| ExecStart | `/mnt/fleet-extra/apps/botfleet-server/node/bin/node --experimental-strip-types /mnt/fleet-extra/Code/BotFleet-server/server/index.ts` |
-| Runtime root | `BF_ROOT=/mnt/fleet-extra/apps/botfleet-server` |
-| State root | `OMB_DATA_DIR=/mnt/fleet-extra/apps/botfleet-server/data`, same file names as the Mac's |
-| Listeners | `127.0.0.1:8799`, `127.0.0.1:8800`, `100.69.77.26:8799` (tailnet) and `[fd7a:…]:8799` |
+| ExecStart | `<runtime root>/node/bin/node --experimental-strip-types <code checkout>/server/index.ts` |
+| Runtime root | `BF_ROOT=<runtime root>` |
+| State root | `OMB_DATA_DIR=<runtime root>/data`, same file names as the Mac's |
+| Listeners | `127.0.0.1:8799`, `127.0.0.1:8800`, `<tailnet address>:8799` (tailnet) and `[fd7a:…]:8799` |
 | Owner gate | `deploy/linux-server/owner-gate.mjs` in front of the harness on `127.0.0.1:8798`; a tailnet request carries `x-botfleet-gate-token` |
-| Environment | `EnvironmentFile=/mnt/fleet-extra/apps/botfleet-server/config/server.env`, which sets `INFISICAL_PROJECT_ID` and `INFISICAL_TOKEN` |
-| Infisical | **Configured and live.**  `GET /api/infisical/status` answers `{"infisical":{"configured":true,"enabled":true,"source":"env","projectId":"836aebe2-c8f7-4e09-978e-7e3e82500bce","hasToken":true,"vaultCount":44}}`, with no last error and the same `infisical` wrapper as the Mac's |
+| Environment | `EnvironmentFile=<runtime root>/config/server.env`, which sets `INFISICAL_PROJECT_ID` and `INFISICAL_TOKEN` |
+| Infisical | **Configured and live.**  `GET /api/infisical/status` answers `{"infisical":{"configured":true,"enabled":true,"source":"env","projectId":"<project id>","hasToken":true,"vaultCount":44}}`, with no last error and the same `infisical` wrapper as the Mac's |
 | Zulip bridge | **Enabled.**  The server processed a live inbound message for `BF-Director` on Nov 2 at 22:10 UTC and carries a `data/zulip/` spool that the Mac does not have |
-| Sandbox | `ProtectSystem=strict`, `ReadWritePaths=/mnt/fleet-extra`, `PrivateTmp`, `ProtectControlGroups`, `KillMode=mixed`; the unit also has `AllowedCPUs` and `CPUWeight` drop-ins |
+| Sandbox | `ProtectSystem=strict`, `ReadWritePaths=<data volume>`, `PrivateTmp`, `ProtectControlGroups`, `KillMode=mixed`; the unit also has `AllowedCPUs` and `CPUWeight` drop-ins |
+| Layout note | The rows above record the live layout on the server host, with the private values shown as placeholders. The unit template carries install-time placeholders, and the live runtime root differs from the defaults in `deploy/linux-server/common.sh`; the P-BF-6 live-status handoff records the live paths. |
 
 ### Where the two writers overlap
 
@@ -77,7 +78,7 @@ The one live double-write is `6d74f498` *Fleet RAG Nightly Ingest*, owned by `BF
 
 ### Every placement names an absolute host and container identity
 
-A placement is named, never merely relative.  "This Mac", "the server", "the local machine" and "the cloud VM" are not identities:  a reader cannot tell which host is meant, and on a phone, or in a desktop app attached to a remote host, they read as the wrong machine.  A placement states the absolute host identity, and where a desktop is involved, the container that carries it.  The two hosts in this contract are `Mac.Jays.Services` and `fleet-hetzner-nbg1`.
+A placement is named, never merely relative.  "This Mac", "the server", "the local machine" and "the cloud VM" are not identities:  a reader cannot tell which host is meant, and on a phone, or in a desktop app attached to a remote host, they read as the wrong machine.  A placement states the absolute host identity, and where a desktop is involved, the container that carries it.  The two hosts in this contract are `Mac.Jays.Services` and `<server host>`.
 
 Four things are named apart, because they are four different things and the owner acts on them separately:
 
@@ -114,7 +115,7 @@ Until the native epoch fence in `docs/plans/2026-10-29-native-server-mode.md` la
 |---|---|---|
 | Is the job loaded? | `launchctl print gui/$(id -u)/app.botfleet.server` finds a service | `systemctl is-active botfleet-server.service` is `active` |
 | Who is the process? | `launchctl print` names `pid` and `port` | `systemctl show botfleet-server.service -p MainPID` names it |
-| Does it answer? | `curl -sf http://127.0.0.1:8799/health` returns 200 | `curl -sf http://100.69.77.26:8799/health` returns 200 behind the owner gate |
+| Does it answer? | `curl -sf http://127.0.0.1:8799/health` returns 200 | `curl -sf http://<tailnet address>:8799/health` returns 200 behind the owner gate |
 
 **Exactly one of those two columns may be true.**  If both are true, the deployment has two writers and the contract is violated; that is the alarm condition, and the response is to stop the Mac's harness first, because the server is the writer.  If neither is true, the deployment has no writer and the response is the rollback.  The cutover's soak runs while the Mac's writer is still loaded and unused,  so it is a proof about the server and not about the contract's state:  it is the `soak-24h-server-writer` evidence,  the one-writer state is reached at the end of the retirement,  and BF-2515's `soak-24h-no-node` evidence,  which is a day with the Mac's harness stopped,  belongs after it.
 
