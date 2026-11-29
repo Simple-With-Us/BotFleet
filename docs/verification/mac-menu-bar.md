@@ -27,7 +27,7 @@ xcodebuild -project BotFleet.xcodeproj -scheme BotFleetMac -configuration Debug 
   -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 ```
 
-Native Mac UI is verified through code review and CI, per the repository rule.
+Native Mac UI is verified through code review and CI, per the repository rule.  New Thread… needs a harness (on This Mac without one the native engine keeps each bot to its main conversation), is off while the bot works or a room is selected, and a harness also refuses it when the workspace keeps one conversation per bot;  the refusal is shown where the sidebar shows fleet actions.
 
 ## On An Installed App
 
