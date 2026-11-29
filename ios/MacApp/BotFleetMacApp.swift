@@ -126,6 +126,11 @@ struct BotFleetMacApp: App {
                 }
                 .keyboardShortcut("n", modifiers: [.command])
                 .disabled(session.isCreatingBot || !session.status.isConnected)
+                Button("New Thread…") {
+                    Task { await session.createThreadOnActiveBot() }
+                }
+                .keyboardShortcut("t", modifiers: [.command])
+                .disabled(!session.canCreateThreadOnActiveBot)
                 Button("Open Data Folder") {
                     session.openDataFolder()
                 }
