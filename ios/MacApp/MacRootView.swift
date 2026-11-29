@@ -457,7 +457,6 @@ struct MacViewingThreadBanner: View {
         case .switchThenSend, .none:
             return "This is not the active conversation; a message sent here makes it the active one."
         }
-        return "This is not the active conversation, so it is read-only here."
     }
 
     private var switchHelp: String {
