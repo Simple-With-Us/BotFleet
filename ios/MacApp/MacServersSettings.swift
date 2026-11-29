@@ -18,6 +18,7 @@ struct MacServersSettings: View {
     /// The host the chat window shows right now (BF-2721).
     let shown: MacWindowRoute
     let onLocalSaved: (HostRecord) -> Void
+    let onShow: (HostRecord) -> Void
     @State private var editor: ServerEditor?
     @State private var removing: HostRecord?
 
