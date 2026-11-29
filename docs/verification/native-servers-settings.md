@@ -2,7 +2,7 @@
 
 BF-2603 implements slice 6 of the approved native server plan.  Settings › Servers lists the editable This Mac anchor and saved servers.  Add saves metadata; Test verifies an exact origin and enrolls a fresh token after the complete handshake succeeds.  Rename changes only a display name.  Remove checks the current connection, controller, leases, and saved/applied selections before deleting a token and metadata.
 
-The app starts on This Mac.  Adding or testing a server does not change chat, actions, events, placement, or the current connection.  A saved remote origin cannot be edited in place.  This Mac has an explicit loopback HTTP address edit; the general store operation continues to reject origin changes.
+The app starts on This Mac, or on the server that an applied `serverFirst` placement names (BF-2721).  Adding or testing a server does not change chat, actions, events, placement, or the current connection; only Show In The Window does.  A saved remote origin cannot be edited in place.  This Mac has an explicit loopback HTTP address edit; the general store operation continues to reject origin changes.
 
 ## Isolated Recipe
 
