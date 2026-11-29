@@ -960,6 +960,72 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    /// Reconnects to the host the window shows: the server it last showed, or
+    /// This Mac.
+    public func reconnect() {
+        if case .server(let id, _) = shownHost, let record = servers.hosts.first(where: { $0.id == id }) {
+            connect(host: record)
+        } else {
+            connect()
+        }
+    }
+
+    /// Points the window at a host.  Changing hosts empties the window first:
+    /// bots and threads shown for one host must not linger under another's
+    /// name while the next one loads.
+    private func show(_ route: MacWindowRoute) {
+        if shownHost != route {
+            state = CompanionState()
+            selection = nil
+            selectedThreadId = nil
+        }
+        shownHost = route
+    }
+
+    /// Shows a server in the window (BF-2721).
+    ///
+    /// The route is the owner gate in front of the server, dialed with the
+    /// credential the owner enrolled when the server was tested.  It is the
+    /// harness API, so the window lists, reads, sends and adds on the server
+    /// as it does on This Mac.  `host` and `port` are left on This Mac: the
+    /// clients built from them ask the lifecycle and control routes, which
+    /// only the harness on This Mac answers.
+    private func connectServer(_ record: HostRecord) {
+        let route = MacWindowRoute.route(for: record)
+        show(route)
+        disconnect()
+        status = .connecting
+        servers.connectedRecordID = record.id
+        let generation = connectionGeneration
+        streamTask = Task { [weak self] in
+            await self?.runServerConnection(record: record, route: route, generation: generation)
+        }
+    }
+
+    private func runServerConnection(record: HostRecord, route: MacWindowRoute, generation: UUID) async {
+        // The keychain can wait for the system, so the credential is read off
+        // the synchronous path; a disconnect or a switch to another host
+        // while it loads wins.
+        let credential = await servers.credential(for: record)
+        guard connectionGeneration == generation, !Task.isCancelled else { return }
+        guard let credential else {
+            servers.connectedRecordID = nil
+            status = .failed(MacServerWindowPolicy.credentialMissing)
+            syncSystemSurfaces(force: true)
+            return
+        }
+        guard let connection = try? record.companionConnection() else {
+            servers.connectedRecordID = nil
+            status = .failed(MacServerWindowPolicy.addressInvalid)
+            syncSystemSurfaces(force: true)
+            return
+        }
+        let client = CompanionClient(connection: connection, token: nil, gateCredential: credential)
+        self.client = client
+        await runConnectionLoop(client: client, endpoint: route.endpointLabel(thisMacLabel: record.origin.url.absoluteString),
+                                generation: generation, route: route)
+    }
+
     /// Called once when the desktop app is deliberately launched.
     ///
     /// The launch clears the deliberate-stop sentinel so the launchd wrapper is
