@@ -1319,7 +1319,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 self.reconnectAttempt = 0
                 self.syncSystemSurfaces(force: true)
 
-                let stream = try client.events(since: state.cursor, screens: true)
+                let stream = try client.events(since: state.cursor, screens: plan.wantsScreenFrames)
                 for try await frame in stream {
                     if Task.isCancelled || connectionGeneration != generation { break }
                     self.state.apply(frame)
