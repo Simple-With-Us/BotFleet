@@ -93,7 +93,9 @@ test("a boot that keeps failing is named at once instead of waiting out the dead
   assert.match(r.stderr, /never started booting/);
   assert.match(r.stderr, /domain=FakeError/);
   // The old form polled a device that never began booting for the whole
-  // deadline before calling it a timeout.
+  // deadline before calling it a timeout.  A refusal is now named on the
+  // next poll, and this test shortens the retry window to a second, so the
+  // failure arrives in seconds rather than in the production minutes.
   assert.ok(r.elapsedMs < 30_000, `took ${r.elapsedMs}ms`);
 });
 

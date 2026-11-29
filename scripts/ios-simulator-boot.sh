@@ -64,9 +64,10 @@ while (( $(date +%s) < DEADLINE )); do
 
   # Give this attempt its window, then decide whether to re-kick the boot.
   if [[ -n "$LAST_ERROR" ]]; then
-    # A refused boot never began booting, so it does not need the rest of
-    # the budget.
-    ATTEMPT_DEADLINE=$(( $(date +%s) + RETRY_AFTER ))
+    # A refused boot never began booting: the state check below names the
+    # attempt on the next poll and the outer loop kicks the boot again, so
+    # no retry window is spent on a device that cannot start.
+    ATTEMPT_DEADLINE=$(date +%s)
   elif (( attempt >= ATTEMPTS )); then
     # The last attempt is spent, so the rest of the budget is the only thing
     # left to give a slow device.
