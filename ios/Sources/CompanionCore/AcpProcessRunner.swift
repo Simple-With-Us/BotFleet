@@ -68,6 +68,16 @@ public enum MuseModelSelection: Equatable, Sendable {
     case wireValue(String)
 }
 
+/// Outcome of matching a requested model against the `model` config option a
+/// Cursor session advertised.
+public enum CursorModelSelection: Equatable, Sendable {
+    /// The session advertises no `model` config option:  the switch is skipped
+    /// and the session keeps the CLI's own default model.
+    case unsupported
+    /// The advertised wire value for the requested model, sent back verbatim.
+    case wireValue(String)
+}
+
 /// One decoded MiniMax Code model selection, from an ACP wire value of the shape
 /// `m:<providerId>:<modelId>:u` (no variant) or `m:<providerId>:<modelId>:v[:<variant>]`.
 public struct McodeModelWireValue: Equatable, Sendable {
@@ -368,6 +378,20 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                     }
                 }
 
+                if kind == .cursor, let modelId = input.modelId, !modelId.isEmpty {
+                    switch try Self.resolveCursorModelSelection(requestedModel: modelId, sessionReply: sessionReply) {
+                    case .unsupported:
+                        // The session advertises no `model` option, so it keeps the CLI's own default.
+                        break
+                    case .wireValue(let wireValue):
+                        try await coordinator.applyConfigOption(
+                            sessionId: sessionId,
+                            configId: "model",
+                            requestedValue: wireValue
+                        )
+                    }
+                }
+
                 if kind == .grok, let modelId = input.modelId, !modelId.isEmpty {
                     let models = sessionReply["models"] as? [String: Any]
                     let currentModelId = models?["currentModelId"] as? String
@@ -522,6 +546,55 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         throw EngineDriverError.protocolError(
             code: "unknown_model",
             message: "MiniMax Code does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
+        )
+    }
+
+    /// Resolves a requested model against the `model` config option a Cursor
+    /// session advertised in `session/new` or `session/load`.
+    ///
+    /// Cursor rides the standard ACP config-option contract with no wire
+    /// format of its own to decode, so the request is matched against what
+    /// the session advertised — the advertised value, its display name, or a
+    /// prefixed wire value's model id — and the advertised value goes back
+    /// verbatim;  nothing is synthesized.  A session that advertises no
+    /// `model` option keeps the CLI's own default and the switch is skipped;
+    /// a session that advertises options but not the requested model fails
+    /// the turn, the same closed behavior as the mcode and grok resolvers,
+    /// so an explicit model selection is never silently dropped (`BF-2709`).
+    public static func resolveCursorModelSelection(
+        requestedModel: String,
+        sessionReply: [String: Any]
+    ) throws -> CursorModelSelection {
+        guard let configOptions = sessionReply["configOptions"] as? [[String: Any]],
+              let modelOption = configOptions.first(where: { ($0["id"] as? String) == "model" }),
+              let options = modelOption["options"] as? [[String: Any]] else {
+            return .unsupported
+        }
+
+        let wanted = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for option in options {
+            let wireValue = option["value"] as? String
+            let candidates = [
+                wireValue,
+                option["name"] as? String,
+            ].compactMap { $0?.lowercased() }
+            if candidates.contains(wanted) {
+                guard let wireValue, !wireValue.isEmpty else {
+                    throw EngineDriverError.protocolError(
+                        code: "unknown_model",
+                        message: "Cursor advertised the selected model \(requestedModel) without a value"
+                    )
+                }
+                return .wireValue(wireValue)
+            }
+        }
+
+        let names = options
+            .map { ($0["name"] as? String) ?? ($0["value"] as? String) ?? "?" }
+            .joined(separator: ", ")
+        throw EngineDriverError.protocolError(
+            code: "unknown_model",
+            message: "Cursor does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
         )
     }
 

@@ -355,8 +355,13 @@ public enum EngineReplayCatalog {
     /// turn-start acknowledgement.
     public static func standaloneFixtures(for family: EngineReplayFamily) -> [EngineReplayFixture] {
         switch family {
-        case .antigravity, .claude, .muse, .cursor:
+        case .antigravity, .claude, .muse:
             return []
+        case .cursor:
+            return [
+                EngineReplayHarness.cursorSelectsAdvertisedModelFixture(),
+                EngineReplayHarness.cursorRejectsUnadvertisedModelFixture(),
+            ]
         case .codex:
             return [EngineReplayHarness.codexEarlyToolBeforeTurnStartErrorFixture()]
         case .grok:

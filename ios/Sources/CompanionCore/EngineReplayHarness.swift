@@ -730,6 +730,81 @@ public enum EngineReplayHarness {
         )
     }
 
+    /// Cursor's model selection rides the session's advertised `model` config
+    /// option:  the requested picker id matches an advertised option and the
+    /// advertised value goes back verbatim.
+    public static func cursorSelectsAdvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-select",
+            botId: "bot-cursor",
+            prompt: "Run with the advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-sets-advertised-selected-model",
+            family: .cursor,
+            title: "Cursor applies the advertised selected model",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-select","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-select","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the selected model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":14}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-select"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the selected model."),
+                .completed(stopReason: "end_turn", inputTokens: 90, outputTokens: 14)
+            ]
+        )
+    }
+
+    public static func cursorRejectsUnadvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-reject",
+            botId: "bot-cursor",
+            prompt: "Fail closed on an unadvertised model",
+            modelId: "no-such-model-99",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-rejects-unadvertised-selected-model",
+            family: .cursor,
+            title: "Cursor refuses a model the session does not advertise",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-reject","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-reject"),
+                .error(
+                    code: "unknown_model",
+                    message: "Cursor does not offer no-such-model-99 for this login - available: Composer 2.5"
+                )
+            ]
+        )
+    }
+
     public static func grokMismatchedToolOwnerFixture() -> EngineReplayFixture {
         let identity = NativeToolIdentity(
             hostId: "mac:test",
