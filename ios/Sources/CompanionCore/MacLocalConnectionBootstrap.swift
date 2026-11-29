@@ -1,6 +1,7 @@
 import Foundation
 
-/// Startup must finish reading saved hosts before selecting the local route.
+/// Startup must finish reading saved hosts before selecting the route the
+/// window shows: This Mac, or a server the applied placement names (BF-2721).
 @MainActor
 public enum MacLocalConnectionBootstrap {
     public static func run(
