@@ -3,8 +3,8 @@ import XCTest
 @testable import CompanionCore
 
 final class MacMenuDestinationsTests: XCTestCase {
-    func testTheDocumentationIsTheProductSiteOverHTTPS() {
-        XCTAssertEqual(MacMenuDestinations.documentation.absoluteString, "https://botfleet.app")
+    func testTheDocumentationIsTheRepositoryOverHTTPS() {
+        XCTAssertEqual(MacMenuDestinations.documentation.absoluteString, "https://github.com/Simple-With-Us/BotFleet")
         XCTAssertEqual(MacMenuDestinations.documentation.scheme, "https")
     }
 }
