@@ -80,7 +80,9 @@ public protocol MacSessionSourceProtocol: AnyObject {
 
 @MainActor
 public final class MacSession: ObservableObject, MacSessionSourceProtocol {
-    @Published public var state: CompanionState = CompanionState()
+    @Published public var state: CompanionState = CompanionState() {
+        didSet { reconcileViewedThreadPick() }
+    }
     @Published public var status: MacConnectionStatus = .disconnected
     @Published public var selection: SidebarSelection? {
         didSet {
