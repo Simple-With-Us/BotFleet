@@ -1274,7 +1274,8 @@ struct ChatView: View {
         // A recording is linked to the conversation it was captured in, and
         // the route into another conversation carries text only.
         if recording != nil, viewedThreadId != nil, viewedThreadId != current.threadId {
-            dictation.discardRecording()
+            // Keep the capture:  it belongs to the conversation it was
+            // recorded in, and refusing this send must not destroy it.
             return nil
         }
         draft = ""
@@ -1288,7 +1289,7 @@ struct ChatView: View {
         bottomScrollRequest &+= 1
         SoundEffects.playSent()
         Haptics.impact(.medium)
-        let threadId = current.threadId
+        let threadId = viewedThreadId ?? current.threadId
         let priorUserMessageIDs = Set(
             session.state.transcript(forThread: threadId)
                 .filter { $0.role == .user }
@@ -1330,6 +1331,10 @@ struct ChatView: View {
     }
 
     private func steerSend() {
+        // A message sent into a viewed conversation queues there and
+        // steers nothing:  the interrupt would land on the bot's active
+        // conversation, cancelling a turn the message never joined.
+        if let viewed = viewedThreadId, viewed != current.threadId { return }
         // Interrupt only once the harness has accepted the send.  A fixed
         // 300ms sleep was a guess at how long the POST takes: on a slower run
         // it elapsed first, the interrupt landed on the running turn, and the
@@ -1773,8 +1778,16 @@ struct ChatView: View {
         guard let viewed = viewedThreadId, viewed != current.threadId else {
             return "Sends your message"
         }
+        if dictation.recordedWAV != nil {
+            return "Recordings cannot be sent into another conversation"
+        }
         let title = botTaskTitle(viewed)
-        let name = title?.isEmpty == false ? title! : "the conversation on screen"
+        let name: String
+        if let title, !title.isEmpty {
+            name = title
+        } else {
+            name = "the conversation on screen"
+        }
         return current.busy == true
             ? "Queues your message in \u{201C}\(name)\u{201D} while \(current.name) works"
             : "Sends your message in \u{201C}\(name)\u{201D}"
