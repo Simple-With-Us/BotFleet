@@ -9,6 +9,13 @@ import Foundation
 /// rules:  the block layout it writes, the block literal it writes for a
 /// value with line breaks, and the quoting it applies to every value a
 /// plain scalar would read back as something else.
+///
+/// One difference is deliberate.  The library writes the control characters
+/// and the Unicode line terminators (NEL, LS and PS) as they stand, and a
+/// YAML reader that splits on the Unicode line-break set would cut a value
+/// in two.  This emitter escapes them instead, because the file is read by
+/// other systems' parsers.  Every other value is written exactly as the
+/// library writes it.
 public enum MacPackageYAML {
     /// One value in the document, with its place in the order kept.
     public indirect enum Node {
