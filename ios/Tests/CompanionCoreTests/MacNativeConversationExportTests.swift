@@ -187,8 +187,8 @@ final class MacNativeConversationExportTests: XCTestCase {
             ]
         )
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
-        XCTAssertEqual(conversations.count, 1)
-        XCTAssertEqual(conversations.first?["threadId"] as? String, "t")
+        XCTAssertEqual(conversations.map { $0["threadId"] as? String }, ["main"])
+        XCTAssertEqual(conversations.first?["owner"] as? [String: String], ["kind": "bot", "id": "live", "name": "Live"])
     }
 
     func testOrphanThreadsAreOmittedBecauseTheHarnessOnlyExportsLiveOwners() {
