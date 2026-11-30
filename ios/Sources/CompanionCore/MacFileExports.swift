@@ -55,7 +55,7 @@ public enum MacFileExports {
         /// The same file, with the bots left out of it named.
         public func withSkippedBots(_ names: [String]) -> Conversations {
             var copy = self
-            copy.skippedBotCount = count
+            copy.skippedBotNames = names
             return copy
         }
     }
