@@ -37,6 +37,18 @@ public enum MacNativePlaybookExport {
         public let summary: String
         public let triggers: [String]
         public let instructions: String
+
+        /// The same playbook with its text trimmed, the way the package
+        /// schema reads it.
+        var trimmed: Playbook {
+            Playbook(
+                key: key,
+                name: name.trimmed,
+                summary: summary.trimmed,
+                triggers: triggers.map { $0.trimmed },
+                instructions: instructions.trimmed
+            )
+        }
     }
 
     /// One connected app a bot needs, kept as setup intent only.
