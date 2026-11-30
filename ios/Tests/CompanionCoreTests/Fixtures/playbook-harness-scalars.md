@@ -156,6 +156,76 @@ agents:
     description: ends with newline
     appearance:
       color: purple
+  - key: bot-23
+    name: Bot 23
+    title: |-
+      double
+
+      newline
+    description: |-
+      double
+
+      newline
+    appearance:
+      color: purple
+  - key: bot-24
+    name: Bot 24
+    title: |-
+      a
+
+      b
+    description: |-
+      a
+
+      b
+    appearance:
+      color: purple
+  - key: bot-25
+    name: Bot 25
+    title: |-
+      trailing
+      space 
+      inside
+    description: |-
+      trailing
+      space 
+      inside
+    appearance:
+      color: purple
+  - key: bot-26
+    name: Bot 26
+    title: |-
+      line
+       space
+    description: |-
+      line
+       space
+    appearance:
+      color: purple
+  - key: bot-27
+    name: Bot 27
+    title: "0x1A"
+    description: "0x1A"
+    appearance:
+      color: purple
+  - key: bot-28
+    name: Bot 28
+    title: "1e3"
+    description: "1e3"
+    appearance:
+      color: purple
+  - key: bot-29
+    name: Bot 29
+    title: "- dash"
+    description: "- dash"
+    appearance:
+      color: purple
+  - key: bot-30
+    name: Bot 30
+    title: "? q"
+    description: "? q"
+    appearance:
+      color: purple
 ---
 
 # Scalar Crew
