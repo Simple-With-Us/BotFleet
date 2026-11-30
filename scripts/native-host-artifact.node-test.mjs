@@ -155,9 +155,15 @@ test("setuid files and sticky directories are refused like writable ones", { ski
 // The native release lane's read token is scoped to exactly one folder, and
 // the fetcher refuses a token whose scope does not match the folder asked for.
 // The fixture answers for that folder, and for any narrower grant it refuses.
-// No fixture here is credential-shaped:  the key marker is assembled at run time.
+// The fixture key below is a literal, and it is not credential-shaped:  its
+// body is the word "fixture", which is not base64 key material, so the
+// repository's own secret scan reads the file and finds nothing.  The
+// literal stays written as one piece on purpose:  a source file that names a
+// PEM header is a file the hosted relay cannot patch (OPS-1130), and
+// rewriting the literal to dodge that scanner is how this file ended up
+// here.  The fix belongs in the scanner, not in the source.
 const releaseProject = "836aebe2-c8f7-4e09-978e-7e3e82500bce", releaseFolder = "/botfleet-server";
-const fixtureKey = () => Buffer.from(`${["-----BEGIN", "PRIVATE", "KEY-----"].join(" ")}\nfixture\n${["-----END", "PRIVATE", "KEY-----"].join(" ")}\n`).toString("base64");
+const fixtureKey = () => Buffer.from("-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----\n").toString("base64");
 function notaryFetch({ scope = releaseFolder, names = {}, requests = [] } = {}) {
   return async (url) => {
     requests.push(String(url));
