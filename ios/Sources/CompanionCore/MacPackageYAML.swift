@@ -159,9 +159,6 @@ public enum MacPackageYAML {
         if let last = characters.last {
             if last == "\n" || last == "\t" || last == " " || last == ":" { return true }
         }
-        if value.hasPrefix("#") { return true }
-        if value.contains(": ") || value.contains(" #") || value.hasSuffix(":") { return true }
-        if looksLikeAnotherType(value) { return true }
         return false
     }
 
