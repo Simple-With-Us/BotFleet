@@ -998,7 +998,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 return
             }
             guard try await save(conversations.file, name: conversations.fileName, type: .json) else { return }
-            fleetActionNotice = MacFileExports.savedNotice(conversationCount: conversations.conversationCount)
+            fleetActionNotice = MacFileExports.savedNotice(
+                conversationCount: conversations.conversationCount,
+                skippedBotCount: conversations.skippedBotCount
+            )
         } catch is CancellationError {
         } catch {
             fleetActionErrorMessage = "Exporting conversations failed: \(error.localizedDescription)"
