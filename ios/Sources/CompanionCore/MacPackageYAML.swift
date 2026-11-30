@@ -66,7 +66,14 @@ public enum MacPackageYAML {
                 return ["\(pad)\(key): []"]
             case let .map(entries) where entries.isEmpty:
                 return ["\(pad)\(key): {}"]
-            case .string, .int, .double, .bool:
+            case let .string(text):
+                // A value with line breaks is written as a block literal,
+                // the way the library writes it.
+                if let block = blockLiteral(text, indent: indent + 2) {
+                    return ["\(pad)\(key): \(block.header)"] + block.lines
+                }
+                return ["\(pad)\(key): \(scalar(text))"]
+            case .int, .double, .bool:
                 return ["\(pad)\(key): \(scalarText(value))"]
             default:
                 return ["\(pad)\(key):"] + lines(value, indent: indent + 2)
