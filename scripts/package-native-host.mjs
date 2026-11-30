@@ -182,10 +182,17 @@ export async function packageNativeHost({ repoRoot, output, build, unsignedDevel
       } finally {
         try { run(...diskImageDetachCommand(useDiskutilAttach, mounted)); }
         catch {
+          let detachFailed = true;
           try {
-            if (!useDiskutilAttach) throw new Error("primary detach failed");
-            run(...diskImageDetachCommand(false, mounted));
-          } catch { safeCleanup = false; refused(); } // Never recursively remove a possibly mounted tree.
+            // The primary detach already used the hdiutil spelling, so a retry
+            // would repeat it.  Flag the failure instead of throwing inside the
+            // finally, which would swallow the error that got us here.
+            if (useDiskutilAttach) {
+              run(...diskImageDetachCommand(false, mounted));
+              detachFailed = false;
+            }
+          } catch { /* The fallback detach failed too; the refusal below covers both cases. */ }
+          if (detachFailed) { safeCleanup = false; refused(); } // Never recursively remove a possibly mounted tree.
         }
       }
     }
