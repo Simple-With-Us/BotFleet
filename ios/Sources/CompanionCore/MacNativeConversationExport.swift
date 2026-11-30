@@ -17,6 +17,26 @@ import Foundation
 /// is rebuilt from the two:  the stored JSON first, then the columns that
 /// hold its id, its time, its role, its kind and its text.
 public enum MacNativeConversationExport {
+    /// One live bot as the native store holds it, with the exact task order
+    /// the harness exports (new tasks are at the front of `tasks`).
+    public struct BotRecord {
+        public let id: String
+        public let name: String
+        public let threadId: String
+        /// The bot model and each `BotTask` carry this stamp in milliseconds,
+        /// as the harness does.
+        public let createdAtMilliseconds: Double
+        public let tasks: [BotTask]
+
+        public init(id: String, name: String, threadId: String, createdAtMilliseconds: Double, tasks: [BotTask]) {
+            self.id = id
+            self.name = name
+            self.threadId = threadId
+            self.createdAtMilliseconds = createdAtMilliseconds
+            self.tasks = tasks
+        }
+    }
+
     /// One conversation, ready for the file.
     public struct Conversation {
         public let threadId: String
