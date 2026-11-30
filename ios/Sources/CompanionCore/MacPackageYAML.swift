@@ -85,6 +85,11 @@ public enum MacPackageYAML {
         }
     }
 
+    /// A rendered value's lines, the empty ones kept.
+    private static func renderedLines(_ text: String) -> [String] {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    }
+
     private static func scalarText(_ node: Node) -> String {
         switch node {
         case let .string(value): return scalar(value)
