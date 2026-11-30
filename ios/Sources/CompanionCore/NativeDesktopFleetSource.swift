@@ -23,9 +23,9 @@ public struct NativeDesktopFleetSnapshot: Sendable {
 /// harness's `GET /api/fleet` and event stream.
 ///
 /// A stored bot's record is the harness's own bot JSON, so it decodes as the
-/// same `Bot` the harness sends, and its main thread's newest page of
-/// transcript is attached the way a harness snapshot attaches it, with
-/// `hasMore` saying whether older messages exist.  Messages are the
+/// same `Bot` the harness sends.  The snapshot attaches persisted conversation
+/// summaries and the main thread's newest page of messages, with `hasMore`
+/// saying whether older messages exist.  Messages are the
 /// dispatcher's `MessageRecord`s in the shape the window folds: `assistant`
 /// reads as the bot, times become milliseconds.
 /// `settledFrames(threadId:)` is the `settled` hook
@@ -45,10 +45,9 @@ public struct NativeDesktopFleetSource: Sendable {
     }
 
     /// Every stored bot whose record decodes as a `Bot`, each with its main
-    /// thread's newest stored messages.  A record that does not decode,
-    /// names another bot's id, or whose transcript cannot be read is left
-    /// out and named in `skipped`, never guessed at, and never costs the
-    /// rest of the fleet.
+    /// thread's newest stored messages and its owned conversation summaries.
+    /// Invalid records and records whose conversations cannot be read are
+    /// named in `skipped`.
     public func snapshot() async throws -> NativeDesktopFleetSnapshot {
         let records = try await database.loadBots()
         let decoder = JSONDecoder()
@@ -69,9 +68,30 @@ public struct NativeDesktopFleetSource: Sendable {
                 continue
             }
             do {
+                if let main = try await database.loadThread(id: bot.threadId), main.botId != bot.id {
+                    skipped.append(NativeDesktopFleetSkip(
+                        botId: record.id, reason: "the stored main conversation does not belong to this bot"
+                    ))
+                    continue
+                }
                 let page = try await recentTranscript(threadId: bot.threadId)
                 bot.messages = page.messages
                 bot.hasMore = page.hasMore
+
+                // SQLite's unlimited window keeps a bot's older conversations visible.
+                let ownedThreads = try await database.loadThreads(forBot: bot.id, limit: -1)
+                let persistedTasks = Dictionary(
+                    (bot.tasks ?? []).map { ($0.threadId, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let tasks = ownedThreads.compactMap { thread -> BotTask? in
+                    let existing = persistedTasks[thread.id]
+                    guard thread.id != bot.threadId || existing != nil else { return nil }
+                    return Self.task(from: thread, metadata: existing)
+                }
+                if bot.tasks != nil || !tasks.isEmpty {
+                    bot.tasks = tasks
+                }
             } catch {
                 skipped.append(NativeDesktopFleetSkip(
                     botId: record.id, reason: "the stored transcript cannot be read"
@@ -81,6 +101,17 @@ public struct NativeDesktopFleetSource: Sendable {
             bots.append(bot)
         }
         return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: []), skipped: skipped)
+    }
+
+    static func task(from thread: ThreadRecord, metadata: BotTask? = nil) -> BotTask {
+        var task = metadata ?? BotTask(
+            threadId: thread.id, title: thread.title, createdAt: thread.createdAt * 1000
+        )
+        let storedActivity = thread.updatedAt * 1000
+        if thread.updatedAt > thread.createdAt, storedActivity > (task.lastActivity ?? task.createdAt) {
+            task.lastActivity = storedActivity
+        }
+        return task
     }
 
     /// The thread's newest stored messages as `.message` frames, oldest

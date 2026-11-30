@@ -239,7 +239,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Native turns the window is reading, by thread, so Stop cancels the
     /// one in the open thread.  The id keeps a finished turn from removing
     /// a newer one on the same thread.
-    private var nativeTurns: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    @Published private var nativeTurns: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     private var streamTask: Task<Void, Never>?
     private var connectionGeneration = UUID()
     private var reconnectAttempt = 0
@@ -865,37 +865,52 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         #endif
     }
 
-    /// True while File › New Thread… waits on the harness, so a second ⌘T
-    /// cannot start a second conversation before the first answers.
+    /// Keeps repeated File › New Thread… actions from creating duplicate conversations.
     @Published public private(set) var isCreatingThread = false
 
-    /// Whether File › New Thread… can run now: a bot is selected rather
-    /// than a room, a harness answers, the bot is idle, and no new
-    /// conversation is already on its way.  The native engine keeps each
-    /// bot to its main conversation, and a harness refuses a new one while
-    /// the bot works.
     public var canCreateThreadOnActiveBot: Bool {
-        activeBot != nil && activeRoom == nil && nativeChat == nil && client != nil
-            && activeBot?.busy != true && !isCreatingThread
+        guard let bot = activeBot, activeRoom == nil, !isCreatingThread else { return false }
+        if nativeChat != nil {
+            return !isSending && activeNativeTurnThreadId == nil
+        }
+        return client != nil && bot.busy != true
     }
 
-    /// Opens a new conversation on the active bot and shows it.  A harness
-    /// also refuses it when the workspace keeps one conversation per bot;
-    /// a refusal is reported in `fleetActionErrorMessage`.
+    /// Opens a conversation on the selected bot without overriding a later
+    /// choice of host, bot, or conversation while creation was in flight.
     @discardableResult
     public func createThreadOnActiveBot() async -> Bool {
-        guard canCreateThreadOnActiveBot, let bot = activeBot, let client else { return false }
+        guard canCreateThreadOnActiveBot, let bot = activeBot else { return false }
+        let generation = connectionGeneration
+        let previousThread = selectedThreadId
         isCreatingThread = true
         defer { isCreatingThread = false }
         do {
-            let updated = try await client.createTask(botId: bot.id)
+            let updated: Bot
+            let openedThreadId: String
+            if let nativeChat {
+                let thread = try await nativeChat.createThread(botId: bot.id)
+                guard connectionGeneration == generation else { return false }
+                guard var current = state.bots.first(where: { $0.id == bot.id }) else { return true }
+                current.tasks = (current.tasks ?? []) + [thread]
+                updated = current
+                openedThreadId = thread.threadId
+            } else {
+                guard let client else { return false }
+                updated = try await client.createTask(botId: bot.id)
+                guard connectionGeneration == generation else { return false }
+                openedThreadId = MacThreadList.addedThread(before: bot, after: updated)?.threadId ?? updated.threadId
+            }
+            let stillShowingOriginalSelection = activeBot?.id == bot.id && selectedThreadId == previousThread
             state.apply(.bot(updated))
-            let opened = MacThreadList.addedThread(before: bot, after: updated)
-            selectedThreadId = opened?.threadId ?? updated.threadId
-            syncViewedThreadPin()
+            if stillShowingOriginalSelection {
+                selectedThreadId = openedThreadId
+                syncViewedThreadPin()
+            }
             fleetActionErrorMessage = nil
             return true
         } catch {
+            guard connectionGeneration == generation else { return false }
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
@@ -1638,20 +1653,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         syncSystemSurfaces(force: true)
     }
 
+    private var activeNativeTurnThreadId: String? {
+        guard nativeChat != nil, let bot = activeBot else { return nil }
+        return nativeTurns.keys.first { MacThreadList.lists($0, of: bot) }
+    }
+
+    public var canSubmitMessage: Bool {
+        !isSending && activeNativeTurnThreadId == nil
+    }
+
+    public var hasActiveTurnOnScreen: Bool {
+        activeStreamingText != nil || activeThreadId.map { nativeTurns[$0] != nil } == true
+    }
+
     /// Runs one message as a native turn and folds its frames into the
     /// window as they come.  Returns once the turn has started; the reply
     /// keeps streaming after that, like a harness reply does.
     private func sendNative(_ text: String, chat: NativeDesktopChat) async -> Bool {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard canSubmitMessage,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let threadId = activeThreadId,
               let bot = activeBot else { return false }
-        // One turn per thread, as the engine coordinator enforces: until
-        // the window has read the last turn to its end, a second message
-        // would fold its reply into the same live bubble.
-        guard nativeTurns[threadId] == nil else {
-            status = .failed("Send failed: \(NativeDesktopChatError.turnAlreadyActive(threadId: threadId).localizedDescription)")
-            return false
-        }
+        let generation = connectionGeneration
         isSending = true
         defer { isSending = false }
 
@@ -1659,7 +1682,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         do {
             frames = try await chat.send(botId: bot.id, threadId: threadId, text: text)
         } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
             status = .failed("Send failed: \(error.localizedDescription)")
+            return false
+        }
+        guard connectionGeneration == generation, !Task.isCancelled else {
+            // Cancelling the stream's reader also cancels the native turn.
+            let reader = Task { for await _ in frames {} }
+            reader.cancel()
             return false
         }
         // A refused send says so in the status; the next one that starts
@@ -1707,6 +1737,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @discardableResult
     public func sendMessage(_ text: String) async -> Bool {
+        if let nativeChat { return await sendNative(text, chat: nativeChat) }
         // While another conversation is on screen, the send follows that
         // conversation's route (BF-2727): queued on it, or made active first.
         if let route = viewedThreadSendRoute {
@@ -1719,7 +1750,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 return await sendToViewedThread(text)
             }
         }
-        if let nativeChat { return await sendNative(text, chat: nativeChat) }
         guard let client = client, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         guard let threadId = activeThreadId else { return false }
         isSending = true
@@ -1872,10 +1902,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// its turn in that conversation), and otherwise the bot's active
     /// conversation while another one is being read.
     private var interruptTargetThreadId: String? {
-        let onScreen = activeThreadId
+        if nativeChat != nil { return activeNativeTurnThreadId }
         return MacThreadList.stopTarget(
-            onScreen: onScreen,
-            screenIsStreaming: onScreen.map { state.streaming[$0] != nil } ?? false,
+            onScreen: activeThreadId,
+            screenIsStreaming: hasActiveTurnOnScreen,
             otherThreadShown: isViewingOtherThread,
             activeThread: activeBot?.threadId
         )
@@ -1891,13 +1921,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             && (state.messages[viewedId] ?? []).isEmpty
     }
 
-    /// Where a composer send goes while another conversation is on screen
-    /// (BF-2727); nil when the bot's active conversation is the one shown.
-    /// On the native engine the window can read other conversations but
-    /// not send into them.
+    /// Native sends use the conversation on screen directly.
+    public var isViewingNativeThread: Bool {
+        nativeChat != nil && isViewingOtherThread
+    }
+
+    /// Where a harness composer send goes while another conversation is on screen.
     public var viewedThreadSendRoute: MacThreadList.SendRoute? {
-        guard isViewingOtherThread else { return nil }
-        return MacThreadList.sendRoute(hasHarness: nativeChat == nil, busy: activeBot?.busy == true)
+        guard isViewingOtherThread, client != nil else { return nil }
+        return MacThreadList.sendRoute(hasHarness: true, busy: activeBot?.busy == true)
     }
 
     /// Sends into the conversation on screen through the per-context route.
