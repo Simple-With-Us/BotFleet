@@ -66,8 +66,23 @@ final class MacNativeConversationExportTests: XCTestCase {
         let decoder = JSONDecoder()
         var bots: [MacNativeConversationExport.BotRecord] = []
         var messagesByThread: [String: [MessageRecord]] = [:]
-        for thread in threads {
-            messagesByThread[thread.id] = try await database.loadAllMessages(forThread: thread.id)
+        for stored in storedBots {
+            let data = try XCTUnwrap(stored.rawJSON.data(using: .utf8))
+            let bot = try decoder.decode(Bot.self, from: data)
+            XCTAssertEqual(bot.id, stored.id)
+            let tasks = bot.tasks ?? []
+            bots.append(MacNativeConversationExport.BotRecord(
+                id: bot.id,
+                name: bot.name,
+                threadId: bot.threadId,
+                createdAtMilliseconds: bot.createdAt,
+                tasks: tasks
+            ))
+            let threadIds = tasks.isEmpty ? [bot.threadId] : tasks.map(\.threadId)
+            for threadId in threadIds where !MacNativeConversationExport.isRoutineThread(threadId) {
+                if messagesByThread[threadId] != nil { continue }
+                messagesByThread[threadId] = try await database.loadAllMessages(forThread: threadId)
+            }
         }
         let bots = storedBots.map { (id: $0.id, name: $0.name, threadId: $0.threadId ?? $0.id, createdAt: $0.createdAt) }
         let conversations = threads.map { (threadId: $0.id, title: $0.title, createdAt: $0.createdAt, botId: $0.botId) }
