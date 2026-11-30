@@ -506,7 +506,12 @@ public enum MacPackageYAML {
         }
     }
 
-    /// A value as JSON writes it.
+    /// A value as JSON writes it, with the control characters and the
+    /// Unicode line terminators escaped as well.
+    ///
+    /// JSON leaves those characters alone, but a YAML reader that splits on
+    /// the Unicode line-break set would cut the value in two, and this
+    /// file is read by other systems' parsers.
     private static func jsonText(_ value: String) -> String {
         var out = "\""
         for scalar in value.unicodeScalars {
