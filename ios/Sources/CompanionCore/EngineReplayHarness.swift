@@ -751,7 +751,7 @@ public enum EngineReplayHarness {
                 .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
                 .onClientRequest(
                     method: "session/new",
-                    replyResultJSON: #"{"sessionId":"cursor-model-select","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                    replyResultJSON: #"{"sessionId":"cursor-model-select","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
                 ),
                 .onClientRequest(
                     method: "session/set_config_option",
