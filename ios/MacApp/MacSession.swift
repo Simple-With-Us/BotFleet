@@ -944,7 +944,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// is read here instead, in the same shape and byte for byte (BF-2730),
     /// so a reader of the file cannot tell which route wrote it.
     public func exportBots() async {
-        guard canExportPlaybook, let client else { return }
+        guard canExportPlaybook else { return }
         isExporting = true
         defer { isExporting = false }
         fleetActionErrorMessage = nil
