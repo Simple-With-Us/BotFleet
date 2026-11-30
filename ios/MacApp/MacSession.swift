@@ -225,6 +225,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// harness installed and the native store has been read (BF-2705).
     /// Messages go here instead of to `client` while it is set.
     private var nativeChat: NativeDesktopChat?
+    /// The store this Mac's own engine runs on, once the native connection
+    /// has opened it (BF-2730).  The window reads it for the conversations
+    /// export, which the native engine answers from its own store.
+    private var nativeStore: DatabaseService?
     /// Whether the current connection is the native one, from the moment it
     /// starts, so an installed-state read does not start it twice.
     private var isNativeConnection = false
@@ -917,16 +921,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// File's two export rows cannot run at once.
     @Published public private(set) var isExporting = false
 
-    /// Whether File's exports can run now.  Both read what the harness
-    /// holds, every bot and every conversation, so the window has to be on a
-    /// connected harness.  On the native engine, which answers This Mac when
-    /// the harness is uninstalled (BF-2705), there is no export route yet.
+    /// Whether File's exports can run now.  Both read what this computer
+    /// holds, every bot and every conversation.  The harness answers both
+    /// routes; the native engine, which answers This Mac when the harness is
+    /// uninstalled (BF-2705), has the conversations export of its own
+    /// (BF-2730), so this row is on there too.
     public var canExportFiles: Bool {
-        nativeChat == nil && client != nil && status.isConnected && !isExporting
+        (client != nil || nativeChat != nil) && status.isConnected && !isExporting
     }
 
     /// File › Export Bots…: every bot as one playbook, saved where the panel
-    /// says.  Cancelling the panel saves nothing and says nothing.
+    /// says.  Cancelling the panel saves nothing and says nothing.  The
+    /// playbook is the harness's own document, so this row needs a harness;
+    /// the native engine's playbook is BF-2730's second half.
     public func exportBots() async {
         guard canExportFiles, let client else { return }
         isExporting = true
@@ -944,19 +951,75 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// File › Export All Conversations…: every conversation on the host as
     /// one JSON file, saved where the panel says.
+    ///
+    /// The harness answers it; the native engine's own store is read here
+    /// instead, in the same file shape (BF-2730), so a reader of the file
+    /// does not have to know which route wrote it.
     public func exportAllConversations() async {
-        guard canExportFiles, let client else { return }
+        guard canExportFiles else { return }
         isExporting = true
         defer { isExporting = false }
         fleetActionErrorMessage = nil
         do {
-            let conversations = try await client.exportConversations()
+            let conversations: MacFileExports.Conversations
+            if let client {
+                conversations = try await client.exportConversations()
+            } else if nativeChat != nil {
+                conversations = try await exportConversationsFromNativeStore()
+            } else {
+                return
+            }
             guard try await save(conversations.file, name: conversations.fileName, type: .json) else { return }
             fleetActionNotice = MacFileExports.savedNotice(conversationCount: conversations.conversationCount)
         } catch is CancellationError {
         } catch {
             fleetActionErrorMessage = "Exporting conversations failed: \(error.localizedDescription)"
         }
+    }
+
+    /// The conversations of this Mac's own store, in the harness's file shape.
+    ///
+    /// The store holds a bot's conversations as threads and a message's own
+    /// JSON beside its text, so the file is built from both and comes out the
+    /// same one the harness would have answered.
+    private func exportConversationsFromNativeStore() async throws -> MacFileExports.Conversations {
+        guard let database = nativeStore else { throw MacFileExportError.unreadableAnswer }
+        let store = database
+        let storedBots = try await store.loadBots()
+        let decoder = JSONDecoder()
+        var bots: [(id: String, name: String, threadId: String?, createdAt: Double)] = []
+        for record in storedBots {
+            // The stored record carries the bot's own JSON, so its main
+            // conversation comes from there;  the row's own column is the
+            // fallback, and a bot with neither has no conversation to name.
+            let threadId: String?
+            if let data = record.rawJSON.data(using: .utf8),
+               let bot = try? decoder.decode(Bot.self, from: data) {
+                threadId = bot.threadId
+            } else {
+                threadId = record.threadId
+            }
+            bots.append((id: record.id, name: record.name, threadId: threadId, createdAt: record.createdAt))
+        }
+        let threads = try await store.loadThreads()
+        let conversations = threads.map {
+            (threadId: $0.id, title: $0.title, createdAt: $0.createdAt, botId: $0.botId)
+        }
+        var messagesByThread: [String: [MessageRecord]] = [:]
+        for conversation in conversations {
+            if messagesByThread[conversation.threadId] != nil { continue }
+            messagesByThread[conversation.threadId] = try await store.loadAllMessages(forThread: conversation.threadId)
+        }
+        let file = MacNativeConversationExport.file(
+            bots: bots,
+            conversations: conversations,
+            messagesByThread: messagesByThread
+        )
+        guard JSONSerialization.isValidJSONObject(file),
+              let data = try? JSONSerialization.data(withJSONObject: file) else {
+            throw MacFileExportError.unreadableAnswer
+        }
+        return try MacFileExports.Conversations(answer: data)
     }
 
     /// Markdown as a file type.  `UTType.markdown` itself is newer than the
@@ -1362,6 +1425,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // later message is refused; supervised processes stop through the
         // engine cancellations the terminal shutdown below performs.
         nativeChat = nil
+        nativeStore = nil
         await macRuntime.runtime.shutdown()
         var result = await MacNativeGracefulDrain.drain(
             deadlineMs: deadlineMs,
@@ -1483,6 +1547,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // A native turn the window stops reading is cancelled, as when the
         // window goes away: nothing would fold its reply in.
         nativeChat = nil
+        nativeStore = nil
         isNativeConnection = false
         for turn in nativeTurns.values { turn.task.cancel() }
         nativeTurns.removeAll()
@@ -1607,6 +1672,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             // Opening creates the store's directory and opens SQLite, so it
             // runs off the main actor rather than holding the window.
             let opened = try await Task.detached { try host.open() }.value
+            nativeStore = opened.database
             chat = NativeDesktopChat(opened: opened)
             start = try await chat.start()
         } catch {
