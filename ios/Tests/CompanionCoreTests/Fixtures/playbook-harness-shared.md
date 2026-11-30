@@ -56,7 +56,7 @@ playbooks:
     instructions: Check it.
   - key: review-notes
     name: Review Notes
-    summary: Check
+    summary: Note
     triggers:
       - review
     instructions: Check it.
