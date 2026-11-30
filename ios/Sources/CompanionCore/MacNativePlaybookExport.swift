@@ -136,6 +136,9 @@ public enum MacNativePlaybookExport {
         }
 
         var playbooks: [Playbook] = []
+        // The text of each exported playbook as it was stored, so two bots
+        // that share one are compared the way the harness compares them.
+        var storedText: [Playbook] = []
         var playbookKeys = Set<String>()
         var agentPlaybooks: [String: [String]] = [:]
         for bot in ordered {
