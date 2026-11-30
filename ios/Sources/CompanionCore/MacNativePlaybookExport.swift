@@ -100,11 +100,11 @@ public enum MacNativePlaybookExport {
         let routines = try await readRoutines(database)
         let name = teamName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "My BotFleet Team"
         let author = authorName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "BotFleet user"
-        var document = try document(name: name, authorName: author, bots: read.bots, routines: routines)
-        document = Document(
-            name: document.name,
-            members: document.members,
-            markdown: document.markdown,
+        let built = try document(name: name, authorName: author, bots: read.bots, routines: routines)
+        return Document(
+            name: built.name,
+            members: built.members,
+            markdown: built.markdown,
             skippedBots: read.skipped
         )
         return document
