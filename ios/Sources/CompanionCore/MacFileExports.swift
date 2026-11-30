@@ -58,6 +58,9 @@ public enum MacFileExports {
             copy.skippedBotNames = names
             return copy
         }
+
+        /// How many bots are not in the file.
+        public var skippedBotCount: Int { skippedBotNames.count }
     }
 
     /// A name as one lower-case file word:  letters and digits stay, each run
