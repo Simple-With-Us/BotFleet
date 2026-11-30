@@ -4,6 +4,11 @@ import XCTest
 @testable import CompanionCore
 
 final class MacNativeConversationExportTests: XCTestCase {
+    private func task(_ id: String, title: String, createdAt: Double) throws -> BotTask {
+        let json = #"{"threadId":"\#(id)","title":"\#(title)","createdAt":\#(createdAt)}"#
+        return try JSONDecoder().decode(BotTask.self, from: Data(json.utf8))
+    }
+
     /// A store with one bot, two conversations and a branched transcript.
     private func store() async throws -> DatabaseService {
         let database = try DatabaseService(path: ":memory:")
