@@ -994,6 +994,48 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         #endif
     }
 
+    /// Capture the destination before any preview. Switching a host or
+    /// replacing the connection cannot retarget an open import or its undo.
+    struct TeamImportTarget: Identifiable {
+        let id: UUID
+        let route: MacWindowRoute
+        let client: CompanionClient
+        let connectionGeneration: UUID
+    }
+
+    @Published var teamImportTarget: TeamImportTarget?
+
+    var canImportBots: Bool { canCreateRoom && teamImportTarget == nil && !isPresentingNewRoom }
+
+    func presentTeamImport() {
+        guard canImportBots, let client else { return }
+        teamImportTarget = TeamImportTarget(
+            id: UUID(), route: shownHost, client: client, connectionGeneration: connectionGeneration
+        )
+    }
+
+    func canUseTeamImportTarget(_ target: TeamImportTarget) -> Bool {
+        teamImportTarget?.id == target.id && canCreateRoom
+            && connectionGeneration == target.connectionGeneration && shownHost == target.route
+    }
+
+    // An explicit Undo can resume after reconnecting to the original host.
+    // It still gets a generation fence so it cannot continue after a switch.
+    func teamImportUndoTarget(for original: TeamImportTarget) -> TeamImportTarget? {
+        guard teamImportTarget?.id == original.id, canCreateRoom, shownHost == original.route,
+              let client, let originalURL = original.client.connection.baseURL,
+              client.connection.baseURL == originalURL else { return nil }
+        return TeamImportTarget(
+            id: original.id, route: shownHost, client: client, connectionGeneration: connectionGeneration
+        )
+    }
+
+    func applyTeamImportUndo(_ step: MacTeamImport.UndoStep, bot: Bot?, on target: TeamImportTarget) {
+        guard canUseTeamImportTarget(target) else { return }
+        if let bot { state.apply(.bot(bot)) }
+        if case .deleteRoom(let id) = step { state.apply(.roomDeleted(groupId: id)) }
+    }
+
     /// True while the sheet that makes a room is open.  File › New Room…
     /// opens it, and the window owns the sheet.
     @Published public var isPresentingNewRoom = false

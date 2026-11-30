@@ -5,7 +5,7 @@ BF-2729.  The native Mac app's menu bar carries what the window can do.  The El
 ## What Each Menu Has
 
 - **BotFleet:**  About BotFleet, Settings (⌘,), Services, Hide, Quit.
-- **File:**  New Bot… (⌘N), the action the sidebar's add button runs;  New Thread… (⌘T), a new conversation on the selected bot, which the window then shows;  New Room… (⇧⌘N), the phone's room sheet, which the window then shows;  Export Bots… and Export All Conversations…, the two files below;  Open Data Folder, the folder this app keeps its data in on this Mac (its home folder's `.botfleet` unless the app was given another), opened in Finder;  Close Window (⌘W), the menu's own.
+- **File:**  New Bot… (⌘N), the action the sidebar's add button runs;  New Thread… (⌘T), a new conversation on the selected bot, which the window then shows;  New Room… (⇧⌘N), the phone's room sheet, which the window then shows;  Export Bots… and Export All Conversations…, the two files below; Import Bots…, the team library panel; Open Data Folder, the folder this app keeps its data in on this Mac (its home folder's `.botfleet` unless the app was given another), opened in Finder;  Close Window (⌘W), the menu's own.
 - **Edit, View, Window:**  the system's, with the sidebar and full-screen rows.
 - **Fleet:**  Reconnect;  Show This Mac In The Window, only while a server is in the window;  Show A Server In The Window, only while a tested server is saved;  Stop Active Turn, Stop Desktop Control (Emergency Stop), Shut Down Server & Local VM, Start Shared VM, Stop Local VMs, Start Server, and the Settings sections.
 - **BotFleet › Check For Updates.**
@@ -24,6 +24,16 @@ The paired phone is refused both routes by the sidecar on purpose, because a pla
 
 Both rows are off while the window is on the native engine, which answers This Mac when the harness is uninstalled (BF-2705):  that engine keeps its own store and has no export route yet.  They are off too while the window is not connected, and while one export is already running.{G}The native engine's own export is BF-2730.
 
+## Import Bots
+
+File › Import Bots… opens the team library for the connected harness shown in the window.  Choose a playbook from File › Export Bots… or a JSON team file, and review its bots, rooms and paused routines before importing.  Import adds new bots by default; **Archive Existing Bots** archives the visible roster without deleting its conversations.
+
+For a project, choose a local folder or enter a path **on the shown server**.  Scout shows the proposed bots and a room name; use **Find Community Bots** to review and pick optional additions.  None of those actions makes anything until **Import**.
+
+After import, **Undo Import** stays in the sheet.  It removes only the new rooms and routines named on the import receipt, archives the new bots, then restores any bots and chiefs archived by the import.  If an undo step is refused, retrying starts there rather than replaying completed steps.
+
+The sheet never changes its destination.  Switching hosts or replacing the original connection requires a new preview; a pending undo can resume against the same original host while the sheet is open.  A newer Chief Of Staff selection is never replaced by undo.  A harness without the preview route cannot import a file through this panel; the app does not fall back to an unpreviewed write.  The harness-free native engine and paired phone do not expose these team routes.  Browsing the general catalog and fetching a playbook by GitHub URL remain desktop-only.
+
 ## New Room
 
 File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  The row is off on the native engine, which makes bots only;{G}rooms and a second conversation there are BF-2732.
@@ -35,10 +45,10 @@ Run on a Mac with the repository's Swift toolchain:
 ```sh
 # Where the Help item leads, which conversation New Thread opened, the export
 # file names and indentation, and the room form's rules.
-swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests'
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacTeamImportTests'
 
-# The phone cannot reach either export route, and only a Mac-only file builds them.
-pnpm vitest run companion/test/ios-client-parity.test.ts
+# The paired phone cannot reach the computer-only import and export routes.
+pnpm vitest run companion/test/ios-client-parity.test.ts server/team-preview.test.ts server/team-preview-route.test.ts
 
 # The window builds with the menus.
 cd ios && xcodegen generate
@@ -61,10 +71,12 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 9. With the harness uninstalled, the window not connected, or an export already running, both export rows are off.
 10. File › New Room… (⇧⌘N) opens the sheet.  Pick at least one bot and press Create:  the room appears under Rooms and is shown.  With no bot picked, Create is off;  with no harness, the row is off.
 11. Remove the lead bot of a lead-bot room in the sheet:  the lead moves to the first member left.
+12. Against a throwaway harness, save a BotFleet playbook, choose it in **Import Bots…**, and check that the preview does not add anything.  Import it, then undo and confirm that the new bots are archived, new rooms and routines are removed, and any replaced bots and chiefs are restored.
+13. Scout a folder whose path contains a space and `+`.  Confirm that the listed bots are not created until Import and that the room opens on the exact folder.  On a server, enter a path on that server instead of picking a local folder.
+14. Disconnect or switch hosts with a preview open.  The sheet must not send an import or undo to the newly shown host.  On This Mac with only the native engine, the menu item is off.
 
 ## What Is Still Open
 
-- **Import Bots…** is the team library (a preview, project scouting from a folder, and undo), which is a panel rather than a menu action.{G}It is BF-2731.
 - **Open Logs Folder** is not carried over, as above.
 - **View's Automations & Routines, Resource Triggers, Computer Control and Skills & Plugins** were main views in the Electron app and are Settings sections or nothing in the native window;  whether they come back as window sections is the owner's call.
 - **Exports on the native engine** (This Mac with the harness uninstalled) have no route yet, which is BF-2730.{G}That is how the owner's Mac runs today:  no harness is installed on it.

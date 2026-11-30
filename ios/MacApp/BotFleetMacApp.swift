@@ -145,6 +145,9 @@ struct BotFleetMacApp: App {
                     Task { await session.exportBots() }
                 }
                 .disabled(!session.canExportFiles)
+                Button("Import Bots…") { session.presentTeamImport() }
+                    .disabled(!session.canImportBots)
+                    .help("Import A Playbook Or Scout A Folder On A Connected BotFleet Server.")
                 Button("Export All Conversations…") {
                     Task { await session.exportAllConversations() }
                 }

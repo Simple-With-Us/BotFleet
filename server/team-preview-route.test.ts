@@ -75,6 +75,29 @@ it("previews the exported playbook without writes, then imports those same bytes
     expect(await counts()).toEqual(before);
     expect((await post("/api/teams/import?mode=add", markdown)).status).toBe(201);
     expect(await counts()).toEqual({ bots: before.bots * 2, rooms: before.rooms });
+
+    // Restoring a former chief must not displace one elected since import.
+    const previous = await post("/api/bots", {});
+    const { bot: formerChief } = await previous.json();
+    async function patchBot(id: string, body: JsonValue, preserveChief = false) {
+      const response = await fetch(`${base}/api/bots/${id}${preserveChief ? "?preserveSectionChief=true" : ""}`, {
+        method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()).bot;
+    }
+    expect(await patchBot(formerChief.id, { chiefOfStaff: true })).toMatchObject({ chiefOfStaff: true });
+    expect((await post("/api/teams/import?mode=replace", markdown)).status).toBe(201);
+    const created = await post("/api/bots", {});
+    const { bot: currentChief } = await created.json();
+    await patchBot(currentChief.id, { chiefOfStaff: true });
+    const restored = await patchBot(formerChief.id, { hidden: false, chiefOfStaff: true }, true);
+    expect(restored).toMatchObject({ hidden: false, chiefOfStaff: false });
+    const fleet = await (await fetch(`${base}/api/bots`, { signal: AbortSignal.timeout(5_000) })).json();
+    expect(fleet.bots).toContainEqual(expect.objectContaining({ id: currentChief.id, chiefOfStaff: true }));
+    await patchBot(currentChief.id, { chiefOfStaff: false });
+    expect(await patchBot(formerChief.id, { hidden: false, chiefOfStaff: true }, true)).toMatchObject({ chiefOfStaff: true });
   } finally {
     await waitForExit(child, { signal: "SIGTERM" });
     removeTempDir(home);
