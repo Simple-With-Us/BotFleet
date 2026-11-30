@@ -3,7 +3,7 @@ botmrr: 1
 id: scalar-crew
 release: 1.0.0
 name: Scalar Crew
-tagline: A portable BotFleet setup with 23 bots.
+tagline: A portable BotFleet setup with 31 bots.
 summary: Exported from BotFleet. Review the roles, rooms, playbooks, connector requirements, and paused routines before sharing or publishing.
 category: Community
 author:
