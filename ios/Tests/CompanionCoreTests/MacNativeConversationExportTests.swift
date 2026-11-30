@@ -140,8 +140,7 @@ final class MacNativeConversationExportTests: XCTestCase {
     }
 
     func testOnlyTheBranchTheConversationEndedOnIsOnTheActivePath() async throws {
-        let database = try await store()
-        let answer = try await file(database)
+        let answer = try await file(store())
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
         let messages = conversations.first?["messages"] as? [[String: Any]] ?? []
         // The leaf is m3, whose parent is m1;  m2 is on the other branch.
