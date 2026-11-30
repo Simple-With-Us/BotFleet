@@ -1006,8 +1006,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// so the export follows the same owners, task order and message content
     /// instead of guessing from loose SQLite thread rows.
     private func exportConversationsFromNativeStore() async throws -> MacFileExports.Conversations {
-        guard let database = nativeStore else { throw MacFileExportError.unreadableAnswer }
-        let store = database
+        guard let store = nativeStore else { throw MacFileExportError.unreadableAnswer }
         let storedBots = try await store.loadBots()
         let decoder = JSONDecoder()
         var bots: [(id: String, name: String, threadId: String?, createdAt: Double)] = []
