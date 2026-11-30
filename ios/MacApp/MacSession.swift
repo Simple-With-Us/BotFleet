@@ -934,7 +934,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// harness's own document, so this row needs a harness where the
     /// conversations export does not.
     public var canExportPlaybook: Bool {
-        client != nil && status.isConnected && !isExporting
+        (client != nil || nativeStore != nil) && status.isConnected && !isExporting
     }
 
     /// File › Export Bots…: every bot as one playbook, saved where the panel
