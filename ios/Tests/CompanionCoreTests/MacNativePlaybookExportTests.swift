@@ -135,8 +135,9 @@ final class MacNativePlaybookExportTests: XCTestCase {
     /// The harness's own file for a playbook two bots share, byte for byte.
     ///
     /// The stored key is not portable, so the file holds the playbook under
-    /// the portable key, and both bots point at that one definition
-    /// (BF-2734).
+    /// the portable key, and the bots that carry the same text point at that
+    /// one definition;  the bot that carries other text under the same stored
+    /// key gets its own (BF-2734).
     func testTheHarnesssOwnFileForAPlaybookTwoBotsShare() throws {
         let url = try XCTUnwrap(
             Bundle.module.url(forResource: "playbook-harness-shared", withExtension: "md", subdirectory: "Fixtures")
