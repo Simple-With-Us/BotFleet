@@ -524,6 +524,7 @@ public enum MacNativePlaybookExport {
     static func readBots(_ database: DatabaseService) async throws -> (bots: [Bot], skipped: [String]) {
         let records = try await database.loadBots()
         var bots: [Bot] = []
+        var skipped: [String] = []
         for record in records {
             guard let data = record.rawJSON.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
