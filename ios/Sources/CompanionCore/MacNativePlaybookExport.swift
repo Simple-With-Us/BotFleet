@@ -527,7 +527,12 @@ public enum MacNativePlaybookExport {
         var skipped: [String] = []
         for record in records {
             guard let data = record.rawJSON.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                // The file would lose this bot without saying so, so it is
+                // named in what the export leaves out.
+                skipped.append(record.name)
+                continue
+            }
             let id = object["id"] as? String ?? record.id
             let name = object["name"] as? String ?? record.name
             let color = object["color"] as? String ?? "blue"
