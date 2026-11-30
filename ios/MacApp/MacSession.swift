@@ -1000,9 +1000,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// The conversations of this Mac's own store, in the harness's file shape.
     ///
-    /// The store holds a bot's conversations as threads and a message's own
-    /// JSON beside its text, so the file is built from both and comes out the
-    /// same one the harness would have answered.
+    /// The harness walks live bots and each bot's task array, in that order.
+    /// The native store keeps the same bot record and task array in
+    /// `rawJSON`, and each message's remaining JSON beside its text column,
+    /// so the export follows the same owners, task order and message content
+    /// instead of guessing from loose SQLite thread rows.
     private func exportConversationsFromNativeStore() async throws -> MacFileExports.Conversations {
         guard let database = nativeStore else { throw MacFileExportError.unreadableAnswer }
         let store = database
