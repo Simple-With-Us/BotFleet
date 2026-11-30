@@ -930,12 +930,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         (client != nil || nativeChat != nil) && status.isConnected && !isExporting
     }
 
+    /// Whether File \u203a Export Bots\u2026 can run now.  The playbook is the
+    /// harness's own document, so this row needs a harness where the
+    /// conversations export does not.
+    public var canExportPlaybook: Bool {
+        client != nil && status.isConnected && !isExporting
+    }
+
     /// File › Export Bots…: every bot as one playbook, saved where the panel
     /// says.  Cancelling the panel saves nothing and says nothing.  The
     /// playbook is the harness's own document, so this row needs a harness;
     /// the native engine's playbook is BF-2730's second half.
     public func exportBots() async {
-        guard canExportFiles, let client else { return }
+        guard canExportPlaybook, let client else { return }
         isExporting = true
         defer { isExporting = false }
         fleetActionErrorMessage = nil
@@ -1001,12 +1008,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             }
             bots.append((id: record.id, name: record.name, threadId: threadId, createdAt: record.createdAt))
         }
-        let threads = try await store.loadThreads()
+        // Every thread the store holds:  the default limit of 100 would
+        // silently leave older conversations out of the export.
+        let threads = try await store.loadThreads(limit: Int(Int32.max))
         let conversations = threads.map {
             (threadId: $0.id, title: $0.title, createdAt: $0.createdAt, botId: $0.botId)
         }
         var messagesByThread: [String: [MessageRecord]] = [:]
         for conversation in conversations {
+            // The export drops routine and webhook threads, so their
+            // messages are never queried.
+            if MacNativeConversationExport.isRoutineThread(conversation.threadId) { continue }
             if messagesByThread[conversation.threadId] != nil { continue }
             messagesByThread[conversation.threadId] = try await store.loadAllMessages(forThread: conversation.threadId)
         }
