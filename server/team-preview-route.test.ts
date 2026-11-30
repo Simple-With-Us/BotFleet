@@ -21,8 +21,7 @@ async function freePort(): Promise<number> {
   await new Promise<void>((resolve, reject) => {
     listener.close((error) => error ? reject(error) : resolve());
   });
-  if (!address || typeof address === "string") throw new Error("Missing fixture port");
-  return address.port;
+  return z.object({ port: z.number().int().positive() }).parse(address).port;
 }
 
 const botRecord = z.object({ id: z.string(), chiefOfStaff: z.boolean().optional(), hidden: z.boolean().optional() });
