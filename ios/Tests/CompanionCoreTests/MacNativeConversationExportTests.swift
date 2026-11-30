@@ -129,8 +129,7 @@ final class MacNativeConversationExportTests: XCTestCase {
     }
 
     func testEveryMessageIsInTheFileWithItsOwnText() async throws {
-        let database = try await store()
-        let answer = try await file(database)
+        let answer = try await file(store())
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
         let messages = conversations.first?["messages"] as? [[String: Any]] ?? []
         XCTAssertEqual(messages.count, 3)
