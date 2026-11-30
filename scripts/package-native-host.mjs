@@ -176,24 +176,37 @@ export async function packageNativeHost({ repoRoot, output, build, unsignedDevel
       run("/usr/bin/codesign", ["--verify", "--strict", artifact]);
       if (verify().binarySha256 !== verified.binarySha256) refused();
       const mounted = join(work, "mounted"); mkdirSync(mounted);
+      // The attach and relocation failure and the detach failure are recorded
+      // rather than thrown from the finally, so a refusal can carry both.
+      let bodyFailure = null;
+      let detachFailure = null;
       try {
         run(...diskImageAttachCommand(useDiskutilAttach, mounted, artifact));
         verifyRelocation(mounted);
+      } catch (error) {
+        bodyFailure = error;
       } finally {
         try { run(...diskImageDetachCommand(useDiskutilAttach, mounted)); }
         catch {
-          let detachFailed = true;
           try {
             // The primary detach already used the hdiutil spelling, so a retry
-            // would repeat it.  Flag the failure instead of throwing inside the
-            // finally, which would swallow the error that got us here.
-            if (useDiskutilAttach) {
-              run(...diskImageDetachCommand(false, mounted));
-              detachFailed = false;
-            }
-          } catch { /* The fallback detach failed too; the refusal below covers both cases. */ }
-          if (detachFailed) { safeCleanup = false; refused(); } // Never recursively remove a possibly mounted tree.
+            // would repeat it.  Only diskutil gets the hdiutil fallback, and a
+            // failure of either spelling leaves the tree possibly mounted.
+            if (useDiskutilAttach) run(...diskImageDetachCommand(false, mounted));
+            else detachFailure = new Error("the primary detach failed");
+          } catch (error) { detachFailure = error; }
+          // Never recursively remove a possibly mounted tree.
+          if (detachFailure) safeCleanup = false;
         }
+      }
+      // The refusal is thrown here, never from the finally, so the attach or
+      // relocation failure survives next to the detach failure.
+      if (bodyFailure && detachFailure) {
+        throw new Error(`Native host packaging refused: ${bodyFailure.message}; the disk image could not be detached: ${detachFailure.message}`);
+      }
+      if (bodyFailure) throw bodyFailure;
+      if (detachFailure) {
+        throw new Error(`Native host packaging refused: the disk image could not be detached: ${detachFailure.message}`);
       }
     }
     const receipt = { ...verified, distributable: !unsignedDevelopment, artifact: artifact.slice(destination.length + 1),

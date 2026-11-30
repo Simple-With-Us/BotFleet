@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -246,7 +246,7 @@ test("packaging refuses a symlinked output parent or dangling output before invo
 // detach retries hdiutil when diskutil eject fails.  Both runs below drive
 // the real function with an injected probe and a mocked run, so the signed
 // path is covered without a signing identity or a notary key.
-async function packageSignedHost({ attachAnswers, ejectFails = false }) {
+async function packageSignedHost({ attachAnswers, ejectFails = false, detachFails = false, keepRoot = false }) {
   const root = mkdtempSync(join(tmpdir(), "bf-host-signed-")), repo = join(root, "repo");
   mkdirSync(repo);
   const calls = [];
@@ -284,17 +284,25 @@ async function packageSignedHost({ attachAnswers, ejectFails = false }) {
     if (command === "/usr/sbin/diskutil" && args[0] === "eject") {
       ejectAttempts += 1;
       if (ejectFails && ejectAttempts === 1) throw new Error("eject refused");
+      if (detachFails) throw new Error("eject refused");
+      return "";
+    }
+    if (command === "/usr/bin/hdiutil" && args[0] === "detach") {
+      if (detachFails) throw new Error("detach refused");
       return "";
     }
     return "";
   };
+  const destination = join(root, "artifact");
+  let receipt = null, error = null;
   try {
-    const receipt = await packageNativeHost({ repoRoot: repo, output: join(root, "artifact"), build,
+    receipt = await packageNativeHost({ repoRoot: repo, output: destination, build,
       platform: "darwin", signIdentity: "Developer ID Application: Fixture", run, probeSpawn,
       inspectSignature: signature,
       readCredentials: async () => ({ p8: "fixture-p8", keyId: "FIXTUREKEY", issuerId: "fixture-issuer" }) });
-    return { receipt, calls };
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } catch (thrown) { error = thrown; }
+  if (!keepRoot) rmSync(root, { recursive: true, force: true });
+  return { receipt, error, calls, root, destination };
 }
 const saw = (calls, command, ...verbs) => calls.some(([kind, c, ...rest]) => kind === "run" && c === command && verbs.every((v, i) => rest[i] === v));
 test("signed packaging falls back to hdiutil attach when only diskutil create answers", async () => {
@@ -311,4 +319,15 @@ test("signed packaging retries the detach with hdiutil when diskutil eject fails
   assert.ok(saw(calls, "/usr/sbin/diskutil", "image", "attach"), "attach used diskutil");
   assert.ok(saw(calls, "/usr/sbin/diskutil", "eject"), "detach tried diskutil eject first");
   assert.ok(saw(calls, "/usr/bin/hdiutil", "detach"), "detach retried with hdiutil");
+});
+
+test("signed packaging refuses when both detach spellings fail and leaves the reservation and work tree in place", async () => {
+  const { error, root, destination } = await packageSignedHost({ attachAnswers: true, ejectFails: true,
+    detachFails: true, keepRoot: true });
+  try {
+    assert.ok(error, "packaging must refuse when the image cannot be detached");
+    assert.match(error.message, /could not be detached/);
+    assert.equal(existsSync(destination), true, "the destination reservation stays");
+    assert.ok(readdirSync(destination).some((name) => name.startsWith(".work-")), "the work tree stays");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
