@@ -35,7 +35,7 @@ Run on a Mac with the repository's Swift toolchain:
 ```sh
 # Where the Help item leads, which conversation New Thread opened, the export
 # file names and indentation, and the room form's rules.
-swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests'
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests'
 
 # The phone cannot reach either export route, and only a Mac-only file builds them.
 pnpm vitest run companion/test/ios-client-parity.test.ts
