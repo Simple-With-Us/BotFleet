@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { createBotPackageExport } from "./package-export.ts";
-import type { BotRecord } from "./store.ts";
+import type { BotRecord, InstalledPlaybook } from "./store.ts";
 
 describe("package export", () => {
   it("keeps collaboration structure while excluding runtime authority and state", () => {
