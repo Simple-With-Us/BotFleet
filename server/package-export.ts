@@ -43,6 +43,11 @@ export function createBotPackageExport(input: {
   const playbooks: BotPackagePlaybook[] = [];
   const playbookKeys = new Set<string>();
   const agentPlaybooks = new Map<string, string[]>();
+  // The key a stored playbook was exported under, so a playbook two bots
+  // share is exported once even when its stored key is not already portable:
+  // the exported key is the portable form, and the lookup used to compare it
+  // with the key as it was stored, which never matched.
+  const exportedKeys = new Map<string, string>();
   for (const bot of bots) {
     const agentKey = idToKey.get(bot.id)!;
     const assigned: string[] = [];
