@@ -182,8 +182,21 @@ public enum MacFileExports {
     /// bots whose record could not be read and so are not in the file.
     public static func savedNotice(conversationCount: Int, skippedBotNames: [String]) -> String {
         let exported = "\(conversationCount) \(conversationCount == 1 ? "conversation" : "conversations") exported."
-        guard skippedBotCount > 0 else { return exported }
-        return "\(exported) \(skippedBotCount) \(skippedBotCount == 1 ? "bot was" : "bots were") left out because the record could not be read."
+        guard !skippedBotNames.isEmpty else { return exported }
+        if skippedBotNames.count == 1 {
+            return "\(exported) \(skippedBotNames[0]) was left out because its record could not be read."
+        }
+        return "\(exported) \(listOf(skippedBotNames)) were left out because their records could not be read."
+    }
+
+    /// Names as a list:  "Ada", "Ada and Bo", "Ada, Bo and Cy".
+    private static func listOf(_ names: [String]) -> String {
+        switch names.count {
+        case 0: return ""
+        case 1: return names[0]
+        case 2: return "\(names[0]) and \(names[1])"
+        default: return "\(names.dropLast().joined(separator: ", ")) and \(names[names.count - 1])"
+        }
     }
 }
 
