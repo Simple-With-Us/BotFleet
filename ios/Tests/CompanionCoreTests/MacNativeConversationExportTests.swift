@@ -31,8 +31,12 @@ final class MacNativeConversationExportTests: XCTestCase {
         try await database.upsertBot(StoredBotRecord(
             id: bot.id, name: bot.name, threadId: bot.threadId, createdAt: bot.createdAt, rawJSON: botJSON
         ))
-        try await database.upsertThread(ThreadRecord(id: "thread-1", title: "Night Shift", botId: "bot-1", createdAt: 100, updatedAt: 400))
-        try await database.upsertThread(ThreadRecord(id: "thread-2", title: "Release night", botId: "bot-1", createdAt: 200, updatedAt: 300))
+        try await database.upsertThread(ThreadRecord(
+            id: "thread-1", title: "Night Shift", botId: "bot-1", createdAt: 100, updatedAt: 400
+        ))
+        try await database.upsertThread(ThreadRecord(
+            id: "thread-2", title: "Release night", botId: "bot-1", createdAt: 200, updatedAt: 300
+        ))
         // The first conversation: a question, an answer, and a branch off the
         // question that the conversation did not end on.
         try await database.insertMessage(MessageRecord(
