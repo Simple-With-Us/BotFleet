@@ -136,7 +136,6 @@ final class MacNativeConversationExportTests: XCTestCase {
         XCTAssertEqual(messages.map { $0["id"] as? String }, ["m1", "m2", "m3"])
         XCTAssertEqual(messages.map { $0["text"] as? String }, ["Ship it?", "Not yet", "Shipped"])
         XCTAssertEqual(messages.map { $0["at"] as? Double }, [110_000, 120_000, 130_000])
-        // The rest of a message's own JSON rides along.
         XCTAssertEqual((messages[1]["card"] as? [String: Any])?["kind"] as? String, "notice")
     }
 
