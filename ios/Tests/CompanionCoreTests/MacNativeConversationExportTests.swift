@@ -176,9 +176,15 @@ final class MacNativeConversationExportTests: XCTestCase {
 
     func testLooseOrphanThreadsAreNotExportedBecauseTheHarnessUsesLiveBotTasks() {
         let answer = MacNativeConversationExport.file(
-            bots: [(id: "b", name: "Solo", threadId: "t", createdAt: 5)],
-            conversations: [(threadId: "routine:nightly", title: "Nightly", createdAt: 6, botId: "b")],
-            messagesByThread: [:]
+            bots: [MacNativeConversationExport.BotRecord(
+                id: "live", name: "Live", threadId: "main", createdAtMilliseconds: 5_000, tasks: []
+            )],
+            messagesByThread: [
+                "main": [],
+                "deleted-bot-thread": [MessageRecord(
+                    id: "orphan", threadId: "deleted-bot-thread", role: "user", kind: "text", content: "lost", createdAt: 6
+                )],
+            ]
         )
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
         XCTAssertEqual(conversations.count, 1)
