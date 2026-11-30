@@ -371,6 +371,12 @@ public enum MacPackageYAML {
                 while runEnd < text.endIndex, text[runEnd] == "\n" {
                     runEnd = text.index(after: runEnd)
                 }
+                out += String(text[index..<runEnd])
+                if !onlyWhenFollowed || runEnd < text.endIndex { out += pad }
+                index = runEnd
+            } else {
+                out.append(text[index])
+                index = text.index(after: index)
             }
         }
         return out
