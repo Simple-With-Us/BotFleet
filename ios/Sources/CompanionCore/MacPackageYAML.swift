@@ -226,20 +226,10 @@ public enum MacPackageYAML {
         }
         let parts = mantissa.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count <= 2 else { return false }
-        for (index, part) in parts.enumerated() {
-            if part.isEmpty { return false }
-            let body = part.split(separator: "e", maxSplits: 1, omittingEmptySubsequences: false)
-            if body.count == 2 {
-                let mantissa = body[0]
-                let exponent = body[1]
-                guard !mantissa.isEmpty, !exponent.isEmpty else { return false }
-                var digits = exponent
-                if digits.hasPrefix("+") || digits.hasPrefix("-") { digits = digits.dropFirst() }
-                guard !digits.isEmpty, digits.allSatisfy({ $0.isNumber }) else { return false }
-                guard mantissa.allSatisfy({ $0.isNumber || $0 == "." }) else { return false }
-            } else {
-                guard part.allSatisfy({ $0.isNumber }) else { return false }
-            }
+        guard !parts[0].isEmpty, parts[0].allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+        if parts.count == 2 {
+            // The digits after the point may be none at all.
+            return parts[1].allSatisfy { $0.isASCII && $0.isNumber }
         }
         return true
     }
