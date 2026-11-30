@@ -41,7 +41,6 @@ agents:
       color: purple
     playbooks:
       - my-playbook
-      - review-notes
 playbooks:
   - key: my-playbook
     name: My Playbook
