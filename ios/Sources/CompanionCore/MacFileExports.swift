@@ -52,8 +52,8 @@ public enum MacFileExports {
             file = Data(MacFileExports.indented(answer))
         }
 
-        /// The same file, with the bots left out of it counted.
-        public func withSkippedBots(_ count: Int) -> Conversations {
+        /// The same file, with the bots left out of it named.
+        public func withSkippedBots(_ names: [String]) -> Conversations {
             var copy = self
             copy.skippedBotCount = count
             return copy
