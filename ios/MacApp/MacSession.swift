@@ -1021,7 +1021,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let decoder = JSONDecoder()
         var bots: [MacNativeConversationExport.BotRecord] = []
         var messagesByThread: [String: [MessageRecord]] = [:]
-        var skippedBots = 0
+        var skippedBots: [String] = []
         for record in storedBots {
             guard let data = record.rawJSON.data(using: .utf8),
                   let bot = try? decoder.decode(Bot.self, from: data),
