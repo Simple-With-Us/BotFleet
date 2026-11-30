@@ -869,7 +869,8 @@ struct MacComposerBar: View {
 
                 if session.hasActiveTurnOnScreen {
                     Button(action: {
-                        Task { await session.stopActiveTurn() }
+                        guard let target = session.composerStopTarget else { return }
+                        Task { await session.stopActiveTurn(in: target) }
                     }) {
                         Image(systemName: "stop.circle.fill")
                             .resizable()
@@ -881,12 +882,11 @@ struct MacComposerBar: View {
                     .help("Stop turn")
                 } else {
                     Button(action: {
+                        guard let target = session.composerTarget else { return }
                         let text = inputText
-                        let threadId = session.activeThreadId
                         Task {
-                            guard session.activeThreadId == threadId else { return }
-                            let sent = await session.sendMessage(text)
-                            if sent, session.activeThreadId == threadId, inputText == text {
+                            let sent = await session.sendMessage(text, to: target)
+                            if sent, session.composerTarget == target, inputText == text {
                                 inputText = ""
                             }
                         }

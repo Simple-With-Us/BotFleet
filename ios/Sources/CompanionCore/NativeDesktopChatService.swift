@@ -132,7 +132,6 @@ public actor NativeDesktopChatService {
         }
 
         let engineSwitch = self.engineSwitch
-        let engineCoordinator = self.engineCoordinator
         return AsyncStream(bufferingPolicy: .unbounded) { continuation in
             let relay = Task {
                 for await event in upstream {
@@ -141,14 +140,12 @@ public actor NativeDesktopChatService {
                 await engineSwitch.endTurn(botId: botId, turnId: turnId)
                 continuation.finish()
             }
-            // A window that goes away stops the engine at once: the turn is
-            // cancelled through the coordinator (which cancels the driver)
-            // instead of waiting for the relay to notice, and the relay is
-            // cancelled so it releases the switch admission and finishes.
+            // Cancelling this reader terminates its upstream iterator.  The
+            // dispatcher binds that cancellation to this turn's generation.
+            // A separate thread-ID cancellation could stop a replacement turn.
             continuation.onTermination = { termination in
                 guard case .cancelled = termination else { return }
                 relay.cancel()
-                Task { await engineCoordinator.cancelTurn(threadId: threadId) }
             }
         }
     }

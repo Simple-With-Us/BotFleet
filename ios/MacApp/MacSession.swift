@@ -510,6 +510,31 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return activeBot?.threadId
     }
 
+    struct ComposerTarget: Equatable {
+        let generation: UUID
+        let destination: SidebarSelection
+        let threadId: String
+    }
+
+    var composerTarget: ComposerTarget? {
+        targetForComposer(threadId: activeThreadId)
+    }
+
+    var composerStopTarget: ComposerTarget? {
+        targetForComposer(threadId: interruptTargetThreadId)
+    }
+
+    private func targetForComposer(threadId: String?) -> ComposerTarget? {
+        guard let threadId else { return nil }
+        if let bot = activeBot {
+            return ComposerTarget(generation: connectionGeneration, destination: .bot(bot.id), threadId: threadId)
+        }
+        if let room = activeRoom {
+            return ComposerTarget(generation: connectionGeneration, destination: .room(room.id), threadId: threadId)
+        }
+        return nil
+    }
+
     public var activeMessages: [Message] {
         guard let threadKey = activeThreadId else { return [] }
         return state.messages[threadKey] ?? []
@@ -884,7 +909,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation = connectionGeneration
         let previousThread = selectedThreadId
         isCreatingThread = true
-        defer { isCreatingThread = false }
+        defer {
+            if connectionGeneration == generation { isCreatingThread = false }
+        }
         do {
             let updated: Bot
             let openedThreadId: String
@@ -1492,6 +1519,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        isSending = false
+        isCreatingThread = false
         streamTask?.cancel()
         streamTask = nil
         client = nil
@@ -1669,18 +1698,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Runs one message as a native turn and folds its frames into the
     /// window as they come.  Returns once the turn has started; the reply
     /// keeps streaming after that, like a harness reply does.
-    private func sendNative(_ text: String, chat: NativeDesktopChat) async -> Bool {
-        guard canSubmitMessage,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let threadId = activeThreadId,
-              let bot = activeBot else { return false }
-        let generation = connectionGeneration
+    private func sendNative(_ text: String, chat: NativeDesktopChat, target: ComposerTarget) async -> Bool {
+        guard composerTarget == target, canSubmitMessage, !Task.isCancelled,
+              case .bot(let botId) = target.destination else { return false }
+        let threadId = target.threadId
+        let generation = target.generation
         isSending = true
-        defer { isSending = false }
+        defer {
+            if connectionGeneration == generation { isSending = false }
+        }
 
         let frames: AsyncStream<Frame>
         do {
-            frames = try await chat.send(botId: bot.id, threadId: threadId, text: text)
+            frames = try await chat.send(botId: botId, threadId: threadId, text: text)
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
             status = .failed("Send failed: \(error.localizedDescription)")
@@ -1727,9 +1757,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Stops the open thread's native turn: cancelling the window's read
     /// cancels the engine turn under it, and the window clears its own live
     /// bubble because no more frames will come to clear it.
-    private func stopNativeTurn() {
-        guard let threadId = interruptTargetThreadId,
-              let turn = nativeTurns.removeValue(forKey: threadId) else { return }
+    private func stopNativeTurn(threadId: String) {
+        guard let turn = nativeTurns.removeValue(forKey: threadId) else { return }
         turn.task.cancel()
         state.clearStream(threadId)
         syncSystemSurfaces()
@@ -1737,44 +1766,54 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @discardableResult
     public func sendMessage(_ text: String) async -> Bool {
-        if let nativeChat { return await sendNative(text, chat: nativeChat) }
-        // While another conversation is on screen, the send follows that
-        // conversation's route (BF-2727): queued on it, or made active first.
+        guard let target = composerTarget else { return false }
+        return await sendMessage(text, to: target)
+    }
+
+    func sendMessage(_ text: String, to target: ComposerTarget) async -> Bool {
+        guard composerTarget == target, !isSending, !Task.isCancelled,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if let nativeChat { return await sendNative(text, chat: nativeChat, target: target) }
+        guard let client else { return false }
+        isSending = true
+        defer {
+            if connectionGeneration == target.generation { isSending = false }
+        }
+
+        // An idle harness can switch the bot first.  Keep the original
+        // recipient and thread even if the window moves during that request.
         if let route = viewedThreadSendRoute {
             switch route {
             case .readOnly:
                 return false
             case .switchThenSend:
-                guard await switchToViewedThread() else { return false }
+                guard await switchThread(target, client: client),
+                      connectionGeneration == target.generation, !Task.isCancelled else { return false }
             case .perContext:
-                return await sendToViewedThread(text)
+                return await sendToViewedThread(text, target: target, client: client)
             }
         }
-        guard let client = client, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        guard let threadId = activeThreadId else { return false }
-        isSending = true
-        defer { isSending = false }
 
         do {
-            if let bot = activeBot {
+            switch target.destination {
+            case .bot(let botId):
                 _ = try await client.send(
                     text: text,
-                    toBot: bot.id,
-                    threadId: threadId,
+                    toBot: botId,
+                    threadId: target.threadId,
                     idempotencyKey: UUID().uuidString
                 )
-                return true
-            } else if let room = activeRoom {
+            case .room(let roomId):
                 _ = try await client.send(
                     text: text,
-                    toRoom: room.id,
-                    threadId: threadId,
+                    toRoom: roomId,
+                    threadId: target.threadId,
                     idempotencyKey: UUID().uuidString
                 )
-                return true
             }
-            return false
+            return connectionGeneration == target.generation
         } catch {
+            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
             print("Failed to send turn: \(error)")
             status = .failed("Send failed: \(error.localizedDescription)")
             return false
@@ -1834,13 +1873,24 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// active one.  A refusal is reported in `fleetActionErrorMessage`.
     @discardableResult
     public func switchToViewedThread() async -> Bool {
-        guard let task = viewedThread, let bot = activeBot, let client, bot.busy != true else { return false }
+        guard let target = composerTarget, viewedThread != nil,
+              let client, activeBot?.busy != true else { return false }
+        return await switchThread(target, client: client)
+    }
+
+    private func switchThread(_ target: ComposerTarget, client: CompanionClient) async -> Bool {
+        guard connectionGeneration == target.generation, !Task.isCancelled,
+              case .bot(let botId) = target.destination else { return false }
         do {
-            state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: task.threadId)))
+            let updated = try await client.switchTask(botId: botId, threadId: target.threadId)
+            guard connectionGeneration == target.generation, !Task.isCancelled,
+                  updated.id == botId, updated.threadId == target.threadId else { return false }
+            state.apply(.bot(updated))
             syncViewedThreadPin()
             fleetActionErrorMessage = nil
             return true
         } catch {
+            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
@@ -1880,7 +1930,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             state.viewThread(botId: stale, threadId: nil)
         }
         if state.viewThread(botId: bot.id, threadId: viewedId) {
-            Task { await loadViewedThread(viewedId) }
+            let generation = connectionGeneration
+            Task { await loadViewedThread(viewedId, generation: generation) }
         }
     }
 
@@ -1937,23 +1988,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// window holds it as a queued line until it runs; an idle bot starts
     /// the turn in that conversation.  A refusal is reported in
     /// `fleetActionErrorMessage`.
-    private func sendToViewedThread(_ text: String) async -> Bool {
-        guard let bot = activeBot, let task = viewedThread, let client,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        isSending = true
-        defer { isSending = false }
+    private func sendToViewedThread(_ text: String, target: ComposerTarget, client: CompanionClient) async -> Bool {
+        guard connectionGeneration == target.generation, !Task.isCancelled,
+              case .bot(let botId) = target.destination else { return false }
         do {
             let result = try await client.send(
                 text: text,
-                toBot: bot.id,
-                otherThread: task.threadId,
+                toBot: botId,
+                otherThread: target.threadId,
                 idempotencyKey: UUID().uuidString
             )
+            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
             if result.queued == true, let queueId = result.queueId {
-                state.rememberPendingQueued(threadId: task.threadId, queueId: queueId, text: text)
+                state.rememberPendingQueued(threadId: target.threadId, queueId: queueId, text: text)
             }
             return true
         } catch {
+            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
@@ -1970,11 +2021,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @discardableResult
     public func cancelQueuedInViewedThread(_ queueId: String) async -> Bool {
         guard let bot = activeBot, let task = viewedThread, let client else { return false }
+        let generation = connectionGeneration
         do {
             try await client.cancelQueued(botId: bot.id, queueId: queueId)
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
             state.cancelPendingQueued(threadId: task.threadId, queueId: queueId)
             return true
         } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
@@ -1984,24 +2038,24 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// on: the native store on This Mac without a harness, and the harness
     /// API everywhere else.  A failed read keeps the pick and says so
     /// through the store, the way a failed page does on the phone.
-    private func loadViewedThread(_ threadId: String) async {
-        if let nativeChat {
-            do {
-                let page = try await nativeChat.recentTranscript(threadId: threadId)
-                state.threadTranscriptLoaded(threadId: threadId, messages: page.messages, hasMore: page.hasMore)
-            } catch {
-                state.threadTranscriptFailed(threadId: threadId)
-            }
-            return
-        }
-        guard let client else {
-            state.threadTranscriptFailed(threadId: threadId)
-            return
-        }
+    private func loadViewedThread(_ threadId: String, generation: UUID) async {
+        guard connectionGeneration == generation, !Task.isCancelled else { return }
         do {
-            let page = try await client.messages(threadId: threadId, limit: 200)
+            let page: (messages: [Message], hasMore: Bool?)
+            if let nativeChat {
+                let transcript = try await nativeChat.recentTranscript(threadId: threadId)
+                page = (transcript.messages, transcript.hasMore)
+            } else if let client {
+                let transcript = try await client.messages(threadId: threadId, limit: 200)
+                page = (transcript.messages, transcript.hasMore)
+            } else {
+                state.threadTranscriptFailed(threadId: threadId)
+                return
+            }
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
             state.threadTranscriptLoaded(threadId: threadId, messages: page.messages, hasMore: page.hasMore)
         } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
             state.threadTranscriptFailed(threadId: threadId)
         }
     }
@@ -2042,17 +2096,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public func stopActiveTurn() async {
+        guard let target = composerStopTarget else { return }
+        await stopActiveTurn(in: target)
+    }
+
+    func stopActiveTurn(in target: ComposerTarget) async {
+        guard composerStopTarget == target, !Task.isCancelled else { return }
         if nativeChat != nil {
-            stopNativeTurn()
+            stopNativeTurn(threadId: target.threadId)
             return
         }
-        guard let client = client else { return }
-        guard let threadId = interruptTargetThreadId else { return }
+        guard let client else { return }
         do {
-            if let bot = activeBot {
-                try await client.interrupt(botId: bot.id, threadId: threadId)
-            } else if let room = activeRoom {
-                try await client.interrupt(groupId: room.id, threadId: threadId)
+            switch target.destination {
+            case .bot(let botId):
+                try await client.interrupt(botId: botId, threadId: target.threadId)
+            case .room(let roomId):
+                try await client.interrupt(groupId: roomId, threadId: target.threadId)
             }
         } catch {
             print("Failed to steer turn: \(error)")

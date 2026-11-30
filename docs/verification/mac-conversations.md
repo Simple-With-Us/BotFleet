@@ -19,26 +19,30 @@ swift test --package-path ios --filter 'ThreadViewTests'
 # per-context route with the harness's queued answer.
 swift test --package-path ios --filter 'MacThreadListTests|TaskSafetyClientTests'
 
+# Native New Thread, separate transcripts, and turn cancellation.
+swift test --package-path ios --filter 'NativeDesktop(Chat(Service)?|FleetSource)Tests'
+
 # The window builds with the list, the bar, the composer and the waiting lines.
 cd ios && xcodegen generate
 xcodebuild -project BotFleet.xcodeproj -scheme BotFleetMac -configuration Debug \
   -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 ```
 
-The tests use the paged fleet fixture and decode their own records.   They open no store, start no server and never contact the running harness.   Native Mac UI is verified through code review and CI, per the repository rule.
+The harness cases use fixture responses, and the native cases use temporary SQLite stores and fixture engines.  Native Mac UI is verified through code review and CI.
 
 ### Expected Evidence
 
 - `MacThreadListTests` passes twelve cases:  other conversations newest first with the active one left out, a conversation with no activity placed by when it was opened, two with the same moment keeping their id order, one conversation or none listing nothing, the list never changing the bot, an unnamed conversation reading as Untitled Thread, only the active bot's other conversations counting, what the roster still lists (so a removed conversation takes the window back), and when a page is read (so a failed first page is retried).
 - `ThreadViewTests` passes twenty cases, including the ones that keep a read page through a re-hydrate and drop it when its conversation is gone.
 - `MacThreadListTests` covers the send route too (a working bot queues, an idle bot switches first, the shared harness route leaves native routing to the Mac window), and `TaskSafetyClientTests` checks that a send into another conversation takes `POST /api/bots/:id/threads/:threadId/messages` and reads the harness's queued answer.
+- The native fixture creates a second conversation, reopens its SQLite store, and verifies that sending there only changes that conversation’s transcript.
 - The unsigned `BotFleetMac` build succeeds.
 
 ## On An Installed App
 
 1. Give a bot a second conversation from the phone or the web, and start a turn in the first.
 2. Select the bot in the Mac window.   Its middle column lists the second conversation under Main Thread.
-3. Choose it.   The transcript shows that conversation, the bar names it, and the composer is gone.  If the page could not be read, the bar says so and offers Try Again.
+3. Choose it.  The transcript and composer open below the conversation name.  If the page could not be read, the bar says so and offers Try Again.
 4. The first conversation keeps streaming.   Return with Back to Active Conversation or the Main Thread row; the bot is still working there.
 5. Once the bot is idle, choose the other conversation again and use Switch to This Conversation.   It becomes the active one and the composer is back.
 6. With the other conversation on screen, use Fleet › Stop Active Turn.  The turn in the bot's active conversation stops, on a harness and on This Mac without one.
