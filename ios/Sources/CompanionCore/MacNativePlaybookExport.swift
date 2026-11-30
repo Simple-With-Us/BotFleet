@@ -156,9 +156,9 @@ public enum MacNativePlaybookExport {
                     assigned.append(playbooks[index].key)
                     continue
                 }
-                var key = playbook.key
-                if playbooks.contains(where: { $0.key == playbook.key }) {
-                    key = "\(agentKey)-\(playbook.key)"
+                var key = stored.key
+                if index != nil {
+                    key = "\(agentKey)-\(stored.key)"
                 }
                 key = portableKey(key, fallback: "\(agentKey)-playbook", used: &playbookKeys)
                 if !playbooks.contains(where: { $0.key == key }) {
