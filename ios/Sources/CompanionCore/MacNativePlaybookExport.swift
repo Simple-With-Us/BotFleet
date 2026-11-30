@@ -143,6 +143,7 @@ public enum MacNativePlaybookExport {
             let agentKey = idToKey[bot.id] ?? ""
             var assigned: [String] = []
             for playbook in bot.playbooks {
+                let playbook = playbook.trimmed
                 if let existing = playbooks.first(where: { $0.key == playbook.key }), samePlaybook(playbook, existing) {
                     assigned.append(existing.key)
                     continue
