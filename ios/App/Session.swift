@@ -1656,7 +1656,7 @@ final class Session: ObservableObject {
             } else {
                 savedRecording = nil
             }
-            let threadId: String
+            var threadId: String
             switch chat {
             case let .bot(bot): threadId = bot.threadId
             case let .room(room): threadId = room.threadId
@@ -1685,6 +1685,9 @@ final class Session: ObservableObject {
                     // while it works, which is why the busy case queues.
                     do {
                         state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: viewed)))
+                        // The send below goes to the conversation the bot
+                        // has just made active, not the one it left.
+                        threadId = viewed
                     } catch let apiError as APIError where apiError.isConflict {
                         await refreshAfterTaskConflict()
                         return MessageSendOutcome(ok: false, clientNonce: localId)
