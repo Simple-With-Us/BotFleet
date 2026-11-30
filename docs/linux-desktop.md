@@ -1,5 +1,8 @@
 # Ubuntu Desktop
 
+> **Archived:** The Electron Linux desktop is retired. This is a historical record; do not follow the obsolete packaging commands. The independent [Linux server service](../deploy/linux-server/README.md) remains supported.
+
+
 BotFleet has an Ubuntu 24.04 LTS x86_64 desktop beta. The Electron package embeds the harness server, so
 installed builds do not require Node, pnpm, Swift, or a terminal at runtime. For giving a bot the same kind
 of Linux desktop on your own server instead of this machine, see [byo-vps.md](byo-vps.md).

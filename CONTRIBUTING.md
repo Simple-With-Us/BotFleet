@@ -36,30 +36,15 @@ pnpm install
 
 pnpm dev:server    # harness server → 127.0.0.1:8799
 pnpm dev           # app → http://127.0.0.1:5199
-pnpm dev:desktop   # Electron shell (macOS/Ubuntu; keep server + Vite running)
 
 pnpm typecheck     # app + server
 pnpm test          # vitest suite (server unit + driver contract + API smoke)
 pnpm test:watch    # same, in watch mode
 pnpm check:electron # syntax-check the plain JS Electron entrypoints
 
-pnpm package:mac   # DMG + ZIP; requires Swift/Xcode tools
-pnpm package:linux # Ubuntu x64 .deb + AppImage; no Swift required
 ```
 
-`pnpm dev:desktop` downloads and verifies the pinned Cloudflare Tunnel connector for the current
-platform and architecture before Electron starts. Later launches re-verify and reuse the staged
-binary. Packaging continues to use `pnpm build:cloudflared`, which stages every architecture the
-host's desktop package build requires. To stage only the current development target without
-launching Electron, run `node scripts/prepare-cloudflared.mjs --current`.
-
-For Ubuntu installation and real desktop checks, see [`docs/linux-desktop.md`](docs/linux-desktop.md).
-
-## Ubuntu packages
-
-CI no longer builds, verifies, or releases Ubuntu packages (BF-2500 removed the manual **Package Ubuntu** workflow and
-the release workflow's Ubuntu job).  A package built by hand from [`docs/linux-desktop.md`](docs/linux-desktop.md) has no
-CI verification, and the Releases page carries macOS builds only.
+The public desktop build is native Swift. See [Mac releases](docs/releasing.md) for the native build and [the Linux server service](deploy/linux-server/README.md) for the independent server. The former Electron desktop app is no longer a supported developer launch or release path.
 
 ## Repo map
 
@@ -175,7 +160,6 @@ responses or events, no baking them into argv where another local process could 
 
 - [ ] `pnpm typecheck` and `pnpm test` pass
 - [ ] `pnpm check:electron` passes for desktop-shell changes
-- [ ] Ubuntu packaging changes pass `pnpm package:linux` and `node scripts/verify-linux-package.mjs`
 - [ ] New server behavior has a test; driver changes keep the contract tests green
 - [ ] No `dist-server/` churn, no lockfile churn beyond your actual dependency change
 - [ ] macOS-only code is platform-gated; nothing breaks the packaged app

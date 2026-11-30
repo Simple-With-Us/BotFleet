@@ -22,16 +22,6 @@ const STEP_CONSUMERS = {
     // the explicitly unverified unsigned draft.
     "Load the Sparkle EdDSA key": "native-mac-sparkle-appcast",
   },
-  "release.yml": {
-    "Load the App Store Connect credentials": "electron-build-plan",
-    "Load the Developer ID certificate": "electron-developer-id-certificate",
-    "Resolve the Sentry DSN": "electron-sentry-build",
-    "Load the notarization credentials": "electron-notarization",
-  },
-  "mac-commit-build.yml": {
-    "Load the App Store Connect credentials": "mac-commit-build-plan",
-    "Load the Developer ID certificate": "mac-commit-developer-id-certificate",
-  },
   "sentry-testflight.yml": {
     "Load the required Sentry auth token": "sentry-testflight-report",
   },
