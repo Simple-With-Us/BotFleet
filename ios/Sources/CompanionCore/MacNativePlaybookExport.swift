@@ -211,7 +211,7 @@ public enum MacNativePlaybookExport {
                 key: portableKey(routine.name.trimmed, fallback: "routine-\(index + 1)", used: &routineKeys),
                 name: routine.name.trimmed,
                 agent: agent,
-                prompt: routine.prompt,
+                prompt: routine.prompt.trimmed,
                 runOn: routine.runOn == "maus" ? "bot" : routine.runOn,
                 schedule: schedule,
                 scheduleText: scheduleText,
