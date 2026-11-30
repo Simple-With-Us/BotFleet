@@ -155,21 +155,9 @@ public enum MacPackageYAML {
             // A comment mark after white space starts a comment.
             if character == "\n" || character == "\t" || character == " ", next == "#" { return true }
         }
-        return (header, lines)
-    }
-
-    private static func needsQuoting(_ value: String) -> Bool {
-        if value.isEmpty { return true }
-        if value != value.trimmingCharacters(in: .whitespacesAndNewlines) { return true }
-        if value.contains("\n") { return true }
-        // A plain scalar cannot start with an indicator.  Some of them only
-        // matter when a space follows, which is how the library reads them.
-        let alwaysIndicators = ["[", "]", "{", "}", ",", "&", "*", "!", "|", ">", "'", "\"", "%", "@", "`"]
-        if let first = value.first, alwaysIndicators.contains(String(first)) { return true }
-        let spacedIndicators = ["-", "?", ":"]
-        if let first = value.first, spacedIndicators.contains(String(first)) {
-            let rest = value.dropFirst()
-            if rest.isEmpty || rest.first == " " { return true }
+        // A value that ends with white space or a colon reads as a key.
+        if let last = characters.last {
+            if last == "\n" || last == "\t" || last == " " || last == ":" { return true }
         }
         if value.hasPrefix("#") { return true }
         if value.contains(": ") || value.contains(" #") || value.hasSuffix(":") { return true }
