@@ -88,10 +88,13 @@ test("the helper keeps both secrets out of every process argument", () => {
   // And the helper itself takes no secret as an argument either.
   assert.match(source, /KEYCHAIN_PASSWORD="\$\{KEYCHAIN_PASSWORD:-\}"/);
   assert.match(source, /CERT_PASSPHRASE="\$\{CERT_PASSPHRASE:-\}"/);
-  // The secrets are read from the environment and handed to `security` by
-  // printing them, never by naming them on a command line.
-  assert.match(source, /printf '%s\\n%s\\n' "\$KEYCHAIN_PASSWORD" "\$KEYCHAIN_PASSWORD"/);
-  assert.match(source, /printf '%s\\n' "\$CERT_PASSPHRASE"/);
+  // The secrets enter only as here-string stdin redirections, not argv (and
+  // not as the arguments of an external printf process).
+  assert.match(command("create-keychain"), /<<< "\$KEYCHAIN_PASSWORD"\$'\\n'"\$KEYCHAIN_PASSWORD"/);
+  assert.match(command("unlock-keychain"), /<<< "\$KEYCHAIN_PASSWORD"/);
+  assert.match(command("import"), /<<< "\$CERT_PASSPHRASE"/);
+  assert.match(command("set-key-partition-list"), /<<< "\$KEYCHAIN_PASSWORD"/);
+  assert.doesNotMatch(commands, /printf[^\\n]*(?:KEYCHAIN_PASSWORD|CERT_PASSPHRASE)/);
 });
 
 test("the helper refuses a missing secret before it creates anything", () => {
@@ -100,6 +103,10 @@ test("the helper refuses a missing secret before it creates anything", () => {
   // confusing error, so the helper refuses it by name first.
   assert.match(source, /if \[ -z "\$KEYCHAIN_PASSWORD" \]/);
   assert.match(source, /if \[ -z "\$CERT_PASSPHRASE" \]/);
+  // And the message names the variable, so an operator knows which secret to
+  // supply.
+  assert.match(source, /KEYCHAIN_PASSWORD is missing/);
+  assert.match(source, /CERT_PASSPHRASE is missing/);
 });
 
 test("the helper checks the identity count, not just the exit code", () => {
@@ -129,12 +136,12 @@ test("a right passphrase imports and a wrong one is refused", { skip: !isMac }, 
   const before = keychainList();
   const keychains = [];
   const cleanup = () => {
+    // The helper puts the throwaway keychain on the user's search list, so
+    // restore the list before deleting the keychains that it names.
+    spawnSync("security", ["list-keychains", "-d", "user", "-s", ...before], { encoding: "utf8" });
     for (const name of keychains) {
       spawnSync("security", ["delete-keychain", name], { encoding: "utf8" });
     }
-    // The helper puts the throwaway keychain on the user's search list, so
-    // the list is put back exactly as it was and the keychain files go.
-    spawnSync("security", ["list-keychains", "-d", "user", "-s", ...before], { encoding: "utf8" });
     rmSync(dir, { recursive: true, force: true });
   };
   try {
@@ -144,7 +151,7 @@ test("a right passphrase imports and a wrong one is refused", { skip: !isMac }, 
     // self-signed certificate is not a trusted code-signing identity, so the
     // helper stops at its own identity check -- after the import, and with
     // the certificate in place.
-    const good = "good.keychain-db";
+    const good = join(dir, "good.keychain-db");
     keychains.push(good);
     const ok = spawnSync("bash", [helper, good, p12], {
       encoding: "utf8",
@@ -153,7 +160,6 @@ test("a right passphrase imports and a wrong one is refused", { skip: !isMac }, 
         ...process.env,
         KEYCHAIN_PASSWORD: "keychain-pass",
         CERT_PASSPHRASE: passphrase,
-        RESTORE_KEYCHAIN_LIST: "1",
       },
     });
     const certs = spawnSync("security", ["find-certificate", "-a", good], { encoding: "utf8" });
@@ -164,7 +170,7 @@ test("a right passphrase imports and a wrong one is refused", { skip: !isMac }, 
     }
 
     // The wrong passphrase: refused, and nothing is imported.
-    const bad = "bad.keychain-db";
+    const bad = join(dir, "bad.keychain-db");
     keychains.push(bad);
     const refused = spawnSync("bash", [helper, bad, p12], {
       encoding: "utf8",
@@ -175,7 +181,7 @@ test("a right passphrase imports and a wrong one is refused", { skip: !isMac }, 
     assert.match(refused.stderr + refused.stdout, /passphrase|not correct/i);
 
     // A missing keychain password is refused before anything is created.
-    const none = "none.keychain-db";
+    const none = join(dir, "none.keychain-db");
     keychains.push(none);
     const missing = spawnSync("bash", [helper, none, p12], {
       encoding: "utf8",
@@ -185,7 +191,7 @@ test("a right passphrase imports and a wrong one is refused", { skip: !isMac }, 
     assert.notEqual(missing.status, 0, "a missing keychain password must be refused");
 
     // A missing certificate passphrase is refused too, by name.
-    const noPass = "nopass.keychain-db";
+    const noPass = join(dir, "nopass.keychain-db");
     keychains.push(noPass);
     const absent = spawnSync("bash", [helper, noPass, p12], {
       encoding: "utf8",
@@ -193,8 +199,9 @@ test("a right passphrase imports and a wrong one is refused", { skip: !isMac }, 
       env: { ...process.env, KEYCHAIN_PASSWORD: "keychain-pass", CERT_PASSPHRASE: "" },
     });
     assert.notEqual(absent.status, 0, "a missing certificate passphrase must be refused");
-    assert.match(absent.stderr, /passphrase is missing/);
+    assert.match(absent.stderr, /CERT_PASSPHRASE is missing/);
   } finally {
     cleanup();
   }
+  assert.deepEqual(keychainList(), before, "the test must leave the user's search list unchanged");
 });

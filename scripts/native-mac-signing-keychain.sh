@@ -27,18 +27,15 @@ fi
 KEYCHAIN="$1"
 CERTIFICATE="$2"
 
-# The keychain list as it stands, so a test can put it back.
-ORIGINAL_KEYCHAINS="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
-
 KEYCHAIN_PASSWORD="${KEYCHAIN_PASSWORD:-}"
 CERT_PASSPHRASE="${CERT_PASSPHRASE:-}"
 
 if [ -z "$KEYCHAIN_PASSWORD" ]; then
-    echo "Missing KEYCHAIN_PASSWORD" >&2
+    echo "KEYCHAIN_PASSWORD is missing" >&2
     exit 65
 fi
 if [ -z "$CERT_PASSPHRASE" ]; then
-    echo "the certificate passphrase is missing" >&2
+    echo "CERT_PASSPHRASE is missing" >&2
     exit 65
 fi
 if [ ! -f "$CERTIFICATE" ]; then
@@ -48,11 +45,11 @@ fi
 
 # `security` prompts for the new keychain password and its retype, then for
 # the unlock, then for the certificate passphrase.  Each one reads stdin, so
-# the secret never reaches a command line: the value is printed into the
-# prompt's input, never named as an argument.
-printf '%s\n%s\n' "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PASSWORD" \
-    | security create-keychain "$KEYCHAIN"
-printf '%s\n' "$KEYCHAIN_PASSWORD" | security unlock-keychain "$KEYCHAIN"
+# the secret is expanded only by this shell's here-string redirection and is
+# never passed as an argument to a process.
+security create-keychain "$KEYCHAIN" \
+    <<< "$KEYCHAIN_PASSWORD"$'\n'"$KEYCHAIN_PASSWORD"
+security unlock-keychain "$KEYCHAIN" <<< "$KEYCHAIN_PASSWORD"
 security set-keychain-settings -lut 21600 "$KEYCHAIN"
 
 # The trusted applications decide which programs may use the key without a
@@ -66,20 +63,15 @@ if [ -n "$TRUSTED_APPLICATIONS" ]; then
 fi
 
 # No -P: the passphrase goes in on stdin, so it is not in the process list.
-printf '%s\n' "$CERT_PASSPHRASE" \
-    | security import "$CERTIFICATE" "${ACCESS_ARGS[@]}" -t cert -f pkcs12 -k "$KEYCHAIN"
+security import "$CERTIFICATE" "${ACCESS_ARGS[@]}" -t cert -f pkcs12 -k "$KEYCHAIN" \
+    <<< "$CERT_PASSPHRASE"
 
 # The partition list needs the keychain password too; it reads it from stdin
 # when -k is absent.
-printf '%s\n' "$KEYCHAIN_PASSWORD" \
-    | security set-key-partition-list -S apple-tool:,apple: "$KEYCHAIN"
+security set-key-partition-list -S apple-tool:,apple: "$KEYCHAIN" \
+    <<< "$KEYCHAIN_PASSWORD"
 
-if [ "${RESTORE_KEYCHAIN_LIST:-0}" = "1" ]; then
-    # The caller is a test: put the user's own keychain list back.
-    security list-keychains -d user -s "$ORIGINAL_KEYCHAINS"
-else
-    security list-keychains -d user -s "$KEYCHAIN" login.keychain
-fi
+security list-keychains -d user -s "$KEYCHAIN" login.keychain
 
 # The key is in place; prove it, so a failure here is a loud one.
 # `security find-identity` exits 0 even when it found nothing, so the count in
