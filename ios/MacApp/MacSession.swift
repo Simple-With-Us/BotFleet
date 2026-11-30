@@ -938,9 +938,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     /// File › Export Bots…: every bot as one playbook, saved where the panel
-    /// says.  Cancelling the panel saves nothing and says nothing.  The
-    /// playbook is the harness's own document, so this row needs a harness;
-    /// the native engine's playbook is BF-2730's second half.
+    /// says.  Cancelling the panel saves nothing and says nothing.
+    ///
+    /// The harness answers with its own document;  the native engine's store
+    /// is read here instead, in the same shape and byte for byte (BF-2730),
+    /// so a reader of the file cannot tell which route wrote it.
     public func exportBots() async {
         guard canExportPlaybook, let client else { return }
         isExporting = true
