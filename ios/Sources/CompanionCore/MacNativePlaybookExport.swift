@@ -121,11 +121,14 @@ public enum MacNativePlaybookExport {
         let visible = bots.filter { !$0.hidden }
         guard !visible.isEmpty else { throw MacFileExportError.noBotsToExport }
 
-        // The harness puts a new bot at the head of its roster, so the store's
-        // rows are read newest first here.
-        let ordered = visible.sorted {
-            $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt
-        }
+        // The harness puts a new bot at the head of its roster, so the
+        // store's rows are read newest first here.  Bots made in the same
+        // millisecond keep the store's order, as the roster keeps theirs.
+        let ordered = visible.enumerated().sorted { lhs, rhs in
+            lhs.element.createdAt == rhs.element.createdAt
+                ? lhs.offset < rhs.offset
+                : lhs.element.createdAt > rhs.element.createdAt
+        }.map(\.element)
 
         var packageKeys = Set<String>()
         var idToKey: [String: String] = [:]
