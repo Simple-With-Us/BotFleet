@@ -31,6 +31,15 @@ agents:
     appearance:
       color: purple
     playbooks:
+      - reviewer-my-playbook
+      - review-notes
+  - key: auditor
+    name: Auditor
+    title: Worker
+    description: Works
+    appearance:
+      color: purple
+    playbooks:
       - my-playbook
       - review-notes
 playbooks:
