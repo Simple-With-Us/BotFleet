@@ -102,8 +102,9 @@ read, never as proof the tree matches it.
   the app's own engine (This Mac with the Node harness uninstalled, which
   is how the owner's Mac runs on Nov 29) four File rows are off, because
   they ask for what the harness does and the engine does not have yet:  a
-  second conversation per bot and rooms (BF-2732), and both exports
-  (BF-2730).{G}Import Bots is the team library panel (BF-2731).
+  second conversation per bot and rooms (BF-2732), and the playbook (the rest
+  of BF-2730).  The conversations export works there since BF-2730's
+  first half.  Import Bots is the team library panel (BF-2731).
 - **Control disposition** (`control-disposition`, BF-2583) remains a
   decommission gate input: `mac-control/` is Swift, but its local
   half was built against the retired `:8799` routes and LaunchAgents,
