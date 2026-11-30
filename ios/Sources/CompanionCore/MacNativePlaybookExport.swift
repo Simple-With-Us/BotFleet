@@ -275,10 +275,10 @@ public enum MacNativePlaybookExport {
             package.append(("playbooks", .list(playbooks.map { playbook in
                 .map([
                     ("key", .string(playbook.key)),
-                    ("name", .string(playbook.name)),
-                    ("summary", .string(playbook.summary)),
-                    ("triggers", .list(playbook.triggers.map { .string($0) })),
-                    ("instructions", .string(playbook.instructions)),
+                    ("name", .string(playbook.name.trimmed)),
+                    ("summary", .string(playbook.summary.trimmed)),
+                    ("triggers", .list(playbook.triggers.map { .string($0.trimmed) })),
+                    ("instructions", .string(playbook.instructions.trimmed)),
                 ])
             })))
         }
