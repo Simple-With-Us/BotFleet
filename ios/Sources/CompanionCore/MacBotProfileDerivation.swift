@@ -54,6 +54,7 @@ public enum MacBotProfileDerivation {
         case "grok": return .grokAcp
         case "mcode": return .mcode
         case "muse": return .muse
+        case "cursor": return .cursor
         default: return nil
         }
     }
