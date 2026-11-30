@@ -149,9 +149,9 @@ describe("package export", () => {
     const ownPlaybook = {
       key: "Review Notes",
       name: "Review Notes",
-      summary: "Check",
-      triggers: ["review"],
-      instructions: "Check it.",
+      summary: "Note",
+      triggers: ["note"],
+      instructions: "Note it.",
     };
     const bot = (id: string, name: string, playbooks: InstalledPlaybook[]): BotRecord => ({
       id,
