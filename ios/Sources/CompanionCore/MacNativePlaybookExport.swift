@@ -64,6 +64,9 @@ public enum MacNativePlaybookExport {
         public let name: String
         public let members: Int
         public let markdown: String
+        /// The bots whose stored record could not be read, so they are not in
+        /// the file.  The export says so rather than losing them quietly.
+        public let skippedBots: [String]
     }
 
     /// The named colors a package may carry, with the hex the app paints
