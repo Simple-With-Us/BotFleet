@@ -92,7 +92,7 @@ public enum MacPackageYAML {
 
     private static func scalarText(_ node: Node) -> String {
         switch node {
-        case let .string(value): return scalar(value)
+        case let .string(value): return value
         case let .int(value): return String(value)
         case let .double(value): return String(value)
         case let .bool(value): return value ? "true" : "false"
