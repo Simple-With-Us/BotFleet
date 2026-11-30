@@ -8,6 +8,7 @@ public enum EngineReplayFamily: String, Equatable, Sendable, Codable, CaseIterab
     case grok = "grok"
     case mcode = "mcode"
     case muse = "muse"
+    case cursor = "cursor"
 }
 
 /// A single scripted wire interaction step for deterministic replay testing.
@@ -282,7 +283,7 @@ public actor ScriptedProcessLauncher: EngineProcessLauncher {
 }
 
 /// Harness that executes scrubbed replay fixtures against `AntigravityStreamRunner`, `ClaudeStreamRunner`,
-/// `CodexAppServerRunner`, and `AcpProcessRunner` (Grok, MiniMax `mcode`, Muse) and verifies exact `TurnEvent` parity.
+/// `CodexAppServerRunner`, and `AcpProcessRunner` (Grok, MiniMax `mcode`, Muse, Cursor) and verifies exact `TurnEvent` parity.
 public enum EngineReplayHarness {
     /// Executes a single `EngineReplayFixture` against its corresponding native Swift `EngineDriver`.
     public static func runFixture(_ fixture: EngineReplayFixture) async throws -> EngineReplayResult {
@@ -302,6 +303,8 @@ public enum EngineReplayHarness {
             driver = AcpProcessRunner(harnessKind: .mcode, launcher: launcher)
         case .muse:
             driver = AcpProcessRunner(harnessKind: .muse, launcher: launcher)
+        case .cursor:
+            driver = AcpProcessRunner(harnessKind: .cursor, launcher: launcher)
         }
 
         let stream = try await driver.sendTurn(input: fixture.input)
@@ -326,9 +329,9 @@ public enum EngineReplayHarness {
         )
     }
 
-    /// Returns all 120 scrubbed replay fixtures (20 per engine family across all 6 families).
+    /// Returns all 140 scrubbed replay fixtures (20 per engine family across all 7 families).
     public static func allFixtures() -> [EngineReplayFixture] {
-        antigravityFixtures() + claudeFixtures() + codexFixtures() + grokFixtures() + mcodeFixtures() + museFixtures()
+        antigravityFixtures() + claudeFixtures() + codexFixtures() + grokFixtures() + mcodeFixtures() + museFixtures() + cursorFixtures()
     }
 
     public static func fixtures(for family: EngineReplayFamily) -> [EngineReplayFixture] {
@@ -339,6 +342,7 @@ public enum EngineReplayHarness {
         case .grok: return grokFixtures()
         case .mcode: return mcodeFixtures()
         case .muse: return museFixtures()
+        case .cursor: return cursorFixtures()
         }
     }
 
@@ -723,6 +727,319 @@ public enum EngineReplayHarness {
             advertisedModels: ["grok-4"],
             setModel: false,
             expectUnknownModel: true
+        )
+    }
+
+    /// Cursor's model selection rides the session's advertised `model` config
+    /// option:  the requested picker id matches an advertised option and the
+    /// advertised value goes back verbatim.
+    public static func cursorSelectsAdvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-select",
+            botId: "bot-cursor",
+            prompt: "Run with the advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-sets-advertised-selected-model",
+            family: .cursor,
+            title: "Cursor applies the advertised selected model",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-select","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-select","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the selected model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":14}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-select"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the selected model."),
+                .completed(stopReason: "end_turn", inputTokens: 90, outputTokens: 14)
+            ]
+        )
+    }
+
+    public static func cursorRejectsUnadvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-reject",
+            botId: "bot-cursor",
+            prompt: "Fail closed on an unadvertised model",
+            modelId: "no-such-model-99",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-rejects-unadvertised-selected-model",
+            family: .cursor,
+            title: "Cursor refuses a model the session does not advertise",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-reject","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-reject"),
+                .error(
+                    code: "unknown_model",
+                    message: "Cursor does not offer no-such-model-99 for this login - available: Composer 2.5"
+                )
+            ]
+        )
+    }
+
+    /// A session already on the requested model skips the switch:  the model
+    /// option advertises the requested model as its `currentValue` alongside
+    /// a populated option list, and no `set_config_option` runs.
+    ///
+    /// The option list is populated on purpose:  with an empty list the skip
+    /// would be indistinguishable from a session that advertises nothing to
+    /// check, so a driver that lost the current-value rule would still pass
+    /// this fixture.  Here the switch is the only thing that could send a
+    /// `session/set_config_option`, so the fixture fails if one is sent.
+    public static func cursorSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-current",
+            botId: "bot-cursor",
+            prompt: "Run on the session's own current model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-skips-already-selected-model",
+            family: .cursor,
+            title: "Cursor skips the model switch when the session is already on it",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-current","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-current","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered without a model switch."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":11}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-current"),
+                .textDelta("Answered without a model switch."),
+                .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
+            ]
+        )
+    }
+
+    /// A session that advertises a model option with no options to choose
+    /// from can neither confirm nor deny the request, so it keeps the CLI's
+    /// own model instead of failing the turn.
+    public static func cursorKeepsCliDefaultWithEmptyOptionsFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-empty-options",
+            botId: "bot-cursor",
+            prompt: "Run when the session advertises no options to choose from",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-keeps-cli-default-with-empty-options",
+            family: .cursor,
+            title: "Cursor keeps the CLI default when the session advertises no options",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-empty-options","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-empty-options","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the CLI default."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":64,"outputTokens":9}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-empty-options"),
+                .textDelta("Answered on the CLI default."),
+                .completed(stopReason: "end_turn", inputTokens: 64, outputTokens: 9)
+            ]
+        )
+    }
+
+    /// A bare picker id finds the model-id segment of a prefixed advertised
+    /// wire value, and the prefixed value goes back verbatim.
+    public static func cursorSelectsPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-prefixed",
+            botId: "bot-cursor",
+            prompt: "Run with the prefixed advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-sets-prefixed-advertised-model",
+            family: .cursor,
+            title: "Cursor sends the prefixed advertised value verbatim for a bare picker id",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-prefixed","configOptions":[{"id":"model","currentValue":"m:cursor:composer-2.5:v","options":[{"value":"m:cursor:composer-2.5:v","name":"Composer 2.5"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"m:cursor:composer-2.5:v"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-prefixed","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the prefixed model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":95,"outputTokens":15}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-prefixed"),
+                .configUpdated(key: "model", value: "m:cursor:composer-2.5:v"),
+                .textDelta("Answered on the prefixed model."),
+                .completed(stopReason: "end_turn", inputTokens: 95, outputTokens: 15)
+            ]
+        )
+    }
+
+    /// A colon-delimited value in a shape the ACP wire contract does not
+    /// define (`openai:gpt-5:high`) carries a tier in that position, not a
+    /// model id, so a request naming that segment must not match it.
+    public static func cursorRejectsUnprefixedColonValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-unprefixed",
+            botId: "bot-cursor",
+            prompt: "Fail closed on a value that is not a prefixed model id",
+            modelId: "high",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-rejects-unprefixed-colon-value",
+            family: .cursor,
+            title: "Cursor refuses a tier segment of an unprefixed colon value",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-unprefixed","configOptions":[{"id":"model","currentValue":"openai:gpt-5:high","options":[{"value":"openai:gpt-5:high","name":"GPT-5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-unprefixed"),
+                .error(
+                    code: "unknown_model",
+                    message: "Cursor does not offer high for this login - available: GPT-5 high"
+                )
+            ]
+        )
+    }
+
+    /// Two advertised options answering to the same picker id would leave
+    /// the choice to the session's ordering, so the turn fails closed.
+    public static func cursorRefusesAmbiguousPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-ambiguous",
+            botId: "bot-cursor",
+            prompt: "Fail closed on two advertised options for one picker id",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-refuses-ambiguous-prefixed-model",
+            family: .cursor,
+            title: "Cursor refuses a picker id that two advertised options answer to",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-ambiguous","configOptions":[{"id":"model","currentValue":"m:cursor:composer-2.5:u","options":[{"value":"m:cursor:composer-2.5:u","name":"Composer 2.5"},{"value":"m:cursor:composer-2.5:v:high","name":"Composer 2.5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-ambiguous"),
+                .error(
+                    code: "unknown_model",
+                    message: "Cursor offers composer-2.5 more than once for this login - available: Composer 2.5, Composer 2.5 high"
+                )
+            ]
+        )
+    }
+
+    /// One advertised value under two display names is the same selection
+    /// twice, not an ambiguity:  the turn applies that value, once, and the
+    /// session's ordering decides nothing.
+    public static func cursorSelectsDuplicateAdvertisedValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-duplicate",
+            botId: "bot-cursor",
+            prompt: "Run with a model the session advertises twice",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-selects-duplicate-advertised-value",
+            family: .cursor,
+            title: "Cursor applies a value the session advertises under two display names",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-duplicate","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-2.5","name":"Composer 2.5 (stable)"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-duplicate","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the duplicated value."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":88,"outputTokens":13}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-duplicate"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the duplicated value."),
+                .completed(stopReason: "end_turn", inputTokens: 88, outputTokens: 13)
+            ]
         )
     }
 
@@ -1160,12 +1477,19 @@ public enum EngineReplayHarness {
         buildAcpFixtures(for: .muse)
     }
 
+    // MARK: - 7. Cursor Agent ACP Corpus (20 Scrubbed Turn Fixtures)
+
+    public static func cursorFixtures() -> [EngineReplayFixture] {
+        buildAcpFixtures(for: .cursor)
+    }
+
     private static func buildAcpFixtures(for harness: AcpHarnessKind) -> [EngineReplayFixture] {
         let family: EngineReplayFamily
         switch harness {
         case .grok: family = .grok
         case .mcode: family = .mcode
         case .muse: family = .muse
+        case .cursor: family = .cursor
         }
 
         let prefix = harness.rawValue

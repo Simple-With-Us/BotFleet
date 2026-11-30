@@ -28,9 +28,9 @@ struct MacBotProfileDerivationTests {
         #expect(MacBotProfileDerivation.matrixEngine(forInstanceId: "grok") == .grokAcp)
         #expect(MacBotProfileDerivation.matrixEngine(forInstanceId: "mcode") == .mcode)
         #expect(MacBotProfileDerivation.matrixEngine(forInstanceId: "muse") == .muse)
+        #expect(MacBotProfileDerivation.matrixEngine(forInstanceId: "cursor") == .cursor)
         #expect(MacBotProfileDerivation.matrixEngine(forInstanceId: " Claude ") == .claude)
         #expect(MacBotProfileDerivation.matrixEngine(forInstanceId: "minimax-api") == nil)
-        #expect(MacBotProfileDerivation.matrixEngine(forInstanceId: "cursor") == nil)
         #expect(MacBotProfileDerivation.matrixEngine(forInstanceId: "") == nil)
     }
 
