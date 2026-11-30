@@ -181,12 +181,48 @@ public enum MacPackageYAML {
         return false
     }
 
-    /// Whether a string reads as a number in YAML 1.2 core.
-    private static func looksNumeric(_ value: String) -> Bool {
-        var text = value
-        if text.hasPrefix("+") || text.hasPrefix("-") { text.removeFirst() }
-        if text.hasPrefix("0x") || text.hasPrefix("0X") {
-            return text.dropFirst(2).allSatisfy { $0.isHexDigit }
+    private static func isOctalInteger(_ value: String) -> Bool {
+        guard value.hasPrefix("0o") else { return false }
+        let digits = value.dropFirst(2)
+        return !digits.isEmpty && digits.allSatisfy { $0 >= "0" && $0 <= "7" }
+    }
+
+    private static func isDecimalInteger(_ value: String) -> Bool {
+        var text = Substring(value)
+        if text.hasPrefix("+") || text.hasPrefix("-") { text = text.dropFirst() }
+        return !text.isEmpty && text.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func isHexInteger(_ value: String) -> Bool {
+        guard value.hasPrefix("0x") else { return false }
+        let digits = value.dropFirst(2)
+        return !digits.isEmpty && digits.allSatisfy { $0.isHexDigit && $0.isASCII }
+    }
+
+    private static func isSpecialFloat(_ value: String) -> Bool {
+        var text = Substring(value)
+        if text.hasPrefix("+") || text.hasPrefix("-") { text = text.dropFirst() }
+        if text == ".inf" || text == ".Inf" || text == ".INF" { return true }
+        return text == ".nan" || text == ".NaN" || text == ".NAN"
+    }
+
+    private static func isExponentFloat(_ value: String) -> Bool {
+        var text = Substring(value)
+        if text.hasPrefix("+") || text.hasPrefix("-") { text = text.dropFirst() }
+        guard let exponent = text.firstIndex(where: { $0 == "e" || $0 == "E" }) else { return false }
+        let mantissa = text[..<exponent]
+        var tail = text[text.index(after: exponent)...]
+        if tail.hasPrefix("+") || tail.hasPrefix("-") { tail = tail.dropFirst() }
+        guard !tail.isEmpty, tail.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+        return isFloatMantissa(mantissa)
+    }
+
+    /// The mantissa of a number with an exponent:  `.5`, `1.5`, `1.` or
+    /// `1`.
+    private static func isFloatMantissa(_ mantissa: Substring) -> Bool {
+        if mantissa.hasPrefix(".") {
+            let digits = mantissa.dropFirst()
+            return !digits.isEmpty && digits.allSatisfy { $0.isASCII && $0.isNumber }
         }
         if text.hasPrefix("0o") || text.hasPrefix("0O") {
             return text.dropFirst(2).allSatisfy { $0.isNumber && $0 != "8" && $0 != "9" }
