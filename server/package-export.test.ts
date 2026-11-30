@@ -179,9 +179,10 @@ describe("package export", () => {
       routines: [],
     });
 
-    // One definition for the playbook the two bots share, under the
-    // portable key, and one for the playbook only the second bot has.
-    expect(exported.package.playbooks).toHaveLength(2);
+    // One definition for the playbook the first and third bots share,
+    // under the portable key;  one for the second bot's own text under the
+    // same stored key;  and one for the playbook only the second bot has.
+    expect(exported.package.playbooks).toHaveLength(3);
     expect(exported.package.playbooks?.map((playbook) => playbook.key)).toEqual([
       "my-playbook",
       "review-notes",
