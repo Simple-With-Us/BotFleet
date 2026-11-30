@@ -34,7 +34,7 @@ KEYCHAIN_PASSWORD="${KEYCHAIN_PASSWORD:-}"
 CERT_PASSPHRASE="${CERT_PASSPHRASE:-}"
 
 if [ -z "$KEYCHAIN_PASSWORD" ]; then
-    echo "the keychain password is missing" >&2
+    echo "Missing KEYCHAIN_PASSWORD" >&2
     exit 65
 fi
 if [ -z "$CERT_PASSPHRASE" ]; then
