@@ -12,9 +12,22 @@ final class MacNativeConversationExportTests: XCTestCase {
     /// A store with one bot, two conversations and a branched transcript.
     private func store() async throws -> DatabaseService {
         let database = try DatabaseService(path: ":memory:")
-        let botJSON = """
-        {"id":"bot-1","name":"Night Shift","threadId":"thread-1","createdAt":100,"modelSelection":{"provider":"anthropic","model":"claude"}}
-        """
+        let url = try XCTUnwrap(
+            Bundle.module.url(forResource: "bots-paged", withExtension: "json", subdirectory: "Fixtures")
+                ?? Bundle.module.url(forResource: "bots-paged", withExtension: "json")
+        )
+        var bot = try JSONDecoder().decode(Fleet.self, from: try Data(contentsOf: url)).bots[0]
+        bot.id = "bot-1"
+        bot.name = "Night Shift"
+        bot.threadId = "thread-1"
+        bot.createdAt = 100_000
+        // The harness stores tasks newest first and exports that exact array
+        // order. The native file must not reorder them by SQLite timestamps.
+        bot.tasks = [
+            try task("thread-2", title: "Release night", createdAt: 200_000),
+            try task("thread-1", title: "Night Shift", createdAt: 100_000),
+        ]
+        let botJSON = String(decoding: try JSONEncoder().encode(bot), as: UTF8.self)
         try await database.upsertBot(StoredBotRecord(
             id: "bot-1", name: "Night Shift", threadId: "thread-1", createdAt: 100, rawJSON: botJSON
         ))
