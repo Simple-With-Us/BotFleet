@@ -51,3 +51,4 @@ The harness cases use fixture responses, and the native cases use temporary SQLi
 9. Take Back removes a waiting line before it runs.
 10. With the bot idle, send from the other conversation.  It becomes the bot's active conversation, the bar goes away, and the message goes as an ordinary send.
 11. On This Mac without a harness, create a conversation with File › New Thread… while the selected bot is idle.  Send from the new conversation, confirm the reply stays there, and return to Main Thread.  Reopen the app and confirm both conversations are available with their own messages.
+12. Reconnect to the same host while the first page of an other conversation is in flight.  The conversation stays selected, and the new connection loads its page.  Stop a turn from the composer or Fleet menu and confirm the stop applies to the turn that was selected.

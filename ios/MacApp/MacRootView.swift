@@ -499,7 +499,8 @@ struct MacViewingThreadBanner: View {
             Button("Back to Active Conversation") { session.showActiveThread() }
             if !session.isViewingNativeThread {
                 Button("Switch to This Conversation") {
-                    Task { await session.switchToViewedThread() }
+                    guard let target = session.composerTarget else { return }
+                    Task { await session.switchToViewedThread(target) }
                 }
                 .disabled(!session.canSwitchViewedThread)
                 .help(switchHelp)
@@ -589,7 +590,8 @@ struct MacDetailChatView: View {
                                         .truncationMode(.tail)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     Button("Take Back") {
-                                        Task { await session.cancelQueuedInViewedThread(entry.queueId) }
+                                        guard let target = session.composerTarget else { return }
+                                        Task { await session.cancelQueuedInViewedThread(entry.queueId, target: target) }
                                     }
                                     .buttonStyle(.plain)
                                     .font(.caption)

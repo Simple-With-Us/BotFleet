@@ -520,8 +520,20 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         targetForComposer(threadId: activeThreadId)
     }
 
-    var composerStopTarget: ComposerTarget? {
-        targetForComposer(threadId: interruptTargetThreadId)
+    struct StopTarget: Equatable {
+        let composer: ComposerTarget
+        let nativeTurnId: UUID?
+    }
+
+    var composerStopTarget: StopTarget? {
+        guard let target = targetForComposer(threadId: interruptTargetThreadId) else { return nil }
+        return StopTarget(composer: target, nativeTurnId: nativeTurns[target.threadId]?.id)
+    }
+
+    var canStopActiveTurn: Bool {
+        guard let target = composerStopTarget else { return false }
+        if target.nativeTurnId != nil { return true }
+        return client != nil && (activeStreamingText != nil || activeBot?.busy == true)
     }
 
     private func targetForComposer(threadId: String?) -> ComposerTarget? {
@@ -1530,6 +1542,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         isNativeConnection = false
         for turn in nativeTurns.values { turn.task.cancel() }
         nativeTurns.removeAll()
+        // These reads belonged to the previous connection.  Keep loaded
+        // pages and let the next hydration restart any interrupted read.
+        if !state.loadingThread.isEmpty { state.loadingThread.removeAll() }
         servers.connectedRecordID = nil
         status = .disconnected
         syncSystemSurfaces(force: true)
@@ -1574,6 +1589,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 guard connectionGeneration == generation, !Task.isCancelled else { return }
                 self.status = .connected(endpoint: endpoint)
                 self.reconnectAttempt = 0
+                self.syncViewedThreadPin()
                 self.syncSystemSurfaces(force: true)
 
                 let stream = try client.events(since: state.cursor, screens: plan.wantsScreenFrames)
@@ -1679,6 +1695,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
         status = .connected(endpoint: Self.nativeEndpointLabel)
         reconnectAttempt = 0
+        syncViewedThreadPin()
         syncSystemSurfaces(force: true)
     }
 
@@ -1872,8 +1889,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// engine the window can read other conversations but not move the
     /// active one.  A refusal is reported in `fleetActionErrorMessage`.
     @discardableResult
-    public func switchToViewedThread() async -> Bool {
-        guard let target = composerTarget, viewedThread != nil,
+    func switchToViewedThread(_ target: ComposerTarget) async -> Bool {
+        guard composerTarget == target, viewedThread != nil,
               let client, activeBot?.busy != true else { return false }
         return await switchThread(target, client: client)
     }
@@ -1929,6 +1946,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         if let stale = state.viewedBotId, stale != bot.id, state.viewedThreadId != nil {
             state.viewThread(botId: stale, threadId: nil)
         }
+        guard nativeChat != nil || client != nil else { return }
         if state.viewThread(botId: bot.id, threadId: viewedId) {
             let generation = connectionGeneration
             Task { await loadViewedThread(viewedId, generation: generation) }
@@ -2019,13 +2037,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Takes a queued message back from the conversation on screen.
     @discardableResult
-    public func cancelQueuedInViewedThread(_ queueId: String) async -> Bool {
-        guard let bot = activeBot, let task = viewedThread, let client else { return false }
-        let generation = connectionGeneration
+    func cancelQueuedInViewedThread(_ queueId: String, target: ComposerTarget) async -> Bool {
+        guard composerTarget == target, viewedThread != nil, let client,
+              case .bot(let botId) = target.destination else { return false }
+        let generation = target.generation
         do {
-            try await client.cancelQueued(botId: bot.id, queueId: queueId)
+            try await client.cancelQueued(botId: botId, queueId: queueId)
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            state.cancelPendingQueued(threadId: task.threadId, queueId: queueId)
+            state.cancelPendingQueued(threadId: target.threadId, queueId: queueId)
             return true
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
@@ -2100,19 +2119,20 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         await stopActiveTurn(in: target)
     }
 
-    func stopActiveTurn(in target: ComposerTarget) async {
+    func stopActiveTurn(in target: StopTarget) async {
         guard composerStopTarget == target, !Task.isCancelled else { return }
+        let composer = target.composer
         if nativeChat != nil {
-            stopNativeTurn(threadId: target.threadId)
+            stopNativeTurn(threadId: composer.threadId)
             return
         }
         guard let client else { return }
         do {
-            switch target.destination {
+            switch composer.destination {
             case .bot(let botId):
-                try await client.interrupt(botId: botId, threadId: target.threadId)
+                try await client.interrupt(botId: botId, threadId: composer.threadId)
             case .room(let roomId):
-                try await client.interrupt(groupId: roomId, threadId: target.threadId)
+                try await client.interrupt(groupId: roomId, threadId: composer.threadId)
             }
         } catch {
             print("Failed to steer turn: \(error)")
