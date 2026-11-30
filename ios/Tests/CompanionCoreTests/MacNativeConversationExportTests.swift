@@ -156,8 +156,9 @@ final class MacNativeConversationExportTests: XCTestCase {
 
     func testABotWithNoTasksStillHasItsMainConversation() {
         let answer = MacNativeConversationExport.file(
-            bots: [(id: "b", name: "Solo", threadId: "t", createdAt: 5)],
-            conversations: [],
+            bots: [MacNativeConversationExport.BotRecord(
+                id: "b", name: "Solo", threadId: "t", createdAtMilliseconds: 5_000, tasks: []
+            )],
             messagesByThread: [:]
         )
         XCTAssertEqual(answer["conversationCount"] as? Int, 1)
