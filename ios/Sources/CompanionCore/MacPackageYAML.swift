@@ -113,12 +113,15 @@ public enum MacPackageYAML {
 
     /// A string as the library writes it.
     ///
-    /// Plain text is used where YAML reads it as the same string;  anything
-    /// else is written in double quotes with its escapes, which every YAML
-    /// reader accepts.
-    static func scalar(_ value: String) -> String {
-        if needsQuoting(value) {
-            return "\"\(escape(value))\""
+    /// A value with line breaks is written as a block literal;  a value that
+    /// plain text would read back as a number, a word or a marker is
+    /// written in quotes;  everything else is written as it stands.
+    static func renderString(_ value: String, indent: Int) -> String {
+        // A control character cannot be written as plain text.
+        if hasControlCharacter(value) { return doubleQuoted(value, indent: indent) }
+        if disallowedAsPlain(value) {
+            if value.contains("\n"), let block = blockLiteral(value, indent: indent) { return block }
+            return quoted(value, indent: indent)
         }
         return value
     }
