@@ -103,6 +103,33 @@ public enum MacPackageYAML {
         return value
     }
 
+    /// The block literal for a value with line breaks, when one can hold it.
+    ///
+    /// A line with trailing spaces cannot be written as a block literal (the
+    /// spaces would be lost), so such a value is quoted instead.
+    static func blockLiteral(_ value: String, indent: Int) -> (header: String, lines: [String])? {
+        guard value.contains("\n") else { return nil }
+        let pad = String(repeating: " ", count: indent)
+        let body = value.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard !body.contains(where: { $0.hasSuffix(" ") }) else { return nil }
+        // The chomping mark says what happens to the line breaks at the end:
+        // `-` strips them, none keeps one, `+` keeps all of them.
+        let header: String
+        if value.hasSuffix("\n\n") {
+            header = "|+"
+        } else if value.hasSuffix("\n") {
+            header = "|"
+        } else {
+            header = "|-"
+        }
+        var lines = body.map { pad + $0 }
+        if header == "|" {
+            // The last line is the one the final line break belongs to.
+            lines.removeLast()
+        }
+        return (header, lines)
+    }
+
     private static func needsQuoting(_ value: String) -> Bool {
         if value.isEmpty { return true }
         if value != value.trimmingCharacters(in: .whitespacesAndNewlines) { return true }
