@@ -1,6 +1,6 @@
 # Chat UI, driven headlessly
 
-The chat UI recipe verifies that the React renderer (`src/`) displays messages, tool calls, and bot responses correctly in an isolated fixture.  The test uses the real component hierarchy mounted by `src/App.tsx` in a disposable browser session.
+The chat UI recipe verifies that the React renderer (`src/`) displays messages, tool calls, and bot responses correctly in an isolated fixture.  The test uses the real component hierarchy mounted by `src/App.tsx` in a disposable browser session.
 
 ## Setup
 
@@ -44,7 +44,7 @@ A passing run produces:
 
 ## Cleanup
 
-Interrupt the test suite with Ctrl-C or wait for completion.  Vitest removes temporary fixture data automatically.  Server logs remain at the printed path.
+Interrupt the test suite with Ctrl-C or wait for completion.  Vitest removes temporary fixture data automatically.  Server logs remain at the printed path.
 
 ## Running from a Worktree
 
@@ -59,11 +59,11 @@ The test uses the repository's test fixtures and does not contact the harness on
 
 ## Composer Draft Restore
 
-The composer clears the moment Enter is pressed, so a second Enter cannot send the same text twice.  If the server refuses the send, or cannot be reached, the text, the attachment chips and the reply target come back.  Anything typed in the meantime is kept after the restored text.  This recipe proves it in a real browser, with the test answering every `/api` route itself.
+The composer clears the moment Enter is pressed, so a second Enter cannot send the same text twice.  If the server refuses the send, or cannot be reached, the text, the attachment chips and the reply target come back.  Anything typed in the meantime is kept after the restored text.  This recipe proves it in a real browser, with the test answering every `/api` route itself.
 
 ### Setup
 
-`vite preview` proxies `/api` to the local bot server on port 8799.  The spec answers every route with `page.route`, including the event stream, which it answers with a hello frame and ends, so no request leaves the page and a running install is never contacted.  Do not add a test to `tests/e2e/composer-draft.spec.ts` that lets a route fall through.
+`vite preview` proxies `/api` to the local bot server on port 8799.  The spec answers every route with `page.route`, including the event stream, which it answers with a hello frame and ends, so no request leaves the page and a running install is never contacted.  Do not add a test to `tests/e2e/composer-draft.spec.ts` that lets a route fall through.
 
 ### Steps
 
@@ -77,7 +77,7 @@ pnpm exec vite build
 pnpm exec playwright test tests/e2e/composer-draft.spec.ts
 ```
 
-A machine with no Playwright browser can run the same spec against the installed Chrome from an untracked config that sets `use: { channel: 'chrome' }` and a `baseURL` for a throwaway `vite` dev server.  Do not commit that config.
+A machine with no Playwright browser can run the same spec against the installed Chrome from an untracked config that sets `use: { channel: 'chrome' }` and a `baseURL` for a throwaway `vite` dev server.  Do not commit that config.
 
 ### Expected Evidence
 
@@ -93,7 +93,7 @@ A machine with no Playwright browser can run the same spec against the installed
 - A second room message held for a busy member joins the first instead of replacing it, and when the room settles they go out once, as one message.
 - Two held room messages that the server refuses come back together in the box.
 
-Before the fix, nine of these eleven failed: the restore cases with an empty box, and the held-message cases with the first message lost.  The two that passed are the controls for an accepted send.
+Before the fix, nine of these eleven failed: the restore cases with an empty box, and the held-message cases with the first message lost.  The two that passed are the controls for an accepted send.
 
 ## Sending Into A Viewed Conversation While The Bot Works
 
@@ -109,6 +109,9 @@ pnpm exec vitest run src/state/store.viewed-thread-send.test.ts src/state/store.
 # The server half: the per-context route queues while the bot works, and
 # reads never consult busy.
 pnpm exec vitest run server/per-context-send.test.ts
+
+# The rule the three clients share, and the client's own call to the route.
+swift test --package-path ios --filter 'ConversationSendRouteTests|TaskSafetyClientTests'
 ```
 
 In an isolated fixture (see Setup above), give a bot a second task, start a turn in the first, open the second and type into it.
@@ -120,5 +123,6 @@ In an isolated fixture (see Setup above), give a bot a second task, start a turn
 - The active conversation keeps streaming, and when its turn ends the queued message runs on its own conversation.
 - An idle bot still switches the task first, exactly as before.
 - The active conversation's send is unchanged:  `src/state/store.send-failure.test.tsx` still posts to `/api/bots/:id/messages`.
+- On the iPhone, a message typed into a viewed conversation goes to that conversation:  the pending chip stands under it, and the send button says where the message will go.  A recorded message is refused there, because the route carries text only and a recording belongs to the conversation it was captured in.
 
-The iPhone composer stays read-only on a viewed conversation until its own client for the route lands (BF-2726).
+The iPhone composer now sends into the conversation on screen as well (BF-2726), on the same rule the web and the Mac window use:  while the bot works the message is queued on that conversation, and when the bot is idle the conversation becomes the active one first.  The rule itself is `ConversationSendRoute`, which all three clients share, so they cannot drift.
