@@ -381,5 +381,140 @@ public enum MacPackageYAML {
         }
         return out
     }
+
+    // MARK: - Quoted text
+
+    /// A value in quotes.
+    ///
+    /// A value with a double quote and no single quote is written in single
+    /// quotes, unless it holds white space around a line break, which a
+    /// single-quoted scalar cannot carry.
+    private static func quoted(_ value: String, indent: Int) -> String {
+        let hasDouble = value.contains("\"")
+        let hasSingle = value.contains("'")
+        if hasDouble && !hasSingle {
+            if hasWhiteSpaceAroundLineBreak(value) { return doubleQuoted(value, indent: indent) }
+            let escaped = value.replacingOccurrences(of: "'", with: "''")
+            return "'" + indentAfterLineBreaks(escaped, indent: indent, onlyWhenFollowed: false) + "'"
+        }
+        return doubleQuoted(value, indent: indent)
+    }
+
+    /// Whether the value holds white space right before or after a line
+    /// break.
+    private static func hasWhiteSpaceAroundLineBreak(_ value: String) -> Bool {
+        let characters = Array(value)
+        for index in 0..<(max(characters.count - 1, 0)) {
+            let character = characters[index]
+            let next = characters[index + 1]
+            if (character == " " || character == "\t") && next == "\n" { return true }
+            if character == "\n" && (next == " " || next == "\t") { return true }
+        }
+        return false
+    }
+
+    /// A value in double quotes.
+    ///
+    /// The escapes are the ones JSON writes, with the space before a line
+    /// break escaped as well, and a long value with line breaks folded
+    /// across lines the way the library folds it.
+    private static func doubleQuoted(_ value: String, indent: Int) -> String {
+        let json = Array(jsonText(value))
+        let pad = String(repeating: " ", count: indent)
+        var out = ""
+        var start = 0
+        var index = 0
+        while index < json.count {
+            let character = json[index]
+            // A space before a line break would be folded away.
+            if character == " ",
+               index + 1 < json.count, json[index + 1] == "\\",
+               index + 2 < json.count, json[index + 2] == "n" {
+                out += String(json[start..<index]) + "\\ "
+                index += 1
+                start = index
+            }
+            if character == "\\" {
+                let escape = index + 1
+                if escape >= json.count { break }
+                switch json[escape] {
+                case "u":
+                    out += String(json[start..<index])
+                    let codeStart = index + 2
+                    let codeEnd = min(codeStart + 4, json.count)
+                    let code = String(json[codeStart..<codeEnd])
+                    out += unicodeEscape(code, json: json, at: index)
+                    index += 5
+                    start = index + 1
+                case "n":
+                    if escape + 1 < json.count, json[escape + 1] == "\"", json.count < 40 {
+                        index += 1
+                    } else if json.count >= 40 {
+                        // The line break is folded across lines.
+                        out += String(json[start..<index]) + "\n\n"
+                        var scan = index
+                        while scan + 2 < json.count, json[scan + 2] == "\\",
+                              scan + 3 < json.count, json[scan + 3] == "n",
+                              !(scan + 4 < json.count && json[scan + 4] == "\"") {
+                            out += "\n"
+                            scan += 2
+                        }
+                        out += pad
+                        if scan + 2 < json.count, json[scan + 2] == " " { out += "\\" }
+                        index = scan + 1
+                        start = index + 1
+                    } else {
+                        index += 1
+                    }
+                default:
+                    index += 1
+                }
+            }
+            index += 1
+        }
+        out += String(json[start...])
+        return out
+    }
+
+    /// The escape the library writes for a `\u` sequence.
+    private static func unicodeEscape(_ code: String, json: [Character], at index: Int) -> String {
+        switch code {
+        case "0000": return "\\0"
+        case "0007": return "\\a"
+        case "000b": return "\\v"
+        case "001b": return "\\e"
+        case "0085": return "\\N"
+        case "00a0": return "_"
+        case "2028": return "\\L"
+        case "2029": return "\\P"
+        default:
+            if code.hasPrefix("00") { return "\\x" + String(code.dropFirst(2)) }
+            let end = min(index + 6, json.count)
+            return String(json[index..<end])
+        }
+    }
+
+    /// A value as JSON writes it.
+    private static func jsonText(_ value: String) -> String {
+        var out = "\""
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x22: out += "\\\""
+            case 0x5C: out += "\\\\"
+            case 0x08: out += "\\b"
+            case 0x09: out += "\\t"
+            case 0x0A: out += "\\n"
+            case 0x0C: out += "\\f"
+            case 0x0D: out += "\\r"
+            default:
+                if scalar.value < 0x20 {
+                    out += String(format: "\\u%04x", scalar.value)
+                } else {
+                    out.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return out + "\""
+    }
 }
 #endif
