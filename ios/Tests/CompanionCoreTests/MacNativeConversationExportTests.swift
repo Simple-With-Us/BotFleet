@@ -191,22 +191,11 @@ final class MacNativeConversationExportTests: XCTestCase {
         XCTAssertEqual(conversations.first?["owner"] as? [String: String], ["kind": "bot", "id": "live", "name": "Live"])
     }
 
-    func testOrphanThreadsAreOmittedBecauseTheHarnessOnlyExportsLiveOwners() {
-        // The harness builds its export by walking its live bots and rooms,
-        // not by scanning loose transcript rows, so the native file does too.
-        let answer = MacNativeConversationExport.file(
-            bots: [],
-            conversations: [
-                (threadId: "deleted-bot-thread", title: "Old task", createdAt: 6, botId: "deleted-bot"),
-                (threadId: "unowned-thread", title: "No owner", createdAt: 7, botId: nil),
-            ],
-            messagesByThread: [
-                "deleted-bot-thread": [MessageRecord(id: "a", threadId: "deleted-bot-thread", role: "user", kind: "text", content: "old", createdAt: 6)],
-                "unowned-thread": [MessageRecord(id: "b", threadId: "unowned-thread", role: "user", kind: "text", content: "unowned", createdAt: 7)],
-            ]
-        )
-        XCTAssertEqual(answer["conversationCount"] as? Int, 0)
-        XCTAssertTrue((answer["conversations"] as? [[String: Any]] ?? []).isEmpty)
+    func testTheNativeEngineHasNoRoomOwnerUntilTheRoomSliceExists() async throws {
+        let answer = try await file(store())
+        XCTAssertEqual(answer["channelCount"] as? Int, 0)
+        let conversations = answer["conversations"] as? [[String: Any]] ?? []
+        XCTAssertTrue(conversations.allSatisfy { ($0["owner"] as? [String: Any])?["kind"] as? String == "bot" })
     }
 
     func testTheNewestMessageIsTheActiveOneWhenTheStoreMarksNoLeaf() {
