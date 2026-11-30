@@ -163,7 +163,9 @@ final class MacNativePlaybookExportTests: XCTestCase {
                 bot(id: "one", name: "Scout", title: "Worker", description: "Works",
                     chiefOfStaff: false, playbooks: [shared]),
                 bot(id: "two", name: "Reviewer", title: "Worker", description: "Works",
-                    chiefOfStaff: false, playbooks: [shared, own]),
+                    chiefOfStaff: false, playbooks: [other, own]),
+                bot(id: "three", name: "Auditor", title: "Worker", description: "Works",
+                    chiefOfStaff: false, playbooks: [shared]),
             ],
             routines: []
         )
