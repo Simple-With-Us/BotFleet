@@ -172,7 +172,8 @@ describe("package export", () => {
       name: "Ship Crew",
       bots: [
         bot("one", "Scout", [sharedPlaybook]),
-        bot("two", "Reviewer", [sharedPlaybook, ownPlaybook]),
+        bot("two", "Reviewer", [otherPlaybook, ownPlaybook]),
+        bot("three", "Auditor", [sharedPlaybook]),
       ],
       groups: [],
       routines: [],
