@@ -670,10 +670,23 @@ struct Phase4DirectLlmAndCuaSocketTests {
             try await switchActor.beginTurn(botId: botId, callerRuntime: .nodeHarness, turnId: "node-turn-fenced")
         }
 
-        // FTS5 search routes through DatabaseService in < 10 ms
-        let (searchHits, elapsedMs) = try await switchActor.searchMessages(forBot: botId, query: "Keychain")
-        #expect(searchHits.count == 2)
-        #expect(elapsedMs < 10.0)
+        // FTS5 search routes through DatabaseService in < 10 ms.  Swift Testing
+        // runs this package's suites concurrently, so one wall-clock sample
+        // measures the runner's scheduling as much as the query, and the
+        // hosted runner has failed this single sample on `main` while the
+        // same package passed on every other run.  Take the median of five
+        // samples and keep the same ceiling: a median, not a best-of, so one
+        // fast outlier cannot hide a genuinely slow query path.
+        var searchHitCount = 0
+        var searchSamples: [Double] = []
+        for _ in 0..<5 {
+            let (hits, elapsedMs) = try await switchActor.searchMessages(forBot: botId, query: "Keychain")
+            searchHitCount = hits.count
+            searchSamples.append(elapsedMs)
+        }
+        let medianElapsedMs = searchSamples.sorted()[searchSamples.count / 2]
+        #expect(searchHitCount == 2)
+        #expect(medianElapsedMs < 10.0)
 
         // Stage a new native turn message while running on .nativeSwift, then switch back to .nodeHarness
         try await switchActor.stagePendingNativeTurnWrite(

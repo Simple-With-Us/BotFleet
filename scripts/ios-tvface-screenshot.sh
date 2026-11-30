@@ -71,28 +71,11 @@ xcodebuild \
   build
 
 
-xcrun simctl boot "$UDID" 2>/dev/null || true
-# A freshly created device is the slowest to boot; bound the wait so a slow
-# boot cannot eat the job's 20-minute budget and fail for an unrelated cause.
-BOOT_DEADLINE=$(( $(date +%s) + 240 ))
-while true; do
-  xcrun simctl list -j devices > "$DEVICES_JSON"
-  STATE="$(python3 - "$DEVICES_JSON" "$UDID" <<'STATE'
-import json, sys
-matches = [d for group in json.load(open(sys.argv[1]))["devices"].values()
-           for d in group if d.get("udid") == sys.argv[2]]
-if len(matches) != 1:
-    sys.exit("Selected simulator missing or ambiguous")
-print(matches[0]["state"])
-STATE
-)"
-  [[ "$STATE" == "Booted" ]] && break
-  if (( $(date +%s) >= BOOT_DEADLINE )); then
-    echo "ios-tvface-screenshot: simulator $UDID not Booted after 240s (state: ${STATE:-unknown})" >&2
-    exit 1
-  fi
-  sleep 5
-done
+# Boot the simulator through the shared helper: it retries a boot the runner
+# refused, kicks a device that stays down, and names the failure instead of
+# waiting out a deadline on a device that never started booting.  The hosted
+# runner needs six minutes for a cold boot, so the wait is eight.
+bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480
 
 xcrun simctl install "$UDID" "$APP_PATH"
 xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true

@@ -324,6 +324,9 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   { method: "POST", path: /^\/api\/bots$/ },
   { method: "POST", path: /^\/api\/desktop\/open$/ },
   { method: "POST", path: /^\/api\/bots\/[\w-]+\/messages$/ },
+  // A message into one of the bot's other conversations: the harness
+  // queues it there while the bot works (BF-2726, BF-2727).
+  { method: "POST", path: /^\/api\/bots\/[\w-]+\/threads\/[\w-]+\/messages$/ },
   { method: "DELETE", path: /^\/api\/bots\/[\w-]+\/queue\/[\w-]+$/ },
   { method: "POST", path: /^\/api\/bots\/[\w-]+\/interrupt$/ },
   { method: "POST", path: /^\/api\/bots\/[\w-]+\/read$/ },

@@ -7,6 +7,7 @@ import CompanionCore
 #if os(macOS)
 import AppKit
 import UserNotifications
+import UniformTypeIdentifiers
 #endif
 
 public enum MacConnectionStatus: Equatable, Sendable {
@@ -80,7 +81,9 @@ public protocol MacSessionSourceProtocol: AnyObject {
 
 @MainActor
 public final class MacSession: ObservableObject, MacSessionSourceProtocol {
-    @Published public var state: CompanionState = CompanionState()
+    @Published public var state: CompanionState = CompanionState() {
+        didSet { reconcileViewedThreadPick() }
+    }
     @Published public var status: MacConnectionStatus = .disconnected
     @Published public var selection: SidebarSelection? {
         didSet {
@@ -95,12 +98,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public private(set) var isCreatingBot: Bool = false
     /// The last fleet-action failure in the owner's words, shown in the
     /// sidebar.  Nil after any successful fleet action.
-    @Published public var fleetActionErrorMessage: String?
+    @Published public var fleetActionErrorMessage: String? {
+        didSet {
+            // Another action ran, so what the last export said is history.
+            if fleetActionNotice != nil { fleetActionNotice = nil }
+        }
+    }
     @Published public private(set) var host: String = "127.0.0.1"
     @Published public private(set) var port: Int = 8799
     public let servers: ServersCoordinator
     public let resources: ResourcesCoordinator
     private var placementTelling = Set<AnyCancellable>()
+    private var serversTelling = Set<AnyCancellable>()
 
     // Lifecycle & Remote Wake state (BF-2497)
     @Published public var lifecycleSettings = MacLifecycleSettings()
@@ -219,6 +228,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Whether the current connection is the native one, from the moment it
     /// starts, so an installed-state read does not start it twice.
     private var isNativeConnection = false
+    /// Which host the window shows (BF-2721): This Mac, or a server reached
+    /// through the owner gate.  It stays put through a disconnect, so
+    /// reconnecting knows what to come back to.
+    @Published public private(set) var shownHost: MacWindowRoute = .thisMac
+    /// True from launch until the startup route has been chosen.  The
+    /// installed-state read at launch must not connect This Mac ahead of a
+    /// server the applied placement names.
+    private var launchRoutePending = false
     /// Native turns the window is reading, by thread, so Stop cancels the
     /// one in the open thread.  The id keeps a finished turn from removing
     /// a newer one on the same thread.
@@ -401,6 +418,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             self?.companionListenerState = state
         }
         self.tellTheListenerThePlacement()
+        // A surface that reads the servers through the session, like the
+        // Fleet menu's list of servers (BF-2721), has to hear when they
+        // change:  a nested object's changes do not reach an observer of the
+        // object that holds it.
+        self.servers.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &serversTelling)
         // Registering the notification categories is not asking for
         // permission:  the permission prompt stays lazy, at the first event
         // that actually needs the person.
@@ -779,6 +803,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private func reconcileWaitingThreadPin() {
         if waitingThreadPin.dropIfSelectionMoved(toBotId: selectedBotId) {
             selectedThreadId = nil
+            syncViewedThreadPin()
             return
         }
         // A thread picked under another bot must not stay active when the
@@ -786,20 +811,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // picked thread, so without this the transcript keeps showing the
         // previous bot's conversation under the new bot's name.  The picked
         // thread survives only while it is the selected bot's own main
-        // thread or the thread the menubar pinned for that bot.  A selected
-        // bot the roster does not know (deleted, or a pick carried over
-        // from before a reconnect) keeps no pick either: every legitimate
-        // in-session pick is made while its bot is in the roster or pinned
-        // for it, so an unknown bot means the pick is stale, not pending.
+        // thread, one of its other conversations (BF-2727), or the thread
+        // the menubar pinned for that bot.  A selected bot the roster does
+        // not know (deleted, or a pick carried over from before a
+        // reconnect) keeps no pick either: every legitimate in-session pick
+        // is made while its bot is in the roster or pinned for it, so an
+        // unknown bot means the pick is stale, not pending.
         if case .bot(let botId) = selection, let picked = selectedThreadId {
             let bot = state.bots.first(where: { $0.id == botId })
             let keepsPick = bot.map { picked == $0.threadId } ?? false
                 || waitingThreadPin.threadId == picked
                 || (bot == nil && waitingThreadPin.botId == botId)
+                || MacThreadList.isOtherThread(picked, of: bot)
             if !keepsPick {
                 selectedThreadId = nil
             }
         }
+        syncViewedThreadPin()
     }
 
     /// Pauses or resumes every bot.
@@ -810,6 +838,198 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Opens the app's Settings.
     public func openSettings() {
         presentSettingsScene()
+    }
+
+    // MARK: - Where The Menu Bar Leads (BF-2729)
+
+    /// Opens the data folder in Finder, making it first if this Mac has
+    /// written nothing yet.  The folder is opened itself rather than
+    /// revealed in its parent: it is a hidden folder by default, and a
+    /// reveal would only show the home folder.
+    public func openDataFolder() {
+        #if os(macOS)
+        let folder = policyStore.dataDir
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard NSWorkspace.shared.open(folder) else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "Finder did not open the folder.",
+                ])
+            }
+            fleetActionErrorMessage = nil
+        } catch {
+            // A folder that cannot be made or opened is said in the place
+            // the sidebar shows fleet actions, not left as a row that did nothing.
+            fleetActionErrorMessage = "The data folder could not be opened: \(error.localizedDescription)"
+        }
+        #endif
+    }
+
+    /// True while File › New Thread… waits on the harness, so a second ⌘T
+    /// cannot start a second conversation before the first answers.
+    @Published public private(set) var isCreatingThread = false
+
+    /// Whether File › New Thread… can run now: a bot is selected rather
+    /// than a room, a harness answers, the bot is idle, and no new
+    /// conversation is already on its way.  The native engine keeps each
+    /// bot to its main conversation, and a harness refuses a new one while
+    /// the bot works.
+    public var canCreateThreadOnActiveBot: Bool {
+        activeBot != nil && activeRoom == nil && nativeChat == nil && client != nil
+            && activeBot?.busy != true && !isCreatingThread
+    }
+
+    /// Opens a new conversation on the active bot and shows it.  A harness
+    /// also refuses it when the workspace keeps one conversation per bot;
+    /// a refusal is reported in `fleetActionErrorMessage`.
+    @discardableResult
+    public func createThreadOnActiveBot() async -> Bool {
+        guard canCreateThreadOnActiveBot, let bot = activeBot, let client else { return false }
+        isCreatingThread = true
+        defer { isCreatingThread = false }
+        do {
+            let updated = try await client.createTask(botId: bot.id)
+            state.apply(.bot(updated))
+            let opened = MacThreadList.addedThread(before: bot, after: updated)
+            selectedThreadId = opened?.threadId ?? updated.threadId
+            syncViewedThreadPin()
+            fleetActionErrorMessage = nil
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Opens the documentation in the default browser.
+    public func openDocumentation() {
+        #if os(macOS)
+        NSWorkspace.shared.open(MacMenuDestinations.documentation)
+        #endif
+    }
+
+    /// Says what a fleet action did, where the sidebar shows fleet actions.
+    /// A failure is `fleetActionErrorMessage`; this is the other outcome, and
+    /// the next action clears it.
+    @Published public private(set) var fleetActionNotice: String?
+
+    /// True while an export waits on the harness or on the save panel, so
+    /// File's two export rows cannot run at once.
+    @Published public private(set) var isExporting = false
+
+    /// Whether File's exports can run now.  Both read what the harness
+    /// holds, every bot and every conversation, so the window has to be on a
+    /// connected harness.  On the native engine, which answers This Mac when
+    /// the harness is uninstalled (BF-2705), there is no export route yet.
+    public var canExportFiles: Bool {
+        nativeChat == nil && client != nil && status.isConnected && !isExporting
+    }
+
+    /// File › Export Bots…: every bot as one playbook, saved where the panel
+    /// says.  Cancelling the panel saves nothing and says nothing.
+    public func exportBots() async {
+        guard canExportFiles, let client else { return }
+        isExporting = true
+        defer { isExporting = false }
+        fleetActionErrorMessage = nil
+        do {
+            let playbook = try await client.exportPlaybook()
+            guard try await save(Data(playbook.markdown.utf8), name: playbook.fileName, type: Self.markdownType) else { return }
+            fleetActionNotice = MacFileExports.savedNotice(botCount: playbook.members)
+        } catch is CancellationError {
+        } catch {
+            fleetActionErrorMessage = "Exporting bots failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// File › Export All Conversations…: every conversation on the host as
+    /// one JSON file, saved where the panel says.
+    public func exportAllConversations() async {
+        guard canExportFiles, let client else { return }
+        isExporting = true
+        defer { isExporting = false }
+        fleetActionErrorMessage = nil
+        do {
+            let conversations = try await client.exportConversations()
+            guard try await save(conversations.file, name: conversations.fileName, type: .json) else { return }
+            fleetActionNotice = MacFileExports.savedNotice(conversationCount: conversations.conversationCount)
+        } catch is CancellationError {
+        } catch {
+            fleetActionErrorMessage = "Exporting conversations failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Markdown as a file type.  `UTType.markdown` itself is newer than the
+    /// systems this app runs on.
+    private static let markdownType = UTType(filenameExtension: "md") ?? .plainText
+
+    /// Asks where to save `contents` and writes it there, as a sheet on the
+    /// window while the window is on screen and as a panel of its own
+    /// otherwise.  False when the panel was cancelled, which is not a failure.
+    private func save(_ contents: Data, name: String, type: UTType) async throws -> Bool {
+        #if os(macOS)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = name
+        panel.allowedContentTypes = [type]
+        panel.canCreateDirectories = true
+        // The window stays registered after it is closed (BF-2497 keeps the
+        // app running), so its presence is not proof a sheet would be seen.
+        let asSheet = MacFileExports.presentsAsSheet(
+            windowPresent: mainWindow != nil,
+            windowVisible: mainWindow?.isVisible == true,
+            windowMiniaturized: mainWindow?.isMiniaturized == true
+        )
+        let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in
+            if asSheet, let mainWindow {
+                panel.beginSheetModal(for: mainWindow) { continuation.resume(returning: $0) }
+            } else {
+                panel.begin { continuation.resume(returning: $0) }
+            }
+        }
+        guard response == .OK, let url = panel.url else { return false }
+        try contents.write(to: url, options: .atomic)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// True while the sheet that makes a room is open.  File › New Room…
+    /// opens it, and the window owns the sheet.
+    @Published public var isPresentingNewRoom = false
+
+    /// Whether File › New Room… can open its sheet now: a harness answers,
+    /// which is where a room is made.  The native engine, which answers This
+    /// Mac when the harness is uninstalled, makes bots only.
+    public var canCreateRoom: Bool { nativeChat == nil && client != nil && status.isConnected }
+
+    /// Makes a room on the connected harness and shows it, the way the phone
+    /// does.  The harness does not broadcast a room it just made, so the new
+    /// one is folded in rather than waited for.  A refusal comes back as the
+    /// error, for the sheet to show.
+    @discardableResult
+    public func createRoom(
+        name: String?,
+        memberIds: [String],
+        cwd: String? = nil,
+        bulletin: String? = nil,
+        defaultResponder: GroupResponder? = nil
+    ) async throws -> Room {
+        guard let client else { throw MacNewRoomForm.Error.noHarness }
+        let room = try await client.createRoom(
+            name: name,
+            memberIds: memberIds,
+            cwd: cwd,
+            bulletin: bulletin,
+            defaultResponder: defaultResponder
+        )
+        state.apply(.room(room))
+        // A room shows its own conversation, not one a bot was showing.
+        selectedThreadId = nil
+        selection = .room(room.id)
+        syncViewedThreadPin()
+        fleetActionErrorMessage = nil
+        return room
     }
 
     // MARK: - Notifications
@@ -909,13 +1129,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public func connect(host record: HostRecord) {
-        // Remote enrollment does not opt the app into remote chat or actions.
-        guard record.isLocal, let connection = try? record.companionConnection() else {
+        let route = MacWindowRoute.route(for: record)
+        if route.isServer {
+            connectServer(record)
+            return
+        }
+        guard let connection = try? record.companionConnection() else {
             status = .failed("Choose This Mac to connect.")
             return
         }
         self.host = connection.host
         self.port = connection.port
+        show(route)
         disconnect()
 
         // BF-2705: with the Node harness's LaunchAgent gone nothing listens
@@ -947,6 +1172,72 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    /// Reconnects to the host the window shows: the server it last showed, or
+    /// This Mac.
+    public func reconnect() {
+        if case .server(let id, _) = shownHost, let record = servers.hosts.first(where: { $0.id == id }) {
+            connect(host: record)
+        } else {
+            connect()
+        }
+    }
+
+    /// Points the window at a host.  Changing hosts empties the window first:
+    /// bots and threads shown for one host must not linger under another's
+    /// name while the next one loads.
+    private func show(_ route: MacWindowRoute) {
+        if shownHost != route {
+            state = CompanionState()
+            selection = nil
+            selectedThreadId = nil
+        }
+        shownHost = route
+    }
+
+    /// Shows a server in the window (BF-2721).
+    ///
+    /// The route is the owner gate in front of the server, dialed with the
+    /// credential the owner enrolled when the server was tested.  It is the
+    /// harness API, so the window lists, reads, sends and adds on the server
+    /// as it does on This Mac.  `host` and `port` are left on This Mac: the
+    /// clients built from them ask the lifecycle and control routes, which
+    /// only the harness on This Mac answers.
+    private func connectServer(_ record: HostRecord) {
+        let route = MacWindowRoute.route(for: record)
+        show(route)
+        disconnect()
+        status = .connecting
+        servers.connectedRecordID = record.id
+        let generation = connectionGeneration
+        streamTask = Task { [weak self] in
+            await self?.runServerConnection(record: record, route: route, generation: generation)
+        }
+    }
+
+    private func runServerConnection(record: HostRecord, route: MacWindowRoute, generation: UUID) async {
+        // The keychain can wait for the system, so the credential is read off
+        // the synchronous path; a disconnect or a switch to another host
+        // while it loads wins.
+        let credential = await servers.credential(for: record)
+        guard connectionGeneration == generation, !Task.isCancelled else { return }
+        guard let credential else {
+            servers.connectedRecordID = nil
+            status = .failed(MacServerWindowPolicy.credentialMissing)
+            syncSystemSurfaces(force: true)
+            return
+        }
+        guard let connection = try? record.companionConnection() else {
+            servers.connectedRecordID = nil
+            status = .failed(MacServerWindowPolicy.addressInvalid)
+            syncSystemSurfaces(force: true)
+            return
+        }
+        let client = CompanionClient(connection: connection, token: nil, gateCredential: credential)
+        self.client = client
+        await runConnectionLoop(client: client, endpoint: route.endpointLabel(thisMacLabel: record.origin.url.absoluteString),
+                                generation: generation, route: route)
+    }
+
     /// Called once when the desktop app is deliberately launched.
     ///
     /// The launch clears the deliberate-stop sentinel so the launchd wrapper is
@@ -954,6 +1245,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public func launch() {
         guard !hasLaunched else { return }
         hasLaunched = true
+        launchRoutePending = true
         _ = try? policyStore.clearStoppedMarker(for: .appLaunch)
         // The native companion listener starts with the app when the
         // setting is on; off by default, so this is a no-op today.
@@ -977,14 +1269,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation = connectionGeneration
         Task { [weak self] in
             guard let self else { return }
+            // The window opens on the server the applied placement names under
+            // serverFirst, and on This Mac otherwise (BF-2721).
             await MacLocalConnectionBootstrap.run(
                 loadHosts: {
                     await self.servers.load()
                     return self.servers.isLoaded ? self.servers.hosts : nil
                 },
                 isCurrent: { self.connectionGeneration == generation && !self.didDeliberatelyStopServer },
+                prefer: { MacWindowRoute.launchRecord(hosts: $0, placement: self.servers.placement) },
                 connect: { self.connect(host: $0) }
             )
+            self.launchRoutePending = false
         }
     }
 
@@ -1195,7 +1491,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         syncSystemSurfaces(force: true)
     }
 
-    private func runConnectionLoop(client: CompanionClient, endpoint: String, generation: UUID) async {
+    /// `route` is the host being shown; `MacWindowConnectionPlan` says what
+    /// that changes (BF-2721).
+    private func runConnectionLoop(client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac) async {
+        let plan = MacWindowConnectionPlan(route: route)
         while !Task.isCancelled && connectionGeneration == generation {
             do {
                 // The roster snapshot and the lifecycle settings are fetched once
@@ -1214,6 +1513,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     },
                     refreshLifecycleSettings: { [weak self] in
                         guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
+                        // These reads address the harness on This Mac whatever
+                        // host is shown, so they run on every route (BF-2721).
                         await self.refreshLifecycleSettings()
                         // The policy read is a couple of file stats and
                         // rides here;  the status read can take the harness
@@ -1231,7 +1532,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 self.reconnectAttempt = 0
                 self.syncSystemSurfaces(force: true)
 
-                let stream = try client.events(since: state.cursor, screens: true)
+                let stream = try client.events(since: state.cursor, screens: plan.wantsScreenFrames)
                 for try await frame in stream {
                     if Task.isCancelled || connectionGeneration != generation { break }
                     self.state.apply(frame)
@@ -1246,6 +1547,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 }
             } catch {
                 if Task.isCancelled || connectionGeneration != generation { break }
+                if let terminal = plan.terminalFailure(after: error) {
+                    // Asking again changes nothing for this failure, so the
+                    // window says what happened and stops.
+                    servers.connectedRecordID = nil
+                    status = .failed(terminal)
+                    syncSystemSurfaces(force: true)
+                    break
+                }
                 reconnectAttempt += 1
                 let baseBackoff = min(Double(reconnectAttempt) * 1.5, 10.0)
                 let jitter = Double.random(in: -0.2...0.2) * baseBackoff
@@ -1389,7 +1698,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// cancels the engine turn under it, and the window clears its own live
     /// bubble because no more frames will come to clear it.
     private func stopNativeTurn() {
-        guard let threadId = activeThreadId, let turn = nativeTurns.removeValue(forKey: threadId) else { return }
+        guard let threadId = interruptTargetThreadId,
+              let turn = nativeTurns.removeValue(forKey: threadId) else { return }
         turn.task.cancel()
         state.clearStream(threadId)
         syncSystemSurfaces()
@@ -1397,6 +1707,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @discardableResult
     public func sendMessage(_ text: String) async -> Bool {
+        // While another conversation is on screen, the send follows that
+        // conversation's route (BF-2727): queued on it, or made active first.
+        if let route = viewedThreadSendRoute {
+            switch route {
+            case .readOnly:
+                return false
+            case .switchThenSend:
+                guard await switchToViewedThread() else { return false }
+            case .perContext:
+                return await sendToViewedThread(text)
+            }
+        }
         if let nativeChat { return await sendNative(text, chat: nativeChat) }
         guard let client = client, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         guard let threadId = activeThreadId else { return false }
@@ -1435,9 +1757,221 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         activeBot?.threadId
     }
 
-    /// Selects the active bot's main thread in the conversation list.
+    /// Selects the active bot's main thread in the conversation list, and
+    /// leaves any other conversation the window was reading.  Nil when no
+    /// bot is selected.
     public func selectMainThread() {
         selectedThreadId = activeMainThreadId
+        syncViewedThreadPin()
+    }
+
+    // MARK: - Other Conversations (BF-2727)
+
+    /// True while the window shows one of the active bot's other
+    /// conversations.  Reading is passive: the bot keeps working in its
+    /// active conversation, and nothing is sent from the window until that
+    /// conversation is made active.
+    public var isViewingOtherThread: Bool {
+        MacThreadList.isOtherThread(selectedThreadId, of: activeBot)
+    }
+
+    /// The conversation being read, when the window shows one of the active
+    /// bot's others.
+    public var viewedThread: BotTask? {
+        guard let picked = selectedThreadId, let bot = activeBot else { return nil }
+        return (bot.tasks ?? []).first { $0.threadId == picked && picked != bot.threadId }
+    }
+
+    /// Shows one of the active bot's other conversations, reading its first
+    /// page when the window does not hold it yet.  A conversation of another
+    /// bot, and the active bot's own active conversation, are not opened
+    /// here: the first is not this bot's to show, and the second is the Main
+    /// Thread row.
+    public func viewThread(_ task: BotTask) {
+        guard let bot = activeBot, MacThreadList.isOtherThread(task.threadId, of: bot) else { return }
+        selectedThreadId = task.threadId
+        syncViewedThreadPin()
+    }
+
+    /// Returns from another conversation to the active bot's active one.
+    public func showActiveThread() {
+        selectMainThread()
+    }
+
+    /// Makes the conversation on screen the bot's active one.  Only a
+    /// harness can move it, and only while the bot is idle; on the native
+    /// engine the window can read other conversations but not move the
+    /// active one.  A refusal is reported in `fleetActionErrorMessage`.
+    @discardableResult
+    public func switchToViewedThread() async -> Bool {
+        guard let task = viewedThread, let bot = activeBot, let client, bot.busy != true else { return false }
+        do {
+            state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: task.threadId)))
+            syncViewedThreadPin()
+            fleetActionErrorMessage = nil
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Whether the conversation on screen can be made the bot's active one
+    /// from here: a harness can move it while the bot is idle, and the
+    /// native engine cannot.
+    public var canSwitchViewedThread: Bool {
+        nativeChat == nil && client != nil && activeBot?.busy != true && isViewingOtherThread
+    }
+
+    /// Keeps the store's page pin for a conversation being read in step with
+    /// the window's pick, so a roster refresh keeps the page on screen and
+    /// drops the one that is not.  A pin whose page the window does not hold,
+    /// because it was never read or its read failed, starts that page's read,
+    /// so choosing the same conversation again retries.
+    private var syncingViewedThreadPin = false
+    private func syncViewedThreadPin() {
+        guard !syncingViewedThreadPin else { return }
+        syncingViewedThreadPin = true
+        defer { syncingViewedThreadPin = false }
+        guard let viewedId = isViewingOtherThread ? selectedThreadId : nil else {
+            if let stale = state.viewedBotId, state.viewedThreadId != nil {
+                state.viewThread(botId: stale, threadId: nil)
+            }
+            return
+        }
+        guard let bot = activeBot else { return }
+        let pinnedHere = state.viewedBotId == bot.id && state.viewedThreadId == viewedId
+        let held = state.loadedThread[viewedId] == true
+        let inFlight = state.loadingThread[viewedId] == true
+        if !MacThreadList.pageNeedsReading(pinnedHere: pinnedHere, loaded: held, inFlight: inFlight) { return }
+        // A pin left under another bot is dropped by its own owner: the
+        // store clears a pin only for the bot that holds it.
+        if let stale = state.viewedBotId, stale != bot.id, state.viewedThreadId != nil {
+            state.viewThread(botId: stale, threadId: nil)
+        }
+        if state.viewThread(botId: bot.id, threadId: viewedId) {
+            Task { await loadViewedThread(viewedId) }
+        }
+    }
+
+    /// A conversation on screen that the roster no longer lists takes the
+    /// window back to the bot's active one, so the composer never stands
+    /// over a conversation that is gone and nothing is sent to it.  A thread
+    /// the menubar pinned for this bot is not the roster's to drop.
+    private func reconcileViewedThreadPick() {
+        guard case .bot(let botId) = selection, let picked = selectedThreadId else { return }
+        guard let bot = state.bots.first(where: { $0.id == botId }),
+              !MacThreadList.lists(picked, of: bot),
+              waitingThreadPin.threadId != picked else { return }
+        selectedThreadId = nil
+        syncViewedThreadPin()
+    }
+
+    /// The conversation Stop interrupts: the one on screen while a turn
+    /// runs there (a send into a conversation the harness found idle starts
+    /// its turn in that conversation), and otherwise the bot's active
+    /// conversation while another one is being read.
+    private var interruptTargetThreadId: String? {
+        let onScreen = activeThreadId
+        return MacThreadList.stopTarget(
+            onScreen: onScreen,
+            screenIsStreaming: onScreen.map { state.streaming[$0] != nil } ?? false,
+            otherThreadShown: isViewingOtherThread,
+            activeThread: activeBot?.threadId
+        )
+    }
+
+    /// True when the conversation on screen has no page and no read in
+    /// flight: its first page failed.  Choosing the conversation again
+    /// retries the read.
+    public var viewedThreadPageIsMissing: Bool {
+        guard let viewedId = viewedThread?.threadId else { return false }
+        return state.loadedThread[viewedId] != true
+            && state.loadingThread[viewedId] != true
+            && (state.messages[viewedId] ?? []).isEmpty
+    }
+
+    /// Where a composer send goes while another conversation is on screen
+    /// (BF-2727); nil when the bot's active conversation is the one shown.
+    /// On the native engine the window can read other conversations but
+    /// not send into them.
+    public var viewedThreadSendRoute: MacThreadList.SendRoute? {
+        guard isViewingOtherThread else { return nil }
+        return MacThreadList.sendRoute(hasHarness: nativeChat == nil, busy: activeBot?.busy == true)
+    }
+
+    /// Sends into the conversation on screen through the per-context route.
+    /// While the bot works the harness queues the message there, and the
+    /// window holds it as a queued line until it runs; an idle bot starts
+    /// the turn in that conversation.  A refusal is reported in
+    /// `fleetActionErrorMessage`.
+    private func sendToViewedThread(_ text: String) async -> Bool {
+        guard let bot = activeBot, let task = viewedThread, let client,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        isSending = true
+        defer { isSending = false }
+        do {
+            let result = try await client.send(
+                text: text,
+                toBot: bot.id,
+                otherThread: task.threadId,
+                idempotencyKey: UUID().uuidString
+            )
+            if result.queued == true, let queueId = result.queueId {
+                state.rememberPendingQueued(threadId: task.threadId, queueId: queueId, text: text)
+            }
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// The messages queued on the conversation on screen, waiting for the
+    /// bot's turn to end.
+    public var viewedThreadQueuedSends: [QueuedSend] {
+        guard let viewedId = viewedThread?.threadId else { return [] }
+        return state.pendingQueued[viewedId] ?? []
+    }
+
+    /// Takes a queued message back from the conversation on screen.
+    @discardableResult
+    public func cancelQueuedInViewedThread(_ queueId: String) async -> Bool {
+        guard let bot = activeBot, let task = viewedThread, let client else { return false }
+        do {
+            try await client.cancelQueued(botId: bot.id, queueId: queueId)
+            state.cancelPendingQueued(threadId: task.threadId, queueId: queueId)
+            return true
+        } catch {
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Reads a conversation's first page from whichever host the window is
+    /// on: the native store on This Mac without a harness, and the harness
+    /// API everywhere else.  A failed read keeps the pick and says so
+    /// through the store, the way a failed page does on the phone.
+    private func loadViewedThread(_ threadId: String) async {
+        if let nativeChat {
+            do {
+                let page = try await nativeChat.recentTranscript(threadId: threadId)
+                state.threadTranscriptLoaded(threadId: threadId, messages: page.messages, hasMore: page.hasMore)
+            } catch {
+                state.threadTranscriptFailed(threadId: threadId)
+            }
+            return
+        }
+        guard let client else {
+            state.threadTranscriptFailed(threadId: threadId)
+            return
+        }
+        do {
+            let page = try await client.messages(threadId: threadId, limit: 200)
+            state.threadTranscriptLoaded(threadId: threadId, messages: page.messages, hasMore: page.hasMore)
+        } catch {
+            state.threadTranscriptFailed(threadId: threadId)
+        }
     }
 
     /// Creates a bot through the native chat service when running without a
@@ -1481,7 +2015,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return
         }
         guard let client = client else { return }
-        guard let threadId = activeThreadId else { return }
+        guard let threadId = interruptTargetThreadId else { return }
         do {
             if let bot = activeBot {
                 try await client.interrupt(botId: bot.id, threadId: threadId)
@@ -1616,8 +2150,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard !Task.isCancelled else { return }
         installedServerState = state
         // BF-2705: a harness found uninstalled after the window connected
-        // (or failed to) moves This Mac's chat onto the native engine.
-        if harnessIsUninstalled, !isNativeConnection, servers.connectedRecordID != nil {
+        // (or failed to) moves This Mac's chat onto the native engine.  Only
+        // while This Mac is the host shown (BF-2721) and only once launch has
+        // chosen its route: a server's window is never replaced by this.
+        if harnessIsUninstalled, !isNativeConnection, !launchRoutePending,
+           servers.connectedRecordID == HostRecord.localID {
             connect()
         }
     }

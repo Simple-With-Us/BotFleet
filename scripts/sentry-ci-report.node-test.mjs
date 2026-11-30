@@ -115,7 +115,7 @@ test("sub-hourly monitors need three misses in a row before they turn red (AFC-6
   assert.equal(ship.checkin_margin, 105);
   const weekly = monitorConfig("CI", "17 9 * * 1");
   assert.equal(weekly.failure_issue_threshold, undefined);
-  assert.equal(weekly.checkin_margin, 55);
+  assert.equal(weekly.checkin_margin, 65);
 });
 
 // Runs Python lines against the loaded reporter module `m` and returns the

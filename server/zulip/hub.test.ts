@@ -1111,6 +1111,10 @@ describe("DMs out", () => {
     // after the backoff: the retry lands
     offset += 25_000;
     await waitFor(() => fake.postsBy(PLUMBER).length === 2, "the retried notice to land");
+    // The post is recorded before the hub takes the delivered notice out of
+    // its queue, so the queue is waited for too: a runner under load can
+    // land the two in the wrong order.
+    await waitFor(() => sessionOf(hub).state.notices.length === 0, "the delivered notice to leave the queue");
     expect(sessionOf(hub).state.notices).toHaveLength(0);
     expect(logs.some((line) => line.includes("queued owner notice delivered"))).toBe(true);
   });

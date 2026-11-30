@@ -38,7 +38,7 @@ function sample(overrides: Partial<CapacitySample> = {}): CapacitySample {
     diskFreeBytes: 60 * GB,
     inodesTotal: 6_000_000,
     inodesFree: 5_000_000,
-    dataVolume: { device: "8:16", mountPoint: "/mnt/fleet-extra" },
+    dataVolume: { device: "8:16", mountPoint: "/data" },
     rootDiskFreeBytes: 10 * GB,
     storage: { online: true, dataDevice: "8:16", rootDevice: "8:1" },
     ...overrides,
@@ -368,7 +368,7 @@ describe("resourceRows", () => {
   it("raises the red storage-offline row with the mount point", () => {
     const r = report({ sample: sample({ storage: { online: false, dataDevice: null, rootDevice: "8:1" } }) });
     const disk = resourceRows(r).find((row) => row.key === "disk")!;
-    expect(disk.alert).toContain("/mnt/fleet-extra is not mounted");
+    expect(disk.alert).toContain("/data is not mounted");
     expect(disk.alert).toContain("stopped admitting jobs");
   });
 

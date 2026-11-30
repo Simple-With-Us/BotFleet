@@ -3,6 +3,8 @@ name: fleet-coordination
 description: Comprehensive master skill for multi-agent fleet operations across all apps and platforms (Antigravity/Gemini, Monet, Claude, Cursor, Grok, Codex, DeepSeek). Use at session start, when claiming work on effort boards, managing pull requests, handling secrets safely, writing owner-facing Apple Notes, ensuring sentence gap compliance, and deploying to production.
 ---
 
+> **Read `AGENTS.md` first (Nov 29, 2026).**  Where this skill and the repository's `AGENTS.md` differ, `AGENTS.md` wins.  Linear is reached through `simple-board`:  the `board` binary, its `~/.local/bin/board` alias and the mac-collab backend are retired write routes.  Zulip is reached through `simple-chat`.  Hosted mode refuses several of the local flags these pages show, so read every bare `board …` command below as `simple-board …` and expect to drop a refused flag.
+
 # Fleet Coordination Protocol (Universal)
 
 > **Shared `~/.claude/skills`.** Monet, Claude/Fable, and (when active) Renoir all load this directory.  Do not treat the word Monet in examples as proof of your seat.  Pin `AGENT_SEAT` / `AGENT_TAG` from the logged-in account before Zulip or `simple-board --by`:
@@ -66,9 +68,10 @@ Every agent session must start with systematic orientation before touching code:
 
 3. **Check Linear & Work Items:**
    ```bash
-   board stats
-   board list --status open,in_progress --limit 25
+   AGENT_SEAT=<SEAT> SIMPLE_BOARD_REMOTE=1 simple-board whoami
+   AGENT_SEAT=<SEAT> SIMPLE_BOARD_REMOTE=1 simple-board list --team <TEAM> --status in_progress --limit 25
    ```
+   The two `simple-board` lines above are hosted remote mode, the fleet's standard route;  without `SIMPLE_BOARD_REMOTE=1` the CLI answers from the local board.  Hosted remote mode has no `stats`, takes one `--status` at a time with `--team` (not `--app`), and needs `SIMPLE_BOARD_REMOTE=1` for reads and `SIMPLE_BOARD_REMOTE=1 SIMPLE_BOARD_REMOTE_WRITES=1` for writes; see the hosted-mode paragraph in the BotFleet repo `AGENTS.md` § Linear Comes First.
    Effort logs are archived — use Linear (`simple-board` or simple-tools `linear_list` when mounted), not `~/apps/*EFFORT-LOG.md` or `docs/EFFORT-LOG.md`, for open work.
 
 ---
@@ -88,8 +91,8 @@ git -C /Users/jay/Code/<Repo> worktree add -b <seat>/<feature-slug> ~/apps/<app>
 
 Before starting substantial work, reserve your lane on Linear and Zulip:
 
-1. **Linear (`board claim` / `board file`):**
-   - Claim or file the issue In Progress with your tag, branch, worktree, and concise objective.
+1. **Linear (`simple-board claim` / `simple-board file`):**
+   - Claim or file the issue In Progress under your seat with a concise objective.  Hosted `claim` takes only `--by`, so record the branch and worktree in a follow-up `simple-board comment`.  A hosted session carries the seat and the write switch on every call, so that comment is `AGENT_SEAT="$AGENT_SEAT" SIMPLE_BOARD_REMOTE=1 SIMPLE_BOARD_REMOTE_WRITES=1 simple-board comment <id> --by "$AGENT_SEAT" --session "<session id>" --text "<lane> @ <branch>"`.  Hosted `file` needs `--app` or the issue lands in OPS.
    - Do not edit archived effort logs (`~/apps/*-EFFORT-LOG.md` or repo `docs/EFFORT-LOG.md`).
 2. **GitHub Issue (when applicable):**
    - Link your branch to the corresponding GitHub Issue or create one.

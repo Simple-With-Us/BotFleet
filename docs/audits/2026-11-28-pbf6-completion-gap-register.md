@@ -77,6 +77,7 @@ read, never as proof the tree matches it.
   transcript reads; view-instead-of-switch) are the fix and are
   unbuilt.  Until they land, the BF-2444 source complaint stands on
   iOS and web.
+- **Correction (Nov 29, ZC).**  The two items named above are on main;  what remains from Slice 0 is sending into a viewed conversation, and the native Mac window cannot open a bot's other conversations at all.  See Corrections at the end of this register.
 - **Verification reach:** Bitrig previews only its registered project
   folder (the integration checkout), never a fleet lane worktree, so
   lane UI work cannot be shown through `bitrig preview` today.  Lane
@@ -96,6 +97,13 @@ read, never as proof the tree matches it.
   that the 2026-11-27 uninstall removed.  A rollback today is a fresh
   install from a published artifact plus retained user data, and the
   runbooks should say so wherever they still describe the rehearsal.
+- **The menu bar is close to parity; the native engine is not.**  BF-2729
+  brought back the Electron app's File and Help items.  On a Mac that runs
+  the app's own engine (This Mac with the Node harness uninstalled, which
+  is how the owner's Mac runs on Nov 29) four File rows are off, because
+  they ask for what the harness does and the engine does not have yet:  a
+  second conversation per bot and rooms (BF-2732), and both exports
+  (BF-2730).{G}Import Bots is the team library panel (BF-2731).
 - **Control disposition** (`control-disposition`, BF-2583) remains a
   decommission gate input: `mac-control/` is Swift, but its local
   half was built against the retired `:8799` routes and LaunchAgents,
@@ -181,3 +189,15 @@ read, never as proof the tree matches it.
    own gated PR; sweep the Dependabot highs.
 5.  Refresh the two stale skills and the hosted-mode examples so the
    next seat starts from true instructions.
+
+## Corrections (Nov 29, ZC)
+
+Checked against `origin/main` at `34d3ac16e` while closing the seat-side items above ([#2263](https://github.com/Simple-With-Us/BotFleet/pull/2263), BF-2723).  The original text stays as it was written;  these rows are what changed.
+
+- **Slice 0 is built on iOS and web.**  The per-thread read is `GET /api/threads/:threadId/messages` (`server/index.ts`, since August).  The iPhone has viewed instead of switching since #1485 (Nov 2), with twenty tests in `ThreadViewTests.swift`;  the web half landed in #1481 and the per-context send route in #1500.  What remains is item 5 on the clients:  the web composer still switches the task before sending on a viewed conversation, which the server refuses while the bot works, and the iPhone composer is read-only on a viewed conversation.  That is **BF-2726**.  Recommended-order step 3 therefore needs BF-2444's four answers for Slices 1 and 2 only.
+- **The Mac does not comply.**  The native Mac window lists the Main Thread, each bot's active conversation and rooms, and nothing in `ios/MacApp` reads `bot.tasks`.  A conversation opened on the phone or the web is invisible there.  That is **BF-2727**.
+- **The draft to publish is `v0.1.0-202611282358-native`**, built from `34d3ac16e` in run 46231697538 and checked by hand (21 checks).  The 1505 draft is a day behind main and lacks the server window (BF-2721).
+- **The high dependency advisories are all transitive**, in `@modelcontextprotocol/sdk`, `body-parser`, `brace-expansion` and `undici`, and each has a patched version inside its declared range.  A lockfile update that moves them was verified in a lane (`pnpm audit` then reports no high advisory;  typecheck and the DSH driver tests pass), but a seat cannot carry a lockfile through the relay:  `pnpm-lock.yaml` is larger than the relay's tree verb takes, and the secret scan matches its integrity lines.  The carriers are Renovate's weekly batch and its monthly lockfile maintenance, which the fleet preset already sets (**BF-2725**).
+- **The two stale skills live under `.claude/skills/`**, not `.agents/skills/` (which is ignored), and `board-ops` teaches the same retired binary;  all three carry a banner since #2263.
+- **Control disposition is landed.**  All eight controls the ruling moved into the native app are on main:  `scripts/check-control-disposition.mjs` exits 0 for `owner-decision` and `landed-implementation` at `34d3ac16e`, and BF-2700 and BF-2702 are Done.  What remains is the acceptance owner's Muster attestation, and the installed-route acceptance on BF-2527.
+- **What landed after the first correction, on Nov 29:**  the web composer queues into a viewed conversation while the bot works (BF-2726, #2264);  the native Mac window lists a bot's other conversations and reads one without moving its active conversation (BF-2727, #2267);  the Fleet menu's server switcher is #2265 and the first menu bar slice is #2268 (BF-2729, filed from the owner's report at 2:07 AM);  the CI leg's time limit is BF-2728 for a seat that can write workflow files;  and the high dependency advisories ride Renovate (BF-2725), since no seat can carry a lockfile through the relay.

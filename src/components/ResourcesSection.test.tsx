@@ -29,7 +29,7 @@ function fixture(): HostResourcesReport {
       diskFreeBytes: 60 * GB,
       inodesTotal: 6_000_000,
       inodesFree: 5_000_000,
-      dataVolume: { device: "8:16", mountPoint: "/mnt/fleet-extra" },
+      dataVolume: { device: "8:16", mountPoint: "/data" },
       rootDiskFreeBytes: 10 * GB,
       storage: { online: true, dataDevice: "8:16", rootDevice: "8:1" },
     },

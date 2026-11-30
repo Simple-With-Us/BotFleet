@@ -115,6 +115,52 @@ struct BotFleetMacApp: App {
             SidebarCommands()
             NativeUpdatesCommands(service: updater.service)
 
+            //  The File menu's New Window never made sense for one window.
+            //  The group is what the window can start and save:  the action
+            //  the sidebar's add button runs, a new conversation on the
+            //  selected bot, a new room, the two exports, and the folder this
+            //  app keeps its data in (BF-2729).  Close Window is the menu's
+            //  own and stays.
+            CommandGroup(replacing: .newItem) {
+                Button("New Bot…") {
+                    Task { @MainActor in await session.createBot() }
+                }
+                .keyboardShortcut("n", modifiers: [.command])
+                .disabled(session.isCreatingBot || !session.status.isConnected)
+                Button("New Thread…") {
+                    Task { await session.createThreadOnActiveBot() }
+                }
+                .keyboardShortcut("t", modifiers: [.command])
+                .disabled(!session.canCreateThreadOnActiveBot)
+                Button("New Room…") {
+                    session.isPresentingNewRoom = true
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!session.canCreateRoom)
+                .help(session.canCreateRoom
+                    ? "Make a room from the bots on the host in the window."
+                    : "Rooms are made by the BotFleet Server, which is not answering.")
+                Divider()
+                Button("Export Bots…") {
+                    Task { await session.exportBots() }
+                }
+                .disabled(!session.canExportFiles)
+                Button("Export All Conversations…") {
+                    Task { await session.exportAllConversations() }
+                }
+                .disabled(!session.canExportFiles)
+                Divider()
+                Button("Open Data Folder") {
+                    session.openDataFolder()
+                }
+            }
+
+            CommandGroup(after: .help) {
+                Button("BotFleet Documentation") {
+                    session.openDocumentation()
+                }
+            }
+
             CommandGroup(replacing: .appInfo) {
                 Button("About BotFleet") {
                     NSApplication.shared.orderFrontStandardAboutPanel(
@@ -127,10 +173,29 @@ struct BotFleetMacApp: App {
             }
 
             CommandMenu("Fleet") {
-                Button("Reconnect to Local Harness") {
-                    session.connect()
+                Button("Reconnect") {
+                    session.reconnect()
                 }
                 .keyboardShortcut("r", modifiers: [.command])
+
+                //  The window shows one host at a time (BF-2721).  This is the
+                //  way back from a server, and the menu under it moves the
+                //  window to another tested server without a trip through
+                //  Settings › Servers, where a server is tested.
+                if session.shownHost.isServer {
+                    Button("Show This Mac In The Window") { session.connect() }
+                }
+                let switchableServers = MacWindowRoute.switchableServers(in: session.servers.hosts)
+                if !switchableServers.isEmpty {
+                    Menu("Show A Server In The Window") {
+                        ForEach(switchableServers) { host in
+                            Button(MacWindowRoute.menuLabel(host, in: session.servers.hosts)) {
+                                session.connect(host: host)
+                            }
+                            .disabled(session.shownHost.shows(host))
+                        }
+                    }
+                }
 
                 Button("Stop Active Turn") {
                     Task { await session.stopActiveTurn() }
@@ -148,7 +213,10 @@ struct BotFleetMacApp: App {
                 Button("Shut Down Server & Local VM") {
                     Task { await session.shutDownServerAndLocalVM() }
                 }
-                .disabled(session.isShuttingDownServer)
+                .disabled(session.isShuttingDownServer || session.shownHost.isServer)
+                .help(session.shownHost.isServer
+                      ? "The server controls answer only to the harness on this Mac."
+                      : "Shut down the BotFleet Server and Local VM on this Mac.")
 
                 Button("Start Shared VM") {
                     Task { await session.startSharedVM() }
@@ -241,7 +309,7 @@ struct BotFleetMacApp: App {
                                         } label: {
                                             Text(session.isShuttingDownServer ? "Shutting Down…" : "Shut Down Server & Local VM")
                                         }
-                                        .disabled(session.isShuttingDownServer)
+                                        .disabled(session.isShuttingDownServer || session.shownHost.isServer)
 
                                         Spacer()
                                     }
@@ -257,7 +325,12 @@ struct BotFleetMacApp: App {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         } else if section == .servers {
-                            MacServersSettings(coordinator: session.servers) { session.connect(host: $0) }
+                            MacServersSettings(
+                                coordinator: session.servers,
+                                shown: session.shownHost,
+                                onLocalSaved: { session.connect(host: $0) },
+                                onShow: { session.connect(host: $0) }
+                            )
                         } else if section == .lifecycle {
                             MacLifecycleSettingsView(session: session)
                         } else if section == .resources {

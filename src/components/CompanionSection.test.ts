@@ -205,7 +205,7 @@ const mockController = (overrides?: Partial<PhoneSetupController>): PhoneSetupCo
     port: 8810,
     devices: [],
     pairing: null,
-    tailnetName: "test-mac.boa-roygbiv.ts.net",
+    tailnetName: "test-mac.tail0000.ts.net",
     tailscale: "100.64.0.1",
     lan: "192.168.1.100",
     endpoints: [{ kind: "hosted", url: "https://agents.botfleet.app", priority: 1 }],
@@ -260,7 +260,7 @@ describe("PhoneSetupFlowView intro variants", () => {
     expect(html).toContain("Pair over Tailscale");
     expect(html).toContain("Pair via Gateway");
     expect(html).toContain("Pair on Wi-Fi");
-    expect(html).toContain("test-mac.boa-roygbiv.ts.net:8810");
+    expect(html).toContain("test-mac.tail0000.ts.net:8810");
 
     // Marketing fluff cards are omitted in settings
     expect(html).not.toContain("Your Chats");

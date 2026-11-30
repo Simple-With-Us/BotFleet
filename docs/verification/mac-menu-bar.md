@@ -1,0 +1,70 @@
+# The Mac Menu Bar
+
+BF-2729.  The native Mac app's menu bar carries what the window can do.  The Electron app's File and Help menus had items the first native release left out;  the first slice brought back the ones that start something, and the second brings back the two exports and the new room.  What is still open is listed at the end.
+
+## What Each Menu Has
+
+- **BotFleet:**  About BotFleet, Settings (⌘,), Services, Hide, Quit.
+- **File:**  New Bot… (⌘N), the action the sidebar's add button runs;  New Thread… (⌘T), a new conversation on the selected bot, which the window then shows;  New Room… (⇧⌘N), the phone's room sheet, which the window then shows;  Export Bots… and Export All Conversations…, the two files below;  Open Data Folder, the folder this app keeps its data in on this Mac (its home folder's `.botfleet` unless the app was given another), opened in Finder;  Close Window (⌘W), the menu's own.
+- **Edit, View, Window:**  the system's, with the sidebar and full-screen rows.
+- **Fleet:**  Reconnect;  Show This Mac In The Window, only while a server is in the window;  Show A Server In The Window, only while a tested server is saved;  Stop Active Turn, Stop Desktop Control (Emergency Stop), Shut Down Server & Local VM, Start Shared VM, Stop Local VMs, Start Server, and the Settings sections.
+- **BotFleet › Check For Updates.**
+- **Help:**  BotFleet Documentation, the repository's README and `docs` folder in the default browser, beside the system's search field.  That is where the Electron app's Help item went;  the product's site is a landing page with no documentation on it today.
+
+The native app keeps no log folder:  it writes to the system log, which Console shows under the app's name.  Open Logs Folder is therefore not carried over as it was.
+
+## The Two Exports
+
+Both read the host the window shows, This Mac's harness or a server, and save a file where the save panel says.{G}The panel is a sheet on the window while the window is on screen, and stands alone while the window is closed or in the Dock, since the File menu works then too.{G}Cancelling the panel saves nothing and says nothing;  a saved file is announced where the sidebar shows fleet actions, and a refusal is shown there in red.
+
+- **Export Bots…** asks `POST /api/teams/export` for the package and saves it as `<team name>.md`, the name in lower-case words joined by hyphens, or `botfleet-team.md` when the team has no name.  It is the file the desktop app saved from the same route.
+- **Export All Conversations…** asks `GET /api/transcripts/export` and saves the answer as `botfleet-conversations-<date>.json`, dated by the harness's own stamp.  Line breaks and two spaces of indentation are added for reading;  a string's bytes, a number and the key order are the harness's own.  It is export only, as before:  a transcript is tied to the machine that made it.
+
+The paired phone is refused both routes by the sidecar on purpose, because a playbook is imported and exported on the computer.  So both are built in `MacFileExports.swift`, which compiles on the Mac only, and reach the harness through `CompanionClient.computerRoute`, a transport that takes its path as an argument.  `Client.swift` stays the list of routes the phone can reach, and the parity test holds the line three ways:  the file is wrapped whole in `#if os(macOS)`, each of its routes is one the sidecar refuses, and no file the phone compiles calls the transport.
+
+Both rows are off while the window is on the native engine, which answers This Mac when the harness is uninstalled (BF-2705):  that engine keeps its own store and has no export route yet.  They are off too while the window is not connected, and while one export is already running.{G}The native engine's own export is BF-2730.
+
+## New Room
+
+File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  The row is off on the native engine, which makes bots only;{G}rooms and a second conversation there are BF-2732.
+
+## Isolated Recipe
+
+Run on a Mac with the repository's Swift toolchain:
+
+```sh
+# Where the Help item leads, which conversation New Thread opened, the export
+# file names and indentation, and the room form's rules.
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests'
+
+# The phone cannot reach either export route, and only a Mac-only file builds them.
+pnpm vitest run companion/test/ios-client-parity.test.ts
+
+# The window builds with the menus.
+cd ios && xcodegen generate
+xcodebuild -project BotFleet.xcodeproj -scheme BotFleetMac -configuration Debug \
+  -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+```
+
+Native Mac UI is verified through code review and CI, per the repository rule.  New Thread… needs a harness (on This Mac without one the native engine keeps each bot to its main conversation), is off while the bot works or a room is selected, and a harness also refuses it when the workspace keeps one conversation per bot;  the refusal is shown where the sidebar shows fleet actions.
+
+## On An Installed App
+
+1. File › New Bot… (⌘N) adds a bot exactly as the sidebar's plus does, and is off when the sidebar's plus is off.
+2. File › Open Data Folder opens the data folder itself in Finder, hidden folder or not.
+3. File › Close Window (⌘W) still closes the window.
+4. Help › BotFleet Documentation opens the repository in the default browser.
+5. Select a bot that is idle and press ⌘T.  A new conversation opens on it and the window shows it, under Main Thread in the middle column.
+6. With a room selected, a working bot, no harness, or a new conversation already on its way, New Thread… is off.
+7. File › Export Bots… opens a save panel named after the team.  Save it and the sidebar says how many bots were exported;  cancel it and nothing is saved or said.  Open the file:  it is the playbook, as Markdown.
+8. File › Export All Conversations… opens a save panel named `botfleet-conversations-<today or yesterday>.json`, by the harness's own clock.  Save it, open it, and check that it is indented JSON with every conversation and that its count matches the sidebar's notice.
+9. With the harness uninstalled, the window not connected, or an export already running, both export rows are off.
+10. File › New Room… (⇧⌘N) opens the sheet.  Pick at least one bot and press Create:  the room appears under Rooms and is shown.  With no bot picked, Create is off;  with no harness, the row is off.
+11. Remove the lead bot of a lead-bot room in the sheet:  the lead moves to the first member left.
+
+## What Is Still Open
+
+- **Import Bots…** is the team library (a preview, project scouting from a folder, and undo), which is a panel rather than a menu action.{G}It is BF-2731.
+- **Open Logs Folder** is not carried over, as above.
+- **View's Automations & Routines, Resource Triggers, Computer Control and Skills & Plugins** were main views in the Electron app and are Settings sections or nothing in the native window;  whether they come back as window sections is the owner's call.
+- **Exports on the native engine** (This Mac with the harness uninstalled) have no route yet, which is BF-2730.{G}That is how the owner's Mac runs today:  no harness is installed on it.

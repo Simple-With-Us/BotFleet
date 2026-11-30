@@ -51,8 +51,8 @@ function fakeVault(secrets) {
 // ── validateRemoteServerUrl ────────────────────────────────────────────────
 
 test("an https server url is accepted and normalized to an origin", () => {
-  const result = validateRemoteServerUrl("https://jay-server.boa-roygbiv.ts.net:8799");
-  assert.deepEqual(result, { ok: true, origin: "https://jay-server.boa-roygbiv.ts.net:8799" });
+  const result = validateRemoteServerUrl("https://fleet-server.tail0000.ts.net:8799");
+  assert.deepEqual(result, { ok: true, origin: "https://fleet-server.tail0000.ts.net:8799" });
 });
 
 test("a trailing slash is normalized away", () => {
@@ -296,13 +296,13 @@ test("a remote target carries the origin and the gate token", async () => {
     readToken: async () => serviceToken(),
     readSecrets: fakeVault({
       BOTFLEET_SERVER_MODE: "remote",
-      BOTFLEET_SERVER_URL: "https://jay-server.boa-roygbiv.ts.net:8799/",
+      BOTFLEET_SERVER_URL: "https://fleet-server.tail0000.ts.net:8799/",
       BOTFLEET_SERVER_GATE_TOKEN: token,
     }),
   });
   assert.equal(result.mode, "remote");
   assert.equal(result.source, "infisical");
-  assert.equal(result.origin, "https://jay-server.boa-roygbiv.ts.net:8799");
+  assert.equal(result.origin, "https://fleet-server.tail0000.ts.net:8799");
   assert.ok(result.token === token, "the gate token did not come back from the vault (value withheld)");
   assert.equal(result.legacyFile, false);
 });
