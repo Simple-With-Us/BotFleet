@@ -84,11 +84,7 @@ final class MacNativeConversationExportTests: XCTestCase {
                 messagesByThread[threadId] = try await database.loadAllMessages(forThread: threadId)
             }
         }
-        let bots = storedBots.map { (id: $0.id, name: $0.name, threadId: $0.threadId ?? $0.id, createdAt: $0.createdAt) }
-        let conversations = threads.map { (threadId: $0.id, title: $0.title, createdAt: $0.createdAt, botId: $0.botId) }
-        return MacNativeConversationExport.file(
-            bots: bots, conversations: conversations, messagesByThread: messagesByThread
-        )
+        return MacNativeConversationExport.file(bots: bots, messagesByThread: messagesByThread)
     }
 
     // MARK: - The file
