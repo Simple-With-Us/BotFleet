@@ -166,8 +166,11 @@ public enum MacFileExports {
     /// whose record could not be read and so are not in the file.
     public static func savedNotice(botCount: Int, skippedBotNames: [String]) -> String {
         let exported = "\(botCount) \(botCount == 1 ? "bot" : "bots") exported."
-        guard skippedBotCount > 0 else { return exported }
-        return "\(exported) \(skippedBotCount) \(skippedBotCount == 1 ? "bot was" : "bots were") left out because the record could not be read."
+        guard !skippedBotNames.isEmpty else { return exported }
+        if skippedBotNames.count == 1 {
+            return "\(exported) \(skippedBotNames[0]) was left out because its record could not be read."
+        }
+        return "\(exported) \(listOf(skippedBotNames)) were left out because their records could not be read."
     }
 
     /// What the sidebar says after the conversations were saved.
