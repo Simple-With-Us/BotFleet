@@ -524,7 +524,8 @@ public enum MacPackageYAML {
             case 0x0C: out += "\\f"
             case 0x0D: out += "\\r"
             default:
-                if scalar.value < 0x20 {
+                if scalar.value < 0x20 || (0x7F...0x9F).contains(scalar.value)
+                    || scalar.value == 0x2028 || scalar.value == 0x2029 {
                     out += String(format: "\\u%04x", scalar.value)
                 } else {
                     out.unicodeScalars.append(scalar)
