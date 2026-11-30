@@ -100,7 +100,14 @@ public enum MacNativePlaybookExport {
         let routines = try await readRoutines(database)
         let name = teamName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "My BotFleet Team"
         let author = authorName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "BotFleet user"
-        return try document(name: name, authorName: author, bots: bots, routines: routines)
+        var document = try document(name: name, authorName: author, bots: read.bots, routines: routines)
+        document = Document(
+            name: document.name,
+            members: document.members,
+            markdown: document.markdown,
+            skippedBots: read.skipped
+        )
+        return document
     }
 
     /// The package the harness would have built, and the Markdown it
