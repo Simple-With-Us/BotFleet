@@ -198,10 +198,11 @@ struct BotFleetMacApp: App {
                 }
 
                 Button("Stop Active Turn") {
-                    Task { await session.stopActiveTurn() }
+                    guard let target = session.composerStopTarget else { return }
+                    Task { await session.stopActiveTurn(in: target) }
                 }
                 .keyboardShortcut(".", modifiers: [.command])
-                .disabled(session.activeStreamingText == nil)
+                .disabled(!session.canStopActiveTurn)
 
                 Divider()
 

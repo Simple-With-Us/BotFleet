@@ -10,8 +10,7 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
     case botNotRegistered(botId: String)
     /// The thread is missing from the native store or belongs to another bot.
     case threadNotOwned(threadId: String)
-    /// The execution context held the turn (no credentials, no workspace, or
-    /// the thread is not the bot's registered thread).
+    /// The execution context held the turn (no credentials or workspace).
     case held(NativeWorkHoldReason)
     /// The bot's runtime owner is still the Node harness, so the native
     /// runtime is fenced from answering it.
@@ -52,8 +51,7 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
 /// `TurnInput`, the engine switch admits the native runtime, the coordinator
 /// runs the turn, and the switch is released when the stream ends.  The
 /// coordinator's dispatcher already persists the user prompt and the
-/// assistant reply in the native store, so this service writes nothing
-/// itself.
+/// assistant reply in the native store.
 ///
 /// It never changes a bot's runtime owner: a bot the Node harness still owns
 /// is refused with `.runtimeNotNative`, not switched.
@@ -75,6 +73,26 @@ public actor NativeDesktopChatService {
         self.engineSwitch = engineSwitch
     }
 
+    func createThread(botId: String) async throws -> BotTask {
+        guard await executionContext.registeredProfile(forBotId: botId) != nil else {
+            throw NativeDesktopChatError.botNotRegistered(botId: botId)
+        }
+        let threadId = "thread-\(UUID().uuidString.lowercased())"
+        let now = Date().timeIntervalSince1970
+        let thread = ThreadRecord(id: threadId, title: "New Thread", botId: botId, createdAt: now, updatedAt: now)
+        let operationId = try await beginNativeWork(botId: botId)
+        do {
+            guard try await database.insertThreadForExistingBot(thread) else {
+                throw NativeDesktopChatError.botNotRegistered(botId: botId)
+            }
+        } catch {
+            await engineSwitch.endTurn(botId: botId, turnId: operationId)
+            throw error
+        }
+        await engineSwitch.endTurn(botId: botId, turnId: operationId)
+        return NativeDesktopFleetSource.task(from: thread)
+    }
+
     /// Starts a native turn for `text` on the bot's thread and returns its
     /// events.  Throws `NativeDesktopChatError` when a gate refuses the
     /// message before any engine runs.  Cancelling the returned stream
@@ -90,7 +108,7 @@ public actor NativeDesktopChatService {
         }
 
         let input: TurnInput
-        switch try await executionContext.resolveTurn(botId: botId, threadId: threadId, prompt: prompt) {
+        switch try await executionContext.resolveDesktopTurn(botId: botId, thread: thread, prompt: prompt) {
         case .held(let reason):
             throw NativeDesktopChatError.held(reason)
         case .ready(let prepared):
@@ -100,14 +118,7 @@ public actor NativeDesktopChatService {
             input = prepared
         }
 
-        let turnId = "desktop_\(UUID().uuidString.lowercased())"
-        do {
-            try await engineSwitch.beginTurn(botId: botId, callerRuntime: .nativeSwift, turnId: turnId)
-        } catch BotEngineSwitchError.runtimeFenced {
-            throw NativeDesktopChatError.runtimeNotNative(botId: botId)
-        } catch BotEngineSwitchError.transitionInProgress {
-            throw NativeDesktopChatError.runtimeSwitchInProgress(botId: botId)
-        }
+        let turnId = try await beginNativeWork(botId: botId)
 
         let upstream: AsyncStream<TurnEvent>
         do {
@@ -121,7 +132,6 @@ public actor NativeDesktopChatService {
         }
 
         let engineSwitch = self.engineSwitch
-        let engineCoordinator = self.engineCoordinator
         return AsyncStream(bufferingPolicy: .unbounded) { continuation in
             let relay = Task {
                 for await event in upstream {
@@ -130,15 +140,25 @@ public actor NativeDesktopChatService {
                 await engineSwitch.endTurn(botId: botId, turnId: turnId)
                 continuation.finish()
             }
-            // A window that goes away stops the engine at once: the turn is
-            // cancelled through the coordinator (which cancels the driver)
-            // instead of waiting for the relay to notice, and the relay is
-            // cancelled so it releases the switch admission and finishes.
+            // Cancelling this reader terminates its upstream iterator.  The
+            // dispatcher binds that cancellation to this turn's generation.
+            // A separate thread-ID cancellation could stop a replacement turn.
             continuation.onTermination = { termination in
                 guard case .cancelled = termination else { return }
                 relay.cancel()
-                Task { await engineCoordinator.cancelTurn(threadId: threadId) }
             }
         }
+    }
+
+    private func beginNativeWork(botId: String) async throws -> String {
+        let turnId = "desktop_\(UUID().uuidString.lowercased())"
+        do {
+            try await engineSwitch.beginTurn(botId: botId, callerRuntime: .nativeSwift, turnId: turnId)
+        } catch BotEngineSwitchError.runtimeFenced {
+            throw NativeDesktopChatError.runtimeNotNative(botId: botId)
+        } catch BotEngineSwitchError.transitionInProgress {
+            throw NativeDesktopChatError.runtimeSwitchInProgress(botId: botId)
+        }
+        return turnId
     }
 }
