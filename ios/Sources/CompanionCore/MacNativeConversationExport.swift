@@ -121,7 +121,7 @@ public enum MacNativeConversationExport {
                 files.append(Conversation(
                     threadId: bot.threadId,
                     title: bot.name,
-                    createdAt: bot.createdAt,
+                    createdAtMilliseconds: bot.createdAtMilliseconds,
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
