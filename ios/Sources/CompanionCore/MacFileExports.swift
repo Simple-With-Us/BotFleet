@@ -13,6 +13,12 @@ public enum MacFileExports {
         public let members: Int
         public let markdown: String
 
+        public init(name: String, members: Int, markdown: String) {
+            self.name = name
+            self.members = members
+            self.markdown = markdown
+        }
+
         /// The playbook's name as one lower-case file word.
         public var fileName: String { "\(MacFileExports.fileWord(name, fallback: "botfleet-team")).md" }
     }
