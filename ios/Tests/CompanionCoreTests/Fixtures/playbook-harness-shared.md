@@ -126,9 +126,9 @@ Ship
 
 Ship it.
 
-### Review Notes
-**Playbook key:** `review-notes`  
-**Use when:** review
+### My Playbook
+**Playbook key:** `reviewer-my-playbook`  
+**Use when:** check
 
 Check
 
