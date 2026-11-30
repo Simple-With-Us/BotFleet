@@ -158,7 +158,7 @@ public enum MacNativePlaybookExport {
                     continue
                 }
                 var key = stored.key
-                if index != nil {
+                if !candidates.isEmpty {
                     key = "\(agentKey)-\(stored.key)"
                 }
                 key = portableKey(key, fallback: "\(agentKey)-playbook", used: &playbookKeys)
