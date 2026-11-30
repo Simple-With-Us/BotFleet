@@ -132,6 +132,39 @@ final class MacNativePlaybookExportTests: XCTestCase {
         XCTAssertEqual(playbook.markdown.components(separatedBy: "**Use these playbooks:** `qualify`").count - 1, 2)
     }
 
+    /// The harness's own file for a playbook two bots share, byte for byte.
+    ///
+    /// The stored key is not portable, so the file holds the playbook under
+    /// the portable key, and both bots point at that one definition
+    /// (BF-2734).
+    func testTheHarnesssOwnFileForAPlaybookTwoBotsShare() throws {
+        let url = try XCTUnwrap(
+            Bundle.module.url(forResource: "playbook-harness-shared", withExtension: "md", subdirectory: "Fixtures")
+                ?? Bundle.module.url(forResource: "playbook-harness-shared", withExtension: "md")
+        )
+        let expected = try String(contentsOf: url, encoding: .utf8)
+        let shared = MacNativePlaybookExport.Playbook(
+            key: "My Playbook", name: "My Playbook", summary: "Ship",
+            triggers: ["ship"], instructions: "Ship it."
+        )
+        let own = MacNativePlaybookExport.Playbook(
+            key: "Review Notes", name: "Review Notes", summary: "Check",
+            triggers: ["review"], instructions: "Check it."
+        )
+        let playbook = try MacNativePlaybookExport.document(
+            name: "Ship Crew",
+            authorName: "Mira",
+            bots: [
+                bot(id: "one", name: "Scout", title: "Worker", description: "Works",
+                    chiefOfStaff: false, playbooks: [shared]),
+                bot(id: "two", name: "Reviewer", title: "Worker", description: "Works",
+                    chiefOfStaff: false, playbooks: [shared, own]),
+            ],
+            routines: []
+        )
+        XCTAssertEqual(playbook.markdown, expected)
+    }
+
     func testHiddenBotsAreNotExported() throws {
         XCTAssertThrowsError(try MacNativePlaybookExport.document(
             name: "Launch Crew",
