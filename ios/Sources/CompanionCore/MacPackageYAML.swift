@@ -46,6 +46,10 @@ public enum MacPackageYAML {
                     return out
                 case .list:
                     return [pad + "-"] + lines(item, indent: indent + 2)
+                case let .string(text):
+                    var out = renderedLines(renderString(text, indent: indent + 2))
+                    if !out.isEmpty { out[0] = pad + "- " + out[0] }
+                    return out
                 default:
                     return [pad + "- " + scalarText(item)]
                 }
