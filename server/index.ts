@@ -15343,9 +15343,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           return bot ? [publicBot(bot)] : [];
         });
         // Project rooms were sent above. Package rooms need the same live
-      // update so connected clients see the complete import without a reload.
-      if (pkg) for (const created of createdGroups) broadcast({ kind: "group", group: publicGroupState(created) });
-      const publicBots = importedBots.map((bot) => publicBot(store.bot(bot.id)!));
+        // update so connected clients see the complete import without a reload.
+        if (pkg) for (const created of createdGroups) broadcast({ kind: "group", group: publicGroupState(created) });
+        const publicBots = importedBots.map((bot) => publicBot(store.bot(bot.id)!));
         for (const bot of archivedBots) broadcast({ kind: "bot", bot });
         for (const bot of publicBots) broadcast({ kind: "bot", bot });
 
@@ -16493,7 +16493,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         } else return json(res, 400, { error: "pinnedMessageId must be a message id" });
       }
       if (section !== undefined) patch.section = section ?? undefined;
-      if (body.chiefOfStaff === false) patch.chiefOfStaff = false;
+      // Promotion must go through the section election below, not the profile
+      // write. Leave an explicit false in the patch so demotion still works.
+      if (patch.chiefOfStaff === true) delete patch.chiefOfStaff;
       // The On/Off switch arrives through `profile.patch` above (the shared
       // schema validates it as a boolean, 400 otherwise).  It is stored as an
       // explicit boolean in both directions, never deleted, so every frame
