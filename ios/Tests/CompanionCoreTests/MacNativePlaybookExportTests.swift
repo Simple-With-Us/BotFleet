@@ -148,6 +148,10 @@ final class MacNativePlaybookExportTests: XCTestCase {
             key: "My Playbook", name: "My Playbook", summary: "Ship",
             triggers: ["ship"], instructions: "Ship it."
         )
+        let other = MacNativePlaybookExport.Playbook(
+            key: "My Playbook", name: "My Playbook", summary: "Check",
+            triggers: ["check"], instructions: "Check it."
+        )
         let own = MacNativePlaybookExport.Playbook(
             key: "Review Notes", name: "Review Notes", summary: "Check",
             triggers: ["review"], instructions: "Check it."
