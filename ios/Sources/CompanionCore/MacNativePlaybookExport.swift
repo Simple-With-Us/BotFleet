@@ -567,7 +567,7 @@ public enum MacNativePlaybookExport {
                 requiredApps: requiredApps
             ))
         }
-        return bots
+        return (bots, skipped)
     }
 
     /// The store's routines, as the export reads them.
