@@ -256,6 +256,11 @@ public enum MacPackageYAML {
     }
 
     /// Whether the value holds a character that plain text cannot carry.
+    ///
+    /// The C0 and C1 controls are here, and so are the Unicode line
+    /// terminators (NEL, LS and PS):  a YAML reader that splits on the
+    /// Unicode line-break set would cut a value in two, and this file is
+    /// read by other systems' parsers.
     private static func hasControlCharacter(_ value: String) -> Bool {
         value.unicodeScalars.contains { scalar in
             switch scalar.value {
