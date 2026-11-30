@@ -165,6 +165,7 @@ final class MacNativeConversationExportTests: XCTestCase {
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
         XCTAssertEqual(conversations.first?["threadId"] as? String, "t")
         XCTAssertEqual(conversations.first?["title"] as? String, "Solo")
+        XCTAssertEqual(conversations.first?["createdAt"] as? Double, 5_000)
     }
 
     func testARoutinesThreadIsNotAConversation() {
