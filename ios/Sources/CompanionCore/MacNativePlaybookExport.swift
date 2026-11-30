@@ -107,7 +107,6 @@ public enum MacNativePlaybookExport {
             markdown: built.markdown,
             skippedBots: read.skipped
         )
-        return document
     }
 
     /// The package the harness would have built, and the Markdown it
