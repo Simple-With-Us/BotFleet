@@ -206,13 +206,12 @@ jobs:
           KEYCHAIN="$RUNNER_TEMP/release.keychain-db"
           KEYCHAIN_PASSWORD="$(uuidgen)"
           echo "$MAC_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -P "$MAC_CERT_PASSWORD" -A \
-            -t cert -f pkcs12 -k "$KEYCHAIN"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+          # The helper reads both secrets from stdin, so neither the keychain
+          # password nor the certificate passphrase is ever in a process
+          # argument (BF-2722).
+          KEYCHAIN_PASSWORD="$KEYCHAIN_PASSWORD" \
+            CERT_PASSPHRASE="$MAC_CERT_PASSWORD" \
+            bash scripts/native-mac-signing-keychain.sh "$KEYCHAIN" "$RUNNER_TEMP/cert.p12"
           rm "$RUNNER_TEMP/cert.p12"
 
       - name: Resolve the Sentry DSN
