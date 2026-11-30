@@ -999,6 +999,50 @@ public enum EngineReplayHarness {
         )
     }
 
+    /// One advertised value under two display names is the same selection
+    /// twice, not an ambiguity:  the turn applies that value, once, and the
+    /// session's ordering decides nothing.
+    public static func cursorSelectsDuplicateAdvertisedValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-duplicate",
+            botId: "bot-cursor",
+            prompt: "Run with a model the session advertises twice",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-selects-duplicate-advertised-value",
+            family: .cursor,
+            title: "Cursor applies a value the session advertises under two display names",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-duplicate","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-2.5","name":"Composer 2.5 (stable)"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-duplicate","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the duplicated value."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":88,"outputTokens":13}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-duplicate"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the duplicated value."),
+                .completed(stopReason: "end_turn", inputTokens: 88, outputTokens: 13)
+            ]
+        )
+    }
+
     public static func grokMismatchedToolOwnerFixture() -> EngineReplayFixture {
         let identity = NativeToolIdentity(
             hostId: "mac:test",

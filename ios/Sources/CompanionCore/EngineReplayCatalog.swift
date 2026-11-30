@@ -366,6 +366,7 @@ public enum EngineReplayCatalog {
                 EngineReplayHarness.cursorSelectsPrefixedModelFixture(),
                 EngineReplayHarness.cursorRejectsUnprefixedColonValueFixture(),
                 EngineReplayHarness.cursorRefusesAmbiguousPrefixedModelFixture(),
+                EngineReplayHarness.cursorSelectsDuplicateAdvertisedValueFixture(),
             ]
         case .codex:
             return [EngineReplayHarness.codexEarlyToolBeforeTurnStartErrorFixture()]

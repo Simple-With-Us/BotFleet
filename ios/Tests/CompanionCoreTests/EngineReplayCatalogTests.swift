@@ -77,10 +77,10 @@ struct EngineReplayCatalogTests {
             #expect(corpus.count >= 20)
             ids.append(contentsOf: corpus.map(\.id))
         }
-        // The standalone fixtures add sixteen more on top of the numbered corpus,
+        // The standalone fixtures add seventeen more on top of the numbered corpus,
         // and no fixture id repeats:  a duplicate id would make one
         // fixture's result overwrite another's in the report.
-        #expect(ids.count == 156)
+        #expect(ids.count == 157)
         #expect(Set(ids).count == ids.count)
     }
 
@@ -163,16 +163,16 @@ struct EngineReplayCatalogTests {
     @Test("Every fixture behind the Cursor family holds")
     func cursorFamilyHolds() async throws {
         // Cursor rides the runner's vanilla ACP path (`BF-2709`), so the
-        // numbered corpus covers the ordinary turns and the seven standalone
+        // numbered corpus covers the ordinary turns and the eight standalone
         // fixtures cover the model selection:  the advertised selection
         // applies, the prefixed one sends its value verbatim, the
         // already-selected one skips the switch, the empty option list keeps
         // the CLI default, the unadvertised one fails closed, an unprefixed
-        // colon value is not read as a model id, and two options answering to
-        // one picker id fail closed — all through `cursor-agent acp` spawn
-        // facts.
+        // colon value is not read as a model id, two options answering to one
+        // picker id fail closed, and one value advertised twice applies once
+        // — all through `cursor-agent acp` spawn facts.
         let outcomes = await EngineReplayCatalog.measureFamily(.cursor)
-        #expect(outcomes.count == 27)
+        #expect(outcomes.count == 28)
         for outcome in outcomes {
             #expect(outcome.executable == "cursor-agent", "\(outcome.fixtureId) drove the wrong executable")
             #expect(outcome.passed, "\(outcome.fixtureId) failed: \(outcome.failureReason ?? "no reason given")")
