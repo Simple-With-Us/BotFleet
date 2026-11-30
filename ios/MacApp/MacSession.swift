@@ -957,7 +957,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 playbook = try await client.exportPlaybook()
             } else if let nativeStore {
                 let document = try await MacNativePlaybookExport.playbook(database: nativeStore)
-                skippedBotCount = document.skippedBots.count
+                skippedBotNames = document.skippedBots
                 playbook = MacFileExports.Playbook(
                     name: document.name,
                     members: document.members,
