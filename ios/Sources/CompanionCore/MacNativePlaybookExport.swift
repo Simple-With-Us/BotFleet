@@ -169,6 +169,7 @@ public enum MacNativePlaybookExport {
                         triggers: playbook.triggers,
                         instructions: playbook.instructions
                     ))
+                    storedText.append(stored)
                 }
                 assigned.append(key)
             }
