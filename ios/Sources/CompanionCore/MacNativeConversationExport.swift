@@ -53,7 +53,7 @@ public enum MacNativeConversationExport {
                 "owner": ["kind": ownerKind, "id": ownerId, "name": ownerName],
                 "threadId": threadId,
                 "title": title,
-                "createdAt": createdAt * 1000,
+                "createdAt": createdAtMilliseconds,
                 "messageCount": messages.count,
                 "messages": messages.map(\.json),
             ]
