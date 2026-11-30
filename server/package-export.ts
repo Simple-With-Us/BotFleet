@@ -54,12 +54,10 @@ export function createBotPackageExport(input: {
     const agentKey = idToKey.get(bot.id)!;
     const assigned: string[] = [];
     for (const playbook of bot.playbooks ?? []) {
-      const shared = exportedKeys.get(playbook.key);
-      const existing = shared === undefined
-        ? undefined
-        : playbooks.find((candidate) => candidate.key === shared);
-      if (existing && samePlaybook(playbook, existing)) {
-        assigned.push(existing.key);
+      const candidates = exportedByStoredKey.get(playbook.key) ?? [];
+      const shared = candidates.find((candidate) => samePlaybook(playbook, candidate));
+      if (shared) {
+        assigned.push(shared.key);
         continue;
       }
       let key = playbook.key;
