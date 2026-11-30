@@ -225,6 +225,37 @@ final class MacNativePlaybookExportTests: XCTestCase {
         XCTAssertEqual(document.members, 1)
     }
 
+    /// The harness's own file for a spread of awkward values, byte for byte.
+    ///
+    /// A value that reads as another type, a value that starts with an
+    /// indicator, a value with a comment mark, a value with line breaks and
+    /// a value the schema trims are each written the way the harness's YAML
+    /// library writes them.
+    func testTheAwkwardValuesAreWrittenTheWayTheHarnessWritesThem() throws {
+        let values = ["yes", "no", "on", "off", "true", "false", "null", "~", "3", "3.5", "007",
+            " leading space", "trailing space ", "a: b", "a #b", "-dash", "#hash", "quote'single",
+            "double\"quote", "tab\tinside", "", "multi\nline", "ends with newline\n"]
+        let bots = values.enumerated().map { index, value in
+            MacNativePlaybookExport.Bot(
+                id: "b\(index)", name: "Bot \(index)", title: value, description: value,
+                color: "purple", mascotExpression: nil, hidden: false, chiefOfStaff: false,
+                createdAt: 1, playbooks: [], requiredApps: []
+            )
+        }
+        let document = try MacNativePlaybookExport.document(
+            name: "Scalar Crew",
+            authorName: "Mira",
+            bots: bots,
+            routines: []
+        )
+        let url = try XCTUnwrap(
+            Bundle.module.url(forResource: "playbook-harness-scalars", withExtension: "md", subdirectory: "Fixtures")
+                ?? Bundle.module.url(forResource: "playbook-harness-scalars", withExtension: "md")
+        )
+        let expected = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertEqual(document.markdown, expected)
+    }
+
     // MARK: - The rules
 
     func testAPortableKeyIsLowerCaseWordsJoinedByHyphens() {
