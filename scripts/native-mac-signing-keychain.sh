@@ -27,11 +27,18 @@ fi
 KEYCHAIN="$1"
 CERTIFICATE="$2"
 
+# The keychain list as it stands, so a test can put it back.
+ORIGINAL_KEYCHAINS="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
+
 KEYCHAIN_PASSWORD="${KEYCHAIN_PASSWORD:-}"
 CERT_PASSPHRASE="${CERT_PASSPHRASE:-}"
 
 if [ -z "$KEYCHAIN_PASSWORD" ]; then
     echo "the keychain password is missing" >&2
+    exit 65
+fi
+if [ -z "$CERT_PASSPHRASE" ]; then
+    echo "the certificate passphrase is missing" >&2
     exit 65
 fi
 if [ ! -f "$CERTIFICATE" ]; then
@@ -67,7 +74,19 @@ printf '%s\n' "$CERT_PASSPHRASE" \
 printf '%s\n' "$KEYCHAIN_PASSWORD" \
     | security set-key-partition-list -S apple-tool:,apple: "$KEYCHAIN"
 
-security list-keychains -d user -s "$KEYCHAIN" login.keychain
+if [ "${RESTORE_KEYCHAIN_LIST:-0}" = "1" ]; then
+    # The caller is a test: put the user's own keychain list back.
+    security list-keychains -d user -s "$ORIGINAL_KEYCHAINS"
+else
+    security list-keychains -d user -s "$KEYCHAIN" login.keychain
+fi
 
 # The key is in place; prove it, so a failure here is a loud one.
-security find-identity -v -p codesigning "$KEYCHAIN"
+# `security find-identity` exits 0 even when it found nothing, so the count in
+# its own output is what says whether the import gave us a usable identity.
+IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/^ *\([0-9][0-9]*\) valid identities found.*/\1/p' | head -1)"
+if [ -z "$IDENTITIES" ] || [ "$IDENTITIES" -lt 1 ]; then
+    echo "the certificate did not give a usable code-signing identity" >&2
+    security find-identity -v -p codesigning "$KEYCHAIN" >&2 || true
+    exit 70
+fi
