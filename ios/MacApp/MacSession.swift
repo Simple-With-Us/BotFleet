@@ -1037,7 +1037,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
         let file = MacNativeConversationExport.file(
             bots: bots,
-            conversations: conversations,
             messagesByThread: messagesByThread
         )
         guard JSONSerialization.isValidJSONObject(file),
