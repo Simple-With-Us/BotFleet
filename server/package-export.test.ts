@@ -190,7 +190,8 @@ describe("package export", () => {
     ]);
     expect(exported.package.agents.map((agent) => agent.playbooks)).toEqual([
       ["my-playbook"],
-      ["my-playbook", "review-notes"],
+      ["reviewer-my-playbook", "review-notes"],
+      ["my-playbook"],
     ]);
   });
 });
