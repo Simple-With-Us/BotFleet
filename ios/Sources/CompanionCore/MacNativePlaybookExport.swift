@@ -519,8 +519,9 @@ public enum MacNativePlaybookExport {
 
     // MARK: - The store
 
-    /// The store's bots, as the export reads them.
-    static func readBots(_ database: DatabaseService) async throws -> [Bot] {
+    /// The store's bots, as the export reads them, and the ones whose
+    /// record could not be read.
+    static func readBots(_ database: DatabaseService) async throws -> (bots: [Bot], skipped: [String]) {
         let records = try await database.loadBots()
         var bots: [Bot] = []
         for record in records {
