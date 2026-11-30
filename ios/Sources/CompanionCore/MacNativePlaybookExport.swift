@@ -301,7 +301,8 @@ public enum MacNativePlaybookExport {
                 routines: packageRoutines,
                 playbooks: playbooks,
                 chiefOfStaff: chief
-            )
+            ),
+            skippedBots: []
         )
     }
 
