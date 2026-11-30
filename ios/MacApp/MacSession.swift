@@ -1019,21 +1019,21 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 // conversations, so refuse the file and say why instead.
                 throw MacFileExportError.unreadableNativeBot
             }
-            bots.append((id: record.id, name: record.name, threadId: threadId, createdAt: record.createdAt))
-        }
-        // Every thread the store holds:  the default limit of 100 would
-        // silently leave older conversations out of the export.
-        let threads = try await store.loadThreads(limit: Int(Int32.max))
-        let conversations = threads.map {
-            (threadId: $0.id, title: $0.title, createdAt: $0.createdAt, botId: $0.botId)
-        }
-        var messagesByThread: [String: [MessageRecord]] = [:]
-        for conversation in conversations {
-            // The export drops routine and webhook threads, so their
-            // messages are never queried.
-            if MacNativeConversationExport.isRoutineThread(conversation.threadId) { continue }
-            if messagesByThread[conversation.threadId] != nil { continue }
-            messagesByThread[conversation.threadId] = try await store.loadAllMessages(forThread: conversation.threadId)
+            let tasks = bot.tasks ?? []
+            bots.append(MacNativeConversationExport.BotRecord(
+                id: bot.id,
+                name: bot.name,
+                threadId: bot.threadId,
+                createdAtMilliseconds: bot.createdAt,
+                tasks: tasks
+            ))
+            // These are the exact conversations the harness collects from
+            // the bot's task array, or its main thread when it has no tasks.
+            let threadIds = tasks.isEmpty ? [bot.threadId] : tasks.map(\.threadId)
+            for threadId in threadIds where !MacNativeConversationExport.isRoutineThread(threadId) {
+                if messagesByThread[threadId] != nil { continue }
+                messagesByThread[threadId] = try await store.loadAllMessages(forThread: threadId)
+            }
         }
         let file = MacNativeConversationExport.file(
             bots: bots,
