@@ -150,10 +150,43 @@ public enum MacPackageYAML {
     }
 
     private static func looksLikeAnotherType(_ value: String) -> Bool {
-        let lowered = value.lowercased()
-        if ["true", "false", "yes", "no", "on", "off", "null", "~"].contains(lowered) { return true }
-        if Double(value) != nil { return true }
-        return false
+        // YAML 1.2 core: only these four words and a number read as another
+        // type, so `yes` and `no` stay plain text.
+        if ["true", "false", "null", "~"].contains(value) { return true }
+        return looksNumeric(value)
+    }
+
+    /// Whether a string reads as a number in YAML 1.2 core.
+    private static func looksNumeric(_ value: String) -> Bool {
+        var text = value
+        if text.hasPrefix("+") || text.hasPrefix("-") { text.removeFirst() }
+        if text.hasPrefix("0x") || text.hasPrefix("0X") {
+            return text.dropFirst(2).allSatisfy { $0.isHexDigit }
+        }
+        if text.hasPrefix("0o") || text.hasPrefix("0O") {
+            return text.dropFirst(2).allSatisfy { $0.isNumber && $0 != "8" && $0 != "9" }
+        }
+        if text.hasPrefix("0b") || text.hasPrefix("0B") {
+            return text.dropFirst(2).allSatisfy { $0 == "0" || $0 == "1" }
+        }
+        let parts = text.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return false }
+        for (index, part) in parts.enumerated() {
+            if part.isEmpty { return false }
+            let body = part.split(separator: "e", maxSplits: 1, omittingEmptySubsequences: false)
+            if body.count == 2 {
+                let mantissa = body[0]
+                let exponent = body[1]
+                guard !mantissa.isEmpty, !exponent.isEmpty else { return false }
+                var digits = exponent
+                if digits.hasPrefix("+") || digits.hasPrefix("-") { digits = digits.dropFirst() }
+                guard !digits.isEmpty, digits.allSatisfy({ $0.isNumber }) else { return false }
+                guard mantissa.allSatisfy({ $0.isNumber || $0 == "." }) else { return false }
+            } else {
+                guard part.allSatisfy({ $0.isNumber }) else { return false }
+            }
+        }
+        return true
     }
 
     private static func escape(_ value: String) -> String {
