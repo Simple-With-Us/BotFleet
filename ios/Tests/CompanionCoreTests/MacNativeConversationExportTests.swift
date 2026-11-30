@@ -101,9 +101,31 @@ final class MacNativeConversationExportTests: XCTestCase {
         XCTAssertEqual(owner?["kind"] as? String, "bot")
         XCTAssertEqual(owner?["id"] as? String, "bot-1")
         XCTAssertEqual(owner?["name"] as? String, "Night Shift")
-        XCTAssertEqual(conversations.first?["title"] as? String, "Night Shift")
-        XCTAssertEqual(conversations.last?["title"] as? String, "Release night")
-        XCTAssertEqual(conversations.first?["messageCount"] as? Int, 3)
+        // The harness exports the bot's tasks in their stored array order.
+        XCTAssertEqual(conversations.first?["threadId"] as? String, "thread-2")
+        XCTAssertEqual(conversations.first?["title"] as? String, "Release night")
+        XCTAssertEqual(conversations.first?["createdAt"] as? Double, 200_000)
+        XCTAssertEqual(conversations.last?["threadId"] as? String, "thread-1")
+        XCTAssertEqual(conversations.last?["title"] as? String, "Night Shift")
+        XCTAssertEqual(conversations.last?["createdAt"] as? Double, 100_000)
+        XCTAssertEqual(conversations.last?["messageCount"] as? Int, 3)
+    }
+
+    func testBotsAreNewestFirstLikeTheHarnessRoster() {
+        let answer = MacNativeConversationExport.file(
+            bots: [
+                MacNativeConversationExport.BotRecord(
+                    id: "older", name: "Older", threadId: "old-thread", createdAtMilliseconds: 10_000, tasks: []
+                ),
+                MacNativeConversationExport.BotRecord(
+                    id: "newer", name: "Newer", threadId: "new-thread", createdAtMilliseconds: 20_000, tasks: []
+                ),
+            ],
+            messagesByThread: [:]
+        )
+        let conversations = answer["conversations"] as? [[String: Any]] ?? []
+        let owners = conversations.compactMap { $0["owner"] as? [String: Any] }
+        XCTAssertEqual(owners.map { $0["id"] as? String }, ["newer", "older"])
     }
 
     func testEveryMessageIsInTheFileWithItsOwnText() async throws {
