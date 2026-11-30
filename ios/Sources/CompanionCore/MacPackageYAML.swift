@@ -5,10 +5,10 @@ import Foundation
 ///
 /// The harness writes the frontmatter with a YAML library, and its own
 /// importer reads the frontmatter back with one.  A reader has to see the
-/// same values in the same shape, so the emitter keeps the package's key
-/// order, writes the block layout the library writes (a nested map or list
-/// on its own lines, a sequence item's first key after the dash), and quotes
-/// everything a plain scalar would read back differently.
+/// same values in the same shape, so this emitter follows that library's
+/// rules:  the block layout it writes, the block literal it writes for a
+/// value with line breaks, and the quoting it applies to every value a
+/// plain scalar would read back as something else.
 public enum MacPackageYAML {
     /// One value in the document, with its place in the order kept.
     public indirect enum Node {
