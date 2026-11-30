@@ -72,5 +72,25 @@ final class MacPackageYAMLTests: XCTestCase {
         XCTAssertEqual(MacPackageYAML.stringify(.map([("key", .string("yes"))])), "key: yes")
         XCTAssertEqual(MacPackageYAML.stringify(.map([("key", .string("null"))])), "key: \"null\"")
     }
+
+    /// The control characters and the Unicode line terminators are escaped,
+    /// where the harness's library writes them as they stand.
+    ///
+    /// The file is read by other systems' parsers, and a parser that splits
+    /// on the Unicode line-break set would cut the value in two.  This is
+    /// the one place the emitter writes different bytes from the harness's
+    /// library, and it is the only difference.
+    func testTheControlCharactersAreEscaped() {
+        // The C1 controls and DEL.
+        XCTAssertEqual(MacPackageYAML.stringify(.map([("key", .string("a\u{7F}b"))])), "key: \"a\\x7fb\"")
+        XCTAssertEqual(MacPackageYAML.stringify(.map([("key", .string("a\u{85}b"))])), "key: \"a\\Nb\"")
+        // The Unicode line terminators.
+        XCTAssertEqual(MacPackageYAML.stringify(.map([("key", .string("a\u{2028}b"))])), "key: \"a\\Lb\"")
+        XCTAssertEqual(MacPackageYAML.stringify(.map([("key", .string("a\u{2029}b"))])), "key: \"a\\Pb\"")
+        // The C0 controls keep the short escapes.
+        XCTAssertEqual(MacPackageYAML.stringify(.map([("key", .string("a\u{1}b"))])), "key: \"a\\x01b\"")
+        // A value that holds one of them is never written as plain text.
+        XCTAssertFalse(MacPackageYAML.stringify(.map([("key", .string("a\u{2028}b"))])).contains("a\u{2028}b"))
+    }
 }
 #endif
