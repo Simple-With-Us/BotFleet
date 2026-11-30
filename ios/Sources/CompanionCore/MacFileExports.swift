@@ -164,7 +164,7 @@ public enum MacFileExports {
 
     /// What the sidebar says after a playbook was saved, naming the bots
     /// whose record could not be read and so are not in the file.
-    public static func savedNotice(botCount: Int, skippedBotCount: Int) -> String {
+    public static func savedNotice(botCount: Int, skippedBotNames: [String]) -> String {
         let exported = "\(botCount) \(botCount == 1 ? "bot" : "bots") exported."
         guard skippedBotCount > 0 else { return exported }
         return "\(exported) \(skippedBotCount) \(skippedBotCount == 1 ? "bot was" : "bots were") left out because the record could not be read."
