@@ -264,7 +264,7 @@ public enum MacPackageYAML {
     private static func hasControlCharacter(_ value: String) -> Bool {
         value.unicodeScalars.contains { scalar in
             switch scalar.value {
-            case 0x00...0x08, 0x0B...0x1F, 0x7F...0x9F: return true
+            case 0x00...0x08, 0x0B...0x1F, 0x7F...0x9F, 0x2028, 0x2029: return true
             default: return false
             }
         }
