@@ -224,13 +224,7 @@ public enum MacPackageYAML {
             let digits = mantissa.dropFirst()
             return !digits.isEmpty && digits.allSatisfy { $0.isASCII && $0.isNumber }
         }
-        if text.hasPrefix("0o") || text.hasPrefix("0O") {
-            return text.dropFirst(2).allSatisfy { $0.isNumber && $0 != "8" && $0 != "9" }
-        }
-        if text.hasPrefix("0b") || text.hasPrefix("0B") {
-            return text.dropFirst(2).allSatisfy { $0 == "0" || $0 == "1" }
-        }
-        let parts = text.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let parts = mantissa.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count <= 2 else { return false }
         for (index, part) in parts.enumerated() {
             if part.isEmpty { return false }
