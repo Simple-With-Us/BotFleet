@@ -29,7 +29,7 @@ final class MacNativeConversationExportTests: XCTestCase {
         ]
         let botJSON = String(decoding: try JSONEncoder().encode(bot), as: UTF8.self)
         try await database.upsertBot(StoredBotRecord(
-            id: "bot-1", name: "Night Shift", threadId: "thread-1", createdAt: 100, rawJSON: botJSON
+            id: bot.id, name: bot.name, threadId: bot.threadId, createdAt: bot.createdAt, rawJSON: botJSON
         ))
         try await database.upsertThread(ThreadRecord(id: "thread-1", title: "Night Shift", botId: "bot-1", createdAt: 100, updatedAt: 400))
         try await database.upsertThread(ThreadRecord(id: "thread-2", title: "Release night", botId: "bot-1", createdAt: 200, updatedAt: 300))
