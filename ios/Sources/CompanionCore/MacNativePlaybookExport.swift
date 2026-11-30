@@ -223,7 +223,7 @@ public enum MacNativePlaybookExport {
         let chief = ordered.first(where: { $0.chiefOfStaff }).flatMap { idToKey[$0.id] }
         var agents: [PackageAgent] = ordered.map { bot in
             var appearance: [(String, MacPackageYAML.Node)] = [("color", .string(namedColor(bot.color)))]
-            if let expression = bot.mascotExpression {
+            if let expression = bot.mascotExpression?.trimmed.nilIfEmpty {
                 appearance.append(("mascotExpression", .string(expression)))
             }
             let assigned = agentPlaybooks[bot.id] ?? []
