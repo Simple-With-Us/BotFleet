@@ -67,4 +67,4 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 - **Import Bots…** is the team library (a preview, project scouting from a folder, and undo), which is a panel rather than a menu action.  It is BF-2731.
 - **Open Logs Folder** is not carried over, as above.
 - **View's Automations & Routines, Resource Triggers, Computer Control and Skills & Plugins** were main views in the Electron app and are Settings sections or nothing in the native window;  whether they come back as window sections is the owner's call.
-- **Export Bots on the app's own engine** (This Mac with the harness uninstalled) has no playbook yet, which is the second half of BF-2730.  That is how the owner's Mac runs today:  no harness is installed on it.  The conversations export works there since BF-2730.
+- **The playbook and the conversations file work on the app's own engine** (This Mac with the harness uninstalled) since BF-2730, and the native playbook is byte for byte the harness's own file.  Rooms are still missing there, which is BF-2732.
