@@ -171,6 +171,7 @@ public enum MacNativePlaybookExport {
                     ))
                     storedText.append(stored)
                 }
+                exportedKeys[stored.key] = key
                 assigned.append(key)
             }
             agentPlaybooks[bot.id] = assigned
