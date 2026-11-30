@@ -1,0 +1,181 @@
+// The conversations file the Mac saves from its own store (BF-2730).
+#if os(macOS)
+import XCTest
+@testable import CompanionCore
+
+final class MacNativeConversationExportTests: XCTestCase {
+    /// A store with one bot, two conversations and a branched transcript.
+    private func store() async throws -> DatabaseService {
+        let database = try DatabaseService(path: ":memory:")
+        let botJSON = """
+        {"id":"bot-1","name":"Night Shift","threadId":"thread-1","createdAt":100,"modelSelection":{"provider":"anthropic","model":"claude"}}
+        """
+        try await database.upsertBot(StoredBotRecord(
+            id: "bot-1", name: "Night Shift", threadId: "thread-1", createdAt: 100, rawJSON: botJSON
+        ))
+        try await database.upsertThread(ThreadRecord(id: "thread-1", title: "Night Shift", botId: "bot-1", createdAt: 100, updatedAt: 400))
+        try await database.upsertThread(ThreadRecord(id: "thread-2", title: "Release night", botId: "bot-1", createdAt: 200, updatedAt: 300))
+        // The first conversation: a question, an answer, and a branch off the
+        // question that the conversation did not end on.
+        try await database.insertMessage(MessageRecord(
+            id: "m1", threadId: "thread-1", role: "user", kind: "text", content: "Ship it?", createdAt: 110
+        ))
+        try await database.insertMessage(MessageRecord(
+            id: "m2", threadId: "thread-1", role: "assistant", kind: "text", content: "Not yet", createdAt: 120,
+            metadataJSON: #"{"parentId":"m1","card":{"kind":"notice"}}"#
+        ))
+        try await database.insertMessage(MessageRecord(
+            id: "m3", threadId: "thread-1", role: "assistant", kind: "text", content: "Shipped", createdAt: 130,
+            activeLeafId: "m3", metadataJSON: #"{"parentId":"m1"}"#
+        ))
+        // The second conversation: two messages written in the same
+        // millisecond, which a page on the timestamp would lose one of.
+        try await database.insertMessage(MessageRecord(
+            id: "m4", threadId: "thread-2", role: "user", kind: "text", content: "One", createdAt: 200
+        ))
+        try await database.insertMessage(MessageRecord(
+            id: "m5", threadId: "thread-2", role: "assistant", kind: "text", content: "Two", createdAt: 200
+        ))
+        return database
+    }
+
+    private func file(_ database: DatabaseService) async throws -> [String: Any] {
+        let storedBots = try await database.loadBots()
+        let threads = try await database.loadThreads()
+        var messagesByThread: [String: [MessageRecord]] = [:]
+        for thread in threads {
+            messagesByThread[thread.id] = try await database.loadAllMessages(forThread: thread.id)
+        }
+        let bots = storedBots.map { (id: $0.id, name: $0.name, threadId: $0.threadId ?? $0.id, createdAt: $0.createdAt) }
+        let conversations = threads.map { (threadId: $0.id, title: $0.title, createdAt: $0.createdAt, botId: $0.botId) }
+        return MacNativeConversationExport.file(
+            bots: bots, conversations: conversations, messagesByThread: messagesByThread
+        )
+    }
+
+    // MARK: - The file
+
+    func testTheFileHasTheHarnesssOwnShape() async throws {
+        let database = try await store()
+        let answer = try await file(database)
+        XCTAssertEqual(answer["botCount"] as? Int, 1)
+        XCTAssertEqual(answer["channelCount"] as? Int, 0)
+        XCTAssertEqual(answer["conversationCount"] as? Int, 2)
+        XCTAssertNotNil(answer["exportedAt"] as? String)
+        let conversations = answer["conversations"] as? [[String: Any]] ?? []
+        XCTAssertEqual(conversations.count, 2)
+        let owner = conversations.first?["owner"] as? [String: Any]
+        XCTAssertEqual(owner?["kind"] as? String, "bot")
+        XCTAssertEqual(owner?["id"] as? String, "bot-1")
+        XCTAssertEqual(owner?["name"] as? String, "Night Shift")
+        XCTAssertEqual(conversations.first?["title"] as? String, "Night Shift")
+        XCTAssertEqual(conversations.last?["title"] as? String, "Release night")
+        XCTAssertEqual(conversations.first?["messageCount"] as? Int, 3)
+    }
+
+    func testEveryMessageIsInTheFileWithItsOwnText() async throws {
+        let database = try await store()
+        let answer = try await file(database)
+        let conversations = answer["conversations"] as? [[String: Any]] ?? []
+        let messages = conversations.first?["messages"] as? [[String: Any]] ?? []
+        XCTAssertEqual(messages.count, 3)
+        XCTAssertEqual(messages.map { $0["id"] as? String }, ["m1", "m2", "m3"])
+        XCTAssertEqual(messages.map { $0["text"] as? String }, ["Ship it?", "Not yet", "Shipped"])
+        XCTAssertEqual(messages.map { $0["at"] as? Double }, [110_000, 120_000, 130_000])
+        // The rest of a message's own JSON rides along.
+        XCTAssertEqual((messages[1]["card"] as? [String: Any])?["kind"] as? String, "notice")
+    }
+
+    func testOnlyTheBranchTheConversationEndedOnIsOnTheActivePath() async throws {
+        let database = try await store()
+        let answer = try await file(database)
+        let conversations = answer["conversations"] as? [[String: Any]] ?? []
+        let messages = conversations.first?["messages"] as? [[String: Any]] ?? []
+        // The leaf is m3, whose parent is m1;  m2 is on the other branch.
+        XCTAssertEqual(messages.map { $0["onActivePath"] as? Bool }, [true, false, true])
+    }
+
+    func testTwoMessagesWrittenInTheSameMillisecondAreBothKept() async throws {
+        let database = try await store()
+        let messages = try await database.loadAllMessages(forThread: "thread-2")
+        XCTAssertEqual(messages.map(\.id), ["m4", "m5"])
+    }
+
+    // MARK: - The rules
+
+    func testABotWithNoConversationOfItsOwnStillHasItsMainOne() {
+        let answer = MacNativeConversationExport.file(
+            bots: [(id: "b", name: "Solo", threadId: "t", createdAt: 5)],
+            conversations: [],
+            messagesByThread: [:]
+        )
+        XCTAssertEqual(answer["conversationCount"] as? Int, 1)
+        let conversations = answer["conversations"] as? [[String: Any]] ?? []
+        XCTAssertEqual(conversations.first?["threadId"] as? String, "t")
+        XCTAssertEqual(conversations.first?["title"] as? String, "Solo")
+    }
+
+    func testARoutinesThreadIsNotAConversation() {
+        let answer = MacNativeConversationExport.file(
+            bots: [(id: "b", name: "Solo", threadId: "t", createdAt: 5)],
+            conversations: [(threadId: "routine:nightly", title: "Nightly", createdAt: 6, botId: "b")],
+            messagesByThread: [:]
+        )
+        let conversations = answer["conversations"] as? [[String: Any]] ?? []
+        XCTAssertEqual(conversations.count, 1)
+        XCTAssertEqual(conversations.first?["threadId"] as? String, "t")
+    }
+
+    func testOrphanThreadsAreOmittedBecauseTheHarnessOnlyExportsLiveOwners() {
+        // The harness builds its export by walking its live bots and rooms,
+        // not by scanning loose transcript rows, so the native file does too.
+        let answer = MacNativeConversationExport.file(
+            bots: [],
+            conversations: [
+                (threadId: "deleted-bot-thread", title: "Old task", createdAt: 6, botId: "deleted-bot"),
+                (threadId: "unowned-thread", title: "No owner", createdAt: 7, botId: nil),
+            ],
+            messagesByThread: [
+                "deleted-bot-thread": [MessageRecord(id: "a", threadId: "deleted-bot-thread", role: "user", kind: "text", content: "old", createdAt: 6)],
+                "unowned-thread": [MessageRecord(id: "b", threadId: "unowned-thread", role: "user", kind: "text", content: "unowned", createdAt: 7)],
+            ]
+        )
+        XCTAssertEqual(answer["conversationCount"] as? Int, 0)
+        XCTAssertTrue((answer["conversations"] as? [[String: Any]] ?? []).isEmpty)
+    }
+
+    func testTheNewestMessageIsTheActiveOneWhenTheStoreMarksNoLeaf() {
+        let records = [
+            MessageRecord(id: "a", threadId: "t", role: "user", kind: "text", content: "one", createdAt: 1),
+            MessageRecord(id: "b", threadId: "t", role: "bot", kind: "text", content: "two", createdAt: 2),
+        ]
+        let messages = MacNativeConversationExport.messages(records)
+        XCTAssertEqual(messages.map(\.onActivePath), [false, true])
+    }
+
+    func testAParentChainIsWalkedFromTheLeaf() {
+        let records = [
+            MessageRecord(id: "a", threadId: "t", role: "user", kind: "text", content: "one", createdAt: 1),
+            MessageRecord(id: "b", threadId: "t", role: "bot", kind: "text", content: "two", createdAt: 2, metadataJSON: #"{"parentId":"a"}"#),
+            MessageRecord(id: "c", threadId: "t", role: "bot", kind: "text", content: "three", createdAt: 3, activeLeafId: "c", metadataJSON: #"{"parentId":"b"}"#),
+        ]
+        let messages = MacNativeConversationExport.messages(records)
+        XCTAssertEqual(messages.map(\.onActivePath), [true, true, true])
+    }
+
+    func testACycleInTheParentsDoesNotLoop() {
+        let records = [
+            MessageRecord(id: "a", threadId: "t", role: "bot", kind: "text", content: "one", createdAt: 1, activeLeafId: "a", metadataJSON: #"{"parentId":"b"}"#),
+            MessageRecord(id: "b", threadId: "t", role: "bot", kind: "text", content: "two", createdAt: 2, metadataJSON: #"{"parentId":"a"}"#),
+        ]
+        let messages = MacNativeConversationExport.messages(records)
+        XCTAssertEqual(messages.map(\.onActivePath), [true, true])
+    }
+
+    func testTheStampIsWrittenToTheMillisecond() {
+        let stamp = MacNativeConversationExport.iso8601(Date(timeIntervalSince1970: 1_700_000_000.123))
+        XCTAssertTrue(stamp.hasPrefix("2023-11-14T"), stamp)
+        XCTAssertTrue(stamp.contains("."), stamp)
+    }
+}
+#endif
