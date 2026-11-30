@@ -100,7 +100,18 @@ public enum MacPackageYAML {
         }
     }
 
-    /// A string as YAML reads it back.
+    /// A number as the library writes it:  a whole number without a
+    /// fractional part.
+    private static func numberText(_ value: Double) -> String {
+        if value == value.rounded(), value.magnitude < 9_007_199_254_740_992 {
+            return String(Int64(value))
+        }
+        return String(value)
+    }
+
+    // MARK: - A string
+
+    /// A string as the library writes it.
     ///
     /// Plain text is used where YAML reads it as the same string;  anything
     /// else is written in double quotes with its escapes, which every YAML
