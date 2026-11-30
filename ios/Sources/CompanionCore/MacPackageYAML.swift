@@ -133,12 +133,18 @@ public enum MacPackageYAML {
     private static func needsQuoting(_ value: String) -> Bool {
         if value.isEmpty { return true }
         if value != value.trimmingCharacters(in: .whitespacesAndNewlines) { return true }
-        // A plain scalar cannot start with an indicator, and a value that
-        // reads as a number, a boolean or nothing would come back as that.
-        let indicators = ["-", "?", ":", ",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", "\"", "%", "@", "`"]
-        if let first = value.first, indicators.contains(String(first)) { return true }
-        if value.contains(": ") || value.contains(" #") || value.contains("\n") { return true }
-        if value.hasSuffix(":") { return true }
+        if value.contains("\n") { return true }
+        // A plain scalar cannot start with an indicator.  Some of them only
+        // matter when a space follows, which is how the library reads them.
+        let alwaysIndicators = ["[", "]", "{", "}", ",", "&", "*", "!", "|", ">", "'", "\"", "%", "@", "`"]
+        if let first = value.first, alwaysIndicators.contains(String(first)) { return true }
+        let spacedIndicators = ["-", "?", ":"]
+        if let first = value.first, spacedIndicators.contains(String(first)) {
+            let rest = value.dropFirst()
+            if rest.isEmpty || rest.first == " " { return true }
+        }
+        if value.hasPrefix("#") { return true }
+        if value.contains(": ") || value.contains(" #") || value.hasSuffix(":") { return true }
         if looksLikeAnotherType(value) { return true }
         return false
     }
