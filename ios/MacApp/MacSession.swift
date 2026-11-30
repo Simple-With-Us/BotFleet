@@ -1026,9 +1026,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard let data = record.rawJSON.data(using: .utf8),
                   let bot = try? decoder.decode(Bot.self, from: data),
                   bot.id == record.id else {
-                // Exporting a partial file would silently lose this bot's
-                // conversations, so refuse the file and say why instead.
-                throw MacFileExportError.unreadableNativeBot
+                // The file would lose this bot's conversations without
+                // saying so, so it is counted and the notice names it.
+                skippedBots += 1
+                continue
             }
             let tasks = bot.tasks ?? []
             bots.append(MacNativeConversationExport.BotRecord(
