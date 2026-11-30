@@ -96,7 +96,7 @@ public enum MacNativePlaybookExport {
         teamName: String? = nil,
         authorName: String? = nil
     ) async throws -> Document {
-        let bots = try await readBots(database)
+        let read = try await readBots(database)
         let routines = try await readRoutines(database)
         let name = teamName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "My BotFleet Team"
         let author = authorName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "BotFleet user"
