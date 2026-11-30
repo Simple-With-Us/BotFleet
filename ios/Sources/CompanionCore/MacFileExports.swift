@@ -180,7 +180,7 @@ public enum MacFileExports {
 
     /// What the sidebar says after the conversations were saved, naming the
     /// bots whose record could not be read and so are not in the file.
-    public static func savedNotice(conversationCount: Int, skippedBotCount: Int) -> String {
+    public static func savedNotice(conversationCount: Int, skippedBotNames: [String]) -> String {
         let exported = "\(conversationCount) \(conversationCount == 1 ? "conversation" : "conversations") exported."
         guard skippedBotCount > 0 else { return exported }
         return "\(exported) \(skippedBotCount) \(skippedBotCount == 1 ? "bot was" : "bots were") left out because the record could not be read."
