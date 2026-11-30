@@ -949,7 +949,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         defer { isExporting = false }
         fleetActionErrorMessage = nil
         do {
-            let playbook = try await client.exportPlaybook()
+            let playbook: MacFileExports.Playbook
+            if let client {
+                playbook = try await client.exportPlaybook()
+            } else if let nativeStore {
+                let document = try await MacNativePlaybookExport.playbook(database: nativeStore)
+                playbook = MacFileExports.Playbook(
+                    name: document.name,
+                    members: document.members,
+                    markdown: document.markdown
+                )
+            } else {
+                return
+            }
             guard try await save(Data(playbook.markdown.utf8), name: playbook.fileName, type: Self.markdownType) else { return }
             fleetActionNotice = MacFileExports.savedNotice(botCount: playbook.members)
         } catch is CancellationError {
