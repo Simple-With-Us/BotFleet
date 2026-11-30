@@ -257,8 +257,8 @@ public enum MacNativePlaybookExport {
                 ("apps", .list(requirements.map { app in
                     .map([
                         ("slug", .string(app.slug)),
-                        ("label", .string(app.label)),
-                        ("reason", .string(app.reason)),
+                            ("label", .string(app.label.trimmed)),
+                        ("reason", .string(app.reason.trimmed)),
                     ] + (app.optional.map { [("optional", MacPackageYAML.Node.bool($0))] } ?? []))
                 })),
                 ("capabilities", .list([])),
