@@ -171,6 +171,7 @@ public enum MacNativePlaybookExport {
                         instructions: playbook.instructions
                     ))
                     storedText.append(stored)
+                    exportedByStoredKey[stored.key, default: []].append(playbooks.count - 1)
                 }
                 exportedKeys[stored.key] = key
                 assigned.append(key)
