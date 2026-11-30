@@ -144,7 +144,7 @@ struct BotFleetMacApp: App {
                 Button("Export Bots…") {
                     Task { await session.exportBots() }
                 }
-                .disabled(!session.canExportFiles)
+                .disabled(!session.canExportPlaybook)
                 Button("Export All Conversations…") {
                     Task { await session.exportAllConversations() }
                 }
