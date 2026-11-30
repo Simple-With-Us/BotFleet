@@ -142,10 +142,18 @@ public enum MacPackageYAML {
         if let first = characters.first, first == "?" || first == "-" {
             if characters.count > 1, characters[1] == " " || characters[1] == "\t" { return true }
         }
-        var lines = body.map { pad + $0 }
-        if header == "|" {
-            // The last line is the one the final line break belongs to.
-            lines.removeLast()
+        for index in 0..<(max(characters.count - 1, 0)) {
+            let character = characters[index]
+            let next = characters[index + 1]
+            // A line break or a colon followed by white space reads as a
+            // key, or as an empty value.
+            if character == "\n" || character == ":" {
+                if next == " " || next == "\t" { return true }
+            }
+            // White space before a line break would be lost.
+            if character == " " || character == "\t", next == "\n" { return true }
+            // A comment mark after white space starts a comment.
+            if character == "\n" || character == "\t" || character == " ", next == "#" { return true }
         }
         return (header, lines)
     }
