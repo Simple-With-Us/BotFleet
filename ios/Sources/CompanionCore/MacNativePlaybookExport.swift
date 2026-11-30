@@ -208,8 +208,8 @@ public enum MacNativePlaybookExport {
                 scheduleText = "\(routine.schedule.time ?? "09:00") on weekdays \(weekdays) (\(zone))"
             }
             packageRoutines.append(PackageRoutine(
-                key: portableKey(routine.name, fallback: "routine-\(index + 1)", used: &routineKeys),
-                name: routine.name,
+                key: portableKey(routine.name.trimmed, fallback: "routine-\(index + 1)", used: &routineKeys),
+                name: routine.name.trimmed,
                 agent: agent,
                 prompt: routine.prompt,
                 runOn: routine.runOn == "maus" ? "bot" : routine.runOn,
