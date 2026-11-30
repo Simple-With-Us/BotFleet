@@ -3,7 +3,7 @@ botmrr: 1
 id: ship-crew
 release: 1.0.0
 name: Ship Crew
-tagline: A portable BotFleet setup with 2 bots.
+tagline: A portable BotFleet setup with 3 bots.
 summary: Exported from BotFleet. Review the roles, rooms, playbooks, connector requirements, and paused routines before sharing or publishing.
 category: Community
 author:
