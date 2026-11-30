@@ -1012,15 +1012,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         var bots: [MacNativeConversationExport.BotRecord] = []
         var messagesByThread: [String: [MessageRecord]] = [:]
         for record in storedBots {
-            // The stored record carries the bot's own JSON, so its main
-            // conversation comes from there;  the row's own column is the
-            // fallback, and a bot with neither has no conversation to name.
-            let threadId: String?
-            if let data = record.rawJSON.data(using: .utf8),
-               let bot = try? decoder.decode(Bot.self, from: data) {
-                threadId = bot.threadId
-            } else {
-                threadId = record.threadId
+            guard let data = record.rawJSON.data(using: .utf8),
+                  let bot = try? decoder.decode(Bot.self, from: data),
+                  bot.id == record.id else {
+                // Exporting a partial file would silently lose this bot's
+                // conversations, so refuse the file and say why instead.
+                throw MacFileExportError.unreadableNativeBot
             }
             bots.append((id: record.id, name: record.name, threadId: threadId, createdAt: record.createdAt))
         }
