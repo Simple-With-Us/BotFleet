@@ -1055,7 +1055,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
               let data = try? JSONSerialization.data(withJSONObject: file) else {
             throw MacFileExportError.unreadableAnswer
         }
-        return try MacFileExports.Conversations(answer: data)
+        let conversations = try MacFileExports.Conversations(answer: data)
+        return conversations.withSkippedBots(skippedBots)
     }
 
     /// Markdown as a file type.  `UTType.markdown` itself is newer than the
