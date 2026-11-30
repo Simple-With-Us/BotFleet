@@ -89,9 +89,8 @@ final class MacNativeConversationExportTests: XCTestCase {
 
     // MARK: - The file
 
-    func testTheFileHasTheHarnesssOwnShape() async throws {
-        let database = try await store()
-        let answer = try await file(database)
+    func testTheFileHasTheHarnesssOwnShapeAndBotTaskOrder() async throws {
+        let answer = try await file(store())
         XCTAssertEqual(answer["botCount"] as? Int, 1)
         XCTAssertEqual(answer["channelCount"] as? Int, 0)
         XCTAssertEqual(answer["conversationCount"] as? Int, 2)
