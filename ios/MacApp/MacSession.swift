@@ -967,7 +967,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 return
             }
             guard try await save(Data(playbook.markdown.utf8), name: playbook.fileName, type: Self.markdownType) else { return }
-            fleetActionNotice = MacFileExports.savedNotice(botCount: playbook.members)
+            fleetActionNotice = MacFileExports.savedNotice(
+                botCount: playbook.members,
+                skippedBotCount: skippedBotCount
+            )
         } catch is CancellationError {
         } catch {
             fleetActionErrorMessage = "Exporting bots failed: \(error.localizedDescription)"
