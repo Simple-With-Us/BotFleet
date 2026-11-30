@@ -141,6 +141,10 @@ public enum MacNativePlaybookExport {
         var storedText: [Playbook] = []
         var playbookKeys = Set<String>()
         var agentPlaybooks: [String: [String]] = [:]
+        // The key a stored playbook was exported under, so a playbook two
+        // bots share is exported once even when its stored key is not
+        // already portable.
+        var exportedKeys: [String: String] = [:]
         for bot in ordered {
             let agentKey = idToKey[bot.id] ?? ""
             var assigned: [String] = []
