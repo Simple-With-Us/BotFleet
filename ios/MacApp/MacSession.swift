@@ -969,7 +969,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard try await save(Data(playbook.markdown.utf8), name: playbook.fileName, type: Self.markdownType) else { return }
             fleetActionNotice = MacFileExports.savedNotice(
                 botCount: playbook.members,
-                skippedBotCount: skippedBotCount
+                skippedBotNames: skippedBotNames
             )
         } catch is CancellationError {
         } catch {
