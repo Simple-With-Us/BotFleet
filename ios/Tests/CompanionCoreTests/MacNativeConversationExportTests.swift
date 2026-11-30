@@ -142,8 +142,7 @@ final class MacNativeConversationExportTests: XCTestCase {
     func testOnlyTheBranchTheConversationEndedOnIsOnTheActivePath() async throws {
         let answer = try await file(store())
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
-        let messages = conversations.first?["messages"] as? [[String: Any]] ?? []
-        // The leaf is m3, whose parent is m1;  m2 is on the other branch.
+        let messages = conversations.last?["messages"] as? [[String: Any]] ?? []
         XCTAssertEqual(messages.map { $0["onActivePath"] as? Bool }, [true, false, true])
     }
 
