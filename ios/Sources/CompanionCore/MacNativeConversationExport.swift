@@ -105,15 +105,19 @@ public enum MacNativeConversationExport {
     ) -> [String: Any] {
         var files: [Conversation] = []
         var seen = Set<String>()
-        for bot in bots {
-            let owned = conversations
-                .filter { $0.botId == bot.id && !isRoutineThread($0.threadId) }
-                .sorted { $0.createdAt == $1.createdAt ? $0.threadId < $1.threadId : $0.createdAt < $1.createdAt }
-            if owned.isEmpty {
-                // The harness's own rule for a bot with no other conversation:
-                // its main one, under its name.  A bot whose main
-                // conversation the store cannot name has none to export.
-                guard let mainThread = bot.threadId else { continue }
+        // New harness bots are inserted at the front of the roster.  The
+        // native table has no explicit position, so creation time is the
+        // stable proxy, with id breaking ties deterministically.
+        let orderedBots = bots.sorted {
+            $0.createdAtMilliseconds == $1.createdAtMilliseconds
+                ? $0.id < $1.id
+                : $0.createdAtMilliseconds > $1.createdAtMilliseconds
+        }
+        for bot in orderedBots {
+            if bot.tasks.isEmpty {
+                // The harness's own rule for a bot with no tasks: its main
+                // conversation, under its name.
+                guard seen.insert(bot.threadId).inserted else { continue }
                 files.append(Conversation(
                     threadId: mainThread,
                     title: bot.name,
