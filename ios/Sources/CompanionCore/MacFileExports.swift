@@ -167,6 +167,10 @@ public enum MacFileExportError: Error, Equatable, Sendable, LocalizedError {
         switch self {
         case .unreadableAnswer:
             return "The BotFleet Server answered, but not with the file this app can save."
+        case .unreadableNativeBot:
+            return "A bot in this Mac's store could not be read, so the conversations file was not saved."
+        case .noBotsToExport:
+            return "There is no bot to export yet.  Add a bot first."
         }
     }
 }
