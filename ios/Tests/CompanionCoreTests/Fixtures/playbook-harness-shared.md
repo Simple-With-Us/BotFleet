@@ -48,6 +48,12 @@ playbooks:
     triggers:
       - ship
     instructions: Ship it.
+  - key: reviewer-my-playbook
+    name: My Playbook
+    summary: Check
+    triggers:
+      - check
+    instructions: Check it.
   - key: review-notes
     name: Review Notes
     summary: Check
