@@ -951,8 +951,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         do {
             let playbook: MacFileExports.Playbook
             // The bots whose record could not be read are not in the file,
-            // and the notice says so rather than losing them quietly.
-            var skippedBotCount = 0
+            // and the notice names them rather than losing them quietly.
+            var skippedBotNames: [String] = []
             if let client {
                 playbook = try await client.exportPlaybook()
             } else if let nativeStore {
