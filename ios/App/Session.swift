@@ -1616,9 +1616,17 @@ final class Session: ObservableObject {
     }
 
     @discardableResult
+    /// Sends a message.
+    ///
+    /// `intoConversation` is the conversation on screen when it is not the
+    /// bot's active one (BF-2726).  The message goes there:  queued by the
+    /// harness while the bot works, and the active conversation is moved
+    /// first when the bot is idle.  Without it, the message goes to the
+    /// chat's own conversation, as before.
     func send(
         _ text: String,
         to chat: Chat,
+        intoConversation viewedThreadId: String? = nil,
         attachments: [PendingChatAttachment] = [],
         recording: (data: Data, transcript: String)? = nil,
         busyDelivery: String? = nil
@@ -1655,6 +1663,42 @@ final class Session: ObservableObject {
             }
             let localId = UUID().uuidString
             clientNonce = localId
+
+            // A message typed into another conversation of the bot belongs to
+            // that conversation, so it is routed there and not to the active
+            // one the person is not looking at.
+            if case let .bot(bot) = chat, let viewed = viewedThreadId, viewed != threadId {
+                let route = ConversationSendRoute.route(hasHarness: true, busy: bot.busy == true)
+                switch route {
+                case .perContext:
+                    return await sendIntoViewedConversation(
+                        prompt,
+                        bot: bot,
+                        threadId: viewed,
+                        localId: localId,
+                        rawText: text,
+                        attachments: attachments
+                    )
+                case .switchThenSend:
+                    // The bot is idle, so the conversation on screen can
+                    // become its active one;  the harness refuses a switch
+                    // while it works, which is why the busy case queues.
+                    do {
+                        state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: viewed)))
+                    } catch let apiError as APIError where apiError.isConflict {
+                        await refreshAfterTaskConflict()
+                        return MessageSendOutcome(ok: false, clientNonce: localId)
+                    } catch {
+                        recordActionError(error)
+                        return MessageSendOutcome(ok: false, clientNonce: localId)
+                    }
+                case .readOnly:
+                    recordActionError(
+                        APIError.status(code: 409, message: "This Mac cannot send into another conversation yet.")
+                    )
+                    return MessageSendOutcome(ok: false, clientNonce: localId)
+                }
+            }
             state.rememberPendingSend(
                 threadId: threadId,
                 id: localId,
@@ -1712,6 +1756,62 @@ final class Session: ObservableObject {
         } catch {
             recordActionError(error)
             return MessageSendOutcome(ok: false, clientNonce: clientNonce)
+        }
+    }
+
+    /// Sends into the conversation on screen while the bot keeps working in
+    /// its active one.
+    ///
+    /// The harness queues the message on that conversation and answers with
+    /// the queue id, so the pending row moves from the local id to the
+    /// queue id on the conversation it belongs to.
+    private func sendIntoViewedConversation(
+        _ prompt: String,
+        bot: Bot,
+        threadId: String,
+        localId: String,
+        rawText: String,
+        attachments: [PendingChatAttachment]
+    ) async -> MessageSendOutcome {
+        guard let client else { return MessageSendOutcome(ok: false, clientNonce: localId) }
+        state.rememberPendingSend(
+            threadId: threadId,
+            id: localId,
+            text: prompt,
+            queued: false,
+            rawText: rawText,
+            attachments: attachments
+        )
+        do {
+            let result = try await client.send(
+                text: prompt,
+                toBot: bot.id,
+                otherThread: threadId,
+                idempotencyKey: localId
+            )
+            if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
+                let dest = result.threadId ?? threadId
+                if dest != threadId {
+                    state.cancelPendingQueued(threadId: threadId, queueId: localId)
+                    state.rememberPendingQueued(
+                        threadId: dest,
+                        queueId: queueId,
+                        text: prompt,
+                        rawText: rawText,
+                        attachments: attachments
+                    )
+                } else {
+                    state.promotePendingSend(threadId: dest, from: localId, to: queueId)
+                }
+            }
+            return MessageSendOutcome(ok: true, clientNonce: localId)
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+            return MessageSendOutcome(ok: false, clientNonce: localId)
+        } catch {
+            state.cancelPendingQueued(threadId: threadId, queueId: localId)
+            recordActionError(error)
+            return MessageSendOutcome(ok: false, clientNonce: localId)
         }
     }
 
