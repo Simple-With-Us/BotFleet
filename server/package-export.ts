@@ -61,7 +61,7 @@ export function createBotPackageExport(input: {
         continue;
       }
       let key = playbook.key;
-      if (existing) key = `${agentKey}-${playbook.key}`;
+      if (candidates.length) key = `${agentKey}-${playbook.key}`;
       key = portableKey(key, `${agentKey}-playbook`, playbookKeys);
       if (!playbooks.some((candidate) => candidate.key === key)) playbooks.push({ ...playbook, key });
       exportedKeys.set(playbook.key, key);
