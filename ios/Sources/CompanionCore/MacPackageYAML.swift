@@ -128,7 +128,7 @@ public enum MacPackageYAML {
         return value
     }
 
-    /// The block literal for a value with line breaks, when one can hold it.
+    /// Whether the library would refuse to write the value as plain text.
     ///
     /// A line with trailing spaces cannot be written as a block literal (the
     /// spaces would be lost), so such a value is quoted instead.
