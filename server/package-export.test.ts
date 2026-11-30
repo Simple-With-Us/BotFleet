@@ -185,6 +185,7 @@ describe("package export", () => {
     expect(exported.package.playbooks).toHaveLength(3);
     expect(exported.package.playbooks?.map((playbook) => playbook.key)).toEqual([
       "my-playbook",
+      "reviewer-my-playbook",
       "review-notes",
     ]);
     expect(exported.package.agents.map((agent) => agent.playbooks)).toEqual([
