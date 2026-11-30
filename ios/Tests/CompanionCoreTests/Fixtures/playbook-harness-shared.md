@@ -100,7 +100,15 @@ Works
 
 **Role key:** `reviewer`
 
-**Use these playbooks:** `my-playbook`, `review-notes`
+**Use these playbooks:** `reviewer-my-playbook`, `review-notes`
+
+Works
+
+### Auditor — Worker
+
+**Role key:** `auditor`
+
+**Use these playbooks:** `my-playbook`
 
 Works
 
