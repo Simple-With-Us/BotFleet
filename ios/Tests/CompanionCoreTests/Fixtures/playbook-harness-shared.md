@@ -58,8 +58,8 @@ playbooks:
     name: Review Notes
     summary: Note
     triggers:
-      - review
-    instructions: Check it.
+      - note
+    instructions: Note it.
 ---
 
 # Ship Crew
