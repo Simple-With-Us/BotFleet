@@ -119,7 +119,7 @@ public enum MacNativeConversationExport {
                 // conversation, under its name.
                 guard seen.insert(bot.threadId).inserted else { continue }
                 files.append(Conversation(
-                    threadId: mainThread,
+                    threadId: bot.threadId,
                     title: bot.name,
                     createdAt: bot.createdAt,
                     ownerKind: "bot",
