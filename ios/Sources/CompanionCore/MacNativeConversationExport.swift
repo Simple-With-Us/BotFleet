@@ -116,20 +116,6 @@ public enum MacNativeConversationExport {
                 ))
             }
         }
-        // A conversation of a bot the store no longer lists is still a
-        // conversation, and the harness keeps it too.
-        for conversation in conversations where !seen.contains(conversation.threadId) && !isRoutineThread(conversation.threadId) {
-            let owner = bots.first(where: { $0.id == conversation.botId })
-            files.append(Conversation(
-                threadId: conversation.threadId,
-                title: conversation.title,
-                createdAt: conversation.createdAt,
-                ownerKind: owner == nil ? "unknown" : "bot",
-                ownerId: owner?.id ?? conversation.botId ?? "",
-                ownerName: owner?.name ?? "",
-                messages: messages(messagesByThread[conversation.threadId] ?? [])
-            ))
-        }
         return [
             "exportedAt": iso8601(exportedAt),
             "botCount": bots.count,
