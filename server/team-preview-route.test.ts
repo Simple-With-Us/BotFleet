@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { z } from "zod";
 
 import type { JsonValue } from "./schema.ts";
 import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts";
@@ -24,7 +25,12 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-it("previews the exported playbook without writes, then imports those same bytes on request", { timeout: 60_000 }, async () => {
+const botRecord = z.object({ id: z.string(), chiefOfStaff: z.boolean().optional(), hidden: z.boolean().optional() });
+const botResponse = z.object({ bot: botRecord });
+const fleetResponse = z.object({ bots: z.array(botRecord), groups: z.array(z.object({ id: z.string() })) });
+const playbookResponse = z.object({ markdown: z.string() });
+
+it("previews without writes, imports the same playbook, and preserves a newer chief on undo", { timeout: 60_000 }, async () => {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const home = mkdtempSync(join(tmpdir(), "bf-team-preview-"));
@@ -57,14 +63,14 @@ it("previews the exported playbook without writes, then imports those same bytes
     async function counts() {
       const response = await fetch(`${base}/api/bots`, { signal: AbortSignal.timeout(5_000) });
       expect(response.status).toBe(200);
-      const fleet = await response.json();
+      const fleet = fleetResponse.parse(await response.json());
       return { bots: fleet.bots.length, rooms: fleet.groups.length };
     }
     expect((await post("/api/bots", {})).status).toBe(201);
     const before = await counts();
     const exported = await post("/api/teams/export", { format: "package", name: "Sample Team" });
     expect(exported.status).toBe(200);
-    const { markdown } = await exported.json();
+    const { markdown } = playbookResponse.parse(await exported.json());
     const preview = await post("/api/teams/preview", markdown);
     expect(preview.status).toBe(200);
     expect(await preview.json()).toMatchObject({ kind: "package", name: "Sample Team", rooms: 0 });
@@ -78,23 +84,24 @@ it("previews the exported playbook without writes, then imports those same bytes
 
     // Restoring a former chief must not displace one elected since import.
     const previous = await post("/api/bots", {});
-    const { bot: formerChief } = await previous.json();
+    const { bot: formerChief } = botResponse.parse(await previous.json());
     async function patchBot(id: string, body: JsonValue, preserveChief = false) {
       const response = await fetch(`${base}/api/bots/${id}${preserveChief ? "?preserveSectionChief=true" : ""}`, {
         method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
         signal: AbortSignal.timeout(5_000),
       });
       expect(response.status).toBe(200);
-      return (await response.json()).bot;
+      return botResponse.parse(await response.json()).bot;
     }
     expect(await patchBot(formerChief.id, { chiefOfStaff: true })).toMatchObject({ chiefOfStaff: true });
     expect((await post("/api/teams/import?mode=replace", markdown)).status).toBe(201);
     const created = await post("/api/bots", {});
-    const { bot: currentChief } = await created.json();
+    const { bot: currentChief } = botResponse.parse(await created.json());
     await patchBot(currentChief.id, { chiefOfStaff: true });
     const restored = await patchBot(formerChief.id, { hidden: false, chiefOfStaff: true }, true);
     expect(restored).toMatchObject({ hidden: false, chiefOfStaff: false });
-    const fleet = await (await fetch(`${base}/api/bots`, { signal: AbortSignal.timeout(5_000) })).json();
+    const response = await fetch(`${base}/api/bots`, { signal: AbortSignal.timeout(5_000) });
+    const fleet = fleetResponse.parse(await response.json());
     expect(fleet.bots).toContainEqual(expect.objectContaining({ id: currentChief.id, chiefOfStaff: true }));
     await patchBot(currentChief.id, { chiefOfStaff: false });
     expect(await patchBot(formerChief.id, { hidden: false, chiefOfStaff: true }, true)).toMatchObject({ chiefOfStaff: true });
