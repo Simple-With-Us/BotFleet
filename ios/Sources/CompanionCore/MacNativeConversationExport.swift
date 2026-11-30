@@ -33,7 +33,7 @@ public enum MacNativeConversationExport {
                 "owner": ["kind": ownerKind, "id": ownerId, "name": ownerName],
                 "threadId": threadId,
                 "title": title,
-                "createdAt": createdAt,
+                "createdAt": createdAt * 1000,
                 "messageCount": messages.count,
                 "messages": messages.map(\.json),
             ]
@@ -48,6 +48,8 @@ public enum MacNativeConversationExport {
         public let kind: String
         public let text: String
         public let onActivePath: Bool
+        /// The model that wrote the message, when the store recorded one.
+        public let model: String?
         /// The rest of the message's own JSON:  its parent, its card, its
         /// tool payload.
         public let extra: [String: Any]
@@ -61,6 +63,7 @@ public enum MacNativeConversationExport {
             object["kind"] = kind
             object["text"] = text
             object["onActivePath"] = onActivePath
+            if let model { object["model"] = model }
             return object
         }
     }
@@ -116,14 +119,14 @@ public enum MacNativeConversationExport {
         // A conversation of a bot the store no longer lists is still a
         // conversation, and the harness keeps it too.
         for conversation in conversations where !seen.contains(conversation.threadId) && !isRoutineThread(conversation.threadId) {
-            guard let owner = bots.first(where: { $0.id == conversation.botId }) else { continue }
+            let owner = bots.first(where: { $0.id == conversation.botId })
             files.append(Conversation(
                 threadId: conversation.threadId,
                 title: conversation.title,
                 createdAt: conversation.createdAt,
-                ownerKind: "bot",
-                ownerId: owner.id,
-                ownerName: owner.name,
+                ownerKind: owner == nil ? "unknown" : "bot",
+                ownerId: owner?.id ?? conversation.botId ?? "",
+                ownerName: owner?.name ?? "",
                 messages: messages(messagesByThread[conversation.threadId] ?? [])
             ))
         }
@@ -138,7 +141,7 @@ public enum MacNativeConversationExport {
 
     /// A routine's or a webhook's thread is the scheduler's, not a
     /// conversation anyone reads, and the harness does not list them either.
-    static func isRoutineThread(_ threadId: String) -> Bool {
+    public static func isRoutineThread(_ threadId: String) -> Bool {
         threadId.hasPrefix("routine:") || threadId.hasPrefix("webhook:")
     }
 
@@ -152,9 +155,11 @@ public enum MacNativeConversationExport {
     /// the store marks none, which is the harness's own rule for a thread
     /// with no branches.
     public static func messages(_ records: [MessageRecord]) -> [Message] {
-        let ordered = records.sorted {
-            $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt
-        }
+        // A stable sort on the timestamp alone:  the records arrive in the
+        // store's row order (loadAllMessages pages by rowid), and messages
+        // written in the same millisecond keep that order, so the message
+        // the conversation appended last stays last.
+        let ordered = records.sorted { $0.createdAt < $1.createdAt }
         let active = activePath(ordered)
         return ordered.map { record in
             Message(
@@ -164,6 +169,7 @@ public enum MacNativeConversationExport {
                 kind: record.kind,
                 text: record.content,
                 onActivePath: active.contains(record.id),
+                model: record.model,
                 extra: extraJSON(record)
             )
         }
