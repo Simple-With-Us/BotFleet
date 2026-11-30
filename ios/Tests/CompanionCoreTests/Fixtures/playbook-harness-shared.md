@@ -134,6 +134,14 @@ Check
 
 Check it.
 
+### Review Notes
+**Playbook key:** `review-notes`  
+**Use when:** note
+
+Note
+
+Note it.
+
 ## Completion rule
 
 Return one clear result to the user, distinguish evidence from inference, cite source links when the work uses external material, and state what still needs human approval or a connected app.
