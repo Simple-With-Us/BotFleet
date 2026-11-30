@@ -123,6 +123,8 @@ public enum MacPackageYAML {
             if value.contains("\n"), let block = blockLiteral(value, indent: indent) { return block }
             return quoted(value, indent: indent)
         }
+        if value.contains("\n"), let block = blockLiteral(value, indent: indent) { return block }
+        if readsAsAnotherType(value) { return quoted(value, indent: indent) }
         return value
     }
 
