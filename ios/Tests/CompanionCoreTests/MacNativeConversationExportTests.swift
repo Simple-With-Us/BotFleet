@@ -131,7 +131,7 @@ final class MacNativeConversationExportTests: XCTestCase {
     func testEveryMessageIsInTheFileWithItsOwnText() async throws {
         let answer = try await file(store())
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
-        let messages = conversations.first?["messages"] as? [[String: Any]] ?? []
+        let messages = conversations.last?["messages"] as? [[String: Any]] ?? []
         XCTAssertEqual(messages.count, 3)
         XCTAssertEqual(messages.map { $0["id"] as? String }, ["m1", "m2", "m3"])
         XCTAssertEqual(messages.map { $0["text"] as? String }, ["Ship it?", "Not yet", "Shipped"])
