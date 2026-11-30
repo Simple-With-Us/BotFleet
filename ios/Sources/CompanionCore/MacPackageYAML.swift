@@ -364,18 +364,12 @@ public enum MacPackageYAML {
     ) -> String {
         let pad = String(repeating: " ", count: indent)
         var out = ""
-        for character in value.unicodeScalars {
-            switch character {
-            case "\\": out += "\\\\"
-            case "\"": out += "\\\""
-            case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            case "\t": out += "\\t"
-            default:
-                if character.value < 0x20 {
-                    out += String(format: "\\u%04X", character.value)
-                } else {
-                    out.unicodeScalars.append(character)
+        var index = text.startIndex
+        while index < text.endIndex {
+            if text[index] == "\n" {
+                var runEnd = index
+                while runEnd < text.endIndex, text[runEnd] == "\n" {
+                    runEnd = text.index(after: runEnd)
                 }
             }
         }
