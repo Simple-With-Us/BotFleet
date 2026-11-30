@@ -63,7 +63,8 @@ final class MacNativeConversationExportTests: XCTestCase {
 
     private func file(_ database: DatabaseService) async throws -> [String: Any] {
         let storedBots = try await database.loadBots()
-        let threads = try await database.loadThreads()
+        let decoder = JSONDecoder()
+        var bots: [MacNativeConversationExport.BotRecord] = []
         var messagesByThread: [String: [MessageRecord]] = [:]
         for thread in threads {
             messagesByThread[thread.id] = try await database.loadAllMessages(forThread: thread.id)
