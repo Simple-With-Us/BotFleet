@@ -138,7 +138,7 @@ public enum MacNativeConversationExport {
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
-                    messages: messages(messagesByThread[conversation.threadId] ?? [])
+                    messages: messages(messagesByThread[task.threadId] ?? [])
                 ))
             }
         }
