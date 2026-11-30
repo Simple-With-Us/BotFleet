@@ -11,7 +11,7 @@ author:
 license: Unspecified
 outcomes:
   - Recreate this bot setup without copying private runtime state.
-setupMinutes: 23
+setupMinutes: 31
 requirements:
   apps: []
   capabilities: []
