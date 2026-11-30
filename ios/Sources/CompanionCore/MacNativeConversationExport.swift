@@ -129,8 +129,8 @@ public enum MacNativeConversationExport {
                 ))
                 continue
             }
-            for conversation in owned {
-                guard seen.insert(conversation.threadId).inserted else { continue }
+            for task in bot.tasks where !isRoutineThread(task.threadId) {
+                guard seen.insert(task.threadId).inserted else { continue }
                 files.append(Conversation(
                     threadId: conversation.threadId,
                     title: conversation.title,
