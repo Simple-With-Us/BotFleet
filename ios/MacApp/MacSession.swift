@@ -930,7 +930,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         (client != nil || nativeChat != nil) && status.isConnected && !isExporting
     }
 
-    /// Whether File \u203a Export Bots\u2026 can run now.  The playbook is the
+    /// Whether File › Export Bots… can run now.  The playbook is the
     /// harness's own document, so this row needs a harness where the
     /// conversations export does not.
     public var canExportPlaybook: Bool {
