@@ -132,9 +132,9 @@ public enum MacNativeConversationExport {
             for task in bot.tasks where !isRoutineThread(task.threadId) {
                 guard seen.insert(task.threadId).inserted else { continue }
                 files.append(Conversation(
-                    threadId: conversation.threadId,
-                    title: conversation.title,
-                    createdAt: conversation.createdAt,
+                    threadId: task.threadId,
+                    title: task.title,
+                    createdAtMilliseconds: task.createdAt,
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
