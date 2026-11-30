@@ -130,22 +130,17 @@ public enum MacPackageYAML {
 
     /// Whether the library would refuse to write the value as plain text.
     ///
-    /// A line with trailing spaces cannot be written as a block literal (the
-    /// spaces would be lost), so such a value is quoted instead.
-    static func blockLiteral(_ value: String, indent: Int) -> (header: String, lines: [String])? {
-        guard value.contains("\n") else { return nil }
-        let pad = String(repeating: " ", count: indent)
-        let body = value.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard !body.contains(where: { $0.hasSuffix(" ") }) else { return nil }
-        // The chomping mark says what happens to the line breaks at the end:
-        // `-` strips them, none keeps one, `+` keeps all of them.
-        let header: String
-        if value.hasSuffix("\n\n") {
-            header = "|+"
-        } else if value.hasSuffix("\n") {
-            header = "|"
-        } else {
-            header = "|-"
+    /// Plain text cannot start with a marker, cannot end with a space or a
+    /// colon, and cannot hold a comment mark, a line break followed by
+    /// white space, or white space followed by a line break.
+    private static func disallowedAsPlain(_ value: String) -> Bool {
+        let characters = Array(value)
+        if let first = characters.first, plainIndicators.contains(first) { return true }
+        // A value that is only "?" or "-" reads as a marker on its own.
+        if value == "?" || value == "-" { return true }
+        // "?" or "-" followed by white space starts a marker.
+        if let first = characters.first, first == "?" || first == "-" {
+            if characters.count > 1, characters[1] == " " || characters[1] == "\t" { return true }
         }
         var lines = body.map { pad + $0 }
         if header == "|" {
