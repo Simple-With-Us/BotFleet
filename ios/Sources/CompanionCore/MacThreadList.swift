@@ -71,8 +71,7 @@ public enum MacThreadList {
     public typealias SendRoute = ConversationSendRoute
 
     public static func sendRoute(hasHarness: Bool, busy: Bool) -> SendRoute {
-        guard hasHarness else { return .readOnly }
-        return busy ? .perContext : .switchThenSend
+        ConversationSendRoute.route(hasHarness: hasHarness, busy: busy)
     }
 
     /// The conversation Stop interrupts.  It is the one on screen while a
