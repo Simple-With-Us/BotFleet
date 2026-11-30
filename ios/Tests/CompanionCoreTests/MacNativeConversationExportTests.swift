@@ -168,7 +168,13 @@ final class MacNativeConversationExportTests: XCTestCase {
         XCTAssertEqual(conversations.first?["createdAt"] as? Double, 5_000)
     }
 
-    func testARoutinesThreadIsNotAConversation() {
+    func testRoutineThreadIDsAreRecognizedForSkippingDatabaseReads() {
+        XCTAssertTrue(MacNativeConversationExport.isRoutineThread("routine:nightly"))
+        XCTAssertTrue(MacNativeConversationExport.isRoutineThread("webhook:incoming"))
+        XCTAssertFalse(MacNativeConversationExport.isRoutineThread("thread-regular"))
+    }
+
+    func testLooseOrphanThreadsAreNotExportedBecauseTheHarnessUsesLiveBotTasks() {
         let answer = MacNativeConversationExport.file(
             bots: [(id: "b", name: "Solo", threadId: "t", createdAt: 5)],
             conversations: [(threadId: "routine:nightly", title: "Nightly", createdAt: 6, botId: "b")],
