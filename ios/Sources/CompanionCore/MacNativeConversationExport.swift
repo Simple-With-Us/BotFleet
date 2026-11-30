@@ -41,7 +41,7 @@ public enum MacNativeConversationExport {
     public struct Conversation {
         public let threadId: String
         public let title: String
-        public let createdAt: Double
+        public let createdAtMilliseconds: Double
         public let ownerKind: String
         public let ownerId: String
         public let ownerName: String
