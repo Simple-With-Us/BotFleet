@@ -94,7 +94,7 @@ public enum MacPackageYAML {
         switch node {
         case let .string(value): return value
         case let .int(value): return String(value)
-        case let .double(value): return String(value)
+        case let .double(value): return numberText(value)
         case let .bool(value): return value ? "true" : "false"
         case .list, .map: return stringify(node)
         }
