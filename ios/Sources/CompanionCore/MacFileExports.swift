@@ -157,6 +157,11 @@ public enum MacFileExports {
 public enum MacFileExportError: Error, Equatable, Sendable, LocalizedError {
     /// The harness answered, but not with the file's shape.
     case unreadableAnswer
+    /// A native store bot record cannot be read as the bot whose task list is
+    /// the harness's source for the conversations file.
+    case unreadableNativeBot
+    /// There is no bot to export, which the harness refuses too.
+    case noBotsToExport
 
     public var errorDescription: String? {
         switch self {
