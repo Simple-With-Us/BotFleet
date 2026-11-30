@@ -162,11 +162,23 @@ public enum MacPackageYAML {
         return false
     }
 
-    private static func looksLikeAnotherType(_ value: String) -> Bool {
-        // YAML 1.2 core: only these four words and a number read as another
-        // type, so `yes` and `no` stay plain text.
-        if ["true", "false", "null", "~"].contains(value) { return true }
-        return looksNumeric(value)
+    /// The characters a plain scalar cannot start with.
+    private static let plainIndicators: Set<Character> = [
+        "\n", "\t", " ", ",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", "\"", "%", "@", "`",
+    ]
+
+    /// Whether the value would be read back as something other than text.
+    ///
+    /// These are the core schema's own tests, so a value that looks like
+    /// one of them is written in quotes.
+    private static func readsAsAnotherType(_ value: String) -> Bool {
+        if value.isEmpty || value == "~" || value == "null" || value == "Null" || value == "NULL" {
+            return true
+        }
+        if ["true", "True", "TRUE", "false", "False", "FALSE"].contains(value) { return true }
+        if isOctalInteger(value) || isDecimalInteger(value) || isHexInteger(value) { return true }
+        if isSpecialFloat(value) || isExponentFloat(value) || isDecimalFloat(value) { return true }
+        return false
     }
 
     /// Whether a string reads as a number in YAML 1.2 core.
