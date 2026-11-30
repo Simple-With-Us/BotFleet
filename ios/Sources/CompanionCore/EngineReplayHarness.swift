@@ -887,6 +887,73 @@ public enum EngineReplayHarness {
         )
     }
 
+    /// A colon-delimited value in a shape the ACP wire contract does not
+    /// define (`openai:gpt-5:high`) carries a tier in that position, not a
+    /// model id, so a request naming that segment must not match it.
+    public static func cursorRejectsUnprefixedColonValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-unprefixed",
+            botId: "bot-cursor",
+            prompt: "Fail closed on a value that is not a prefixed model id",
+            modelId: "high",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-rejects-unprefixed-colon-value",
+            family: .cursor,
+            title: "Cursor refuses a tier segment of an unprefixed colon value",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-unprefixed","configOptions":[{"id":"model","currentValue":"openai:gpt-5:high","options":[{"value":"openai:gpt-5:high","name":"GPT-5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-unprefixed"),
+                .error(
+                    code: "unknown_model",
+                    message: "Cursor does not offer high for this login - available: GPT-5 high"
+                )
+            ]
+        )
+    }
+
+    /// Two advertised options answering to the same picker id would leave
+    /// the choice to the session's ordering, so the turn fails closed.
+    public static func cursorRefusesAmbiguousPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-ambiguous",
+            botId: "bot-cursor",
+            prompt: "Fail closed on two advertised options for one picker id",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-refuses-ambiguous-prefixed-model",
+            family: .cursor,
+            title: "Cursor refuses a picker id that two advertised options answer to",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-ambiguous","configOptions":[{"id":"model","currentValue":"m:cursor:composer-2.5:u","options":[{"value":"m:cursor:composer-2.5:u","name":"Composer 2.5"},{"value":"m:cursor:composer-2.5:v:high","name":"Composer 2.5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-ambiguous"),
+                .error(
+                    code: "unknown_model",
+                    message: "Cursor offers composer-2.5 more than once for this login - available: Composer 2.5, Composer 2.5 high"
+                )
+            ]
+        )
+    }
+
     public static func grokMismatchedToolOwnerFixture() -> EngineReplayFixture {
         let identity = NativeToolIdentity(
             hostId: "mac:test",

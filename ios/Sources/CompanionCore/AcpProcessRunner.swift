@@ -594,6 +594,12 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
             return .unsupported
         }
 
+        // Every advertised option that answers to the request is collected
+        // before one is chosen:  two options answering to the same picker id
+        // would leave the choice to the session's ordering, so the turn
+        // fails closed instead of running on a model or variant nobody
+        // asked for (the rule the muse resolver already follows).
+        var matches: [String] = []
         for option in options {
             let wireValue = option["value"] as? String
             let candidates = [
@@ -601,35 +607,46 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                 option["name"] as? String,
                 wireValue.flatMap(Self.prefixedModelId),
             ].compactMap { $0?.lowercased() }
-            if candidates.contains(wanted) {
-                guard let wireValue, !wireValue.isEmpty else {
-                    throw EngineDriverError.protocolError(
-                        code: "unknown_model",
-                        message: "Cursor advertised the selected model \(requestedModel) without a value"
-                    )
-                }
-                return .wireValue(wireValue)
+            guard candidates.contains(wanted) else { continue }
+            guard let wireValue, !wireValue.isEmpty else {
+                throw EngineDriverError.protocolError(
+                    code: "unknown_model",
+                    message: "Cursor advertised the selected model \(requestedModel) without a value"
+                )
             }
+            matches.append(wireValue)
         }
 
-        let names = options
-            .map { ($0["name"] as? String) ?? ($0["value"] as? String) ?? "?" }
-            .joined(separator: ", ")
-        throw EngineDriverError.protocolError(
-            code: "unknown_model",
-            message: "Cursor does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
-        )
+        guard !matches.isEmpty else {
+            let names = options
+                .map { ($0["name"] as? String) ?? ($0["value"] as? String) ?? "?" }
+                .joined(separator: ", ")
+            throw EngineDriverError.protocolError(
+                code: "unknown_model",
+                message: "Cursor does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
+            )
+        }
+        guard matches.count == 1, let selected = matches.first else {
+            let names = options
+                .map { ($0["name"] as? String) ?? ($0["value"] as? String) ?? "?" }
+                .joined(separator: ", ")
+            throw EngineDriverError.protocolError(
+                code: "unknown_model",
+                message: "Cursor offers \(requestedModel) more than once for this login - available: \(names.isEmpty ? "none" : names)"
+            )
+        }
+        return .wireValue(selected)
     }
 
     /// The model-id segment of a prefixed ACP wire value
     /// (`m:<providerId>:<modelId>:…`), or nil when the value carries no such
-    /// prefix.  Matching reads that segment so a picker id spelled without
-    /// the prefix still finds the advertised option.
+    /// prefix.  Only the documented shape is read:  four or five segments
+    /// under the `m` prefix, which is the shape the shared mcode wire
+    /// decoder accepts.  A value in any other colon-delimited shape
+    /// (`openai:gpt-5:high`, say) carries a tier or a variant in that
+    /// position, not a model id, so it is left alone.
     private static func prefixedModelId(_ wireValue: String) -> String? {
-        let segments = wireValue.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        guard segments.count >= 3 else { return nil }
-        let modelId = segments[2]
-        return modelId.isEmpty ? nil : modelId
+        McodeModelWireValue.parse(wireValue)?.modelId
     }
 
     /// Resolves a Muse picker id against the adapter's advertised `model` config option.
