@@ -125,7 +125,7 @@ public enum MacNativeConversationExport {
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
-                    messages: messages(messagesByThread[mainThread] ?? [])
+                    messages: messages(messagesByThread[bot.threadId] ?? [])
                 ))
                 seen.insert(mainThread)
                 continue
