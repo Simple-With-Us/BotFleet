@@ -30,7 +30,7 @@ public enum MacFileExports {
         /// The bots whose record could not be read, so their conversations
         /// are not in the file.  The export says so rather than losing them
         /// quietly.
-        public var skippedBotCount: Int = 0
+        public var skippedBotNames: [String] = []
         /// The answer indented for reading.  A string's bytes, a number and
         /// the key order are the harness's own.
         public let file: Data
