@@ -234,7 +234,9 @@ final class MacNativePlaybookExportTests: XCTestCase {
     func testTheAwkwardValuesAreWrittenTheWayTheHarnessWritesThem() throws {
         let values = ["yes", "no", "on", "off", "true", "false", "null", "~", "3", "3.5", "007",
             " leading space", "trailing space ", "a: b", "a #b", "-dash", "#hash", "quote'single",
-            "double\"quote", "tab\tinside", "", "multi\nline", "ends with newline\n"]
+            "double\"quote", "tab\tinside", "", "multi\nline", "ends with newline\n",
+            "double\n\nnewline", "a\n\nb", "trailing\nspace \ninside", "line\n space",
+            "0x1A", "1e3", "- dash", "? q"]
         let bots = values.enumerated().map { index, value in
             MacNativePlaybookExport.Bot(
                 id: "b\(index)", name: "Bot \(index)", title: value, description: value,
