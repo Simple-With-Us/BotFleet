@@ -107,12 +107,13 @@ public enum MacNativeConversationExport {
         var seen = Set<String>()
         // New harness bots are inserted at the front of the roster.  The
         // native table has no explicit position, so creation time is the
-        // stable proxy, with id breaking ties deterministically.
-        let orderedBots = bots.sorted {
-            $0.createdAtMilliseconds == $1.createdAtMilliseconds
-                ? $0.id < $1.id
-                : $0.createdAtMilliseconds > $1.createdAtMilliseconds
-        }
+        // stable proxy;  bots made in the same millisecond keep the store's
+        // order, as the roster keeps theirs.
+        let orderedBots = bots.enumerated().sorted { lhs, rhs in
+            lhs.element.createdAtMilliseconds == rhs.element.createdAtMilliseconds
+                ? lhs.offset < rhs.offset
+                : lhs.element.createdAtMilliseconds > rhs.element.createdAtMilliseconds
+        }.map(\.element)
         for bot in orderedBots {
             if bot.tasks.isEmpty {
                 // The harness's own rule for a bot with no tasks: its main
