@@ -25,3 +25,7 @@ public/tv-face/skins/teal/stills/** filter=lfs diff=lfs merge=lfs -text
 public/tv-face/skins/teal/gifs/** filter=lfs diff=lfs merge=lfs -text
 public/tv-face/skins/coral/stills/** filter=lfs diff=lfs merge=lfs -text
 public/tv-face/skins/coral/gifs/** filter=lfs diff=lfs merge=lfs -text
+# The golden playbook file is the harness's own Markdown, byte for byte, and
+# its two trailing spaces are the line breaks the harness writes.  The
+# whitespace check would call them an error, so they are left alone here.
+ios/Tests/CompanionCoreTests/Fixtures/playbook-harness-export.md whitespace=-blank-at-eol
