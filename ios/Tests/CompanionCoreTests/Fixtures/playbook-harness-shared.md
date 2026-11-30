@@ -64,7 +64,7 @@ playbooks:
 
 # Ship Crew
 
-A portable BotFleet setup with 2 bots.
+A portable BotFleet setup with 3 bots.
 
 > **Give this file to your Chief of Staff.** It is the complete team blueprint. Any agent system can run it; BotFleet can also install it directly.
 
