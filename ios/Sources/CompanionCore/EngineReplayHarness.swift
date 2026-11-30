@@ -806,8 +806,14 @@ public enum EngineReplayHarness {
     }
 
     /// A session already on the requested model skips the switch:  the model
-    /// option advertises only a `currentValue` with an empty option list, no
-    /// `set_config_option` runs, and the turn proceeds on it.
+    /// option advertises the requested model as its `currentValue` alongside
+    /// a populated option list, and no `set_config_option` runs.
+    ///
+    /// The option list is populated on purpose:  with an empty list the skip
+    /// would be indistinguishable from a session that advertises nothing to
+    /// check, so a driver that lost the current-value rule would still pass
+    /// this fixture.  Here the switch is the only thing that could send a
+    /// `session/set_config_option`, so the fixture fails if one is sent.
     public static func cursorSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
         let input = TurnInput(
             threadId: "thread-cursor-model-current",
@@ -826,7 +832,7 @@ public enum EngineReplayHarness {
                 .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
                 .onClientRequest(
                     method: "session/new",
-                    replyResultJSON: #"{"sessionId":"cursor-model-current","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[]}]}"#
+                    replyResultJSON: #"{"sessionId":"cursor-model-current","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
                 ),
                 .onClientRequest(
                     method: "session/prompt",
@@ -840,6 +846,45 @@ public enum EngineReplayHarness {
                 .sessionStarted(sessionId: "cursor-model-current"),
                 .textDelta("Answered without a model switch."),
                 .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
+            ]
+        )
+    }
+
+    /// A session that advertises a model option with no options to choose
+    /// from can neither confirm nor deny the request, so it keeps the CLI's
+    /// own model instead of failing the turn.
+    public static func cursorKeepsCliDefaultWithEmptyOptionsFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-cursor-model-empty-options",
+            botId: "bot-cursor",
+            prompt: "Run when the session advertises no options to choose from",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/cursor"
+        )
+        return EngineReplayFixture(
+            id: "cursor-keeps-cli-default-with-empty-options",
+            family: .cursor,
+            title: "Cursor keeps the CLI default when the session advertises no options",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .cursor, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"cursor-model-empty-options","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-model-empty-options","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the CLI default."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":64,"outputTokens":9}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "cursor-model-empty-options"),
+                .textDelta("Answered on the CLI default."),
+                .completed(stopReason: "end_turn", inputTokens: 64, outputTokens: 9)
             ]
         )
     }

@@ -362,6 +362,7 @@ public enum EngineReplayCatalog {
                 EngineReplayHarness.cursorSelectsAdvertisedModelFixture(),
                 EngineReplayHarness.cursorRejectsUnadvertisedModelFixture(),
                 EngineReplayHarness.cursorSkipsAlreadySelectedModelFixture(),
+                EngineReplayHarness.cursorKeepsCliDefaultWithEmptyOptionsFixture(),
                 EngineReplayHarness.cursorSelectsPrefixedModelFixture(),
                 EngineReplayHarness.cursorRejectsUnprefixedColonValueFixture(),
                 EngineReplayHarness.cursorRefusesAmbiguousPrefixedModelFixture(),

@@ -626,7 +626,12 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                 message: "Cursor does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
             )
         }
-        guard matches.count == 1, let selected = matches.first else {
+        // Distinct values decide, not entries:  a session that advertises the
+        // same selectable value twice has left nothing to its ordering, so it
+        // is not ambiguous, while two different values answering to one
+        // picker id still fail closed (the rule the muse resolver follows).
+        let distinct = Set(matches)
+        guard distinct.count == 1, let selected = distinct.first else {
             let names = options
                 .map { ($0["name"] as? String) ?? ($0["value"] as? String) ?? "?" }
                 .joined(separator: ", ")
