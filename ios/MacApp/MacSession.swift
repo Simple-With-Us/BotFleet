@@ -1009,7 +1009,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard let store = nativeStore else { throw MacFileExportError.unreadableAnswer }
         let storedBots = try await store.loadBots()
         let decoder = JSONDecoder()
-        var bots: [(id: String, name: String, threadId: String?, createdAt: Double)] = []
+        var bots: [MacNativeConversationExport.BotRecord] = []
+        var messagesByThread: [String: [MessageRecord]] = [:]
         for record in storedBots {
             // The stored record carries the bot's own JSON, so its main
             // conversation comes from there;  the row's own column is the
