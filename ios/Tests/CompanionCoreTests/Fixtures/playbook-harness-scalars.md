@@ -392,6 +392,68 @@ line
 
 ends with newline
 
+### Bot 23 — double
+
+newline
+
+**Role key:** `bot-23`
+
+double
+
+newline
+
+### Bot 24 — a
+
+b
+
+**Role key:** `bot-24`
+
+a
+
+b
+
+### Bot 25 — trailing
+space 
+inside
+
+**Role key:** `bot-25`
+
+trailing
+space 
+inside
+
+### Bot 26 — line
+ space
+
+**Role key:** `bot-26`
+
+line
+ space
+
+### Bot 27 — 0x1A
+
+**Role key:** `bot-27`
+
+0x1A
+
+### Bot 28 — 1e3
+
+**Role key:** `bot-28`
+
+1e3
+
+### Bot 29 — - dash
+
+**Role key:** `bot-29`
+
+- dash
+
+### Bot 30 — ? q
+
+**Role key:** `bot-30`
+
+? q
+
 ## Chief of Staff
 
 The Chief of Staff role is `bot-0`. This role owns delegation, synthesis, conflict resolution, and the final answer to the user.
