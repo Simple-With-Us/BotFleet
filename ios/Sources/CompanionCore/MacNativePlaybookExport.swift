@@ -229,9 +229,9 @@ public enum MacNativePlaybookExport {
             let assigned = agentPlaybooks[bot.id] ?? []
             return PackageAgent(
                 key: idToKey[bot.id] ?? "",
-                name: bot.name,
-                title: bot.title,
-                description: bot.description,
+                name: bot.name.trimmed,
+                title: bot.title.trimmed,
+                description: bot.description.trimmed,
                 appearance: .map(appearance),
                 playbooks: assigned.isEmpty ? nil : .list(assigned.map { .string($0) }),
                 playbooksText: assigned.isEmpty
