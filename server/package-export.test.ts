@@ -137,6 +137,15 @@ describe("package export", () => {
       triggers: ["ship"],
       instructions: "Ship it.",
     };
+    // The same stored key with other text:  this bot gets its own
+    // definition.
+    const otherPlaybook = {
+      key: "My Playbook",
+      name: "My Playbook",
+      summary: "Check",
+      triggers: ["check"],
+      instructions: "Check it.",
+    };
     const ownPlaybook = {
       key: "Review Notes",
       name: "Review Notes",
