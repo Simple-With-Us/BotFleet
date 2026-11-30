@@ -1000,7 +1000,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard try await save(conversations.file, name: conversations.fileName, type: .json) else { return }
             fleetActionNotice = MacFileExports.savedNotice(
                 conversationCount: conversations.conversationCount,
-                skippedBotCount: conversations.skippedBotCount
+                skippedBotNames: conversations.skippedBotNames
             )
         } catch is CancellationError {
         } catch {
