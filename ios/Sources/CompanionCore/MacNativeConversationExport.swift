@@ -99,8 +99,7 @@ public enum MacNativeConversationExport {
     /// The rooms are not here yet:  the native engine makes no room (BF-2732),
     /// so the count is zero rather than a guess.
     public static func file(
-        bots: [(id: String, name: String, threadId: String?, createdAt: Double)],
-        conversations: [(threadId: String, title: String, createdAt: Double, botId: String?)],
+        bots: [BotRecord],
         messagesByThread: [String: [MessageRecord]],
         exportedAt: Date = Date()
     ) -> [String: Any] {
