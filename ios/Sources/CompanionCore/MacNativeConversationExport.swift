@@ -90,10 +90,14 @@ public enum MacNativeConversationExport {
 
     /// The file the harness would answer with, built from the native store.
     ///
-    /// The conversations are the store's threads, each with the bot that owns
-    /// it;  a bot with no thread of its own still has its main conversation,
-    /// as on the harness.  The rooms are not here yet:  the native engine
-    /// makes no room (BF-2732), so the count is zero rather than a guess.
+    /// The harness creates new bots at the front of its roster, then walks
+    /// each bot's task array in its own order (newest first).  The native
+    /// record carries task order;  bot timestamps stand in for roster order,
+    /// newest first, because the native table has no position column.  Loose
+    /// SQLite thread rows not in a live bot's task list are not conversations
+    /// the harness exports.
+    /// The rooms are not here yet:  the native engine makes no room (BF-2732),
+    /// so the count is zero rather than a guess.
     public static func file(
         bots: [(id: String, name: String, threadId: String?, createdAt: Double)],
         conversations: [(threadId: String, title: String, createdAt: Double, botId: String?)],
