@@ -154,7 +154,7 @@ final class MacNativeConversationExportTests: XCTestCase {
 
     // MARK: - The rules
 
-    func testABotWithNoConversationOfItsOwnStillHasItsMainOne() {
+    func testABotWithNoTasksStillHasItsMainConversation() {
         let answer = MacNativeConversationExport.file(
             bots: [(id: "b", name: "Solo", threadId: "t", createdAt: 5)],
             conversations: [],
