@@ -234,7 +234,135 @@ public enum MacPackageYAML {
         return true
     }
 
-    private static func escape(_ value: String) -> String {
+    private static func isDecimalFloat(_ value: String) -> Bool {
+        var text = Substring(value)
+        if text.hasPrefix("+") || text.hasPrefix("-") { text = text.dropFirst() }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let whole = parts[0]
+        let fraction = parts[1]
+        if whole.isEmpty {
+            return !fraction.isEmpty && fraction.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+        guard whole.allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+        return fraction.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// Whether the value holds a character that plain text cannot carry.
+    private static func hasControlCharacter(_ value: String) -> Bool {
+        value.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x00...0x08, 0x0B...0x1F, 0x7F...0x9F: return true
+            default: return false
+            }
+        }
+    }
+
+    // MARK: - The block literal
+
+    /// The block literal the library writes for a value with line breaks.
+    ///
+    /// The block's own indent is the key's indent plus the library's step.
+    /// The value's trailing white space and its leading white space are
+    /// held back and written around the body, the way the library writes
+    /// them, and a value whose first line starts with a space carries the
+    /// indent indicator so a reader measures the block the same way.
+    static func blockLiteral(_ value: String, indent: Int) -> String? {
+        guard value.contains("\n") else { return nil }
+        // A value that ends with a line break and then spaces cannot be a
+        // block literal:  the spaces would be lost.
+        if endsWithLineBreakThenSpaces(value) { return nil }
+
+        let pad = String(repeating: " ", count: indent)
+        var body = value
+
+        // The trailing white space is held back.
+        var end = ""
+        var endStart = body.count
+        while endStart > 0 {
+            let character = body[body.index(body.startIndex, offsetBy: endStart - 1)]
+            if character == "\n" || character == "\t" || character == " " {
+                endStart -= 1
+            } else {
+                break
+            }
+        }
+        end = String(body.suffix(body.count - endStart))
+
+        // The chomping mark says what happens to the line breaks at the end.
+        var chomp = "-"
+        if let newline = end.firstIndex(of: "\n") {
+            let offset = end.distance(from: end.startIndex, to: newline)
+            if body == end || offset != end.count - 1 {
+                chomp = "+"
+            } else {
+                chomp = ""
+            }
+        }
+        if !end.isEmpty {
+            body = String(body.dropLast(end.count))
+            if end.hasSuffix("\n") { end = String(end.dropLast()) }
+            end = indentAfterLineBreaks(end, indent: indent, onlyWhenFollowed: true)
+        }
+
+        // The leading white space is held back too.
+        var startWithSpace = false
+        var startNewline = -1
+        var scanned = 0
+        var index = body.startIndex
+        while index < body.endIndex {
+            let character = body[index]
+            if character == " " {
+                startWithSpace = true
+            } else if character == "\n" {
+                startNewline = scanned
+            } else {
+                break
+            }
+            index = body.index(after: index)
+            scanned += 1
+        }
+        let startLength = startNewline < scanned ? startNewline + 1 : scanned
+        var start = String(body.prefix(startLength))
+        if !start.isEmpty {
+            body = String(body.dropFirst(startLength))
+            start = indentAfterLineBreaks(start, indent: indent, onlyWhenFollowed: false)
+        }
+
+        let header = (startWithSpace ? "2" : "") + chomp
+        body = indentAfterLineBreaks(body, indent: indent, onlyWhenFollowed: false)
+        return "|" + header + "\n" + pad + start + body + end
+    }
+
+    /// Whether the value ends with a line break and then spaces.
+    private static func endsWithLineBreakThenSpaces(_ value: String) -> Bool {
+        var index = value.endIndex
+        var spaces = 0
+        while index > value.startIndex {
+            let previous = value.index(before: index)
+            let character = value[previous]
+            if character == " " || character == "\t" {
+                spaces += 1
+                index = previous
+                continue
+            }
+            if character == "\n" { return spaces > 0 }
+            return false
+        }
+        return false
+    }
+
+    /// The text with the block's indent written after every line break.
+    ///
+    /// With `onlyWhenFollowed` the indent is written after a run of line
+    /// breaks only when something follows it, which is how the trailing
+    /// white space is written.
+    private static func indentAfterLineBreaks(
+        _ text: String,
+        indent: Int,
+        onlyWhenFollowed: Bool
+    ) -> String {
+        let pad = String(repeating: " ", count: indent)
         var out = ""
         for character in value.unicodeScalars {
             switch character {
