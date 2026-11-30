@@ -120,15 +120,12 @@ export function verifyReleaseAssets(directory, version) {
   // macOS only (Option A, BF-2500): no Windows or Ubuntu desktop artifacts.
   const mac = [
     `BotFleet-${version}-arm64.zip`,
-    `BotFleet-${version}-x64.zip`,
     `BotFleet-${version}-arm64.dmg`,
-    `BotFleet-${version}-x64.dmg`,
   ];
 
   verifyFeed(root, "latest-mac.yml", version, mac, mac);
   const stableDownloads = new Map([
-    ["BotFleet.dmg", mac[2]],
-    ["BotFleet-intel.dmg", mac[3]],
+    ["BotFleet.dmg", mac[1]],
   ]);
   for (const [alias, versioned] of stableDownloads) {
     const aliasPath = join(root, alias);

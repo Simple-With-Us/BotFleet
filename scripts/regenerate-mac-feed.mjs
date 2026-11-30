@@ -1,5 +1,5 @@
 // Rebuild latest-mac.yml after notarization and stapling have changed the
-// bytes.  Generate the feed from the four expected versioned artifacts rather
+// bytes.  Generate the feed from the two expected Apple Silicon artifacts rather
 // than editing electron-builder's intermediate file: repeated multi-arch
 // packaging used to leave duplicate entries in the feed.
 import { createHash } from "node:crypto";
@@ -19,9 +19,7 @@ export function macArtifactNames(version) {
   }
   return [
     `BotFleet-${version}-arm64.zip`,
-    `BotFleet-${version}-x64.zip`,
     `BotFleet-${version}-arm64.dmg`,
-    `BotFleet-${version}-x64.dmg`,
   ];
 }
 

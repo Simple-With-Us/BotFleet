@@ -121,7 +121,7 @@ See the [OpenMausBot repository](https://github.com/milind-soni/OpenMausBot) for
 | | Download | Install |
 |---|---|---|
 | **macOS** (Apple silicon) | [BotFleet.dmg](https://github.com/Simple-With-Us/BotFleet/releases/latest/download/BotFleet.dmg) | Drag it to Applications, open it.  Signed with the BotFleet Developer ID. |
-| **macOS** (Intel) | [BotFleet-intel.dmg](https://github.com/Simple-With-Us/BotFleet/releases/latest/download/BotFleet-intel.dmg) | Same app, built for Intel Macs. |
+| **macOS** (Intel) | [BotFleet-intel.dmg](https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.38/BotFleet-intel.dmg) | Last published Intel build (archived); new releases target Apple Silicon. |
 | **Windows** (x64) | Not published | CI and the release workflow no longer build a Windows installer (BF-2500).  Build from source below. |
 | **Ubuntu 24.04** (x64) | Not published | CI and the release workflow no longer build Ubuntu packages (BF-2500).  See the [Ubuntu Desktop guide](docs/linux-desktop.md) to build one from source. |
 

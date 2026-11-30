@@ -1,7 +1,7 @@
 # Releasing
 
 One workflow builds everything: **Actions → Release → Run workflow**.  It
-builds macOS (arm64 + x64, signed, notarized, stapled) from a single pinned
+builds macOS (arm64, signed, notarized, stapled) from a single pinned
 commit, verifies every artifact the way a user would
 receive it, and preserves one complete artifact set in Actions.  That default
 mode does not create or change a GitHub Release.  Tick **draft** to upload the
@@ -45,8 +45,7 @@ So the prerequisite per release is a commit, not a version bump and not a commit
 
 electron-updater reads a feed file, not the DMG:
 
-- **macOS:** `latest-mac.yml` plus the `BotFleet-<version>-arm64.zip` and
-  `BotFleet-<version>-x64.zip` it lists (and their `.blockmap` files).
+- **macOS:** `latest-mac.yml` plus the `BotFleet-<version>-arm64.zip` it lists (and the matching blockmap).
   The DMGs are for humans; the updater downloads the zips.
   Here `<version>` is the app version, `1.0.<build>`, not the marketing version.
 
@@ -54,7 +53,7 @@ A release whose feed lists only DMGs, as the feed on
 [`v0.1.38`](https://github.com/Simple-With-Us/BotFleet/releases/tag/v0.1.38)
 does, cannot update any installed app: the macOS updater downloads a ZIP and
 that feed names none, so **Check for updates** cannot install from it.  Every
-release cut from `release.yml` carries `latest-mac.yml` and both macOS zips,
+release cut from `release.yml` carries `latest-mac.yml` and the Apple Silicon Mac ZIP,
 and the assemble gate fails the run when any of them is
 missing.  Never hand-edit or carry forward a feed file; it pins sha512 hashes of
 the exact bytes on the release.
@@ -134,7 +133,7 @@ never defaulted), staple, re-zip, regenerate blockmaps and
 `Simple-With-Us/BotFleet` release, publish, and always verify the
 published bytes against the published feed by downloading them back.
 
-A hand-cut build has to be given the version the workflow would have planned, or electron-builder leaves the app, the artifact names and the feed on `package.json`'s version.  Plan the three values with `node scripts/electron-release-version.mjs --repo-root . --sha <commit>`, which reads the App Store Connect inventory unless it is given an exact `--build`.  Export `BOTFLEET_BUILD_VERSION` (the app version) and `BOTFLEET_MARKETING_VERSION` as the workflow does, then pass the workflow's three overrides to each per-architecture script, `package:mac:arm64:release` and `package:mac:x64:release`: `-c.extraMetadata.version=<app version>`, `-c.mac.bundleShortVersion=<marketing version>` and `-c.mac.bundleVersion=<build>`.  Arguments appended to the combined `package:mac:release` script reach only its last command.  Give `scripts/regenerate-mac-feed.mjs` the app version as its second argument, after the feed path, and run `node scripts/verify-packaged-versions.mjs <app> --version <app version> --build <build>` on each application before notarizing, as the workflow's gate does.
+A hand-cut build has to be given the version the workflow would have planned, or electron-builder leaves the app, the artifact names and the feed on `package.json`'s version.  Plan the three values with `node scripts/electron-release-version.mjs --repo-root . --sha <commit>`, which reads the App Store Connect inventory unless it is given an exact `--build`.  Export `BOTFLEET_BUILD_VERSION` (the app version) and `BOTFLEET_MARKETING_VERSION` as the workflow does, then pass the workflow's three overrides to `package:mac:arm64:release`: `-c.extraMetadata.version=<app version>`, `-c.mac.bundleShortVersion=<marketing version>` and `-c.mac.bundleVersion=<build>`.  Give `scripts/regenerate-mac-feed.mjs` the app version as its second argument, after the feed path, and run `node scripts/verify-packaged-versions.mjs <app> --version <app version> --build <build>` on each application before notarizing, as the workflow's gate does.
 
 ## The Native Mac Build (BF-2486, Phase 6)
 

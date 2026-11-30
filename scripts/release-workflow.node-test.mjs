@@ -18,9 +18,7 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "botfleet-release-"));
   const files = [
     `BotFleet-${VERSION}-arm64.zip`,
-    `BotFleet-${VERSION}-x64.zip`,
     `BotFleet-${VERSION}-arm64.dmg`,
-    `BotFleet-${VERSION}-x64.dmg`,
   ];
   for (const file of files) writeFileSync(join(directory, file), `bytes:${file}`);
   for (const file of files) {
@@ -32,8 +30,7 @@ blockmap={"version":"2","files":[{"name":"file","offset":0,"checksums":[base64.b
 Path(str(p)+".blockmap").write_bytes(gzip.compress(json.dumps(blockmap).encode()))
 `, join(directory, file)]);
   }
-  cpSync(join(directory, files[2]), join(directory, "BotFleet.dmg"));
-  cpSync(join(directory, files[3]), join(directory, "BotFleet-intel.dmg"));
+  cpSync(join(directory, files[1]), join(directory, "BotFleet.dmg"));
   writeFileSync(join(directory, "latest-mac.yml"), buildMacFeed(directory, VERSION, "2026-09-12T00:00:00.000Z"));
   return { directory, files };
 }
@@ -42,6 +39,16 @@ test("the assembled release has exact feeds, hashes, blockmaps, packages, and st
   const { directory } = fixture();
   try {
     assert.doesNotThrow(() => verifyReleaseAssets(directory, VERSION));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the Apple Silicon release refuses a stray Intel download", () => {
+  const { directory } = fixture();
+  try {
+    writeFileSync(join(directory, "BotFleet-intel.dmg"), "old architecture");
+    assert.throws(() => verifyReleaseAssets(directory, VERSION), /unexpected .*BotFleet-intel\.dmg/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -69,8 +76,8 @@ test("mac feed regeneration replaces duplicate intermediate entries deterministi
     writeFileSync(feedPath, "version: 0.0.0\nfiles:\n  - url: duplicate.zip\n");
     regenerateMacFeed({ feedPath, version: VERSION, releaseDate: "2026-09-12T00:00:00.000Z" });
     const text = readFileSync(feedPath, "utf8");
-    assert.equal([...text.matchAll(/^\s{2}- url:/gm)].length, 4);
-    assert.equal(new Set([...text.matchAll(/^\s{2}- url:\s+(\S+)/gm)].map((match) => match[1])).size, 4);
+    assert.equal([...text.matchAll(/^\s{2}- url:/gm)].length, 2);
+    assert.equal(new Set([...text.matchAll(/^\s{2}- url:\s+(\S+)/gm)].map((match) => match[1])).size, 2);
     assert.doesNotThrow(() => verifyReleaseAssets(directory, VERSION));
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -179,7 +186,8 @@ test("release workflow defaults to artifacts and requires explicit release mutat
 
   assert.equal(pkg.version, VERSION);
   assert.match(pkg.scripts["package:mac:arm64:release"], /electron-builder --mac --arm64 --publish never/);
-  assert.match(pkg.scripts["package:mac:x64:release"], /electron-builder --mac --x64 --publish never/);
+  assert.equal(pkg.scripts["package:mac:x64:release"], undefined);
+  assert.doesNotMatch(workflow, /arch: x64|BotFleet-intel\.dmg|mac-release-x64/);
   assert.match(workflow, /fail-fast: false/);
   assert.match(workflow, /name: mac-release-\$\{\{ matrix\.arch \}\}/);
   assert.match(workflow, /mac-merge:/);
