@@ -13,7 +13,7 @@
 // field a profile save can carry is either on the list or deliberately not
 // sent.  It cannot check a field's VALUE (the harness decides those, see
 // proxy.test.ts) or a screen's wording.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -69,6 +69,60 @@ describe("the native client against the allowlist", () => {
     const allowed = new Set<string>(COMPANION_PROFILE_PATCH_FIELDS);
     const refused = sendable.filter((key) => !declaredButUnused.has(key) && !allowed.has(key));
     expect(refused).toEqual([]);
+  });
+});
+
+describe("the routes only the Mac window builds", () => {
+  // The Mac window is the computer, so it exports what the phone may not.
+  // Those routes are built in a file the phone does not compile, through a
+  // transport that takes its path as an argument, so `clientRoutes()` above
+  // stays the list of what the phone can reach.  This holds that line.
+  const exports = "MacFileExports.swift";
+
+  /** Whether a Swift source is wrapped, whole, in a macOS-only condition. */
+  const compiledOnMacOnly = (source: string) =>
+    source.startsWith("#if os(macOS)\n") && source.trimEnd().endsWith("#endif");
+
+  /** Every route a Mac-only file builds, read the way `clientRoutes()` does. */
+  const macOnlyRoutes = (file: string) => {
+    const found = new Map<string, { method: string; path: string }>();
+    for (const call of read(file).matchAll(/computerRoute\(\s*"(GET|POST|PATCH|PUT|DELETE)",\s*"((?:[^"\\]|\\.)*)"/g)) {
+      const path = call[2].replace(/\\\([^)]*\)/g, "1");
+      found.set(`${call[1]} ${path}`, { method: call[1], path });
+    }
+    return [...found.values()];
+  };
+
+  it("are written in a file the phone does not compile", () => {
+    expect(compiledOnMacOnly(read(exports))).toBe(true);
+  });
+
+  it("are routes the sidecar refuses the phone", () => {
+    // A guard that matched nothing would pass forever.
+    const routes = macOnlyRoutes(exports);
+    expect(routes).toEqual(expect.arrayContaining([
+      { method: "POST", path: "/api/teams/export" },
+      { method: "GET", path: "/api/transcripts/export" },
+    ]));
+    for (const route of routes) {
+      expect(denyReason({ ...route, authenticated: true }), `${route.method} ${route.path}`).not.toBeNull();
+    }
+  });
+
+  it("reach the harness from no file the phone compiles", () => {
+    // Every caller of the computer-only transport outside the client itself
+    // is in a macOS-only file, in each tree the phone builds.  `Shared` is
+    // compiled into the iOS app and its widget by ios/project.yml.
+    const trees = ["Sources/CompanionCore", "App", "Widgets", "Shared"];
+    const callers = trees.flatMap((tree) =>
+      readdirSync(join(HERE, "..", "..", "ios", tree))
+        // The client declares the transport;  it calls it nowhere.
+        .filter((file) => file.endsWith(".swift") && file !== "Client.swift")
+        .map((file) => ({ file, source: readFileSync(join(HERE, "..", "..", "ios", tree, file), "utf8") }))
+        .filter(({ source }) => source.includes("computerRoute("))
+        .map(({ file, source }) => ({ file, macOnly: compiledOnMacOnly(source) })),
+    );
+    expect(callers).toEqual([{ file: exports, macOnly: true }]);
   });
 });
 

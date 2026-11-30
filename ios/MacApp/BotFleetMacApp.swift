@@ -116,10 +116,11 @@ struct BotFleetMacApp: App {
             NativeUpdatesCommands(service: updater.service)
 
             //  The File menu's New Window never made sense for one window.
-            //  The group is what the window can start:  the action the
-            //  sidebar's add button runs, a new conversation on the selected
-            //  bot, and the folder this app keeps its data in (BF-2729).
-            //  Close Window is the menu's own and stays.
+            //  The group is what the window can start and save:  the action
+            //  the sidebar's add button runs, a new conversation on the
+            //  selected bot, a new room, the two exports, and the folder this
+            //  app keeps its data in (BF-2729).  Close Window is the menu's
+            //  own and stays.
             CommandGroup(replacing: .newItem) {
                 Button("New Bot…") {
                     Task { @MainActor in await session.createBot() }
@@ -131,6 +132,24 @@ struct BotFleetMacApp: App {
                 }
                 .keyboardShortcut("t", modifiers: [.command])
                 .disabled(!session.canCreateThreadOnActiveBot)
+                Button("New Room…") {
+                    session.isPresentingNewRoom = true
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!session.canCreateRoom)
+                .help(session.canCreateRoom
+                    ? "Make a room from the bots on the host in the window."
+                    : "Rooms are made by the BotFleet Server, which is not answering.")
+                Divider()
+                Button("Export Bots…") {
+                    Task { await session.exportBots() }
+                }
+                .disabled(!session.canExportFiles)
+                Button("Export All Conversations…") {
+                    Task { await session.exportAllConversations() }
+                }
+                .disabled(!session.canExportFiles)
+                Divider()
                 Button("Open Data Folder") {
                     session.openDataFolder()
                 }
