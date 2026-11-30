@@ -15342,7 +15342,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           const bot = store.patchBot(id, { hidden: true, chiefOfStaff: false });
           return bot ? [publicBot(bot)] : [];
         });
-        const publicBots = importedBots.map((bot) => publicBot(store.bot(bot.id)!));
+        // Project rooms were sent above. Package rooms need the same live
+      // update so connected clients see the complete import without a reload.
+      if (pkg) for (const created of createdGroups) broadcast({ kind: "group", group: publicGroupState(created) });
+      const publicBots = importedBots.map((bot) => publicBot(store.bot(bot.id)!));
         for (const bot of archivedBots) broadcast({ kind: "bot", bot });
         for (const bot of publicBots) broadcast({ kind: "bot", bot });
 
@@ -16645,8 +16648,16 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // a queue (or holds an update) for a bot that will not run it.  A turn
       // that is already running is left alone.
       if (patch.off === true && existingBot?.off !== true) settleWorkForOffBot(bot.id);
+      // A team undo restores visibility but must not replace a chief that
+      // was elected after import. Check the section and elect without an
+      // await between them; ordinary bot edits keep the original semantics.
+      const preserveSectionChief = body.hidden === false && body.chiefOfStaff === true && section === undefined
+        && url.searchParams.get("preserveSectionChief") === "true";
+      const incumbent = preserveSectionChief && store.bots.some((candidate) =>
+        candidate.id !== bot.id && candidate.chiefOfStaff && sectionKey(candidate.section) === sectionKey(bot.section),
+      );
       const chiefChanges =
-        body.chiefOfStaff === true || chiefMovedSections
+        (body.chiefOfStaff === true || chiefMovedSections) && !incumbent
           ? store.setChiefOfStaff(bot.id)
           : [];
       if (chiefChanges === null) return json(res, 404, { error: "no such bot" });
