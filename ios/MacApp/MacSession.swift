@@ -950,6 +950,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         fleetActionErrorMessage = nil
         do {
             let playbook: MacFileExports.Playbook
+            // The bots whose record could not be read are not in the file,
+            // and the notice says so rather than losing them quietly.
+            var skippedBotCount = 0
             if let client {
                 playbook = try await client.exportPlaybook()
             } else if let nativeStore {
