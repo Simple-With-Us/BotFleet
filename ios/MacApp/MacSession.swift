@@ -1027,8 +1027,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                   let bot = try? decoder.decode(Bot.self, from: data),
                   bot.id == record.id else {
                 // The file would lose this bot's conversations without
-                // saying so, so it is counted and the notice names it.
-                skippedBots += 1
+                // saying so, so the notice names the bot.
+                skippedBots.append(record.name)
                 continue
             }
             let tasks = bot.tasks ?? []
