@@ -586,5 +586,11 @@ extension String {
     var nilIfEmpty: String? {
         isEmpty ? nil : self
     }
+
+    /// The string without its surrounding whitespace, the way the package
+    /// schema reads every text it holds.
+    var trimmed: String {
+        trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 #endif
