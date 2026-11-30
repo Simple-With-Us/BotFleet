@@ -648,6 +648,7 @@ import { scoutProject, suggestTeam } from "./project-scout.ts";
 import { fetchGithubTeam, fetchLibraryTeam, fetchTeamCatalog } from "./team-library.ts";
 import { isBotPackage, packageAgentAsMember, parseBotPackage, renderBotPackageMarkdown } from "./bot-package.ts";
 import { createTeamManifest, importedMemberProfile, parseTeamManifest } from "./team-manifest.ts";
+import { previewTeamDocument } from "./team-preview.ts";
 import { readThreadEvents } from "./thread-events.ts";
 import { listenWebhookIngress, webhookCredential, type WebhookIngress } from "./webhook-ingress.ts";
 import { readLinqWebhook } from "./routes/linq-webhook.ts";
@@ -15150,6 +15151,22 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         console.warn("bot directory lookup failed:", error instanceof Error ? error.message : String(error));
       }
       return json(res, 200, { directory });
+    }
+    if (method === "POST" && path === "/api/teams/preview") {
+      // What the file would make, before it makes anything.  The same parsers
+      // the import route uses, so the preview cannot disagree with the
+      // import:  a file the harness would refuse is refused here with the
+      // same words, and a file it would take is described exactly as it
+      // would be taken.  Nothing is created here, and nothing is read from
+      // disk:  the document is the request's own body.
+      const body = await readBody(req);
+      try {
+        return json(res, 200, previewTeamDocument(body));
+      } catch (error) {
+        return json(res, 400, {
+          error: error instanceof Error ? error.message : "This file does not contain a team.",
+        });
+      }
     }
     if (method === "POST" && path === "/api/teams/import") {
       // Import is additive-only. A manifest is untrusted input (catalog,
