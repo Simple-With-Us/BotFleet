@@ -29,3 +29,4 @@ public/tv-face/skins/coral/gifs/** filter=lfs diff=lfs merge=lfs -text
 # its two trailing spaces are the line breaks the harness writes.  The
 # whitespace check would call them an error, so they are left alone here.
 ios/Tests/CompanionCoreTests/Fixtures/playbook-harness-export.md whitespace=-blank-at-eol
+ios/Tests/CompanionCoreTests/Fixtures/playbook-harness-scalars.md whitespace=-blank-at-eol
