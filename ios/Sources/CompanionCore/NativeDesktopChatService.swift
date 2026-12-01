@@ -184,6 +184,16 @@ public actor NativeDesktopChatService {
             throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
         }
 
+        // A room's thread belongs to the room, not to one bot, and the
+        // execution context only answers on a thread it owns.  The member
+        // check above already says the bot may answer here, so the turn
+        // runs on that member's engine in the room's own conversation.
+        let turnThread = roomId == nil
+            ? thread
+            : ThreadRecord(
+                id: thread.id, title: thread.title, botId: botId,
+                createdAt: thread.createdAt, updatedAt: thread.updatedAt
+            )
         let input: TurnInput
         switch try await executionContext.resolveDesktopTurn(botId: botId, thread: thread, prompt: prompt) {
         case .held(let reason):
