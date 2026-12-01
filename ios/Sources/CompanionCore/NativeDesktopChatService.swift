@@ -169,7 +169,18 @@ public actor NativeDesktopChatService {
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
             throw NativeDesktopChatError.botNotRegistered(botId: botId)
         }
-        guard let thread = try await database.loadThread(id: threadId), thread.botId == botId else {
+        guard let thread = try await database.loadThread(id: threadId) else {
+            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        }
+        if let roomId {
+            // A room's thread belongs to the room, and only a member of
+            // that room may answer in it.
+            guard let room = try await loadRoom(id: roomId),
+                  room.threadId == threadId,
+                  room.memberIds.contains(botId) else {
+                throw NativeDesktopChatError.roomNotOwned(roomId: roomId)
+            }
+        } else if thread.botId != botId {
             throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
         }
 
