@@ -334,6 +334,11 @@ struct NativeDesktopChatTests {
         // The bots' own conversations are untouched by the room's turn.
         let botThread = try await source.recentTranscript(threadId: "thread-a")
         #expect(botThread.messages.isEmpty)
+        // And the room's conversation is not the responder's, so it does
+        // not turn up in that bot's conversation list.
+        let bots = try await source.snapshot().fleet.bots
+        let responder = try #require(bots.first { $0.id == "bot-a" })
+        #expect(responder.tasks?.contains { $0.threadId == room.threadId } != true)
 
         // A bot that is not a member cannot answer in the room, even
         // though it has an engine on this Mac.
