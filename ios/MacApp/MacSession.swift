@@ -1848,8 +1848,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// window as they come.  Returns once the turn has started; the reply
     /// keeps streaming after that, like a harness reply does.
     private func sendNative(_ text: String, chat: NativeDesktopChat, target: ComposerTarget) async -> Bool {
-        guard composerTarget == target, canSubmitMessage, !Task.isCancelled,
-              case .bot(let botId) = target.destination else { return false }
+        guard composerTarget == target, canSubmitMessage, !Task.isCancelled else { return false }
+        let botId: String
+        switch target.destination {
+        case .bot(let id):
+            botId = id
+        case .room(let roomId):
+            // A room's turn runs on one of its members, the one the room
+            // names, and in the room's own conversation.
+            guard let room = state.rooms.first(where: { $0.id == roomId }),
+                  let responder = room.defaultResponder.botId,
+                  room.memberIds.contains(responder) else { return false }
+            botId = responder
+        }
         let threadId = target.threadId
         let generation = target.generation
         isSending = true
