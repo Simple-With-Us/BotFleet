@@ -83,7 +83,7 @@ public actor NativeRuntimeServices {
         let registry = NativeEventWaitRegistry(
             probe: probe,
             queue: queue,
-            persistence: DatabaseNativeEventWaitPersistence(database: database),
+            persistence: DatabaseNativeEventWaitPersistence(database: database, requiringRegisteredBots: true),
             limits: waitLimits
         )
         self.waitRegistry = registry

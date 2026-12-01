@@ -146,6 +146,30 @@ final class MacNativeConversationExportTests: XCTestCase {
         XCTAssertEqual(messages.map { $0["onActivePath"] as? Bool }, [true, false, true])
     }
 
+    func testPreviouslyImportedActivityUsesItsTypedFieldsAndParentInExport() throws {
+        let root = MessageRecord(
+            id: "root", threadId: "t", role: "user", content: "Check the fixture?", createdAt: 1_700_000_001
+        )
+        let activity = MessageRecord(
+            id: "tool", threadId: "t", role: "bot", kind: "activity",
+            content: #"{"id":"tool","at":1700000002000,"role":"bot","kind":"activity","parentId":"root","tool":{"name":"read_file","detail":"Read fixture.txt","turnId":"fixture-turn"},"futureField":{"key":"value"}}"#,
+            createdAt: 1_700_000_002, activeLeafId: "tool"
+        )
+        let alternative = MessageRecord(
+            id: "branch", threadId: "t", role: "bot", content: "Alternate reply", createdAt: 1_700_000_003,
+            metadataJSON: #"{"parentId":"root"}"#
+        )
+        let exported = MacNativeConversationExport.messages([root, activity, alternative])
+        XCTAssertEqual(exported.map(\.text), ["Check the fixture?", "", "Alternate reply"])
+        XCTAssertEqual(exported.map(\.onActivePath), [true, true, false])
+        let event = try XCTUnwrap(exported.first { $0.id == "tool" })
+        XCTAssertEqual(event.kind, "activity")
+        XCTAssertEqual(event.role, "bot")
+        XCTAssertEqual(event.json["parentId"] as? String, "root")
+        XCTAssertEqual((event.json["tool"] as? [String: Any])?["turnId"] as? String, "fixture-turn")
+        XCTAssertEqual((event.json["futureField"] as? [String: Any])?["key"] as? String, "value")
+    }
+
     func testTwoMessagesWrittenInTheSameMillisecondAreBothKept() async throws {
         let database = try await store()
         let messages = try await database.loadAllMessages(forThread: "thread-2")

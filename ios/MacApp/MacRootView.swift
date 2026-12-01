@@ -35,6 +35,26 @@ public struct MacRootView: View {
         .sheet(isPresented: $session.isPresentingNewRoom) {
             MacNewRoomSheet()
         }
+        .sheet(item: $session.botEditor) { target in
+            MacBotEditorSheet(target: target)
+        }
+        .alert(
+            session.botToDelete.map { "Delete \($0.bot.name)?" } ?? "Delete Bot?",
+            isPresented: Binding(
+                get: { session.botToDelete != nil },
+                set: { if !$0 { session.botToDelete = nil } }
+            ),
+            presenting: session.botToDelete
+        ) { target in
+            Button("Delete Bot", role: .destructive) {
+                Task { await session.deleteBot(target) }
+            }
+            .help("Permanently remove this bot and its conversations")
+            Button("Cancel", role: .cancel) {}
+                .help("Close without deleting the bot")
+        } message: { _ in
+            Text("This permanently deletes the bot and its conversations and stops its scheduled work.")
+        }
         .onAppear {
             #if os(macOS)
             session.registerSettingsSceneOpener { openSettings() }
@@ -48,14 +68,16 @@ public struct MacRootView: View {
         }
         .toolbar {
             ToolbarItem(placement: .automatic) {
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                Button(
+                    session.showCuaViewer ? "Hide Desktop Viewer" : "Show Desktop Viewer",
+                    systemImage: session.showCuaViewer ? "display.fill" : "display"
+                ) {
+                    withAnimation(.smooth) {
                         session.showCuaViewer.toggle()
                     }
-                }) {
-                    Image(systemName: session.showCuaViewer ? "display.fill" : "display")
                 }
-                .help("Toggle the Computer Use live viewer")
+                .labelStyle(.iconOnly)
+                .help(session.showCuaViewer ? "Close the Computer Use viewer" : "View the bot’s desktop activity")
             }
             ToolbarItem(placement: .automatic) {
                 MacStatusPillView(
@@ -64,10 +86,9 @@ public struct MacRootView: View {
                 )
             }
             ToolbarItem(placement: .primaryAction) {
-                Button(action: { session.connect() }) {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .help("Reconnect to local harness")
+                Button("Reconnect", systemImage: "arrow.clockwise", action: session.reconnect)
+                    .labelStyle(.iconOnly)
+                    .help("Refresh the connection to the fleet shown in this window")
             }
         }
     }
@@ -148,6 +169,11 @@ struct MacSidebarView: View {
                                 mascotExpression: mascotExpression
                             )
                             .tag(SidebarSelection.bot(bot.id))
+                            .contextMenu {
+                                if session.canManageBots {
+                                    MacBotMenuActions(bot: bot)
+                                }
+                            }
                         }
                     }
                 }
@@ -176,7 +202,7 @@ struct MacSidebarView: View {
 
             Divider()
 
-            HStack {
+            HStack(spacing: 8) {
                 Button(action: {
                     #if os(macOS)
                     session.registerSettingsSceneOpener { openSettings() }
@@ -187,8 +213,7 @@ struct MacSidebarView: View {
                     session.presentSettingsScene()
                 }) {
                     Label("Settings", systemImage: "gearshape")
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 5)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -206,18 +231,15 @@ struct MacSidebarView: View {
                         .clipShape(Capsule())
                 }
 
-                Button(action: {
-                    Task { @MainActor in await session.createBot() }
-                }) {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.plain)
-                .disabled(session.isCreatingBot || !session.status.isConnected)
-                .help(session.status.isConnected ? "Add a bot" : "Add a bot (connect first)")
-                .accessibilityLabel(session.isCreatingBot ? "Adding a bot" : "Add a bot")
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                Button("New Bot…", systemImage: "plus", action: session.presentNewBot)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(!session.canManageBots || session.isCreatingBot)
+                    .help(session.status.isConnected ? "Open the form to name a new bot" : "Connect to a fleet to create a bot")
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
             .background(
                 session.capabilities.supportsLiquidGlassSidebar
                     ? Color.clear
@@ -243,6 +265,23 @@ struct MacSidebarView: View {
             }
         }
         .task { await session.refreshModelWindows() }
+    }
+}
+
+struct MacBotMenuActions: View {
+    @EnvironmentObject private var session: MacSession
+    let bot: Bot
+
+    var body: some View {
+        Button("Bot Settings…", systemImage: "gearshape") {
+            session.presentBotSettings(bot)
+        }
+        .help("Edit this bot’s profile and notifications")
+        Divider()
+        Button(role: .destructive, action: { session.confirmDeleteBot(bot) }) {
+            Label("Delete Bot…", systemImage: "trash")
+        }
+        .help("Review the permanent deletion of this bot")
     }
 }
 
@@ -358,7 +397,22 @@ struct MacThreadListView: View {
                     }
                     Spacer()
                 }
-                .padding(12)
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, session.activeBot == nil ? 12 : 7)
+
+                if let bot = session.activeBot {
+                    Menu("Bot Actions", systemImage: "ellipsis.circle") {
+                        MacBotMenuActions(bot: bot)
+                    }
+                    .controlSize(.small)
+                    .disabled(!session.canManageBots)
+                    .help("Open settings or delete \(bot.name)")
+                    .accessibilityLabel("Bot Actions for \(bot.name)")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                }
 
                 Divider()
 
@@ -369,7 +423,7 @@ struct MacThreadListView: View {
                                 HStack {
                                     Label("Main Thread", systemImage: "bubble.left.and.bubble.right.fill")
                                     Spacer()
-                                    if session.selectedThreadId == session.activeMainThreadId {
+                                    if session.activeThreadId == session.activeMainThreadId {
                                         Image(systemName: "checkmark")
                                             .font(.caption)
                                             .foregroundColor(.accentColor)
@@ -378,6 +432,7 @@ struct MacThreadListView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Main Thread")
+                            .help("Open the primary conversation")
                         } else {
                             HStack {
                                 Label("Main Thread", systemImage: "bubble.left.and.bubble.right.fill")
@@ -407,6 +462,7 @@ struct MacThreadListView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(MacThreadList.title(task))
+                            .help("Open \(MacThreadList.title(task))")
                         }
                     }
 
@@ -495,8 +551,10 @@ struct MacViewingThreadBanner: View {
             Spacer(minLength: 0)
             if session.viewedThreadPageIsMissing {
                 Button("Try Again") { session.viewThread(task) }
+                    .help("Reload this conversation")
             }
             Button("Back to Active Conversation") { session.showActiveThread() }
+                .help("Return to the bot’s active conversation")
             if !session.isViewingNativeThread {
                 Button("Switch to This Conversation") {
                     guard let target = session.composerTarget else { return }
@@ -518,58 +576,19 @@ struct MacDetailChatView: View {
     @EnvironmentObject private var session: MacSession
     @Binding var inputText: String
 
+    private var conversationTitle: String {
+        if let room = session.activeRoom { return room.name }
+        if let task = session.viewedThread { return MacThreadList.title(task) }
+        return "Main Thread"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            if session.activeThreadId != nil {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 16) {
-                            ForEach(Array(session.activeMessages.enumerated()), id: \.element.id) { index, message in
-                                MacMessageBubbleView(
-                                    message: message,
-                                    renderedBlocks: session.transcriptEngine.renderedBlocks(for: message),
-                                    compactSettled: MacContextFill.compactSettled(message, in: session.activeMessages, at: index),
-                                    onQuoteInReply: { text in
-                                        inputText = MacTranscriptContextMenuBuilder.applyQuoteInReply(
-                                            text,
-                                            to: inputText
-                                        )
-                                    }
-                                )
-                                .id(message.id)
-                            }
-                            if let bot = session.activeBot, session.activeRoom == nil, !session.isViewingOtherThread {
-                                MacContextNoteBanner(bot: bot, threadId: bot.threadId)
-                            }
-
-                            if let reasoning = session.activeReasoningText, !reasoning.isEmpty {
-                                MacReasoningChamberView(reasoning: reasoning)
-                            }
-
-                            if let streaming = session.activeStreamingText, !streaming.isEmpty {
-                                MacStreamingBubbleView(
-                                    botName: session.activeTitle,
-                                    renderedBlocks: session.transcriptEngine.updateStreamingText(
-                                        streaming,
-                                        messageId: "streaming:\(session.activeThreadId ?? "default")"
-                                    )
-                                )
-                                .id("streaming-anchor")
-                            }
-                        }
-                        .padding(16)
-                    }
-                    .onChange(of: session.activeMessages.count) { _, _ in
-                        if let last = session.activeMessages.last {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(last.id, anchor: .bottom)
-                            }
-                        }
-                    }
-                    .onChange(of: session.activeStreamingText) { _, _ in
-                        proxy.scrollTo("streaming-anchor", anchor: .bottom)
-                    }
-                }
+            if let threadId = session.activeThreadId {
+                conversationHeader
+                Divider()
+                transcript(threadId: threadId)
+                    .id(threadId)
 
                 Divider()
 
@@ -595,6 +614,7 @@ struct MacDetailChatView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .font(.caption)
+                                    .help("Remove this message from the send queue")
                                 }
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 4)
@@ -603,7 +623,9 @@ struct MacDetailChatView: View {
                             }
                         }
                     }
-                    if session.isViewingNativeThread || session.viewedThreadSendRoute != nil {
+                    if session.isViewingNativeThread
+                        || session.viewedThreadSendRoute == .perContext
+                        || session.viewedThreadSendRoute == .switchThenSend {
                         MacComposerBar(inputText: $inputText)
                     }
                 } else {
@@ -611,39 +633,190 @@ struct MacDetailChatView: View {
                         MacContextMeterStrip(bot: bot, threadId: bot.threadId)
                     }
 
-                    // Composer Bar with Native Voice Dictation
                     MacComposerBar(inputText: $inputText)
                 }
             } else {
-                VStack(spacing: 12) {
-                    Spacer()
-                    Image(systemName: "message")
-                        .font(.system(size: 40))
-                        .foregroundColor(.secondary)
-                    Text("No Conversation Selected")
-                        .font(.title2)
-                        .foregroundColor(.secondary)
-                    Text("Choose a bot or room from the sidebar to view transcripts and start a conversation.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 360)
-                    Spacer()
-                }
+                ContentUnavailableView(
+                    "No Conversation Selected",
+                    systemImage: "bubble.left.and.bubble.right",
+                    description: Text("Choose a bot or room in the sidebar.")
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+
+    private var conversationHeader: some View {
+        HStack(spacing: 10) {
+            Image(systemName: session.activeRoom == nil ? "bubble.left" : "person.2")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(conversationTitle)
+                    .font(.title3.weight(.semibold))
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                if let bot = session.activeBot {
+                    Text(bot.name)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .frame(maxWidth: 760, alignment: .leading)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private func transcript(threadId: String) -> some View {
+        let messages = session.activeMessages
+        let reasoning = session.activeReasoningText
+        let streaming = session.activeStreamingText
+        let canStartConversation = session.canSubmitMessage && session.viewedThreadSendRoute != .readOnly
+            && (!session.isViewingOtherThread || session.isViewingNativeThread || session.viewedThreadSendRoute != nil)
+        if messages.isEmpty, reasoning?.isEmpty != false, streaming?.isEmpty != false {
+            Group {
+                if session.state.loadingThread[threadId] == true {
+                    ProgressView("Loading Conversation…")
+                } else if session.viewedThreadPageIsMissing {
+                    ContentUnavailableView("Conversation Unavailable", systemImage: "exclamationmark.bubble")
+                } else {
+                    ContentUnavailableView {
+                        Label("No Messages Yet", systemImage: "bubble.left")
+                    } description: {
+                        if canStartConversation { Text("Send a message to start the conversation.") }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            let items = groupActivityRuns(messages)
+            let messageIndices = Dictionary(
+                messages.enumerated().map { ($1.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 14) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            VStack(spacing: 12) {
+                                if transcriptRowStartsAStretch(at: index, in: items) {
+                                    Text(item.date, format: .dateTime.month(.abbreviated).day().hour().minute())
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.vertical, 4)
+                                }
+                                transcriptRow(item, messages: messages, messageIndices: messageIndices)
+                            }
+                            .id(item.id)
+                        }
+                        if let bot = session.activeBot, session.activeRoom == nil, !session.isViewingOtherThread {
+                            MacContextNoteBanner(bot: bot, threadId: bot.threadId)
+                        }
+                        if let reasoning, !reasoning.isEmpty {
+                            MacReasoningChamberView(reasoning: reasoning)
+                                .id("reasoning-anchor")
+                        }
+                        if let streaming, !streaming.isEmpty {
+                            MacStreamingBubbleView(
+                                botName: session.activeTitle,
+                                renderedBlocks: session.transcriptEngine.updateStreamingText(
+                                    streaming,
+                                    messageId: "streaming:\(threadId)"
+                                )
+                            )
+                            .id("streaming-anchor")
+                        }
+                    }
+                    .frame(maxWidth: 760)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: .infinity)
+                }
+                .modifier(MacTranscriptScrollAnchors())
+                .onChange(of: messages.last?.id) { _, last in
+                    if let last, let rowId = transcriptRowId(containing: last, in: items) {
+                        withAnimation(.smooth) {
+                            proxy.scrollTo(rowId, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: streaming) { _, text in
+                    if text?.isEmpty == false {
+                        proxy.scrollTo("streaming-anchor", anchor: .bottom)
+                    }
+                }
+                .onChange(of: reasoning?.isEmpty == false) { _, hasReasoning in
+                    if hasReasoning, streaming?.isEmpty != false {
+                        proxy.scrollTo("reasoning-anchor", anchor: .bottom)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptRow(
+        _ item: TranscriptItem,
+        messages: [Message],
+        messageIndices: [String: Int]
+    ) -> some View {
+        switch item {
+        case .run(_, let messages):
+            MacTranscriptActivityRunView(messages: messages)
+        case .message(let message) where message.kind == .activity:
+            MacTranscriptActivityView(message: message)
+        case .message(let message):
+            MacMessageBubbleView(
+                message: message,
+                senderName: message.from?.name ?? session.activeBot?.name ?? "Bot",
+                renderedBlocks: session.transcriptEngine.renderedBlocks(for: message),
+                compactSettled: messageIndices[message.id].map {
+                    MacContextFill.compactSettled(message, in: messages, at: $0)
+                } ?? false,
+                onQuoteInReply: { text in
+                    inputText = MacTranscriptContextMenuBuilder.applyQuoteInReply(text, to: inputText)
+                }
+            )
+        }
+    }
+}
+
+private struct MacTranscriptScrollAnchors: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            content.defaultScrollAnchor(.bottom)
         }
     }
 }
 
 struct MacMessageBubbleView: View {
     let message: Message
+    let senderName: String
     let renderedBlocks: [MacRenderedMarkdownBlock]
     var compactSettled = false
     var onQuoteInReply: ((String) -> Void)?
 
-    var isUser: Bool {
+    private var isUser: Bool {
         message.role == .user
+    }
+
+    private var author: String {
+        switch message.role {
+        case .bot: senderName
+        case .user: "You"
+        case .system: "System"
+        }
     }
 
     var body: some View {
@@ -659,26 +832,37 @@ struct MacMessageBubbleView: View {
     }
 
     private var bubble: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 9) {
             if isUser {
-                Spacer(minLength: 48)
+                Spacer(minLength: 36)
             } else {
-                Image(systemName: "cpu")
-                    .frame(width: 28, height: 28)
-                    .background(Color.accentColor.opacity(0.12))
-                    .clipShape(Circle())
+                Image(systemName: message.role == .system ? "gearshape" : "cpu")
+                    .font(.caption.weight(.medium))
+                    .frame(width: 26, height: 26)
+                    .foregroundStyle(.secondary)
+                    .background(Color.secondary.opacity(0.10), in: Circle())
+                    .accessibilityHidden(true)
             }
 
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-                Text(message.role.rawValue.capitalized)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {
+                HStack(spacing: 7) {
+                    Text(author)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.primary)
+                    Text(message.date, format: .dateTime.hour().minute())
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                .accessibilityElement(children: .combine)
 
-                MarkdownText(renderedBlocks: renderedBlocks)
+                messageContent
                     .textSelection(.enabled)
-                    .padding(12)
-                    .background(isUser ? Color.accentColor.opacity(0.15) : Color(NSColor.controlBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .background(
+                        isUser ? Color.accentColor.opacity(0.13) : Color(nsColor: .controlBackgroundColor),
+                        in: RoundedRectangle(cornerRadius: 12)
+                    )
                     .contextMenu {
                         let raw = message.text ?? ""
                         let codeBlocks: [(code: String, language: String?)] = renderedBlocks.compactMap { block in
@@ -707,27 +891,49 @@ struct MacMessageBubbleView: View {
                                 Button("Copy") {
                                     copyToPasteboard(text)
                                 }
+                                .help("Copy the message text")
                             case .copyCodeBlock(let code, _):
                                 Button("Copy Code Block") {
                                     copyToPasteboard(code)
                                 }
+                                .help("Copy the code in this message")
                             case .quoteInReply(_):
                                 Button("Quote in Reply") {
                                     onQuoteInReply?(raw)
                                 }
+                                .help("Add the message as a quote in your draft")
                             }
                         }
                     }
             }
 
-            if isUser {
-                Image(systemName: "person.crop.circle.fill")
-                    .resizable()
-                    .frame(width: 28, height: 28)
-                    .foregroundColor(.secondary)
-            } else {
-                Spacer(minLength: 48)
+            if !isUser { Spacer(minLength: 36) }
+        }
+    }
+
+    @ViewBuilder
+    private var messageContent: some View {
+        if let card = message.card {
+            VStack(alignment: .leading, spacing: 5) {
+                if !renderedBlocks.isEmpty { MarkdownText(renderedBlocks: renderedBlocks) }
+                Text(card.title).fontWeight(.semibold)
+                if !card.subtitle.isEmpty { Text(card.subtitle).foregroundStyle(.secondary) }
+                if let answer = card.answered {
+                    Label(answer, systemImage: "checkmark")
+                        .font(.callout)
+                } else if card.dismissed == true {
+                    Text("Dismissed").font(.callout).foregroundStyle(.secondary)
+                } else if !card.options.isEmpty {
+                    Text(card.options.joined(separator: " · "))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
+        } else if message.kind == .screen, renderedBlocks.isEmpty {
+            Label("Screenshot Captured", systemImage: "photo")
+                .foregroundStyle(.secondary)
+        } else {
+            MarkdownText(renderedBlocks: renderedBlocks)
         }
     }
 
@@ -744,29 +950,31 @@ struct MacStreamingBubbleView: View {
     let renderedBlocks: [MacRenderedMarkdownBlock]
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 9) {
             Image(systemName: "cpu")
-                .frame(width: 28, height: 28)
-                .background(Color.accentColor.opacity(0.12))
-                .clipShape(Circle())
+                .font(.caption.weight(.medium))
+                .frame(width: 26, height: 26)
+                .foregroundStyle(.secondary)
+                .background(Color.secondary.opacity(0.10), in: Circle())
+                .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Text(botName)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        .font(.caption.weight(.semibold))
                     ProgressView()
-                        .scaleEffect(0.6)
+                        .controlSize(.mini)
+                        .accessibilityLabel("Reply In Progress")
                 }
 
                 MarkdownText(renderedBlocks: renderedBlocks)
                     .textSelection(.enabled)
-                    .padding(12)
-                    .background(Color(NSColor.controlBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
             }
 
-            Spacer(minLength: 48)
+            Spacer(minLength: 36)
         }
     }
 }
@@ -792,6 +1000,7 @@ struct MacReasoningChamberView: View {
                     .foregroundColor(.secondary)
             }
         }
+        .help(isExpanded ? "Hide the turn’s reasoning" : "Show the turn’s reasoning")
         .padding(10)
         .background(Color.purple.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -802,6 +1011,16 @@ struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
     @Binding var inputText: String
     @FocusState private var isComposerFocused: Bool
+
+    private var canSend: Bool {
+        session.canSubmitMessage && !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var sendHelp: String {
+        if !session.status.isConnected { return "Reconnect to send messages" }
+        if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
+        return "Send message (⌘Return)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -823,6 +1042,7 @@ struct MacComposerBar: View {
                         .foregroundColor(.orange)
                 }
                 .buttonStyle(.plain)
+                .help("Resume voice dictation")
                 .padding(.horizontal, 12)
             } else if case .failed(let failure) = session.voiceState {
                 HStack(spacing: 8) {
@@ -834,26 +1054,14 @@ struct MacComposerBar: View {
                             session.openSettingsForVoiceFailure(failure)
                         }
                         .font(.caption.bold())
+                        .help("Open settings for voice dictation")
                     }
                 }
                 .padding(.horizontal, 12)
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
-                TextEditor(text: $inputText)
-                    .font(.body)
-                    .frame(minHeight: 38, maxHeight: 120)
-                    .padding(6)
-                    .background(Color(NSColor.textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
-                    )
-                    .focused($isComposerFocused)
-                    .onChange(of: session.composerFocusToken) { _, _ in
-                        isComposerFocused = true
-                    }
+            HStack(alignment: .bottom, spacing: 9) {
+                composerInput
 
                 Button(action: {
                     inputText = session.toggleComposerDictation(currentDraft: inputText)
@@ -896,18 +1104,62 @@ struct MacComposerBar: View {
                         Image(systemName: "arrow.up.circle.fill")
                             .resizable()
                             .frame(width: 28, height: 28)
-                            .foregroundColor(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : .accentColor)
+                            .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
                     }
                     .buttonStyle(.plain)
-                    .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !session.canSubmitMessage)
+                    .disabled(!canSend)
                     .keyboardShortcut(.return, modifiers: [.command])
                     .accessibilityLabel("Send Message")
-                    .help("Send turn (⌘Return)")
+                    .help(sendHelp)
                 }
             }
             .padding(12)
         }
+        .frame(maxWidth: 804)
+        .frame(maxWidth: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
+    }
+
+    private var composerInput: some View {
+        // A hidden copy measures wrapped lines.  The final marker preserves
+        // the blank line after Return while the editor remains scrollable.
+        Text(verbatim: inputText + "\u{200B}")
+            .font(.body)
+            .lineLimit(5)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: 38, alignment: .topLeading)
+            .padding(.horizontal, 5)
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $inputText)
+                        .font(.body)
+                        .scrollContentBackground(.hidden)
+                        .accessibilityLabel("Message")
+                        .focused($isComposerFocused)
+                        .onChange(of: session.composerFocusToken) { _, _ in
+                            isComposerFocused = true
+                        }
+                    if inputText.isEmpty {
+                        Text("Message \(session.activeTitle)…")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .padding(.leading, 5)
+                            .padding(.top, 1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+            .padding(6)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(isComposerFocused ? Color.accentColor : Color.secondary.opacity(0.25))
+                    .allowsHitTesting(false)
+            }
     }
 
     private var microphoneSymbolName: String {
@@ -1009,6 +1261,7 @@ struct MacCuaInspectorView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .help("Show live activity from the bot’s desktop")
                             .padding(.top, 4)
                         }
                     }

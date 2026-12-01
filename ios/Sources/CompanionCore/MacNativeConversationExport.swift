@@ -175,15 +175,16 @@ public enum MacNativeConversationExport {
         let ordered = records.sorted { $0.createdAt < $1.createdAt }
         let active = activePath(ordered)
         return ordered.map { record in
-            Message(
+            let payload = StoredTranscriptMessage(record)
+            return Message(
                 id: record.id,
                 at: record.createdAt * 1000,
                 role: record.role,
                 kind: record.kind,
-                text: record.content,
+                text: payload.text ?? "",
                 onActivePath: active.contains(record.id),
                 model: record.model,
-                extra: extraJSON(record)
+                extra: payload.metadata
             )
         }
     }
@@ -205,22 +206,8 @@ public enum MacNativeConversationExport {
 
     /// The parent of a message, from the part of its JSON the store keeps.
     static func parentId(of record: MessageRecord) -> String? {
-        guard let metadata = record.metadataJSON,
-              let object = try? JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? [String: Any],
-              let parent = object["parentId"] as? String, !parent.isEmpty else { return nil }
+        guard let parent = StoredTranscriptMessage(record).metadata["parentId"] as? String, !parent.isEmpty else { return nil }
         return parent
-    }
-
-    /// The part of a message's JSON that the store keeps beside its columns.
-    static func extraJSON(_ record: MessageRecord) -> [String: Any] {
-        guard let metadata = record.metadataJSON,
-              let object = try? JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? [String: Any] else { return [:] }
-        var extra = object
-        // The columns own these, and the file takes them from the columns.
-        for key in ["id", "at", "role", "kind", "text", "model"] {
-            extra.removeValue(forKey: key)
-        }
-        return extra
     }
 
     /// The stamp the harness writes, to the millisecond.

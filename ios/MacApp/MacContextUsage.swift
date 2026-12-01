@@ -1,6 +1,9 @@
 import SwiftUI
 import CompanionCore
 
+private let compactSessionHelp = "Reduce the context this conversation uses for future replies."
+private let compactSessionPendingHelp = "Waiting for the engine to finish compacting."
+
 /// How full the open conversation is, and compact when this engine allows it.
 struct MacContextMeterStrip: View {
     @EnvironmentObject private var session: MacSession
@@ -104,6 +107,7 @@ struct MacContextMeterStrip: View {
             }
             .controlSize(.small)
             .disabled(pending)
+            .help(pending ? compactSessionPendingHelp : compactSessionHelp)
         case let .disabled(reason):
             // The engine refuses the compact command for now, so the button
             // stays disabled and carries the reason for VoiceOver.
@@ -153,7 +157,7 @@ struct MacContextNoteBanner: View {
                         .multilineTextAlignment(.center)
                     Button(ContextMeterMath.compactLabel) { run(commandId) }
                         .disabled(pending || disabledReason != nil)
-                        .help(disabledReason ?? "")
+                        .help(pending ? compactSessionPendingHelp : (disabledReason ?? compactSessionHelp))
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)

@@ -92,10 +92,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
     @Published public var selectedThreadId: String?
     @Published public var isSending: Bool = false
-    /// True while the sidebar's add-a-bot action is waiting on the harness.
-    /// The button stays disabled for exactly this interval, so a slow create
-    /// cannot be double-submitted.
-    @Published public private(set) var isCreatingBot: Bool = false
+    @Published public private(set) var isCreatingBot = false
+    @Published private var isDeletingBot = false
+    @Published var botEditor: MacBotEditorTarget?
+    @Published var botToDelete: MacBotDeletionTarget?
     /// The last fleet-action failure in the owner's words, shown in the
     /// sidebar.  Nil after any successful fleet action.
     @Published public var fleetActionErrorMessage: String? {
@@ -1648,6 +1648,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         connectionGeneration = UUID()
         isSending = false
         isCreatingThread = false
+        isCreatingBot = false
+        isDeletingBot = false
+        botToDelete = nil
         streamTask?.cancel()
         streamTask = nil
         client = nil
@@ -1822,7 +1825,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public var canSubmitMessage: Bool {
-        !isSending && activeNativeTurnThreadId == nil
+        status.isConnected && !isSending && activeNativeTurnThreadId == nil
     }
 
     public var hasActiveTurnOnScreen: Bool {
@@ -2196,39 +2199,109 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// Creates a bot through the native chat service when running without a
-    /// Node harness, or through the connected harness client otherwise.
-    /// A failure is reported in `fleetActionErrorMessage` instead of failing
-    /// silently behind a button that looks live.
-    public func createBot() async {
-        guard !isCreatingBot else { return }
-        guard nativeChat != nil || client != nil else {
-            fleetActionErrorMessage = "Not connected, so a bot cannot be added yet."
-            return
-        }
+    var canManageBots: Bool {
+        status.isConnected && (nativeChat != nil || client != nil) && !isDeletingBot
+    }
+
+    func presentNewBot() {
+        guard canManageBots, !isCreatingBot else { return }
+        botEditor = MacBotEditorTarget(generation: connectionGeneration, bot: nil)
+    }
+
+    func presentBotSettings(_ bot: Bot) {
+        guard canManageBots, let current = state.bots.first(where: { $0.id == bot.id }) else { return }
+        botEditor = MacBotEditorTarget(generation: connectionGeneration, bot: current)
+    }
+
+    func confirmDeleteBot(_ bot: Bot) {
+        guard canManageBots, let current = state.bots.first(where: { $0.id == bot.id }) else { return }
+        botToDelete = MacBotDeletionTarget(generation: connectionGeneration, bot: current)
+    }
+
+    func createBot(name: String, target: MacBotEditorTarget) async throws {
+        try requireBotConnection(target.generation)
+        guard !isCreatingBot else { throw MacBotActionError.creationInProgress }
         isCreatingBot = true
-        defer { isCreatingBot = false }
-        do {
-            let bot: Bot
-            if let chat = nativeChat {
-                bot = try await chat.createBot()
-            } else if let client = client {
-                bot = try await client.createBot()
-            } else {
-                return
-            }
-            // Creating a bot does not broadcast, so fold the new bot in
-            // optimistically, exactly as the phone does (Session.createBot):
-            // the bot is already made, and selecting a bot that is missing
-            // from state would leave the sidebar pointing at nothing.  The
-            // stream and the next roster snapshot reconcile it from there.
-            state.apply(.bot(bot))
-            selection = .bot(bot.id)
-            selectedThreadId = bot.threadId
-            fleetActionErrorMessage = nil
-        } catch {
-            fleetActionErrorMessage = "Adding a bot failed: \(error.localizedDescription)"
+        defer {
+            if connectionGeneration == target.generation { isCreatingBot = false }
         }
+
+        let bot: Bot
+        if let nativeChat {
+            bot = try await nativeChat.createBot(name: name)
+        } else if let client {
+            bot = try await client.createBot(name: name)
+        } else {
+            throw MacBotActionError.connectionChanged
+        }
+        try requireBotConnection(target.generation)
+        state.apply(.bot(bot))
+        selection = .bot(bot.id)
+        selectedThreadId = bot.threadId
+        syncViewedThreadPin()
+        fleetActionErrorMessage = nil
+    }
+
+    func saveBotSettings(_ patch: BotProfilePatch, target: MacBotEditorTarget) async throws {
+        try requireBotConnection(target.generation)
+        guard let botId = target.bot?.id, state.bots.contains(where: { $0.id == botId }) else {
+            throw MacBotActionError.botUnavailable
+        }
+
+        let updated: Bot
+        if let nativeChat {
+            updated = try await nativeChat.updateProfile(botId: botId, patch: patch)
+        } else if let client {
+            updated = try await client.updateProfile(botId: botId, patch: patch)
+        } else {
+            throw MacBotActionError.connectionChanged
+        }
+        try requireBotConnection(target.generation)
+        guard state.bots.contains(where: { $0.id == botId }) else { throw MacBotActionError.botUnavailable }
+        state.apply(.bot(updated))
+        fleetActionErrorMessage = nil
+    }
+
+    func deleteBot(_ target: MacBotDeletionTarget) async {
+        guard !isDeletingBot else { return }
+        let id = target.bot.id
+        do {
+            try requireBotConnection(target.generation)
+            guard state.bots.contains(where: { $0.id == id }) else { return }
+            isDeletingBot = true
+            defer {
+                if connectionGeneration == target.generation { isDeletingBot = false }
+            }
+
+            if let nativeChat {
+                try await nativeChat.deleteBot(id: id)
+            } else if let client {
+                try await client.deleteBot(id: id)
+            } else {
+                throw MacBotActionError.connectionChanged
+            }
+            try requireBotConnection(target.generation)
+            state.apply(.botDeleted(botId: id))
+            if selection == .bot(id) {
+                let nextBot = state.bots.first
+                selection = nextBot.map { SidebarSelection.bot($0.id) }
+                selectedThreadId = nextBot?.threadId
+                syncViewedThreadPin()
+            }
+            fleetActionErrorMessage = nil
+            fleetActionNotice = "Deleted \(target.bot.name)."
+            syncSystemSurfaces(force: true)
+        } catch {
+            guard connectionGeneration == target.generation else { return }
+            fleetActionErrorMessage = "Could not delete \(target.bot.name).\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    private func requireBotConnection(_ generation: UUID) throws {
+        guard connectionGeneration == generation, status.isConnected else {
+            throw MacBotActionError.connectionChanged
+        }
+        try Task.checkCancellation()
     }
 
     public func stopActiveTurn() async {

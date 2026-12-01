@@ -9,7 +9,7 @@ struct Phase1StoreImporterAndPerfTests {
     // MARK: - Helpers to Build Synthetic ~/.botfleet Fixture
 
     /// One legacy `messages` row.  `text` is nullable in the real Node schema:
-    /// a screen message has no text and its JSON IS the message.
+    /// a screen or activity message can have structured JSON and no text.
     private struct LegacyRow {
         let threadId: String
         let id: String
@@ -754,8 +754,7 @@ struct Phase1StoreImporterAndPerfTests {
                     text: "parented message",
                     json: "{\"id\":\"m-1\",\"role\":\"user\",\"kind\":\"text\",\"at\":1700000100000,\"text\":\"parented message\",\"parentId\":\"m-0\",\"reactions\":[{\"emoji\":\"thumbsup\",\"by\":\"user\"}],\"card\":{\"kind\":\"options\"}}"
                 ),
-                // A row whose text is NULL keeps its whole JSON as the content,
-                // so nothing is dropped from it.
+                // Screen and activity events have NULL text in the Node store.
                 LegacyRow(
                     threadId: "thread-bot-1",
                     id: "m-2",
@@ -763,7 +762,25 @@ struct Phase1StoreImporterAndPerfTests {
                     role: "bot",
                     kind: "screen",
                     text: nil,
-                    json: "{\"id\":\"m-2\",\"role\":\"bot\",\"kind\":\"screen\",\"at\":1700000200000,\"png\":\"AAAA\"}"
+                    json: #"{"id":"m-2","role":"bot","kind":"screen","at":1700000200000,"png":"AAAA"}"#
+                ),
+                LegacyRow(
+                    threadId: "thread-bot-1",
+                    id: "m-3",
+                    at: 1_700_000_300_000,
+                    role: "bot",
+                    kind: "activity",
+                    text: nil,
+                    json: #"{"id":"m-3","role":"bot","kind":"activity","at":1700000300000,"parentId":"m-2","tool":{"name":"read_file","detail":"Read fixture.txt","turnId":"fixture-turn"},"modelSelection":{"model":"fixture-model","instanceId":"fixture-instance"},"futureField":true}"#
+                ),
+                LegacyRow(
+                    threadId: "thread-bot-1",
+                    id: "m-4",
+                    at: 1_700_000_400_000,
+                    role: "bot",
+                    kind: "activity",
+                    text: nil,
+                    json: #"{"id":"another-row","opaque":"preserve verbatim"}"#
                 )
             ]
         )
@@ -781,32 +798,45 @@ struct Phase1StoreImporterAndPerfTests {
 
         #expect(report.isParityVerified == true)
         // The metadata is counted, named, and fingerprinted as preserved.
-        #expect(report.sourceMessageMetadataPreservedCount == 1)
-        #expect(report.sourceMessageMetadataPreservedFields == ["card", "parentId", "reactions"])
+        #expect(report.sourceMessageMetadataPreservedCount == 3)
+        #expect(report.sourceMessageMetadataPreservedFields == ["card", "futureField", "modelSelection", "parentId", "png", "reactions", "tool"])
         #expect(report.sourceMessageMetadataPreservedDigestSHA256.isEmpty == false)
         // Nothing was lost, so there is no metadata gap to report.
         #expect(report.sourceMessageMetadataDroppedCount == 0)
         #expect(report.warnings.contains { $0.contains("parentId") } == false)
 
-        // The native row keeps the text, and the screen row keeps its JSON.
+        // Text stays in the body. Recognized typed events keep their
+        // payload in metadata, and an unrecognized row stays intact.
         let loaded = try await db.loadMessages(forThread: "thread-bot-1")
         let byId = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, $0) })
         #expect(byId["m-1"]?.content == "parented message")
-        #expect(byId["m-2"]?.content.contains("\"png\"") == true)
+        #expect(byId["m-2"]?.content == "")
+        #expect(byId["m-2"]?.metadataJSON?.contains("\"png\":\"AAAA\"") == true)
+        #expect(byId["m-3"]?.content == "")
+        #expect(byId["m-3"]?.model == "fixture-model")
+        #expect(byId["m-4"]?.content == #"{"id":"another-row","opaque":"preserve verbatim"}"#)
+        #expect(byId["m-4"]?.metadataJSON == nil)
+
+        let activityRow = try #require(byId["m-3"])
+        let activity = try #require(NativeDesktopFleetSource.message(from: activityRow))
+        #expect(activity.kind == .activity)
+        #expect(activity.text == nil)
+        #expect(activity.parentId == "m-2")
+        #expect(activity.tool?.name == "read_file")
+        #expect(activityRow.metadataJSON?.contains("\"turnId\":\"fixture-turn\"") == true)
+        #expect(activityRow.metadataJSON?.contains("\"instanceId\":\"fixture-instance\"") == true)
+        #expect(activityRow.metadataJSON?.contains("\"futureField\":true") == true)
 
         // The metadata itself is in the store, not only counted.
         let metadata = try #require(byId["m-1"]?.metadataJSON)
         #expect(metadata.contains("\"parentId\":\"m-0\""))
         #expect(metadata.contains("\"reactions\""))
         #expect(metadata.contains("\"card\""))
-        // A row with nothing to preserve carries no metadata.
-        #expect(byId["m-2"]?.metadataJSON == nil)
-
         // The preserved metadata survives a second import unchanged, so the
         // migration is still idempotent.
         let second = try await importer.importStore(from: tempDir, into: db)
         #expect(second.newlyInsertedMessages == 0)
-        #expect(second.sourceMessageMetadataPreservedCount == 1)
+        #expect(second.sourceMessageMetadataPreservedCount == 3)
         #expect(second.sourceMessageMetadataDroppedCount == 0)
     }
 

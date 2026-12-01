@@ -224,6 +224,7 @@ public actor NativeEventWaitRegistry {
     private let limits: NativeEventWaitLimits
     private let clock: @Sendable () -> Double
     private var waitsById: [String: NativeEventWait] = [:]
+    private var deletedBotIds: Set<String> = []
     private var registeringWaitIds: Set<String> = []
     private var stopped = false
     private var didRecover = false
@@ -261,7 +262,7 @@ public actor NativeEventWaitRegistry {
         guard !stopped else { throw NativeEventWaitError.registryStopped }
         if !didRecover { _ = try await recover(now: now) }
         guard !stopped else { throw NativeEventWaitError.registryStopped }
-        guard !botId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !botId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !deletedBotIds.contains(botId) else {
             throw NativeEventWaitError.invalidBotId
         }
         if let threadId, threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -276,7 +277,9 @@ public actor NativeEventWaitRegistry {
         guard now.isFinite, deadline.isFinite, deadline > now else {
             throw NativeEventWaitError.invalidDeadline
         }
-        guard waitsById[id] == nil else { throw NativeEventWaitError.duplicateWait(id) }
+        guard waitsById[id] == nil, !registeringWaitIds.contains(id) else {
+            throw NativeEventWaitError.duplicateWait(id)
+        }
 
         let active = waitsById.values.filter(Self.isActive)
         guard active.filter({ $0.botId == botId }).count < limits.perBot else {
@@ -290,10 +293,11 @@ public actor NativeEventWaitRegistry {
         do {
             try await persistSnapshot()
             guard !stopped else { throw NativeEventWaitError.registryStopped }
+            guard !deletedBotIds.contains(botId) else { throw NativeEventWaitError.invalidBotId }
             registeringWaitIds.remove(id)
             return waitsById[id] ?? wait
         } catch {
-            if waitsById[id]?.revision == wait.revision, !stopped {
+            if waitsById[id]?.botId == botId, waitsById[id]?.revision == wait.revision, !stopped {
                 waitsById.removeValue(forKey: id)
             }
             registeringWaitIds.remove(id)
@@ -328,6 +332,7 @@ public actor NativeEventWaitRegistry {
         let currentValues = Array(waitsById.values)
         var restored: [String: NativeEventWait] = [:]
         for var wait in persisted where Self.isSafe(wait.predicate) && !wait.botId.isEmpty {
+            guard !deletedBotIds.contains(wait.botId) else { continue }
             guard Self.isActive(wait) || wait.status == .accepted || wait.status == .dispatching || wait.status == .held else { continue }
             if wait.status == .dispatching { wait.status = .ready }
             if wait.status == .accepted {
@@ -512,6 +517,16 @@ public actor NativeEventWaitRegistry {
         return wait
     }
 
+    /// SQLite has committed the deletion.  Retire this identity so a suspended
+    /// registration or recovery cannot put its work back into the live registry.
+    func forgetDeletedBot(_ botId: String) {
+        deletedBotIds.insert(botId)
+        for wait in waitsById.values where wait.botId == botId {
+            dispatchTasks[wait.id]?.task.cancel()
+            waitsById.removeValue(forKey: wait.id)
+        }
+    }
+
     /// Stops probes while keeping pending records available for recovery after restart.
     public func shutdown() {
         stopped = true
@@ -581,16 +596,22 @@ public actor InMemoryNativeEventWaitPersistence: NativeEventWaitPersistence {
 
 public struct DatabaseNativeEventWaitPersistence: NativeEventWaitPersistence {
     private let database: DatabaseService
+    private let requiringRegisteredBots: Bool
 
     public init(database: DatabaseService) {
+        self.init(database: database, requiringRegisteredBots: false)
+    }
+
+    init(database: DatabaseService, requiringRegisteredBots: Bool) {
         self.database = database
+        self.requiringRegisteredBots = requiringRegisteredBots
     }
 
     public func loadSnapshot() async throws -> [NativeEventWait] {
-        try await database.loadNativeEventWaits()
+        try await database.loadNativeEventWaits(requiringRegisteredBots: requiringRegisteredBots)
     }
 
     public func saveSnapshot(_ waits: [NativeEventWait]) async throws {
-        try await database.replaceNativeEventWaitSnapshot(waits)
+        try await database.replaceNativeEventWaitSnapshot(waits, requiringRegisteredBots: requiringRegisteredBots)
     }
 }

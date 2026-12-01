@@ -681,6 +681,85 @@ public actor DatabaseService {
         }
     }
 
+    func containsBot(id: String) throws -> Bool {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        guard !id.isEmpty, !id.contains("\0") else { return false }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM bots WHERE id = ?1;", -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Apply only the supplied display fields to the current raw record.  Keeping
+    /// this as an UPDATE preserves unknown harness settings and cannot recreate
+    /// a bot that a concurrent delete has removed.
+    func updateDesktopBotProfile(id: String, patch: BotProfilePatch) throws {
+        let encoded = try JSONEncoder().encode(patch)
+        let fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        let editable: Set<String> = ["name", "title", "description", "notifications"]
+        guard let fields, Set(fields.keys).isSubset(of: editable) else {
+            throw NativeDesktopBotManagementError.unsupportedProfileFields
+        }
+        if let name = patch.name,
+           name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.utf16.count > 100 || name.contains("\0") {
+            throw NativeDesktopBotManagementError.invalidName
+        }
+        guard (patch.title?.utf16.count ?? 0) <= 200, (patch.description?.utf16.count ?? 0) <= 4_000 else {
+            throw NativeDesktopBotManagementError.profileTooLong
+        }
+        let changed = try executeBotMutation("""
+            UPDATE bots SET
+                name = COALESCE(json_extract(?2, '$.name'), name),
+                raw_json = json_patch(raw_json, ?2)
+            WHERE id = ?1 AND json_extract(raw_json, '$.id') = id;
+            """, id: id, patch: String(decoding: encoded, as: UTF8.self))
+        guard changed == 1 else { throw DatabaseError.notFound }
+    }
+
+    /// Only SQL ownership determines which histories go with a bot.  A stale
+    /// task reference in an imported profile cannot delete another bot's thread.
+    func deleteDesktopBot(id: String) throws {
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            guard try executeBotMutation("DELETE FROM bots WHERE id = ?1;", id: id) == 1 else {
+                throw DatabaseError.notFound
+            }
+            for sql in [
+                "DELETE FROM threads WHERE bot_id = ?1;",
+                "DELETE FROM routines WHERE bot_id = ?1;",
+                "DELETE FROM webhooks WHERE bot_id = ?1;",
+                "DELETE FROM native_event_waits WHERE bot_id = ?1;"
+            ] {
+                _ = try executeBotMutation(sql, id: id)
+            }
+            try execute(sql: "COMMIT;")
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func executeBotMutation(_ sql: String, id: String, patch: String? = nil) throws -> Int32 {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        guard !id.isEmpty, !id.contains("\0") else { throw DatabaseError.notFound }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if let patch { sqlite3_bind_text(stmt, 2, (patch as NSString).utf8String, -1, SQLITE_TRANSIENT) }
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db))) }
+        return sqlite3_changes(db)
+    }
+
     // MARK: - Message Operations
 
     public func insertMessage(_ message: MessageRecord) throws {
@@ -1095,8 +1174,13 @@ public actor DatabaseService {
     }
 
     public func loadNativeEventWaits() throws -> [NativeEventWait] {
+        try loadNativeEventWaits(requiringRegisteredBots: false)
+    }
+
+    func loadNativeEventWaits(requiringRegisteredBots: Bool) throws -> [NativeEventWait] {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let sql = "SELECT snapshot_json FROM native_event_waits ORDER BY created_at, wait_id;"
+        let ownerFilter = requiringRegisteredBots ? "WHERE bot_id IN (SELECT id FROM bots)" : ""
+        let sql = "SELECT snapshot_json FROM native_event_waits \(ownerFilter) ORDER BY created_at, wait_id;"
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
             throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
@@ -1209,6 +1293,10 @@ public actor DatabaseService {
     }
 
     public func replaceNativeEventWaitSnapshot(_ waits: [NativeEventWait]) throws {
+        try replaceNativeEventWaitSnapshot(waits, requiringRegisteredBots: false)
+    }
+
+    func replaceNativeEventWaitSnapshot(_ waits: [NativeEventWait], requiringRegisteredBots: Bool) throws {
         guard waits.count <= 150, Set(waits.map(\.id)).count == waits.count else {
             throw DatabaseError.executionFailed("Native event wait snapshot exceeds the 150 wait storage limit")
         }
@@ -1237,6 +1325,11 @@ public actor DatabaseService {
             }
             for previous in existing.values where previous.status == .accepted && reconciled[previous.id] == nil {
                 reconciled[previous.id] = previous
+            }
+            // Live registry saves can carry a snapshot captured before a bot's
+            // deletion committed.  Check ownership under the same SQLite write lock.
+            if requiringRegisteredBots {
+                reconciled = try reconciled.filter { try containsBot(id: $0.value.botId) }
             }
             guard reconciled.count <= 150 else { throw DatabaseError.executionFailed("Merged native event wait snapshot exceeds the 150 wait storage limit") }
             try execute(sql: "DELETE FROM native_event_waits;")

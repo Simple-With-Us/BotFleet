@@ -138,6 +138,21 @@ public actor BotNativeEngineSwitchActor {
         }
     }
 
+    /// A delete must fence native and Node admission before its first suspension.
+    /// A completed deletion forgets this owner, so previously prepared native
+    /// work still fails admission after the fence lifts.
+    func deleteDesktopBot(
+        botId: String, remove: @Sendable (BotRuntimeOwner) async throws -> Void
+    ) async throws {
+        guard !transitioningBots.contains(botId) else { throw NativeDesktopChatError.runtimeSwitchInProgress(botId: botId) }
+        guard activeTurnsByBot[botId]?.isEmpty != false else { throw NativeDesktopBotManagementError.botBusy }
+        transitioningBots.insert(botId)
+        defer { transitioningBots.remove(botId) }
+        try await remove(owner(for: botId))
+        owners.removeValue(forKey: botId)
+        pendingNativeWritesByBot.removeValue(forKey: botId)
+    }
+
     /// Buffers a native turn message to be flushed on turn completion or before a switch-back.
     ///
     /// Staging is refused while an ownership transition is in flight: the handback
@@ -213,7 +228,8 @@ public actor BotNativeEngineSwitchActor {
     @discardableResult
     public func switchToNativeSwift(
         botId: String,
-        historySnapshot: BotHistoryImportSnapshot
+        historySnapshot: BotHistoryImportSnapshot,
+        requiresStoredBot: Bool = false
     ) async throws -> BotSwitchVerificationReport {
         if transitioningBots.contains(botId) {
             throw BotEngineSwitchError.transitionInProgress(botId: botId)
@@ -225,6 +241,12 @@ public actor BotNativeEngineSwitchActor {
 
         transitioningBots.insert(botId)
         defer { transitioningBots.remove(botId) }
+
+        // Desktop registration starts from an already-stored bot.  A delayed
+        // startup cutover must never resurrect its main thread after deletion.
+        if requiresStoredBot, try await !database.containsBot(id: botId) {
+            throw DatabaseError.notFound
+        }
 
         // Idempotent upsert of all threads and messages for this bot
         var uniqueThreadIds = Set<String>()

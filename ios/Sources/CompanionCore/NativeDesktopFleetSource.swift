@@ -135,17 +135,27 @@ public struct NativeDesktopFleetSource: Sendable {
     /// read as one.  A stored kind left empty reads as text, the kind every
     /// dispatcher-written message has.
     static func message(from record: MessageRecord) -> Message? {
+        let payload = StoredTranscriptMessage(record)
         let kind = record.kind.trimmingCharacters(in: .whitespacesAndNewlines)
-        let json: [String: Any] = [
+        var columns: [String: Any] = [
             "id": record.id,
             "at": record.createdAt * 1000,
             "role": role(fromStored: record.role),
             "kind": kind.isEmpty ? "text" : kind,
-            "text": record.content
         ]
-        guard JSONSerialization.isValidJSONObject(json),
-              let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-        return try? JSONDecoder().decode(Message.self, from: data)
+        columns["text"] = payload.text
+        let decoder = JSONDecoder()
+        func decode(_ fields: [String: Any]) -> Message? {
+            let json = columns.merging(fields) { column, _ in column }
+            guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
+            return try? decoder.decode(Message.self, from: data)
+        }
+        if let message = decode(payload.metadata) { return message }
+
+        // A legacy field may have a shape this window does not accept.
+        // Keep the row and any other fields that still decode.
+        let readable = payload.metadata.filter { key, value in decode([key: value]) != nil }
+        return decode(readable)
     }
 
     /// The dispatcher stores `user` and `assistant`; the window says `user`
