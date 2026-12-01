@@ -1850,7 +1850,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             frames = try await chat.send(botId: botId, threadId: threadId, text: text)
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            status = .failed("Send failed: \(error.localizedDescription)")
+            fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
         }
         guard connectionGeneration == generation, !Task.isCancelled else {
@@ -1859,11 +1859,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             reader.cancel()
             return false
         }
-        // A refused send says so in the status; the next one that starts
-        // puts the connection back, since nothing else would.
-        if case .failed = status, nativeChat != nil {
-            status = .connected(endpoint: Self.nativeEndpointLabel)
-        }
+        fleetActionErrorMessage = nil
         let turnId = UUID()
         let task = Task { [weak self] in
             var showedPrompt = false
@@ -1948,11 +1944,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     idempotencyKey: UUID().uuidString
                 )
             }
-            return connectionGeneration == target.generation
+            guard connectionGeneration == target.generation else { return false }
+            fleetActionErrorMessage = nil
+            return true
         } catch {
             guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
-            print("Failed to send turn: \(error)")
-            status = .failed("Send failed: \(error.localizedDescription)")
+            fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
         }
     }
