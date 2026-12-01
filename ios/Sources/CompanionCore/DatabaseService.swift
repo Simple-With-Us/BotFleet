@@ -148,6 +148,27 @@ public struct StoredBotRecord: Equatable, Sendable, Identifiable {
     }
 }
 
+/// A room: several bots sharing one conversation.
+///
+/// The columns carry what the roster reads without touching the stored
+/// JSON, and the JSON carries the room as the window's shape has it: its
+/// members, its responder and its bulletin.
+public struct StoredRoomRecord: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let threadId: String
+    public let createdAt: Double
+    public let rawJSON: String
+
+    public init(id: String, name: String, threadId: String, createdAt: Double, rawJSON: String) {
+        self.id = id
+        self.name = name
+        self.threadId = threadId
+        self.createdAt = createdAt
+        self.rawJSON = rawJSON
+    }
+}
+
 public struct StoredRoutineRecord: Equatable, Sendable, Identifiable {
     public let id: String
     public let name: String
