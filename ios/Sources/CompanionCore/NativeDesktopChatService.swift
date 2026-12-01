@@ -102,6 +102,58 @@ public actor NativeDesktopChatService {
         return NativeDesktopFleetSource.task(from: thread)
     }
 
+    /// Makes a room in the native store: several bots sharing one
+    /// conversation, with the thread the room's turns run in.
+    ///
+    /// Only bots the native runtime has a profile for can join, because a
+    /// member is who answers the room.
+    func createRoom(
+        name: String?,
+        memberIds: [String],
+        bulletin: String? = nil,
+        defaultResponder: GroupResponder? = nil
+    ) async throws -> Room {
+        var members: [String] = []
+        for memberId in memberIds where await executionContext.registeredProfile(forBotId: memberId) != nil {
+            if !members.contains(memberId) { members.append(memberId) }
+        }
+        guard !members.isEmpty else { throw NativeDesktopChatError.roomWithoutMembers }
+        let roomId = "room-\(UUID().uuidString.lowercased())"
+        let threadId = "thread-\(UUID().uuidString.lowercased())"
+        let now = Date().timeIntervalSince1970
+        let responder = defaultResponder.flatMap { candidate -> GroupResponder? in
+            guard let botId = candidate.botId, members.contains(botId) else { return nil }
+            return candidate
+        } ?? GroupResponder(kind: "agent", botId: members[0])
+        let room = Room(
+            id: roomId,
+            threadId: threadId,
+            name: name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Room",
+            memberIds: members,
+            defaultResponder: responder,
+            bulletin: bulletin?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            unread: false,
+            createdAt: now * 1000,
+            dm: false
+        )
+        try await database.upsertThread(ThreadRecord(
+            id: threadId, title: room.name, botId: nil, createdAt: now, updatedAt: now
+        ))
+        let raw = try JSONEncoder().encode(room)
+        try await database.upsertRoom(StoredRoomRecord(
+            id: roomId, name: room.name, threadId: threadId, createdAt: now,
+            rawJSON: String(decoding: raw, as: UTF8.self)
+        ))
+        return room
+    }
+
+    /// The stored room with that id, or nil when there is none.
+    func loadRoom(id: String) async throws -> Room? {
+        guard let record = try await database.loadRooms().first(where: { $0.id == id }) else { return nil }
+        guard let data = record.rawJSON.data(using: .utf8) else { return nil }
+        return try JSONDecoder().decode(Room.self, from: data)
+    }
+
     /// Starts a native turn for `text` on the bot's thread and returns its
     /// events.  Throws `NativeDesktopChatError` when a gate refuses the
     /// message before any engine runs.  Cancelling the returned stream
