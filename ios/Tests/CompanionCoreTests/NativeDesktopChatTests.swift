@@ -293,6 +293,57 @@ struct NativeDesktopChatTests {
         }
     }
 
+    @Test("A room made on the native engine is listed with its own conversation and answers in")
+    func aRoomIsMadeListedAndAnsweredIn() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        try await fixture.register("bot-b", thread: "thread-b")
+        try await fixture.register("bot-c", thread: "thread-c")
+        let chat = fixture.chat(registered: ["bot-a", "bot-b"])
+        _ = try await chat.start()
+
+        let room = try await chat.createRoom(name: "Launch Crew", memberIds: ["bot-a", "bot-b"])
+        #expect(room.name == "Launch Crew")
+        #expect(room.memberIds == ["bot-a", "bot-b"])
+        // The room answers on one of its members, and it has its own
+        // conversation rather than one of the bots'.
+        #expect(room.defaultResponder.botId == "bot-a")
+        #expect(room.threadId != "thread-a")
+        #expect(room.threadId != "thread-b")
+
+        // The roster lists the room, with the transcript of its own thread.
+        let source = NativeDesktopFleetSource(database: fixture.database)
+        let snapshot = try await source.snapshot()
+        let listed = try #require(snapshot.fleet.groups.first)
+        #expect(listed.id == room.id)
+        #expect(listed.threadId == room.threadId)
+        #expect(listed.memberIds == ["bot-a", "bot-b"])
+        #expect(listed.messages?.isEmpty != false)
+
+        // A message in the room runs on the member that answers it, and it
+        // lands in the room's conversation.
+        for await _ in try await chat.send(
+            botId: "bot-a", threadId: room.threadId, text: "room turn", roomId: room.id
+        ) {}
+        let input = try #require(await fixture.engine.inputs.first)
+        #expect(input.threadId == room.threadId)
+        #expect(input.prompt == "room turn")
+        let transcript = try await source.recentTranscript(threadId: room.threadId)
+        #expect(transcript.messages.map(\.text) == ["room turn", "hi from native"])
+        // The bots' own conversations are untouched by the room's turn.
+        let botThread = try await source.recentTranscript(threadId: "thread-a")
+        #expect(botThread.messages.isEmpty)
+
+        // A bot that is not a member cannot answer in the room, even
+        // though it has an engine on this Mac.
+        await #expect(throws: NativeDesktopChatError.roomNotOwned(roomId: room.id)) {
+            _ = try await chat.send(
+                botId: "bot-c", threadId: room.threadId, text: "not a member", roomId: room.id
+            )
+        }
+    }
+
     @Test("An owned secondary conversation survives reopening and sends to its own history")
     func secondaryConversationPersistsAndRunsInIsolation() async throws {
         let fixture = try await makeFixture(persistentStore: true)
