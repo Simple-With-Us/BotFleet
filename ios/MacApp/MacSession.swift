@@ -373,6 +373,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // app forward without reading the session, so it is given here, before
         // the session exists.  The gate it sits behind is mirrored from the
         // owner's Mac settings by `mirrorDesktopLaunchGate`.
+        // The phone gets an installed-build snapshot, not the ability to
+        // start or change the app's signed Sparkle updater.
+        let bundle = Bundle.main
+        let sparkleConfiguration = try? NativeUpdateConfiguration(
+            feedURL: bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String,
+            publicKey: bundle.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
+        )
+        let installedMacBuild = sparkleConfiguration.map { _ in
+            MacInstalledBuild(
+                version: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+                sourceCommit: bundle.object(forInfoDictionaryKey: "SOURCE_COMMIT") as? String ?? ""
+            )
+        }
         let backend = NativeCompanionListenerBackend(
             port: 0,
             options: listenerOptions,
@@ -408,7 +421,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     allowRemoteDesktopLaunch: desktopLaunch.allowRemoteDesktopLaunch
                 ),
                 nativeRuntime: macRuntime.runtime,
-                onDesktopOpen: desktopLaunch.onDesktopOpen
+                onDesktopOpen: desktopLaunch.onDesktopOpen,
+                installedMacBuild: installedMacBuild
             )
         }
         self.companionListener = CompanionListenerController(

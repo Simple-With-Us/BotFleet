@@ -1,5 +1,8 @@
 # Testing the companion locally
 
+> **Archived:** Historical Electron test recipe. The Electron desktop app is retired. For current native desktop/phone acceptance, use [signed native route acceptance](../docs/verification/signed-native-route-acceptance.md).
+
+
 The automated stages have been run on a Mac and simulator, and the network
 stages on an iPhone. Keep this as the runbook for the next machine and release.
 

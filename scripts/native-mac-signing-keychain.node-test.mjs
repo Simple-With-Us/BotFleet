@@ -14,8 +14,6 @@ const helper = join(root, "scripts", "native-mac-signing-keychain.sh");
 // the others.
 const SIGNING_WORKFLOWS = [
   ".github/workflows/native-mac-release.yml",
-  ".github/workflows/mac-commit-build.yml",
-  ".github/workflows/release.yml",
 ];
 
 const isMac = process.platform === "darwin";

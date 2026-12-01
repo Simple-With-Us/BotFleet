@@ -110,33 +110,15 @@ When we forked, that project already shipped the core app this repo still runs o
 - **Streaming tool-run chips**, native macOS dictation from the composer mic, cursor mascots, and screenshots of the bot's work folded into the transcript.
 - **MCP control plane** — a stdio MCP server for Claude Desktop / Cursor to inspect bots and channels, page transcripts, create work, wait, switch models, and interrupt.  It does not expose approval grants, deletion, arbitrary settings, credentials, or computer lifecycle.
 - **Routines and webhooks** — one-shot or weekday schedules, plus a dedicated webhook receiver on `127.0.0.1:8800`.
-- **Desktop shells** — a packaged macOS app with an embedded harness; the Windows and Ubuntu 24.04 shells build from source only, with no published packages (BF-2500).
+- **Native Mac app** and a separate Linux server deployment.
 
 See the [OpenMausBot repository](https://github.com/milind-soni/OpenMausBot) for the current upstream project, including later changes this fork has not pulled.
 
 ## Quick start
 
-**Released builds ([latest](https://github.com/Simple-With-Us/BotFleet/releases/latest)):** the harness server is embedded, so no separate server setup is required.  This page always points at the latest packaged assets rather than a frozen tag, so it tracks whatever is actually published.  The exact versions are in the table below — desktop and iOS are numbered independently.
+**Native Mac beta (Apple Silicon):** [Download BotFleet for Mac](https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202611260113-native/BotFleetMac-0.1.0.dmg). Drag the signed app to Applications, then open it. The native app can connect to a BotFleet server or run supported engines on the Mac. Use the app's Sparkle updater for later native releases.
 
-| | Download | Install |
-|---|---|---|
-| **macOS** (Apple silicon) | [BotFleet.dmg](https://github.com/Simple-With-Us/BotFleet/releases/latest/download/BotFleet.dmg) | Drag it to Applications, open it.  Signed with the BotFleet Developer ID. |
-| **macOS** (Intel) | [BotFleet-intel.dmg](https://github.com/Simple-With-Us/BotFleet/releases/latest/download/BotFleet-intel.dmg) | Same app, built for Intel Macs. |
-| **Windows** (x64) | Not published | CI and the release workflow no longer build a Windows installer (BF-2500).  Build from source below. |
-| **Ubuntu 24.04** (x64) | Not published | CI and the release workflow no longer build Ubuntu packages (BF-2500).  See the [Ubuntu Desktop guide](docs/linux-desktop.md) to build one from source. |
-
-In-app **Check for updates** reads `latest-mac.yml` from the GitHub release.
-
-| | Value |
-|---|---|
-| Published release / tag | **v0.1.38** (the only tag) |
-| Update feed | **shipped** — that release carries `latest-mac.yml` alongside four DMGs.  The feed lists the two versioned ones (`BotFleet-0.1.38-arm64.dmg`, `BotFleet-0.1.38-x64.dmg`); the stable `BotFleet.dmg` and `BotFleet-intel.dmg` the download links above point at are there too.  No ZIP payload is published, and the macOS updater needs one, so **Check for updates** cannot install from this feed ([`docs/releasing.md`](docs/releasing.md)).  Until a release ships both macOS zips, update by downloading the DMG. |
-| `package.json` version on `main` | `1.0.31` |
-| iOS companion `MARKETING_VERSION` | `1.0.30` |
-
-`main` is ahead of the last cut, so **the build the download links above hand you is v0.1.38**, not `1.0.31`.  Desktop and iOS are numbered independently and currently differ by one patch.
-
-See the [Ubuntu Desktop guide](docs/linux-desktop.md) for installation, capabilities, and troubleshooting.
+The Electron desktop app is retired on all architectures. Historical release assets remain in [the release archive](https://github.com/Simple-With-Us/BotFleet/releases); they are not the current installer. iPhone continues through TestFlight.
 
 **From source:**
 
@@ -146,34 +128,14 @@ pnpm install
 
 pnpm dev:server    # harness server → 127.0.0.1:8799
 pnpm dev           # app → http://127.0.0.1:5199
-pnpm dev:desktop   # Electron shell; keep the two commands above running
 ```
 
 Requirements: **macOS, Windows, or Ubuntu 24.04 x64**, **Node 24+**, **pnpm**, and at least one bot CLI — [`claude`](https://claude.com/claude-code),
 [`codex`](https://github.com/openai/codex), or [`grok`](https://x.ai/cli) — installed and logged in.  They appear
 in the model picker automatically.
 
-Package the desktop application:
+For the native app and its release workflow, see [Mac releases](docs/releasing.md). For headless Linux deployment, see [the server service](deploy/linux-server/README.md).
 
-```sh
-pnpm package:mac      # macOS: DMG + ZIP; requires Swift/Xcode tools
-pnpm package:win      # Windows: installer + ZIP
-pnpm package:linux    # Ubuntu x64: .deb + AppImage + verified CUA runtime
-```
-
-### Desktop capability status
-
-| Capability | macOS | Ubuntu 24.04 Xorg | Ubuntu 24.04 Wayland |
-|---|---|---|---|
-| Packaged app, embedded harness, local bot CLIs | Supported | Beta | Beta |
-| Composio and Box/cloud computers | Supported | Beta | Beta |
-| Explicit preview-only local screen capture | Supported | Beta | Beta |
-| Bot control of this computer | Supported | Beta, explicit opt-in | Disabled: Wayland safety gate |
-| Native on-device dictation | Supported | Planned | Planned |
-
-The Linux preview is user-initiated and never enables local bot control or Auto routing.  On Xorg, the reviewed Cua Driver 0.19.3 runtime starts only after explicit opt-in and without its full-screen cursor overlay.  On Wayland the app never starts it and clears legacy opt-ins while that real-seat safety gate remains unresolved.  Chat, preview, Cloud, and Local VM remain available on both sessions.  See the [Ubuntu Desktop guide](docs/linux-desktop.md) and tracking issues [#29](https://github.com/Simple-With-Us/BotFleet/issues/29) and [#113](https://github.com/Simple-With-Us/BotFleet/issues/113).
-
-The Linux packager downloads only the tag-pinned upstream archive during the build, verifies its size, SHA-256, complete member allowlist, and inner executable hashes, then packages only the CLI and cursor-theme sidecar.  The installed app never downloads or self-updates native automation code.  Cua's MIT notice, Inter's SIL OFL, a generated third-party license report, and a CycloneDX inventory ship with the runtime.  See [`third_party/cua-driver/`](third_party/cua-driver/) for the reviewed provenance record.
 
 These credentials are optional — local chat works without them.  Paste a key once in **App Settings** (gear in the sidebar footer) when you want to enable its integration:
 
@@ -192,8 +154,8 @@ pnpm typecheck     # app + server
 pnpm test          # unit, driver, API, and desktop capability tests
 pnpm build         # typecheck + production build
 pnpm check:electron # syntax-check Electron main/preload files
-pnpm package:win   # Windows installer + zip → release/
-pnpm package:linux # Ubuntu x64 .deb + AppImage → release/
+
+
 ```
 
 ### Routines, webhooks, and resource triggers
@@ -216,8 +178,8 @@ See [MCP server setup and tool reference](docs/mcp-server.md) for the stdio cont
 
 Early but real — the loop works end to end: message → bot → streamed reply → tools → approvals → computer use.
 
-- **macOS is the only released platform.**  The published build is **v0.1.38** (Apple Silicon and Intel DMGs).  CI and the release workflow no longer build Windows or Ubuntu packages (BF-2500) — see the download table above.
-- **Ubuntu is beta**, with the capability limits in the table earlier in this file.
+- **Native macOS is the supported desktop release**, for Apple Silicon. The Electron releases are historical.
+- **The Electron desktop app is retired on all platforms, including Ubuntu.** On Linux, use the [headless server service](deploy/linux-server/README.md).
 - **Hosted/mobile connectivity is still being built.**  The iOS companion is on public TestFlight.
 - **Voice** uses an xAI, Azure Speech, or MiniMax key for spoken replies (or macOS system voices / Apple Personal Voice). Calls work on macOS with Apple dictation, and on any desktop with an xAI or AssemblyAI key — see [`docs/voice-mode.md`](docs/voice-mode.md).
 - The engine list is much larger than the one the project started with — see [Engines](#engines).

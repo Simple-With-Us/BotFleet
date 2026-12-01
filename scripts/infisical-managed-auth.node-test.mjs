@@ -13,13 +13,23 @@ const read = (path) => readFileSync(join(ROOT, path), "utf8");
 
 test("every managed action caller supplies a scoped token and no machine identity input", () => {
   const paths = readdirSync(join(ROOT, ".github/workflows")).filter((name) => /\.ya?ml$/.test(name));
-  let callers = 0;
+  const expectedCallers = new Map([
+    ["ios-ship.yml:plan-build", 1],
+    ["ios-ship.yml:ship", 1],
+    ["native-mac-release.yml:prepare", 1],
+    ["native-mac-release.yml:mac-native", 4],
+    ["sentry-ci-report.yml:report", 1],
+    ["sentry-deploy.yml:record-production-deploy", 1],
+    ["sentry-testflight.yml:record-testflight-availability", 1],
+  ]);
+  const callersByJob = new Map();
   for (const path of paths) {
     const workflow = parse(read(`.github/workflows/${path}`));
-    for (const job of Object.values(workflow.jobs ?? {})) {
+    for (const [jobId, job] of Object.entries(workflow.jobs ?? {})) {
       for (const step of job.steps ?? []) {
         if (step.uses !== "./.github/actions/infisical-secrets") continue;
-        callers++;
+        const key = `${path}:${jobId}`;
+        callersByJob.set(key, (callersByJob.get(key) ?? 0) + 1);
         assert.ok(step.with?.token, `${path}: ${step.name} is missing a service token binding`);
         assert.equal(step.with?.["client-id"], undefined, path);
         assert.equal(step.with?.["client-secret"], undefined, path);
@@ -28,7 +38,10 @@ test("every managed action caller supplies a scoped token and no machine identit
     }
     assert.doesNotMatch(read(`.github/workflows/${path}`), /secrets\.INFISICAL_(?:AUTOMATION_|UNIVERSAL_AUTH_|CLIENT_)/);
   }
-  assert.ok(callers >= 15, "the audit must inspect the fleet's actual workflow callers");
+  // Require coverage of the supported jobs while auditing any newly added callers above.
+  for (const [job, minimum] of expectedCallers) {
+    assert.ok((callersByJob.get(job) ?? 0) >= minimum, `${job}: expected at least ${minimum} managed action caller(s)`);
+  }
 });
 
 test("native release and Vercel catch-up use their dedicated pending bindings", () => {
@@ -57,16 +70,16 @@ test("Vercel catch-up pauses without its binding and admits only the token path 
   assert.equal(steps.find((step) => step.id === "gate").if, fetchStep.if);
   const cases = [
     { token: "", secretPath: "", available: false },
-    { token: "fixture-not-a-real-token", secretPath: "", available: false },
-    { token: "fixture-not-a-real-token", secretPath: "/", available: false },
+    { token: "fixture-token", secretPath: "", available: false },
+    { token: "fixture-token", secretPath: "/", available: false },
     ...["//", "///", "/./", "/../", "/fleet/../", "/fleet/./vercel", "/fleet//vercel", "/fleet/vercel//",
       "/fleet/.", "/fleet/..", "fleet/vercel", "/fleet/*", "/fleet/?", "/fleet/[", "/fleet/]", "/fleet/{", "/fleet/}"]
-      .map((secretPath) => ({ token: "fixture-not-a-real-token", secretPath, available: false })),
+      .map((secretPath) => ({ token: "fixture-token", secretPath, available: false })),
     { token: "", secretPath: "/fleet/vercel", available: false },
-    { token: "fixture-not-a-real-token", secretPath: "/fleet/vercel", available: true },
-    { token: "fixture-not-a-real-token", secretPath: "/fleet/vercel/", available: true },
-    { token: "fixture-not-a-real-token", secretPath: "/fleet/.vercel/v1..2", available: true },
-    { token: "fixture-not-a-real-token", secretPath: "/fleet/%2e%2e", available: true },
+    { token: "fixture-token", secretPath: "/fleet/vercel", available: true },
+    { token: "fixture-token", secretPath: "/fleet/vercel/", available: true },
+    { token: "fixture-token", secretPath: "/fleet/.vercel/v1..2", available: true },
+    { token: "fixture-token", secretPath: "/fleet/%2e%2e", available: true },
   ];
   for (const { token, secretPath, available } of cases) {
     const dir = mkdtempSync(join(tmpdir(), "vercel-binding-fixture-"));
@@ -83,7 +96,7 @@ test("Vercel catch-up pauses without its binding and admits only the token path 
       assert.equal(readFileSync(output, "utf8").trim(), `available=${available}`);
       if (!available) assert.match(readFileSync(summary, "utf8"), /paused until its dedicated token and non-root Infisical folder are bound/);
       else assert.equal(readFileSync(summary, "utf8"), "");
-      assert.doesNotMatch(result.stdout + result.stderr + readFileSync(output, "utf8") + readFileSync(summary, "utf8"), /fixture-not-a-real-token/);
+      assert.doesNotMatch(result.stdout + result.stderr + readFileSync(output, "utf8") + readFileSync(summary, "utf8"), /fixture-token/);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 });

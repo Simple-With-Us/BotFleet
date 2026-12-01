@@ -125,26 +125,6 @@ test("a missing release artifact names the version instead of failing bare", () 
   }
 });
 
-test("the release workflow hands the pinned version to every feed regeneration", () => {
-  const workflow = readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8").replace(/\r\n/g, "\n");
-  const macMerge = workflow.slice(workflow.indexOf("\n  mac-merge:"), workflow.indexOf("\n  assemble:"));
-  assert.ok(macMerge.length > 0, "the workflow has a mac-merge job");
-
-  // The feed has to describe the release that was just built.  The script
-  // falls back to package.json's version when it is not told which release
-  // this is, and that fallback is the floor of the stamp scheme.
-  assert.match(macMerge, /node scripts\/regenerate-mac-feed\.mjs release\/latest-mac\.yml "\$v"/);
-  assert.match(macMerge, /v="\$\{\{ needs\.prepare\.outputs\.version \}\}"/);
-
-  // Every call in the workflow names the version, so no release can drift
-  // back onto the floor.
-  const calls = [...workflow.matchAll(/node scripts\/regenerate-mac-feed\.mjs[^\n]*/g)].map((match) => match[0]);
-  assert.ok(calls.length > 0, "the workflow regenerates the feed");
-  for (const call of calls) {
-    assert.match(call, /"\$v"/, `the feed regeneration names the version: ${call}`);
-  }
-});
-
 test("valid artifact feeds cannot hide a corrupt or stale installer blockmap", () => {
   const corrupt = fixture();
   const stale = fixture();
@@ -173,104 +153,6 @@ test("validates multiple chunks produced by the installed Electron packager", as
   }
 });
 
-test("release workflow defaults to artifacts and requires explicit release mutation", () => {
-  const workflow = readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8").replace(/\r\n/g, "\n");
-  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-
-  assert.equal(pkg.version, VERSION);
-  assert.match(pkg.scripts["package:mac:arm64:release"], /electron-builder --mac --arm64 --publish never/);
-  assert.match(pkg.scripts["package:mac:x64:release"], /electron-builder --mac --x64 --publish never/);
-  assert.match(workflow, /fail-fast: false/);
-  assert.match(workflow, /name: mac-release-\$\{\{ matrix\.arch \}\}/);
-  assert.match(workflow, /mac-merge:/);
-  assert.match(workflow, /draft:\n\s+description:[^\n]+\n\s+required: false\n\s+type: boolean\n\s+default: false/);
-  assert.match(workflow, /publish:\n\s+description:[^\n]+\n\s+required: false\n\s+type: boolean\n\s+default: false/);
-  assert.match(workflow, /Publish \(only when asked to\)[\s\S]*?if: \$\{\{ inputs\.publish \}\}/);
-  assert.match(workflow, /Preserve the complete verified release set/);
-  assert.match(workflow, /node scripts\/verify-release-assets\.mjs assets "\$VERSION"/);
-  assert.match(workflow, /required: MAC_CERT_P12_BASE64 MAC_CERT_PASSWORD/);
-  assert.doesNotMatch(workflow, /RELEASES_PAT/);
-  assert.match(workflow, /release:\n\s+name: Create the GitHub release\n\s+if: \$\{\{ inputs\.draft \|\| inputs\.publish \}\}[\s\S]*?permissions:\n\s+contents: write/);
-  assert.match(workflow, /GH_TOKEN: \$\{\{ github\.token \}\}/);
-  assert.match(workflow, /group: release-\$\{\{ needs\.prepare\.outputs\.version \}\}/);
-  assert.match(workflow, /--target "\$SHA"/);
-  assert.match(workflow, /node scripts\/verify-release-tag\.mjs\n\s+cd assets/);
-  assert.match(workflow, /existing draft targets \$existing_target, not pinned \$SHA/);
-  assert.match(workflow, /node scripts\/verify-release-assets\.mjs uploaded "\$VERSION"/);
-});
-
-test("the publish guard compares the stamped version, not an empty needs context", () => {
-  const workflow = readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8").replace(/\r\n/g, "\n");
-  const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  mac:"));
-  assert.ok(prepare.length > 0, "the workflow has a prepare job");
-
-  // The release version comes from the shared planner, not from package.json:
-  // package.json says 1.0.31, which is the version already installed on the
-  // owner's Mac, so a feed carrying it can never offer an update (BF-2588).
-  assert.match(prepare, /node scripts\/electron-release-version\.mjs --repo-root \. --sha/);
-  assert.match(prepare, /echo "version=\$app_version" >> "\$GITHUB_OUTPUT"/);
-  assert.match(prepare, /echo "marketing_version=\$marketing_version" >> "\$GITHUB_OUTPUT"/);
-  assert.match(prepare, /echo "build=\$build" >> "\$GITHUB_OUTPUT"/);
-  // The planner reads the App Store Connect inventory, so the plan job needs
-  // the ASC credentials or it cannot plan a build at all.
-  assert.match(prepare, /required: APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8_BASE64/);
-  // The retired scheme must be gone from the release path:  it numbered a
-  // build 1.0.<commit_count>, which is not the policy's build number.
-  assert.doesNotMatch(prepare, /stamp-commit-version/);
-  // The stamp is the committer date of the commit, which a shallow clone
-  // cannot prove, so the checkout has to be full depth.
-  assert.match(prepare, /fetch-depth: 0/);
-  // Inside the prepare job the needs context is empty -- prepare is the first
-  // job and depends on nothing -- so needs.prepare.outputs.version rendered
-  // empty and the guard compared the literal tag "v".  That matched no
-  // release, so the gate never fired and a published release could be
-  // overwritten instead of stopping the run.  Comments may name the mistake;
-  // the code must not use it.
-  const prepareCode = prepare
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith("#"))
-    .join("\n");
-  assert.match(prepareCode, /v="v\$\{\{ steps\.pin\.outputs\.version \}\}"/);
-  assert.doesNotMatch(prepareCode, /needs\.prepare\.outputs\.version/);
-});
-
-test("the desktop release carries the shared version and build (BF-2588)", () => {
-  // The policy splits the desktop bundle's version in two:  the marketing
-  // version 0.1.0 is what a person sees (CFBundleShortVersionString), and the
-  // build number is the commit's merge stamp (CFBundleVersion).  The app
-  // version carries that build in its patch, because the Electron updater
-  // orders releases by semver on it and by nothing else.
-  const workflow = readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8").replace(/\r\n/g, "\n");
-  const commitBuild = readFileSync(join(ROOT, ".github/workflows/mac-commit-build.yml"), "utf8").replace(/\r\n/g, "\n");
-  for (const [name, text] of [["release.yml", workflow], ["mac-commit-build.yml", commitBuild]]) {
-    assert.match(text, /BOTFLEET_MARKETING_VERSION=/, `${name} pins the marketing version`);
-    assert.match(text, /-c\.mac\.bundleShortVersion="\$BOTFLEET_MARKETING_VERSION"/, `${name} sets the short version`);
-    assert.match(text, /-c\.mac\.bundleVersion="\$\{\{ needs\.\w+\.outputs\.build \}\}"/, `${name} sets the build number`);
-    assert.match(text, /-c\.extraMetadata\.version="\$BOTFLEET_BUILD_VERSION"/, `${name} sets the app version`);
-    assert.doesNotMatch(text, /stamp-commit-version/, `${name} does not stamp the retired scheme`);
-  }
-  // The Control bundle and the packaged server have to agree on the version,
-  // or the version handshake reads them as different builds.
-  const control = readFileSync(join(ROOT, "electron/build-control-app.mjs"), "utf8");
-  assert.match(control, /CFBundleShortVersionString<\/key><string>\$\{version\}<\/string>/);
-  assert.match(control, /CFBundleVersion<\/key><string>\$\{buildNumber\}<\/string>/);
-  // Wiring alone cannot prove the shipped bytes agree: the stampers are
-  // covered in isolation while nothing reads the packaged app back, so a
-  // Control bundle on the retired number could ride inside a release whose
-  // feed and server carry the merge stamp with every gate green (BF-2531).
-  // Both shippers of an installable Mac app prove the bytes against the pin.
-  assert.match(
-    workflow,
-    /node scripts\/verify-packaged-versions\.mjs "\$\{\{ matrix\.app \}\}" \\\n\s+--version "\$\{\{ needs\.prepare\.outputs\.version \}\}" \\\n\s+--build "\$\{\{ needs\.prepare\.outputs\.build \}\}"/,
-    "release.yml verifies the packaged bundle set against the pinned release",
-  );
-  assert.match(
-    commitBuild,
-    /node scripts\/verify-packaged-versions\.mjs release\/mac-arm64\/BotFleet\.app \\\n\s+--version "\$\{\{ needs\.pin\.outputs\.version \}\}" \\\n\s+--build "\$\{\{ needs\.pin\.outputs\.build \}\}"/,
-    "mac-commit-build.yml verifies the packaged bundle set against the pinned build",
-  );
-});
-
 test("release tags must resolve to the pinned build, including nested annotated tags", async () => {
   const sha = "a".repeat(40);
   const annotation = "b".repeat(40);
@@ -293,15 +175,25 @@ test("release tags must resolve to the pinned build, including nested annotated 
   ]);
 });
 
-test("the README does not claim a DMG-only feed can update an installed app", () => {
-  // The macOS updater downloads a ZIP: electron-updater throws ERR_UPDATER_ZIP_FILE_NOT_FOUND when the
-  // feed lists none.  The v0.1.38 feed lists two DMGs, so it cannot update anything, as docs/releasing.md says.
-  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
-  const feedRow = readme.split("\n").find((line) => line.startsWith("| Update feed |"));
-  assert.ok(feedRow, "README keeps an Update feed row");
-  assert.doesNotMatch(feedRow, /in-app updates install the DMG/i);
-  assert.match(feedRow, /ZIP/);
-  assert.match(feedRow, /cannot install from this feed/);
+test("native Mac is the only public desktop distribution", () => {
+  for (const file of ["release.yml", "mac-commit-build.yml"]) {
+    assert.throws(() => readFileSync(join(ROOT, ".github/workflows", file)), { code: "ENOENT" });
+  }
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.scripts["package:mac:release"], undefined);
+  assert.equal(pkg.scripts["package:mac:x64:release"], undefined);
+  assert.equal(pkg.scripts["dev:desktop"], undefined);
+  assert.ok(pkg.scripts["package:mac:local"], "retain internal compatibility gate until dependent tests migrate");
+  const links = [
+    readFileSync(join(ROOT, "README.md"), "utf8"),
+    readFileSync(join(ROOT, "apps/docs/content/docs/getting-started/installation.mdx"), "utf8"),
+    readFileSync(join(ROOT, "apps/site/features.json"), "utf8"),
+  ];
+  for (const text of links) {
+    assert.match(text, /releases\/download\/v[^/]+-native\/BotFleetMac-[^/]+\.dmg/);
+    assert.doesNotMatch(text, /releases\/latest\/download\/BotFleet(?:-intel)?\.dmg/);
+  }
+  assert.doesNotMatch(readFileSync(join(ROOT, "apps/site/template.html"), "utf8"), /MAC_DOWNLOAD_INTEL_URL/);
 });
 
 test("only a missing ref permits tag creation; failed queries and broken chains fail closed", async () => {
