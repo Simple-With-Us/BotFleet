@@ -158,7 +158,12 @@ public actor NativeDesktopChatService {
     /// events.  Throws `NativeDesktopChatError` when a gate refuses the
     /// message before any engine runs.  Cancelling the returned stream
     /// cancels the turn.
-    public func send(botId: String, threadId: String, text: String) async throws -> AsyncStream<TurnEvent> {
+    public func send(
+        botId: String,
+        threadId: String,
+        text: String,
+        roomId: String? = nil
+    ) async throws -> AsyncStream<TurnEvent> {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
