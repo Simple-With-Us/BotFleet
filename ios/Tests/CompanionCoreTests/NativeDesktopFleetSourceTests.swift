@@ -104,6 +104,67 @@ struct NativeDesktopFleetSourceTests {
         #expect(short.hasMore == true)
     }
 
+    @Test("Older native pages keep tied messages, typed metadata and thread scope")
+    func olderTranscriptPagesUseExactCursorOrder() async throws {
+        let database = try await makeStore()
+        let threadId = "thread-a"
+        let pageSize = NativeDesktopFleetSource.pageSize
+        let total = pageSize * 2 + 1
+        let ids = (0..<total).map { String(format: "m%04d", $0) }
+        let activityIndex = pageSize - 1
+        for index in ids.indices.reversed() {
+            let time = 1_700_000_000 + Double(index / 5)
+            let id = ids[index]
+            if index == activityIndex {
+                let raw = #"{"id":"\#(id)","at":\#(Int64(time * 1000)),"role":"bot","kind":"activity","parentId":"\#(ids[index - 1])","tool":{"name":"read_file","detail":"Read fixture.txt"}}"#
+                try await database.insertMessage(MessageRecord(
+                    id: id, threadId: threadId, role: "bot", kind: "activity", content: raw, createdAt: time
+                ))
+            } else {
+                try await database.insertMessage(
+                    record(id, role: "user", content: "message \(index)", at: time)
+                )
+            }
+        }
+        try await database.upsertThread(ThreadRecord(id: "another-thread", title: "Another Conversation"))
+        try await database.insertMessage(MessageRecord(
+            id: "foreign-cursor", threadId: "another-thread", role: "user",
+            content: "A later row in another conversation", createdAt: 1_700_001_000
+        ))
+
+        let source = NativeDesktopFleetSource(database: database)
+        let recent = try await source.recentTranscript(threadId: threadId)
+        #expect(recent.messages.map(\.id) == Array(ids.suffix(pageSize)))
+        #expect(recent.hasMore)
+
+        let cursor = try #require(recent.messages.first?.id)
+        let older = try await source.olderTranscript(threadId: threadId, before: cursor)
+        #expect(older.messages.map(\.id) == Array(ids[1...pageSize]))
+        #expect(older.hasMore == true)
+        // The page boundary falls within one timestamp, but across two IDs.
+        #expect(older.messages.last?.at == recent.messages.first?.at)
+        let activity = try #require(older.messages.first { $0.id == ids[activityIndex] })
+        #expect(activity.kind == .activity)
+        #expect(activity.text == nil)
+        #expect(activity.parentId == ids[activityIndex - 1])
+        #expect(activity.tool?.name == "read_file")
+
+        let olderCursor = try #require(older.messages.first?.id)
+        let oldest = try await source.olderTranscript(threadId: threadId, before: olderCursor)
+        #expect(oldest.messages.map(\.id) == [ids[0]])
+        #expect(oldest.hasMore == false)
+
+        let exact = try await database.loadOlderMessages(forThread: threadId, before: ids[pageSize], limit: pageSize)
+        #expect(exact.messages.map(\.id) == Array(ids.prefix(pageSize)))
+        #expect(!exact.hasMore)
+
+        for invalidCursor in ["missing", "foreign-cursor", cursor + "\0suffix", ids[0]] {
+            let empty = try await source.olderTranscript(threadId: threadId, before: invalidCursor)
+            #expect(empty.messages.isEmpty)
+            #expect(empty.hasMore == false)
+        }
+    }
+
     @Test("A record that does not decode as a bot is named, not shown")
     func undecodableBotSkipped() async throws {
         let database = try await makeStore()

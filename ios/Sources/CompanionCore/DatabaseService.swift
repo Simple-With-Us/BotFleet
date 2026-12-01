@@ -895,7 +895,7 @@ public actor DatabaseService {
             sqlite3_bind_double(stmt, 3, before)
         }
 
-        return readMessageRows(stmt)
+        return try readMessageRows(stmt)
     }
 
     /// The newest `limit` messages of a thread, oldest first, and whether older
@@ -903,9 +903,38 @@ public actor DatabaseService {
     /// start of a thread, so on a long thread it returns the oldest page and
     /// drops the latest messages; a window opens on the end of a conversation.
     public func loadRecentMessages(forThread threadId: String, limit: Int = 100) throws -> (messages: [MessageRecord], hasMore: Bool) {
-        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
+        try loadMessagePage(forThread: threadId, limit: limit, before: nil)
+    }
+
+    /// The `limit` messages immediately before a cursor in this thread.
+    /// A missing or foreign cursor returns an empty page.
+    func loadOlderMessages(forThread threadId: String, before messageId: String, limit: Int = 100) throws -> (messages: [MessageRecord], hasMore: Bool) {
+        guard !threadId.utf8.contains(0), !messageId.utf8.contains(0) else { return ([], false) }
+        return try loadMessagePage(forThread: threadId, limit: limit, before: messageId)
+    }
+
+    private func loadMessagePage(
+        forThread threadId: String,
+        limit: Int,
+        before messageId: String?
+    ) throws -> (messages: [MessageRecord], hasMore: Bool) {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
         let pageSize = min(max(limit, 0), Int(Int32.max) - 1)
-        let sql = "SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json FROM messages WHERE thread_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2;"
+        // Use the same key for both the cursor and the sort.  With no matching
+        // cursor in this thread, the subquery returns null and selects no rows.
+        let cursorPredicate = """
+        AND (created_at, id) < (
+            SELECT created_at, id FROM messages WHERE thread_id = ?1 AND id = ?3
+        )
+        """
+        let sql = """
+        SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json
+        FROM messages
+        WHERE thread_id = ?1
+        \(messageId == nil ? "" : cursorPredicate)
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?2;
+        """
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -916,8 +945,11 @@ public actor DatabaseService {
         sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
         // One row past the page says whether older messages exist.
         sqlite3_bind_int(stmt, 2, Int32(pageSize + 1))
+        if let messageId {
+            sqlite3_bind_text(stmt, 3, (messageId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        }
 
-        var newestFirst = readMessageRows(stmt)
+        var newestFirst = try readMessageRows(stmt)
         let hasMore = newestFirst.count > pageSize
         if hasMore { newestFirst.removeLast() }
         return (Array(newestFirst.reversed()), hasMore)
@@ -926,10 +958,16 @@ public actor DatabaseService {
     /// Every row of a prepared `messages` SELECT whose columns are, in order,
     /// id, thread_id, role, kind, content, created_at, model, active_leaf_id
     /// and metadata_json.
-    private func readMessageRows(_ stmt: OpaquePointer?) -> [MessageRecord] {
+    private func readMessageRows(_ stmt: OpaquePointer?) throws -> [MessageRecord] {
         var results: [MessageRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var step = sqlite3_step(stmt)
+        while step == SQLITE_ROW {
             results.append(messageRecord(from: stmt))
+            step = sqlite3_step(stmt)
+        }
+        guard step == SQLITE_DONE else {
+            let message = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Database connection closed"
+            throw DatabaseError.stepFailed(message)
         }
         return results
     }

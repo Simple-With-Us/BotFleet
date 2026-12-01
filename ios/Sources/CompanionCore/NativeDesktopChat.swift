@@ -171,6 +171,11 @@ public struct NativeDesktopChat: Sendable {
         try await source.recentTranscript(threadId: threadId)
     }
 
+    /// One page immediately before a stored message in the same thread.
+    public func olderTranscript(threadId: String, before messageId: String) async throws -> ThreadPage {
+        try await source.olderTranscript(threadId: threadId, before: messageId)
+    }
+
     /// Waits for the stored bots to register, moves each registered bot onto
     /// the native runtime, then reads the fleet.  A bot that cannot move is
     /// named in `cutoverSkipped` and costs no other bot its move.  Throws only

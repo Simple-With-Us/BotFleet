@@ -221,22 +221,6 @@ struct MacSidebarView: View {
                 .accessibilityLabel("Settings")
 
                 Spacer()
-
-                if let dockBadge = session.unreadSummary.dockBadgeLabel {
-                    Text(dockBadge)
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.18))
-                        .clipShape(Capsule())
-                }
-
-                Button("New Bot…", systemImage: "plus", action: session.presentNewBot)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .disabled(!session.canManageBots || session.isCreatingBot)
-                    .help(session.status.isConnected ? "Open the form to name a new bot" : "Connect to a fleet to create a bot")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -587,8 +571,8 @@ struct MacDetailChatView: View {
             if let threadId = session.activeThreadId {
                 conversationHeader
                 Divider()
-                transcript(threadId: threadId)
-                    .id(threadId)
+                MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
+                    .id(session.composerTarget)
 
                 Divider()
 
@@ -672,132 +656,6 @@ struct MacDetailChatView: View {
         .frame(maxWidth: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
     }
-
-    @ViewBuilder
-    private func transcript(threadId: String) -> some View {
-        let messages = session.activeMessages
-        let reasoning = session.activeReasoningText
-        let streaming = session.activeStreamingText
-        let canStartConversation = session.canSubmitMessage && session.viewedThreadSendRoute != .readOnly
-            && (!session.isViewingOtherThread || session.isViewingNativeThread || session.viewedThreadSendRoute != nil)
-        if messages.isEmpty, reasoning?.isEmpty != false, streaming?.isEmpty != false {
-            Group {
-                if session.state.loadingThread[threadId] == true {
-                    ProgressView("Loading Conversation…")
-                } else if session.viewedThreadPageIsMissing {
-                    ContentUnavailableView("Conversation Unavailable", systemImage: "exclamationmark.bubble")
-                } else {
-                    ContentUnavailableView {
-                        Label("No Messages Yet", systemImage: "bubble.left")
-                    } description: {
-                        if canStartConversation { Text("Send a message to start the conversation.") }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            let items = groupActivityRuns(messages)
-            let messageIndices = Dictionary(
-                messages.enumerated().map { ($1.id, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            VStack(spacing: 12) {
-                                if transcriptRowStartsAStretch(at: index, in: items) {
-                                    Text(item.date, format: .dateTime.month(.abbreviated).day().hour().minute())
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.vertical, 4)
-                                }
-                                transcriptRow(item, messages: messages, messageIndices: messageIndices)
-                            }
-                            .id(item.id)
-                        }
-                        if let bot = session.activeBot, session.activeRoom == nil, !session.isViewingOtherThread {
-                            MacContextNoteBanner(bot: bot, threadId: bot.threadId)
-                        }
-                        if let reasoning, !reasoning.isEmpty {
-                            MacReasoningChamberView(reasoning: reasoning)
-                                .id("reasoning-anchor")
-                        }
-                        if let streaming, !streaming.isEmpty {
-                            MacStreamingBubbleView(
-                                botName: session.activeTitle,
-                                renderedBlocks: session.transcriptEngine.updateStreamingText(
-                                    streaming,
-                                    messageId: "streaming:\(threadId)"
-                                )
-                            )
-                            .id("streaming-anchor")
-                        }
-                    }
-                    .frame(maxWidth: 760)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 16)
-                    .frame(maxWidth: .infinity)
-                }
-                .modifier(MacTranscriptScrollAnchors())
-                .onChange(of: messages.last?.id) { _, last in
-                    if let last, let rowId = transcriptRowId(containing: last, in: items) {
-                        withAnimation(.smooth) {
-                            proxy.scrollTo(rowId, anchor: .bottom)
-                        }
-                    }
-                }
-                .onChange(of: streaming) { _, text in
-                    if text?.isEmpty == false {
-                        proxy.scrollTo("streaming-anchor", anchor: .bottom)
-                    }
-                }
-                .onChange(of: reasoning?.isEmpty == false) { _, hasReasoning in
-                    if hasReasoning, streaming?.isEmpty != false {
-                        proxy.scrollTo("reasoning-anchor", anchor: .bottom)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func transcriptRow(
-        _ item: TranscriptItem,
-        messages: [Message],
-        messageIndices: [String: Int]
-    ) -> some View {
-        switch item {
-        case .run(_, let messages):
-            MacTranscriptActivityRunView(messages: messages)
-        case .message(let message) where message.kind == .activity:
-            MacTranscriptActivityView(message: message)
-        case .message(let message):
-            MacMessageBubbleView(
-                message: message,
-                senderName: message.from?.name ?? session.activeBot?.name ?? "Bot",
-                renderedBlocks: session.transcriptEngine.renderedBlocks(for: message),
-                compactSettled: messageIndices[message.id].map {
-                    MacContextFill.compactSettled(message, in: messages, at: $0)
-                } ?? false,
-                onQuoteInReply: { text in
-                    inputText = MacTranscriptContextMenuBuilder.applyQuoteInReply(text, to: inputText)
-                }
-            )
-        }
-    }
-}
-
-private struct MacTranscriptScrollAnchors: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            content
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .defaultScrollAnchor(.top, for: .alignment)
-        } else {
-            content.defaultScrollAnchor(.bottom)
-        }
-    }
 }
 
 struct MacMessageBubbleView: View {
@@ -809,14 +667,6 @@ struct MacMessageBubbleView: View {
 
     private var isUser: Bool {
         message.role == .user
-    }
-
-    private var author: String {
-        switch message.role {
-        case .bot: senderName
-        case .user: "You"
-        case .system: "System"
-        }
     }
 
     var body: some View {
@@ -845,23 +695,25 @@ struct MacMessageBubbleView: View {
             }
 
             VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Text(author)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.primary)
-                    Text(message.date, format: .dateTime.hour().minute())
-                        .foregroundStyle(.secondary)
+                if !isUser {
+                    HStack(spacing: 7) {
+                        Text(message.role == .system ? "System" : senderName)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.primary)
+                        Text(message.date, format: .dateTime.hour().minute())
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
+                    .accessibilityElement(children: .combine)
                 }
-                .font(.caption)
-                .accessibilityElement(children: .combine)
 
                 messageContent
                     .textSelection(.enabled)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, isUser ? 11 : 13)
+                    .padding(.vertical, isUser ? 6 : 10)
                     .background(
                         isUser ? Color.accentColor.opacity(0.13) : Color(nsColor: .controlBackgroundColor),
-                        in: RoundedRectangle(cornerRadius: 12)
+                        in: RoundedRectangle(cornerRadius: isUser ? 10 : 12)
                     )
                     .contextMenu {
                         let raw = message.text ?? ""

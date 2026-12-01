@@ -125,10 +125,12 @@ public struct NativeDesktopFleetSource: Sendable {
 
     func recentTranscript(threadId: String) async throws -> (messages: [Message], hasMore: Bool) {
         let page = try await database.loadRecentMessages(forThread: threadId, limit: Self.pageSize)
-        let messages = page.messages
-            .compactMap(Self.message(from:))
-            .sorted { $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at }
-        return (messages, page.hasMore)
+        return (page.messages.compactMap(Self.message(from:)), page.hasMore)
+    }
+
+    func olderTranscript(threadId: String, before messageId: String) async throws -> ThreadPage {
+        let page = try await database.loadOlderMessages(forThread: threadId, before: messageId, limit: Self.pageSize)
+        return ThreadPage(messages: page.messages.compactMap(Self.message(from:)), hasMore: page.hasMore)
     }
 
     /// One stored message in the window's shape, or nil when it cannot be

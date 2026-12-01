@@ -5,7 +5,7 @@ The native Mac menu bar carries the actions available in the window.  BF-2729 r
 ## What Each Menu Has
 
 - **BotFleet:**  About BotFleet, Settings (⌘,), Services, Hide, Quit.
-- **File** includes New Bot… (⌘N), New Thread… (⌘T), New Room… (⇧⌘N), Export Bots…, Export All Conversations…, Open Data Folder, and Close Window (⌘W).  New Bot… opens the same form as the sidebar’s New Bot… button.  Open Data Folder shows the Mac app’s data directory in Finder.
+- **File** includes New Bot… (⌘N), New Thread… (⌘T), New Room… (⇧⌘N), Export Bots…, Export All Conversations…, Open Data Folder, and Close Window (⌘W).  New Bot… opens a form for naming the bot.  Open Data Folder shows the Mac app’s data directory in Finder.
 - **Bot** has Bot Settings… and Delete Bot… for the selected bot.  The same actions are in the bot’s sidebar context menu and the visible Bot Actions menu above Conversations in the middle column.
 - **Edit, View, Window:**  the system's, with the sidebar and full-screen rows.
 - **Fleet:**  Reconnect;  Show This Mac In The Window, only while a server is in the window;  Show A Server In The Window, only while a tested server is saved;  Stop Active Turn, Stop Desktop Control (Emergency Stop), Shut Down Server & Local VM, Start Shared VM, Stop Local VMs, Start Server, and the Settings sections.
@@ -38,7 +38,7 @@ Run on a Mac with the repository's Swift toolchain:
 # file names and indentation, and the room form's rules.
 swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests'
 
-# Named bot creation, profile changes, and legacy transcript readback.
+# Named bot creation, profile changes, legacy transcript readback, and scrollback.
 swift test --package-path ios --filter 'ProfileClientTests|NativeDesktopChatTests|NativeDesktopFleetSourceTests|storeImporterPreservesMessageMetadata|ActivityRunsTests'
 
 # The phone cannot reach either export route, and only a Mac-only file builds them.
@@ -56,7 +56,7 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 
 Use a disposable data store with fixture bots for these checks.
 
-1. Open File › New Bot… (⌘N), then repeat with the sidebar’s labeled New Bot… button.  Both open a form with a focused **Name** field, **Create Bot**, and **Cancel**.  Check that a blank or whitespace-only name keeps **Create Bot** disabled.  Type a name and choose **Cancel**, then confirm the roster is unchanged.  Open the form again, enter a name, and choose **Create Bot**.  Confirm the new bot is selected and its conversation is visible.
+1. Open File › New Bot… (⌘N).  Confirm it opens a form with a focused **Name** field, **Create Bot**, and **Cancel**.  Check that a blank or whitespace-only name keeps **Create Bot** disabled.  Type a name and choose **Cancel**, then confirm the roster is unchanged.  Open the form again, enter a name, and choose **Create Bot**.  Confirm the new bot is selected and its conversation is visible.  The sidebar footer contains **Settings**.
 2. File › Open Data Folder opens the data folder itself in Finder, hidden folder or not.
 3. File › Close Window (⌘W) still closes the window.
 4. Help › BotFleet Documentation opens the repository in the default browser.
@@ -64,7 +64,7 @@ Use a disposable data store with fixture bots for these checks.
 6. Repeat on This Mac with the Node harness uninstalled.  Send a message into the new conversation, return to Main Thread, and confirm the transcripts are separate.  Reopen the app and confirm the new conversation and its transcript are still available.  New Thread… is unavailable with a room selected, while the selected bot is working, or during creation.
 7. File › Export Bots… opens a save panel named after the team.  Save it and the sidebar says how many bots were exported;  cancel it and nothing is saved or said.  Open the file:  it is the playbook, as Markdown.
 8. File › Export All Conversations… opens a save panel named `botfleet-conversations-<today or yesterday>.json`, by the harness's own clock.  Save it, open it, and check that it is indented JSON with every conversation and that its count matches the sidebar's notice.
-9. Confirm both export commands are disabled while disconnected or while an export is in progress.  With the harness absent in the fixture environment and the native store connected, save both files again.  Export Bots… saves a Markdown playbook and Export All Conversations… saves JSON from the app’s own store.
+9. Confirm both export commands are disabled while disconnected or while an export is in progress.  With the harness absent in the fixture environment and the native store connected, create a secondary conversation and save both files again.  Export Bots… saves a Markdown playbook.  Export All Conversations… includes the main and secondary conversations, with each conversation’s own messages.
 10. File › New Room… (⇧⌘N) opens the sheet.  Pick at least one bot and press Create:  the room appears under Rooms and is shown.  With no bot picked, Create is off;  with no harness, the row is off.
 11. Remove the lead bot of a lead-bot room in the sheet:  the lead moves to the first member left.
 12. Open **Bot Settings…** by right-clicking a bot in the sidebar, using **Bot Actions** in the middle column, and choosing **Bot › Bot Settings…** in the menu bar.  Confirm each opens settings for the intended bot with **Name**, **Title**, **Description**, and **Notifications** prefilled.
@@ -73,15 +73,26 @@ Use a disposable data store with fixture bots for these checks.
 
 ## Hover Help
 
-Pause the pointer on the sidebar’s **New Bot…** and the middle-column **Bot Actions** controls until their help appears.  Check that the hints describe opening the name form and identify the bot that the actions apply to.  In a fixture conversation, hover over the composer’s microphone when idle and while recording, and the send and stop icons in their respective states.  Check that the help follows the action currently available.  In **Settings › Phone**, hover over **Show Pairing Code** and **Close Code** and verify the help describes creating or invalidating the code.
+Pause the pointer on **Settings** in the sidebar and **Bot Actions** in the middle column.  Check that the hints describe the actions and name the selected bot where appropriate.  In a fixture conversation, hover over the composer’s microphone when idle and while recording, and the send and stop icons in their respective states.  Check that the help follows the action currently available.  In **Settings › Phone**, hover over **Show Pairing Code** and **Close Code** and verify the help describes creating or invalidating the code.
 
 ## Imported Transcripts
 
 Use a disposable native store with a conversation imported from fixture legacy `bots.json` and `messages.db`.  Include an ordinary message containing literal JSON, a completed tool step with a target and detail, and consecutive completed steps from the same bot with one success and one failure.
 
 1. Open the imported conversation and check that the ordinary JSON still appears as the original message text.
-2. Find the single tool step and confirm it shows the tool name and **Done**.  Expand the step and check its target and detail against the fixture.
+2. Find the single tool step and confirm it shows the tool name and **Done**.  Click its title and check its duration, target, and detail against the fixture.
 3. Find the consecutive steps and confirm they appear as one collapsed activity row with a failure count.  Expand it and verify the individual **Done** and **Failed** steps are in order.  Hover over the activity disclosure before and after expanding to check that its help changes with the state.
+4. Read a settled bot reply and a short prompt.  The reply shows the bot’s name.  The prompt sits by itself in a compact, tinted bubble on the right.
+
+## Earlier Messages
+
+Seed a disposable conversation with more than 100 messages, including messages with identical timestamps.  On the native engine and on an isolated harness, open the conversation and check that it starts at the latest message.
+
+1. Scroll to the top and choose **Load Earlier Messages**.  The former first message stays in view.  Scroll upward to see the added rows and verify their order.
+2. Continue loading until the earliest message is visible.  The loading button disappears at the beginning of the conversation.
+3. Scroll up again and append a reply to the fixture.  Verify the visible conversation holds its place and **Jump to Latest** takes you to the reply.
+4. Repeat with the window near the latest message.  The next reply remains visible as it arrives.
+5. Delay the earlier page, choose **Jump to Latest** while it loads, and then let the page finish.  The window stays at the latest message and the earlier page becomes available above.
 
 ## What Is Still Open
 

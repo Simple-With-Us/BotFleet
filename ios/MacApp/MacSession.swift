@@ -91,6 +91,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
     @Published public var selectedThreadId: String?
+    @Published private(set) var loadingOlderTranscripts: Set<String> = []
+    @Published private(set) var olderTranscriptErrors: [String: String] = [:]
     @Published public var isSending: Bool = false
     @Published public private(set) var isCreatingBot = false
     @Published private var isDeletingBot = false
@@ -245,6 +247,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// a newer one on the same thread.
     @Published private var nativeTurns: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     private var streamTask: Task<Void, Never>?
+    private var viewedThreadLoads: [String: Task<Void, Never>] = [:]
     private var connectionGeneration = UUID()
     private var reconnectAttempt = 0
     private let policyStore: MacPersistencePolicyStore
@@ -528,7 +531,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return activeBot?.threadId
     }
 
-    struct ComposerTarget: Equatable {
+    struct ComposerTarget: Hashable {
         let generation: UUID
         let destination: SidebarSelection
         let threadId: String
@@ -568,6 +571,39 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public var activeMessages: [Message] {
         guard let threadKey = activeThreadId else { return [] }
         return state.messages[threadKey] ?? []
+    }
+
+    /// Returns the previously oldest message so the window can keep it in view.
+    func loadOlderTranscript(for target: ComposerTarget) async -> String? {
+        let threadId = target.threadId
+        guard status.isConnected, composerTarget == target, state.hasMore[threadId] == true,
+              let cursor = state.messages[threadId]?.first?.id,
+              !loadingOlderTranscripts.contains(threadId) else { return nil }
+
+        loadingOlderTranscripts.insert(threadId)
+        olderTranscriptErrors.removeValue(forKey: threadId)
+        defer {
+            if connectionGeneration == target.generation { loadingOlderTranscripts.remove(threadId) }
+        }
+
+        do {
+            let page: ThreadPage
+            if let nativeChat {
+                page = try await nativeChat.olderTranscript(threadId: threadId, before: cursor)
+            } else if let client {
+                page = try await client.messages(threadId: threadId, before: cursor, limit: 50)
+            } else {
+                return nil
+            }
+            guard composerTarget == target, !Task.isCancelled,
+                  state.messages[threadId]?.first?.id == cursor else { return nil }
+            state.prepend(page, toThread: threadId)
+            return state.messages[threadId]?.first?.id == cursor ? nil : cursor
+        } catch {
+            guard composerTarget == target, !Task.isCancelled else { return nil }
+            olderTranscriptErrors[threadId] = "Could not load earlier messages.\u{00A0} Try again."
+            return nil
+        }
     }
 
     public var activeStreamingText: String? {
@@ -1076,55 +1112,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// The conversations of this Mac's own store, in the harness's file shape.
-    ///
-    /// The harness walks live bots and each bot's task array, in that order.
-    /// The native store keeps the same bot record and task array in
-    /// `rawJSON`, and each message's remaining JSON beside its text column,
-    /// so the export follows the same owners, task order and message content
-    /// instead of guessing from loose SQLite thread rows.
+    /// Reads the complete native store in the harness's file shape.
     private func exportConversationsFromNativeStore() async throws -> MacFileExports.Conversations {
         guard let store = nativeStore else { throw MacFileExportError.unreadableAnswer }
-        let storedBots = try await store.loadBots()
-        let decoder = JSONDecoder()
-        var bots: [MacNativeConversationExport.BotRecord] = []
-        var messagesByThread: [String: [MessageRecord]] = [:]
-        var skippedBots: [String] = []
-        for record in storedBots {
-            guard let data = record.rawJSON.data(using: .utf8),
-                  let bot = try? decoder.decode(Bot.self, from: data),
-                  bot.id == record.id else {
-                // The file would lose this bot's conversations without
-                // saying so, so the notice names the bot.
-                skippedBots.append(record.name)
-                continue
-            }
-            let tasks = bot.tasks ?? []
-            bots.append(MacNativeConversationExport.BotRecord(
-                id: bot.id,
-                name: bot.name,
-                threadId: bot.threadId,
-                createdAtMilliseconds: bot.createdAt,
-                tasks: tasks
-            ))
-            // These are the exact conversations the harness collects from
-            // the bot's task array, or its main thread when it has no tasks.
-            let threadIds = tasks.isEmpty ? [bot.threadId] : tasks.map(\.threadId)
-            for threadId in threadIds where !MacNativeConversationExport.isRoutineThread(threadId) {
-                if messagesByThread[threadId] != nil { continue }
-                messagesByThread[threadId] = try await store.loadAllMessages(forThread: threadId)
-            }
-        }
-        let file = MacNativeConversationExport.file(
-            bots: bots,
-            messagesByThread: messagesByThread
-        )
-        guard JSONSerialization.isValidJSONObject(file),
-              let data = try? JSONSerialization.data(withJSONObject: file) else {
-            throw MacFileExportError.unreadableAnswer
-        }
-        let conversations = try MacFileExports.Conversations(answer: data)
-        return conversations.withSkippedBots(skippedBots)
+        return try await MacNativeConversationExport.conversations(database: store)
     }
 
     /// Markdown as a file type.  `UTType.markdown` itself is newer than the
@@ -1646,6 +1637,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        loadingOlderTranscripts.removeAll()
+        olderTranscriptErrors.removeAll()
         isSending = false
         isCreatingThread = false
         isCreatingBot = false
@@ -1663,6 +1656,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         nativeTurns.removeAll()
         // These reads belonged to the previous connection.  Keep loaded
         // pages and let the next hydration restart any interrupted read.
+        for task in viewedThreadLoads.values { task.cancel() }
+        viewedThreadLoads.removeAll()
         if !state.loadingThread.isEmpty { state.loadingThread.removeAll() }
         servers.connectedRecordID = nil
         status = .disconnected
@@ -2066,7 +2061,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard nativeChat != nil || client != nil else { return }
         if state.viewThread(botId: bot.id, threadId: viewedId) {
             let generation = connectionGeneration
-            Task { await loadViewedThread(viewedId, generation: generation) }
+            // Reopening a thread can replace a read started before its pin
+            // was cleared.  A replaced first page must not overwrite scrollback.
+            viewedThreadLoads[viewedId]?.cancel()
+            viewedThreadLoads[viewedId] = Task { [weak self] in
+                await self?.loadViewedThread(viewedId, generation: generation)
+            }
         }
     }
 
@@ -2176,6 +2176,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// through the store, the way a failed page does on the phone.
     private func loadViewedThread(_ threadId: String, generation: UUID) async {
         guard connectionGeneration == generation, !Task.isCancelled else { return }
+        defer {
+            if connectionGeneration == generation, !Task.isCancelled {
+                viewedThreadLoads.removeValue(forKey: threadId)
+            }
+        }
         do {
             let page: (messages: [Message], hasMore: Bool?)
             if let nativeChat {

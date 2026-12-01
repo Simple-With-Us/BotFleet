@@ -462,7 +462,7 @@ public struct MacSidebarStatusPill: Equatable, Sendable {
     }
 }
 
-/// Aggregated unread and waiting badge counts for the sidebar and macOS Dock icon.
+/// Aggregated unread conversation and waiting bot counts for the macOS Dock icon.
 public struct MacUnreadBadgeSummary: Equatable, Sendable {
     public let unreadBotCount: Int
     public let unreadRoomCount: Int
