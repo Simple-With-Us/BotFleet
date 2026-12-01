@@ -1169,7 +1169,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Whether File › New Room… can open its sheet now: a harness answers,
     /// which is where a room is made.  The native engine, which answers This
     /// Mac when the harness is uninstalled, makes bots only.
-    public var canCreateRoom: Bool { nativeChat == nil && client != nil && status.isConnected }
+    public var canCreateRoom: Bool {
+        (nativeChat != nil || client != nil) && status.isConnected
+    }
 
     /// Makes a room on the connected harness and shows it, the way the phone
     /// does.  The harness does not broadcast a room it just made, so the new
