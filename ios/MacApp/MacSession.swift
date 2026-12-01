@@ -1185,14 +1185,27 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         bulletin: String? = nil,
         defaultResponder: GroupResponder? = nil
     ) async throws -> Room {
-        guard let client else { throw MacNewRoomForm.Error.noHarness }
-        let room = try await client.createRoom(
-            name: name,
-            memberIds: memberIds,
-            cwd: cwd,
-            bulletin: bulletin,
-            defaultResponder: defaultResponder
-        )
+        let room: Room
+        if let nativeChat {
+            // The native engine holds the room itself, so File > New Room...
+            // works on a Mac with no harness installed.
+            room = try await nativeChat.createRoom(
+                name: name,
+                memberIds: memberIds,
+                bulletin: bulletin,
+                defaultResponder: defaultResponder
+            )
+        } else if let client {
+            room = try await client.createRoom(
+                name: name,
+                memberIds: memberIds,
+                cwd: cwd,
+                bulletin: bulletin,
+                defaultResponder: defaultResponder
+            )
+        } else {
+            throw MacNewRoomForm.Error.noHarness
+        }
         state.apply(.room(room))
         // A room shows its own conversation, not one a bot was showing.
         selectedThreadId = nil
