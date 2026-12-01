@@ -10,6 +10,11 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
     case botNotRegistered(botId: String)
     /// The thread is missing from the native store or belongs to another bot.
     case threadNotOwned(threadId: String)
+    /// The room has no member the native runtime can answer for.
+    case roomWithoutMembers
+    /// The room is missing from the native store, or the bot is not a
+    /// member of it.
+    case roomNotOwned(roomId: String)
     /// The execution context held the turn (no credentials or workspace).
     case held(NativeWorkHoldReason)
     /// The bot's runtime owner is still the Node harness, so the native
