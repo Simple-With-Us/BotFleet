@@ -210,8 +210,13 @@ public struct NativeDesktopChat: Sendable {
     /// a gate refuses the message before any engine runs.  Cancelling the
     /// returned stream cancels the turn; the window then clears its own live
     /// bubble with `CompanionState.clearStream`.
-    public func send(botId: String, threadId: String, text: String) async throws -> AsyncStream<Frame> {
-        let events = try await service.send(botId: botId, threadId: threadId, text: text)
+    public func send(
+        botId: String,
+        threadId: String,
+        text: String,
+        roomId: String? = nil
+    ) async throws -> AsyncStream<Frame> {
+        let events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
         let source = self.source
         return NativeDesktopChatFrames.frames(
             from: events,
@@ -224,6 +229,19 @@ public struct NativeDesktopChat: Sendable {
     /// person's own message as soon as the turn has stored it.
     public func settledFrames(threadId: String) async -> [Frame] {
         await source.settledFrames(threadId: threadId)
+    }
+
+    /// Makes a room in the native store, so File > New Room... works on a
+    /// Mac that runs the app's own engine.
+    public func createRoom(
+        name: String?,
+        memberIds: [String],
+        bulletin: String? = nil,
+        defaultResponder: GroupResponder? = nil
+    ) async throws -> Room {
+        try await service.createRoom(
+            name: name, memberIds: memberIds, bulletin: bulletin, defaultResponder: defaultResponder
+        )
     }
 
     /// Creates a new bot directly in the native store, registers its native

@@ -148,6 +148,27 @@ public struct StoredBotRecord: Equatable, Sendable, Identifiable {
     }
 }
 
+/// A room: several bots sharing one conversation.
+///
+/// The columns carry what the roster reads without touching the stored
+/// JSON, and the JSON carries the room as the window's shape has it: its
+/// members, its responder and its bulletin.
+public struct StoredRoomRecord: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let threadId: String
+    public let createdAt: Double
+    public let rawJSON: String
+
+    public init(id: String, name: String, threadId: String, createdAt: Double, rawJSON: String) {
+        self.id = id
+        self.name = name
+        self.threadId = threadId
+        self.createdAt = createdAt
+        self.rawJSON = rawJSON
+    }
+}
+
 public struct StoredRoutineRecord: Equatable, Sendable, Identifiable {
     public let id: String
     public let name: String
@@ -420,6 +441,14 @@ public actor DatabaseService {
             thread_id TEXT,
             created_at REAL NOT NULL,
             snoozed_until REAL,
+            raw_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS rooms (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            created_at REAL NOT NULL,
             raw_json TEXT NOT NULL
         );
 
@@ -1438,6 +1467,58 @@ public actor DatabaseService {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
+    }
+
+    /// Writes a room, replacing the one with the same id.
+    public func upsertRoom(_ room: StoredRoomRecord) throws {
+        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        INSERT INTO rooms (id, name, thread_id, created_at, raw_json)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            thread_id = excluded.thread_id,
+            created_at = excluded.created_at,
+            raw_json = excluded.raw_json;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (room.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (room.name as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (room.threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_double(stmt, 4, room.createdAt)
+        sqlite3_bind_text(stmt, 5, (room.rawJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// The stored rooms, oldest first.
+    public func loadRooms() throws -> [StoredRoomRecord] {
+        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = "SELECT id, name, thread_id, created_at, raw_json FROM rooms ORDER BY created_at ASC, id ASC;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [StoredRoomRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let id = String(cString: sqlite3_column_text(stmt, 0))
+            let name = String(cString: sqlite3_column_text(stmt, 1))
+            let threadId = String(cString: sqlite3_column_text(stmt, 2))
+            let createdAt = sqlite3_column_double(stmt, 3)
+            let rawJSON = String(cString: sqlite3_column_text(stmt, 4))
+            results.append(StoredRoomRecord(
+                id: id, name: name, threadId: threadId, createdAt: createdAt, rawJSON: rawJSON
+            ))
+        }
+        return results
     }
 
     public func loadBots() throws -> [StoredBotRecord] {
