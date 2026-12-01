@@ -150,7 +150,12 @@ public struct NativeDesktopFleetSource: Sendable {
         func decode(_ fields: [String: Any]) -> Message? {
             let json = columns.merging(fields) { column, _ in column }
             guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-            return try? decoder.decode(Message.self, from: data)
+            guard var message = try? decoder.decode(Message.self, from: data) else { return nil }
+            if payload.isLegacyEnvelope, message.kind == .activity,
+               message.text?.isEmpty != false, let tool = message.tool {
+                message.text = tool.detail ?? tool.spoken ?? tool.name
+            }
+            return message
         }
         if let message = decode(payload.metadata) { return message }
 
