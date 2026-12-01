@@ -86,12 +86,14 @@ final class ComposerPendingThumbnailCacheTests: XCTestCase {
     }
 
     func testCancelledTaskSkipsCachePopulation() async {
-        let attachment = PendingChatAttachment(name: "slow.png", mime: "image/png", data: Self.onePixelPNG)
+        let attachment = PendingChatAttachment(name: "cancelled.png", mime: "image/png", data: Self.onePixelPNG)
         let task = Task {
-            await ComposerPendingThumbnailCache.thumbnail(for: attachment, screenScale: 2)
+            // Cancel on this task before decoding can finish and populate the cache.
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await ComposerPendingThumbnailCache.thumbnail(for: attachment, screenScale: 2)
         }
-        task.cancel()
-        _ = await task.value
+        let thumbnail = await task.value
+        XCTAssertNil(thumbnail)
         XCTAssertNil(ComposerPendingThumbnailCache.cachedThumbnail(for: attachment.id))
     }
 
