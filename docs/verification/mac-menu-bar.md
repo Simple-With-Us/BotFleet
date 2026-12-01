@@ -26,7 +26,7 @@ Export All Conversations… reads whichever host the window shows.  A harness a
 
 ## New Room
 
-File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  The row is off on the native engine.  Native room execution remains tracked by BF-2732.
+File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  On the native engine the room is made in this Mac's own store, with its own conversation, and a message in it runs on one of its members and answers there (BF-2732).
 
 ## Isolated Recipe
 
