@@ -988,22 +988,43 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// harness's own document, so this row needs a harness where the
     /// conversations export does not.
     public var canExportPlaybook: Bool {
-        client != nil && status.isConnected && !isExporting
+        (client != nil || nativeStore != nil) && status.isConnected && !isExporting
     }
 
     /// File › Export Bots…: every bot as one playbook, saved where the panel
-    /// says.  Cancelling the panel saves nothing and says nothing.  The
-    /// playbook is the harness's own document, so this row needs a harness;
-    /// the native engine's playbook is BF-2730's second half.
+    /// says.  Cancelling the panel saves nothing and says nothing.
+    ///
+    /// The harness answers with its own document;  the native engine's store
+    /// is read here instead, in the same shape and byte for byte (BF-2730),
+    /// so a reader of the file cannot tell which route wrote it.
     public func exportBots() async {
-        guard canExportPlaybook, let client else { return }
+        guard canExportPlaybook else { return }
         isExporting = true
         defer { isExporting = false }
         fleetActionErrorMessage = nil
         do {
-            let playbook = try await client.exportPlaybook()
+            let playbook: MacFileExports.Playbook
+            // The bots whose record could not be read are not in the file,
+            // and the notice names them rather than losing them quietly.
+            var skippedBotNames: [String] = []
+            if let client {
+                playbook = try await client.exportPlaybook()
+            } else if let nativeStore {
+                let document = try await MacNativePlaybookExport.playbook(database: nativeStore)
+                skippedBotNames = document.skippedBots
+                playbook = MacFileExports.Playbook(
+                    name: document.name,
+                    members: document.members,
+                    markdown: document.markdown
+                )
+            } else {
+                return
+            }
             guard try await save(Data(playbook.markdown.utf8), name: playbook.fileName, type: Self.markdownType) else { return }
-            fleetActionNotice = MacFileExports.savedNotice(botCount: playbook.members)
+            fleetActionNotice = MacFileExports.savedNotice(
+                botCount: playbook.members,
+                skippedBotNames: skippedBotNames
+            )
         } catch is CancellationError {
         } catch {
             fleetActionErrorMessage = "Exporting bots failed: \(error.localizedDescription)"
@@ -1031,7 +1052,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 return
             }
             guard try await save(conversations.file, name: conversations.fileName, type: .json) else { return }
-            fleetActionNotice = MacFileExports.savedNotice(conversationCount: conversations.conversationCount)
+            fleetActionNotice = MacFileExports.savedNotice(
+                conversationCount: conversations.conversationCount,
+                skippedBotNames: conversations.skippedBotNames
+            )
         } catch is CancellationError {
         } catch {
             fleetActionErrorMessage = "Exporting conversations failed: \(error.localizedDescription)"
@@ -1040,52 +1064,53 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// The conversations of this Mac's own store, in the harness's file shape.
     ///
-    /// The store holds a bot's conversations as threads and a message's own
-    /// JSON beside its text, so the file is built from both and comes out the
-    /// same one the harness would have answered.
+    /// The harness walks live bots and each bot's task array, in that order.
+    /// The native store keeps the same bot record and task array in
+    /// `rawJSON`, and each message's remaining JSON beside its text column,
+    /// so the export follows the same owners, task order and message content
+    /// instead of guessing from loose SQLite thread rows.
     private func exportConversationsFromNativeStore() async throws -> MacFileExports.Conversations {
-        guard let database = nativeStore else { throw MacFileExportError.unreadableAnswer }
-        let store = database
+        guard let store = nativeStore else { throw MacFileExportError.unreadableAnswer }
         let storedBots = try await store.loadBots()
         let decoder = JSONDecoder()
-        var bots: [(id: String, name: String, threadId: String?, createdAt: Double)] = []
-        for record in storedBots {
-            // The stored record carries the bot's own JSON, so its main
-            // conversation comes from there;  the row's own column is the
-            // fallback, and a bot with neither has no conversation to name.
-            let threadId: String?
-            if let data = record.rawJSON.data(using: .utf8),
-               let bot = try? decoder.decode(Bot.self, from: data) {
-                threadId = bot.threadId
-            } else {
-                threadId = record.threadId
-            }
-            bots.append((id: record.id, name: record.name, threadId: threadId, createdAt: record.createdAt))
-        }
-        // Every thread the store holds:  the default limit of 100 would
-        // silently leave older conversations out of the export.
-        let threads = try await store.loadThreads(limit: Int(Int32.max))
-        let conversations = threads.map {
-            (threadId: $0.id, title: $0.title, createdAt: $0.createdAt, botId: $0.botId)
-        }
+        var bots: [MacNativeConversationExport.BotRecord] = []
         var messagesByThread: [String: [MessageRecord]] = [:]
-        for conversation in conversations {
-            // The export drops routine and webhook threads, so their
-            // messages are never queried.
-            if MacNativeConversationExport.isRoutineThread(conversation.threadId) { continue }
-            if messagesByThread[conversation.threadId] != nil { continue }
-            messagesByThread[conversation.threadId] = try await store.loadAllMessages(forThread: conversation.threadId)
+        var skippedBots: [String] = []
+        for record in storedBots {
+            guard let data = record.rawJSON.data(using: .utf8),
+                  let bot = try? decoder.decode(Bot.self, from: data),
+                  bot.id == record.id else {
+                // The file would lose this bot's conversations without
+                // saying so, so the notice names the bot.
+                skippedBots.append(record.name)
+                continue
+            }
+            let tasks = bot.tasks ?? []
+            bots.append(MacNativeConversationExport.BotRecord(
+                id: bot.id,
+                name: bot.name,
+                threadId: bot.threadId,
+                createdAtMilliseconds: bot.createdAt,
+                tasks: tasks
+            ))
+            // These are the exact conversations the harness collects from
+            // the bot's task array, or its main thread when it has no tasks.
+            let threadIds = tasks.isEmpty ? [bot.threadId] : tasks.map(\.threadId)
+            for threadId in threadIds where !MacNativeConversationExport.isRoutineThread(threadId) {
+                if messagesByThread[threadId] != nil { continue }
+                messagesByThread[threadId] = try await store.loadAllMessages(forThread: threadId)
+            }
         }
         let file = MacNativeConversationExport.file(
             bots: bots,
-            conversations: conversations,
             messagesByThread: messagesByThread
         )
         guard JSONSerialization.isValidJSONObject(file),
               let data = try? JSONSerialization.data(withJSONObject: file) else {
             throw MacFileExportError.unreadableAnswer
         }
-        return try MacFileExports.Conversations(answer: data)
+        let conversations = try MacFileExports.Conversations(answer: data)
+        return conversations.withSkippedBots(skippedBots)
     }
 
     /// Markdown as a file type.  `UTType.markdown` itself is newer than the

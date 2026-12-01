@@ -17,12 +17,12 @@ The native app keeps no log folder:  it writes to the system log, which Console 
 
 Both read the host the window shows, This Mac's harness or a server, and save a file where the save panel says.  The panel is a sheet on the window while the window is on screen, and stands alone while the window is closed or in the Dock, since the File menu works then too.  Cancelling the panel saves nothing and says nothing;  a saved file is announced where the sidebar shows fleet actions, and a refusal is shown there in red.
 
-- **Export Bots…** asks `POST /api/teams/export` for the package and saves it as `<team name>.md`, the name in lower-case words joined by hyphens, or `botfleet-team.md` when the team has no name.  It is the file the desktop app saved from the same route.
+- **Export Bots…** asks `POST /api/teams/export` for the package and saves it as `<team name>.md`, the name in lower-case words joined by hyphens, or `botfleet-team.md` when the team has no name.  It is the file the desktop app saved from the same route.  On a Mac that runs the app's own engine the file is built from this Mac's store instead, in the harness's own shape and byte for byte, so a reader of the file cannot tell which route wrote it (BF-2730).
 - **Export All Conversations…** asks `GET /api/transcripts/export` and saves the answer as `botfleet-conversations-<date>.json`, dated by the harness's own stamp.  Line breaks and two spaces of indentation are added for reading;  a string's bytes, a number and the key order are the harness's own.  It is export only, as before:  a transcript is tied to the machine that made it.
 
 The paired phone is refused both routes by the sidecar on purpose, because a playbook is imported and exported on the computer.  So both are built in `MacFileExports.swift`, which compiles on the Mac only, and reach the harness through `CompanionClient.computerRoute`, a transport that takes its path as an argument.  `Client.swift` stays the list of routes the phone can reach, and the parity test holds the line three ways:  the file is wrapped whole in `#if os(macOS)`, each of its routes is one the sidecar refuses, and no file the phone compiles calls the transport.
 
-Export All Conversations… reads whichever host the window shows.  A harness answers it;  the app's own engine, which answers This Mac when the harness is uninstalled (BF-2705), is read from the app's own store and written in the same file shape (BF-2730), so a reader of the file does not have to know which route wrote it.  Export Bots… asks the harness for the playbook, and the app's own engine has no playbook yet, which is the second half of BF-2730.  Both rows are off while the window is not connected, and while one export is already running.
+Export All Conversations… reads whichever host the window shows.  A harness answers it;  the app's own engine, which answers This Mac when the harness is uninstalled (BF-2705), is read from the app's own store and written in the same file shape (BF-2730), so a reader of the file does not have to know which route wrote it.  Export Bots… asks the harness for the playbook; on the app's own engine the file is built from this Mac's store, and the native file is checked against the harness's own file byte for byte.  Both rows are off while the window is not connected, and while one export is already running.
 
 ## New Room
 
@@ -35,7 +35,7 @@ Run on a Mac with the repository's Swift toolchain:
 ```sh
 # Where the Help item leads, which conversation New Thread opened, the export
 # file names and indentation, and the room form's rules.
-swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests'
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests'
 
 # The phone cannot reach either export route, and only a Mac-only file builds them.
 pnpm vitest run companion/test/ios-client-parity.test.ts
@@ -67,4 +67,4 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 - **Import Bots…** is the team library (a preview, project scouting from a folder, and undo), which is a panel rather than a menu action.  It is BF-2731.
 - **Open Logs Folder** is not carried over, as above.
 - **View's Automations & Routines, Resource Triggers, Computer Control and Skills & Plugins** were main views in the Electron app and are Settings sections or nothing in the native window;  whether they come back as window sections is the owner's call.
-- **Export Bots on the app's own engine** (This Mac with the harness uninstalled) has no playbook yet, which is the second half of BF-2730.  That is how the owner's Mac runs today:  no harness is installed on it.  The conversations export works there since BF-2730.
+- **The playbook and the conversations file work on the app's own engine** (This Mac with the harness uninstalled) since BF-2730, and the native playbook is byte for byte the harness's own file.  Rooms are still missing there, which is BF-2732.
