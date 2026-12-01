@@ -759,6 +759,7 @@ public actor NativeCompanionServer {
     /// pass.  Nil leaves the route answering `501`.
     private var onDesktopOpen: (@Sendable () async throws -> Void)?
     private var onShutdown: (@Sendable () async -> Void)?
+    private let installedMacBuild: MacInstalledBuild?
 
     #if canImport(Network)
     private var listener: NWListener?
@@ -790,6 +791,7 @@ public actor NativeCompanionServer {
         endpointAdvertisement: CompanionEndpointAdvertisement = CompanionEndpointAdvertisement(),
         onDesktopOpen: (@Sendable () async throws -> Void)? = nil,
         onShutdown: (@Sendable () async -> Void)? = nil,
+        installedMacBuild: MacInstalledBuild? = nil,
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.database = database
@@ -823,6 +825,7 @@ public actor NativeCompanionServer {
         self.nativeRuntime = nativeRuntime
         self.onDesktopOpen = onDesktopOpen
         self.onShutdown = onShutdown
+        self.installedMacBuild = installedMacBuild
     }
 
     // MARK: - Security Helpers
@@ -1419,6 +1422,10 @@ public actor NativeCompanionServer {
 
         case ("GET", "/api/search"):
             return await handleSearch(request)
+
+        case ("GET", "/api/update/status"):
+            guard let installedMacBuild else { return .error(404, "no_route") }
+            return .json(200, MacUpdateStatus.localSparkle(installed: installedMacBuild))
 
         case ("GET", "/api/config"):
             return .json(200, config)

@@ -15,6 +15,41 @@ import XCTest
 @testable import CompanionCore
 
 final class MacUpdateTests: XCTestCase {
+    func testNativeMacAdvertisesOnlyPairedReadOnlyUpdateHandoff() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        let device = "bf_test_" + "local_sparkle"
+        let build = MacInstalledBuild(version: "202612010101", sourceCommit: "abcdef0123")
+        let server = NativeCompanionServer(
+            database: database,
+            pairedTokens: [device],
+            installedMacBuild: build
+        )
+        let paired = ["Authorization": "Bearer \(device)"]
+        let path = "/api/update/status"
+
+        let unauthenticated = await server.handleRequest(.init(method: "GET", path: path))
+        XCTAssertEqual(unauthenticated.statusCode, 401)
+
+        let response = await server.handleRequest(.init(method: "GET", path: path, headers: paired))
+        XCTAssertEqual(response.statusCode, 200)
+        let status = try JSONDecoder().decode(MacUpdateStatus.self, from: response.body)
+        XCTAssertEqual(status.installed, build)
+        XCTAssertEqual(status.checksOnMac, true)
+        XCTAssertFalse(status.capabilities.canCheck)
+        XCTAssertFalse(status.capabilities.canRun)
+        XCTAssertNil(status.checkedAt)
+        XCTAssertNil(status.available)
+
+        for mutation in ["/api/update/check", "/api/update/run"] {
+            let denied = await server.handleRequest(.init(method: "POST", path: mutation, headers: paired))
+            XCTAssertEqual(denied.statusCode, 404)
+        }
+
+        let headless = NativeCompanionServer(database: database, pairedTokens: [device])
+        let missing = await headless.handleRequest(.init(method: "GET", path: path, headers: paired))
+        XCTAssertEqual(missing.statusCode, 404)
+    }
+
     // MARK: - MacUpdateStatus decoding
 
     func testUpToDateHasNoAvailableUpdateOrRun() throws {
@@ -30,6 +65,7 @@ final class MacUpdateTests: XCTestCase {
         """#.utf8)
         let status = try JSONDecoder().decode(MacUpdateStatus.self, from: json)
         XCTAssertEqual(status.installed.version, "1.0.30")
+        XCTAssertNil(status.checksOnMac)
         XCTAssertNil(status.available)
         XCTAssertNil(status.running)
         XCTAssertNil(status.lastRun)
