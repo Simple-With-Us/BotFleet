@@ -4,8 +4,7 @@
     "repo": "https://github.com/Simple-With-Us/BotFleet",
     "upstream": "https://github.com/milind-soni/OpenMausBot",
     "releases": "https://github.com/Simple-With-Us/BotFleet/releases",
-    "macDownload": "https://github.com/Simple-With-Us/BotFleet/releases/latest/download/BotFleet.dmg",
-    "macDownloadIntel": "https://github.com/Simple-With-Us/BotFleet/releases/latest/download/BotFleet-intel.dmg"
+    "macDownload": "https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202611260113-native/BotFleetMac-0.1.0.dmg"
   },
   "exampleFleet": ["Builder", "Reviewer", "Scout"],
   "sections": [

@@ -2186,6 +2186,9 @@ public struct MacUpdateStatus: Codable, Hashable, Sendable {
     /// or not the Mac started the run itself (an updater launched from a
     /// terminal holds work too).  Absent from a harness that predates it.
     public var drain: MacUpdateDrain?
+    /// True when this desktop uses the local, signed Sparkle updater.
+    /// Omitted by legacy harnesses that still expose their transaction.
+    public var checksOnMac: Bool?
 
     public init(
         installed: MacInstalledBuild,
@@ -2195,7 +2198,8 @@ public struct MacUpdateStatus: Codable, Hashable, Sendable {
         running: MacUpdateRun? = nil,
         lastRun: MacUpdateLastRun? = nil,
         capabilities: MacUpdateCapabilities,
-        drain: MacUpdateDrain? = nil
+        drain: MacUpdateDrain? = nil,
+        checksOnMac: Bool? = nil
     ) {
         self.installed = installed
         self.available = available
@@ -2205,6 +2209,21 @@ public struct MacUpdateStatus: Codable, Hashable, Sendable {
         self.lastRun = lastRun
         self.capabilities = capabilities
         self.drain = drain
+        self.checksOnMac = checksOnMac
+    }
+
+    /// Installed build only. A status read does not check the feed or
+    /// advertise permission to perform updates over the companion listener.
+    public static func localSparkle(installed: MacInstalledBuild) -> Self {
+        Self(
+            installed: installed,
+            capabilities: MacUpdateCapabilities(
+                canCheck: false,
+                canRun: false,
+                reasons: ["On your Mac, choose BotFleet > Check For Updates."]
+            ),
+            checksOnMac: true
+        )
     }
 }
 
