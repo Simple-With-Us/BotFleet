@@ -179,7 +179,7 @@ See [MCP server setup and tool reference](docs/mcp-server.md) for the stdio cont
 Early but real — the loop works end to end: message → bot → streamed reply → tools → approvals → computer use.
 
 - **Native macOS is the supported desktop release**, for Apple Silicon. The Electron releases are historical.
-- **Ubuntu is beta**, with the capability limits in the table earlier in this file.
+- **The Electron desktop app is retired on all platforms, including Ubuntu.** On Linux, use the [headless server service](deploy/linux-server/README.md).
 - **Hosted/mobile connectivity is still being built.**  The iOS companion is on public TestFlight.
 - **Voice** uses an xAI, Azure Speech, or MiniMax key for spoken replies (or macOS system voices / Apple Personal Voice). Calls work on macOS with Apple dictation, and on any desktop with an xAI or AssemblyAI key — see [`docs/voice-mode.md`](docs/voice-mode.md).
 - The engine list is much larger than the one the project started with — see [Engines](#engines).
