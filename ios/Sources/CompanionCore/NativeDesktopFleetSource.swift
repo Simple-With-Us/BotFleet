@@ -100,7 +100,18 @@ public struct NativeDesktopFleetSource: Sendable {
             }
             bots.append(bot)
         }
-        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: []), skipped: skipped)
+        // A room is several bots sharing one conversation, so its
+        // transcript is the room thread's, read the same way a bot's is.
+        var rooms: [Room] = []
+        for record in try await database.loadRooms() {
+            guard let data = record.rawJSON.data(using: .utf8),
+                  var room = try? decoder.decode(Room.self, from: data) else { continue }
+            let page = try? await recentTranscript(threadId: record.threadId)
+            room.messages = page?.messages
+            room.hasMore = page?.hasMore
+            rooms.append(room)
+        }
+        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms), skipped: skipped)
     }
 
     static func task(from thread: ThreadRecord, metadata: BotTask? = nil) -> BotTask {
