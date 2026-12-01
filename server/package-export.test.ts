@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { createBotPackageExport } from "./package-export.ts";
-import type { BotRecord } from "./store.ts";
+import type { BotRecord, InstalledPlaybook } from "./store.ts";
 
 describe("package export", () => {
   it("keeps collaboration structure while excluding runtime authority and state", () => {
@@ -126,6 +126,72 @@ describe("package export", () => {
     expect(exported.package.agents.map((agent) => agent.playbooks)).toEqual([
       ["qualify"],
       ["qualify"],
+    ]);
+  });
+
+  it("exports a shared playbook once even when its stored key is not portable", () => {
+    const sharedPlaybook = {
+      key: "My Playbook",
+      name: "My Playbook",
+      summary: "Ship",
+      triggers: ["ship"],
+      instructions: "Ship it.",
+    };
+    // The same stored key with other text:  this bot gets its own
+    // definition.
+    const otherPlaybook = {
+      key: "My Playbook",
+      name: "My Playbook",
+      summary: "Check",
+      triggers: ["check"],
+      instructions: "Check it.",
+    };
+    const ownPlaybook = {
+      key: "Review Notes",
+      name: "Review Notes",
+      summary: "Note",
+      triggers: ["note"],
+      instructions: "Note it.",
+    };
+    const bot = (id: string, name: string, playbooks: InstalledPlaybook[]): BotRecord => ({
+      id,
+      threadId: `thread-${id}`,
+      name,
+      title: "Worker",
+      description: "Works",
+      notifications: true,
+      color: "green" as const,
+      unread: false,
+      modelSelection: { instanceId: "engine", model: "model", effort: "medium" },
+      resumeCursors: {},
+      playbooks,
+      createdAt: 1,
+    });
+
+    const exported = createBotPackageExport({
+      name: "Ship Crew",
+      bots: [
+        bot("one", "Scout", [sharedPlaybook]),
+        bot("two", "Reviewer", [otherPlaybook, ownPlaybook]),
+        bot("three", "Auditor", [sharedPlaybook]),
+      ],
+      groups: [],
+      routines: [],
+    });
+
+    // One definition for the playbook the first and third bots share,
+    // under the portable key;  one for the second bot's own text under the
+    // same stored key;  and one for the playbook only the second bot has.
+    expect(exported.package.playbooks).toHaveLength(3);
+    expect(exported.package.playbooks?.map((playbook) => playbook.key)).toEqual([
+      "my-playbook",
+      "reviewer-my-playbook",
+      "review-notes",
+    ]);
+    expect(exported.package.agents.map((agent) => agent.playbooks)).toEqual([
+      ["my-playbook"],
+      ["reviewer-my-playbook", "review-notes"],
+      ["my-playbook"],
     ]);
   });
 });
