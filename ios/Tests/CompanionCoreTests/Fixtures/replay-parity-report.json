@@ -21,19 +21,19 @@
       "passedCount": 1
     },
     {
-      "engineId": "dsh",
+      "engineId": "gemini-api",
       "fixtureCount": 0,
       "fixtures": [],
       "isFullyVerified": false,
       "measured": false,
       "passedCount": 0,
-      "unmeasuredReason": "no replay family drives this engine, so no fixture could be run for it"
+      "unmeasuredReason": "this engine launches no CLI, so no replay family drives it"
     }
   ],
   "isFullyVerified": false,
   "requestedEngines": [
     "claude",
-    "dsh"
+    "gemini-api"
   ],
   "version": 1
 }

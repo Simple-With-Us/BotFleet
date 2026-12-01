@@ -38,7 +38,7 @@ struct EngineReplayParityReportContractTests {
     func fixtureDecodesAsTheReport() throws {
         let report = try JSONDecoder().decode(EngineReplayParityReport.self, from: try fixtureData())
         #expect(report.version == 1)
-        #expect(report.requestedEngines == ["claude", "dsh"])
+        #expect(report.requestedEngines == ["claude", "gemini-api"])
         #expect(report.engines.count == 2)
 
         // The measured engine carried one fixture and it held.
@@ -54,16 +54,15 @@ struct EngineReplayParityReportContractTests {
         #expect(measured.fixtures.first?.spawnSpecMatched == true)
         #expect(measured.fixtures.first?.stdinGuardHeld == true)
 
-        // The unmeasured engine resolved to no family and names the reason;
-        // it is never certified and never skipped.
-        let unmeasured = try #require(report.engines.first { $0.engineId == "dsh" })
+        // The unmeasured engine names why it cannot be certified.
+        let unmeasured = try #require(report.engines.first { $0.engineId == "gemini-api" })
         #expect(!unmeasured.measured)
         #expect(unmeasured.family == nil)
         #expect(unmeasured.unmeasuredReason != nil)
         #expect(!unmeasured.isFullyVerified)
 
         // The stored report-level flag agrees with the pure aggregation, and
-        // the aggregation says false because one named engine did not hold.
+        // the aggregation is false because one requested engine did not hold.
         #expect(!report.isFullyVerified)
         #expect(!EngineReplayParityReport.aggregateFullyVerified(engines: report.engines))
         #expect(report.isFullyVerified == EngineReplayParityReport.aggregateFullyVerified(engines: report.engines))
@@ -72,11 +71,8 @@ struct EngineReplayParityReportContractTests {
     @Test("A stored flag that disagrees with the engines' verdicts is detectable")
     func contradictoryStoredFlagIsDetectable() throws {
         // The probe writes the flag from the aggregation, so the golden
-        // fixture agrees.  A report that claimed fully verified while an
-        // engine failed would decode — Codable cannot know the rule — but the
-        // comparison the contract tests make must catch it on both sides.
-        // The flag is flipped on the parsed object, not on fixture bytes, so
-        // the test survives any reformat of the fixture.
+        // fixture agrees.  Codable cannot know the rule, so this comparison
+        // must catch a stored flag that says fully verified while one engine failed.
         var driftedObject = try jsonObject(try fixtureData())
         driftedObject["isFullyVerified"] = true
         let drifted = try JSONSerialization.data(withJSONObject: driftedObject)
@@ -92,7 +88,8 @@ struct EngineReplayParityReportContractTests {
             fixtureCount: 1, passedCount: 1, fixtures: [], isFullyVerified: true
         )
         let unmeasured = EngineReplayReport(
-            engineId: "dsh", family: nil, measured: false, unmeasuredReason: "no replay family drives this engine",
+            engineId: "gemini-api", family: nil, measured: false,
+            unmeasuredReason: "this engine launches no CLI, so no replay family drives it",
             fixtureCount: 0, passedCount: 0, fixtures: [], isFullyVerified: false
         )
         #expect(EngineReplayParityReport.aggregateFullyVerified(engines: [held]))
