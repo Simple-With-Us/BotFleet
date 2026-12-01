@@ -139,7 +139,7 @@ struct BotFleetMacApp: App {
                 .disabled(!session.canCreateRoom)
                 .help(session.canCreateRoom
                     ? "Make a room from the bots on the host in the window."
-                    : "Rooms are made by the BotFleet Server, which is not answering.")
+                    : "Connect to This Mac or a BotFleet Server to create a room.")
                 Divider()
                 Button("Export Bots…") {
                     Task { await session.exportBots() }

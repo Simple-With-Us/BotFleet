@@ -237,6 +237,15 @@ public enum DatabaseError: LocalizedError, Equatable {
     }
 }
 
+/// The room's setup is durable.  Its transcript and in-flight state are separate.
+private struct NativeRoomSettings: Codable {
+    var name: String
+    var memberIds: [String]
+    var defaultResponder: GroupResponder
+    var bulletin: String
+    var cwd: String?
+}
+
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Native Swift SQLite persistence engine with WAL mode and FTS5 full-text search.
@@ -422,6 +431,26 @@ public actor DatabaseService {
             snoozed_until REAL,
             raw_json TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS native_rooms (
+            id TEXT PRIMARY KEY NOT NULL,
+            thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE CASCADE,
+            settings_json TEXT NOT NULL
+        );
+
+        CREATE TRIGGER IF NOT EXISTS native_room_thread_stays_unowned
+        BEFORE UPDATE OF bot_id ON threads
+        WHEN NEW.bot_id IS NOT NULL AND EXISTS (SELECT 1 FROM native_rooms WHERE thread_id = OLD.id)
+        BEGIN
+            SELECT RAISE(ABORT, 'Room threads cannot be assigned to a bot');
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS native_room_thread_is_not_a_bot_main_thread
+        BEFORE INSERT ON bots
+        WHEN EXISTS (SELECT 1 FROM native_rooms WHERE thread_id = NEW.thread_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'Room threads cannot be used as a bot main thread');
+        END;
 
         CREATE TABLE IF NOT EXISTS routines (
             id TEXT PRIMARY KEY,
@@ -679,6 +708,167 @@ public actor DatabaseService {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
+    }
+
+    // MARK: - Native Rooms
+
+    /// Creates a room and its thread together.  A room always starts with a
+    /// new thread so it cannot pick up another conversation's history.
+    func insertNativeRoom(_ room: Room) throws {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        guard !room.id.isEmpty, !room.id.utf8.contains(0),
+              !room.threadId.isEmpty, !room.threadId.utf8.contains(0),
+              !room.name.utf8.contains(0), room.createdAt.isFinite else {
+            throw DatabaseError.executionFailed("Invalid native room record")
+        }
+
+        let settings = NativeRoomSettings(
+            name: room.name, memberIds: room.memberIds, defaultResponder: room.defaultResponder,
+            bulletin: room.bulletin, cwd: room.cwd
+        )
+        let json = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+        let seconds = room.createdAt / 1000
+        let thread = ThreadRecord(id: room.threadId, title: room.name, createdAt: seconds, updatedAt: seconds)
+
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let inserted = try writeThread(thread, sql: """
+            INSERT INTO threads (id, title, bot_id, created_at, updated_at)
+            SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM bots WHERE thread_id = ?1);
+            """)
+            guard inserted == 1 else {
+                throw DatabaseError.executionFailed("A bot already uses the room's thread ID")
+            }
+
+            let sql = "INSERT INTO native_rooms (id, thread_id, settings_json) VALUES (?1, ?2, ?3);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, (room.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, (room.threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, (json as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+            }
+
+            try execute(sql: "COMMIT;")
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    func loadNativeRoom(id: String) throws -> Room? {
+        try nativeRooms(id: id).first
+    }
+
+    func loadNativeRooms() throws -> [Room] {
+        try nativeRooms()
+    }
+
+    private func nativeRooms(id: String? = nil) throws -> [Room] {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        SELECT room.id, room.thread_id, room.settings_json, thread.created_at
+        FROM native_rooms AS room
+        JOIN threads AS thread ON thread.id = room.thread_id
+        \(id == nil ? "ORDER BY room.rowid DESC" : "WHERE room.id = ?1");
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        if let id {
+            // Reject a truncated alias for a different room before SQLite binds it.
+            guard !id.utf8.contains(0) else { return [] }
+            sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        }
+
+        let decoder = JSONDecoder()
+        var rooms: [Room] = []
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW:
+                let id = String(cString: sqlite3_column_text(stmt, 0))
+                let threadId = String(cString: sqlite3_column_text(stmt, 1))
+                let json = String(cString: sqlite3_column_text(stmt, 2))
+                let settings = try decoder.decode(NativeRoomSettings.self, from: Data(json.utf8))
+                rooms.append(Room(
+                    id: id, threadId: threadId, name: settings.name, memberIds: settings.memberIds,
+                    defaultResponder: settings.defaultResponder, bulletin: settings.bulletin, unread: false,
+                    createdAt: sqlite3_column_double(stmt, 3) * 1000, cwd: settings.cwd
+                ))
+            case SQLITE_DONE:
+                return rooms
+            default:
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+    }
+
+    /// Admit a message using the room's stored ownership.  Keep the check
+    /// and the insert together even when a second SQLite connection writes.
+    func saveNativeRoomMessage(_ message: MessageRecord, roomId: String) throws {
+        guard !message.id.isEmpty, !message.id.utf8.contains(0), message.createdAt.isFinite else {
+            throw DatabaseError.executionFailed("Invalid native room message record")
+        }
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            guard let room = try loadNativeRoom(id: roomId) else { throw DatabaseError.notFound }
+            guard room.threadId.utf8.elementsEqual(message.threadId.utf8) else {
+                throw DatabaseError.executionFailed("Room message targets a different thread")
+            }
+            var metadata: [String: Any] = [:]
+            if let json = message.metadataJSON {
+                guard let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+                    throw DatabaseError.executionFailed("Room message metadata must be a JSON object")
+                }
+                metadata = object
+            }
+            let parentId = try nativeRoomMessageParent(message)
+            metadata["parentId"] = parentId.map { $0 as Any } ?? NSNull()
+            let stored = MessageRecord(
+                id: message.id, threadId: message.threadId, role: message.role, kind: message.kind,
+                content: message.content, createdAt: message.createdAt, model: message.model,
+                activeLeafId: message.activeLeafId,
+                metadataJSON: String(decoding: try JSONSerialization.data(withJSONObject: metadata), as: UTF8.self)
+            )
+            try insertMessage(stored)
+            try execute(sql: "COMMIT;")
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    /// A repeat write keeps the original link.  A fresh message follows the
+    /// last inserted row, even when clock changes tie or reorder timestamps.
+    private func nativeRoomMessageParent(_ message: MessageRecord) throws -> String? {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        SELECT CASE WHEN existing.id IS NOT NULL THEN
+            CASE WHEN json_valid(existing.metadata_json)
+                 THEN json_extract(existing.metadata_json, '$.parentId') END
+        ELSE (
+            SELECT id FROM messages WHERE thread_id = ?1 ORDER BY rowid DESC LIMIT 1
+        ) END
+        FROM (SELECT 1)
+        LEFT JOIN messages AS existing ON existing.id = ?2 AND existing.thread_id = ?1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (message.threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (message.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        return sqlite3_column_text(stmt, 0).map { String(cString: $0) }
     }
 
     // MARK: - Message Operations

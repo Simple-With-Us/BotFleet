@@ -220,6 +220,18 @@ public struct NativeDesktopChat: Sendable {
         )
     }
 
+    #if os(macOS)
+    /// Creates a room on the Mac's shared native runtime.
+    public func createRoom(_ request: MacNewRoomForm.Submission) async throws -> Room {
+        try await runtime.desktopRoomService.createRoom(request)
+    }
+
+    /// Starts a room round and streams its messages, speakers and activity.
+    public func send(roomId: String, threadId: String, text: String) async throws -> AsyncStream<Frame> {
+        try await runtime.desktopRoomService.send(roomId: roomId, threadId: threadId, text: text)
+    }
+    #endif
+
     /// The thread's newest stored messages as frames, for showing the
     /// person's own message as soon as the turn has stored it.
     public func settledFrames(threadId: String) async -> [Frame] {

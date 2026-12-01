@@ -339,6 +339,43 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["secondary"])
     }
 
+    #if os(macOS)
+    @Test("The desktop room entry points update the window and survive reopening")
+    func roomUpdatesDesktopStateAndReopens() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        try await fixture.register("bot-b", thread: "thread-b")
+        let chat = fixture.chat(registered: ["bot-a", "bot-b"])
+        var state = CompanionState()
+        state.hydrate(try await chat.start().snapshot.fleet)
+
+        let room = try await chat.createRoom(MacNewRoomForm.submission(
+            name: "Fixture Room", roster: ["bot-b", "bot-a"], members: ["bot-a", "bot-b"],
+            responderKind: "everyone", leadBotId: "", cwd: "", bulletin: ""
+        ))
+        state.apply(.room(room))
+
+        for await frame in try await chat.send(roomId: room.id, threadId: room.threadId, text: "hello room") {
+            state.apply(frame)
+        }
+
+        let transcript = try #require(state.messages[room.threadId])
+        #expect(state.rooms.first?.name == "Fixture Room")
+        #expect(state.rooms.first?.isWorking == false)
+        #expect(transcript.map(\.text) == ["hello room", "hi from native", "hi from native"])
+        #expect(transcript.compactMap(\.from?.botId) == ["bot-b", "bot-a"])
+        #expect(await fixture.engine.inputs.map(\.botId) == ["bot-b", "bot-a"])
+
+        let reopened = try DatabaseService(path: fixture.base.appendingPathComponent("native.sqlite").path)
+        let source = NativeDesktopFleetSource(database: reopened)
+        let snapshot = try await source.snapshot().fleet
+        #expect(snapshot.groups.first?.id == room.id)
+        #expect(snapshot.groups.first?.messages == transcript)
+        #expect(snapshot.bots.allSatisfy { $0.messages?.isEmpty ?? true })
+    }
+    #endif
+
     // MARK: - Fixture
 
     private struct Fixture {

@@ -4,7 +4,7 @@ import CompanionCore
 /// File › New Room…: the phone's room sheet on the Mac (BF-2729).
 ///
 /// A name, a folder, a bulletin, who responds first and the member bots go
-/// to the harness as one request, so a refusal leaves no room behind.  The
+/// to the connected host as one request, so a refusal leaves no room behind.  The
 /// rules of the form are `MacNewRoomForm`; this only draws them.
 struct MacNewRoomSheet: View {
     @EnvironmentObject private var session: MacSession
@@ -102,13 +102,7 @@ struct MacNewRoomSheet: View {
         Task {
             defer { sending = false }
             do {
-                try await session.createRoom(
-                    name: form.name,
-                    memberIds: form.memberIds,
-                    cwd: form.cwd,
-                    bulletin: form.bulletin,
-                    defaultResponder: form.defaultResponder
-                )
+                try await session.createRoom(form)
                 // The session shows the new room as it makes it.
                 dismiss()
             } catch {

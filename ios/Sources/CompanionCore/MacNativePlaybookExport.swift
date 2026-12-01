@@ -9,11 +9,9 @@ import Foundation
 /// `POST /api/teams/export` answers `{name, members, markdown}`.  A reader
 /// of the file cannot tell which route wrote it.
 ///
-/// Two things a native store does not have are left out rather than
-/// guessed at:  rooms (the native engine makes no room, which is BF-2732)
-/// and the private runtime state the harness also leaves out (ids, paths,
-/// engine selections, provider sessions, permissions, a schedule's live
-/// state).
+/// The export keeps portable setup.  Private runtime state stays in the
+/// store, including ids, paths, engine selections, provider sessions,
+/// permissions, transcripts, and a schedule's live state.
 public enum MacNativePlaybookExport {
     /// One bot as the export reads it.
     public struct Bot: Equatable, Sendable {
@@ -97,10 +95,11 @@ public enum MacNativePlaybookExport {
         authorName: String? = nil
     ) async throws -> Document {
         let read = try await readBots(database)
+        let rooms = try await database.loadNativeRooms()
         let routines = try await readRoutines(database)
         let name = teamName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "My BotFleet Team"
         let author = authorName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "BotFleet user"
-        let built = try document(name: name, authorName: author, bots: read.bots, routines: routines)
+        let built = try document(name: name, authorName: author, bots: read.bots, rooms: rooms, routines: routines)
         return Document(
             name: built.name,
             members: built.members,
@@ -115,6 +114,7 @@ public enum MacNativePlaybookExport {
         name: String,
         authorName: String,
         bots: [Bot],
+        rooms: [Room] = [],
         routines: [Routine]
     ) throws -> Document {
         let visible = bots.filter { !$0.hidden }
@@ -185,6 +185,31 @@ public enum MacNativePlaybookExport {
                 requirementSlugs.insert(app.slug)
                 requirements.append(app)
             }
+        }
+
+        var roomKeys = Set<String>()
+        var packageRooms: [PackageRoom] = []
+        for (index, room) in rooms.filter({ !$0.isBotToBot }).enumerated() {
+            let members = room.memberIds.compactMap { idToKey[$0] }
+            guard !members.isEmpty else { continue }
+
+            let responder: PackageRoom.Responder
+            switch room.defaultResponder.kind {
+            case "member":
+                let agent = room.defaultResponder.botId.flatMap { idToKey[$0] }
+                responder = agent.map(PackageRoom.Responder.agent) ?? .mentions
+            case "everyone":
+                responder = .everyone
+            default:
+                responder = .mentions
+            }
+            packageRooms.append(PackageRoom(
+                key: portableKey(room.name, fallback: "room-\(index + 1)", used: &roomKeys),
+                name: room.name.trimmed,
+                members: members,
+                bulletin: room.bulletin.trimmed.nilIfEmpty,
+                responder: responder
+            ))
         }
 
         var routineKeys = Set<String>()
@@ -279,6 +304,9 @@ public enum MacNativePlaybookExport {
         if let chief {
             package.append(("chiefOfStaff", .string(chief)))
         }
+        if !packageRooms.isEmpty {
+            package.append(("rooms", .list(packageRooms.map(\.node))))
+        }
         if !packageRoutines.isEmpty {
             package.append(("routines", .list(packageRoutines.map(\.node))))
         }
@@ -309,6 +337,7 @@ public enum MacNativePlaybookExport {
                 outcomes: ["Recreate this bot setup without copying private runtime state."],
                 requirements: requirements,
                 agents: agents,
+                rooms: packageRooms,
                 routines: packageRoutines,
                 playbooks: playbooks,
                 chiefOfStaff: chief
@@ -336,6 +365,48 @@ public enum MacNativePlaybookExport {
             if !description.isEmpty { pairs.append(("description", .string(description))) }
             pairs.append(("appearance", appearance))
             if let playbooks { pairs.append(("playbooks", playbooks)) }
+            return .map(pairs)
+        }
+    }
+
+    /// One shared room in the package.
+    struct PackageRoom {
+        enum Responder {
+            case agent(String)
+            case everyone
+            case mentions
+
+            var node: MacPackageYAML.Node {
+                switch self {
+                case .agent(let key): return .map([("kind", .string("agent")), ("agent", .string(key))])
+                case .everyone: return .map([("kind", .string("everyone"))])
+                case .mentions: return .map([("kind", .string("mentions"))])
+                }
+            }
+
+            var text: String {
+                switch self {
+                case .agent(let key): return "`\(key)`"
+                case .everyone: return "everyone"
+                case .mentions: return "mentions"
+                }
+            }
+        }
+
+        let key: String
+        let name: String
+        let members: [String]
+        let bulletin: String?
+        let responder: Responder
+
+        var node: MacPackageYAML.Node {
+            var pairs: [(String, MacPackageYAML.Node)] = [
+                ("key", .string(key)),
+                ("name", .string(name)),
+                ("members", .list(members.map { .string($0) })),
+            ]
+            if let bulletin { pairs.append(("bulletin", .string(bulletin))) }
+            pairs.append(("defaultResponder", responder.node))
             return .map(pairs)
         }
     }
@@ -456,6 +527,7 @@ public enum MacNativePlaybookExport {
         outcomes: [String],
         requirements: [RequiredApp],
         agents: [PackageAgent],
+        rooms: [PackageRoom],
         routines: [PackageRoutine],
         playbooks: [Playbook],
         chiefOfStaff: String?
@@ -467,6 +539,16 @@ public enum MacNativePlaybookExport {
                 agent.playbooksText,
                 agent.description,
             ].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        }.joined(separator: "\n\n")
+
+        let roomSections = rooms.map { room in
+            [
+                "### \(room.name)",
+                "**Members:** \(room.members.map { "`\($0)`" }.joined(separator: ", "))",
+                "**Default responder:** \(room.responder.text)",
+                "",
+                room.bulletin ?? "",
+            ].joined(separator: "\n\n")
         }.joined(separator: "\n\n")
 
         let routineSections = routines.map { routine in
@@ -517,6 +599,9 @@ public enum MacNativePlaybookExport {
         body += "\(agentSections)\n\n"
         body += "## Chief of Staff\n\n"
         body += "The Chief of Staff role is `\(chiefOfStaff ?? agents.first?.key ?? "")`. This role owns delegation, synthesis, conflict resolution, and the final answer to the user.\n"
+        if !roomSections.isEmpty {
+            body += "\n## Shared rooms\n\n\(roomSections)\n"
+        }
         if !routineSections.isEmpty {
             body += "\n## Suggested routines\n\n\(routineSections)\n"
         }

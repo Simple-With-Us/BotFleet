@@ -62,29 +62,8 @@ final class MacNativeConversationExportTests: XCTestCase {
     }
 
     private func file(_ database: DatabaseService) async throws -> [String: Any] {
-        let storedBots = try await database.loadBots()
-        let decoder = JSONDecoder()
-        var bots: [MacNativeConversationExport.BotRecord] = []
-        var messagesByThread: [String: [MessageRecord]] = [:]
-        for stored in storedBots {
-            let data = try XCTUnwrap(stored.rawJSON.data(using: .utf8))
-            let bot = try decoder.decode(Bot.self, from: data)
-            XCTAssertEqual(bot.id, stored.id)
-            let tasks = bot.tasks ?? []
-            bots.append(MacNativeConversationExport.BotRecord(
-                id: bot.id,
-                name: bot.name,
-                threadId: bot.threadId,
-                createdAtMilliseconds: bot.createdAt,
-                tasks: tasks
-            ))
-            let threadIds = tasks.isEmpty ? [bot.threadId] : tasks.map(\.threadId)
-            for threadId in threadIds where !MacNativeConversationExport.isRoutineThread(threadId) {
-                if messagesByThread[threadId] != nil { continue }
-                messagesByThread[threadId] = try await database.loadAllMessages(forThread: threadId)
-            }
-        }
-        return MacNativeConversationExport.file(bots: bots, messagesByThread: messagesByThread)
+        let export = try await MacNativeConversationExport.conversations(database: database)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: export.file) as? [String: Any])
     }
 
     // MARK: - The file
@@ -191,11 +170,62 @@ final class MacNativeConversationExportTests: XCTestCase {
         XCTAssertEqual(conversations.first?["owner"] as? [String: String], ["kind": "bot", "id": "live", "name": "Live"])
     }
 
-    func testTheNativeEngineHasNoRoomOwnerUntilTheRoomSliceExists() async throws {
+    func testAnEmptyRoomRosterHasNoChannelOwners() async throws {
         let answer = try await file(store())
         XCTAssertEqual(answer["channelCount"] as? Int, 0)
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
         XCTAssertTrue(conversations.allSatisfy { ($0["owner"] as? [String: Any])?["kind"] as? String == "bot" })
+    }
+
+    func testTheExportIncludesNativeRoomsWithTheirFullAttributedTranscripts() async throws {
+        let database = try await store()
+        var room = Room(
+            id: "room-a", threadId: "room-main", name: "Dispatch", memberIds: ["bot-1"],
+            defaultResponder: GroupResponder(kind: "member", botId: "bot-1"), bulletin: "Watch the queue.",
+            unread: false, createdAt: 400_125
+        )
+        try await database.insertNativeRoom(room)
+        try await database.saveNativeRoomMessage(
+            MessageRecord(id: "room-user", threadId: room.threadId, role: "user", content: "Queue size?", createdAt: 403),
+            roomId: room.id
+        )
+        try await database.saveNativeRoomMessage(MessageRecord(
+            id: "room-bot", threadId: room.threadId, role: "assistant", content: "Two jobs.", createdAt: 404.25,
+            model: "fixture-model", metadataJSON: ##"{"from":{"botId":"bot-1","name":"Night Shift","color":"#123456"}}"##
+        ), roomId: room.id)
+        room.id = "room-empty"
+        room.threadId = "room-empty-thread"
+        room.name = "Next Shift"
+        room.createdAt = 405_000
+        try await database.insertNativeRoom(room)
+
+        let answer = try await file(database)
+        XCTAssertEqual(answer["botCount"] as? Int, 1)
+        XCTAssertEqual(answer["channelCount"] as? Int, 2)
+        XCTAssertEqual(answer["conversationCount"] as? Int, 4)
+        let conversations = try XCTUnwrap(answer["conversations"] as? [[String: Any]])
+        XCTAssertEqual(conversations.map { $0["threadId"] as? String }, [
+            "thread-2", "thread-1", "room-empty-thread", "room-main",
+        ])
+        XCTAssertEqual(conversations[2]["messageCount"] as? Int, 0)
+        let channel = conversations[3]
+        XCTAssertEqual(channel["owner"] as? [String: String], [
+            "kind": "channel", "id": "room-a", "name": "Dispatch",
+        ])
+        XCTAssertEqual(channel["title"] as? String, "Dispatch")
+        XCTAssertEqual(channel["createdAt"] as? Double, 400_125)
+        XCTAssertEqual(channel["messageCount"] as? Int, 2)
+        let messages = try XCTUnwrap(channel["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.map { $0["text"] as? String }, ["Queue size?", "Two jobs."])
+        XCTAssertEqual(messages.map { $0["role"] as? String }, ["user", "bot"])
+        XCTAssertEqual(messages.map { $0["at"] as? Double }, [403_000, 404_250])
+        XCTAssertEqual(messages.map { $0["onActivePath"] as? Bool }, [true, true])
+        XCTAssertTrue(messages[0]["parentId"] is NSNull)
+        XCTAssertEqual(messages[1]["parentId"] as? String, "room-user")
+        XCTAssertEqual(messages[1]["from"] as? [String: String], [
+            "botId": "bot-1", "name": "Night Shift", "color": "#123456",
+        ])
+        XCTAssertEqual(messages[1]["model"] as? String, "fixture-model")
     }
 
     func testTheNewestMessageIsTheActiveOneWhenTheStoreMarksNoLeaf() {

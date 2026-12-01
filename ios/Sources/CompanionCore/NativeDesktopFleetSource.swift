@@ -100,7 +100,13 @@ public struct NativeDesktopFleetSource: Sendable {
             }
             bots.append(bot)
         }
-        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: []), skipped: skipped)
+        var rooms = try await database.loadNativeRooms()
+        for index in rooms.indices {
+            let page = try await recentTranscript(threadId: rooms[index].threadId)
+            rooms[index].messages = page.messages
+            rooms[index].hasMore = page.hasMore
+        }
+        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms), skipped: skipped)
     }
 
     static func task(from thread: ThreadRecord, metadata: BotTask? = nil) -> BotTask {
@@ -145,7 +151,12 @@ public struct NativeDesktopFleetSource: Sendable {
         ]
         guard JSONSerialization.isValidJSONObject(json),
               let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-        return try? JSONDecoder().decode(Message.self, from: data)
+        let decoder = JSONDecoder()
+        guard var message = try? decoder.decode(Message.self, from: data) else { return nil }
+        if let metadata = record.metadataJSON {
+            message.from = (try? decoder.decode(SenderMetadata.self, from: Data(metadata.utf8)))?.from
+        }
+        return message
     }
 
     /// The dispatcher stores `user` and `assistant`; the window says `user`
@@ -158,4 +169,8 @@ public struct NativeDesktopFleetSource: Sendable {
         default: return "bot"
         }
     }
+}
+
+private struct SenderMetadata: Decodable {
+    var from: Sender?
 }

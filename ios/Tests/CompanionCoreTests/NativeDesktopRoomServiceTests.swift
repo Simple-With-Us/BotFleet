@@ -1,0 +1,291 @@
+#if os(macOS)
+import Foundation
+import Testing
+@testable import CompanionCore
+
+struct NativeDesktopRoomServiceTests {
+    @Test func creationAndSharedContext() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let room = try await fixture.service.createRoom(.init(name: "  ", memberIds: ["b", "a", "b"],
+            cwd: "", bulletin: "  Use the demo plan.  ", defaultResponder: .init(kind: "everyone")))
+        #expect(room.name == "Ada Two & co.")
+        #expect(room.memberIds == ["b", "a"])
+        #expect(try await fixture.database.loadNativeRoom(id: room.id)?.threadId == room.threadId)
+        let frames = try await fixture.send("hello", room: room)
+        let messages = frames.compactMap { frame -> Message? in
+            guard case .message(_, let message) = frame else { return nil }
+            return message
+        }
+        #expect(messages.compactMap(\.text) == ["hello", "Reply from b", "Reply from a"])
+        #expect(messages.compactMap(\.from?.botId) == ["b", "a"])
+        let inputs = await fixture.engine.inputs
+        #expect(inputs.map(\.botId) == ["b", "a"])
+        #expect(inputs.allSatisfy { $0.threadId != room.threadId && $0.resumeSessionId == nil })
+        #expect(Set(inputs.map(\.threadId)).count == 2)
+        #expect(inputs.last?.prompt.contains("Ada Two: Reply from b") == true)
+        #expect(inputs.allSatisfy { $0.prompt.contains("Use the demo plan.") })
+        #expect(inputs.allSatisfy { $0.environment["FIXTURE_BOT"] == $0.botId })
+        #expect(inputs.allSatisfy { $0.workingDirectory?.hasSuffix("/" + $0.botId) == true })
+        let roomRows = try await fixture.database.loadMessages(forThread: room.threadId)
+        #expect(roomRows.map(\.content) == messages.compactMap(\.text))
+        #expect(try await fixture.database.loadThread(id: room.threadId)?.botId == nil)
+        for input in inputs {
+            #expect(try await fixture.database.loadThread(id: input.threadId) == nil)
+            #expect(try await fixture.database.loadMessages(forThread: "main-" + input.botId).isEmpty)
+        }
+    }
+
+    @Test func responderPoliciesAndValidation() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let mentions = try await fixture.room(.init(kind: "mentions"))
+        _ = try await fixture.send("user@Ada then @AdaBottle", room: mentions)
+        #expect(await fixture.engine.inputs.isEmpty)
+        _ = try await fixture.send("@ADA TWO, then @Ada! and @Ada Two.", room: mentions)
+        #expect(await fixture.engine.inputs.map(\.botId) == ["b", "a"])
+        try await fixture.registerBot(id: "b", name: "Ada Two", off: true)
+        _ = try await fixture.send("@everyone", room: mentions)
+        let lead = try await fixture.room(.init(kind: "member", botId: "b"))
+        _ = try await fixture.send("plain", room: lead)
+        _ = try await fixture.send("@Ada", room: lead)
+        try await fixture.registerBot(id: "a", name: "Ada", hidden: true)
+        _ = try await fixture.send("@everyone @Ada", room: lead)
+        #expect(await fixture.engine.inputs.map(\.botId) == ["b", "a", "a", "a"])
+        let plain = try await fixture.room(nil)
+        #expect(plain.defaultResponder == .init(kind: "member", botId: "a"))
+        await #expect(throws: NativeDesktopRoomError.invalidResponder) {
+            _ = try await fixture.room(.init(kind: "member", botId: "unlisted"))
+        }
+        await #expect(throws: NativeDesktopRoomError.invalidMembers) {
+            _ = try await fixture.service.createRoom(.init(name: "Test", memberIds: ["missing"], cwd: "",
+                                                           bulletin: "", defaultResponder: nil))
+        }
+        await #expect(throws: NativeDesktopRoomError.wrongThread) {
+            _ = try await fixture.service.send(roomId: mentions.id, threadId: "main-a", text: "go")
+        }
+        await #expect(throws: NativeDesktopRoomError.folderOutsideWorkspace) {
+            _ = try await fixture.service.createRoom(.init(name: "Escaped", memberIds: ["a"],
+                cwd: fixture.base.path, bulletin: "", defaultResponder: nil))
+        }
+        let workspace = fixture.base.appendingPathComponent("workspaces/a").path
+        let confined = try await fixture.service.createRoom(.init(name: "Confined", memberIds: ["a"],
+            cwd: workspace, bulletin: "", defaultResponder: nil))
+        #expect(confined.cwd == URL(fileURLWithPath: workspace).resolvingSymlinksInPath().path)
+    }
+
+    @Test func botMentionsRunOnceInReplyOrderAndStopAfterOneHop() async throws {
+        let fixture = try await Fixture.make(
+            replies: ["a": "Check this, @Chloe @Chloe and @Ada.", "c": "Thanks, @Ada Two."])
+        defer { fixture.clean() }
+        try await fixture.addNativeBot(id: "c", name: "Chloe")
+        let room = try await fixture.service.createRoom(.init(name: "Group", memberIds: ["a", "b", "c"],
+            cwd: "", bulletin: "", defaultResponder: .init(kind: "everyone")))
+        // C was already an initial target, and A mentions itself.  C goes
+        // immediately after A and appears only once in the shared transcript.
+        let frames = try await fixture.send("hello", room: room)
+        let authors = frames.compactMap { frame -> String? in
+            if case .message(_, let message) = frame { return message.from?.botId }
+            return nil
+        }
+        #expect(authors == ["a", "c", "b"])
+
+        // With only A directly addressed, C's attempt to summon B is hop two.
+        _ = try await fixture.send("@Ada, begin", room: room)
+        #expect(await fixture.engine.inputs.map(\.botId) == ["a", "c", "b", "a", "c"])
+        try await fixture.registerBot(id: "c", name: "Chloe", off: true)
+        _ = try await fixture.send("@Ada, begin", room: room)
+        #expect(await fixture.engine.inputs.map(\.botId) == ["a", "c", "b", "a", "c", "a"])
+    }
+
+    @Test func stopAndExclusiveSpeaker() async throws {
+        let fixture = try await Fixture.make(holdEngine: true)
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let stream = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
+        let consumer = Task { for await _ in stream {} }
+        try await waitUntil { await fixture.engine.inputs.count == 1 }
+        let direct = NativeDesktopChatService(database: fixture.database, executionContext: fixture.context,
+                                               engineCoordinator: fixture.coordinator, engineSwitch: fixture.engineSwitch)
+        await #expect(throws: NativeDesktopChatError.turnAlreadyActive(threadId: "main-a")) {
+            _ = try await direct.send(botId: "a", threadId: "main-a", text: "overlap")
+        }
+        await #expect(throws: NativeDesktopChatError.threadNotOwned(threadId: room.threadId)) {
+            _ = try await direct.send(botId: "a", threadId: room.threadId, text: "private")
+        }
+        consumer.cancel()
+        await consumer.value
+        try await waitUntil { await fixture.engine.cancelled.count == 1 }
+        await fixture.service.shutdownAndDrain()
+        #expect(await fixture.engine.inputs.map(\.botId) == ["a"])
+        #expect(try await fixture.database.loadMessages(forThread: room.threadId).map(\.content) == ["start"])
+    }
+
+    @Test func aMemberSwitchedOffDuringPreparationNeverSpeaks() async throws {
+        let credentials = RoomFixtureCredentials(pause: true)
+        let fixture = try await Fixture.make(credentials: credentials)
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let stream = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
+        try await waitUntil { await credentials.waiting }
+        try await fixture.registerBot(id: "a", name: "Ada", off: true)
+        await credentials.release()
+        for await _ in stream {}
+        #expect(await fixture.engine.inputs.map(\.botId) == ["b"])
+    }
+
+    @Test func aNodeOwnedMemberAndAnUnconfiguredEngineStayFenced() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        _ = try await fixture.engineSwitch.switchBackToNodeHarness(botId: "a")
+        await fixture.coordinator.setFallbackChain(forBot: "b", engineIds: ["unregistered"])
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let frames = try await fixture.send("hello", room: room)
+        #expect(await fixture.engine.inputs.isEmpty)
+        #expect(frames.contains {
+            if case .message(_, let message) = $0 {
+                return message.role == .system && message.text?.contains("Node harness") == true
+            }
+            return false
+        })
+    }
+
+    @Test func stoppingDuringPreparationStartsNoEngine() async throws {
+        let credentials = RoomFixtureCredentials(pause: true)
+        let fixture = try await Fixture.make(credentials: credentials)
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let stream = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
+        let consumer = Task { for await _ in stream {} }
+        try await waitUntil { await credentials.waiting }
+        consumer.cancel()
+        await consumer.value
+        await credentials.release()
+        await fixture.service.shutdownAndDrain()
+        #expect(await fixture.engine.inputs.isEmpty)
+    }
+
+    private func waitUntil(_ predicate: () async -> Bool) async throws {
+        for _ in 0..<200 {
+            if await predicate() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw FixtureError.timedOut
+    }
+
+    private enum FixtureError: Error { case timedOut }
+
+    private struct Fixture {
+        var base: URL
+        var database: DatabaseService
+        var engine: RoomFixtureEngine
+        var context: MacExecutionContext
+        var coordinator: EngineCoordinatorActor
+        var engineSwitch: BotNativeEngineSwitchActor
+        var service: NativeDesktopRoomService
+
+        static func make(holdEngine: Bool = false, credentials: RoomFixtureCredentials = .init(), replies: [String: String] = [:]) async throws -> Self {
+            let base = FileManager.default.temporaryDirectory.appendingPathComponent("room-test-" + UUID().uuidString)
+            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+            let db = try DatabaseService(path: base.appendingPathComponent("fixture.sqlite").path)
+            let engine = RoomFixtureEngine(hold: holdEngine, replies: replies)
+            let coordinator = EngineCoordinatorActor(drivers: [engine], dispatcher: TurnDispatcherActor(
+                database: db, maxRetriesPerEngine: 0, requiresDurablePersistence: true))
+            let context = MacExecutionContext(workspaceSource: DatabaseBotWorkspaceSource(
+                database: db, workspacesRoot: base.appendingPathComponent("workspaces")), credentials: credentials)
+            let engineSwitch = BotNativeEngineSwitchActor(database: db)
+            let fixture = Self(base: base, database: db, engine: engine, context: context,
+                coordinator: coordinator, engineSwitch: engineSwitch,
+                service: NativeDesktopRoomService(database: db, engineCoordinator: coordinator,
+                                                  executionContext: context, engineSwitch: engineSwitch))
+            for (id, name) in [("a", "Ada"), ("b", "Ada Two")] {
+                try await fixture.addNativeBot(id: id, name: name)
+            }
+            return fixture
+        }
+
+        func addNativeBot(id: String, name: String) async throws {
+            let thread = ThreadRecord(id: "main-" + id, title: name, botId: id)
+            try await registerBot(id: id, name: name)
+            try await context.register(.init(id: id, threadId: thread.id, engineId: engine.engineId))
+            await coordinator.setFallbackChain(forBot: id, engineIds: [engine.engineId])
+            _ = try await engineSwitch.switchToNativeSwift(botId: id,
+                historySnapshot: .init(botId: id, threads: [thread], messagesByThread: [:]))
+        }
+
+        func registerBot(id: String, name: String, off: Bool = false, hidden: Bool = false) async throws {
+            let bot = Bot(id: id, threadId: "main-" + id, name: name, title: "Fixture", description: "",
+                          notifications: false, color: "blue", unread: false,
+                          modelSelection: .init(instanceId: engine.engineId, model: "fixture"),
+                          createdAt: 1, hidden: hidden, off: off)
+            let json = try JSONEncoder().encode(bot)
+            try await database.upsertBot(.init(id: id, name: name, threadId: bot.threadId, createdAt: 1,
+                                               rawJSON: String(decoding: json, as: UTF8.self)))
+        }
+
+        func room(_ responder: GroupResponder?) async throws -> Room {
+            try await service.createRoom(.init(name: "Test", memberIds: ["a", "b"], cwd: "",
+                                               bulletin: "", defaultResponder: responder))
+        }
+
+        func send(_ text: String, room: Room) async throws -> [Frame] {
+            let stream = try await service.send(roomId: room.id, threadId: room.threadId, text: text)
+            var frames: [Frame] = []
+            for await frame in stream { frames.append(frame) }
+            return frames
+        }
+
+        func clean() { try? FileManager.default.removeItem(at: base) }
+    }
+}
+
+private actor RoomFixtureEngine: EngineDriver {
+    nonisolated let engineId = "room-fixture"
+    private let hold: Bool
+    private let replies: [String: String]
+    private var pending: [String: AsyncStream<TurnEvent>.Continuation] = [:]
+    private(set) var inputs: [TurnInput] = []
+    private(set) var cancelled: [String] = []
+
+    init(hold: Bool, replies: [String: String]) {
+        self.hold = hold
+        self.replies = replies
+    }
+
+    func sendTurn(input: TurnInput) -> AsyncStream<TurnEvent> {
+        inputs.append(input)
+        let (stream, output) = AsyncStream<TurnEvent>.makeStream()
+        output.yield(.textDelta(replies[input.botId] ?? "Reply from " + input.botId))
+        if hold { pending[input.threadId] = output }
+        else {
+            output.yield(.completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil))
+            output.finish()
+        }
+        return stream
+    }
+
+    func cancelTurn(threadId: String) {
+        cancelled.append(threadId)
+        pending.removeValue(forKey: threadId)?.finish()
+    }
+}
+
+private actor RoomFixtureCredentials: NativeServiceCredentialSource {
+    private var pause: Bool
+    private var waiter: CheckedContinuation<Void, Never>?
+    var waiting: Bool { waiter != nil }
+
+    init(pause: Bool = false) { self.pause = pause }
+
+    func credentials(forBotId botId: String) async -> NativeServiceCredentialResult {
+        if pause { await withCheckedContinuation { waiter = $0 } }
+        return .available(environment: ["FIXTURE_BOT": botId])
+    }
+
+    func release() {
+        pause = false
+        waiter?.resume()
+        waiter = nil
+    }
+}
+#endif

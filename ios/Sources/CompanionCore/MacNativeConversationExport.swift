@@ -88,6 +88,42 @@ public enum MacNativeConversationExport {
         }
     }
 
+    /// Collects the full transcripts of live bots and native rooms.
+    public static func conversations(database: DatabaseService) async throws -> MacFileExports.Conversations {
+        let storedBots = try await database.loadBots()
+        let rooms = try await database.loadNativeRooms()
+        let decoder = JSONDecoder()
+        var bots: [BotRecord] = []
+        var messagesByThread: [String: [MessageRecord]] = [:]
+        var skippedBots: [String] = []
+        for record in storedBots {
+            guard let bot = try? decoder.decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                  bot.id == record.id else {
+                skippedBots.append(record.name)
+                continue
+            }
+            let tasks = bot.tasks ?? []
+            bots.append(BotRecord(
+                id: bot.id, name: bot.name, threadId: bot.threadId,
+                createdAtMilliseconds: bot.createdAt, tasks: tasks
+            ))
+            let threadIds = tasks.isEmpty ? [bot.threadId] : tasks.map(\.threadId)
+            for threadId in threadIds where !isRoutineThread(threadId) && messagesByThread[threadId] == nil {
+                messagesByThread[threadId] = try await database.loadAllMessages(forThread: threadId)
+            }
+        }
+        for room in rooms where messagesByThread[room.threadId] == nil {
+            messagesByThread[room.threadId] = try await database.loadAllMessages(forThread: room.threadId)
+        }
+
+        let file = Self.file(bots: bots, rooms: rooms, messagesByThread: messagesByThread)
+        guard JSONSerialization.isValidJSONObject(file),
+              let data = try? JSONSerialization.data(withJSONObject: file) else {
+            throw MacFileExportError.unreadableAnswer
+        }
+        return try MacFileExports.Conversations(answer: data).withSkippedBots(skippedBots)
+    }
+
     /// The file the harness would answer with, built from the native store.
     ///
     /// The harness creates new bots at the front of its roster, then walks
@@ -95,16 +131,18 @@ public enum MacNativeConversationExport {
     /// record carries task order;  bot timestamps stand in for roster order,
     /// newest first, because the native table has no position column.  Loose
     /// SQLite thread rows not in a live bot's task list are not conversations
-    /// the harness exports.
-    /// The rooms are not here yet:  the native engine makes no room (BF-2732),
-    /// so the count is zero rather than a guess.
+    /// the harness exports.  Native rooms follow the bot conversations in
+    /// roster order, with one conversation per room.
     public static func file(
         bots: [BotRecord],
+        rooms: [Room] = [],
         messagesByThread: [String: [MessageRecord]],
         exportedAt: Date = Date()
     ) -> [String: Any] {
         var files: [Conversation] = []
-        var seen = Set<String>()
+        // The room's persisted thread assignment takes precedence over a
+        // stale task reference in a bot's JSON.
+        var seen = Set(rooms.map(\.threadId))
         // New harness bots are inserted at the front of the roster.  The
         // native table has no explicit position, so creation time is the
         // stable proxy;  bots made in the same millisecond keep the store's
@@ -143,10 +181,21 @@ public enum MacNativeConversationExport {
                 ))
             }
         }
+        for room in rooms {
+            files.append(Conversation(
+                threadId: room.threadId,
+                title: room.name,
+                createdAtMilliseconds: room.createdAt,
+                ownerKind: "channel",
+                ownerId: room.id,
+                ownerName: room.name,
+                messages: messages(messagesByThread[room.threadId] ?? [], isRoom: true)
+            ))
+        }
         return [
             "exportedAt": iso8601(exportedAt),
             "botCount": bots.count,
-            "channelCount": 0,
+            "channelCount": rooms.count,
             "conversationCount": files.count,
             "conversations": files.map(\.json),
         ]
@@ -165,23 +214,23 @@ public enum MacNativeConversationExport {
     /// the store's own values and the rest of the message is not lost.  The
     /// active path is the branch the conversation ended on:  the message the
     /// store marked as the leaf, and its parents, or the newest message when
-    /// the store marks none, which is the harness's own rule for a thread
-    /// with no branches.
-    public static func messages(_ records: [MessageRecord]) -> [Message] {
+    /// the store marks none.  A native room is a linear transcript, so
+    /// every room message is on its active path.
+    public static func messages(_ records: [MessageRecord], isRoom: Bool = false) -> [Message] {
         // A stable sort on the timestamp alone:  the records arrive in the
         // store's row order (loadAllMessages pages by rowid), and messages
         // written in the same millisecond keep that order, so the message
         // the conversation appended last stays last.
         let ordered = records.sorted { $0.createdAt < $1.createdAt }
-        let active = activePath(ordered)
+        let active = isRoom ? [] : activePath(ordered)
         return ordered.map { record in
             Message(
                 id: record.id,
                 at: record.createdAt * 1000,
-                role: record.role,
+                role: isRoom && record.role == "assistant" ? "bot" : record.role,
                 kind: record.kind,
                 text: record.content,
-                onActivePath: active.contains(record.id),
+                onActivePath: isRoom || active.contains(record.id),
                 model: record.model,
                 extra: extraJSON(record)
             )

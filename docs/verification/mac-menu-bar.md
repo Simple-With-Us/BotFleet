@@ -26,7 +26,9 @@ Export All Conversations… reads whichever host the window shows.  A harness a
 
 ## New Room
 
-File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  The row is off on the native engine.  Native room execution remains tracked by BF-2732.
+File › New Room… (⇧⌘N) opens the room sheet on the Mac with a name, working directory, bulletin, default responder, and member bots.  On This Mac, the native engine saves the room and its conversation together.  A connected server creates the room through the harness.  The window selects the new room and lists it under Rooms.  The sheet shows any refusal and stays open.
+
+Members keep the roster order.  An explicit bot mention takes precedence over the default responder.  Everyone Responds runs eligible members in room order, and each reply shows its bot.  A room keeps its own transcript through reopen, separate from each member’s conversations.  Stop Active Turn cancels the current round.
 
 ## Isolated Recipe
 
@@ -34,8 +36,8 @@ Run on a Mac with the repository's Swift toolchain:
 
 ```sh
 # Where the Help item leads, which conversation New Thread opened, the export
-# file names and indentation, and the room form's rules.
-swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests'
+# file names and indentation, room persistence, routing, and cancellation.
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests|NativeRoomPersistenceTests|NativeDesktopRoomServiceTests|NativeDesktopChatTests'
 
 # The phone cannot reach either export route, and only a Mac-only file builds them.
 pnpm vitest run companion/test/ios-client-parity.test.ts
@@ -58,13 +60,13 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 6. Repeat on This Mac with the Node harness uninstalled.  Send a message into the new conversation, return to Main Thread, and confirm the transcripts are separate.  Reopen the app and confirm the new conversation and its transcript are still available.  New Thread… is unavailable with a room selected, while the selected bot is working, or during creation.
 7. File › Export Bots… opens a save panel named after the team.  Save it and the sidebar says how many bots were exported;  cancel it and nothing is saved or said.  Open the file:  it is the playbook, as Markdown.
 8. File › Export All Conversations… opens a save panel named `botfleet-conversations-<today or yesterday>.json`, by the harness's own clock.  Save it, open it, and check that it is indented JSON with every conversation and that its count matches the sidebar's notice.
-9. With the window not connected, or an export already running, both export rows are off.  With the harness uninstalled, Export All Conversations… still works and writes the same file from the app's own store, while Export Bots… is off, because the app's own engine has no playbook yet.
-10. File › New Room… (⇧⌘N) opens the sheet.  Pick at least one bot and press Create:  the room appears under Rooms and is shown.  With no bot picked, Create is off;  with no harness, the row is off.
-11. Remove the lead bot of a lead-bot room in the sheet:  the lead moves to the first member left.
+9. With the window disconnected or while an export is running, both export rows are off.  On This Mac, both exports use the native store.
+10. On This Mac with two fixture bots, press ⇧⌘N, select both bots and Everyone Responds, and create a room.  Confirm it opens and appears under Rooms.  Send one fixture prompt and check for one user message followed by both replies, attributed in room order.  Use Stop Active Turn during a slow fixture reply and confirm the room becomes idle.
+11. Reopen the app in the same fixture and select the room.  Confirm its messages and attributions remain.  Export All Conversations… includes the room transcript and Export Bots… includes its setup.
+12. In the sheet, choose a lead bot and remove it from the selection.  The lead moves to the first selected member.
 
 ## What Is Still Open
 
 - **Import Bots…** is the team library (a preview, project scouting from a folder, and undo), which is a panel rather than a menu action.  It is BF-2731.
 - **Open Logs Folder** is not carried over, as above.
 - **View's Automations & Routines, Resource Triggers, Computer Control and Skills & Plugins** were main views in the Electron app and are Settings sections or nothing in the native window;  whether they come back as window sections is the owner's call.
-- **The playbook and the conversations file work on the app's own engine** (This Mac with the harness uninstalled) since BF-2730, and the native playbook is byte for byte the harness's own file.  Rooms are still missing there, which is BF-2732.
