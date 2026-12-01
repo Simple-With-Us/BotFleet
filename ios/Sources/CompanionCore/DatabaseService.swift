@@ -580,15 +580,26 @@ public actor DatabaseService {
     // MARK: - Thread Operations
 
     public func upsertThread(_ thread: ThreadRecord) throws {
-        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let sql = """
+        _ = try writeThread(thread, sql: """
         INSERT INTO threads (id, title, bot_id, created_at, updated_at)
         VALUES (?1, ?2, ?3, ?4, ?5)
         ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             bot_id = excluded.bot_id,
             updated_at = excluded.updated_at;
-        """
+        """)
+    }
+
+    /// Creates a conversation only if its bot still exists in the same store.
+    func insertThreadForExistingBot(_ thread: ThreadRecord) throws -> Bool {
+        try writeThread(thread, sql: """
+        INSERT INTO threads (id, title, bot_id, created_at, updated_at)
+        SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM bots WHERE id = ?3);
+        """) == 1
+    }
+
+    private func writeThread(_ thread: ThreadRecord, sql: String) throws -> Int32 {
+        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
@@ -608,6 +619,7 @@ public actor DatabaseService {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
+        return sqlite3_changes(db)
     }
 
     public func loadThreads(forBot botId: String? = nil, limit: Int = 100) throws -> [ThreadRecord] {

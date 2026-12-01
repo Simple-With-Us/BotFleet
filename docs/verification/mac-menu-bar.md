@@ -26,7 +26,7 @@ Export All Conversations… reads whichever host the window shows.  A harness a
 
 ## New Room
 
-File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  The row is off on the native engine, which makes bots only;  rooms and a second conversation there are BF-2732.
+File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  The row is off on the native engine.  Native room execution remains tracked by BF-2732.
 
 ## Isolated Recipe
 
@@ -46,7 +46,7 @@ xcodebuild -project BotFleet.xcodeproj -scheme BotFleetMac -configuration Debug 
   -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 ```
 
-Native Mac UI is verified through code review and CI, per the repository rule.  New Thread… needs a harness (on This Mac without one the native engine keeps each bot to its main conversation), is off while the bot works or a room is selected, and a harness also refuses it when the workspace keeps one conversation per bot;  the refusal is shown where the sidebar shows fleet actions.
+Native Mac UI is verified through code review and CI, per the repository rule.  New Thread… works on a harness and on This Mac’s native engine.  The action is unavailable while the bot is working, a room is selected, or creation is already in progress.  A harness may also refuse it when the workspace keeps one conversation per bot.  The sidebar reports a refusal.
 
 ## On An Installed App
 
@@ -55,7 +55,7 @@ Native Mac UI is verified through code review and CI, per the repository rule. 
 3. File › Close Window (⌘W) still closes the window.
 4. Help › BotFleet Documentation opens the repository in the default browser.
 5. Select a bot that is idle and press ⌘T.  A new conversation opens on it and the window shows it, under Main Thread in the middle column.
-6. With a room selected, a working bot, no harness, or a new conversation already on its way, New Thread… is off.
+6. Repeat on This Mac with the Node harness uninstalled.  Send a message into the new conversation, return to Main Thread, and confirm the transcripts are separate.  Reopen the app and confirm the new conversation and its transcript are still available.  New Thread… is unavailable with a room selected, while the selected bot is working, or during creation.
 7. File › Export Bots… opens a save panel named after the team.  Save it and the sidebar says how many bots were exported;  cancel it and nothing is saved or said.  Open the file:  it is the playbook, as Markdown.
 8. File › Export All Conversations… opens a save panel named `botfleet-conversations-<today or yesterday>.json`, by the harness's own clock.  Save it, open it, and check that it is indented JSON with every conversation and that its count matches the sidebar's notice.
 9. With the window not connected, or an export already running, both export rows are off.  With the harness uninstalled, Export All Conversations… still works and writes the same file from the app's own store, while Export Bots… is off, because the app's own engine has no playbook yet.
