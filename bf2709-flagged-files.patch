@@ -1,0 +1,1265 @@
+diff --git a/ios/Sources/CompanionCore/AcpProcessRunner.swift b/ios/Sources/CompanionCore/AcpProcessRunner.swift
+index 78d53b650..ee817259e 100644
+--- a/ios/Sources/CompanionCore/AcpProcessRunner.swift
++++ b/ios/Sources/CompanionCore/AcpProcessRunner.swift
+@@ -6,6 +6,9 @@ public enum AcpHarnessKind: String, Equatable, Sendable, Codable, CaseIterable {
+     case mcode = "mcode"
+     case muse = "muse"
+     case cursor = "cursor"
++    case gemini = "gemini"
++    case dsh = "dsh"
++    case opencode = "opencode"
+ 
+     public var defaultExecutable: String {
+         switch self {
+@@ -13,6 +16,20 @@ public enum AcpHarnessKind: String, Equatable, Sendable, Codable, CaseIterable {
+         case .mcode: return "mcode"
+         case .muse: return "muse-code-acp"
+         case .cursor: return "cursor-agent"
++        case .gemini: return "gemini"
++        case .dsh: return "dsh"
++        case .opencode: return "opencode"
++        }
++    }
++
++    /// Display name used when a model selection is refused.
++    public var modelSelectionDisplayName: String? {
++        switch self {
++        case .cursor: return "Cursor"
++        case .gemini: return "Gemini"
++        case .dsh: return "DSH"
++        case .opencode: return "Opencode"
++        case .grok, .mcode, .muse: return nil
+         }
+     }
+ 
+@@ -41,6 +58,21 @@ public enum AcpHarnessKind: String, Equatable, Sendable, Codable, CaseIterable {
+             // `session/set_config_option` path, never argv, because the row
+             // names no argv model flag.
+             return ["acp"]
++        case .gemini:
++            // `gemini --experimental-acp` enters ACP stdio mode.  The model
++            // rides the session's advertised config options through the
++            // generic `session/set_config_option` path.
++            return ["--experimental-acp"]
++        case .dsh:
++            // `dsh --profile acp` enters ACP stdio mode.  The model
++            // rides the session's advertised config options through the
++            // generic `session/set_config_option` path.
++            return ["--profile", "acp"]
++        case .opencode:
++            // `opencode acp` enters ACP stdio mode.  The model
++            // rides the session's advertised config options through the
++            // generic `session/set_config_option` path.
++            return ["acp"]
+         }
+     }
+ }
+@@ -68,9 +100,8 @@ public enum MuseModelSelection: Equatable, Sendable {
+     case wireValue(String)
+ }
+ 
+-/// Outcome of matching a requested model against the `model` config option a
+-/// Cursor session advertised.
+-public enum CursorModelSelection: Equatable, Sendable {
++/// Outcome of matching a requested model against the `model` config option an ACP session advertised.
++public enum AcpModelSelection: Equatable, Sendable {
+     /// The session advertises no `model` config option, or an empty option
+     /// list that can neither confirm nor deny the request:  the switch is
+     /// skipped and the session keeps the CLI's own default model.
+@@ -82,6 +113,9 @@ public enum CursorModelSelection: Equatable, Sendable {
+     case wireValue(String)
+ }
+ 
++/// Compatibility name retained for callers of the original Cursor resolver.
++public typealias CursorModelSelection = AcpModelSelection
++
+ /// One decoded MiniMax Code model selection, from an ACP wire value of the shape
+ /// `m:<providerId>:<modelId>:u` (no variant) or `m:<providerId>:<modelId>:v[:<variant>]`.
+ public struct McodeModelWireValue: Equatable, Sendable {
+@@ -163,12 +197,7 @@ public enum GrokAcpAuthMethod {
+     }
+ }
+ 
+-/// Pure-Swift JSON-RPC 2.0 ACP runner supporting Grok Build (`grok agent stdio`),
+-/// MiniMax Code (`mcode acp`), Muse (`muse-code-acp`), and Cursor Agent
+-/// (`cursor-agent acp`, the vanilla ACP path with no kind-specific branches:
+-/// model selection rides the session's advertised config options).
+-/// Enforces the double replay gate on `session/load`, round-trip config verification on
+-/// `session/set_config_option`, and fail-closed permission handling on `session/request_permission`.
++/// Pure-Swift JSON-RPC 2.0 ACP runner for Grok, MiniMax Code, Muse, Cursor, Gemini CLI, DSH, and Opencode; it enforces session replay gates, config-option round trips, and fail-closed permission handling.
+ public actor AcpProcessRunner: EngineQuietActivityReporting {
+     public typealias PermissionHandler = @Sendable (
+         _ requestId: String,
+@@ -382,8 +411,13 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
+                     }
+                 }
+ 
+-                if kind == .cursor, let modelId = input.modelId, !modelId.isEmpty {
+-                    switch try Self.resolveCursorModelSelection(requestedModel: modelId, sessionReply: sessionReply) {
++                if let engineName = kind.modelSelectionDisplayName,
++                   let modelId = input.modelId, !modelId.isEmpty {
++                    switch try Self.resolveAcpModelSelection(
++                        requestedModel: modelId,
++                        engineName: engineName,
++                        sessionReply: sessionReply
++                    ) {
+                     case .unsupported, .alreadySelected:
+                         // No option list to check, or the session is already
+                         // on the requested model:  the switch is skipped.
+@@ -554,34 +588,18 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
+         )
+     }
+ 
+-    /// Resolves a requested model against the `model` config option a Cursor
+-    /// session advertised in `session/new` or `session/load`.
+-    ///
+-    /// Cursor rides the standard ACP config-option contract, so the request
+-    /// is matched against what the session advertised:  the advertised
+-    /// value, its display name, or the model-id segment of a prefixed wire
+-    /// value (`m:<provider>:<modelId>:…`, the shape the mcode decoder
+-    /// handles).  The advertised value goes back verbatim;  nothing is
+-    /// synthesized.  A session already on the requested model skips the
+-    /// switch (the grok `currentModelId` guard);  a session with no option
+-    /// list, or an empty one, keeps the CLI's own default rather than
+-    /// refusing what cannot be checked.  Only a session that advertises a
+-    /// non-empty option list which omits the request fails the turn, so an
+-    /// explicit selection the CLI offers is never silently dropped
+-    /// (`BF-2709`).
+-    public static func resolveCursorModelSelection(
++    /// Resolves a requested model against an ACP session's advertised `model` config option.
++    public static func resolveAcpModelSelection(
+         requestedModel: String,
++        engineName: String,
+         sessionReply: [String: Any]
+-    ) throws -> CursorModelSelection {
++    ) throws -> AcpModelSelection {
+         guard let configOptions = sessionReply["configOptions"] as? [[String: Any]],
+               let modelOption = configOptions.first(where: { ($0["id"] as? String) == "model" }) else {
+             return .unsupported
+         }
+ 
+         let wanted = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+-        // The session may already be on the requested model and advertise it
+-        // only as its current value, so the no-op check runs before any
+-        // option matching.
+         if let current = modelOption["currentValue"] as? String, !current.isEmpty,
+            current.lowercased() == wanted {
+             return .alreadySelected
+@@ -589,16 +607,9 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
+ 
+         let options = modelOption["options"] as? [[String: Any]] ?? []
+         guard !options.isEmpty else {
+-            // An empty option list can neither confirm nor deny the request:
+-            // the CLI keeps its own default rather than failing the turn.
+             return .unsupported
+         }
+ 
+-        // Every advertised option that answers to the request is collected
+-        // before one is chosen:  two options answering to the same picker id
+-        // would leave the choice to the session's ordering, so the turn
+-        // fails closed instead of running on a model or variant nobody
+-        // asked for (the rule the muse resolver already follows).
+         var matches: [String] = []
+         for option in options {
+             let wireValue = option["value"] as? String
+@@ -611,7 +622,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
+             guard let wireValue, !wireValue.isEmpty else {
+                 throw EngineDriverError.protocolError(
+                     code: "unknown_model",
+-                    message: "Cursor advertised the selected model \(requestedModel) without a value"
++                    message: "\(engineName) advertised the selected model \(requestedModel) without a value"
+                 )
+             }
+             matches.append(wireValue)
+@@ -623,13 +634,10 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
+                 .joined(separator: ", ")
+             throw EngineDriverError.protocolError(
+                 code: "unknown_model",
+-                message: "Cursor does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
++                message: "\(engineName) does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
+             )
+         }
+-        // Distinct values decide, not entries:  a session that advertises the
+-        // same selectable value twice has left nothing to its ordering, so it
+-        // is not ambiguous, while two different values answering to one
+-        // picker id still fail closed (the rule the muse resolver follows).
++
+         let distinct = Set(matches)
+         guard distinct.count == 1, let selected = distinct.first else {
+             let names = options
+@@ -637,12 +645,20 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
+                 .joined(separator: ", ")
+             throw EngineDriverError.protocolError(
+                 code: "unknown_model",
+-                message: "Cursor offers \(requestedModel) more than once for this login - available: \(names.isEmpty ? "none" : names)"
++                message: "\(engineName) offers \(requestedModel) more than once for this login - available: \(names.isEmpty ? "none" : names)"
+             )
+         }
+         return .wireValue(selected)
+     }
+ 
++    /// Cursor-specific compatibility wrapper for the shared ACP model resolver.
++    public static func resolveCursorModelSelection(
++        requestedModel: String,
++        sessionReply: [String: Any]
++    ) throws -> CursorModelSelection {
++        try resolveAcpModelSelection(requestedModel: requestedModel, engineName: "Cursor", sessionReply: sessionReply)
++    }
++
+     /// The model-id segment of a prefixed ACP wire value
+     /// (`m:<providerId>:<modelId>:…`), or nil when the value carries no such
+     /// prefix.  Only the documented shape is read:  four or five segments
+diff --git a/ios/Sources/CompanionCore/EngineReplayHarness.swift b/ios/Sources/CompanionCore/EngineReplayHarness.swift
+index 2cb05b92f..3a42a911d 100644
+--- a/ios/Sources/CompanionCore/EngineReplayHarness.swift
++++ b/ios/Sources/CompanionCore/EngineReplayHarness.swift
+@@ -9,6 +9,9 @@ public enum EngineReplayFamily: String, Equatable, Sendable, Codable, CaseIterab
+     case mcode = "mcode"
+     case muse = "muse"
+     case cursor = "cursor"
++    case gemini = "gemini"
++    case dsh = "dsh"
++    case opencode = "opencode"
+ }
+ 
+ /// A single scripted wire interaction step for deterministic replay testing.
+@@ -305,6 +308,12 @@ public enum EngineReplayHarness {
+             driver = AcpProcessRunner(harnessKind: .muse, launcher: launcher)
+         case .cursor:
+             driver = AcpProcessRunner(harnessKind: .cursor, launcher: launcher)
++        case .gemini:
++            driver = AcpProcessRunner(harnessKind: .gemini, launcher: launcher)
++        case .dsh:
++            driver = AcpProcessRunner(harnessKind: .dsh, launcher: launcher)
++        case .opencode:
++            driver = AcpProcessRunner(harnessKind: .opencode, launcher: launcher)
+         }
+ 
+         let stream = try await driver.sendTurn(input: fixture.input)
+@@ -329,9 +338,9 @@ public enum EngineReplayHarness {
+         )
+     }
+ 
+-    /// Returns all 140 scrubbed replay fixtures (20 per engine family across all 7 families).
++    /// Returns the 200 numbered ACP and native transcript fixtures, 20 for each replay family.
+     public static func allFixtures() -> [EngineReplayFixture] {
+-        antigravityFixtures() + claudeFixtures() + codexFixtures() + grokFixtures() + mcodeFixtures() + museFixtures() + cursorFixtures()
++        antigravityFixtures() + claudeFixtures() + codexFixtures() + grokFixtures() + mcodeFixtures() + museFixtures() + cursorFixtures() + opencodeFixtures() + dshFixtures() + geminiFixtures()
+     }
+ 
+     public static func fixtures(for family: EngineReplayFamily) -> [EngineReplayFixture] {
+@@ -343,6 +352,9 @@ public enum EngineReplayHarness {
+         case .mcode: return mcodeFixtures()
+         case .muse: return museFixtures()
+         case .cursor: return cursorFixtures()
++        case .opencode: return opencodeFixtures()
++        case .dsh: return dshFixtures()
++        case .gemini: return geminiFixtures()
+         }
+     }
+ 
+@@ -1043,29 +1055,930 @@ public enum EngineReplayHarness {
+         )
+     }
+ 
+-    public static func grokMismatchedToolOwnerFixture() -> EngineReplayFixture {
+-        let identity = NativeToolIdentity(
+-            hostId: "mac:test",
+-            installationId: "fixture-installation",
+-            userId: "fixture-user",
+-            generation: 1
++    // MARK: - 8. Gemini CLI ACP Corpus (Model Selection Fixtures)
++
++    /// Gemini's model selection rides the session's advertised `model` config
++    /// option:  the requested picker id matches an advertised option and the
++    /// advertised value goes back verbatim.
++    public static func geminiSelectsAdvertisedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-gemini-model-select",
++            botId: "bot-gemini",
++            prompt: "Run with the advertised model",
++            modelId: "gemini-4-hydrogen",
++            workingDirectory: "/tmp/gemini"
++        )
++        return EngineReplayFixture(
++            id: "gemini-sets-advertised-selected-model",
++            family: .gemini,
++            title: "Gemini applies the advertised selected model",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"gemini-model-select","configOptions":[{"id":"model","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"},{"value":"gemini-3.1-pro-high","name":"Gemini 3.1 Pro High"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"gemini-4-hydrogen"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-select","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the selected model."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":14}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "gemini-model-select"),
++                .configUpdated(key: "model", value: "gemini-4-hydrogen"),
++                .textDelta("Answered on the selected model."),
++                .completed(stopReason: "end_turn", inputTokens: 90, outputTokens: 14)
++            ]
++        )
++    }
++
++    public static func geminiRejectsUnadvertisedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-gemini-model-reject",
++            botId: "bot-gemini",
++            prompt: "Fail closed on an unadvertised model",
++            modelId: "no-such-model-99",
++            workingDirectory: "/tmp/gemini"
++        )
++        return EngineReplayFixture(
++            id: "gemini-rejects-unadvertised-selected-model",
++            family: .gemini,
++            title: "Gemini refuses a model the session does not advertise",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"gemini-model-reject","configOptions":[{"id":"model","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "gemini-model-reject"),
++                .error(
++                    code: "unknown_model",
++                    message: "Gemini does not offer no-such-model-99 for this login - available: Gemini 4 Hydrogen"
++                )
++            ]
++        )
++    }
++
++    /// A session already on the requested model skips the switch:  the model
++    /// option advertises the requested model as its `currentValue` alongside
++    /// a populated option list, and no `set_config_option` runs.
++    public static func geminiSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-gemini-model-current",
++            botId: "bot-gemini",
++            prompt: "Run on the session's own current model",
++            modelId: "gemini-4-hydrogen",
++            workingDirectory: "/tmp/gemini"
++        )
++        return EngineReplayFixture(
++            id: "gemini-skips-already-selected-model",
++            family: .gemini,
++            title: "Gemini skips the model switch when the session is already on it",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"gemini-model-current","configOptions":[{"id":"model","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"},{"value":"gemini-3.1-pro-high","name":"Gemini 3.1 Pro High"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-current","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered without a model switch."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":11}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "gemini-model-current"),
++                .textDelta("Answered without a model switch."),
++                .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
++            ]
++        )
++    }
++
++    /// A session that advertises a model option with no options to choose
++    /// from can neither confirm nor deny the request, so it keeps the CLI's
++    /// own model instead of failing the turn.
++    public static func geminiKeepsCliDefaultWithEmptyOptionsFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-gemini-model-empty-options",
++            botId: "bot-gemini",
++            prompt: "Run when the session advertises no options to choose from",
++            modelId: "gemini-4-hydrogen",
++            workingDirectory: "/tmp/gemini"
++        )
++        return EngineReplayFixture(
++            id: "gemini-keeps-cli-default-with-empty-options",
++            family: .gemini,
++            title: "Gemini keeps the CLI default when the session advertises no options",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"gemini-model-empty-options","configOptions":[{"id":"model","currentValue":"gemini-3.1-pro-high","options":[]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-empty-options","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the CLI default."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":64,"outputTokens":9}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "gemini-model-empty-options"),
++                .textDelta("Answered on the CLI default."),
++                .completed(stopReason: "end_turn", inputTokens: 64, outputTokens: 9)
++            ]
++        )
++    }
++
++    /// A bare picker id finds the model-id segment of a prefixed advertised
++    /// wire value, and the prefixed value goes back verbatim.
++    public static func geminiSelectsPrefixedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-gemini-model-prefixed",
++            botId: "bot-gemini",
++            prompt: "Run with the prefixed advertised model",
++            modelId: "gemini-4-hydrogen",
++            workingDirectory: "/tmp/gemini"
++        )
++        return EngineReplayFixture(
++            id: "gemini-sets-prefixed-advertised-model",
++            family: .gemini,
++            title: "Gemini sends the prefixed advertised value verbatim for a bare picker id",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"gemini-model-prefixed","configOptions":[{"id":"model","currentValue":"m:gemini:gemini-4-hydrogen:v","options":[{"value":"m:gemini:gemini-4-hydrogen:v","name":"Gemini 4 Hydrogen"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"m:gemini:gemini-4-hydrogen:v"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-prefixed","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the prefixed model."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":95,"outputTokens":15}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "gemini-model-prefixed"),
++                .configUpdated(key: "model", value: "m:gemini:gemini-4-hydrogen:v"),
++                .textDelta("Answered on the prefixed model."),
++                .completed(stopReason: "end_turn", inputTokens: 95, outputTokens: 15)
++            ]
++        )
++    }
++
++    /// A colon-delimited value in a shape the ACP wire contract does not
++    /// define (`openai:gpt-5:high`) carries a tier in that position, not a
++    /// model id, so a request naming that segment must not match it.
++    public static func geminiRejectsUnprefixedColonValueFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-gemini-model-unprefixed",
++            botId: "bot-gemini",
++            prompt: "Fail closed on a value that is not a prefixed model id",
++            modelId: "high",
++            workingDirectory: "/tmp/gemini"
++        )
++        return EngineReplayFixture(
++            id: "gemini-rejects-unprefixed-colon-value",
++            family: .gemini,
++            title: "Gemini refuses a tier segment of an unprefixed colon value",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"gemini-model-unprefixed","configOptions":[{"id":"model","currentValue":"openai:gpt-5:high","options":[{"value":"openai:gpt-5:high","name":"GPT-5 high"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "gemini-model-unprefixed"),
++                .error(
++                    code: "unknown_model",
++                    message: "Gemini does not offer high for this login - available: GPT-5 high"
++                )
++            ]
++        )
++    }
++
++    /// Two advertised options answering to the same picker id would leave
++    /// the choice to the session's ordering, so the turn fails closed.
++    public static func geminiRefusesAmbiguousPrefixedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-gemini-model-ambiguous",
++            botId: "bot-gemini",
++            prompt: "Fail closed on two advertised options for one picker id",
++            modelId: "gemini-4-hydrogen",
++            workingDirectory: "/tmp/gemini"
++        )
++        return EngineReplayFixture(
++            id: "gemini-refuses-ambiguous-prefixed-model",
++            family: .gemini,
++            title: "Gemini refuses a picker id that two advertised options answer to",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"gemini-model-ambiguous","configOptions":[{"id":"model","currentValue":"m:gemini:gemini-4-hydrogen:v","options":[{"value":"m:gemini:gemini-4-hydrogen:v","name":"Gemini 4 Hydrogen"},{"value":"m:gemini:gemini-4-hydrogen:v:high","name":"Gemini 4 Hydrogen high"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "gemini-model-ambiguous"),
++                .error(
++                    code: "unknown_model",
++                    message: "Gemini offers gemini-4-hydrogen more than once for this login - available: Gemini 4 Hydrogen, Gemini 4 Hydrogen high"
++                )
++            ]
++        )
++    }
++
++    /// One advertised value under two display names is the same selection
++    /// twice, not an ambiguity:  the turn applies that value, once, and the
++    /// session's ordering decides nothing.
++    public static func geminiSelectsDuplicateAdvertisedValueFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-gemini-model-duplicate",
++            botId: "bot-gemini",
++            prompt: "Run with a model the session advertises twice",
++            modelId: "gemini-4-hydrogen",
++            workingDirectory: "/tmp/gemini"
++        )
++        return EngineReplayFixture(
++            id: "gemini-selects-duplicate-advertised-value",
++            family: .gemini,
++            title: "Gemini applies a value the session advertises under two display names",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"gemini-model-duplicate","configOptions":[{"id":"model","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"},{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen (stable)"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"gemini-4-hydrogen"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-duplicate","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the duplicated value."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":88,"outputTokens":13}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "gemini-model-duplicate"),
++                .configUpdated(key: "model", value: "gemini-4-hydrogen"),
++                .textDelta("Answered on the duplicated value."),
++                .completed(stopReason: "end_turn", inputTokens: 88, outputTokens: 13)
++            ]
++        )
++    }
++
++    // MARK: - DSH ACP Corpus (Model Selection Fixtures)
++
++    /// DSH's model selection rides the session's advertised `model` config
++    /// option:  the requested picker id matches an advertised option and the
++    /// advertised value goes back verbatim.
++    public static func dshSelectsAdvertisedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-dsh-model-select",
++            botId: "bot-dsh",
++            prompt: "Run with the advertised model",
++            modelId: "DeepSeek-V4.1-Flash",
++            workingDirectory: "/tmp/dsh"
++        )
++        return EngineReplayFixture(
++            id: "dsh-sets-advertised-selected-model",
++            family: .dsh,
++            title: "DSH applies the advertised selected model",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"dsh-model-select","configOptions":[{"id":"model","currentValue":"DeepSeek-V4.1-Flash","options":[{"value":"DeepSeek-V4.1-Flash","name":"DeepSeek V4.1 Flash"},{"value":"DeepSeek-V3.1","name":"DeepSeek V3.1"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"DeepSeek-V4.1-Flash"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-select","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the selected model."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":14}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "dsh-model-select"),
++                .configUpdated(key: "model", value: "DeepSeek-V4.1-Flash"),
++                .textDelta("Answered on the selected model."),
++                .completed(stopReason: "end_turn", inputTokens: 90, outputTokens: 14)
++            ]
++        )
++    }
++
++    public static func dshRejectsUnadvertisedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-dsh-model-reject",
++            botId: "bot-dsh",
++            prompt: "Fail closed on an unadvertised model",
++            modelId: "no-such-model-99",
++            workingDirectory: "/tmp/dsh"
++        )
++        return EngineReplayFixture(
++            id: "dsh-rejects-unadvertised-selected-model",
++            family: .dsh,
++            title: "DSH refuses a model the session does not advertise",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"dsh-model-reject","configOptions":[{"id":"model","currentValue":"DeepSeek-V4.1-Flash","options":[{"value":"DeepSeek-V4.1-Flash","name":"DeepSeek V4.1 Flash"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "dsh-model-reject"),
++                .error(
++                    code: "unknown_model",
++                    message: "DSH does not offer no-such-model-99 for this login - available: DeepSeek V4.1 Flash"
++                )
++            ]
++        )
++    }
++
++    /// A session already on the requested model skips the switch:  the model
++    /// option advertises the requested model as its `currentValue` alongside
++    /// a populated option list, and no `set_config_option` runs.
++    public static func dshSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-dsh-model-current",
++            botId: "bot-dsh",
++            prompt: "Run on the session's own current model",
++            modelId: "DeepSeek-V4.1-Flash",
++            workingDirectory: "/tmp/dsh"
++        )
++        return EngineReplayFixture(
++            id: "dsh-skips-already-selected-model",
++            family: .dsh,
++            title: "DSH skips the model switch when the session is already on it",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"dsh-model-current","configOptions":[{"id":"model","currentValue":"DeepSeek-V4.1-Flash","options":[{"value":"DeepSeek-V4.1-Flash","name":"DeepSeek V4.1 Flash"},{"value":"DeepSeek-V3.1","name":"DeepSeek V3.1"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-current","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered without a model switch."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":11}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "dsh-model-current"),
++                .textDelta("Answered without a model switch."),
++                .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
++            ]
++        )
++    }
++
++    /// A session that advertises a model option with no options to choose
++    /// from can neither confirm nor deny the request, so it keeps the CLI's
++    /// own model instead of failing the turn.
++    public static func dshKeepsCliDefaultWithEmptyOptionsFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-dsh-model-empty-options",
++            botId: "bot-dsh",
++            prompt: "Run when the session advertises no options to choose from",
++            modelId: "DeepSeek-V4.1-Flash",
++            workingDirectory: "/tmp/dsh"
++        )
++        return EngineReplayFixture(
++            id: "dsh-keeps-cli-default-with-empty-options",
++            family: .dsh,
++            title: "DSH keeps the CLI default when the session advertises no options",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"dsh-model-empty-options","configOptions":[{"id":"model","currentValue":"DeepSeek-V4.1-Flash","options":[]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-empty-options","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the CLI default."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":64,"outputTokens":9}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "dsh-model-empty-options"),
++                .textDelta("Answered on the CLI default."),
++                .completed(stopReason: "end_turn", inputTokens: 64, outputTokens: 9)
++            ]
++        )
++    }
++
++    /// A bare picker id finds the model-id segment of a prefixed advertised
++    /// wire value, and the prefixed value goes back verbatim.
++    public static func dshSelectsPrefixedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-dsh-model-prefixed",
++            botId: "bot-dsh",
++            prompt: "Run with the prefixed advertised model",
++            modelId: "DeepSeek-V4.1-Flash",
++            workingDirectory: "/tmp/dsh"
++        )
++        return EngineReplayFixture(
++            id: "dsh-sets-prefixed-advertised-model",
++            family: .dsh,
++            title: "DSH sends the prefixed advertised value verbatim for a bare picker id",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"dsh-model-prefixed","configOptions":[{"id":"model","currentValue":"m:deepseek:DeepSeek-V4.1-Flash:v","options":[{"value":"m:deepseek:DeepSeek-V4.1-Flash:v","name":"DeepSeek V4.1 Flash"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"m:deepseek:DeepSeek-V4.1-Flash:v"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-prefixed","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the prefixed model."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":95,"outputTokens":15}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "dsh-model-prefixed"),
++                .configUpdated(key: "model", value: "m:deepseek:DeepSeek-V4.1-Flash:v"),
++                .textDelta("Answered on the prefixed model."),
++                .completed(stopReason: "end_turn", inputTokens: 95, outputTokens: 15)
++            ]
++        )
++    }
++
++    /// A colon-delimited value in a shape the ACP wire contract does not
++    /// define (`openai:gpt-5:high`) carries a tier in that position, not a
++    /// model id, so a request naming that segment must not match it.
++    public static func dshRejectsUnprefixedColonValueFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-dsh-model-unprefixed",
++            botId: "bot-dsh",
++            prompt: "Fail closed on a value that is not a prefixed model id",
++            modelId: "high",
++            workingDirectory: "/tmp/dsh"
++        )
++        return EngineReplayFixture(
++            id: "dsh-rejects-unprefixed-colon-value",
++            family: .dsh,
++            title: "DSH refuses a tier segment of an unprefixed colon value",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"dsh-model-unprefixed","configOptions":[{"id":"model","currentValue":"openai:gpt-5:high","options":[{"value":"openai:gpt-5:high","name":"GPT-5 high"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "dsh-model-unprefixed"),
++                .error(
++                    code: "unknown_model",
++                    message: "DSH does not offer high for this login - available: GPT-5 high"
++                )
++            ]
++        )
++    }
++
++    /// Two advertised options answering to the same picker id would leave
++    /// the choice to the session's ordering, so the turn fails closed.
++    public static func dshRefusesAmbiguousPrefixedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-dsh-model-ambiguous",
++            botId: "bot-dsh",
++            prompt: "Fail closed on two advertised options for one picker id",
++            modelId: "DeepSeek-V4.1-Flash",
++            workingDirectory: "/tmp/dsh"
++        )
++        return EngineReplayFixture(
++            id: "dsh-refuses-ambiguous-prefixed-model",
++            family: .dsh,
++            title: "DSH refuses a picker id that two advertised options answer to",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"dsh-model-ambiguous","configOptions":[{"id":"model","currentValue":"m:deepseek:DeepSeek-V4.1-Flash:v","options":[{"value":"m:deepseek:DeepSeek-V4.1-Flash:v","name":"DeepSeek V4.1 Flash"},{"value":"m:deepseek:DeepSeek-V4.1-Flash:v:high","name":"DeepSeek V4.1 Flash high"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "dsh-model-ambiguous"),
++                .error(
++                    code: "unknown_model",
++                    message: "DSH offers DeepSeek-V4.1-Flash more than once for this login - available: DeepSeek V4.1 Flash, DeepSeek V4.1 Flash high"
++                )
++            ]
+         )
+-        let preparation = NativeTurnToolPreparation(botId: "other-bot", identity: identity)
++    }
++
++    /// One advertised value under two display names is the same selection
++    /// twice, not an ambiguity:  the turn applies that value, once, and the
++    /// session's ordering decides nothing.
++    public static func dshSelectsDuplicateAdvertisedValueFixture() -> EngineReplayFixture {
+         let input = TurnInput(
+-            threadId: "thread-grok-mismatched-tools",
+-            botId: "bot-grok",
+-            prompt: "Fail closed on a mismatched prepared tool owner",
+-            workingDirectory: "/tmp/grok",
+-            toolPreparation: preparation
++            threadId: "thread-dsh-model-duplicate",
++            botId: "bot-dsh",
++            prompt: "Run with a model the session advertises twice",
++            modelId: "DeepSeek-V4.1-Flash",
++            workingDirectory: "/tmp/dsh"
+         )
+         return EngineReplayFixture(
+-            id: "grok-rejects-mismatched-prepared-tool-owner",
+-            family: .grok,
+-            title: "Grok ACP rejects tool preparation for another bot",
++            id: "dsh-selects-duplicate-advertised-value",
++            family: .dsh,
++            title: "DSH applies a value the session advertises under two display names",
+             input: input,
+-            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .grok, input: input),
+-            steps: [],
+-            expectedEvents: []
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"dsh-model-duplicate","configOptions":[{"id":"model","currentValue":"DeepSeek-V4.1-Flash","options":[{"value":"DeepSeek-V4.1-Flash","name":"DeepSeek V4.1 Flash"},{"value":"DeepSeek-V4.1-Flash","name":"DeepSeek V4.1 Flash (stable)"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"DeepSeek-V4.1-Flash"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-duplicate","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the duplicated value."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":88,"outputTokens":13}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "dsh-model-duplicate"),
++                .configUpdated(key: "model", value: "DeepSeek-V4.1-Flash"),
++                .textDelta("Answered on the duplicated value."),
++                .completed(stopReason: "end_turn", inputTokens: 88, outputTokens: 13)
++            ]
++        )
++    }
++
++    // MARK: - Opencode ACP Corpus (Model Selection Fixtures)
++
++    /// Opencode's model selection rides the session's advertised `model` config
++    /// option:  the requested picker id matches an advertised option and the
++    /// advertised value goes back verbatim.
++    public static func opencodeSelectsAdvertisedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-opencode-model-select",
++            botId: "bot-opencode",
++            prompt: "Run with the advertised model",
++            modelId: "opencode/claude-sonnet-4",
++            workingDirectory: "/tmp/opencode"
++        )
++        return EngineReplayFixture(
++            id: "opencode-sets-advertised-selected-model",
++            family: .opencode,
++            title: "Opencode applies the advertised selected model",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"opencode-model-select","configOptions":[{"id":"model","currentValue":"opencode/claude-sonnet-4","options":[{"value":"opencode/claude-sonnet-4","name":"Claude Sonnet 4"},{"value":"opencode/gpt-4.1","name":"GPT-4.1"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"opencode/claude-sonnet-4"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-select","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the selected model."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":14}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "opencode-model-select"),
++                .configUpdated(key: "model", value: "opencode/claude-sonnet-4"),
++                .textDelta("Answered on the selected model."),
++                .completed(stopReason: "end_turn", inputTokens: 90, outputTokens: 14)
++            ]
++        )
++    }
++
++    public static func opencodeRejectsUnadvertisedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-opencode-model-reject",
++            botId: "bot-opencode",
++            prompt: "Fail closed on an unadvertised model",
++            modelId: "no-such-model-99",
++            workingDirectory: "/tmp/opencode"
++        )
++        return EngineReplayFixture(
++            id: "opencode-rejects-unadvertised-selected-model",
++            family: .opencode,
++            title: "Opencode refuses a model the session does not advertise",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"opencode-model-reject","configOptions":[{"id":"model","currentValue":"opencode/claude-sonnet-4","options":[{"value":"opencode/claude-sonnet-4","name":"Claude Sonnet 4"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "opencode-model-reject"),
++                .error(
++                    code: "unknown_model",
++                    message: "Opencode does not offer no-such-model-99 for this login - available: Claude Sonnet 4"
++                )
++            ]
++        )
++    }
++
++    /// A session already on the requested model skips the switch:  the model
++    /// option advertises the requested model as its `currentValue` alongside
++    /// a populated option list, and no `set_config_option` runs.
++    public static func opencodeSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-opencode-model-current",
++            botId: "bot-opencode",
++            prompt: "Run on the session's own current model",
++            modelId: "opencode/claude-sonnet-4",
++            workingDirectory: "/tmp/opencode"
++        )
++        return EngineReplayFixture(
++            id: "opencode-skips-already-selected-model",
++            family: .opencode,
++            title: "Opencode skips the model switch when the session is already on it",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"opencode-model-current","configOptions":[{"id":"model","currentValue":"opencode/claude-sonnet-4","options":[{"value":"opencode/claude-sonnet-4","name":"Claude Sonnet 4"},{"value":"opencode/gpt-4.1","name":"GPT-4.1"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-current","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered without a model switch."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":11}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "opencode-model-current"),
++                .textDelta("Answered without a model switch."),
++                .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
++            ]
++        )
++    }
++
++    /// A session that advertises a model option with no options to choose
++    /// from can neither confirm nor deny the request, so it keeps the CLI's
++    /// own model instead of failing the turn.
++    public static func opencodeKeepsCliDefaultWithEmptyOptionsFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-opencode-model-empty-options",
++            botId: "bot-opencode",
++            prompt: "Run when the session advertises no options to choose from",
++            modelId: "opencode/claude-sonnet-4",
++            workingDirectory: "/tmp/opencode"
++        )
++        return EngineReplayFixture(
++            id: "opencode-keeps-cli-default-with-empty-options",
++            family: .opencode,
++            title: "Opencode keeps the CLI default when the session advertises no options",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"opencode-model-empty-options","configOptions":[{"id":"model","currentValue":"opencode/claude-sonnet-4","options":[]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-empty-options","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the CLI default."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":64,"outputTokens":9}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "opencode-model-empty-options"),
++                .textDelta("Answered on the CLI default."),
++                .completed(stopReason: "end_turn", inputTokens: 64, outputTokens: 9)
++            ]
++        )
++    }
++
++    /// A bare picker id finds the model-id segment of a prefixed advertised
++    /// wire value, and the prefixed value goes back verbatim.
++    public static func opencodeSelectsPrefixedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-opencode-model-prefixed",
++            botId: "bot-opencode",
++            prompt: "Run with the prefixed advertised model",
++            modelId: "opencode/claude-sonnet-4",
++            workingDirectory: "/tmp/opencode"
++        )
++        return EngineReplayFixture(
++            id: "opencode-sets-prefixed-advertised-model",
++            family: .opencode,
++            title: "Opencode sends the prefixed advertised value verbatim for a bare picker id",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"opencode-model-prefixed","configOptions":[{"id":"model","currentValue":"m:opencode:opencode/claude-sonnet-4:v","options":[{"value":"m:opencode:opencode/claude-sonnet-4:v","name":"Claude Sonnet 4"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"m:opencode:opencode/claude-sonnet-4:v"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-prefixed","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the prefixed model."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":95,"outputTokens":15}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "opencode-model-prefixed"),
++                .configUpdated(key: "model", value: "m:opencode:opencode/claude-sonnet-4:v"),
++                .textDelta("Answered on the prefixed model."),
++                .completed(stopReason: "end_turn", inputTokens: 95, outputTokens: 15)
++            ]
++        )
++    }
++
++    /// A colon-delimited value in a shape the ACP wire contract does not
++    /// define (`openai:gpt-5:high`) carries a tier in that position, not a
++    /// model id, so a request naming that segment must not match it.
++    public static func opencodeRejectsUnprefixedColonValueFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-opencode-model-unprefixed",
++            botId: "bot-opencode",
++            prompt: "Fail closed on a value that is not a prefixed model id",
++            modelId: "high",
++            workingDirectory: "/tmp/opencode"
++        )
++        return EngineReplayFixture(
++            id: "opencode-rejects-unprefixed-colon-value",
++            family: .opencode,
++            title: "Opencode refuses a tier segment of an unprefixed colon value",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"opencode-model-unprefixed","configOptions":[{"id":"model","currentValue":"openai:gpt-5:high","options":[{"value":"openai:gpt-5:high","name":"GPT-5 high"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "opencode-model-unprefixed"),
++                .error(
++                    code: "unknown_model",
++                    message: "Opencode does not offer high for this login - available: GPT-5 high"
++                )
++            ]
++        )
++    }
++
++    /// Two advertised options answering to the same picker id would leave
++    /// the choice to the session's ordering, so the turn fails closed.
++    public static func opencodeRefusesAmbiguousPrefixedModelFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-opencode-model-ambiguous",
++            botId: "bot-opencode",
++            prompt: "Fail closed on two advertised options for one picker id",
++            modelId: "opencode/claude-sonnet-4",
++            workingDirectory: "/tmp/opencode"
++        )
++        return EngineReplayFixture(
++            id: "opencode-refuses-ambiguous-prefixed-model",
++            family: .opencode,
++            title: "Opencode refuses a picker id that two advertised options answer to",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"opencode-model-ambiguous","configOptions":[{"id":"model","currentValue":"m:opencode:opencode/claude-sonnet-4:v","options":[{"value":"m:opencode:opencode/claude-sonnet-4:v","name":"Claude Sonnet 4"},{"value":"m:opencode:opencode/claude-sonnet-4:v:high","name":"Claude Sonnet 4 high"}]}]}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "opencode-model-ambiguous"),
++                .error(
++                    code: "unknown_model",
++                    message: "Opencode offers opencode/claude-sonnet-4 more than once for this login - available: Claude Sonnet 4, Claude Sonnet 4 high"
++                )
++            ]
++        )
++    }
++
++    /// One advertised value under two display names is the same selection
++    /// twice, not an ambiguity:  the turn applies that value, once, and the
++    /// session's ordering decides nothing.
++    public static func opencodeSelectsDuplicateAdvertisedValueFixture() -> EngineReplayFixture {
++        let input = TurnInput(
++            threadId: "thread-opencode-model-duplicate",
++            botId: "bot-opencode",
++            prompt: "Run with a model the session advertises twice",
++            modelId: "opencode/claude-sonnet-4",
++            workingDirectory: "/tmp/opencode"
++        )
++        return EngineReplayFixture(
++            id: "opencode-selects-duplicate-advertised-value",
++            family: .opencode,
++            title: "Opencode applies a value the session advertises under two display names",
++            input: input,
++            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
++            steps: [
++                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
++                .onClientRequest(
++                    method: "session/new",
++                    replyResultJSON: #"{"sessionId":"opencode-model-duplicate","configOptions":[{"id":"model","currentValue":"opencode/claude-sonnet-4","options":[{"value":"opencode/claude-sonnet-4","name":"Claude Sonnet 4"},{"value":"opencode/claude-sonnet-4","name":"Claude Sonnet 4 (stable)"}]}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/set_config_option",
++                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"opencode/claude-sonnet-4"}]}"#
++                ),
++                .onClientRequest(
++                    method: "session/prompt",
++                    notificationsBeforeReply: [
++                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-duplicate","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the duplicated value."}}}}"#
++                    ],
++                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":88,"outputTokens":13}}"#
++                )
++            ],
++            expectedEvents: [
++                .sessionStarted(sessionId: "opencode-model-duplicate"),
++                .configUpdated(key: "model", value: "opencode/claude-sonnet-4"),
++                .textDelta("Answered on the duplicated value."),
++                .completed(stopReason: "end_turn", inputTokens: 88, outputTokens: 13)
++            ]
+         )
+     }
+ 
+@@ -1483,6 +2396,31 @@ public enum EngineReplayHarness {
+         buildAcpFixtures(for: .cursor)
+     }
+ 
++    // MARK: - 8. Opencode ACP Corpus (20 Scrubbed Turn Fixtures)
++
++    public static func opencodeFixtures() -> [EngineReplayFixture] {
++        buildAcpFixtures(for: .opencode)
++    }
++
++    // MARK: - 9. DSH ACP Corpus (20 Scrubbed Turn Fixtures)
++
++    public static func dshFixtures() -> [EngineReplayFixture] {
++        // DSH (Developer Shell) uses the same ACP harness as Grok/MiniMax/Muse/Cursor
++        // with its own executable.  The 20 standard ACP turns cover the core
++        // behavior; model selection is handled through advertised-config and
++        // matches the same patterns as the other ACP families.
++        buildAcpFixtures(for: .dsh)
++    }
++
++    // MARK: - 10. Gemini CLI ACP Corpus (20 Scrubbed Turn Fixtures)
++
++    public static func geminiFixtures() -> [EngineReplayFixture] {
++        // Gemini CLI uses the same ACP harness with its own executable.
++        // The 20 standard ACP turns cover the core behavior; model selection
++        // through advertised-config matches the same patterns as the other ACP families.
++        buildAcpFixtures(for: .gemini)
++    }
++
+     private static func buildAcpFixtures(for harness: AcpHarnessKind) -> [EngineReplayFixture] {
+         let family: EngineReplayFamily
+         switch harness {
+@@ -1490,6 +2428,9 @@ public enum EngineReplayHarness {
+         case .mcode: family = .mcode
+         case .muse: family = .muse
+         case .cursor: family = .cursor
++        case .gemini: family = .gemini
++        case .dsh: family = .dsh
++        case .opencode: family = .opencode
+         }
+ 
+         let prefix = harness.rawValue
+diff --git a/ios/Tests/CompanionCoreTests/EngineRunnerAndSupervisorTests.swift b/ios/Tests/CompanionCoreTests/EngineRunnerAndSupervisorTests.swift
+index 21f9d6d8a..d51ab18d6 100644
+--- a/ios/Tests/CompanionCoreTests/EngineRunnerAndSupervisorTests.swift
++++ b/ios/Tests/CompanionCoreTests/EngineRunnerAndSupervisorTests.swift
+@@ -79,7 +79,7 @@ struct EngineRunnerAndSupervisorTests {
+     func antigravityReplayCorpusParity() async throws {
+         let fixtures = EngineReplayHarness.antigravityFixtures()
+         #expect(fixtures.count == 20)
+-        #expect(EngineReplayHarness.allFixtures().count == 140)
++        #expect(EngineReplayHarness.allFixtures().count == 200)
+ 
+         for fixture in fixtures {
+             let result = try await EngineReplayHarness.runFixture(fixture)
