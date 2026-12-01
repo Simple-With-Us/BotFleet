@@ -210,8 +210,13 @@ public struct NativeDesktopChat: Sendable {
     /// a gate refuses the message before any engine runs.  Cancelling the
     /// returned stream cancels the turn; the window then clears its own live
     /// bubble with `CompanionState.clearStream`.
-    public func send(botId: String, threadId: String, text: String) async throws -> AsyncStream<Frame> {
-        let events = try await service.send(botId: botId, threadId: threadId, text: text)
+    public func send(
+        botId: String,
+        threadId: String,
+        text: String,
+        roomId: String? = nil
+    ) async throws -> AsyncStream<Frame> {
+        let events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
         let source = self.source
         return NativeDesktopChatFrames.frames(
             from: events,
