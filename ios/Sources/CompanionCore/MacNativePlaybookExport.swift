@@ -136,20 +136,30 @@ public enum MacNativePlaybookExport {
         }
 
         var playbooks: [Playbook] = []
+        // The text of each exported playbook as it was stored, so two bots
+        // that share one are compared the way the harness compares them.
+        var storedText: [Playbook] = []
         var playbookKeys = Set<String>()
         var agentPlaybooks: [String: [String]] = [:]
+        // The exported playbooks for each stored key, so a playbook two bots
+        // share is exported once even when its stored key is not already
+        // portable.  A stored key can carry more than one playbook, so every
+        // one of them is kept, and a bot that carries the same text again
+        // finds the one it shares.
+        var exportedByStoredKey: [String: [Int]] = [:]
         for bot in ordered {
             let agentKey = idToKey[bot.id] ?? ""
             var assigned: [String] = []
-            for playbook in bot.playbooks {
-                let playbook = playbook.trimmed
-                if let existing = playbooks.first(where: { $0.key == playbook.key }), samePlaybook(playbook, existing) {
-                    assigned.append(existing.key)
+            for stored in bot.playbooks {
+                let playbook = stored.trimmed
+                let candidates = exportedByStoredKey[stored.key] ?? []
+                if let index = candidates.first(where: { samePlaybook(stored, storedText[$0]) }) {
+                    assigned.append(playbooks[index].key)
                     continue
                 }
-                var key = playbook.key
-                if playbooks.contains(where: { $0.key == playbook.key }) {
-                    key = "\(agentKey)-\(playbook.key)"
+                var key = stored.key
+                if !candidates.isEmpty {
+                    key = "\(agentKey)-\(stored.key)"
                 }
                 key = portableKey(key, fallback: "\(agentKey)-playbook", used: &playbookKeys)
                 if !playbooks.contains(where: { $0.key == key }) {
@@ -160,6 +170,8 @@ public enum MacNativePlaybookExport {
                         triggers: playbook.triggers,
                         instructions: playbook.instructions
                     ))
+                    storedText.append(stored)
+                    exportedByStoredKey[stored.key, default: []].append(playbooks.count - 1)
                 }
                 assigned.append(key)
             }
