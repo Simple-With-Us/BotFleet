@@ -39,7 +39,7 @@ The Mac-asleep iPhone profile is a separate recipe, not a variant of the awake s
 
 ## Retired Recipes (Dec 1, 2026)
 
-The topology ruling of Nov 26 puts the server first with the native Mac app and iOS as clients, and BF-2514 retired the Mac's Node harness.  The Mac therefore does not become a worker for the server, and the recipes that need a second harness on a Mac are retired with that ruling.
+The topology ruling of Nov 26 puts the server first with the native Mac app and iOS as clients, and BF-2514 retired the Mac's Node harness.  The Mac therefore does not become a worker for the server, and the recipes that need a Node harness on a Mac are retired with that ruling.
 
 **The retired recipes** are the twelve that start a harness on the Mac and a harness on the server and measure the split between the two, and that topology no longer exists:   the nine in the table above (`fresh-mac-only-install`, `server-first-placement`, `server-saturation-overflow`, `both-hosts-pressure-queue`, `disconnect-no-duplicate`, `mode-change-fence`, `forced-takeover-and-return`, `rollback-keeps-epoch` and `connect-and-revert-clean`), and the three in [Headroom Evidence](headroom.md) (`settings-saved-vs-applied`, `headroom-enforced-mac` and `mac-high-cpu-accepted`).
 
