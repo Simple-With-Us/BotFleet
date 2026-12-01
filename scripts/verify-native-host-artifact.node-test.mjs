@@ -239,11 +239,13 @@ test("a directory this script did not make is refused and never removed, however
   const target = mkdtempSync(join(tmpdir(), "link-target-"));
   writeFileSync(join(target, "kept"), "x");
   const link = join(realpathSync(tmpdir()), "bf-native-host-mount-link");
+  rmSync(link, { force: true }); // a stale link from an aborted run must not fail this test
   symlinkSync(target, link);
   kept.push(target);
-  assert.throws(() => unmount(link), /not a directory this script made/);
-  assert.equal(existsSync(join(target, "kept")), true, "the link's target is untouched");
-  rmSync(link);
+  try {
+    assert.throws(() => unmount(link), /not a directory this script made/);
+    assert.equal(existsSync(join(target, "kept")), true, "the link's target is untouched");
+  } finally { rmSync(link, { force: true }); }
 
   // The root, and nothing.
   refuses(sep, "the root of the file system");
