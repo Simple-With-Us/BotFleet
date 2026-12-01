@@ -118,6 +118,7 @@ public actor NativeDesktopChatService {
             if !members.contains(memberId) { members.append(memberId) }
         }
         guard !members.isEmpty else { throw NativeDesktopChatError.roomWithoutMembers }
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let roomId = "room-\(UUID().uuidString.lowercased())"
         let threadId = "thread-\(UUID().uuidString.lowercased())"
         let now = Date().timeIntervalSince1970
