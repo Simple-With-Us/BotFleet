@@ -32,6 +32,10 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
             return "Type a message first."
         case .botNotRegistered(let botId):
             return "Bot \(botId) has no native engine on this Mac yet."
+        case .roomWithoutMembers:
+            return "Pick at least one bot with an engine on this Mac for the room."
+        case .roomNotOwned(let roomId):
+            return "Room \(roomId) is not in the native store, or this bot is not a member of it."
         case .threadNotOwned(let threadId):
             return "Thread \(threadId) does not belong to this bot in the native store."
         case .held(.waitingForLogin):
