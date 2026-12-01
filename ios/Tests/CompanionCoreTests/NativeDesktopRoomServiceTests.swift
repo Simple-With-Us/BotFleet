@@ -102,8 +102,8 @@ struct NativeDesktopRoomServiceTests {
         let fixture = try await Fixture.make(holdEngine: true)
         defer { fixture.clean() }
         let room = try await fixture.room(.init(kind: "everyone"))
-        let stream = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
-        let consumer = Task { for await _ in stream {} }
+        let turn = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
+        let consumer = Task { for await _ in turn.frames {} }
         try await waitUntil { await fixture.engine.inputs.count == 1 }
         let direct = NativeDesktopChatService(database: fixture.database, executionContext: fixture.context,
                                                engineCoordinator: fixture.coordinator, engineSwitch: fixture.engineSwitch)
@@ -121,16 +121,43 @@ struct NativeDesktopRoomServiceTests {
         #expect(try await fixture.database.loadMessages(forThread: room.threadId).map(\.content) == ["start"])
     }
 
+    @Test func stopDrainsTheExactRoundBeforeImmediateResend() async throws {
+        let fixture = try await Fixture.make(holdEngine: true)
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let first = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "first")
+        try await waitUntil { await fixture.engine.inputs.count == 1 }
+        await fixture.engine.holdNextCancellation()
+        let resend = Task {
+            await first.cancelAndDrain()
+            return try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "second")
+        }
+        try await waitUntil { await fixture.engine.cancellationWaiting }
+        await #expect(throws: NativeDesktopChatError.turnAlreadyActive(threadId: room.threadId)) {
+            _ = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "too soon")
+        }
+        await fixture.engine.releaseCancellation()
+        let second = try await resend.value
+        try await waitUntil { await fixture.engine.inputs.count == 2 }
+        let ids = await fixture.engine.inputs.map(\.threadId)
+        await first.cancelAndDrain()
+        #expect(await fixture.engine.cancelled == [ids[0]])
+        #expect(await fixture.coordinator.isTurnActive(threadId: ids[1]))
+        await second.cancelAndDrain()
+        #expect(await fixture.engine.cancelled == ids)
+        #expect(try await fixture.database.loadMessages(forThread: room.threadId).map(\.content) == ["first", "second"])
+    }
+
     @Test func aMemberSwitchedOffDuringPreparationNeverSpeaks() async throws {
         let credentials = RoomFixtureCredentials(pause: true)
         let fixture = try await Fixture.make(credentials: credentials)
         defer { fixture.clean() }
         let room = try await fixture.room(.init(kind: "everyone"))
-        let stream = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
+        let turn = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
         try await waitUntil { await credentials.waiting }
         try await fixture.registerBot(id: "a", name: "Ada", off: true)
         await credentials.release()
-        for await _ in stream {}
+        for await _ in turn.frames {}
         #expect(await fixture.engine.inputs.map(\.botId) == ["b"])
     }
 
@@ -155,8 +182,8 @@ struct NativeDesktopRoomServiceTests {
         let fixture = try await Fixture.make(credentials: credentials)
         defer { fixture.clean() }
         let room = try await fixture.room(.init(kind: "everyone"))
-        let stream = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
-        let consumer = Task { for await _ in stream {} }
+        let turn = try await fixture.service.send(roomId: room.id, threadId: room.threadId, text: "start")
+        let consumer = Task { for await _ in turn.frames {} }
         try await waitUntil { await credentials.waiting }
         consumer.cancel()
         await consumer.value
@@ -229,9 +256,9 @@ struct NativeDesktopRoomServiceTests {
         }
 
         func send(_ text: String, room: Room) async throws -> [Frame] {
-            let stream = try await service.send(roomId: room.id, threadId: room.threadId, text: text)
+            let turn = try await service.send(roomId: room.id, threadId: room.threadId, text: text)
             var frames: [Frame] = []
-            for await frame in stream { frames.append(frame) }
+            for await frame in turn.frames { frames.append(frame) }
             return frames
         }
 
@@ -264,8 +291,23 @@ private actor RoomFixtureEngine: EngineDriver {
         return stream
     }
 
-    func cancelTurn(threadId: String) {
+    private var shouldHoldCancellation = false
+    private var cancellationGate: CheckedContinuation<Void, Never>?
+    var cancellationWaiting: Bool { cancellationGate != nil }
+
+    func holdNextCancellation() { shouldHoldCancellation = true }
+
+    func releaseCancellation() {
+        cancellationGate?.resume()
+        cancellationGate = nil
+    }
+
+    func cancelTurn(threadId: String) async {
         cancelled.append(threadId)
+        if shouldHoldCancellation {
+            shouldHoldCancellation = false
+            await withCheckedContinuation { cancellationGate = $0 }
+        }
         pending.removeValue(forKey: threadId)?.finish()
     }
 }

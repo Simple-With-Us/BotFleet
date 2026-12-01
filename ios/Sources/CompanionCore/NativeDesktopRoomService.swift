@@ -61,7 +61,7 @@ actor NativeDesktopRoomService {
         return room
     }
 
-    func send(roomId: String, threadId: String, text: String) async throws -> AsyncStream<Frame> {
+    func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw NativeDesktopChatError.emptyMessage }
         guard let room = try await database.loadNativeRoom(id: roomId), room.threadId == threadId else {
@@ -142,7 +142,7 @@ actor NativeDesktopRoomService {
         output.onTermination = { reason in
             if case .cancelled = reason { task.cancel() }
         }
-        return stream
+        return NativeDesktopRoomTurn(frames: stream, task: task)
     }
 
     func shutdownAndDrain() async {

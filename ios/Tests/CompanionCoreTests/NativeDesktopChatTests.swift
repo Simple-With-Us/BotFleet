@@ -356,7 +356,8 @@ struct NativeDesktopChatTests {
         ))
         state.apply(.room(room))
 
-        for await frame in try await chat.send(roomId: room.id, threadId: room.threadId, text: "hello room") {
+        let round = try await chat.send(roomId: room.id, threadId: room.threadId, text: "hello room")
+        for await frame in round.frames {
             state.apply(frame)
         }
 

@@ -227,7 +227,7 @@ public struct NativeDesktopChat: Sendable {
     }
 
     /// Starts a room round and streams its messages, speakers and activity.
-    public func send(roomId: String, threadId: String, text: String) async throws -> AsyncStream<Frame> {
+    public func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
         try await runtime.desktopRoomService.send(roomId: roomId, threadId: threadId, text: text)
     }
     #endif

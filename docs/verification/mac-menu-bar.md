@@ -28,7 +28,7 @@ Export All Conversations… reads whichever host the window shows.  A harness a
 
 File › New Room… (⇧⌘N) opens the room sheet on the Mac with a name, working directory, bulletin, default responder, and member bots.  On This Mac, the native engine saves the room and its conversation together.  A connected server creates the room through the harness.  The window selects the new room and lists it under Rooms.  The sheet shows any refusal and stays open.
 
-Members keep the roster order.  An explicit bot mention takes precedence over the default responder.  Everyone Responds runs eligible members in room order, and each reply shows its bot.  A room keeps its own transcript through reopen, separate from each member’s conversations.  Stop Active Turn cancels the current round.
+Members keep the roster order.  An explicit bot mention takes precedence over the default responder.  Everyone Responds runs eligible members in room order, and each reply shows its bot.  A room keeps its own transcript through reopen, separate from each member’s conversations.  Stop Active Turn cancels the current round.  The composer accepts another message once the active provider has finished stopping.
 
 ## Isolated Recipe
 
