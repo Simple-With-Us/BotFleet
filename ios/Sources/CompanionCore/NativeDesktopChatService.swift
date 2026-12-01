@@ -129,7 +129,7 @@ public actor NativeDesktopChatService {
         let room = Room(
             id: roomId,
             threadId: threadId,
-            name: name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Room",
+            name: trimmedName.isEmpty ? "Room" : trimmedName,
             memberIds: members,
             defaultResponder: responder,
             bulletin: bulletin?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
