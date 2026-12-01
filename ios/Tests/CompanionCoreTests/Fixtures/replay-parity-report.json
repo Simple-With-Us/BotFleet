@@ -27,7 +27,7 @@
       "isFullyVerified": false,
       "measured": false,
       "passedCount": 0,
-      "unmeasuredReason": "this engine launches no CLI, so no replay family drives it"
+      "unmeasuredReason": "no replay family drives this engine, so no fixture could be run for it"
     }
   ],
   "isFullyVerified": false,

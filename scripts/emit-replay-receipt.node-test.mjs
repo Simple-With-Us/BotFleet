@@ -506,17 +506,17 @@ test("the golden Swift fixture decodes as the report the receipt reads", () => {
   const fixturePath = fileURLToPath(new URL("../ios/Tests/CompanionCoreTests/Fixtures/replay-parity-report.json", import.meta.url));
   const report = readReplayReport(fixturePath);
   assert.equal(report.version, 1);
-  assert.deepEqual(report.requestedEngines, ["claude", "dsh"]);
+  assert.deepEqual(report.requestedEngines, ["claude", "gemini-api"]);
   // The stored flag agrees with the engines' own verdicts, which is what the
   // Swift aggregation writes.
   assert.equal(report.isFullyVerified, report.engines.every((entry) => entry.isFullyVerified));
   assert.equal(replayVerdict(report, "claude"), true);
-  assert.equal(replayVerdict(report, "dsh"), false);
+  assert.equal(replayVerdict(report, "gemini-api"), false);
   // The nil optionals are omitted on the Swift side, and the schema still
   // reads both engines cleanly without them.
   const measured = report.engines.find((entry) => entry.engineId === "claude");
   assert.equal(measured.measured, true);
-  const unmeasured = report.engines.find((entry) => entry.engineId === "dsh");
+  const unmeasured = report.engines.find((entry) => entry.engineId === "gemini-api");
   assert.equal("family" in unmeasured, false);
   assert.equal(unmeasured.measured, false);
 });

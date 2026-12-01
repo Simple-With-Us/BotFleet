@@ -89,7 +89,7 @@ struct EngineReplayParityReportContractTests {
         )
         let unmeasured = EngineReplayReport(
             engineId: "gemini-api", family: nil, measured: false,
-            unmeasuredReason: "this engine launches no CLI, so no replay family drives it",
+            unmeasuredReason: "no replay family drives this engine, so no fixture could be run for it",
             fixtureCount: 0, passedCount: 0, fixtures: [], isFullyVerified: false
         )
         #expect(EngineReplayParityReport.aggregateFullyVerified(engines: [held]))
