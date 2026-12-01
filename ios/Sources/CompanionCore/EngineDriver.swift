@@ -626,7 +626,10 @@ public actor TurnDispatcherActor {
         if let database {
             do {
                 let now = Date().timeIntervalSince1970
-                // Preserve the existing title and bot ownership when persisting a native turn.
+                // Preserve the existing title and bot ownership when persisting a
+                // native turn.  A room's thread belongs to the room and to
+                // no bot, so a turn in it must not hand the thread to the
+                // bot that answered.
                 let existing = try await database.loadThread(id: input.threadId)
                 try await database.upsertThread(
                     ThreadRecord(
