@@ -195,7 +195,7 @@ public actor NativeDesktopChatService {
                 createdAt: thread.createdAt, updatedAt: thread.updatedAt
             )
         let input: TurnInput
-        switch try await executionContext.resolveDesktopTurn(botId: botId, thread: thread, prompt: prompt) {
+        switch try await executionContext.resolveDesktopTurn(botId: botId, thread: turnThread, prompt: prompt) {
         case .held(let reason):
             throw NativeDesktopChatError.held(reason)
         case .ready(let prepared):
