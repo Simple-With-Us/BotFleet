@@ -583,6 +583,7 @@ jobs:
           # the search list.
           KEYCHAIN_PASSWORD="$KEYCHAIN_PASSWORD" \
             CERT_PASSPHRASE="$MAC_CERT_PASSWORD" \
+            TRUSTED_APPLICATIONS=/usr/bin/codesign \
             bash scripts/native-mac-signing-keychain.sh "$KEYCHAIN" "$RUNNER_TEMP/native-host-cert.p12"
           rm -f "$RUNNER_TEMP/native-host-cert.p12"
       # The packager reads its notarization credentials itself, with this
