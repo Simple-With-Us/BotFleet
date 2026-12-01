@@ -231,6 +231,19 @@ public struct NativeDesktopChat: Sendable {
         await source.settledFrames(threadId: threadId)
     }
 
+    /// Makes a room in the native store, so File > New Room... works on a
+    /// Mac that runs the app's own engine.
+    public func createRoom(
+        name: String?,
+        memberIds: [String],
+        bulletin: String? = nil,
+        defaultResponder: GroupResponder? = nil
+    ) async throws -> Room {
+        try await service.createRoom(
+            name: name, memberIds: memberIds, bulletin: bulletin, defaultResponder: defaultResponder
+        )
+    }
+
     /// Creates a new bot directly in the native store, registers its native
     /// execution profile/driver, and moves it onto `.nativeSwift` (`BF-2689`),
     /// so a fresh standalone Mac install with no Node harness can create its
