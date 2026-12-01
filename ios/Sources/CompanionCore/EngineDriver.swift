@@ -635,7 +635,7 @@ public actor TurnDispatcherActor {
                     ThreadRecord(
                         id: input.threadId,
                         title: existing?.title ?? input.threadId,
-                        botId: existing?.botId ?? input.botId,
+                        botId: existing.map { $0.botId } ?? input.botId,
                         createdAt: existing?.createdAt ?? now,
                         updatedAt: now
                     )
