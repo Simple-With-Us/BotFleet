@@ -135,6 +135,21 @@ public struct NativeDesktopFleetSource: Sendable {
     /// read as one.  A stored kind left empty reads as text, the kind every
     /// dispatcher-written message has.
     static func message(from record: MessageRecord) -> Message? {
+        // A message the legacy store kept as one JSON object carries the
+        // harness's own message shape, so it is read as that: the window
+        // then shows the text and the tool the row holds instead of the JSON
+        // itself.  The id has to be the row's own, or the content is only
+        // text that happens to parse.
+        if let frame = try? JSONDecoder().decode(Message.self, from: Data(record.content.utf8)),
+           frame.id == record.id {
+            var shown = frame
+            // A tool row carries no text of its own, so the window shows the
+            // line the tool reported instead of an empty bubble.
+            if (shown.text ?? "").isEmpty, let tool = frame.tool {
+                shown.text = tool.detail ?? tool.spoken ?? tool.name
+            }
+            return shown
+        }
         let kind = record.kind.trimmingCharacters(in: .whitespacesAndNewlines)
         let json: [String: Any] = [
             "id": record.id,
