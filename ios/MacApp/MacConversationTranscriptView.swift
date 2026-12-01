@@ -189,9 +189,12 @@ struct MacConversationTranscriptView: View {
             MacTranscriptActivityRunView(messages: messages)
         case .message(let message) where message.kind == .activity:
             MacTranscriptActivityView(message: message)
+        case .message(let message) where message.kind == .screen:
+            MacTranscriptScreenshotView(message: message, threadId: threadId)
         case .message(let message):
             MacMessageBubbleView(
                 message: message,
+                threadId: threadId,
                 senderName: message.from?.name ?? session.activeTitle,
                 renderedBlocks: session.transcriptEngine.renderedBlocks(for: message),
                 compactSettled: messageIndices[message.id].map {

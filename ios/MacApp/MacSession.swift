@@ -93,6 +93,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var selectedThreadId: String?
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
+    @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
     @Published public var isSending: Bool = false
     @Published public private(set) var isCreatingBot = false
     @Published private var isDeletingBot = false
@@ -603,6 +604,105 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard composerTarget == target, !Task.isCancelled else { return nil }
             olderTranscriptErrors[threadId] = "Could not load earlier messages.\u{00A0} Try again."
             return nil
+        }
+    }
+
+    struct TranscriptCardTarget: Equatable {
+        let composer: ComposerTarget
+        let messageId: String
+        let requestId: String
+        let card: OptionCard
+    }
+
+    private struct TranscriptCardReplyKey: Hashable {
+        var threadId: String
+        var requestId: String
+    }
+
+    enum TranscriptCardReplyState: Equatable {
+        case sending, sent, failed
+    }
+
+    func transcriptCardTarget(threadId: String, messageId: String, card: OptionCard) -> TranscriptCardTarget? {
+        guard card.isPending, let requestId = card.requestId, !requestId.isEmpty,
+              let composer = composerTarget, composer.threadId == threadId,
+              transcriptHarness(for: composer) != nil, !isViewingOtherThread else { return nil }
+        let activeLeafId = activeBot?.activeLeafId
+        if let activeLeafId, state.messages[threadId]?.contains(where: { $0.id == activeLeafId }) != true {
+            return nil
+        }
+        guard state.visibleTranscript(forThread: threadId, activeLeafId: activeLeafId).contains(where: {
+            $0.id == messageId && $0.kind == .options && $0.card == card
+        }) else { return nil }
+        return TranscriptCardTarget(composer: composer, messageId: messageId, requestId: requestId, card: card)
+    }
+
+    func transcriptCardReplyState(for target: TranscriptCardTarget) -> TranscriptCardReplyState? {
+        transcriptCardReplies[TranscriptCardReplyKey(threadId: target.composer.threadId, requestId: target.requestId)]
+    }
+
+    func answerTranscriptCard(_ choice: String, for target: TranscriptCardTarget) async -> Bool {
+        let threadId = target.composer.threadId
+        let address = TranscriptCardReplyKey(threadId: threadId, requestId: target.requestId)
+        guard let client = transcriptHarness(for: target.composer),
+              transcriptCardTarget(threadId: threadId, messageId: target.messageId, card: target.card) == target,
+              transcriptCardReplies[address] != .sending, transcriptCardReplies[address] != .sent,
+              !Task.isCancelled else { return false }
+        let offered = target.card.options.contains { $0.utf8.elementsEqual(choice.utf8) }
+        let answer = offered ? choice : choice.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !answer.isEmpty, !target.card.isPermission || offered else { return false }
+        let behavior = target.card.responseBehavior(for: answer)
+
+        transcriptCardReplies[address] = .sending
+        do {
+            try await client.respond(
+                threadId: threadId, requestId: target.requestId, behavior: behavior,
+                message: behavior == "answer" ? answer : nil
+            )
+        } catch {
+            if connectionGeneration == target.composer.generation, transcriptCardReplies[address] == .sending {
+                transcriptCardReplies[address] = .failed
+            }
+            return false
+        }
+        guard connectionGeneration == target.composer.generation,
+              transcriptCardReplies[address] == .sending else { return true }
+        transcriptCardReplies[address] = .sent
+
+        // A successful POST can mean the request was already closed.  Only
+        // the stream or the server's settled copy changes the displayed card.
+        if composerTarget == target.composer,
+           let page = try? await client.messages(threadId: threadId, around: target.messageId, limit: 1),
+           composerTarget == target.composer, transcriptCardReplies[address] == .sent,
+           let settled = page.messages.first(where: {
+               $0.id == target.messageId && $0.card?.requestId == target.requestId && $0.card?.isPending == false
+           }),
+           state.messages[threadId]?.contains(where: { $0.id == target.messageId && $0.card == target.card }) == true {
+            state.apply(.messagePatch(threadId: threadId, message: settled))
+            transcriptCardReplies.removeValue(forKey: address)
+        }
+        return true
+    }
+
+    /// Historical pixels live on the harness that owns the visible row.
+    func historicalTranscriptImage(messageID: String, for target: ComposerTarget) async throws -> Data? {
+        guard let client = transcriptHarness(for: target), Self.isTranscriptRouteID(messageID),
+              state.messages[target.threadId]?.contains(where: {
+                  $0.id == messageID && $0.kind == .screen && $0.hasImage == true
+              }) == true, !Task.isCancelled else { return nil }
+        let data = try await client.image(threadId: target.threadId, messageId: messageID, usesCache: false)
+        return composerTarget == target && !Task.isCancelled ? data : nil
+    }
+
+    private func transcriptHarness(for target: ComposerTarget) -> CompanionClient? {
+        guard composerTarget == target, status.isConnected, !isNativeConnection, nativeChat == nil,
+              Self.isTranscriptRouteID(target.threadId) else { return nil }
+        return client
+    }
+
+    private static func isTranscriptRouteID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.allSatisfy { byte in
+            (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || byte == 45 || byte == 95
         }
     }
 
@@ -1639,6 +1739,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         connectionGeneration = UUID()
         loadingOlderTranscripts.removeAll()
         olderTranscriptErrors.removeAll()
+        transcriptCardReplies.removeAll()
         isSending = false
         isCreatingThread = false
         isCreatingBot = false
@@ -1710,6 +1811,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 for try await frame in stream {
                     if Task.isCancelled || connectionGeneration != generation { break }
                     self.state.apply(frame)
+                    if case let .messagePatch(threadId, message) = frame.frame,
+                       let card = message.card, !card.isPending, let requestId = card.requestId {
+                        self.transcriptCardReplies.removeValue(forKey: TranscriptCardReplyKey(
+                            threadId: threadId, requestId: requestId
+                        ))
+                    }
                     if case let .notify(notification) = frame.frame {
                         self.handleNotificationFrame(notification)
                     }

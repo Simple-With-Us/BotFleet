@@ -660,6 +660,7 @@ struct MacDetailChatView: View {
 
 struct MacMessageBubbleView: View {
     let message: Message
+    let threadId: String
     let senderName: String
     let renderedBlocks: [MacRenderedMarkdownBlock]
     var compactSettled = false
@@ -768,22 +769,8 @@ struct MacMessageBubbleView: View {
         if let card = message.card {
             VStack(alignment: .leading, spacing: 5) {
                 if !renderedBlocks.isEmpty { MarkdownText(renderedBlocks: renderedBlocks) }
-                Text(card.title).fontWeight(.semibold)
-                if !card.subtitle.isEmpty { Text(card.subtitle).foregroundStyle(.secondary) }
-                if let answer = card.answered {
-                    Label(answer, systemImage: "checkmark")
-                        .font(.callout)
-                } else if card.dismissed == true {
-                    Text("Dismissed").font(.callout).foregroundStyle(.secondary)
-                } else if !card.options.isEmpty {
-                    Text(card.options.joined(separator: " · "))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
+                MacTranscriptCardView(card: card, threadId: threadId, messageId: message.id)
             }
-        } else if message.kind == .screen, renderedBlocks.isEmpty {
-            Label("Screenshot Captured", systemImage: "photo")
-                .foregroundStyle(.secondary)
         } else {
             MarkdownText(renderedBlocks: renderedBlocks)
         }
