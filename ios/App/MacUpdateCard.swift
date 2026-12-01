@@ -1,7 +1,8 @@
 // The Mac Update card: whether the paired computer's own BotFleet is up to
 // date, and a button to install a newer build without touching the laptop.
 //
-// The install itself is entirely the harness's `/api/update/*` transaction —
+// On a native Mac, the installed-build read hands off to the local Sparkle menu.
+// On legacy hosts, the install itself is entirely the harness's `/api/update/*` transaction —
 // the same one `scripts/update-botfleet-mac.mjs` runs locally (see
 // `docs/rollouts/2026-09-12-safe-mac-updater.md`).  This card only starts it
 // and narrates `state.macUpdateStatus`, whether that came from the fetch on
@@ -59,7 +60,11 @@ struct MacUpdateSection: View {
 
     var body: some View {
         Section {
-            if let status {
+            if let status, status.checksOnMac == true {
+                installedRow(status)
+                Label("On your Mac, choose BotFleet > Check For Updates.", systemImage: "laptopcomputer")
+                    .foregroundStyle(.secondary)
+            } else if let status {
                 installedRow(status)
                 availabilityRow(status)
                 // The Mac is holding new work while bots finish: say what
@@ -92,11 +97,13 @@ struct MacUpdateSection: View {
             }
             // The preference lives in the Mac's config, not in the update
             // status, so it stays here even when that status could not load.
-            autoUpdateRow
+            if status?.checksOnMac != true {
+                autoUpdateRow
+            }
         } header: {
             Text("Mac Update")
         } footer: {
-            if let status {
+            if let status, status.checksOnMac != true {
                 VStack(alignment: .leading, spacing: 4) {
                     if let checkedAt = status.checkedAt {
                         Text(Self.checkedAtText(checkedAt))
@@ -192,9 +199,11 @@ struct MacUpdateSection: View {
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
                 Text(status.installed.version ?? "Unknown version")
-                Text(Self.shortCommit(status.installed.sourceCommit))
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                if !status.installed.sourceCommit.isEmpty {
+                    Text(Self.shortCommit(status.installed.sourceCommit))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .accessibilityElement(children: .combine)
