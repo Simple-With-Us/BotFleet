@@ -1870,7 +1870,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
         let frames: AsyncStream<Frame>
         do {
-            frames = try await chat.send(botId: botId, threadId: threadId, text: text)
+            let roomId: String? = {
+                if case .room(let id) = target.destination { return id }
+                return nil
+            }()
+            frames = try await chat.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
             status = .failed("Send failed: \(error.localizedDescription)")
