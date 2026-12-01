@@ -1,0 +1,109 @@
+value-00: yes
+value-01: no
+value-02: on
+value-03: off
+value-04: y
+value-05: n
+value-06: a b
+value-07: a-b
+value-08: a,b
+value-09: it's
+value-10: 1_000
+value-11: 0b101
+value-12: ---
+value-13: ...
+value-14: a/b
+value-15: a.b
+value-16: a_b
+value-17: a!b
+value-18: a?b
+value-19: a'b
+value-20: a"b
+value-21: "3"
+value-22: "007"
+value-23: "-7"
+value-24: "+5"
+value-25: "3.5"
+value-26: ".5"
+value-27: "3."
+value-28: "1e3"
+value-29: "1.5e-3"
+value-30: "0x1A"
+value-31: "0o17"
+value-32: "true"
+value-33: "True"
+value-34: "TRUE"
+value-35: "false"
+value-36: "False"
+value-37: "FALSE"
+value-38: "null"
+value-39: "Null"
+value-40: "NULL"
+value-41: "~"
+value-42: ""
+value-43: ".inf"
+value-44: ".nan"
+value-45: y
+value-46: N
+value-47: "#hash"
+value-48: "*star"
+value-49: "&amp"
+value-50: "!bang"
+value-51: "|pipe"
+value-52: ">gt"
+value-53: "'quote"
+value-54: '"double'
+value-55: "%pct"
+value-56: "@at"
+value-57: "`tick"
+value-58: "[br]"
+value-59: "{br}"
+value-60: "- dash"
+value-61: "? q"
+value-62: "?"
+value-63: "-"
+value-64: "a: b"
+value-65: "a:"
+value-66: "a #b"
+value-67: "a "
+value-68: " leading"
+value-69: "trailing "
+value-70: |-
+  a
+  b
+value-71: |
+  a
+value-72: |+
+  a
+
+value-73: |-
+  a
+  b 
+  c
+value-74: |2-
+   lead
+  line
+value-75: |-
+  a
+   
+  b
+value-76: |-
+  
+
+  abc
+value-77: |-
+  a
+  #b
+value-78: |-
+  a
+   b
+value-79: |-
+  a 
+  b
+value-80: '"quoted"'
+value-81: he said "hi" it's
+value-82: a	b
+value-83: "a\x01b"
+value-84: "A long description that runs on and on and on so that the quoted form is longer than the library's folding threshold, and it ends with a line break and a space
+
+  \ "

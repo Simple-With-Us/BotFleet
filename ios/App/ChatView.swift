@@ -1271,6 +1271,13 @@ struct ChatView: View {
         // The server intentionally refuses recorded sends while a bot is
         // steering; keep the capture locally rather than upload an orphan.
         guard recording == nil || !current.busy else { return nil }
+        // A recording is linked to the conversation it was captured in, and
+        // the route into another conversation carries text only.
+        if recording != nil, viewedThreadId != nil, viewedThreadId != current.threadId {
+            // Keep the capture:  it belongs to the conversation it was
+            // recorded in, and refusing this send must not destroy it.
+            return nil
+        }
         draft = ""
         clearPendingAttachments()
         dictation.discardRecording()
@@ -1282,7 +1289,7 @@ struct ChatView: View {
         bottomScrollRequest &+= 1
         SoundEffects.playSent()
         Haptics.impact(.medium)
-        let threadId = current.threadId
+        let threadId = viewedThreadId ?? current.threadId
         let priorUserMessageIDs = Set(
             session.state.transcript(forThread: threadId)
                 .filter { $0.role == .user }
@@ -1300,6 +1307,7 @@ struct ChatView: View {
             let outcome = await session.send(
                 sentText,
                 to: current,
+                intoConversation: viewedThreadId,
                 attachments: outgoing,
                 recording: recording,
                 busyDelivery: delivery
@@ -1323,6 +1331,10 @@ struct ChatView: View {
     }
 
     private func steerSend() {
+        // A message sent into a viewed conversation queues there and
+        // steers nothing:  the interrupt would land on the bot's active
+        // conversation, cancelling a turn the message never joined.
+        if let viewed = viewedThreadId, viewed != current.threadId { return }
         // Interrupt only once the harness has accepted the send.  A fixed
         // 300ms sleep was a guess at how long the POST takes: on a slower run
         // it elapsed first, the interrupt landed on the running turn, and the
@@ -1757,6 +1769,36 @@ struct ChatView: View {
         .accessibilityHint("Stops \(current.name)'s current turn")
     }
 
+    /// Where the message goes, said for the person who is about to send it.
+    ///
+    /// While another conversation of the bot is on screen, the message
+    /// belongs to that conversation:  queued there while the bot works, and
+    /// the active conversation is moved first when the bot is idle.
+    private var sendHint: String {
+        guard let viewed = viewedThreadId, viewed != current.threadId else {
+            return "Sends your message"
+        }
+        if dictation.recordedWAV != nil {
+            return "Recordings cannot be sent into another conversation"
+        }
+        let title = botTaskTitle(viewed)
+        let name: String
+        if let title, !title.isEmpty {
+            name = title
+        } else {
+            name = "the conversation on screen"
+        }
+        return current.busy == true
+            ? "Queues your message in \u{201C}\(name)\u{201D} while \(current.name) works"
+            : "Sends your message in \u{201C}\(name)\u{201D}"
+    }
+
+    /// The name of one of the bot's own conversations.
+    private func botTaskTitle(_ threadId: String) -> String? {
+        guard case let .bot(bot) = current else { return nil }
+        return (bot.tasks ?? []).first(where: { $0.threadId == threadId })?.title
+    }
+
     /// Send.  The long-press menu (Steer Now, Queue) rides along unchanged.
     private var composerSendButton: some View {
         Button { submit() } label: {
@@ -1790,7 +1832,7 @@ struct ChatView: View {
             }
         }
         .accessibilityLabel("Send")
-        .accessibilityHint("Sends your message")
+        .accessibilityHint(sendHint)
     }
 
     /// What replaces the composer while the bot is Off (`shared/bot-power.ts`):

@@ -26,6 +26,42 @@ struct NativeDesktopFleetSourceTests {
         #expect(messages.allSatisfy { $0.kind == .text })
     }
 
+    @Test("The snapshot retains owned task metadata and strips stale or foreign references")
+    func snapshotReconcilesOwnedTasks() async throws {
+        let database = try await makeStore()
+        let rawJSON = #"""
+        {"id":"bot-a","threadId":"thread-a","name":"Ava","title":"Assistant","description":"",
+        "notifications":false,"color":"#3366ff","unread":false,
+        "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1,
+        "tasks":[
+          {"threadId":"thread-legacy","title":"Saved Title","createdAt":2000,"lastActivity":4000,
+           "snoozedUntil":0,"modelSelection":{"instanceId":"claude","model":"opus"}},
+          {"threadId":"thread-foreign","title":"Another bot's task","createdAt":3000},
+          {"threadId":"thread-missing","title":"Removed task","createdAt":4000}
+        ]}
+        """#
+        try await database.upsertBot(StoredBotRecord(id: "bot-a", name: "Ava", createdAt: 1, rawJSON: rawJSON))
+        for thread in [
+            ThreadRecord(id: "thread-legacy", title: "Legacy", botId: "bot-a", createdAt: 2, updatedAt: 3),
+            ThreadRecord(id: "thread-foreign", title: "Foreign", botId: "bot-b", createdAt: 3, updatedAt: 3),
+            ThreadRecord(id: "thread-native", title: "Native", botId: "bot-a", createdAt: 4, updatedAt: 5)
+        ] {
+            try await database.upsertThread(thread)
+        }
+
+        let snapshot = try await NativeDesktopFleetSource(database: database).snapshot()
+        let bot = try #require(snapshot.fleet.bots.first)
+        #expect(bot.threadId == "thread-a")
+        let tasks = try #require(bot.tasks)
+        #expect(tasks.map(\.threadId) == ["thread-native", "thread-legacy"])
+        #expect(tasks.first?.title == "Native")
+        #expect(tasks.first?.lastActivity == 5000)
+        #expect(tasks.last?.title == "Saved Title")
+        #expect(tasks.last?.lastActivity == 4000)
+        #expect(tasks.last?.snoozedUntil == 0)
+        #expect(tasks.last?.modelSelection?.model == "opus")
+    }
+
     @Test("A long thread opens on its newest page and says older messages exist")
     func longThreadShowsNewestPage() async throws {
         let database = try await makeStore()

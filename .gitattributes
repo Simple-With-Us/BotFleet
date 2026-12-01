@@ -25,3 +25,13 @@ public/tv-face/skins/teal/stills/** filter=lfs diff=lfs merge=lfs -text
 public/tv-face/skins/teal/gifs/** filter=lfs diff=lfs merge=lfs -text
 public/tv-face/skins/coral/stills/** filter=lfs diff=lfs merge=lfs -text
 public/tv-face/skins/coral/gifs/** filter=lfs diff=lfs merge=lfs -text
+# The golden playbook file is the harness's own Markdown, byte for byte, and
+# its two trailing spaces are the line breaks the harness writes.  The
+# whitespace check would call them an error, so they are left alone here.
+ios/Tests/CompanionCoreTests/Fixtures/playbook-harness-export.md whitespace=-blank-at-eol
+ios/Tests/CompanionCoreTests/Fixtures/playbook-harness-scalars.md whitespace=-blank-at-eol
+ios/Tests/CompanionCoreTests/Fixtures/playbook-harness-shared.md whitespace=-blank-at-eol
+# The golden YAML file is the harness's own library's output, byte for byte,
+# and the trailing spaces in it are the ones the library writes inside a
+# block literal.
+ios/Tests/CompanionCoreTests/Fixtures/yaml-harness-scalars.yaml whitespace=-blank-at-eol

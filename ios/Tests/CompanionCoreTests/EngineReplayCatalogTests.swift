@@ -17,6 +17,10 @@ struct EngineReplayCatalogTests {
         #expect(EngineReplayCatalog.family(forEngineId: "grok-acp") == .grok)
         #expect(EngineReplayCatalog.family(forEngineId: "mcode") == .mcode)
         #expect(EngineReplayCatalog.family(forEngineId: "muse") == .muse)
+        #expect(EngineReplayCatalog.family(forEngineId: "cursor") == .cursor)
+        #expect(EngineReplayCatalog.family(forEngineId: "gemini-cli") == .gemini)
+        #expect(EngineReplayCatalog.family(forEngineId: "dsh") == .dsh)
+        #expect(EngineReplayCatalog.family(forEngineId: "opencode") == .opencode)
 
         // The family spellings are accepted too, because the bundle's
         // `engines` list is free text.
@@ -26,48 +30,41 @@ struct EngineReplayCatalogTests {
     @Test("An engine no replay family drives resolves to nothing rather than to a guess")
     func unmeasurableEnginesResolveToNothing() {
         // Three of the thirteen matrix engines speak HTTPS and launch no CLI,
-        // and four more launch a CLI the harness does not script.  None of
-        // them has a corpus behind it, so none of them may resolve to one:
-        // a producer that certified them would be certifying an engine
-        // nobody replayed.
-        for engineId in ["grok-api", "minimax-api", "gemini-api", "cursor", "gemini-cli", "dsh", "opencode"] {
+        // and the remaining unscripted CLIs now have their own replay families
+        // (gemini-cli, dsh, opencode).  Only the HTTPS engines lack a corpus.
+        for engineId in ["grok-api", "minimax-api", "gemini-api"] {
             #expect(EngineReplayCatalog.family(forEngineId: engineId) == nil, "\(engineId) must not resolve to a family")
         }
         // An id the tree does not know at all resolves to nothing too.
         #expect(EngineReplayCatalog.family(forEngineId: "no-such-engine") == nil)
     }
 
-    @Test("Coverage names the resolvable six and gives a reason for the rest")
+    @Test("Coverage names the resolvable ten and gives a reason for the rest")
     func coverageNamesResolutionsAndReasons() throws {
-        let resolvable = EngineReplayCatalog.coverage(for: ["antigravity", "claude", "codex", "grok-acp", "mcode", "muse"])
+        let resolvable = EngineReplayCatalog.coverage(for: ["antigravity", "claude", "codex", "grok-acp", "mcode", "muse", "cursor", "gemini-cli", "dsh", "opencode"])
         #expect(resolvable.allSatisfy { $0.resolves })
         #expect(resolvable.allSatisfy { $0.reason == nil })
-        #expect(resolvable.compactMap(\.family) == [.antigravity, .claude, .codex, .grok, .mcode, .muse])
+        #expect(resolvable.compactMap(\.family) == [.antigravity, .claude, .codex, .grok, .mcode, .muse, .cursor, .gemini, .dsh, .opencode])
 
-        // HTTPS engines launch no CLI; unscripted CLIs have an executable
-        // no family drives; an unknown id names nothing.  Three different
-        // refusals, three different reasons.
+        // HTTPS engines launch no CLI; an unknown id names nothing.
         let api = EngineReplayCatalog.coverage(forEngineId: "grok-api")
         #expect(!api.resolves && api.executable == nil)
         #expect(api.reason?.contains("launches no CLI") == true)
-        let unscripted = EngineReplayCatalog.coverage(forEngineId: "cursor")
-        #expect(!unscripted.resolves && unscripted.executable == "cursor-agent")
-        #expect(unscripted.reason?.contains("cursor-agent") == true)
         let unknown = EngineReplayCatalog.coverage(forEngineId: "no-such-engine")
         #expect(!unknown.resolves && unknown.executable == nil)
         #expect(unknown.reason?.contains("names this id") == true)
 
-        // A thirteen-engine packet can never go green, and coverage says
-        // so before any fixture runs.
+        // A packet naming an unscripted id can never go green, and coverage
+        // says so before any fixture runs.
         let all = EngineReplayCatalog.coverage(for: EngineMatrixID.allCases.map(\.rawValue))
-        #expect(all.filter { $0.resolves }.count == 6)
+        #expect(all.filter { $0.resolves }.count == 10)
         #expect(all.count == 13)
     }
 
     @Test("The catalog carries the numbered corpus and the standalone protocol fixtures")
     func corpusCarriesEveryFixture() {
         let numbered = EngineReplayHarness.allFixtures()
-        #expect(numbered.count == 120)
+        #expect(numbered.count == 200)
 
         var ids: [String] = []
         for family in EngineReplayFamily.allCases {
@@ -75,10 +72,9 @@ struct EngineReplayCatalogTests {
             #expect(corpus.count >= 20)
             ids.append(contentsOf: corpus.map(\.id))
         }
-        // The standalone fixtures add nine more on top of the numbered corpus,
-        // and no fixture id repeats:  a duplicate id would make one
-        // fixture's result overwrite another's in the report.
-        #expect(ids.count == 129)
+        // The standalone fixtures add forty-one protocol cases, and no fixture
+        // id repeats:  a duplicate id would overwrite another fixture's result.
+        #expect(ids.count == 241)
         #expect(Set(ids).count == ids.count)
     }
 
@@ -155,6 +151,42 @@ struct EngineReplayCatalogTests {
         #expect(outcomes.count == 27)
         for outcome in outcomes {
             #expect(outcome.passed, "\(outcome.fixtureId) failed: \(outcome.failureReason ?? "no reason given")")
+        }
+    }
+
+    @Test("Every fixture behind the Cursor family holds")
+    func cursorFamilyHolds() async throws {
+        // Cursor rides the runner's vanilla ACP path (`BF-2709`), so the
+        // numbered corpus covers the ordinary turns and the eight standalone
+        // fixtures cover the model selection:  the advertised selection
+        // applies, the prefixed one sends its value verbatim, the
+        // already-selected one skips the switch, the empty option list keeps
+        // the CLI default, the unadvertised one fails closed, an unprefixed
+        // colon value is not read as a model id, two options answering to one
+        // picker id fail closed, and one value advertised twice applies once
+        // — all through `cursor-agent acp` spawn facts.
+        let outcomes = await EngineReplayCatalog.measureFamily(.cursor)
+        #expect(outcomes.count == 28)
+        for outcome in outcomes {
+            #expect(outcome.executable == "cursor-agent", "\(outcome.fixtureId) drove the wrong executable")
+            #expect(outcome.passed, "\(outcome.fixtureId) failed: \(outcome.failureReason ?? "no reason given")")
+        }
+    }
+
+    @Test("Every fixture behind the new ACP families holds")
+    func newAcpFamiliesHold() async throws {
+        let families: [(EngineReplayFamily, String)] = [
+            (.gemini, "gemini"),
+            (.dsh, "dsh"),
+            (.opencode, "opencode")
+        ]
+        for (family, executable) in families {
+            let outcomes = await EngineReplayCatalog.measureFamily(family)
+            #expect(outcomes.count == 28, "\(family.rawValue) corpus has the wrong fixture count")
+            for outcome in outcomes {
+                #expect(outcome.executable == executable, "\(outcome.fixtureId) drove the wrong executable")
+                #expect(outcome.passed, "\(outcome.fixtureId) failed: \(outcome.failureReason ?? "no reason given")")
+            }
         }
     }
 

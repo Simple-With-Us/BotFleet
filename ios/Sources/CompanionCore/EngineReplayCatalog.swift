@@ -51,15 +51,11 @@ public struct EngineReplayOutcome: Equatable, Sendable, Codable {
 /// name onto the families that corpus covers.
 ///
 /// **The mapping is derived, not written down.**  The thirteen engines in the
-/// runtime matrix are NOT thirteen replay families:  three of them
+/// runtime matrix are not thirteen replay families:  three of them
 /// (`grok-api`, `minimax-api`, `gemini-api`) speak HTTPS to a provider and
-/// launch no CLI at all, and four more (`cursor`, `gemini-cli`, `dsh`,
-/// `opencode`) launch a CLI the harness does not script.  So an engine id is
-/// resolved by the executable its driver would launch — a fact the matrix
-/// registry already states — and the family that drives that executable is
-/// found in the corpus.  An engine whose executable no family drives resolves
-/// to nothing, and a caller that certifies it would be certifying an engine
-/// nobody replayed.
+/// launch no CLI at all.  The ten CLI engines resolve by the executable their
+/// matrix driver would launch, and the family that drives that executable is
+/// found in the corpus.
 ///
 /// The family names the harness itself uses are accepted too, because the
 /// bundle's `engines` list is free text and `grok` is a spelling of the same
@@ -82,12 +78,12 @@ public enum EngineReplayCatalog {
     }
 
     /// Whether one engine id the packet may name resolves to a replay
-    /// family, and why it does not when it does not (`BF-2647`).
+    /// family, and why it does not when it does not (`BF-2647`, `BF-2709`).
     ///
-    /// The bundle's `engines` list is operator-supplied free text, and six
-    /// of the thirteen matrix ids resolve while seven do not, so a packet
-    /// that names all thirteen can never go green.  Coverage is how the
-    /// operator learns that before the run rather than after it.
+    /// The bundle's `engines` list is operator-supplied free text, and not
+    /// every matrix id resolves to a family, so a packet that names an
+    /// unscripted engine can never go green.  Coverage is how the operator
+    /// learns that before the run rather than after it.
     public struct Coverage: Equatable, Sendable, Codable {
         public let engineId: String
         /// The family behind the id, or nil when none resolves.
@@ -132,6 +128,11 @@ public enum EngineReplayCatalog {
     }
 
     /// Coverage for every id in a request, in the request's order.
+    ///
+    /// The bundle's `engines` list is operator-supplied free text, and not
+    /// every matrix id resolves to a family, so a packet that names an
+    /// unscripted engine can never go green.  Coverage is how the operator
+    /// learns that before the run rather than after it.
     public static func coverage(for engineIds: [String]) -> [Coverage] {
         engineIds.map { coverage(forEngineId: $0) }
     }
@@ -179,6 +180,10 @@ public enum EngineReplayCatalog {
         case .grok: return .grok
         case .mcode: return .mcode
         case .muse: return .muse
+        case .cursor: return .cursor
+        case .gemini: return .gemini
+        case .dsh: return .dsh
+        case .opencode: return .opencode
         case .antigravity, .claude, .codex: return nil
         }
     }
@@ -351,6 +356,17 @@ public enum EngineReplayCatalog {
         switch family {
         case .antigravity, .claude, .muse:
             return []
+        case .cursor:
+            return [
+                EngineReplayHarness.cursorSelectsAdvertisedModelFixture(),
+                EngineReplayHarness.cursorRejectsUnadvertisedModelFixture(),
+                EngineReplayHarness.cursorSkipsAlreadySelectedModelFixture(),
+                EngineReplayHarness.cursorKeepsCliDefaultWithEmptyOptionsFixture(),
+                EngineReplayHarness.cursorSelectsPrefixedModelFixture(),
+                EngineReplayHarness.cursorRejectsUnprefixedColonValueFixture(),
+                EngineReplayHarness.cursorRefusesAmbiguousPrefixedModelFixture(),
+                EngineReplayHarness.cursorSelectsDuplicateAdvertisedValueFixture(),
+            ]
         case .codex:
             return [EngineReplayHarness.codexEarlyToolBeforeTurnStartErrorFixture()]
         case .grok:
@@ -365,6 +381,39 @@ public enum EngineReplayCatalog {
             ]
         case .mcode:
             return [EngineReplayHarness.mcodeIgnoresGrokAuthMethodsFixture()]
+        case .gemini:
+            return [
+                EngineReplayHarness.geminiSelectsAdvertisedModelFixture(),
+                EngineReplayHarness.geminiRejectsUnadvertisedModelFixture(),
+                EngineReplayHarness.geminiSkipsAlreadySelectedModelFixture(),
+                EngineReplayHarness.geminiKeepsCliDefaultWithEmptyOptionsFixture(),
+                EngineReplayHarness.geminiSelectsPrefixedModelFixture(),
+                EngineReplayHarness.geminiRejectsUnprefixedColonValueFixture(),
+                EngineReplayHarness.geminiRefusesAmbiguousPrefixedModelFixture(),
+                EngineReplayHarness.geminiSelectsDuplicateAdvertisedValueFixture(),
+            ]
+        case .dsh:
+            return [
+                EngineReplayHarness.dshSelectsAdvertisedModelFixture(),
+                EngineReplayHarness.dshRejectsUnadvertisedModelFixture(),
+                EngineReplayHarness.dshSkipsAlreadySelectedModelFixture(),
+                EngineReplayHarness.dshKeepsCliDefaultWithEmptyOptionsFixture(),
+                EngineReplayHarness.dshSelectsPrefixedModelFixture(),
+                EngineReplayHarness.dshRejectsUnprefixedColonValueFixture(),
+                EngineReplayHarness.dshRefusesAmbiguousPrefixedModelFixture(),
+                EngineReplayHarness.dshSelectsDuplicateAdvertisedValueFixture(),
+            ]
+        case .opencode:
+            return [
+                EngineReplayHarness.opencodeSelectsAdvertisedModelFixture(),
+                EngineReplayHarness.opencodeRejectsUnadvertisedModelFixture(),
+                EngineReplayHarness.opencodeSkipsAlreadySelectedModelFixture(),
+                EngineReplayHarness.opencodeKeepsCliDefaultWithEmptyOptionsFixture(),
+                EngineReplayHarness.opencodeSelectsPrefixedModelFixture(),
+                EngineReplayHarness.opencodeRejectsUnprefixedColonValueFixture(),
+                EngineReplayHarness.opencodeRefusesAmbiguousPrefixedModelFixture(),
+                EngineReplayHarness.opencodeSelectsDuplicateAdvertisedValueFixture(),
+            ]
         }
     }
 }

@@ -580,15 +580,26 @@ public actor DatabaseService {
     // MARK: - Thread Operations
 
     public func upsertThread(_ thread: ThreadRecord) throws {
-        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let sql = """
+        _ = try writeThread(thread, sql: """
         INSERT INTO threads (id, title, bot_id, created_at, updated_at)
         VALUES (?1, ?2, ?3, ?4, ?5)
         ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             bot_id = excluded.bot_id,
             updated_at = excluded.updated_at;
-        """
+        """)
+    }
+
+    /// Creates a conversation only if its bot still exists in the same store.
+    func insertThreadForExistingBot(_ thread: ThreadRecord) throws -> Bool {
+        try writeThread(thread, sql: """
+        INSERT INTO threads (id, title, bot_id, created_at, updated_at)
+        SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM bots WHERE id = ?3);
+        """) == 1
+    }
+
+    private func writeThread(_ thread: ThreadRecord, sql: String) throws -> Int32 {
+        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
@@ -608,6 +619,7 @@ public actor DatabaseService {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
+        return sqlite3_changes(db)
     }
 
     public func loadThreads(forBot botId: String? = nil, limit: Int = 100) throws -> [ThreadRecord] {
@@ -743,6 +755,49 @@ public actor DatabaseService {
         }
     }
 
+    /// Every message of a thread, oldest first (BF-2730).
+    ///
+    /// The export needs the whole conversation, not a page of it, and the
+    /// pages it walks are keyed on the row's own order in the table rather
+    /// than on its timestamp:  two messages written in the same millisecond
+    /// share a timestamp, and a page that ends between them would skip one.
+    /// `loadMessages(forThread:limit:before:)` pages on the timestamp, so it
+    /// cannot be used for this.
+    public func loadAllMessages(forThread threadId: String, pageSize: Int = 500) throws -> [MessageRecord] {
+        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
+        let size = min(max(pageSize, 1), Int(Int32.max) - 1)
+        var messages: [MessageRecord] = []
+        var lastRowId = 0
+        while true {
+            let sql = "SELECT rowid, id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json FROM messages WHERE thread_id = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 2, Int32(lastRowId))
+            sqlite3_bind_int(stmt, 3, Int32(size))
+
+            var page: [MessageRecord] = []
+            while true {
+                let step = sqlite3_step(stmt)
+                if step == SQLITE_ROW {
+                    lastRowId = Int(sqlite3_column_int(stmt, 0))
+                    page.append(messageRecord(from: stmt, offset: 1))
+                } else if step == SQLITE_DONE {
+                    break
+                } else {
+                    throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+                }
+            }
+            messages.append(contentsOf: page)
+            if page.count < size { break }
+        }
+        return messages
+    }
+
     public func loadMessages(forThread threadId: String, limit: Int = 100, before: Double? = nil) throws -> [MessageRecord] {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         let sql = before == nil
@@ -795,29 +850,37 @@ public actor DatabaseService {
     private func readMessageRows(_ stmt: OpaquePointer?) -> [MessageRecord] {
         var results: [MessageRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = String(cString: sqlite3_column_text(stmt, 0))
-            let threadId = String(cString: sqlite3_column_text(stmt, 1))
-            let role = String(cString: sqlite3_column_text(stmt, 2))
-            let kind = String(cString: sqlite3_column_text(stmt, 3))
-            let content = String(cString: sqlite3_column_text(stmt, 4))
-            let createdAt = sqlite3_column_double(stmt, 5)
-            let model = sqlite3_column_type(stmt, 6) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 6)) : nil
-            let activeLeafId = sqlite3_column_type(stmt, 7) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 7)) : nil
-            let metadataJSON = sqlite3_column_type(stmt, 8) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 8)) : nil
-
-            results.append(MessageRecord(
-                id: id,
-                threadId: threadId,
-                role: role,
-                kind: kind,
-                content: content,
-                createdAt: createdAt,
-                model: model,
-                activeLeafId: activeLeafId,
-                metadataJSON: metadataJSON
-            ))
+            results.append(messageRecord(from: stmt))
         }
         return results
+    }
+
+    /// One row of a prepared `messages` SELECT whose columns are, in order,
+    /// id, thread_id, role, kind, content, created_at, model, active_leaf_id
+    /// and metadata_json.  `offset` skips leading columns a caller added,
+    /// such as the row's own order in the table.
+    private func messageRecord(from stmt: OpaquePointer?, offset: Int = 0) -> MessageRecord {
+        func column(_ index: Int) -> Int32 { Int32(offset + index) }
+        let id = String(cString: sqlite3_column_text(stmt, column(0)))
+        let threadId = String(cString: sqlite3_column_text(stmt, column(1)))
+        let role = String(cString: sqlite3_column_text(stmt, column(2)))
+        let kind = String(cString: sqlite3_column_text(stmt, column(3)))
+        let content = String(cString: sqlite3_column_text(stmt, column(4)))
+        let createdAt = sqlite3_column_double(stmt, column(5))
+        let model = sqlite3_column_type(stmt, column(6)) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, column(6))) : nil
+        let activeLeafId = sqlite3_column_type(stmt, column(7)) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, column(7))) : nil
+        let metadataJSON = sqlite3_column_type(stmt, column(8)) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, column(8))) : nil
+        return MessageRecord(
+            id: id,
+            threadId: threadId,
+            role: role,
+            kind: kind,
+            content: content,
+            createdAt: createdAt,
+            model: model,
+            activeLeafId: activeLeafId,
+            metadataJSON: metadataJSON
+        )
     }
 
     // MARK: - Full-Text Search (FTS5)

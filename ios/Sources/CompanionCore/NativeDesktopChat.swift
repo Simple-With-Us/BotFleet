@@ -199,6 +199,11 @@ public struct NativeDesktopChat: Sendable {
         )
     }
 
+    /// Creates a conversation in the native store without changing the bot's main thread.
+    public func createThread(botId: String) async throws -> BotTask {
+        try await service.createThread(botId: botId)
+    }
+
     /// Runs `text` on the bot's thread as a native turn and returns the
     /// window's frames: the live reply as it streams, then the stored
     /// transcript, then the turn's end.  Throws `NativeDesktopChatError` when

@@ -66,22 +66,12 @@ public enum MacThreadList {
     }
 
     /// Where a composer send goes while one of a bot's other conversations
-    /// is on screen, which is the rule the web store applies too.
-    public enum SendRoute: Equatable, Sendable {
-        /// The harness queues the message on the conversation on screen, and
-        /// the bot's active conversation keeps its turn.
-        case perContext
-        /// The conversation on screen becomes the bot's active one first,
-        /// then the message goes as an ordinary send.
-        case switchThenSend
-        /// Nothing can be sent from here: the native engine answers only
-        /// the bot's active conversation.
-        case readOnly
-    }
+    /// is on screen.  The rule is `ConversationSendRoute`, which the web
+    /// store and the phone apply too, so the three clients cannot drift.
+    public typealias SendRoute = ConversationSendRoute
 
     public static func sendRoute(hasHarness: Bool, busy: Bool) -> SendRoute {
-        guard hasHarness else { return .readOnly }
-        return busy ? .perContext : .switchThenSend
+        ConversationSendRoute.route(hasHarness: hasHarness, busy: busy)
     }
 
     /// The conversation Stop interrupts.  It is the one on screen while a
