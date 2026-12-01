@@ -444,6 +444,14 @@ public actor DatabaseService {
             raw_json TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS rooms (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            raw_json TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS routines (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
