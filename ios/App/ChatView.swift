@@ -2659,7 +2659,7 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
 /// White on the brand blue is 3.9:1, under WCAG AA for the body text the
 /// user's own bubble carries, so the blue that holds white text is the brand
 /// blue deepened a shade.  The hue does not move.
-private extension BubbleColor {
+            if let data { image = await decodeImage(data) }
     static let mineFilled = BotPalette.color("blue").mixed(with: .black, amount: 0.12)
 }
 
@@ -2694,7 +2694,7 @@ struct TextBubble: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         guard lines.count >= 3, lines.allSatisfy({ $0.hasPrefix("|") && $0.hasSuffix("|") }) else {
-            return nil
+            if let data { image = await decodeImage(data) }
         }
         let headers = Self.tableCells(lines[0])
         let separators = Self.tableCells(lines[1])
