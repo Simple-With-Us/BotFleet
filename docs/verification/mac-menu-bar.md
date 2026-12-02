@@ -27,7 +27,7 @@ Export All Conversations… reads whichever host the window shows.  A harness a
 
 ## New Room
 
-File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  The row is off on the native engine.  Native room execution remains tracked by BF-2732.
+File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  On the native engine the room is made in this Mac's own store, with its own conversation, and a message in it runs on one of its members and answers there (BF-2732).
 
 ## Isolated Recipe
 
@@ -36,7 +36,7 @@ Run on a Mac with the repository's Swift toolchain:
 ```sh
 # Where the Help item leads, which conversation New Thread opened, the export
 # file names and indentation, and the room form's rules.
-swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests'
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests|NativeDesktopChatTests'
 
 # Named bot creation, profile changes, legacy transcript readback, and scrollback.
 swift test --package-path ios --filter 'ProfileClientTests|NativeDesktopChatTests|NativeDesktopFleetSourceTests|storeImporterPreservesMessageMetadata|ActivityRunsTests'
@@ -50,7 +50,7 @@ xcodebuild -project BotFleet.xcodeproj -scheme BotFleetMac -configuration Debug 
   -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 ```
 
-Native Mac UI is verified through code review and CI, per the repository rule.  New Thread… works on a harness and on This Mac’s native engine.  The action is unavailable while the bot is working, a room is selected, or creation is already in progress.  A harness may also refuse it when the workspace keeps one conversation per bot.  The sidebar reports a refusal.
+Native Mac UI is verified through code review and CI, per the repository rule.  New Thread… and New Room… work on a harness and on This Mac’s native engine.  The action is unavailable while the bot is working, a room is selected, or creation is already in progress.  A harness may also refuse it when the workspace keeps one conversation per bot.  The sidebar reports a refusal.
 
 ## On An Installed App
 
@@ -99,4 +99,4 @@ Seed a disposable conversation with more than 100 messages, including messages w
 - **Import Bots…** is the team library (a preview, project scouting from a folder, and undo), which is a panel rather than a menu action.  It is BF-2731.
 - **Open Logs Folder** is not carried over, as above.
 - **View's Automations & Routines, Resource Triggers, Computer Control and Skills & Plugins** were main views in the Electron app and are Settings sections or nothing in the native window;  whether they come back as window sections is the owner's call.
-- **The playbook and the conversations file work on the app's own engine** (This Mac with the harness uninstalled) since BF-2730, and the native playbook is byte for byte the harness's own file.  Rooms are still missing there, which is BF-2732.
+- **The playbook and the conversations file work on the app's own engine** (This Mac with the harness uninstalled) since BF-2730, and the native playbook is byte for byte the harness's own file.  Rooms work there too since BF-2732.

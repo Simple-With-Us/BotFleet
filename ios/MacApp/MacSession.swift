@@ -1160,7 +1160,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Whether File › New Room… can open its sheet now: a harness answers,
     /// which is where a room is made.  The native engine, which answers This
     /// Mac when the harness is uninstalled, makes bots only.
-    public var canCreateRoom: Bool { nativeChat == nil && client != nil && status.isConnected }
+    public var canCreateRoom: Bool {
+        (nativeChat != nil || client != nil) && status.isConnected
+    }
 
     /// Makes a room on the connected harness and shows it, the way the phone
     /// does.  The harness does not broadcast a room it just made, so the new
@@ -1174,14 +1176,27 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         bulletin: String? = nil,
         defaultResponder: GroupResponder? = nil
     ) async throws -> Room {
-        guard let client else { throw MacNewRoomForm.Error.noHarness }
-        let room = try await client.createRoom(
-            name: name,
-            memberIds: memberIds,
-            cwd: cwd,
-            bulletin: bulletin,
-            defaultResponder: defaultResponder
-        )
+        let room: Room
+        if let nativeChat {
+            // The native engine holds the room itself, so File > New Room...
+            // works on a Mac with no harness installed.
+            room = try await nativeChat.createRoom(
+                name: name,
+                memberIds: memberIds,
+                bulletin: bulletin,
+                defaultResponder: defaultResponder
+            )
+        } else if let client {
+            room = try await client.createRoom(
+                name: name,
+                memberIds: memberIds,
+                cwd: cwd,
+                bulletin: bulletin,
+                defaultResponder: defaultResponder
+            )
+        } else {
+            throw MacNewRoomForm.Error.noHarness
+        }
         state.apply(.room(room))
         // A room shows its own conversation, not one a bot was showing.
         selectedThreadId = nil
@@ -1831,8 +1846,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// window as they come.  Returns once the turn has started; the reply
     /// keeps streaming after that, like a harness reply does.
     private func sendNative(_ text: String, chat: NativeDesktopChat, target: ComposerTarget) async -> Bool {
-        guard composerTarget == target, canSubmitMessage, !Task.isCancelled,
-              case .bot(let botId) = target.destination else { return false }
+        guard composerTarget == target, canSubmitMessage, !Task.isCancelled else { return false }
+        let botId: String
+        switch target.destination {
+        case .bot(let id):
+            botId = id
+        case .room(let roomId):
+            // A room's turn runs on one of its members, the one the room
+            // names, and in the room's own conversation.
+            guard let room = state.rooms.first(where: { $0.id == roomId }),
+                  let responder = room.defaultResponder.botId,
+                  room.memberIds.contains(responder) else { return false }
+            botId = responder
+        }
         let threadId = target.threadId
         let generation = target.generation
         isSending = true
@@ -1842,7 +1868,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
         let frames: AsyncStream<Frame>
         do {
-            frames = try await chat.send(botId: botId, threadId: threadId, text: text)
+            let roomId: String? = {
+                if case .room(let id) = target.destination { return id }
+                return nil
+            }()
+            frames = try await chat.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
             fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"

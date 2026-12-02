@@ -10,6 +10,11 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
     case botNotRegistered(botId: String)
     /// The thread is missing from the native store or belongs to another bot.
     case threadNotOwned(threadId: String)
+    /// The room has no member the native runtime can answer for.
+    case roomWithoutMembers
+    /// The room is missing from the native store, or the bot is not a
+    /// member of it.
+    case roomNotOwned(roomId: String)
     /// The execution context held the turn (no credentials or workspace).
     case held(NativeWorkHoldReason)
     /// The bot's runtime owner is still the Node harness, so the native
@@ -27,6 +32,10 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
             return "Type a message first."
         case .botNotRegistered(let botId):
             return "Bot \(botId) has no native engine on this Mac yet."
+        case .roomWithoutMembers:
+            return "Pick at least one bot with an engine on this Mac for the room."
+        case .roomNotOwned(let roomId):
+            return "Room \(roomId) is not in the native store, or this bot is not a member of it."
         case .threadNotOwned(let threadId):
             return "Thread \(threadId) does not belong to this bot in the native store."
         case .held(.waitingForLogin):
@@ -110,17 +119,86 @@ public actor NativeDesktopChatService {
         return NativeDesktopFleetSource.task(from: thread)
     }
 
+    /// Makes a room in the native store: several bots sharing one
+    /// conversation, with the thread the room's turns run in.
+    ///
+    /// Only bots the native runtime has a profile for can join, because a
+    /// member is who answers the room.
+    func createRoom(
+        name: String?,
+        memberIds: [String],
+        bulletin: String? = nil,
+        defaultResponder: GroupResponder? = nil
+    ) async throws -> Room {
+        var members: [String] = []
+        for memberId in memberIds where await executionContext.registeredProfile(forBotId: memberId) != nil {
+            if !members.contains(memberId) { members.append(memberId) }
+        }
+        guard !members.isEmpty else { throw NativeDesktopChatError.roomWithoutMembers }
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let roomId = "room-\(UUID().uuidString.lowercased())"
+        let threadId = "thread-\(UUID().uuidString.lowercased())"
+        let now = Date().timeIntervalSince1970
+        let responder = defaultResponder.flatMap { candidate -> GroupResponder? in
+            guard let botId = candidate.botId, members.contains(botId) else { return nil }
+            return candidate
+        } ?? GroupResponder(kind: "agent", botId: members[0])
+        let room = Room(
+            id: roomId,
+            threadId: threadId,
+            name: trimmedName.isEmpty ? "Room" : trimmedName,
+            memberIds: members,
+            defaultResponder: responder,
+            bulletin: bulletin?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            unread: false,
+            createdAt: now * 1000,
+            dm: false
+        )
+        try await database.upsertThread(ThreadRecord(
+            id: threadId, title: room.name, botId: nil, createdAt: now, updatedAt: now
+        ))
+        let raw = try JSONEncoder().encode(room)
+        try await database.upsertRoom(StoredRoomRecord(
+            id: roomId, name: room.name, threadId: threadId, createdAt: now,
+            rawJSON: String(decoding: raw, as: UTF8.self)
+        ))
+        return room
+    }
+
+    /// The stored room with that id, or nil when there is none.
+    func loadRoom(id: String) async throws -> Room? {
+        guard let record = try await database.loadRooms().first(where: { $0.id == id }) else { return nil }
+        guard let data = record.rawJSON.data(using: .utf8) else { return nil }
+        return try JSONDecoder().decode(Room.self, from: data)
+    }
+
     /// Starts a native turn for `text` on the bot's thread and returns its
     /// events.  Throws `NativeDesktopChatError` when a gate refuses the
     /// message before any engine runs.  Cancelling the returned stream
     /// cancels the turn.
-    public func send(botId: String, threadId: String, text: String) async throws -> AsyncStream<TurnEvent> {
+    public func send(
+        botId: String,
+        threadId: String,
+        text: String,
+        roomId: String? = nil
+    ) async throws -> AsyncStream<TurnEvent> {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
             throw NativeDesktopChatError.botNotRegistered(botId: botId)
         }
-        guard let thread = try await database.loadThread(id: threadId), thread.botId == botId else {
+        guard let thread = try await database.loadThread(id: threadId) else {
+            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        }
+        if let roomId {
+            // A room's thread belongs to the room, and only a member of
+            // that room may answer in it.
+            guard let room = try await loadRoom(id: roomId),
+                  room.threadId == threadId,
+                  room.memberIds.contains(botId) else {
+                throw NativeDesktopChatError.roomNotOwned(roomId: roomId)
+            }
+        } else if thread.botId != botId {
             throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
         }
 
