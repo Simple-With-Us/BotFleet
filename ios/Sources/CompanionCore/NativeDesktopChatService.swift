@@ -271,7 +271,7 @@ public actor NativeDesktopChatService {
         }
         let existing = (try? await database.loadMessages(forThread: threadId)) ?? []
         let createdAt = max(Date().timeIntervalSince1970, (existing.map(\.createdAt).max() ?? 0) + 0.001)
-        NSLog("Native turn on %@ was not started", threadId)
+        NSLog("%@", text)
         try? await database.insertMessage(
             MessageRecord(
                 id: "notice-\(UUID().uuidString)",

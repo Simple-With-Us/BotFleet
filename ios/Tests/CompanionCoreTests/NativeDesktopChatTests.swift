@@ -151,10 +151,10 @@ struct NativeDesktopChatTests {
         let transcript = try #require(state.messages["thread-a"])
         #expect(transcript.map(\.text) == [
             "is this working?",
-            "This bot could not start on this Mac.\u{00A0} Its engine program was not found.",
+            "This bot could not start on this Mac.\u{00A0} It could not find what it needs to run.",
         ])
         let explanation = try #require(transcript.last?.text)
-        for hidden in ["spawn", "ACP", "muse-code-acp", "harness", "coordinator"] {
+        for hidden in ["spawn", "ACP", "muse-code-acp", "harness", "coordinator", "engine", "turn"] {
             #expect(!explanation.localizedCaseInsensitiveContains(hidden))
         }
         let stored = try await chat.recentTranscript(threadId: "thread-a")

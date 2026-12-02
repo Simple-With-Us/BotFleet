@@ -50,9 +50,60 @@ struct NativeMacTurnReplyTests {
             code: "spawn_error",
             detail: "Failed to spawn CLI process: Executable 'muse-code-acp' not found"
         )
-        #expect(sentence == "This bot could not start on this Mac.\u{00A0} Its engine program was not found.")
-        for hidden in ["spawn", "CLI", "ACP", "muse-code-acp", "Executable", "harness"] {
-            #expect(!sentence.localizedCaseInsensitiveContains(hidden))
+        #expect(sentence == "This bot could not start on this Mac.\u{00A0} It could not find what it needs to run.")
+        expectPlain(sentence)
+    }
+
+    @Test("The other failure sentences stay free of developer words")
+    func otherFailureCopy() {
+        let stall = NativeTurnFailureCopy.sentence(code: "stall_timeout", detail: "quiet")
+        let model = NativeTurnFailureCopy.sentence(code: "unknown_model", detail: "muse-spark")
+        let ended = NativeTurnFailureCopy.sentence(code: "eof_before_result", detail: "eof")
+        let busy = NativeTurnFailureCopy.sentence(code: "all_routes_held", detail: "held")
+        let save = NativeTurnFailureCopy.sentence(code: "persistence_failed", detail: "write")
+        let again = NativeTurnFailureCopy.sentence(code: "spawn_error", detail: "posix_spawn failed with status 1")
+        #expect(stall == "This bot went quiet before it replied.")
+        #expect(model == "The model this bot uses is not available.\u{00A0} Choose another model and try again.")
+        #expect(ended == "This bot stopped before it replied.\u{00A0} Try sending the message again.")
+        #expect(busy == "This bot is busy right now.\u{00A0} Try again in a moment.")
+        #expect(save == "This bot could not save its reply on this Mac.")
+        #expect(again == "This bot could not start on this Mac.\u{00A0} Try sending the message again.")
+        for sentence in [stall, model, ended, busy, save, again] {
+            expectPlain(sentence)
+        }
+    }
+
+    @Test("A spawn failure status line is the plain sentence")
+    func spawnFailureStatusLine() {
+        let error = EngineDriverError.spawnFailed("Executable 'muse-code-acp' not found")
+        let line = NativeTurnFailureCopy.statusLine(for: error)
+        #expect(line == "This bot could not start on this Mac.\u{00A0} It could not find what it needs to run.")
+        expectPlain(line)
+        #expect(!line.localizedCaseInsensitiveContains("Failed to spawn"))
+    }
+
+    @Test("A failed turn event does not carry its raw wording into the window")
+    func errorEventBecomesABareEnding() {
+        let raw = "Failed to spawn CLI process: Executable 'muse-code-acp' not found"
+        let frames = NativeDesktopChatFrames.frames(
+            for: .error(code: "spawn_error", message: raw),
+            threadId: "thread-a"
+        )
+        #expect(frames.count == 1)
+        guard case .runtime(let event) = frames[0] else {
+            Issue.record("expected a runtime ending")
+            return
+        }
+        #expect(event.type == "turn.failed")
+        #expect(event.delta == nil)
+        let shown = (event.delta ?? "") + (event.streamKind ?? "")
+        #expect(!shown.localizedCaseInsensitiveContains("muse-code-acp"))
+        #expect(!shown.localizedCaseInsensitiveContains("spawn"))
+    }
+
+    private func expectPlain(_ sentence: String) {
+        for hidden in ["spawn", "CLI", "ACP", "muse-code-acp", "Executable", "harness", "engine", "turn"] {
+            #expect(!sentence.localizedCaseInsensitiveContains(hidden), "\(hidden) leaked into \(sentence)")
         }
     }
 

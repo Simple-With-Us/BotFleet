@@ -620,7 +620,7 @@ public actor TurnDispatcherActor {
         guard let database else { return }
         let text = NativeTurnFailureCopy.sentence(code: code, detail: detail)
         guard !text.isEmpty else { return }
-        NSLog("Native turn on %@ could not reply (%@)", threadId, code)
+        NSLog("%@", text)
         let existing = (try? await database.loadMessages(forThread: threadId)) ?? []
         let createdAt = max(Date().timeIntervalSince1970, (existing.map(\.createdAt).max() ?? 0) + 0.001)
         do {

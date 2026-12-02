@@ -1931,9 +1931,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             let stored = await chat.settledFrames(threadId: threadId)
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
             for settled in stored { state.apply(settled) }
-            let explanation = (error as? LocalizedError)?.errorDescription
-                ?? "This bot could not reply.\u{00A0} Try sending the message again."
-            status = .failed(explanation)
+            status = .failed(NativeTurnFailureCopy.statusLine(for: error))
             return false
         }
         guard connectionGeneration == generation, !Task.isCancelled else {
