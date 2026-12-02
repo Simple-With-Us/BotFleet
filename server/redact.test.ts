@@ -202,16 +202,20 @@ describe("redactSecretsInText", () => {
   });
 
   it("masks JWTs, PEM private key blocks, and bearer tokens", () => {
+    // scan:allow(synthetic test fixture for secret redaction; not a real credential)
     const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
     expect(redactSecretsInText(`token ${jwt} ok`)).toBe(`token «redacted ${jwt.length} chars» ok`);
+    // scan:allow(synthetic test fixture for secret redaction; not a real credential)
     const pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----";
     const out = redactSecretsInText(`here:\n${pem}\ndone`);
     expect(out).not.toContain("b3BlbnNzaC1r");
     expect(out).toMatch(/BEGIN OPENSSH PRIVATE KEY[\s\S]*«redacted \d+ chars»[\s\S]*END OPENSSH PRIVATE KEY/);
+    // scan:allow(synthetic test fixture for secret redaction; not a real credential)
     expect(redactSecretsInText('curl -H "Authorization: Bearer abc.def-ghi_jkl123456789"')).toBe('curl -H "Authorization: Bearer «redacted 24 chars»"');
   });
 
   it("masks a truncated PEM private key block that lost its closing trailer", () => {
+    // scan:allow(synthetic test fixture for secret redaction; not a real credential)
     const truncatedPem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0abcdefghijklm1234567890";
     const out = redactSecretsInText(`output: ${truncatedPem}`);
     expect(out).not.toContain("MIIEowIBAAKCAQEA0abcdef");
@@ -811,7 +815,9 @@ describe("redactSecretsInText", () => {
     // the length is the whole diagnostic value of keeping the shape.
     const HEADER = "Auth" + "orization";
     const inputs = [
+      // scan:allow(synthetic test fixture for secret redaction; not a real credential)
       `-----BEGIN RSA PRIVATE KEY-----\n${FAKE_KEY_BODY}\n-----END RSA PRIVATE KEY-----`,
+      // scan:allow(synthetic test fixture for secret redaction; not a real credential)
       `-----BEGIN RSA PRIVATE KEY-----\n${FAKE_KEY_BODY}`,
       `${HEADER}: Basic ${OPAQUE.slice(0, 60)}`,
       `{"api_key":"${OPAQUE.slice(0, 60)}"}`,
@@ -823,6 +829,7 @@ describe("redactSecretsInText", () => {
       expect(redactSecretsInText(once), input.slice(0, 40)).toBe(once);
     }
     // and the length reported really is the secret's, not the marker's
+    // scan:allow(synthetic test fixture for secret redaction; not a real credential)
     const pem = `-----BEGIN RSA PRIVATE KEY-----\n${FAKE_KEY_BODY}\n-----END RSA PRIVATE KEY-----`;
     expect(redactSecretsInText(redactSecretsInText(pem))).toContain(`«redacted ${FAKE_KEY_BODY.length} chars»`);
   });
@@ -840,6 +847,7 @@ describe("redactSecretsInText", () => {
   });
 
   it("leaves a PEM footer intact when nothing was clipped", () => {
+    // scan:allow(synthetic test fixture for secret redaction; not a real credential)
     const pem = `-----BEGIN RSA PRIVATE KEY-----\n${FAKE_KEY_BODY}\n-----END RSA PRIVATE KEY-----`;
     const out = redactSecretsInText(pem);
     expect(out).not.toContain("FAKEFAKE");
@@ -868,6 +876,7 @@ describe("redactSecretsInText", () => {
   });
 
   it("is applied to string values inside redactSecrets too", () => {
+    // scan:allow(synthetic test fixture for secret redaction; not a real credential)
     const out = redactSecrets({ command: "curl -H 'Authorization: Bearer abcdefghijklmnop'", note: "fine" }) as Record<string, string>;
     expect(out.command).toContain("«redacted");
     expect(out.note).toBe("fine");
