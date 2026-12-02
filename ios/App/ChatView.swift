@@ -3440,7 +3440,7 @@ struct AttachedImageView: View {
         .task {
             guard image == nil, let fetch = ChatAttachments.fetchPath(forDiskPath: path) else { return }
             let data = await session.avatarData(forPath: fetch)
-            image = data.flatMap(UIImage.init(data:))
+            if let data { image = await decodeImage(data) }
         }
     }
 }
@@ -3475,7 +3475,7 @@ struct ScreenShot: View {
             } else {
                 data = nil
             }
-            image = data.flatMap(UIImage.init(data:))
+            if let data { image = await decodeImage(data) }
         }
     }
 }

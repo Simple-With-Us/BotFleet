@@ -5,7 +5,7 @@ The native Mac menu bar carries the actions available in the window.  BF-2729 r
 ## What Each Menu Has
 
 - **BotFleet:**  About BotFleet, Settings (⌘,), Services, Hide, Quit.
-- **File** includes New Bot… (⌘N), New Thread… (⌘T), New Room… (⇧⌘N), Export Bots…, Export All Conversations…, Open Data Folder, and Close Window (⌘W).  New Bot… opens a form for naming the bot.  Open Data Folder shows the Mac app’s data directory in Finder.
+- **File** includes New Bot… (⌘N), New Thread… (⌘T), New Room… (⇧⌘N), Export Bots…, Export All Conversations…, Import Bots…, Open Data Folder, and Close Window (⌘W).  New Bot… opens a form for naming the bot.  Open Data Folder shows the Mac app’s data directory in Finder.
 - **Bot** has Bot Settings… and Delete Bot… for the selected bot.  The same actions are in the bot’s sidebar context menu and the visible Bot Actions menu above Conversations in the middle column.
 - **Edit, View, Window:**  the system's, with the sidebar and full-screen rows.
 - **Fleet:**  Reconnect;  Show This Mac In The Window, only while a server is in the window;  Show A Server In The Window, only while a tested server is saved;  Stop Active Turn, Stop Desktop Control (Emergency Stop), Shut Down Server & Local VM, Start Shared VM, Stop Local VMs, Start Server, and the Settings sections.
@@ -25,6 +25,16 @@ The paired phone is refused both routes by the sidecar on purpose, because a pla
 
 Export All Conversations… reads whichever host the window shows.  A harness answers it;  the app's own engine, which answers This Mac when the harness is uninstalled (BF-2705), is read from the app's own store and written in the same file shape (BF-2730), so a reader of the file does not have to know which route wrote it.  Export Bots… asks the harness for the playbook; on the app's own engine the file is built from this Mac's store, and the native file is checked against the harness's own file byte for byte.  Both rows are off while the window is not connected, and while one export is already running.
 
+## Import Bots
+
+File › Import Bots… opens the team library for the connected harness shown in the window.  The row is on only while that host is a harness or a server, because the preview route is a harness route.  Choose a playbook from File › Export Bots… or a JSON team file, and review its bots, rooms and paused routines before importing.  Import adds new bots by default; **Archive Existing Bots** archives the visible roster without deleting its conversations.
+
+For a project, choose a local folder or enter a path **on the shown server**.  Scout shows the proposed bots and a room name; use **Find Community Bots** to review and pick optional additions.  None of those actions makes anything until **Import**.
+
+After import, **Undo Import** stays in the sheet.  It removes only the new rooms and routines named on the import receipt, archives the new bots, then restores any bots and chiefs archived by the import.  If an undo step is refused, retrying starts there rather than replaying completed steps.
+
+The sheet never changes its destination.  Switching hosts or replacing the original connection requires a new preview; a pending undo can resume against the same original host while the sheet is open.  A newer Chief Of Staff selection is never replaced by undo.  A harness without the preview route cannot import a file through this panel; the app does not fall back to an unpreviewed write.  The harness-free native engine and paired phone do not expose these team routes.  Browsing the general catalog and fetching a playbook by GitHub URL remain desktop-only.
+
 ## New Room
 
 File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  On the native engine the room is made in this Mac's own store, with its own conversation, and a message in it runs on one of its members and answers there (BF-2732).
@@ -36,13 +46,13 @@ Run on a Mac with the repository's Swift toolchain:
 ```sh
 # Where the Help item leads, which conversation New Thread opened, the export
 # file names and indentation, and the room form's rules.
-swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests|NativeDesktopChatTests'
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests|MacTeamImportTests|NativeDesktopChatTests'
 
 # Named bot creation, profile changes, legacy transcript readback, and scrollback.
 swift test --package-path ios --filter 'ProfileClientTests|NativeDesktopChatTests|NativeDesktopFleetSourceTests|storeImporterPreservesMessageMetadata|ActivityRunsTests'
 
-# The phone cannot reach either export route, and only a Mac-only file builds them.
-pnpm vitest run companion/test/ios-client-parity.test.ts
+# The paired phone cannot reach the computer-only import and export routes.
+pnpm vitest run companion/test/ios-client-parity.test.ts server/team-preview.test.ts server/team-preview-route.test.ts
 
 # The window builds with the menus.
 cd ios && xcodegen generate
@@ -64,12 +74,16 @@ Use a disposable data store with fixture bots for these checks.
 6. Repeat on This Mac with the Node harness uninstalled.  Send a message into the new conversation, return to Main Thread, and confirm the transcripts are separate.  Reopen the app and confirm the new conversation and its transcript are still available.  New Thread… is unavailable with a room selected, while the selected bot is working, or during creation.
 7. File › Export Bots… opens a save panel named after the team.  Save it and the sidebar says how many bots were exported;  cancel it and nothing is saved or said.  Open the file:  it is the playbook, as Markdown.
 8. File › Export All Conversations… opens a save panel named `botfleet-conversations-<today or yesterday>.json`, by the harness's own clock.  Save it, open it, and check that it is indented JSON with every conversation and that its count matches the sidebar's notice.
-9. Confirm both export commands are disabled while disconnected or while an export is in progress.  With the harness absent in the fixture environment and the native store connected, create a secondary conversation and save both files again.  Export Bots… saves a Markdown playbook.  Export All Conversations… includes the main and secondary conversations, with each conversation’s own messages.
+9. Confirm both export commands are disabled while disconnected or while an export is in progress.  With the harness absent in the fixture environment and the native store connected, create a secondary conversation and save both files again.  Export Bots… saves a Markdown playbook, in the harness's own shape and byte for byte (BF-2730).  Export All Conversations… includes the main and secondary conversations, with each conversation's own messages.
 10. File › New Room… (⇧⌘N) opens the sheet.  Pick at least one bot and press Create:  the room appears under Rooms and is shown.  With no bot picked, Create is off;  with no harness, the row is off.
 11. Remove the lead bot of a lead-bot room in the sheet:  the lead moves to the first member left.
 12. Open **Bot Settings…** by right-clicking a bot in the sidebar, using **Bot Actions** in the middle column, and choosing **Bot › Bot Settings…** in the menu bar.  Confirm each opens settings for the intended bot with **Name**, **Title**, **Description**, and **Notifications** prefilled.
 13. Change all four settings and choose **Save Settings**.  Check the new name in the sidebar and reopen settings to confirm all four changes survive.  Make another edit and choose **Cancel**, then reopen settings and confirm the last saved values are still present.
 14. Choose **Delete Bot…** for a disposable bot.  Confirm the dialog identifies the bot and explains that deletion permanently removes the bot and its conversations and stops its scheduled work.  Choose **Cancel** and confirm the bot remains.  Reopen the confirmation, choose **Delete Bot**, and verify the bot is gone from the roster.
+
+15. Against a throwaway harness, save a BotFleet playbook, choose it in **Import Bots…**, and check that the preview does not add anything.  Import it, then undo and confirm that the new bots are archived, new rooms and routines are removed, and any replaced bots and chiefs are restored.
+16. Scout a folder whose path contains a space and `+`.  Confirm that the listed bots are not created until Import and that the room opens on the exact folder.  On a server, enter a path on that server instead of picking a local folder.
+17. Disconnect or switch hosts with a preview open.  The sheet must not send an import or undo to the newly shown host.  On This Mac with only the native engine, the menu item is off.
 
 ## Hover Help
 
@@ -96,7 +110,6 @@ Seed a disposable conversation with more than 100 messages, including messages w
 
 ## What Is Still Open
 
-- **Import Bots…** is the team library (a preview, project scouting from a folder, and undo), which is a panel rather than a menu action.  It is BF-2731.
 - **Open Logs Folder** is not carried over, as above.
 - **View's Automations & Routines, Resource Triggers, Computer Control and Skills & Plugins** were main views in the Electron app and are Settings sections or nothing in the native window;  whether they come back as window sections is the owner's call.
 - **The playbook and the conversations file work on the app's own engine** (This Mac with the harness uninstalled) since BF-2730, and the native playbook is byte for byte the harness's own file.  Rooms work there too since BF-2732.

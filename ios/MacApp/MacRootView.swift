@@ -55,6 +55,9 @@ public struct MacRootView: View {
         } message: { _ in
             Text("This permanently deletes the bot and its conversations and stops its scheduled work.")
         }
+        .sheet(item: $session.teamImportTarget) { target in
+            MacImportBotsSheet(target: target)
+        }
         .onAppear {
             #if os(macOS)
             session.registerSettingsSceneOpener { openSettings() }
