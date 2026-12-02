@@ -1924,6 +1924,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             frames = try await chat.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            // A refused send stores a plain line in the conversation.  Show
+            // it here; the status line repeats the same sentence.
+            let stored = await chat.settledFrames(threadId: threadId)
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            for settled in stored { state.apply(settled) }
+            status = .failed(NativeTurnFailureCopy.statusLine(for: error))
             fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
         }
