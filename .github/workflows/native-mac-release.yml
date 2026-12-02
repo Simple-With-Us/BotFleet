@@ -518,17 +518,22 @@ jobs:
           # The REST endpoint that reads a release by tag name answers 404
           # for a draft, so `gh release view` is the one that finds the
           # draft this workflow made.
-          if existing=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft 2>/dev/null); then
+          view_err=$(mktemp)
+          if existing=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft 2>"$view_err"); then
             is_draft=$(jq -r .isDraft <<< "$existing")
             if [ "$is_draft" != true ]; then
               echo "::error::$tag is already published; refusing to replace its assets"
               exit 1
             fi
-          else
+          elif grep -qi 'release not found' "$view_err"; then
             gh release create "$tag" --repo "$RELEASES_REPO" \
               --draft --target "$SHA" --title "BotFleet $VERSION ($BUILD, native)" \
               --notes "Draft assembled by the native release workflow. Edit these notes, then publish."
+          else
+            echo "::error::could not look up $tag: $(cat "$view_err")"
+            exit 1
           fi
+          rm -f "$view_err"
           # Native names never collide with the Electron set, so --clobber
           # here can only replace this workflow's own earlier uploads.
           for f in BotFleetMac-*.zip BotFleetMac-*.dmg appcast.xml; do
