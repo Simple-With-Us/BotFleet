@@ -515,8 +515,11 @@ jobs:
         run: |
           cd assets
           tag="v${VERSION}-${BUILD}${NATIVE_TAG_SUFFIX}"
-          if existing=$(gh api "repos/$RELEASES_REPO/releases/tags/$tag" 2>/dev/null); then
-            is_draft=$(jq -r .draft <<< "$existing")
+          # The REST endpoint that reads a release by tag name answers 404
+          # for a draft, so `gh release view` is the one that finds the
+          # draft this workflow made.
+          if existing=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft 2>/dev/null); then
+            is_draft=$(jq -r .isDraft <<< "$existing")
             if [ "$is_draft" != true ]; then
               echo "::error::$tag is already published; refusing to replace its assets"
               exit 1
