@@ -35,6 +35,9 @@ public struct MacRootView: View {
         .sheet(isPresented: $session.isPresentingNewRoom) {
             MacNewRoomSheet()
         }
+        .sheet(item: $session.teamImportTarget) { target in
+            MacImportBotsSheet(target: target)
+        }
         .onAppear {
             #if os(macOS)
             session.registerSettingsSceneOpener { openSettings() }

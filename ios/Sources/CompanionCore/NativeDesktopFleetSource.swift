@@ -100,13 +100,24 @@ public struct NativeDesktopFleetSource: Sendable {
             }
             bots.append(bot)
         }
-        var rooms = try await database.loadNativeRooms()
-        for index in rooms.indices {
-            let page = try await recentTranscript(threadId: rooms[index].threadId)
-            rooms[index].messages = page.messages
-            rooms[index].hasMore = page.hasMore
+        // A room is several bots sharing one conversation, so its
+        // transcript is the room thread's, read the same way a bot's is.
+        var rooms: [Room] = []
+        for record in try await database.loadRooms() {
+            guard let data = record.rawJSON.data(using: .utf8),
+                  var room = try? decoder.decode(Room.self, from: data) else { continue }
+            let page = try? await recentTranscript(threadId: record.threadId)
+            room.messages = page?.messages
+            room.hasMore = page?.hasMore
+            rooms.append(room)
         }
-        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms), skipped: skipped)
+        var nativeRooms = try await database.loadNativeRooms()
+        for index in nativeRooms.indices {
+            let page = try await recentTranscript(threadId: nativeRooms[index].threadId)
+            nativeRooms[index].messages = page.messages
+            nativeRooms[index].hasMore = page.hasMore
+        }
+        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms + nativeRooms), skipped: skipped)
     }
 
     static func task(from thread: ThreadRecord, metadata: BotTask? = nil) -> BotTask {
@@ -141,6 +152,21 @@ public struct NativeDesktopFleetSource: Sendable {
     /// read as one.  A stored kind left empty reads as text, the kind every
     /// dispatcher-written message has.
     static func message(from record: MessageRecord) -> Message? {
+        // A message the legacy store kept as one JSON object carries the
+        // harness's own message shape, so it is read as that: the window
+        // then shows the text and the tool the row holds instead of the JSON
+        // itself.  The id has to be the row's own, or the content is only
+        // text that happens to parse.
+        if let frame = try? JSONDecoder().decode(Message.self, from: Data(record.content.utf8)),
+           frame.id == record.id {
+            var shown = frame
+            // A tool row carries no text of its own, so the window shows the
+            // line the tool reported instead of an empty bubble.
+            if (shown.text ?? "").isEmpty, let tool = frame.tool {
+                shown.text = tool.detail ?? tool.spoken ?? tool.name
+            }
+            return shown
+        }
         let kind = record.kind.trimmingCharacters(in: .whitespacesAndNewlines)
         let json: [String: Any] = [
             "id": record.id,

@@ -6,6 +6,9 @@ public enum AcpHarnessKind: String, Equatable, Sendable, Codable, CaseIterable {
     case mcode = "mcode"
     case muse = "muse"
     case cursor = "cursor"
+    case gemini = "gemini"
+    case dsh = "dsh"
+    case opencode = "opencode"
 
     public var defaultExecutable: String {
         switch self {
@@ -13,6 +16,20 @@ public enum AcpHarnessKind: String, Equatable, Sendable, Codable, CaseIterable {
         case .mcode: return "mcode"
         case .muse: return "muse-code-acp"
         case .cursor: return "cursor-agent"
+        case .gemini: return "gemini"
+        case .dsh: return "dsh"
+        case .opencode: return "opencode"
+        }
+    }
+
+    /// Display name used when a model selection is refused.
+    public var modelSelectionDisplayName: String? {
+        switch self {
+        case .cursor: return "Cursor"
+        case .gemini: return "Gemini"
+        case .dsh: return "DSH"
+        case .opencode: return "Opencode"
+        case .grok, .mcode, .muse: return nil
         }
     }
 
@@ -41,6 +58,21 @@ public enum AcpHarnessKind: String, Equatable, Sendable, Codable, CaseIterable {
             // `session/set_config_option` path, never argv, because the row
             // names no argv model flag.
             return ["acp"]
+        case .gemini:
+            // `gemini --experimental-acp` enters ACP stdio mode.  The model
+            // rides the session's advertised config options through the
+            // generic `session/set_config_option` path.
+            return ["--experimental-acp"]
+        case .dsh:
+            // `dsh --profile acp` enters ACP stdio mode.  The model
+            // rides the session's advertised config options through the
+            // generic `session/set_config_option` path.
+            return ["--profile", "acp"]
+        case .opencode:
+            // `opencode acp` enters ACP stdio mode.  The model
+            // rides the session's advertised config options through the
+            // generic `session/set_config_option` path.
+            return ["acp"]
         }
     }
 }
@@ -68,9 +100,8 @@ public enum MuseModelSelection: Equatable, Sendable {
     case wireValue(String)
 }
 
-/// Outcome of matching a requested model against the `model` config option a
-/// Cursor session advertised.
-public enum CursorModelSelection: Equatable, Sendable {
+/// Outcome of matching a requested model against the `model` config option an ACP session advertised.
+public enum AcpModelSelection: Equatable, Sendable {
     /// The session advertises no `model` config option, or an empty option
     /// list that can neither confirm nor deny the request:  the switch is
     /// skipped and the session keeps the CLI's own default model.
@@ -81,6 +112,9 @@ public enum CursorModelSelection: Equatable, Sendable {
     /// The advertised wire value for the requested model, sent back verbatim.
     case wireValue(String)
 }
+
+/// Compatibility name retained for callers of the original Cursor resolver.
+public typealias CursorModelSelection = AcpModelSelection
 
 /// One decoded MiniMax Code model selection, from an ACP wire value of the shape
 /// `m:<providerId>:<modelId>:u` (no variant) or `m:<providerId>:<modelId>:v[:<variant>]`.
@@ -163,12 +197,7 @@ public enum GrokAcpAuthMethod {
     }
 }
 
-/// Pure-Swift JSON-RPC 2.0 ACP runner supporting Grok Build (`grok agent stdio`),
-/// MiniMax Code (`mcode acp`), Muse (`muse-code-acp`), and Cursor Agent
-/// (`cursor-agent acp`, the vanilla ACP path with no kind-specific branches:
-/// model selection rides the session's advertised config options).
-/// Enforces the double replay gate on `session/load`, round-trip config verification on
-/// `session/set_config_option`, and fail-closed permission handling on `session/request_permission`.
+/// Pure-Swift JSON-RPC 2.0 ACP runner for Grok, MiniMax Code, Muse, Cursor, Gemini CLI, DSH, and Opencode; it enforces session replay gates, config-option round trips, and fail-closed permission handling.
 public actor AcpProcessRunner: EngineQuietActivityReporting {
     public typealias PermissionHandler = @Sendable (
         _ requestId: String,
@@ -382,8 +411,13 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                     }
                 }
 
-                if kind == .cursor, let modelId = input.modelId, !modelId.isEmpty {
-                    switch try Self.resolveCursorModelSelection(requestedModel: modelId, sessionReply: sessionReply) {
+                if let engineName = kind.modelSelectionDisplayName,
+                   let modelId = input.modelId, !modelId.isEmpty {
+                    switch try Self.resolveAcpModelSelection(
+                        requestedModel: modelId,
+                        engineName: engineName,
+                        sessionReply: sessionReply
+                    ) {
                     case .unsupported, .alreadySelected:
                         // No option list to check, or the session is already
                         // on the requested model:  the switch is skipped.
@@ -554,34 +588,18 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         )
     }
 
-    /// Resolves a requested model against the `model` config option a Cursor
-    /// session advertised in `session/new` or `session/load`.
-    ///
-    /// Cursor rides the standard ACP config-option contract, so the request
-    /// is matched against what the session advertised:  the advertised
-    /// value, its display name, or the model-id segment of a prefixed wire
-    /// value (`m:<provider>:<modelId>:…`, the shape the mcode decoder
-    /// handles).  The advertised value goes back verbatim;  nothing is
-    /// synthesized.  A session already on the requested model skips the
-    /// switch (the grok `currentModelId` guard);  a session with no option
-    /// list, or an empty one, keeps the CLI's own default rather than
-    /// refusing what cannot be checked.  Only a session that advertises a
-    /// non-empty option list which omits the request fails the turn, so an
-    /// explicit selection the CLI offers is never silently dropped
-    /// (`BF-2709`).
-    public static func resolveCursorModelSelection(
+    /// Resolves a requested model against an ACP session's advertised `model` config option.
+    public static func resolveAcpModelSelection(
         requestedModel: String,
+        engineName: String,
         sessionReply: [String: Any]
-    ) throws -> CursorModelSelection {
+    ) throws -> AcpModelSelection {
         guard let configOptions = sessionReply["configOptions"] as? [[String: Any]],
               let modelOption = configOptions.first(where: { ($0["id"] as? String) == "model" }) else {
             return .unsupported
         }
 
         let wanted = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        // The session may already be on the requested model and advertise it
-        // only as its current value, so the no-op check runs before any
-        // option matching.
         if let current = modelOption["currentValue"] as? String, !current.isEmpty,
            current.lowercased() == wanted {
             return .alreadySelected
@@ -589,16 +607,9 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
 
         let options = modelOption["options"] as? [[String: Any]] ?? []
         guard !options.isEmpty else {
-            // An empty option list can neither confirm nor deny the request:
-            // the CLI keeps its own default rather than failing the turn.
             return .unsupported
         }
 
-        // Every advertised option that answers to the request is collected
-        // before one is chosen:  two options answering to the same picker id
-        // would leave the choice to the session's ordering, so the turn
-        // fails closed instead of running on a model or variant nobody
-        // asked for (the rule the muse resolver already follows).
         var matches: [String] = []
         for option in options {
             let wireValue = option["value"] as? String
@@ -611,7 +622,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
             guard let wireValue, !wireValue.isEmpty else {
                 throw EngineDriverError.protocolError(
                     code: "unknown_model",
-                    message: "Cursor advertised the selected model \(requestedModel) without a value"
+                    message: "\(engineName) advertised the selected model \(requestedModel) without a value"
                 )
             }
             matches.append(wireValue)
@@ -623,13 +634,10 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                 .joined(separator: ", ")
             throw EngineDriverError.protocolError(
                 code: "unknown_model",
-                message: "Cursor does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
+                message: "\(engineName) does not offer \(requestedModel) for this login - available: \(names.isEmpty ? "none" : names)"
             )
         }
-        // Distinct values decide, not entries:  a session that advertises the
-        // same selectable value twice has left nothing to its ordering, so it
-        // is not ambiguous, while two different values answering to one
-        // picker id still fail closed (the rule the muse resolver follows).
+
         let distinct = Set(matches)
         guard distinct.count == 1, let selected = distinct.first else {
             let names = options
@@ -637,10 +645,18 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                 .joined(separator: ", ")
             throw EngineDriverError.protocolError(
                 code: "unknown_model",
-                message: "Cursor offers \(requestedModel) more than once for this login - available: \(names.isEmpty ? "none" : names)"
+                message: "\(engineName) offers \(requestedModel) more than once for this login - available: \(names.isEmpty ? "none" : names)"
             )
         }
         return .wireValue(selected)
+    }
+
+    /// Cursor-specific compatibility wrapper for the shared ACP model resolver.
+    public static func resolveCursorModelSelection(
+        requestedModel: String,
+        sessionReply: [String: Any]
+    ) throws -> CursorModelSelection {
+        try resolveAcpModelSelection(requestedModel: requestedModel, engineName: "Cursor", sessionReply: sessionReply)
     }
 
     /// The model-id segment of a prefixed ACP wire value

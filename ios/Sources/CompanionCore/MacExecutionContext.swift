@@ -119,7 +119,13 @@ public actor MacExecutionContext: NativeExecutionContextSource {
     /// An owned secondary thread uses the bot's usual credentials and workspace.
     func resolveDesktopTurn(botId: String, thread: ThreadRecord, prompt: String) async throws -> NativeExecutionAdmission {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
-        guard let profile = profiles[botId], thread.botId == botId, !prompt.isEmpty else {
+        // A thread with no bot of its own is a room's, and the caller has
+        // already checked that the bot is one of its members;  every other
+        // thread belongs to exactly one bot.
+        let threadIsTheRooms = thread.botId == nil
+        guard let profile = profiles[botId],
+              thread.botId == botId || threadIsTheRooms,
+              !prompt.isEmpty else {
             return .held(.credentialsUnavailable)
         }
         return try await prepareTurn(profile: profile, threadId: thread.id, prompt: prompt)

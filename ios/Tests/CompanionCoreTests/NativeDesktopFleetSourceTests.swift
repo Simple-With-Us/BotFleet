@@ -173,6 +173,50 @@ struct NativeDesktopFleetSourceTests {
 
     // MARK: - Fixture
 
+    @Test("A message the legacy store kept as JSON is read as the message it is, not as text")
+    func importedFrameReadsAsItsOwnShape() async throws {
+        let database = try await makeStore()
+        // The legacy store keeps a tool row as one JSON object: the message
+        // itself, with the tool it ran.
+        let frame = """
+        {"id":"m-tool","at":1793325635545,"parentId":"m-parent","role":"bot","kind":"activity",
+         "tool":{"name":"read-file","ok":true,"target":"docs/plan.md","detail":"Read 42 lines",
+                 "durationMs":150,"itemId":"item-1"}}
+        """
+        try await database.insertMessage(
+            MessageRecord(
+                id: "m-tool", threadId: "thread-a", role: "assistant", kind: "activity",
+                content: frame, createdAt: 1_793_325_635.545, model: nil
+            )
+        )
+        let spoken = """
+        {"id":"m-text","at":1793325636000,"role":"bot","kind":"text","text":"The plan says so."}
+        """
+        try await database.insertMessage(
+            MessageRecord(
+                id: "m-text", threadId: "thread-a", role: "assistant", kind: "text",
+                content: spoken, createdAt: 1_793_325_636.0, model: nil
+            )
+        )
+
+        let snapshot = try await NativeDesktopFleetSource(database: database).snapshot()
+        let bot = try #require(snapshot.fleet.bots.first)
+        let messages = try #require(bot.messages)
+
+        // The tool row shows the line the tool reported, and the JSON itself
+        // is not what the window draws.
+        let tool = try #require(messages.first)
+        #expect(tool.kind == .activity)
+        #expect(tool.text == "Read 42 lines")
+        #expect(tool.tool?.name == "read-file")
+        #expect(tool.tool?.target == "docs/plan.md")
+        #expect(tool.parentId == "m-parent")
+        // The text row shows its own text.
+        let text = try #require(messages.last)
+        #expect(text.kind == .text)
+        #expect(text.text == "The plan says so.")
+    }
+
     private func makeStore() async throws -> DatabaseService {
         let database = try DatabaseService(path: ":memory:")
         try await database.upsertBot(StoredBotRecord(

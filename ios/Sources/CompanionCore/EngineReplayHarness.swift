@@ -9,6 +9,9 @@ public enum EngineReplayFamily: String, Equatable, Sendable, Codable, CaseIterab
     case mcode = "mcode"
     case muse = "muse"
     case cursor = "cursor"
+    case gemini = "gemini"
+    case dsh = "dsh"
+    case opencode = "opencode"
 }
 
 /// A single scripted wire interaction step for deterministic replay testing.
@@ -305,6 +308,12 @@ public enum EngineReplayHarness {
             driver = AcpProcessRunner(harnessKind: .muse, launcher: launcher)
         case .cursor:
             driver = AcpProcessRunner(harnessKind: .cursor, launcher: launcher)
+        case .gemini:
+            driver = AcpProcessRunner(harnessKind: .gemini, launcher: launcher)
+        case .dsh:
+            driver = AcpProcessRunner(harnessKind: .dsh, launcher: launcher)
+        case .opencode:
+            driver = AcpProcessRunner(harnessKind: .opencode, launcher: launcher)
         }
 
         let stream = try await driver.sendTurn(input: fixture.input)
@@ -331,7 +340,7 @@ public enum EngineReplayHarness {
 
     /// Returns all 140 scrubbed replay fixtures (20 per engine family across all 7 families).
     public static func allFixtures() -> [EngineReplayFixture] {
-        antigravityFixtures() + claudeFixtures() + codexFixtures() + grokFixtures() + mcodeFixtures() + museFixtures() + cursorFixtures()
+        antigravityFixtures() + claudeFixtures() + codexFixtures() + grokFixtures() + mcodeFixtures() + museFixtures() + cursorFixtures() + geminiFixtures() + dshFixtures() + opencodeFixtures()
     }
 
     public static func fixtures(for family: EngineReplayFamily) -> [EngineReplayFixture] {
@@ -343,6 +352,9 @@ public enum EngineReplayHarness {
         case .mcode: return mcodeFixtures()
         case .muse: return museFixtures()
         case .cursor: return cursorFixtures()
+        case .gemini: return geminiFixtures()
+        case .dsh: return dshFixtures()
+        case .opencode: return opencodeFixtures()
         }
     }
 
@@ -1043,6 +1055,945 @@ public enum EngineReplayHarness {
         )
     }
 
+    /// Gemini's model selection rides the session's advertised `model` config
+    /// option:  the requested picker id matches an advertised option and the
+    /// advertised value goes back verbatim.
+    public static func geminiSelectsAdvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-gemini-model-select",
+            botId: "bot-gemini",
+            prompt: "Run with the advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/gemini"
+        )
+        return EngineReplayFixture(
+            id: "gemini-sets-advertised-selected-model",
+            family: .gemini,
+            title: "Gemini applies the advertised selected model",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"gemini-model-select","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-select","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the selected model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":14}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "gemini-model-select"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the selected model."),
+                .completed(stopReason: "end_turn", inputTokens: 90, outputTokens: 14)
+            ]
+        )
+    }
+
+    public static func geminiRejectsUnadvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-gemini-model-reject",
+            botId: "bot-gemini",
+            prompt: "Fail closed on an unadvertised model",
+            modelId: "no-such-model-99",
+            workingDirectory: "/tmp/gemini"
+        )
+        return EngineReplayFixture(
+            id: "gemini-rejects-unadvertised-selected-model",
+            family: .gemini,
+            title: "Gemini refuses a model the session does not advertise",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"gemini-model-reject","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "gemini-model-reject"),
+                .error(
+                    code: "unknown_model",
+                    message: "Gemini does not offer no-such-model-99 for this login - available: Composer 2.5"
+                )
+            ]
+        )
+    }
+
+    /// A session already on the requested model skips the switch:  the model
+    /// option advertises the requested model as its `currentValue` alongside
+    /// a populated option list, and no `set_config_option` runs.
+    ///
+    /// The option list is populated on purpose:  with an empty list the skip
+    /// would be indistinguishable from a session that advertises nothing to
+    /// check, so a driver that lost the current-value rule would still pass
+    /// this fixture.  Here the switch is the only thing that could send a
+    /// `session/set_config_option`, so the fixture fails if one is sent.
+    public static func geminiSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-gemini-model-current",
+            botId: "bot-gemini",
+            prompt: "Run on the session's own current model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/gemini"
+        )
+        return EngineReplayFixture(
+            id: "gemini-skips-already-selected-model",
+            family: .gemini,
+            title: "Gemini skips the model switch when the session is already on it",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"gemini-model-current","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-current","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered without a model switch."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":11}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "gemini-model-current"),
+                .textDelta("Answered without a model switch."),
+                .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
+            ]
+        )
+    }
+
+    /// A session that advertises a model option with no options to choose
+    /// from can neither confirm nor deny the request, so it keeps the CLI's
+    /// own model instead of failing the turn.
+    public static func geminiKeepsCliDefaultWithEmptyOptionsFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-gemini-model-empty-options",
+            botId: "bot-gemini",
+            prompt: "Run when the session advertises no options to choose from",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/gemini"
+        )
+        return EngineReplayFixture(
+            id: "gemini-keeps-cli-default-with-empty-options",
+            family: .gemini,
+            title: "Gemini keeps the CLI default when the session advertises no options",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"gemini-model-empty-options","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-empty-options","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the CLI default."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":64,"outputTokens":9}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "gemini-model-empty-options"),
+                .textDelta("Answered on the CLI default."),
+                .completed(stopReason: "end_turn", inputTokens: 64, outputTokens: 9)
+            ]
+        )
+    }
+
+    /// A bare picker id finds the model-id segment of a prefixed advertised
+    /// wire value, and the prefixed value goes back verbatim.
+    public static func geminiSelectsPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-gemini-model-prefixed",
+            botId: "bot-gemini",
+            prompt: "Run with the prefixed advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/gemini"
+        )
+        return EngineReplayFixture(
+            id: "gemini-sets-prefixed-advertised-model",
+            family: .gemini,
+            title: "Gemini sends the prefixed advertised value verbatim for a bare picker id",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"gemini-model-prefixed","configOptions":[{"id":"model","currentValue":"m:gemini:composer-2.5:v","options":[{"value":"m:gemini:composer-2.5:v","name":"Composer 2.5"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"m:gemini:composer-2.5:v"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-prefixed","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the prefixed model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":95,"outputTokens":15}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "gemini-model-prefixed"),
+                .configUpdated(key: "model", value: "m:gemini:composer-2.5:v"),
+                .textDelta("Answered on the prefixed model."),
+                .completed(stopReason: "end_turn", inputTokens: 95, outputTokens: 15)
+            ]
+        )
+    }
+
+    /// A colon-delimited value in a shape the ACP wire contract does not
+    /// define (`openai:gpt-5:high`) carries a tier in that position, not a
+    /// model id, so a request naming that segment must not match it.
+    public static func geminiRejectsUnprefixedColonValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-gemini-model-unprefixed",
+            botId: "bot-gemini",
+            prompt: "Fail closed on a value that is not a prefixed model id",
+            modelId: "high",
+            workingDirectory: "/tmp/gemini"
+        )
+        return EngineReplayFixture(
+            id: "gemini-rejects-unprefixed-colon-value",
+            family: .gemini,
+            title: "Gemini refuses a tier segment of an unprefixed colon value",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"gemini-model-unprefixed","configOptions":[{"id":"model","currentValue":"openai:gpt-5:high","options":[{"value":"openai:gpt-5:high","name":"GPT-5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "gemini-model-unprefixed"),
+                .error(
+                    code: "unknown_model",
+                    message: "Gemini does not offer high for this login - available: GPT-5 high"
+                )
+            ]
+        )
+    }
+
+    /// Two advertised options answering to the same picker id would leave
+    /// the choice to the session's ordering, so the turn fails closed.
+    public static func geminiRefusesAmbiguousPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-gemini-model-ambiguous",
+            botId: "bot-gemini",
+            prompt: "Fail closed on two advertised options for one picker id",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/gemini"
+        )
+        return EngineReplayFixture(
+            id: "gemini-refuses-ambiguous-prefixed-model",
+            family: .gemini,
+            title: "Gemini refuses a picker id that two advertised options answer to",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"gemini-model-ambiguous","configOptions":[{"id":"model","currentValue":"m:gemini:composer-2.5:u","options":[{"value":"m:gemini:composer-2.5:u","name":"Composer 2.5"},{"value":"m:gemini:composer-2.5:v:high","name":"Composer 2.5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "gemini-model-ambiguous"),
+                .error(
+                    code: "unknown_model",
+                    message: "Gemini offers composer-2.5 more than once for this login - available: Composer 2.5, Composer 2.5 high"
+                )
+            ]
+        )
+    }
+
+    /// One advertised value under two display names is the same selection
+    /// twice, not an ambiguity:  the turn applies that value, once, and the
+    /// session's ordering decides nothing.
+    public static func geminiSelectsDuplicateAdvertisedValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-gemini-model-duplicate",
+            botId: "bot-gemini",
+            prompt: "Run with a model the session advertises twice",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/gemini"
+        )
+        return EngineReplayFixture(
+            id: "gemini-selects-duplicate-advertised-value",
+            family: .gemini,
+            title: "Gemini applies a value the session advertises under two display names",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .gemini, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"gemini-model-duplicate","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-2.5","name":"Composer 2.5 (stable)"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gemini-model-duplicate","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the duplicated value."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":88,"outputTokens":13}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "gemini-model-duplicate"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the duplicated value."),
+                .completed(stopReason: "end_turn", inputTokens: 88, outputTokens: 13)
+            ]
+        )
+    }
+
+    /// DSH's model selection rides the session's advertised `model` config
+    /// option:  the requested picker id matches an advertised option and the
+    /// advertised value goes back verbatim.
+    public static func dshSelectsAdvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-dsh-model-select",
+            botId: "bot-dsh",
+            prompt: "Run with the advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/dsh"
+        )
+        return EngineReplayFixture(
+            id: "dsh-sets-advertised-selected-model",
+            family: .dsh,
+            title: "DSH applies the advertised selected model",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"dsh-model-select","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-select","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the selected model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":14}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "dsh-model-select"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the selected model."),
+                .completed(stopReason: "end_turn", inputTokens: 90, outputTokens: 14)
+            ]
+        )
+    }
+
+    public static func dshRejectsUnadvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-dsh-model-reject",
+            botId: "bot-dsh",
+            prompt: "Fail closed on an unadvertised model",
+            modelId: "no-such-model-99",
+            workingDirectory: "/tmp/dsh"
+        )
+        return EngineReplayFixture(
+            id: "dsh-rejects-unadvertised-selected-model",
+            family: .dsh,
+            title: "DSH refuses a model the session does not advertise",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"dsh-model-reject","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "dsh-model-reject"),
+                .error(
+                    code: "unknown_model",
+                    message: "DSH does not offer no-such-model-99 for this login - available: Composer 2.5"
+                )
+            ]
+        )
+    }
+
+    /// A session already on the requested model skips the switch:  the model
+    /// option advertises the requested model as its `currentValue` alongside
+    /// a populated option list, and no `set_config_option` runs.
+    ///
+    /// The option list is populated on purpose:  with an empty list the skip
+    /// would be indistinguishable from a session that advertises nothing to
+    /// check, so a driver that lost the current-value rule would still pass
+    /// this fixture.  Here the switch is the only thing that could send a
+    /// `session/set_config_option`, so the fixture fails if one is sent.
+    public static func dshSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-dsh-model-current",
+            botId: "bot-dsh",
+            prompt: "Run on the session's own current model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/dsh"
+        )
+        return EngineReplayFixture(
+            id: "dsh-skips-already-selected-model",
+            family: .dsh,
+            title: "DSH skips the model switch when the session is already on it",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"dsh-model-current","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-current","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered without a model switch."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":11}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "dsh-model-current"),
+                .textDelta("Answered without a model switch."),
+                .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
+            ]
+        )
+    }
+
+    /// A session that advertises a model option with no options to choose
+    /// from can neither confirm nor deny the request, so it keeps the CLI's
+    /// own model instead of failing the turn.
+    public static func dshKeepsCliDefaultWithEmptyOptionsFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-dsh-model-empty-options",
+            botId: "bot-dsh",
+            prompt: "Run when the session advertises no options to choose from",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/dsh"
+        )
+        return EngineReplayFixture(
+            id: "dsh-keeps-cli-default-with-empty-options",
+            family: .dsh,
+            title: "DSH keeps the CLI default when the session advertises no options",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"dsh-model-empty-options","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-empty-options","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the CLI default."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":64,"outputTokens":9}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "dsh-model-empty-options"),
+                .textDelta("Answered on the CLI default."),
+                .completed(stopReason: "end_turn", inputTokens: 64, outputTokens: 9)
+            ]
+        )
+    }
+
+    /// A bare picker id finds the model-id segment of a prefixed advertised
+    /// wire value, and the prefixed value goes back verbatim.
+    public static func dshSelectsPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-dsh-model-prefixed",
+            botId: "bot-dsh",
+            prompt: "Run with the prefixed advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/dsh"
+        )
+        return EngineReplayFixture(
+            id: "dsh-sets-prefixed-advertised-model",
+            family: .dsh,
+            title: "DSH sends the prefixed advertised value verbatim for a bare picker id",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"dsh-model-prefixed","configOptions":[{"id":"model","currentValue":"m:dsh:composer-2.5:v","options":[{"value":"m:dsh:composer-2.5:v","name":"Composer 2.5"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"m:dsh:composer-2.5:v"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-prefixed","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the prefixed model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":95,"outputTokens":15}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "dsh-model-prefixed"),
+                .configUpdated(key: "model", value: "m:dsh:composer-2.5:v"),
+                .textDelta("Answered on the prefixed model."),
+                .completed(stopReason: "end_turn", inputTokens: 95, outputTokens: 15)
+            ]
+        )
+    }
+
+    /// A colon-delimited value in a shape the ACP wire contract does not
+    /// define (`openai:gpt-5:high`) carries a tier in that position, not a
+    /// model id, so a request naming that segment must not match it.
+    public static func dshRejectsUnprefixedColonValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-dsh-model-unprefixed",
+            botId: "bot-dsh",
+            prompt: "Fail closed on a value that is not a prefixed model id",
+            modelId: "high",
+            workingDirectory: "/tmp/dsh"
+        )
+        return EngineReplayFixture(
+            id: "dsh-rejects-unprefixed-colon-value",
+            family: .dsh,
+            title: "DSH refuses a tier segment of an unprefixed colon value",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"dsh-model-unprefixed","configOptions":[{"id":"model","currentValue":"openai:gpt-5:high","options":[{"value":"openai:gpt-5:high","name":"GPT-5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "dsh-model-unprefixed"),
+                .error(
+                    code: "unknown_model",
+                    message: "DSH does not offer high for this login - available: GPT-5 high"
+                )
+            ]
+        )
+    }
+
+    /// Two advertised options answering to the same picker id would leave
+    /// the choice to the session's ordering, so the turn fails closed.
+    public static func dshRefusesAmbiguousPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-dsh-model-ambiguous",
+            botId: "bot-dsh",
+            prompt: "Fail closed on two advertised options for one picker id",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/dsh"
+        )
+        return EngineReplayFixture(
+            id: "dsh-refuses-ambiguous-prefixed-model",
+            family: .dsh,
+            title: "DSH refuses a picker id that two advertised options answer to",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"dsh-model-ambiguous","configOptions":[{"id":"model","currentValue":"m:dsh:composer-2.5:u","options":[{"value":"m:dsh:composer-2.5:u","name":"Composer 2.5"},{"value":"m:dsh:composer-2.5:v:high","name":"Composer 2.5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "dsh-model-ambiguous"),
+                .error(
+                    code: "unknown_model",
+                    message: "DSH offers composer-2.5 more than once for this login - available: Composer 2.5, Composer 2.5 high"
+                )
+            ]
+        )
+    }
+
+    /// One advertised value under two display names is the same selection
+    /// twice, not an ambiguity:  the turn applies that value, once, and the
+    /// session's ordering decides nothing.
+    public static func dshSelectsDuplicateAdvertisedValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-dsh-model-duplicate",
+            botId: "bot-dsh",
+            prompt: "Run with a model the session advertises twice",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/dsh"
+        )
+        return EngineReplayFixture(
+            id: "dsh-selects-duplicate-advertised-value",
+            family: .dsh,
+            title: "DSH applies a value the session advertises under two display names",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"dsh-model-duplicate","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-2.5","name":"Composer 2.5 (stable)"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"dsh-model-duplicate","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the duplicated value."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":88,"outputTokens":13}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "dsh-model-duplicate"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the duplicated value."),
+                .completed(stopReason: "end_turn", inputTokens: 88, outputTokens: 13)
+            ]
+        )
+    }
+
+    /// Opencode's model selection rides the session's advertised `model` config
+    /// option:  the requested picker id matches an advertised option and the
+    /// advertised value goes back verbatim.
+    public static func opencodeSelectsAdvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-opencode-model-select",
+            botId: "bot-opencode",
+            prompt: "Run with the advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/opencode"
+        )
+        return EngineReplayFixture(
+            id: "opencode-sets-advertised-selected-model",
+            family: .opencode,
+            title: "Opencode applies the advertised selected model",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"opencode-model-select","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-select","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the selected model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":90,"outputTokens":14}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "opencode-model-select"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the selected model."),
+                .completed(stopReason: "end_turn", inputTokens: 90, outputTokens: 14)
+            ]
+        )
+    }
+
+    public static func opencodeRejectsUnadvertisedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-opencode-model-reject",
+            botId: "bot-opencode",
+            prompt: "Fail closed on an unadvertised model",
+            modelId: "no-such-model-99",
+            workingDirectory: "/tmp/opencode"
+        )
+        return EngineReplayFixture(
+            id: "opencode-rejects-unadvertised-selected-model",
+            family: .opencode,
+            title: "Opencode refuses a model the session does not advertise",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"opencode-model-reject","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "opencode-model-reject"),
+                .error(
+                    code: "unknown_model",
+                    message: "Opencode does not offer no-such-model-99 for this login - available: Composer 2.5"
+                )
+            ]
+        )
+    }
+
+    /// A session already on the requested model skips the switch:  the model
+    /// option advertises the requested model as its `currentValue` alongside
+    /// a populated option list, and no `set_config_option` runs.
+    ///
+    /// The option list is populated on purpose:  with an empty list the skip
+    /// would be indistinguishable from a session that advertises nothing to
+    /// check, so a driver that lost the current-value rule would still pass
+    /// this fixture.  Here the switch is the only thing that could send a
+    /// `session/set_config_option`, so the fixture fails if one is sent.
+    public static func opencodeSkipsAlreadySelectedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-opencode-model-current",
+            botId: "bot-opencode",
+            prompt: "Run on the session's own current model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/opencode"
+        )
+        return EngineReplayFixture(
+            id: "opencode-skips-already-selected-model",
+            family: .opencode,
+            title: "Opencode skips the model switch when the session is already on it",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"opencode-model-current","configOptions":[{"id":"model","currentValue":"composer-2.5","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-1.0","name":"Composer 1.0"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-current","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered without a model switch."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":70,"outputTokens":11}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "opencode-model-current"),
+                .textDelta("Answered without a model switch."),
+                .completed(stopReason: "end_turn", inputTokens: 70, outputTokens: 11)
+            ]
+        )
+    }
+
+    /// A session that advertises a model option with no options to choose
+    /// from can neither confirm nor deny the request, so it keeps the CLI's
+    /// own model instead of failing the turn.
+    public static func opencodeKeepsCliDefaultWithEmptyOptionsFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-opencode-model-empty-options",
+            botId: "bot-opencode",
+            prompt: "Run when the session advertises no options to choose from",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/opencode"
+        )
+        return EngineReplayFixture(
+            id: "opencode-keeps-cli-default-with-empty-options",
+            family: .opencode,
+            title: "Opencode keeps the CLI default when the session advertises no options",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"opencode-model-empty-options","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-empty-options","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the CLI default."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":64,"outputTokens":9}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "opencode-model-empty-options"),
+                .textDelta("Answered on the CLI default."),
+                .completed(stopReason: "end_turn", inputTokens: 64, outputTokens: 9)
+            ]
+        )
+    }
+
+    /// A bare picker id finds the model-id segment of a prefixed advertised
+    /// wire value, and the prefixed value goes back verbatim.
+    public static func opencodeSelectsPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-opencode-model-prefixed",
+            botId: "bot-opencode",
+            prompt: "Run with the prefixed advertised model",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/opencode"
+        )
+        return EngineReplayFixture(
+            id: "opencode-sets-prefixed-advertised-model",
+            family: .opencode,
+            title: "Opencode sends the prefixed advertised value verbatim for a bare picker id",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"opencode-model-prefixed","configOptions":[{"id":"model","currentValue":"m:opencode:composer-2.5:v","options":[{"value":"m:opencode:composer-2.5:v","name":"Composer 2.5"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"m:opencode:composer-2.5:v"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-prefixed","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the prefixed model."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":95,"outputTokens":15}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "opencode-model-prefixed"),
+                .configUpdated(key: "model", value: "m:opencode:composer-2.5:v"),
+                .textDelta("Answered on the prefixed model."),
+                .completed(stopReason: "end_turn", inputTokens: 95, outputTokens: 15)
+            ]
+        )
+    }
+
+    /// A colon-delimited value in a shape the ACP wire contract does not
+    /// define (`openai:gpt-5:high`) carries a tier in that position, not a
+    /// model id, so a request naming that segment must not match it.
+    public static func opencodeRejectsUnprefixedColonValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-opencode-model-unprefixed",
+            botId: "bot-opencode",
+            prompt: "Fail closed on a value that is not a prefixed model id",
+            modelId: "high",
+            workingDirectory: "/tmp/opencode"
+        )
+        return EngineReplayFixture(
+            id: "opencode-rejects-unprefixed-colon-value",
+            family: .opencode,
+            title: "Opencode refuses a tier segment of an unprefixed colon value",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"opencode-model-unprefixed","configOptions":[{"id":"model","currentValue":"openai:gpt-5:high","options":[{"value":"openai:gpt-5:high","name":"GPT-5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "opencode-model-unprefixed"),
+                .error(
+                    code: "unknown_model",
+                    message: "Opencode does not offer high for this login - available: GPT-5 high"
+                )
+            ]
+        )
+    }
+
+    /// Two advertised options answering to the same picker id would leave
+    /// the choice to the session's ordering, so the turn fails closed.
+    public static func opencodeRefusesAmbiguousPrefixedModelFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-opencode-model-ambiguous",
+            botId: "bot-opencode",
+            prompt: "Fail closed on two advertised options for one picker id",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/opencode"
+        )
+        return EngineReplayFixture(
+            id: "opencode-refuses-ambiguous-prefixed-model",
+            family: .opencode,
+            title: "Opencode refuses a picker id that two advertised options answer to",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"opencode-model-ambiguous","configOptions":[{"id":"model","currentValue":"m:opencode:composer-2.5:u","options":[{"value":"m:opencode:composer-2.5:u","name":"Composer 2.5"},{"value":"m:opencode:composer-2.5:v:high","name":"Composer 2.5 high"}]}]}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "opencode-model-ambiguous"),
+                .error(
+                    code: "unknown_model",
+                    message: "Opencode offers composer-2.5 more than once for this login - available: Composer 2.5, Composer 2.5 high"
+                )
+            ]
+        )
+    }
+
+    /// One advertised value under two display names is the same selection
+    /// twice, not an ambiguity:  the turn applies that value, once, and the
+    /// session's ordering decides nothing.
+    public static func opencodeSelectsDuplicateAdvertisedValueFixture() -> EngineReplayFixture {
+        let input = TurnInput(
+            threadId: "thread-opencode-model-duplicate",
+            botId: "bot-opencode",
+            prompt: "Run with a model the session advertises twice",
+            modelId: "composer-2.5",
+            workingDirectory: "/tmp/opencode"
+        )
+        return EngineReplayFixture(
+            id: "opencode-selects-duplicate-advertised-value",
+            family: .opencode,
+            title: "Opencode applies a value the session advertises under two display names",
+            input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .opencode, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(
+                    method: "session/new",
+                    replyResultJSON: #"{"sessionId":"opencode-model-duplicate","configOptions":[{"id":"model","currentValue":"composer-1.0","options":[{"value":"composer-2.5","name":"Composer 2.5"},{"value":"composer-2.5","name":"Composer 2.5 (stable)"}]}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/set_config_option",
+                    replyResultJSON: #"{"configOptions":[{"id":"model","currentValue":"composer-2.5"}]}"#
+                ),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"opencode-model-duplicate","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Answered on the duplicated value."}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"inputTokens":88,"outputTokens":13}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "opencode-model-duplicate"),
+                .configUpdated(key: "model", value: "composer-2.5"),
+                .textDelta("Answered on the duplicated value."),
+                .completed(stopReason: "end_turn", inputTokens: 88, outputTokens: 13)
+            ]
+        )
+    }
+
     public static func grokMismatchedToolOwnerFixture() -> EngineReplayFixture {
         let identity = NativeToolIdentity(
             hostId: "mac:test",
@@ -1162,7 +2113,7 @@ public enum EngineReplayHarness {
                 modelId: "gpt-5.4",
                 resumeSessionId: isResumed ? threadId : nil,
                 workingDirectory: "/tmp/codex",
-                environment: ["OPENAI_API_KEY": "sk-testtoken000000000000"]
+                environment: ["OPENAI_API_KEY": "placeholder-openai-key-for-tests"]
             )
             let spec = CodexAppServerRunner.buildSpawnSpec(input: input)
 
@@ -1483,6 +2434,18 @@ public enum EngineReplayHarness {
         buildAcpFixtures(for: .cursor)
     }
 
+    public static func geminiFixtures() -> [EngineReplayFixture] {
+        buildAcpFixtures(for: .gemini)
+    }
+
+    public static func dshFixtures() -> [EngineReplayFixture] {
+        buildAcpFixtures(for: .dsh)
+    }
+
+    public static func opencodeFixtures() -> [EngineReplayFixture] {
+        buildAcpFixtures(for: .opencode)
+    }
+
     private static func buildAcpFixtures(for harness: AcpHarnessKind) -> [EngineReplayFixture] {
         let family: EngineReplayFamily
         switch harness {
@@ -1490,6 +2453,9 @@ public enum EngineReplayHarness {
         case .mcode: family = .mcode
         case .muse: family = .muse
         case .cursor: family = .cursor
+        case .gemini: family = .gemini
+        case .dsh: family = .dsh
+        case .opencode: family = .opencode
         }
 
         let prefix = harness.rawValue
