@@ -600,7 +600,12 @@ test("the native host artifact is verified against the pins before anything is u
   // The same tag the app's draft job uploads to, the same draft guard, and
   // only the verified artifact:  the receipt stays an Actions artifact.
   assert.match(attachStep.run, /tag="v\$\{VERSION\}-\$\{BUILD\}\$\{NATIVE_TAG_SUFFIX\}"/);
-  assert.match(attachStep.run, /jq -r \.draft <<< "\$existing"/);
+  // The REST endpoint that reads a release by tag name answers 404 for a
+  // draft, so the guard reads the draft with `gh release view`, which finds
+  // it, and the published release is still refused.
+  assert.match(attachStep.run, /jq -r \.isDraft <<< "\$existing"/);
+  assert.match(attachStep.run, /gh release view "\$tag" --repo "\$RELEASES_REPO" --json isDraft/);
+  assert.doesNotMatch(attachStep.run, /releases\/tags\/\$tag/);
   assert.match(attachStep.run, /gh release upload "\$tag" "\$ARTIFACT" --repo "\$RELEASES_REPO" --clobber/);
 });
 
