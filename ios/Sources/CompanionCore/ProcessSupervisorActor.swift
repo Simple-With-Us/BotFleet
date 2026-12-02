@@ -308,11 +308,21 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
         // A Finder-launched app's PATH does not include the directories a
         // Terminal session uses.  Search and hand the child that wider path
         // so the engine program, and the programs it starts, can be found.
-        mergedEnv["PATH"] = MacCliSearchPath.augmented(
-            path: mergedEnv["PATH"],
-            home: mergedEnv["HOME"]
+        // A spec that explicitly removes PATH keeps that contract: the child
+        // gets no search path, and only a full executable path can launch.
+        let pathExplicitlyUnset = spec.unsetEnvironmentKeys.contains("PATH")
+        let search: MacCliSearchPath.Search = pathExplicitlyUnset ? .absoluteOnly : .widenedPath
+        if !pathExplicitlyUnset {
+            mergedEnv["PATH"] = MacCliSearchPath.augmented(
+                path: mergedEnv["PATH"],
+                home: mergedEnv["HOME"]
+            )
+        }
+        let executablePath = Self.resolveExecutablePath(
+            spec.executable,
+            environment: mergedEnv,
+            search: search
         )
-        let executablePath = Self.resolveExecutablePath(spec.executable, environment: mergedEnv)
         guard let resolvedPath = executablePath else {
             throw EngineDriverError.spawnFailed("Executable '\(spec.executable)' not found")
         }
@@ -872,11 +882,16 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
         return .exited(code: -1)
     }
 
-    private static func resolveExecutablePath(_ executable: String, environment: [String: String]) -> String? {
+    private static func resolveExecutablePath(
+        _ executable: String,
+        environment: [String: String],
+        search: MacCliSearchPath.Search
+    ) -> String? {
         MacCliSearchPath.resolve(
             executable: executable,
             path: environment["PATH"],
             home: environment["HOME"],
+            search: search,
             isExecutable: { FileManager.default.isExecutableFile(atPath: $0) }
         )
     }

@@ -107,6 +107,34 @@ struct NativeMacTurnReplyTests {
         }
     }
 
+    @Test("Removing PATH does not rebuild a search path for a bare program name")
+    func unsetPathDoesNotSearch() {
+        let bare = MacCliSearchPath.resolve(
+            executable: "muse-code-acp",
+            path: nil,
+            home: "/Users/someone",
+            search: .absoluteOnly,
+            isExecutable: { _ in "x".count == 1 }
+        )
+        #expect(bare == nil)
+        let relative = MacCliSearchPath.resolve(
+            executable: "bin/muse",
+            path: nil,
+            home: "/Users/someone",
+            search: .absoluteOnly,
+            isExecutable: { _ in "x".count == 1 }
+        )
+        #expect(relative == nil)
+        let absolute = MacCliSearchPath.resolve(
+            executable: "/usr/local/bin/muse",
+            path: nil,
+            home: "/Users/someone",
+            search: .absoluteOnly,
+            isExecutable: { $0 == "/usr/local/bin/muse" }
+        )
+        #expect(absolute == "/usr/local/bin/muse")
+    }
+
     @Test("A stopped turn does not add a line")
     func cancelledCopyIsEmpty() {
         #expect(NativeTurnFailureCopy.sentence(code: "cancelled", detail: "ACP turn was cancelled").isEmpty)

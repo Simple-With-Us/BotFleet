@@ -49,20 +49,34 @@ public enum MacCliSearchPath {
         return parts.joined(separator: ":")
     }
 
+    /// How a launch may look up a program name.
+    public enum Search: Sendable {
+        /// Search the caller's path and the usual user and Homebrew directories.
+        case widenedPath
+        /// The spawn spec removed `PATH`.  Only a full path is accepted.
+        case absoluteOnly
+    }
+
     /// The absolute path of `executable`, or nil when none of the searched
     /// directories contains it.  A value that already contains a slash is
-    /// used as given.
+    /// used as given, except when search is `.absoluteOnly`: then only a
+    /// path that starts with `/` is accepted.
     public static func resolve(
         executable: String,
         path: String?,
         home: String?,
+        search: Search = .widenedPath,
         isExecutable: (String) -> Bool
     ) -> String? {
+        if search == .absoluteOnly {
+            guard executable.hasPrefix("/") else { return nil }
+            return isExecutable(executable) ? executable : nil
+        }
         if executable.contains("/") {
             return isExecutable(executable) ? executable : nil
         }
-        let search = augmented(path: path, home: home)
-        for directory in search.split(separator: ":") {
+        let searchPath = augmented(path: path, home: home)
+        for directory in searchPath.split(separator: ":") {
             let candidate = String(directory) + "/" + executable
             if isExecutable(candidate) { return candidate }
         }
