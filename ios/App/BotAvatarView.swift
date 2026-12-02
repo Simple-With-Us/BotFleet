@@ -41,10 +41,11 @@ struct BotAvatarView: View {
     private var usesTVFace: Bool { crop == .tvface }
 
     var body: some View {
-            guard let data else { failed = true; return }
-            let decoded = await decodeImage(data)
+        Group {
+            if usesTVFace {
+                TVFaceAvatar(color: bot.color, state: state, size: size, animated: animated)
+            } else if usesImage, let image {
                 Image(uiImage: image)
-            guard let decoded else { failed = true; return }
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: size)
@@ -62,7 +63,7 @@ struct BotAvatarView: View {
             guard crop != .mascot, crop != .tvface, bot.avatarUrl != nil else { return }
             let data = await session.avatarData(forPath: bot.avatarUrl)
             guard !Task.isCancelled else { return }
-            guard let data, let decoded = BotAvatarView.cachedImage(for: data) else {
+            guard let data, let decoded = await BotAvatarView.cachedImage(for: data) else {
                 failed = true
                 return
             }
@@ -73,13 +74,14 @@ struct BotAvatarView: View {
 
     private static let avatarImageCache = NSCache<NSData, UIImage>()
 
-    /// Cached decoded UIImage lookup to prevent synchronous PNG re-decoding on @MainActor.  Avoids repeated main-thread decompression across SwiftUI view body updates.
-    static func cachedImage(for data: Data) -> UIImage? {
+    /// Cached decoded UIImage lookup.  A cache miss decodes off the main actor
+    /// via `decodeImage`, so PNG/JPEG decompression never blocks the run loop.
+    static func cachedImage(for data: Data) async -> UIImage? {
         let key = data as NSData
         if let cached = avatarImageCache.object(forKey: key) {
             return cached
         }
-        guard let decoded = UIImage(data: data) else { return nil }
+        guard let decoded = await decodeImage(data) else { return nil }
         avatarImageCache.setObject(decoded, forKey: key)
         return decoded
     }
@@ -100,10 +102,11 @@ struct RoomAvatarView: View {
     var animated = false
     var comets = false
 
-            guard let data else { failed = true; return }
-            let decoded = await decodeImage(data)
+    @EnvironmentObject private var session: Session
+    @State private var image: UIImage?
+    @State private var failed = false
+
     private var crop: AvatarCrop { room.avatarCrop ?? .rounded }
-            guard let decoded else { failed = true; return }
     
     private var mask: AnyShape {
         switch crop {
@@ -134,7 +137,7 @@ struct RoomAvatarView: View {
             guard room.avatarUrl != nil else { return }
             let data = await session.avatarData(forPath: room.avatarUrl)
             guard !Task.isCancelled else { return }
-            guard let data, let decoded = BotAvatarView.cachedImage(for: data) else {
+            guard let data, let decoded = await BotAvatarView.cachedImage(for: data) else {
                 failed = true
                 return
             }

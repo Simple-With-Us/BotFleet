@@ -2659,7 +2659,7 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
 /// White on the brand blue is 3.9:1, under WCAG AA for the body text the
 /// user's own bubble carries, so the blue that holds white text is the brand
 /// blue deepened a shade.  The hue does not move.
-            if let data { image = await decodeImage(data) }
+private extension BubbleColor {
     static let mineFilled = BotPalette.color("blue").mixed(with: .black, amount: 0.12)
 }
 
@@ -2694,7 +2694,7 @@ struct TextBubble: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         guard lines.count >= 3, lines.allSatisfy({ $0.hasPrefix("|") && $0.hasSuffix("|") }) else {
-            if let data { image = await decodeImage(data) }
+            return nil
         }
         let headers = Self.tableCells(lines[0])
         let separators = Self.tableCells(lines[1])
@@ -3440,7 +3440,7 @@ struct AttachedImageView: View {
         .task {
             guard image == nil, let fetch = ChatAttachments.fetchPath(forDiskPath: path) else { return }
             let data = await session.avatarData(forPath: fetch)
-            image = data.flatMap(UIImage.init(data:))
+            if let data { image = await decodeImage(data) }
         }
     }
 }
@@ -3475,7 +3475,7 @@ struct ScreenShot: View {
             } else {
                 data = nil
             }
-            image = data.flatMap(UIImage.init(data:))
+            if let data { image = await decodeImage(data) }
         }
     }
 }
