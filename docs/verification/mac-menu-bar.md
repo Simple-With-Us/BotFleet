@@ -26,7 +26,7 @@ Export All Conversations… reads whichever host the window shows.  A harness a
 
 ## Import Bots
 
-File › Import Bots… opens the team library for the connected harness shown in the window.  Choose a playbook from File › Export Bots… or a JSON team file, and review its bots, rooms and paused routines before importing.  Import adds new bots by default; **Archive Existing Bots** archives the visible roster without deleting its conversations.
+File › Import Bots… opens the team library for the connected harness shown in the window.  The row is on only while that host is a harness or a server, because the preview route is a harness route.  Choose a playbook from File › Export Bots… or a JSON team file, and review its bots, rooms and paused routines before importing.  Import adds new bots by default; **Archive Existing Bots** archives the visible roster without deleting its conversations.
 
 For a project, choose a local folder or enter a path **on the shown server**.  Scout shows the proposed bots and a room name; use **Find Community Bots** to review and pick optional additions.  None of those actions makes anything until **Import**.
 
