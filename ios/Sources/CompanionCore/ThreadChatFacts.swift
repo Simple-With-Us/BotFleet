@@ -48,9 +48,12 @@ public enum ThreadChatFacts {
         }
 
         public var accessibilityLabel: String {
-            [headline, context, sessionAccessibility, timingNote, tokenAccessibility]
+            let summary = [headline, context, sessionAccessibility, timingNote, tokenAccessibility]
                 .compactMap { $0 }
-                .joined(separator: ", ")
+            // The strip renders with accessibility children ignored, so the
+            // label is the only route VoiceOver has to the breakdown rows.
+            let detailRows = details.map { "\($0.label): \($0.value)" }
+            return (summary + detailRows).joined(separator: ", ")
         }
     }
 
@@ -136,7 +139,7 @@ public enum ThreadChatFacts {
 
     /// "850ms", "7.3s", "42s", "4m40s", "22m16s", "1h05m". Nil for a value that is not a duration.
     public static func formatDuration(_ ms: Double?) -> String? {
-        guard let ms, ms.isFinite, ms >= 0 else { return nil }
+        guard let ms, ms.isFinite, ms >= 0, ms.rounded() < Double(Int.max) else { return nil }
         let whole = Int(ms.rounded())
         if whole < 1000 { return "\(whole)ms" }
         if ms < 10_000 {
@@ -154,7 +157,7 @@ public enum ThreadChatFacts {
 
     /// "92 tok/s". One decimal below 10. A rate that would print as 0 is left out.
     public static func formatRate(_ tokPerSec: Double?) -> String? {
-        guard let tokPerSec, tokPerSec.isFinite, tokPerSec >= 0.1 else { return nil }
+        guard let tokPerSec, tokPerSec.isFinite, tokPerSec >= 0.1, tokPerSec.rounded() < Double(Int.max) else { return nil }
         if tokPerSec < 10 { return "\(trimTenths(tokPerSec)) tok/s" }
         return "\(Int(tokPerSec.rounded())) tok/s"
     }
