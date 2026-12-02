@@ -289,6 +289,15 @@ private actor NativeCoordinatorEventWaitQueue: NativeEventWaitQueue {
             return .held(reason: Self.bounded(error.localizedDescription))
         }
 
+        // A room turn owns its bot exclusively across threads, so this
+        // follow-up would be refused with turnAlreadyActive.  No durable
+        // claim has been attempted yet, so return to pending instead of
+        // holding the wait: a later tick dispatches the follow-up once
+        // the room turn has ended.
+        if await engineCoordinator.hasActiveRoomTurn(botId: wait.botId) {
+            return .preClaimInterrupted
+        }
+
         do {
             guard try await database.claimNativeEventWaitDispatch(wait) else {
                 return .held(reason: "Wait dispatch was already claimed")

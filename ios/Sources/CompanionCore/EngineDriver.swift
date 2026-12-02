@@ -492,6 +492,15 @@ public actor TurnDispatcherActor {
         activeTurns.values.contains { $0.botId == botId } || cancellations.values.contains { $0.botId == botId }
     }
 
+    /// Whether a room turn currently owns this bot, including a room turn
+    /// that is still tearing down.  Room turns are exclusive across
+    /// threads, so a caller that would be refused with `turnAlreadyActive`
+    /// can ask first and wait for a later attempt instead.
+    public func hasRoomTurn(botId: String) -> Bool {
+        activeTurns.values.contains { $0.botId == botId && $0.transcriptOwner == .room }
+            || cancellations.values.contains { $0.botId == botId && $0.transcriptOwner == .room }
+    }
+
     /// How many turns are in flight right now.  Read-only composition glue
     /// for the Mac app's graceful-stop drain counters: the active engine
     /// turn count feeds the drain path's work-in-flight number.
@@ -948,6 +957,7 @@ public actor EngineCoordinatorActor {
 
     public func isTurnActive(threadId: String) async -> Bool { await dispatcher.isTurnActive(threadId: threadId) }
     public func isBotActive(botId: String) async -> Bool { await dispatcher.isBotActive(botId: botId) }
+    public func hasActiveRoomTurn(botId: String) async -> Bool { await dispatcher.hasRoomTurn(botId: botId) }
 
     /// How many turns are in flight right now.  Read-only composition glue
     /// for the Mac app's graceful-stop drain counters.
