@@ -232,6 +232,46 @@ xcodebuild archive \
   CODE_SIGN_IDENTITY="${MAC_SIGN_IDENTITY:-Developer ID Application}" \
   DEVELOPMENT_TEAM=CC8UTF7ATG
 
+# Upload the archive's debug files to Sentry (BF-2744).  Without them every
+# in-app frame of a native Mac crash shows only the binary path, so a crash
+# like BOTFLEET-87 cannot name the code that caused it.  This mirrors the
+# iOS ship (scripts/ios-fleet/ship-testflight.sh):  the token comes from the
+# scoped reader only, it is never printed, every token shape is redacted from
+# sentry-cli's output, and nothing here can fail the package.
+upload_mac_debug_files() {
+  local archive="$WORK/BotFleetMac.xcarchive" token log rc
+  local sentry_org="${SENTRY_ORG:-simple-with-us}" sentry_project="${SENTRY_PROJECT:-botfleet}"
+  if [ ! -d "$archive/dSYMs" ]; then
+    echo "note: no dSYMs in the archive; skipping the Sentry debug-files upload"
+    return 0
+  fi
+  unset SENTRY_AUTH_TOKEN
+  token="$(fleet_secret_get SENTRY_AUTH_TOKEN "$SENTRY_SECRET_FOLDER" "$SENTRY_SECRET_ACCOUNT" 2>/dev/null | tr -d '\r' || true)"
+  if [ -z "$token" ]; then
+    echo "note: no SENTRY_AUTH_TOKEN in the scoped reader at $SENTRY_SECRET_FOLDER; Mac crashes stay unsymbolicated for this build"
+    return 0
+  fi
+  if ! command -v sentry-cli >/dev/null 2>&1; then
+    echo "note: sentry-cli is not on PATH; skipping the Sentry debug-files upload"
+    return 0
+  fi
+  log="$WORK/sentry-debug-files.log"
+  set +e
+  SENTRY_AUTH_TOKEN="$token" SENTRY_ORG="$sentry_org" SENTRY_PROJECT="$sentry_project" \
+    sentry-cli debug-files upload --include-sources "$archive/dSYMs" >"$log" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    echo "ok: Mac debug files uploaded to Sentry ($sentry_org/$sentry_project)"
+  else
+    echo "warning: Sentry debug-files upload failed (rc=$rc); the package continues.  Tail:" >&2
+    tail -n 15 "$log" | TOK="$token" perl -pe 'BEGIN{$t=$ENV{TOK}} s/\Q$t\E/[redacted]/g; s/sntry[su]_[A-Za-z0-9+\/=_.-]+/[redacted]/g; s/(Bearer\s+)\S+/${1}[redacted]/gi' >&2
+  fi
+  token=""
+  return 0
+}
+upload_mac_debug_files
+
 xcodebuild -exportArchive \
   -archivePath "$WORK/BotFleetMac.xcarchive" \
   -exportOptionsPlist "$ROOT/ios/ExportOptions-DeveloperID.plist" \
