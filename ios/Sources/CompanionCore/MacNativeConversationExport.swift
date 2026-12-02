@@ -17,11 +17,31 @@ import Foundation
 /// is rebuilt from the two:  the stored JSON first, then the columns that
 /// hold its id, its time, its role, its kind and its text.
 public enum MacNativeConversationExport {
+    /// One live bot as the native store holds it, with the exact task order
+    /// the harness exports (new tasks are at the front of `tasks`).
+    public struct BotRecord {
+        public let id: String
+        public let name: String
+        public let threadId: String
+        /// The bot model and each `BotTask` carry this stamp in milliseconds,
+        /// as the harness does.
+        public let createdAtMilliseconds: Double
+        public let tasks: [BotTask]
+
+        public init(id: String, name: String, threadId: String, createdAtMilliseconds: Double, tasks: [BotTask]) {
+            self.id = id
+            self.name = name
+            self.threadId = threadId
+            self.createdAtMilliseconds = createdAtMilliseconds
+            self.tasks = tasks
+        }
+    }
+
     /// One conversation, ready for the file.
     public struct Conversation {
         public let threadId: String
         public let title: String
-        public let createdAt: Double
+        public let createdAtMilliseconds: Double
         public let ownerKind: String
         public let ownerId: String
         public let ownerName: String
@@ -33,7 +53,7 @@ public enum MacNativeConversationExport {
                 "owner": ["kind": ownerKind, "id": ownerId, "name": ownerName],
                 "threadId": threadId,
                 "title": title,
-                "createdAt": createdAt * 1000,
+                "createdAt": createdAtMilliseconds,
                 "messageCount": messages.count,
                 "messages": messages.map(\.json),
             ]
@@ -70,49 +90,56 @@ public enum MacNativeConversationExport {
 
     /// The file the harness would answer with, built from the native store.
     ///
-    /// The conversations are the store's threads, each with the bot that owns
-    /// it;  a bot with no thread of its own still has its main conversation,
-    /// as on the harness.  The rooms are not here yet:  the native engine
-    /// makes no room (BF-2732), so the count is zero rather than a guess.
+    /// The harness creates new bots at the front of its roster, then walks
+    /// each bot's task array in its own order (newest first).  The native
+    /// record carries task order;  bot timestamps stand in for roster order,
+    /// newest first, because the native table has no position column.  Loose
+    /// SQLite thread rows not in a live bot's task list are not conversations
+    /// the harness exports.
+    /// The rooms are not here yet:  the native engine makes no room (BF-2732),
+    /// so the count is zero rather than a guess.
     public static func file(
-        bots: [(id: String, name: String, threadId: String?, createdAt: Double)],
-        conversations: [(threadId: String, title: String, createdAt: Double, botId: String?)],
+        bots: [BotRecord],
         messagesByThread: [String: [MessageRecord]],
         exportedAt: Date = Date()
     ) -> [String: Any] {
         var files: [Conversation] = []
         var seen = Set<String>()
-        for bot in bots {
-            let owned = conversations
-                .filter { $0.botId == bot.id && !isRoutineThread($0.threadId) }
-                .sorted { $0.createdAt == $1.createdAt ? $0.threadId < $1.threadId : $0.createdAt < $1.createdAt }
-            if owned.isEmpty {
-                // The harness's own rule for a bot with no other conversation:
-                // its main one, under its name.  A bot whose main
-                // conversation the store cannot name has none to export.
-                guard let mainThread = bot.threadId else { continue }
+        // New harness bots are inserted at the front of the roster.  The
+        // native table has no explicit position, so creation time is the
+        // stable proxy;  bots made in the same millisecond keep the store's
+        // order, as the roster keeps theirs.
+        let orderedBots = bots.enumerated().sorted { lhs, rhs in
+            lhs.element.createdAtMilliseconds == rhs.element.createdAtMilliseconds
+                ? lhs.offset < rhs.offset
+                : lhs.element.createdAtMilliseconds > rhs.element.createdAtMilliseconds
+        }.map(\.element)
+        for bot in orderedBots {
+            if bot.tasks.isEmpty {
+                // The harness's own rule for a bot with no tasks: its main
+                // conversation, under its name.
+                guard seen.insert(bot.threadId).inserted else { continue }
                 files.append(Conversation(
-                    threadId: mainThread,
+                    threadId: bot.threadId,
                     title: bot.name,
-                    createdAt: bot.createdAt,
+                    createdAtMilliseconds: bot.createdAtMilliseconds,
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
-                    messages: messages(messagesByThread[mainThread] ?? [])
+                    messages: messages(messagesByThread[bot.threadId] ?? [])
                 ))
-                seen.insert(mainThread)
                 continue
             }
-            for conversation in owned {
-                guard seen.insert(conversation.threadId).inserted else { continue }
+            for task in bot.tasks where !isRoutineThread(task.threadId) {
+                guard seen.insert(task.threadId).inserted else { continue }
                 files.append(Conversation(
-                    threadId: conversation.threadId,
-                    title: conversation.title,
-                    createdAt: conversation.createdAt,
+                    threadId: task.threadId,
+                    title: task.title,
+                    createdAtMilliseconds: task.createdAt,
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
-                    messages: messages(messagesByThread[conversation.threadId] ?? [])
+                    messages: messages(messagesByThread[task.threadId] ?? [])
                 ))
             }
         }

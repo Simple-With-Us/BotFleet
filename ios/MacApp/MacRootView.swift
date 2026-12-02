@@ -461,6 +461,9 @@ struct MacViewingThreadBanner: View {
         if session.viewedThreadPageIsMissing {
             return "This conversation could not be loaded."
         }
+        if session.isViewingNativeThread {
+            return "Messages go to this conversation."
+        }
         switch session.viewedThreadSendRoute {
         case .readOnly:
             return bot?.busy == true
@@ -468,15 +471,16 @@ struct MacViewingThreadBanner: View {
                 : "This is not the active conversation, so it is read-only here."
         case .perContext:
             return "\(bot?.name ?? "The bot") is working in its active conversation, so a message sent here waits in this one."
-        case .switchThenSend, .none:
-            return "This is not the active conversation; a message sent here makes it the active one."
+        case .switchThenSend:
+            return "Sending here makes this the active conversation."
+        case .none:
+            return "Reconnect to send to this conversation."
         }
     }
 
     private var switchHelp: String {
         if bot?.busy == true { return "Let this turn finish first" }
-        if session.canSwitchViewedThread { return "Make this the conversation the bot answers in" }
-        return "The native engine keeps the active conversation where it is"
+        return "Make this the conversation the bot answers in"
     }
 
     var body: some View {
@@ -496,11 +500,14 @@ struct MacViewingThreadBanner: View {
                 Button("Try Again") { session.viewThread(task) }
             }
             Button("Back to Active Conversation") { session.showActiveThread() }
-            Button("Switch to This Conversation") {
-                Task { await session.switchToViewedThread() }
+            if !session.isViewingNativeThread {
+                Button("Switch to This Conversation") {
+                    guard let target = session.composerTarget else { return }
+                    Task { await session.switchToViewedThread(target) }
+                }
+                .disabled(!session.canSwitchViewedThread)
+                .help(switchHelp)
             }
-            .disabled(!session.canSwitchViewedThread)
-            .help(switchHelp)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -570,9 +577,7 @@ struct MacDetailChatView: View {
                 Divider()
 
                 if let task = session.viewedThread {
-                    // Another conversation has its own send route (BF-2727):
-                    // a harness queues a message here while the bot works, and
-                    // the native engine keeps the conversation read-only.
+                    // This conversation keeps its own transcript and send route.
                     MacViewingThreadBanner(task: task)
                     if session.viewedThreadQueuedSends.isEmpty == false {
                         VStack(alignment: .leading, spacing: 4) {
@@ -588,7 +593,8 @@ struct MacDetailChatView: View {
                                         .truncationMode(.tail)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     Button("Take Back") {
-                                        Task { await session.cancelQueuedInViewedThread(entry.queueId) }
+                                        guard let target = session.composerTarget else { return }
+                                        Task { await session.cancelQueuedInViewedThread(entry.queueId, target: target) }
                                     }
                                     .buttonStyle(.plain)
                                     .font(.caption)
@@ -600,7 +606,7 @@ struct MacDetailChatView: View {
                             }
                         }
                     }
-                    if session.viewedThreadSendRoute != .readOnly {
+                    if session.isViewingNativeThread || session.viewedThreadSendRoute != nil {
                         MacComposerBar(inputText: $inputText)
                     }
                 } else {
@@ -866,9 +872,10 @@ struct MacComposerBar: View {
                 .accessibilityLabel(session.voiceState.accessibilityLabel)
                 .help(session.voiceState.accessibilityLabel)
 
-                if session.activeStreamingText != nil {
+                if session.hasActiveTurnOnScreen {
                     Button(action: {
-                        Task { await session.stopActiveTurn() }
+                        guard let target = session.composerStopTarget else { return }
+                        Task { await session.stopActiveTurn(in: target) }
                     }) {
                         Image(systemName: "stop.circle.fill")
                             .resizable()
@@ -876,13 +883,15 @@ struct MacComposerBar: View {
                             .foregroundColor(.red)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Stop Turn")
                     .help("Stop turn")
                 } else {
                     Button(action: {
+                        guard let target = session.composerTarget else { return }
                         let text = inputText
                         Task {
-                            let sent = await session.sendMessage(text)
-                            if sent {
+                            let sent = await session.sendMessage(text, to: target)
+                            if sent, session.composerTarget == target, inputText == text {
                                 inputText = ""
                             }
                         }
@@ -893,8 +902,9 @@ struct MacComposerBar: View {
                             .foregroundColor(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : .accentColor)
                     }
                     .buttonStyle(.plain)
-                    .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || session.isSending)
+                    .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !session.canSubmitMessage)
                     .keyboardShortcut(.return, modifiers: [.command])
+                    .accessibilityLabel("Send Message")
                     .help("Send turn (⌘Return)")
                 }
             }

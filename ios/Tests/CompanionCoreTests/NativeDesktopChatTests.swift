@@ -293,6 +293,108 @@ struct NativeDesktopChatTests {
         }
     }
 
+    @Test("A room made on the native engine is listed with its own conversation and answers in")
+    func aRoomIsMadeListedAndAnsweredIn() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        try await fixture.register("bot-b", thread: "thread-b")
+        try await fixture.register("bot-c", thread: "thread-c")
+        let chat = fixture.chat(registered: ["bot-a", "bot-b"])
+        _ = try await chat.start()
+
+        let room = try await chat.createRoom(name: "Launch Crew", memberIds: ["bot-a", "bot-b"])
+        #expect(room.name == "Launch Crew")
+        #expect(room.memberIds == ["bot-a", "bot-b"])
+        // The room answers on one of its members, and it has its own
+        // conversation rather than one of the bots'.
+        #expect(room.defaultResponder.botId == "bot-a")
+        #expect(room.threadId != "thread-a")
+        #expect(room.threadId != "thread-b")
+
+        // The roster lists the room, with the transcript of its own thread.
+        let source = NativeDesktopFleetSource(database: fixture.database)
+        let snapshot = try await source.snapshot()
+        let listed = try #require(snapshot.fleet.groups.first)
+        #expect(listed.id == room.id)
+        #expect(listed.threadId == room.threadId)
+        #expect(listed.memberIds == ["bot-a", "bot-b"])
+        #expect(listed.messages?.isEmpty != false)
+
+        // A message in the room runs on the member that answers it, and it
+        // lands in the room's conversation.
+        for await _ in try await chat.send(
+            botId: "bot-a", threadId: room.threadId, text: "room turn", roomId: room.id
+        ) {}
+        let input = try #require(await fixture.engine.inputs.first)
+        #expect(input.threadId == room.threadId)
+        #expect(input.prompt == "room turn")
+        let transcript = try await source.recentTranscript(threadId: room.threadId)
+        #expect(transcript.messages.map(\.text) == ["room turn", "hi from native"])
+        // The bots' own conversations are untouched by the room's turn.
+        let botThread = try await source.recentTranscript(threadId: "thread-a")
+        #expect(botThread.messages.isEmpty)
+        // And the room's conversation is not the responder's, so it does
+        // not turn up in that bot's conversation list.
+        let bots = try await source.snapshot().fleet.bots
+        let responder = try #require(bots.first { $0.id == "bot-a" })
+        #expect(responder.tasks?.contains { $0.threadId == room.threadId } != true)
+
+        // A bot that is not a member cannot answer in the room, even
+        // though it has an engine on this Mac.
+        await #expect(throws: NativeDesktopChatError.roomNotOwned(roomId: room.id)) {
+            _ = try await chat.send(
+                botId: "bot-c", threadId: room.threadId, text: "not a member", roomId: room.id
+            )
+        }
+    }
+
+    @Test("An owned secondary conversation survives reopening and sends to its own history")
+    func secondaryConversationPersistsAndRunsInIsolation() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        try await fixture.database.insertMessage(MessageRecord(
+            id: "main-message", threadId: "thread-a", role: "user", kind: "text",
+            content: "main history", createdAt: 1, model: nil
+        ))
+
+        let created = try await chat.createThread(botId: "bot-a")
+        #expect(created.threadId != "thread-a")
+        #expect(created.title == "New Thread")
+        #expect(try await chat.recentTranscript(threadId: created.threadId).messages.isEmpty)
+
+        let reopened = try DatabaseService(path: fixture.base.appendingPathComponent("native.sqlite").path)
+        let source = NativeDesktopFleetSource(database: reopened)
+        let loadedBots = try await source.snapshot().fleet.bots
+        let loaded = try #require(loadedBots.first { $0.id == "bot-a" })
+        #expect(loaded.threadId == "thread-a")
+        #expect(loaded.tasks == [created])
+        #expect(loaded.messages?.map(\.text) == ["main history"])
+        #expect(loadedBots.first { $0.id == "bot-b" }?.tasks == nil)
+        #expect(await fixture.runtime.macExecutionContext.registeredProfile(forBotId: "bot-a")?.threadId == "thread-a")
+        #expect(try await reopened.loadBots().first { $0.id == "bot-a" }?.threadId == "thread-a")
+
+        for await _ in try await chat.send(botId: "bot-a", threadId: created.threadId, text: "secondary") {}
+        let input = try #require(await fixture.engine.inputs.first)
+        #expect(input.threadId == created.threadId)
+        #expect(input.prompt == "secondary")
+        #expect(input.workingDirectory?.hasSuffix("/bot-a") == true)
+        #expect(input.environment["FIXTURE_TOKEN"] == "present")
+        let secondary = try await source.recentTranscript(threadId: created.threadId)
+        let main = try await source.recentTranscript(threadId: "thread-a")
+        #expect(secondary.messages.map(\.text) == ["secondary", "hi from native"])
+        #expect(main.messages.map(\.text) == ["main history"])
+
+        _ = try await fixture.runtime.runtime.engineSwitch.switchBackToNodeHarness(botId: "bot-a")
+        await #expect(throws: NativeDesktopChatError.runtimeNotNative(botId: "bot-a")) {
+            _ = try await chat.send(botId: "bot-a", threadId: created.threadId, text: "after handback")
+        }
+        #expect(await fixture.engine.prompts == ["secondary"])
+    }
+
     // MARK: - Fixture
 
     private struct Fixture {
@@ -324,13 +426,15 @@ struct NativeDesktopChatTests {
         func cleanup() { try? FileManager.default.removeItem(at: base) }
     }
 
-    private func makeFixture() async throws -> Fixture {
+    private func makeFixture(persistentStore: Bool = false) async throws -> Fixture {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("desktop-chat-host-\(UUID().uuidString)", isDirectory: true)
-        let database = try DatabaseService(path: ":memory:")
+        let database = try DatabaseService(
+            path: persistentStore ? base.appendingPathComponent("native.sqlite").path : ":memory:"
+        )
         for (botId, threadId) in [("bot-a", "thread-a"), ("bot-b", "thread-b")] {
             try await database.upsertBot(StoredBotRecord(
-                id: botId, name: botId, createdAt: 1, rawJSON: Self.botJSON(id: botId, threadId: threadId)
+                id: botId, name: botId, threadId: threadId, createdAt: 1, rawJSON: Self.botJSON(id: botId, threadId: threadId)
             ))
             try await database.upsertThread(
                 ThreadRecord(id: threadId, title: botId, botId: botId, createdAt: 1, updatedAt: 1)
@@ -391,10 +495,11 @@ private struct ChatFixtureCredentials: NativeServiceCredentialSource {
 private actor ChatFixtureEngine: EngineDriver {
     static let id = "chat-host-fixture"
     nonisolated let engineId = ChatFixtureEngine.id
-    private(set) var prompts: [String] = []
+    private(set) var inputs: [TurnInput] = []
+    var prompts: [String] { inputs.map(\.prompt) }
 
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
-        prompts.append(input.prompt)
+        inputs.append(input)
         return AsyncStream { continuation in
             continuation.yield(.textDelta("hi from native"))
             continuation.yield(.completed(stopReason: "end_turn", inputTokens: 1, outputTokens: 1))

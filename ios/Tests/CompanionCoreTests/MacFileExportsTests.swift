@@ -104,6 +104,31 @@ final class MacFileExportsTests: XCTestCase {
         XCTAssertEqual(MacFileExports.savedNotice(conversationCount: 0), "0 conversations exported.")
     }
 
+    /// A bot left out of the file is named in the notice, so the loss is
+    /// never quiet.
+    func testTheNoticeNamesTheBotsLeftOut() {
+        XCTAssertEqual(
+            MacFileExports.savedNotice(botCount: 3, skippedBotNames: []),
+            "3 bots exported."
+        )
+        XCTAssertEqual(
+            MacFileExports.savedNotice(botCount: 3, skippedBotNames: ["Ada"]),
+            "3 bots exported. Ada was left out because its record could not be read."
+        )
+        XCTAssertEqual(
+            MacFileExports.savedNotice(botCount: 3, skippedBotNames: ["Ada", "Bo"]),
+            "3 bots exported. Ada and Bo were left out because their records could not be read."
+        )
+        XCTAssertEqual(
+            MacFileExports.savedNotice(botCount: 3, skippedBotNames: ["Ada", "Bo", "Cy"]),
+            "3 bots exported. Ada, Bo and Cy were left out because their records could not be read."
+        )
+        XCTAssertEqual(
+            MacFileExports.savedNotice(conversationCount: 2, skippedBotNames: ["Ada"]),
+            "2 conversations exported. Ada was left out because its record could not be read."
+        )
+    }
+
     // MARK: - The room form
 
     private let roster = ["one", "two", "three"]

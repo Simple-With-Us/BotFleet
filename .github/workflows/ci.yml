@@ -288,7 +288,7 @@ jobs:
       - name: Assert stable Xcode 27.0
         run: bash scripts/ios-assert-xcode.sh 27.0
       - name: Restore Mac composition build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ios/.derived-data-mac
           key: mac-composition-${{ runner.os }}-xcode27-${{ hashFiles('ios/project.yml', 'ios/**/Package.resolved', 'ios/**/*.swift', 'ios/**/*.plist') }}

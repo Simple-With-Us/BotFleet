@@ -21,7 +21,7 @@
       "passedCount": 1
     },
     {
-      "engineId": "dsh",
+      "engineId": "gemini-api",
       "fixtureCount": 0,
       "fixtures": [],
       "isFullyVerified": false,
@@ -33,7 +33,7 @@
   "isFullyVerified": false,
   "requestedEngines": [
     "claude",
-    "dsh"
+    "gemini-api"
   ],
   "version": 1
 }

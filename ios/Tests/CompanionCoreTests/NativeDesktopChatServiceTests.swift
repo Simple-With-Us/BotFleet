@@ -148,7 +148,11 @@ struct NativeDesktopChatServiceTests {
         #expect(input.prompt == "go")
         #expect(input.environment["FIXTURE_TOKEN"] == "present")
 
-        let wrongThread = try await fixture.context.resolveTurn(botId: "bot-a", threadId: "thread-x", prompt: "go")
+        try await fixture.database.upsertThread(ThreadRecord(id: "thread-x", title: "Other", botId: "bot-a"))
+        let wait = NativeEventWait(
+            botId: "bot-a", threadId: "thread-x", prompt: "go", predicate: .botIdle, createdAt: 1, deadlineAt: 2
+        )
+        let wrongThread = try await fixture.context.resolve(wait: wait)
         guard case .held(.credentialsUnavailable) = wrongThread else {
             Issue.record("a thread other than the registered one must be held")
             return

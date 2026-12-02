@@ -13,6 +13,12 @@ public enum MacFileExports {
         public let members: Int
         public let markdown: String
 
+        public init(name: String, members: Int, markdown: String) {
+            self.name = name
+            self.members = members
+            self.markdown = markdown
+        }
+
         /// The playbook's name as one lower-case file word.
         public var fileName: String { "\(MacFileExports.fileWord(name, fallback: "botfleet-team")).md" }
     }
@@ -21,6 +27,10 @@ public enum MacFileExports {
     public struct Conversations: Sendable {
         public let exportedAt: String
         public let conversationCount: Int
+        /// The bots whose record could not be read, so their conversations
+        /// are not in the file.  The export says so rather than losing them
+        /// quietly.
+        public var skippedBotNames: [String] = []
         /// The answer indented for reading.  A string's bytes, a number and
         /// the key order are the harness's own.
         public let file: Data
@@ -41,6 +51,16 @@ public enum MacFileExports {
             self.conversationCount = conversationCount
             file = Data(MacFileExports.indented(answer))
         }
+
+        /// The same file, with the bots left out of it named.
+        public func withSkippedBots(_ names: [String]) -> Conversations {
+            var copy = self
+            copy.skippedBotNames = names
+            return copy
+        }
+
+        /// How many bots are not in the file.
+        public var skippedBotCount: Int { skippedBotNames.count }
     }
 
     /// A name as one lower-case file word:  letters and digits stay, each run
@@ -142,20 +162,61 @@ public enum MacFileExports {
         "\(botCount) \(botCount == 1 ? "bot" : "bots") exported."
     }
 
+    /// What the sidebar says after a playbook was saved, naming the bots
+    /// whose record could not be read and so are not in the file.
+    public static func savedNotice(botCount: Int, skippedBotNames: [String]) -> String {
+        let exported = "\(botCount) \(botCount == 1 ? "bot" : "bots") exported."
+        guard !skippedBotNames.isEmpty else { return exported }
+        if skippedBotNames.count == 1 {
+            return "\(exported) \(skippedBotNames[0]) was left out because its record could not be read."
+        }
+        return "\(exported) \(listOf(skippedBotNames)) were left out because their records could not be read."
+    }
+
     /// What the sidebar says after the conversations were saved.
     public static func savedNotice(conversationCount: Int) -> String {
         "\(conversationCount) \(conversationCount == 1 ? "conversation" : "conversations") exported."
+    }
+
+    /// What the sidebar says after the conversations were saved, naming the
+    /// bots whose record could not be read and so are not in the file.
+    public static func savedNotice(conversationCount: Int, skippedBotNames: [String]) -> String {
+        let exported = "\(conversationCount) \(conversationCount == 1 ? "conversation" : "conversations") exported."
+        guard !skippedBotNames.isEmpty else { return exported }
+        if skippedBotNames.count == 1 {
+            return "\(exported) \(skippedBotNames[0]) was left out because its record could not be read."
+        }
+        return "\(exported) \(listOf(skippedBotNames)) were left out because their records could not be read."
+    }
+
+    /// Names as a list:  "Ada", "Ada and Bo", "Ada, Bo and Cy".
+    private static func listOf(_ names: [String]) -> String {
+        switch names.count {
+        case 0: return ""
+        case 1: return names[0]
+        case 2: return "\(names[0]) and \(names[1])"
+        default: return "\(names.dropLast().joined(separator: ", ")) and \(names[names.count - 1])"
+        }
     }
 }
 
 public enum MacFileExportError: Error, Equatable, Sendable, LocalizedError {
     /// The harness answered, but not with the file's shape.
     case unreadableAnswer
+    /// A native store bot record cannot be read as the bot whose task list is
+    /// the harness's source for the conversations file.
+    case unreadableNativeBot
+    /// There is no bot to export, which the harness refuses too.
+    case noBotsToExport
 
     public var errorDescription: String? {
         switch self {
         case .unreadableAnswer:
             return "The BotFleet Server answered, but not with the file this app can save."
+        case .unreadableNativeBot:
+            return "A bot in this Mac's store could not be read, so the conversations file was not saved."
+        case .noBotsToExport:
+            return "There is no bot to export yet.  Add a bot first."
         }
     }
 }

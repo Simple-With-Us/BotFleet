@@ -26,6 +26,42 @@ struct NativeDesktopFleetSourceTests {
         #expect(messages.allSatisfy { $0.kind == .text })
     }
 
+    @Test("The snapshot retains owned task metadata and strips stale or foreign references")
+    func snapshotReconcilesOwnedTasks() async throws {
+        let database = try await makeStore()
+        let rawJSON = #"""
+        {"id":"bot-a","threadId":"thread-a","name":"Ava","title":"Assistant","description":"",
+        "notifications":false,"color":"#3366ff","unread":false,
+        "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1,
+        "tasks":[
+          {"threadId":"thread-legacy","title":"Saved Title","createdAt":2000,"lastActivity":4000,
+           "snoozedUntil":0,"modelSelection":{"instanceId":"claude","model":"opus"}},
+          {"threadId":"thread-foreign","title":"Another bot's task","createdAt":3000},
+          {"threadId":"thread-missing","title":"Removed task","createdAt":4000}
+        ]}
+        """#
+        try await database.upsertBot(StoredBotRecord(id: "bot-a", name: "Ava", createdAt: 1, rawJSON: rawJSON))
+        for thread in [
+            ThreadRecord(id: "thread-legacy", title: "Legacy", botId: "bot-a", createdAt: 2, updatedAt: 3),
+            ThreadRecord(id: "thread-foreign", title: "Foreign", botId: "bot-b", createdAt: 3, updatedAt: 3),
+            ThreadRecord(id: "thread-native", title: "Native", botId: "bot-a", createdAt: 4, updatedAt: 5)
+        ] {
+            try await database.upsertThread(thread)
+        }
+
+        let snapshot = try await NativeDesktopFleetSource(database: database).snapshot()
+        let bot = try #require(snapshot.fleet.bots.first)
+        #expect(bot.threadId == "thread-a")
+        let tasks = try #require(bot.tasks)
+        #expect(tasks.map(\.threadId) == ["thread-native", "thread-legacy"])
+        #expect(tasks.first?.title == "Native")
+        #expect(tasks.first?.lastActivity == 5000)
+        #expect(tasks.last?.title == "Saved Title")
+        #expect(tasks.last?.lastActivity == 4000)
+        #expect(tasks.last?.snoozedUntil == 0)
+        #expect(tasks.last?.modelSelection?.model == "opus")
+    }
+
     @Test("A long thread opens on its newest page and says older messages exist")
     func longThreadShowsNewestPage() async throws {
         let database = try await makeStore()
@@ -136,6 +172,50 @@ struct NativeDesktopFleetSourceTests {
     }
 
     // MARK: - Fixture
+
+    @Test("A message the legacy store kept as JSON is read as the message it is, not as text")
+    func importedFrameReadsAsItsOwnShape() async throws {
+        let database = try await makeStore()
+        // The legacy store keeps a tool row as one JSON object: the message
+        // itself, with the tool it ran.
+        let frame = """
+        {"id":"m-tool","at":1793325635545,"parentId":"m-parent","role":"bot","kind":"activity",
+         "tool":{"name":"read-file","ok":true,"target":"docs/plan.md","detail":"Read 42 lines",
+                 "durationMs":150,"itemId":"item-1"}}
+        """
+        try await database.insertMessage(
+            MessageRecord(
+                id: "m-tool", threadId: "thread-a", role: "assistant", kind: "activity",
+                content: frame, createdAt: 1_793_325_635.545, model: nil
+            )
+        )
+        let spoken = """
+        {"id":"m-text","at":1793325636000,"role":"bot","kind":"text","text":"The plan says so."}
+        """
+        try await database.insertMessage(
+            MessageRecord(
+                id: "m-text", threadId: "thread-a", role: "assistant", kind: "text",
+                content: spoken, createdAt: 1_793_325_636.0, model: nil
+            )
+        )
+
+        let snapshot = try await NativeDesktopFleetSource(database: database).snapshot()
+        let bot = try #require(snapshot.fleet.bots.first)
+        let messages = try #require(bot.messages)
+
+        // The tool row shows the line the tool reported, and the JSON itself
+        // is not what the window draws.
+        let tool = try #require(messages.first)
+        #expect(tool.kind == .activity)
+        #expect(tool.text == "Read 42 lines")
+        #expect(tool.tool?.name == "read-file")
+        #expect(tool.tool?.target == "docs/plan.md")
+        #expect(tool.parentId == "m-parent")
+        // The text row shows its own text.
+        let text = try #require(messages.last)
+        #expect(text.kind == .text)
+        #expect(text.text == "The plan says so.")
+    }
 
     private func makeStore() async throws -> DatabaseService {
         let database = try DatabaseService(path: ":memory:")

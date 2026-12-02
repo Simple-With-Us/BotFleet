@@ -104,10 +104,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
         return try await resolveTurn(botId: wait.botId, threadId: threadId, prompt: prompt)
     }
 
-    /// Resolves one turn for a registered bot on its registered thread, the
-    /// same admission a satisfied wait gets.  The desktop chat sends through
-    /// here (`BF-2705`), so a chat message and a wait follow-up are prepared
-    /// by one rule set: same profile, credentials and confined workspace.
+    /// Resolves a wait follow-up on the bot's registered thread.
     public func resolveTurn(botId: String, threadId: String, prompt: String) async throws -> NativeExecutionAdmission {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
         guard let profile = profiles[botId],
@@ -115,6 +112,30 @@ public actor MacExecutionContext: NativeExecutionContextSource {
               !prompt.isEmpty else {
             return .held(.credentialsUnavailable)
         }
+        return try await prepareTurn(profile: profile, threadId: threadId, prompt: prompt)
+    }
+
+    /// Desktop chat has already loaded this thread from the native store.
+    /// An owned secondary thread uses the bot's usual credentials and workspace.
+    func resolveDesktopTurn(botId: String, thread: ThreadRecord, prompt: String) async throws -> NativeExecutionAdmission {
+        guard !stopped else { throw NativeRuntimeServicesError.stopped }
+        // A thread with no bot of its own is a room's, and the caller has
+        // already checked that the bot is one of its members;  every other
+        // thread belongs to exactly one bot.
+        let threadIsTheRooms = thread.botId == nil
+        guard let profile = profiles[botId],
+              thread.botId == botId || threadIsTheRooms,
+              !prompt.isEmpty else {
+            return .held(.credentialsUnavailable)
+        }
+        return try await prepareTurn(profile: profile, threadId: thread.id, prompt: prompt)
+    }
+
+    private func prepareTurn(
+        profile: MacBotExecutionProfile,
+        threadId: String,
+        prompt: String
+    ) async throws -> NativeExecutionAdmission {
         let revision = generation
         let result: NativeServiceCredentialResult
         do {
@@ -148,7 +169,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
         }
         return .ready(
             TurnInput(
-                threadId: profile.threadId,
+                threadId: threadId,
                 botId: profile.id,
                 prompt: prompt,
                 modelId: profile.modelId,

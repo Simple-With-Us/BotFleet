@@ -1,24 +1,14 @@
 ---
 title: Installation
-description: Install BotFleet on macOS, Windows, or Ubuntu.
+description: Install native BotFleet on Apple Silicon or connect to a BotFleet server.
 icon: Download
 ---
 
 ## Download a released build
 
-Choose your computer below.  Each macOS link always downloads the latest published build from the
-[BotFleet Releases page](https://github.com/Simple-With-Us/BotFleet/releases).
+[Download native BotFleet for Apple Silicon](https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202611260113-native/BotFleetMac-0.1.0.dmg). Open the signed disk image and drag BotFleet to Applications.
 
-| Platform | Recommended package | Notes |
-|---|---|---|
-| macOS Apple silicon | [Download `.dmg`](https://github.com/Simple-With-Us/BotFleet/releases/latest/download/BotFleet.dmg) | Signed with the BotFleet Developer ID.  Drag to Applications. |
-| macOS Intel | [Download `.dmg`](https://github.com/Simple-With-Us/BotFleet/releases/latest/download/BotFleet-intel.dmg) | Same app, built for Intel Macs. |
-| Windows x64 | Not published | CI and the release workflow no longer build a Windows installer (BF-2500).  Build from source below. |
-| Ubuntu 24.04 x64 | Not published | CI and the release workflow no longer build a `.deb` or an AppImage (BF-2500).  Build from source below. |
-
-<Callout type="info" title="Updates are manual for now">
-  In-app **Check for updates** reads a `latest-mac.yml` feed that the current release does not carry yet.  Until the release workflow publishes a full asset set, install a newer build by downloading it from the releases repository.
-</Callout>
+The Electron desktop app is retired. Use the native app for desktop access and its **Check for Updates** command for native Sparkle releases. The older installers are not the current download.
 
 ## Install an agent CLI
 
@@ -42,14 +32,13 @@ corepack enable
 pnpm install --frozen-lockfile
 ```
 
-Run the harness, web UI, and Electron shell in separate terminals:
+For web/server development, run the harness and web UI in separate terminals:
 
 ```bash
 pnpm dev:server
 pnpm dev
-pnpm dev:desktop
 ```
 
 ## Where data lives
 
-BotFleet stores its application data under `~/.botfleet`. Electron window and browser data use the normal per-platform application data directory.
+BotFleet stores its application data under `~/.botfleet`.
