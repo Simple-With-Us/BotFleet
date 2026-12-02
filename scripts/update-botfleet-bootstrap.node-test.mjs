@@ -104,3 +104,41 @@ test(`pre-progress ${command} failure reports its real error and exits once unde
 });
 
 }
+
+test('bootstrap error log is capped while a failing child spews stderr (BF-2448)', {skip:process.platform==='win32'}, (t) => {
+  const f=fixture(t);
+  f.put('scripts/update-botfleet-mac.mjs', `for (let i=0;i<20000;i++) console.error('spew line '+i+' xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'); throw new Error('spew failure');\n`);
+  f.commit();
+  const progress=join(f.root,'runs','spew.json');
+  const env={...f.env,BOTFLEET_BOOTSTRAP_LOG_MAX_BYTES:'4096'};
+  const result=spawnSync('/bin/bash',[f.installed,'--progress',progress,'--run-id','fixture_spew'],{encoding:'utf8',env,timeout:60_000});
+  assert.equal(result.status,0,'managed launcher must not trigger keep-alive-on-failure');
+  assert.ok(result.stderr.length < 20000, 'relayed stderr must be the capped log, got '+result.stderr.length+' chars');
+  assert.match(result.stderr,/error log truncated at 4096 bytes/);
+  const record=JSON.parse(readFileSync(progress));
+  assert.equal(record.outcome,'failed');
+});
+
+test('repeated deterministic bootstrap failures open a retry circuit until the window passes (BF-2448)', {skip:process.platform==='win32'}, (t) => {
+  const f=fixture(t);
+  f.put('scripts/update-botfleet-mac.mjs',`import './not-present.mjs';`);f.commit();
+  const env={...f.env,BOTFLEET_BOOTSTRAP_MAX_ATTEMPTS:'2',BOTFLEET_BOOTSTRAP_RETRY_WINDOW_MS:'600000'};
+  const run=(id,overrides={})=>spawnSync('/bin/bash',[f.installed,'--progress',join(f.root,'runs',id+'.json'),'--run-id',id],{encoding:'utf8',env:{...env,...overrides},timeout:60_000});
+  assert.equal(run('attempt_one').status,0);
+  assert.equal(run('attempt_two').status,0);
+  // Repair the cause.  A real attempt would now succeed, but the circuit is
+  // open, so the loader must refuse without executing the repaired graph.
+  f.put('scripts/update-botfleet-mac.mjs','console.log("repaired graph");\n');f.commit();
+  const refused=run('attempt_three');
+  assert.equal(refused.status,0,'managed refusal must not trigger keep-alive-on-failure');
+  assert.match(refused.stderr,/refusing to retry/);
+  assert.doesNotMatch(refused.stdout,/repaired graph/);
+  const record=JSON.parse(readFileSync(join(f.root,'runs','attempt_three.json')));
+  assert.equal(record.outcome,'failed');assert.match(record.message,/refusing to retry/);
+  // Once the window has passed the next run executes, and its success
+  // clears the failure ledger.
+  const result=run('attempt_four',{BOTFLEET_BOOTSTRAP_RETRY_WINDOW_MS:'1'});
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/repaired graph/);
+  assert.throws(()=>readFileSync(join(f.env.BOTFLEET_HELPER_CACHE,'bootstrap-failures.json')),'success clears the failure ledger');
+});
