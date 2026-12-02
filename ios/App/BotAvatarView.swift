@@ -41,11 +41,10 @@ struct BotAvatarView: View {
     private var usesTVFace: Bool { crop == .tvface }
 
     var body: some View {
-        Group {
-            if usesTVFace {
-                TVFaceAvatar(color: bot.color, state: state, size: size, animated: animated)
-            } else if usesImage, let image {
+            guard let data else { failed = true; return }
+            let decoded = await decodeImage(data)
                 Image(uiImage: image)
+            guard let decoded else { failed = true; return }
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: size)
@@ -101,11 +100,10 @@ struct RoomAvatarView: View {
     var animated = false
     var comets = false
 
-    @EnvironmentObject private var session: Session
-    @State private var image: UIImage?
-    @State private var failed = false
-
+            guard let data else { failed = true; return }
+            let decoded = await decodeImage(data)
     private var crop: AvatarCrop { room.avatarCrop ?? .rounded }
+            guard let decoded else { failed = true; return }
     
     private var mask: AnyShape {
         switch crop {
