@@ -28,6 +28,7 @@ RETRY_WINDOW_MS="${BOTFLEET_BOOTSTRAP_RETRY_WINDOW_MS:-3600000}"
 LEDGER="$CACHE/bootstrap-failures.json"
 CAP_PID=""
 CIRCUIT_OPEN=""
+LEDGER_EXEMPT=""
 COMMAND=update
 case "${1:-}" in prepare|apply|unquiesce|update|status|recover) COMMAND="$1" ;; esac
 PROGRESS=""; RUN_ID=""; EXPECT=""
@@ -36,6 +37,10 @@ for arg in "$@"; do
   if [[ "$EXPECT" == run ]]; then RUN_ID="$arg"; EXPECT=""; continue; fi
   case "$arg" in --progress) EXPECT=progress ;; --run-id) EXPECT=run ;; esac
 done
+# Recovery and read-only commands are exempt from the ledger and the
+# circuit: they are how a wedged updater is repaired or inspected, so a
+# lockout must never block them, and their failures are not update attempts.
+case "$COMMAND" in recover|unquiesce|status) LEDGER_EXEMPT=1 ;; esac
 # Preserve a transaction's terminal record. If import/bootstrap failed before
 # that writer existed, atomically report its actual stderr instead of making
 # the harness infer "never started". The controller is a second fallback.
@@ -68,7 +73,7 @@ JS
   # A success clears it; a circuit-open refusal is not a new attempt and does
   # not extend its own window.  Ledger trouble must never change the exit
   # path, so every failure here is swallowed.
-  if [[ -z "$CIRCUIT_OPEN" ]]; then
+  if [[ -z "$CIRCUIT_OPEN" && -z "$LEDGER_EXEMPT" ]]; then
     "$NODE" - "$LEDGER" "$TMP/error.log" "$code" 2>/dev/null <<'JS' || true
 const fs = require('node:fs'), path = require('node:path');
 const [ledger, log, code] = process.argv.slice(2);
@@ -96,6 +101,8 @@ trap finish EXIT
 # capped log per attempt instead of a full fetch-and-fail cycle, and a
 # deterministic failure stops hammering its target.  The check prints
 # nothing and exits 1 when the circuit is closed or disabled.
+STORED_FAILURE=""
+if [[ -z "$LEDGER_EXEMPT" ]]; then
 STORED_FAILURE="$("$NODE" - "$LEDGER" "$MAX_ATTEMPTS" "$RETRY_WINDOW_MS" <<'JS'
 const fs = require('node:fs');
 const [ledger, maxText, windowText] = process.argv.slice(2);
@@ -112,6 +119,7 @@ try {
 } catch { process.exit(1); }
 JS
 )" || true
+fi
 if [[ -n "$STORED_FAILURE" ]]; then
   CIRCUIT_OPEN=1
   printf '%s\n' "$STORED_FAILURE" > "$TMP/error.log"
