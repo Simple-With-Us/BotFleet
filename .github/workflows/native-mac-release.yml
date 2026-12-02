@@ -678,7 +678,7 @@ jobs:
         run: |
           cd host-assets
           tag="v${VERSION}-${BUILD}${NATIVE_TAG_SUFFIX}"
-          existing=$(gh api "repos/$RELEASES_REPO/releases/tags/$tag") || {
+          existing=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft 2>/dev/null) || {
             echo "::error::$tag has no release to attach the native host to"; exit 1; }
           is_draft=$(jq -r .draft <<< "$existing")
           if [ "$is_draft" != true ]; then
