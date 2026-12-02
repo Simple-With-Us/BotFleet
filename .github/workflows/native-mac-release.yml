@@ -694,11 +694,13 @@ jobs:
     name: Publish the native release
     # Runs after every asset job that targets the draft: the app assets
     # (draft) and, when requested, the native host artifact
-    # (native-host-draft).  A skipped host job is fine; a failed one is
-    # not passed over in silence, and neither is a draft that did not
-    # land.  Publishing flips the draft the earlier jobs assembled, so
+    # (native-host-draft).  A skipped host job is fine only when no host
+    # was requested: when one was, a host build failure skips the attach
+    # job, and publishing then would ship a release missing the requested
+    # artifact.  A failed job is never passed over in silence, and
+    # neither is a draft that did not land.  Publishing flips the draft the earlier jobs assembled, so
     # the Sparkle feed only ever names a complete, verified asset set.
-    if: ${{ !cancelled() && inputs.draft && !inputs.unsigned-draft && needs.draft.result == 'success' && (needs.native-host-draft.result == 'success' || needs.native-host-draft.result == 'skipped') }}
+    if: ${{ !cancelled() && inputs.draft && !inputs.unsigned-draft && needs.draft.result == 'success' && (needs.native-host-draft.result == 'success' || (needs.native-host-draft.result == 'skipped' && !inputs.native-host)) }}
     needs: [prepare, draft, native-host-draft]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
