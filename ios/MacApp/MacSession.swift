@@ -1926,7 +1926,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             frames = try await chat.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            status = .failed("Send failed: \(error.localizedDescription)")
+            // A refused send stores a plain line in the conversation.  Show
+            // it here; the status line repeats the same sentence.
+            let stored = await chat.settledFrames(threadId: threadId)
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            for settled in stored { state.apply(settled) }
+            let explanation = (error as? LocalizedError)?.errorDescription
+                ?? "This bot could not reply.\u{00A0} Try sending the message again."
+            status = .failed(explanation)
             return false
         }
         guard connectionGeneration == generation, !Task.isCancelled else {

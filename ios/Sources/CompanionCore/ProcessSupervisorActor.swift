@@ -295,7 +295,24 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
         engineId: String
     ) async throws -> EngineProcessSession {
         #if os(macOS)
-        let executablePath = Self.resolveExecutablePath(spec.executable, environment: spec.environment)
+        var mergedEnv = baseEnvironment
+        for (k, v) in spec.environment {
+            mergedEnv[k] = v
+        }
+        // `spec.environment` is an overlay, so a key the runner dropped from it is still present in the
+        // parent environment and would reach the child.  The keys the runner marked as unset are removed
+        // from the merged result so the child really does not inherit them.
+        for key in spec.unsetEnvironmentKeys {
+            mergedEnv.removeValue(forKey: key)
+        }
+        // A Finder-launched app's PATH does not include the directories a
+        // Terminal session uses.  Search and hand the child that wider path
+        // so the engine program, and the programs it starts, can be found.
+        mergedEnv["PATH"] = MacCliSearchPath.augmented(
+            path: mergedEnv["PATH"],
+            home: mergedEnv["HOME"]
+        )
+        let executablePath = Self.resolveExecutablePath(spec.executable, environment: mergedEnv)
         guard let resolvedPath = executablePath else {
             throw EngineDriverError.spawnFailed("Executable '\(spec.executable)' not found")
         }
@@ -349,16 +366,6 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
         posix_spawnattr_setpgroup(&spawnAttr, 0)
 
         let argvStrings = [resolvedPath] + spec.arguments
-        var mergedEnv = baseEnvironment
-        for (k, v) in spec.environment {
-            mergedEnv[k] = v
-        }
-        // `spec.environment` is an overlay, so a key the runner dropped from it is still present in the
-        // parent environment and would reach the child.  The keys the runner marked as unset are removed
-        // from the merged result so the child really does not inherit them.
-        for key in spec.unsetEnvironmentKeys {
-            mergedEnv.removeValue(forKey: key)
-        }
         let envStrings = mergedEnv.map { "\($0.key)=\($0.value)" }
 
         let cArgs = argvStrings.map { strdup($0) } + [nil]
@@ -866,19 +873,12 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
     }
 
     private static func resolveExecutablePath(_ executable: String, environment: [String: String]) -> String? {
-        if executable.contains("/") {
-            return FileManager.default.isExecutableFile(atPath: executable) ? executable : nil
-        }
-        let pathValue = environment["PATH"]
-            ?? ProcessInfo.processInfo.environment["PATH"]
-            ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        for dir in pathValue.split(separator: ":") {
-            let candidate = String(dir) + "/" + executable
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return nil
+        MacCliSearchPath.resolve(
+            executable: executable,
+            path: environment["PATH"],
+            home: environment["HOME"],
+            isExecutable: { FileManager.default.isExecutableFile(atPath: $0) }
+        )
     }
     #endif
 }
