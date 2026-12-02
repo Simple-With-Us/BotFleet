@@ -142,3 +142,24 @@ test('repeated deterministic bootstrap failures open a retry circuit until the w
   assert.match(result.stdout,/repaired graph/);
   assert.throws(()=>readFileSync(join(f.env.BOTFLEET_HELPER_CACHE,'bootstrap-failures.json')),'success clears the failure ledger');
 });
+
+test('recovery commands are exempt from the retry circuit (BF-2448)', {skip:process.platform==='win32'}, (t) => {
+  const f=fixture(t);
+  f.put('scripts/update-botfleet-mac.mjs',`import './not-present.mjs';`);f.commit();
+  const env={...f.env,BOTFLEET_BOOTSTRAP_MAX_ATTEMPTS:'1',BOTFLEET_BOOTSTRAP_RETRY_WINDOW_MS:'600000'};
+  const run=(...args)=>spawnSync('/bin/bash',[f.installed,...args],{encoding:'utf8',env,timeout:60_000});
+  // Two failing recover runs: neither counted, neither refused, both report
+  // the real error.
+  for (let i=0;i<2;i++) {
+    const r=run('recover');
+    assert.notEqual(r.status,0);
+    assert.match(r.stderr,/not-present\.mjs/);
+    assert.doesNotMatch(r.stderr,/refusing to retry/);
+  }
+  // The first counted (update) failure still reports its real error; only
+  // the next update attempt is refused by the circuit.
+  const first=run('update');
+  assert.notEqual(first.status,0);assert.match(first.stderr,/not-present\.mjs/);
+  const refused=run('update');
+  assert.notEqual(refused.status,0);assert.match(refused.stderr,/refusing to retry/);
+});
