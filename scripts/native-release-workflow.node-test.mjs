@@ -149,7 +149,7 @@ test("the native workflow is dispatch-only and publishes in the same run", () =>
   // failed host build skips the attach job, and the release must not
   // publish without the requested artifact.
   assert.match(publish.if, /needs\.native-host-draft\.result == 'skipped' && !inputs\.native-host/);
-  const flip = publish.steps.find((step) => step.name === "Publish the release");
+  const flip = publish.steps.find((step) => step.name === "Publish the assembled draft and verify it is live");
   assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false/);
 });
 
