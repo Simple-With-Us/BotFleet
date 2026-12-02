@@ -265,7 +265,7 @@ upload_mac_debug_files() {
     echo "ok: Mac debug files uploaded to Sentry ($sentry_org/$sentry_project)"
   else
     echo "warning: Sentry debug-files upload failed (rc=$rc); the package continues.  Tail:" >&2
-    tail -n 15 "$log" | TOK="$token" perl -pe 'BEGIN{$t=$ENV{TOK}} s/\Q$t\E/[redacted]/g; s/sntry[su]_[A-Za-z0-9+\/=_.-]+/[redacted]/g; s/(Bearer\s+)\S+/${1}[redacted]/gi' >&2
+    tail -n 15 "$log" | TOK="$token" perl -pe 'BEGIN{$t=$ENV{TOK}} s/\Q$t\E/[redacted]/g; s/sntry[su]_[A-Za-z0-9+\/=_.-]+/[redacted]/g; s/(Bearer\s+)\S+/${1}[redacted]/gi' >&2 || true
   fi
   token=""
   return 0
