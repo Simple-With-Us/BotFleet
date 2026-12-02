@@ -434,7 +434,10 @@ public struct TaskStats: Codable, Hashable, Sendable {
 
     private static func optionalCount(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Int? {
         guard let value = try? container.decodeIfPresent(Double.self, forKey: key), value.isFinite else { return nil }
-        return Int(value.rounded())
+        let rounded = value.rounded()
+        // Double(Int.max) is 2^63 and is not a valid Int, so the upper check is exclusive.
+        guard rounded >= Double(Int.min), rounded < Double(Int.max) else { return nil }
+        return Int(rounded)
     }
 
     private static func millis(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Double {

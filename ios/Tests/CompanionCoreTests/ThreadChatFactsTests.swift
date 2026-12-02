@@ -240,4 +240,34 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(decoded.usage?.input, 3)
         XCTAssertEqual(ThreadChatFacts.task(in: [decoded], threadId: "t")?.threadId, "t")
     }
+
+    func testTaskStatsOmitsAnOutOfRangeOrNonFiniteCount() throws {
+        let huge = #"{"threadId":"t","title":"T","createdAt":1,"stats":{"turns":1e20,"steps":3,"modelMs":12.5,"ttftSamples":1e20,"ttftMsSum":4}}"#
+        let decoded = try JSONDecoder().decode(BotTask.self, from: Data(huge.utf8))
+        XCTAssertEqual(decoded.threadId, "t")
+        XCTAssertEqual(decoded.stats?.turns, 0)
+        XCTAssertEqual(decoded.stats?.steps, 3)
+        XCTAssertEqual(decoded.stats?.modelMs, 12.5)
+        XCTAssertNil(decoded.stats?.ttftSamples)
+        XCTAssertEqual(decoded.stats?.ttftMsSum, 4)
+
+        let negative = #"{"threadId":"t","title":"T","createdAt":1,"stats":{"turns":-1e20,"steps":2.5,"ttftSamples":1.2}}"#
+        let below = try JSONDecoder().decode(BotTask.self, from: Data(negative.utf8))
+        XCTAssertEqual(below.stats?.turns, 0)
+        XCTAssertEqual(below.stats?.steps, 3)
+        XCTAssertEqual(below.stats?.ttftSamples, 1)
+
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "Infinity",
+            negativeInfinity: "-Infinity",
+            nan: "NaN"
+        )
+        let nonFinite = #"{"threadId":"t","title":"T","createdAt":1,"stats":{"turns":"Infinity","steps":"NaN","ttftSamples":"-Infinity","modelMs":8}}"#
+        let skipped = try decoder.decode(BotTask.self, from: Data(nonFinite.utf8))
+        XCTAssertEqual(skipped.stats?.turns, 0)
+        XCTAssertEqual(skipped.stats?.steps, 0)
+        XCTAssertNil(skipped.stats?.ttftSamples)
+        XCTAssertEqual(skipped.stats?.modelMs, 8)
+    }
 }
