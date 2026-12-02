@@ -391,6 +391,8 @@ struct NativeDesktopChatTests {
                 botId: "bot-c", threadId: room.threadId, text: "not a member", roomId: room.id
             )
         }
+        let afterRefusal = try await source.recentTranscript(threadId: room.threadId)
+        #expect(afterRefusal.messages.map(\.text) == ["room turn", "hi from native"])
     }
 
     @Test("An owned secondary conversation survives reopening and sends to its own history")

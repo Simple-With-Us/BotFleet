@@ -168,10 +168,10 @@ public actor NativeDesktopChatService {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
-            try await refuse(.botNotRegistered(botId: botId), on: threadId)
+            try await refuse(.botNotRegistered(botId: botId), on: threadId, botId: botId, roomId: roomId)
         }
         guard let thread = try await database.loadThread(id: threadId) else {
-            try await refuse(.threadNotOwned(threadId: threadId), on: threadId)
+            try await refuse(.threadNotOwned(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
         }
         if let roomId {
             // A room's thread belongs to the room, and only a member of
@@ -179,19 +179,19 @@ public actor NativeDesktopChatService {
             guard let room = try await loadRoom(id: roomId),
                   room.threadId == threadId,
                   room.memberIds.contains(botId) else {
-                try await refuse(.roomNotOwned(roomId: roomId), on: threadId)
+                try await refuse(.roomNotOwned(roomId: roomId), on: threadId, botId: botId, roomId: roomId)
             }
         } else if thread.botId != botId {
-            try await refuse(.threadNotOwned(threadId: threadId), on: threadId)
+            try await refuse(.threadNotOwned(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
         }
 
         let input: TurnInput
         switch try await executionContext.resolveDesktopTurn(botId: botId, thread: thread, prompt: prompt) {
         case .held(let reason):
-            try await refuse(.held(reason), on: threadId)
+            try await refuse(.held(reason), on: threadId, botId: botId, roomId: roomId)
         case .ready(let prepared):
             guard prepared.botId == botId, prepared.threadId == threadId else {
-                try await refuse(.held(.credentialsUnavailable), on: threadId)
+                try await refuse(.held(.credentialsUnavailable), on: threadId, botId: botId, roomId: roomId)
             }
             input = prepared
         }
@@ -200,7 +200,7 @@ public actor NativeDesktopChatService {
         do {
             turnId = try await beginNativeWork(botId: botId)
         } catch let error as NativeDesktopChatError {
-            try await refuse(error, on: threadId)
+            try await refuse(error, on: threadId, botId: botId, roomId: roomId)
         }
 
         let upstream: AsyncStream<TurnEvent>
@@ -208,13 +208,13 @@ public actor NativeDesktopChatService {
             upstream = try await engineCoordinator.sendTurn(input: input)
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
-            try await refuse(.turnAlreadyActive(threadId: threadId), on: threadId)
+            try await refuse(.turnAlreadyActive(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
         } catch {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
             let (code, detail) = Self.failureParts(error)
             let text = NativeTurnFailureCopy.sentence(code: code, detail: detail)
             if !text.isEmpty {
-                await recordExplanation(text, on: threadId)
+                await recordExplanation(text, on: threadId, botId: botId, roomId: roomId)
             }
             throw error
         }
@@ -240,20 +240,35 @@ public actor NativeDesktopChatService {
 
     /// Stores the plain explanation, then throws.  The window reads the
     /// thread after a refused send and shows the line in the conversation.
-    private func refuse(_ error: NativeDesktopChatError, on threadId: String) async throws -> Never {
+    /// A thread this bot does not own is left untouched.
+    private func refuse(
+        _ error: NativeDesktopChatError,
+        on threadId: String,
+        botId: String,
+        roomId: String?
+    ) async throws -> Never {
         switch error {
         case .emptyMessage:
             break
         default:
             if let text = error.errorDescription {
-                await recordExplanation(text, on: threadId)
+                await recordExplanation(text, on: threadId, botId: botId, roomId: roomId)
             }
         }
         throw error
     }
 
-    private func recordExplanation(_ text: String, on threadId: String) async {
-        guard (try? await database.loadThread(id: threadId)) != nil else { return }
+    /// Writes the sentence only into a conversation this bot may answer:
+    /// its own thread, or a room thread it belongs to.
+    private func recordExplanation(_ text: String, on threadId: String, botId: String, roomId: String?) async {
+        guard let thread = try? await database.loadThread(id: threadId) else { return }
+        if let roomId {
+            guard let room = try? await loadRoom(id: roomId),
+                  room.threadId == threadId,
+                  room.memberIds.contains(botId) else { return }
+        } else if thread.botId != botId {
+            return
+        }
         let existing = (try? await database.loadMessages(forThread: threadId)) ?? []
         let createdAt = max(Date().timeIntervalSince1970, (existing.map(\.createdAt).max() ?? 0) + 0.001)
         NSLog("Native turn on %@ was not started", threadId)
