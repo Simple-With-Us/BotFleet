@@ -1173,7 +1173,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @Published var teamImportTarget: TeamImportTarget?
 
-    var canImportBots: Bool { canCreateRoom && teamImportTarget == nil && !isPresentingNewRoom }
+    /// Whether the window shows a harness the team routes live on.  The
+    /// preview route is a harness route, so the harness-free native engine
+    /// has no team import route to call and this row stays off there.
+    var canUseTeamRoutes: Bool {
+        client != nil && !isNativeConnection && status.isConnected
+    }
+
+    var canImportBots: Bool { canUseTeamRoutes && teamImportTarget == nil && !isPresentingNewRoom }
 
     func presentTeamImport() {
         guard canImportBots, let client else { return }
@@ -1183,14 +1190,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func canUseTeamImportTarget(_ target: TeamImportTarget) -> Bool {
-        teamImportTarget?.id == target.id && canCreateRoom
+        teamImportTarget?.id == target.id && canUseTeamRoutes
             && connectionGeneration == target.connectionGeneration && shownHost == target.route
     }
 
     // An explicit Undo can resume after reconnecting to the original host.
     // It still gets a generation fence so it cannot continue after a switch.
     func teamImportUndoTarget(for original: TeamImportTarget) -> TeamImportTarget? {
-        guard teamImportTarget?.id == original.id, canCreateRoom, shownHost == original.route,
+        guard teamImportTarget?.id == original.id, canUseTeamRoutes, shownHost == original.route,
               let client, let originalURL = original.client.connection.baseURL,
               client.connection.baseURL == originalURL else { return nil }
         return TeamImportTarget(
