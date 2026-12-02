@@ -170,6 +170,7 @@ describe("buildDiagnosticsReport", () => {
       configSummary: {},
       logTail: [
         'config {"apiKey":"sk-proj-abcdefghijklmnop"}',
+        // scan:allow(synthetic test fixture for log redaction; not a real credential)
         "Authorization: Bearer abcdefghijklmnop",
         "password=hunter2000",
       ].join("\n"),
@@ -202,6 +203,7 @@ describe("buildDiagnosticsReport", () => {
     expect(report).toContain("«redacted");
   });
 
+  // scan:allow(synthetic test fixture for log redaction; not a real credential)
   it.each(["Bearer abcdefghijklmnop", "Basic dXNlcjpwYXNzd29yZA=="])(
     "masks the full Authorization credential for %s",
     (authorization) => {
@@ -222,6 +224,7 @@ describe("buildDiagnosticsReport", () => {
       configSummary: {},
       logTail: [
         "loading credential",
+        // scan:allow(synthetic test fixture for log redaction; not a real credential)
         "-----BEGIN PRIVATE KEY-----",
         "super-secret-line-one",
         "super-secret-line-two",
