@@ -269,9 +269,10 @@ public enum ThreadChatFacts {
         "\(count) \(word)\(count == 1 ? "" : "s")"
     }
 
+    /// One decimal, half away from zero. `String(format:)` rounds 4.25 to 4.2.
     private static func trimTenths(_ value: Double) -> String {
-        let text = String(format: "%.1f", value)
-        if text.hasSuffix(".0") { return String(text.dropLast(2)) }
-        return text
+        let tenths = Int((value * 10).rounded())
+        if tenths >= 100 || tenths % 10 == 0 { return String(tenths / 10) }
+        return "\(tenths / 10).\(abs(tenths % 10))"
     }
 }
