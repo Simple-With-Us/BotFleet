@@ -366,6 +366,90 @@ public struct TaskUsage: Codable, Hashable, Sendable {
     public var contextWindow: Int? = nil
 }
 
+/// Running timing totals for one task, in milliseconds, banked once per
+/// settled turn.  The same object the web chat's session chip reads.
+/// Every field is optional on the wire: a missing or mistyped number costs
+/// that figure, and a task with no timing decodes as zeros.
+public struct TaskStats: Codable, Hashable, Sendable {
+    public var turns: Int
+    public var steps: Int
+    public var modelMs: Double
+    public var toolMs: Double
+    public var ttftMsSum: Double?
+    public var ttftSamples: Int?
+    public var tpsTokens: Double?
+    public var tpsMs: Double?
+
+    public init(
+        turns: Int = 0,
+        steps: Int = 0,
+        modelMs: Double = 0,
+        toolMs: Double = 0,
+        ttftMsSum: Double? = nil,
+        ttftSamples: Int? = nil,
+        tpsTokens: Double? = nil,
+        tpsMs: Double? = nil
+    ) {
+        self.turns = turns
+        self.steps = steps
+        self.modelMs = modelMs
+        self.toolMs = toolMs
+        self.ttftMsSum = ttftMsSum
+        self.ttftSamples = ttftSamples
+        self.tpsTokens = tpsTokens
+        self.tpsMs = tpsMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case turns, steps, modelMs, toolMs, ttftMsSum, ttftSamples, tpsTokens, tpsMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        turns = Self.count(container, .turns)
+        steps = Self.count(container, .steps)
+        modelMs = Self.millis(container, .modelMs)
+        toolMs = Self.millis(container, .toolMs)
+        ttftMsSum = Self.optionalMillis(container, .ttftMsSum)
+        ttftSamples = Self.optionalCount(container, .ttftSamples)
+        tpsTokens = Self.optionalMillis(container, .tpsTokens)
+        tpsMs = Self.optionalMillis(container, .tpsMs)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(turns, forKey: .turns)
+        try container.encode(steps, forKey: .steps)
+        try container.encode(modelMs, forKey: .modelMs)
+        try container.encode(toolMs, forKey: .toolMs)
+        try container.encodeIfPresent(ttftMsSum, forKey: .ttftMsSum)
+        try container.encodeIfPresent(ttftSamples, forKey: .ttftSamples)
+        try container.encodeIfPresent(tpsTokens, forKey: .tpsTokens)
+        try container.encodeIfPresent(tpsMs, forKey: .tpsMs)
+    }
+
+    private static func count(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Int {
+        optionalCount(container, key) ?? 0
+    }
+
+    private static func optionalCount(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Int? {
+        guard let value = try? container.decodeIfPresent(Double.self, forKey: key), value.isFinite else { return nil }
+        let rounded = value.rounded()
+        // Double(Int.max) is 2^63 and is not a valid Int, so the upper check is exclusive.
+        guard rounded >= Double(Int.min), rounded < Double(Int.max) else { return nil }
+        return Int(rounded)
+    }
+
+    private static func millis(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Double {
+        optionalMillis(container, key) ?? 0
+    }
+
+    private static func optionalMillis(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Double? {
+        guard let value = try? container.decodeIfPresent(Double.self, forKey: key), value.isFinite else { return nil }
+        return value
+    }
+}
+
 public struct BotTask: Codable, Hashable, Sendable {
     public var threadId: String
     public var title: String
@@ -374,6 +458,13 @@ public struct BotTask: Codable, Hashable, Sendable {
     public var lastActivity: Double?
     public var lastMessage: Message?
     public var usage: TaskUsage?
+    /// Timing aggregate banked with `usage`. Absent on tasks from before it existed.
+    public var stats: TaskStats? = nil
+    /// How many messages this task's thread holds. Absent on older frames.
+    public var messageCount: Int? = nil
+    /// When the conversation first spoke, epoch milliseconds. Absent on older
+    /// frames, and distinct from `createdAt`.
+    public var startedAt: Double? = nil
     /// `usage` split by the engine instance that ran each turn, with a
     /// per-model split inside.  Decoded so that a bucket this build cannot read
     /// costs that figure and never the bot (`UsageBuckets`).  Absent on older

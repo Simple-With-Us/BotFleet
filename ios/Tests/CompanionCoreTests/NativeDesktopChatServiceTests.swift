@@ -67,6 +67,8 @@ struct NativeDesktopChatServiceTests {
         await #expect(throws: NativeDesktopChatError.threadNotOwned(threadId: "thread-b")) {
             _ = try await fixture.service.send(botId: "bot-a", threadId: "thread-b", text: "hello")
         }
+        #expect(try await fixture.database.loadMessages(forThread: "thread-b").isEmpty)
+        #expect(try await fixture.database.loadMessages(forThread: "thread-a").isEmpty)
     }
 
     @Test("Missing engine credentials hold the message instead of running it")
