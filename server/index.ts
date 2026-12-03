@@ -648,6 +648,7 @@ import { scoutProject, suggestTeam } from "./project-scout.ts";
 import { fetchGithubTeam, fetchLibraryTeam, fetchTeamCatalog } from "./team-library.ts";
 import { isBotPackage, packageAgentAsMember, parseBotPackage, renderBotPackageMarkdown } from "./bot-package.ts";
 import { createTeamManifest, importedMemberProfile, parseTeamManifest } from "./team-manifest.ts";
+import { previewTeamDocument } from "./team-preview.ts";
 import { readThreadEvents } from "./thread-events.ts";
 import { listenWebhookIngress, webhookCredential, type WebhookIngress } from "./webhook-ingress.ts";
 import { readLinqWebhook } from "./routes/linq-webhook.ts";
@@ -15151,6 +15152,22 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       return json(res, 200, { directory });
     }
+    if (method === "POST" && path === "/api/teams/preview") {
+      // What the file would make, before it makes anything.  The same parsers
+      // the import route uses, so the preview cannot disagree with the
+      // import:  a file the harness would refuse is refused here with the
+      // same words, and a file it would take is described exactly as it
+      // would be taken.  Nothing is created here, and nothing is read from
+      // disk:  the document is the request's own body.
+      const body = await readBody(req);
+      try {
+        return json(res, 200, previewTeamDocument(body));
+      } catch (error) {
+        return json(res, 400, {
+          error: error instanceof Error ? error.message : "This file does not contain a team.",
+        });
+      }
+    }
     if (method === "POST" && path === "/api/teams/import") {
       // Import is additive-only. A manifest is untrusted input (catalog,
       // GitHub, a shared file), so it must be structurally unable to reach
@@ -15325,6 +15342,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           const bot = store.patchBot(id, { hidden: true, chiefOfStaff: false });
           return bot ? [publicBot(bot)] : [];
         });
+        // Project rooms were sent above. Package rooms need the same live
+        // update so connected clients see the complete import without a reload.
+        if (pkg) for (const created of createdGroups) broadcast({ kind: "group", group: publicGroupState(created) });
         const publicBots = importedBots.map((bot) => publicBot(store.bot(bot.id)!));
         for (const bot of archivedBots) broadcast({ kind: "bot", bot });
         for (const bot of publicBots) broadcast({ kind: "bot", bot });
@@ -16473,7 +16493,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         } else return json(res, 400, { error: "pinnedMessageId must be a message id" });
       }
       if (section !== undefined) patch.section = section ?? undefined;
-      if (body.chiefOfStaff === false) patch.chiefOfStaff = false;
+      // Promotion must go through the section election below, not the profile
+      // write. Leave an explicit false in the patch so demotion still works.
+      if (patch.chiefOfStaff === true) delete patch.chiefOfStaff;
       // The On/Off switch arrives through `profile.patch` above (the shared
       // schema validates it as a boolean, 400 otherwise).  It is stored as an
       // explicit boolean in both directions, never deleted, so every frame
@@ -16628,8 +16650,16 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // a queue (or holds an update) for a bot that will not run it.  A turn
       // that is already running is left alone.
       if (patch.off === true && existingBot?.off !== true) settleWorkForOffBot(bot.id);
+      // A team undo restores visibility but must not replace a chief that
+      // was elected after import. Check the section and elect without an
+      // await between them; ordinary bot edits keep the original semantics.
+      const preserveSectionChief = body.hidden === false && body.chiefOfStaff === true && section === undefined
+        && url.searchParams.get("preserveSectionChief") === "true";
+      const incumbent = preserveSectionChief && store.bots.some((candidate) =>
+        candidate.id !== bot.id && candidate.chiefOfStaff && sectionKey(candidate.section) === sectionKey(bot.section),
+      );
       const chiefChanges =
-        body.chiefOfStaff === true || chiefMovedSections
+        (body.chiefOfStaff === true || chiefMovedSections) && !incumbent
           ? store.setChiefOfStaff(bot.id)
           : [];
       if (chiefChanges === null) return json(res, 404, { error: "no such bot" });

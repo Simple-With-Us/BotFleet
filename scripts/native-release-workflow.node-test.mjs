@@ -135,11 +135,22 @@ test("ci.yml compiles the Mac app composition out of the required gate (BF-2628)
   assert.doesNotMatch(ci, /needs:[^\n]*mac-native-build/);
 });
 
-test("the native workflow is dispatch-only and never publishes", () => {
+test("the native workflow is dispatch-only and publishes in the same run", () => {
   assert.match(workflow, /workflow_dispatch:/);
   assert.doesNotMatch(workflow, /^\s+push:/m);
-  assert.doesNotMatch(workflow, /--draft=false/);
-  assert.doesNotMatch(workflow, /gh release edit/);
+  // Owner ruling 2026-12-02:  Mac app publishing is automatic and never
+  // waits on a manual publish.  The publish job runs after the asset
+  // jobs, flips the assembled draft live, and the flip step is the one
+  // place --draft=false may appear.
+  const publish = parseYaml(workflow).jobs.publish;
+  assert.deepEqual([...publish.needs].sort(), ["draft", "native-host-draft", "prepare"]);
+  assert.match(publish.if, /needs\.draft\.result == 'success'/);
+  // A skipped host attach counts only when no host was requested:  a
+  // failed host build skips the attach job, and the release must not
+  // publish without the requested artifact.
+  assert.match(publish.if, /needs\.native-host-draft\.result == 'skipped' && !inputs\.native-host/);
+  const flip = publish.steps.find((step) => step.name === "Publish the assembled draft and verify it is live");
+  assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false/);
 });
 
 test("the version is planned once from a full-history checkout", () => {
@@ -600,7 +611,10 @@ test("the native host artifact is verified against the pins before anything is u
   // The same tag the app's draft job uploads to, the same draft guard, and
   // only the verified artifact:  the receipt stays an Actions artifact.
   assert.match(attachStep.run, /tag="v\$\{VERSION\}-\$\{BUILD\}\$\{NATIVE_TAG_SUFFIX\}"/);
-  assert.match(attachStep.run, /jq -r \.draft <<< "\$existing"/);
+  // The draft state comes from gh release view, which resolves drafts;
+  // the releases-by-tag API 404s on them (run 46772489697).
+  assert.match(attachStep.run, /gh release view "\$tag" --repo "\$RELEASES_REPO" --json isDraft/);
+  assert.doesNotMatch(attachStep.run, /releases\/tags/);
   assert.match(attachStep.run, /gh release upload "\$tag" "\$ARTIFACT" --repo "\$RELEASES_REPO" --clobber/);
 });
 
