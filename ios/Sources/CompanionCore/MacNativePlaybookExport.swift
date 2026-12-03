@@ -96,6 +96,12 @@ public enum MacNativePlaybookExport {
     ) async throws -> Document {
         let read = try await readBots(database)
         let rooms = try await database.loadNativeRooms()
+            + (try await database.loadRooms()).compactMap { record -> Room? in
+                guard let data = record.rawJSON.data(using: .utf8),
+                      let room = try? JSONDecoder().decode(Room.self, from: data),
+                      room.id == record.id else { return nil }
+                return room
+            }
         let routines = try await readRoutines(database)
         let name = teamName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "My BotFleet Team"
         let author = authorName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "BotFleet user"
