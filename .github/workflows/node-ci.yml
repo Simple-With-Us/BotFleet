@@ -10,6 +10,7 @@ on:
   pull_request:
     # labeled/unlabeled re-runs the ratchet when the allow label is added or removed.
     types: [opened, synchronize, reopened, labeled, unlabeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
