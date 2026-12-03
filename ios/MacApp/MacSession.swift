@@ -210,6 +210,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Published model windows, keyed by instance and model.  Empty until a
     /// conversation asks for them.
     @Published public private(set) var modelWindows: [String: Int] = [:]
+    /// instanceId to driver kind, from the same instance list as `modelWindows`.
+    /// Empty until that list arrives, and never guessed from the instance id.
+    @Published public private(set) var instanceDriverKinds: [String: String] = [:]
     /// Bumped whenever something asks the composer to take the keyboard.
     @Published public var composerFocusToken: Int = 0
 
@@ -2897,7 +2900,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard let client else { return }
         guard let list = try? await client.instanceList() else { return }
         var next: [String: Int] = [:]
+        var kinds: [String: String] = [:]
         for instance in list.instances {
+            if !instance.driverKind.isEmpty {
+                kinds[instance.instanceId] = instance.driverKind
+            }
             for option in instance.models.options {
                 if let window = option.contextWindow, window > 0 {
                     next["\(instance.instanceId)\u{1e}\(option.id)"] = window
@@ -2905,6 +2912,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             }
         }
         modelWindows = next
+        instanceDriverKinds = kinds
     }
 
     /// Nil means compact started.  A string is the reason it did not.

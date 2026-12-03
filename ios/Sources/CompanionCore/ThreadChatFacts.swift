@@ -1,0 +1,281 @@
+import Foundation
+
+/// What a native chat can honestly say about the conversation on screen.
+///
+/// The figures are the web chat's session and token chips (`src/lib/thread-stats.ts`).
+/// A number the engine never reported is left out, never printed as zero.
+public enum ThreadChatFacts {
+    public struct Row: Equatable, Sendable {
+        public var label: String
+        public var value: String
+
+        public init(label: String, value: String) {
+            self.label = label
+            self.value = value
+        }
+    }
+
+    /// The session chip. Nil when the task has no timing at all.
+    public struct SessionStats: Equatable, Sendable {
+        public var turns: String
+        public var steps: String?
+        public var rate: String?
+        public var rows: [Row]
+        public var note: String?
+    }
+
+    /// The token chip. Nil until something was spent.
+    public struct TokenUsage: Equatable, Sendable {
+        public var total: String
+        public var cacheHit: String?
+        public var headline: String
+        public var rows: [Row]
+    }
+
+    /// Lines the thread strip shows. Empty fields are omitted on screen.
+    public struct Strip: Equatable, Sendable {
+        public var headline: String?
+        public var context: String?
+        public var sessionLine: String?
+        public var sessionAccessibility: String?
+        public var timingNote: String?
+        public var tokenLine: String?
+        public var tokenAccessibility: String?
+        public var details: [Row]
+
+        public var hasContent: Bool {
+            headline != nil || context != nil || sessionLine != nil || tokenLine != nil || timingNote != nil
+        }
+
+        public var accessibilityLabel: String {
+            let summary = [headline, context, sessionAccessibility, timingNote, tokenAccessibility]
+                .compactMap { $0 }
+            // The strip renders with accessibility children ignored, so the
+            // label is the only route VoiceOver has to the breakdown rows.
+            let detailRows = details.map { "\($0.label): \($0.value)" }
+            return (summary + detailRows).joined(separator: ", ")
+        }
+    }
+
+    public static func turnLabel(streaming: Bool, busy: Bool) -> String {
+        if streaming { return "Replying" }
+        return busy ? "Working" : "Idle"
+    }
+
+    public static func task(in tasks: [BotTask]?, threadId: String) -> BotTask? {
+        tasks?.first { $0.threadId == threadId }
+    }
+
+    /// `startedAt` when the payload has one, otherwise `createdAt`. Nil when
+    /// neither is a real timestamp.
+    public static func startedDate(of task: BotTask?) -> Date? {
+        guard let task else { return nil }
+        let ms: Double
+        if let started = task.startedAt, started.isFinite, started > 0 {
+            ms = started
+        } else if task.createdAt.isFinite, task.createdAt > 0 {
+            ms = task.createdAt
+        } else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: ms / 1000)
+    }
+
+    /// Speaker, clock time, and the tool this message ran, when those exist.
+    /// The tool's log stays out of this line.
+    public static func messageCaption(
+        role: Message.Role,
+        speakerName: String?,
+        time: String?,
+        toolName: String?,
+        toolDuration: String?
+    ) -> String {
+        let speaker: String
+        switch role {
+        case .user:
+            speaker = "You"
+        case .system:
+            speaker = "System"
+        case .bot:
+            let trimmed = speakerName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            speaker = trimmed.isEmpty ? "Bot" : trimmed
+        }
+        var parts = [speaker]
+        if let time = cleaned(time) { parts.append(time) }
+        if let tool = cleaned(toolName) { parts.append(tool) }
+        if let toolDuration = cleaned(toolDuration) { parts.append(toolDuration) }
+        return parts.joined(separator: " · ")
+    }
+
+    public static func make(
+        status: String?,
+        model: String?,
+        engine: String?,
+        task: BotTask?,
+        startedText: String?
+    ) -> Strip {
+        let session = deriveSessionStats(task?.stats, usage: task?.usage)
+        let tokens = deriveTokenUsage(task?.usage)
+        var headlineParts: [String] = []
+        if let status = cleaned(status) { headlineParts.append(status) }
+        if let identity = identity(model: model, engine: engine) { headlineParts.append(identity) }
+        var contextParts: [String] = []
+        if let startedText = cleaned(startedText) { contextParts.append("Started \(startedText)") }
+        if let count = task?.messageCount, count >= 0 {
+            contextParts.append(plural(count, "message"))
+        }
+        let sessionBits = [session?.turns, session?.steps, session?.rate].compactMap { $0 }
+        return Strip(
+            headline: headlineParts.isEmpty ? nil : headlineParts.joined(separator: " · "),
+            context: contextParts.isEmpty ? nil : contextParts.joined(separator: " · "),
+            sessionLine: sessionBits.isEmpty ? nil : sessionBits.joined(separator: " · "),
+            sessionAccessibility: sessionBits.isEmpty ? nil : "Session Statistics: \(sessionBits.joined(separator: ", "))",
+            timingNote: session?.note,
+            tokenLine: tokens.map(tokenLine),
+            tokenAccessibility: tokens.map(tokenAccessibility),
+            details: (session?.rows ?? []) + (tokens?.rows ?? [])
+        )
+    }
+
+    /// "850ms", "7.3s", "42s", "4m40s", "22m16s", "1h05m". Nil for a value that is not a duration.
+    public static func formatDuration(_ ms: Double?) -> String? {
+        guard let ms, ms.isFinite, ms >= 0, ms.rounded() < Double(Int.max) else { return nil }
+        let whole = Int(ms.rounded())
+        if whole < 1000 { return "\(whole)ms" }
+        if ms < 10_000 {
+            let seconds = (ms / 100).rounded() / 10
+            if seconds < 10 { return "\(trimTenths(seconds))s" }
+        }
+        let total = Int((ms / 1000).rounded())
+        if total < 60 { return "\(total)s" }
+        let seconds = total % 60
+        let minutes = (total / 60) % 60
+        let hours = total / 3600
+        if hours > 0 { return String(format: "%dh%02dm", hours, minutes) }
+        return String(format: "%dm%02ds", minutes, seconds)
+    }
+
+    /// "92 tok/s". One decimal below 10. A rate that would print as 0 is left out.
+    public static func formatRate(_ tokPerSec: Double?) -> String? {
+        guard let tokPerSec, tokPerSec.isFinite, tokPerSec >= 0.1, tokPerSec.rounded() < Double(Int.max) else { return nil }
+        if tokPerSec < 10 { return "\(trimTenths(tokPerSec)) tok/s" }
+        return "\(Int(tokPerSec.rounded())) tok/s"
+    }
+
+    public static func deriveSessionStats(_ stats: TaskStats?, usage: TaskUsage?) -> SessionStats? {
+        guard let stats, stats.turns > 0 else { return nil }
+        let banked = usage?.turns ?? 0
+        let covers = stats.turns >= banked
+        let turns = max(stats.turns, banked)
+        let rate = stats.tpsTokens.flatMap { tokens in
+            stats.tpsMs.flatMap { ms -> Double? in
+                guard tokens > 0, ms > 0 else { return nil }
+                return tokens / (ms / 1000)
+            }
+        }
+        var rows: [Row] = []
+        func add(_ label: String, _ value: String?) {
+            if let value { rows.append(Row(label: label, value: value)) }
+        }
+        if stats.modelMs > 0 { add("Model time", formatDuration(stats.modelMs)) }
+        if stats.steps > 0 || stats.toolMs > 0 { add("Tool time", formatDuration(stats.toolMs)) }
+        if let samples = stats.ttftSamples, samples > 0, let sum = stats.ttftMsSum {
+            add("Avg time to first token", formatDuration(sum / Double(samples)))
+        }
+        let rateText = formatRate(rate)
+        if let rateText {
+            add("Tokens per second", rateText.replacingOccurrences(of: " tok/s", with: ""))
+        }
+        return SessionStats(
+            turns: plural(turns, "turn"),
+            steps: covers && stats.steps > 0 ? plural(stats.steps, "step") : nil,
+            rate: rateText,
+            rows: rows,
+            note: covers ? nil : "Timing covers \(stats.turns) of \(turns) turns"
+        )
+    }
+
+    /// Cached share of input, as a whole percent. A partial hit never rounds up to 100.
+    public static func cacheHitPercent(_ usage: TaskUsage) -> Int? {
+        guard let cached = usage.cachedInput, UsageMath.hasFiniteCost(Double(cached)), usage.input > 0 else {
+            return nil
+        }
+        let clamped = UsageMath.cachedInput(UsageTotals(usage))
+        let pct = Int((clamped / Double(usage.input) * 100).rounded())
+        return clamped < Double(usage.input) ? min(pct, 99) : pct
+    }
+
+    public static func deriveTokenUsage(_ usage: TaskUsage?) -> TokenUsage? {
+        guard let usage else { return nil }
+        let input = usage.input > 0 ? usage.input : 0
+        let output = usage.output > 0 ? usage.output : 0
+        let total = input + output
+        guard total > 0 else { return nil }
+        let totalText = UsageMath.formatTokens(Double(total))
+        let pct = cacheHitPercent(usage)
+        var rows: [Row] = []
+        if let pct {
+            let cached = UsageMath.cachedInput(UsageTotals(usage))
+            rows.append(Row(label: "Cache hit", value: "\(pct)%"))
+            rows.append(Row(label: "Uncached input", value: UsageMath.formatTokens(Double(usage.input) - cached)))
+            rows.append(Row(label: "Cached input", value: UsageMath.formatTokens(cached)))
+        } else if usage.input > 0 {
+            rows.append(Row(label: "Input", value: UsageMath.formatTokens(Double(usage.input))))
+        }
+        if usage.output > 0 {
+            rows.append(Row(label: "Output", value: UsageMath.formatTokens(Double(usage.output))))
+        }
+        if UsageMath.hasFiniteCost(usage.costUsd) {
+            rows.append(Row(label: "Cost", value: UsageMath.formatUsd(usage.costUsd ?? 0)))
+        }
+        return TokenUsage(
+            total: "\(totalText) tok",
+            cacheHit: pct.map { "\($0)%" },
+            headline: "\(totalText) tokens",
+            rows: rows
+        )
+    }
+
+    private static func tokenLine(_ usage: TokenUsage) -> String {
+        var parts = [usage.total]
+        if let cacheHit = usage.cacheHit { parts.append("Cache hit \(cacheHit)") }
+        if let cost = usage.rows.first(where: { $0.label == "Cost" })?.value { parts.append(cost) }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func tokenAccessibility(_ usage: TokenUsage) -> String {
+        var parts = [usage.total]
+        if let cacheHit = usage.cacheHit { parts.append("cache hit \(cacheHit)") }
+        if let cost = usage.rows.first(where: { $0.label == "Cost" })?.value { parts.append("cost \(cost)") }
+        return "Token Usage: \(parts.joined(separator: ", "))"
+    }
+
+    private static func identity(model: String?, engine: String?) -> String? {
+        switch (cleaned(model), cleaned(engine)) {
+        case let (model?, engine?) where model.caseInsensitiveCompare(engine) != .orderedSame:
+            return "\(engine) · \(model)"
+        case let (model?, _):
+            return model
+        case let (_, engine?):
+            return engine
+        default:
+            return nil
+        }
+    }
+
+    private static func cleaned(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func plural(_ count: Int, _ word: String) -> String {
+        "\(count) \(word)\(count == 1 ? "" : "s")"
+    }
+
+    /// One decimal, half away from zero. `String(format:)` rounds 4.25 to 4.2.
+    private static func trimTenths(_ value: Double) -> String {
+        let tenths = Int((value * 10).rounded())
+        if tenths >= 100 || tenths % 10 == 0 { return String(tenths / 10) }
+        return "\(tenths / 10).\(abs(tenths % 10))"
+    }
+}

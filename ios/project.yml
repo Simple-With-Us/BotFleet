@@ -190,6 +190,7 @@ targets:
     - path: MacApp
     - path: MacUpdater
     - path: Assets.xcassets
+    - path: App/ThreadFactsStrip.swift
     dependencies:
     - package: CompanionCore
       product: CompanionCore
