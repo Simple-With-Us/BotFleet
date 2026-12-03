@@ -1,0 +1,273 @@
+import XCTest
+@testable import CompanionCore
+
+final class ThreadChatFactsTests: XCTestCase {
+    private func usage(
+        input: Int = 0,
+        output: Int = 0,
+        cachedInput: Int? = nil,
+        costUsd: Double? = nil,
+        turns: Int = 0
+    ) -> TaskUsage {
+        TaskUsage(input: input, output: output, cachedInput: cachedInput, costUsd: costUsd, turns: turns)
+    }
+
+    private func stats(
+        turns: Int = 1,
+        steps: Int = 0,
+        modelMs: Double = 0,
+        toolMs: Double = 0,
+        ttftMsSum: Double? = nil,
+        ttftSamples: Int? = nil,
+        tpsTokens: Double? = nil,
+        tpsMs: Double? = nil
+    ) -> TaskStats {
+        TaskStats(
+            turns: turns,
+            steps: steps,
+            modelMs: modelMs,
+            toolMs: toolMs,
+            ttftMsSum: ttftMsSum,
+            ttftSamples: ttftSamples,
+            tpsTokens: tpsTokens,
+            tpsMs: tpsMs
+        )
+    }
+
+    private func task(usage: TaskUsage? = nil, stats: TaskStats? = nil, messageCount: Int? = nil, startedAt: Double? = nil, createdAt: Double = 0) -> BotTask {
+        var task = BotTask(threadId: "t", title: "Thread", createdAt: createdAt)
+        task.usage = usage
+        task.stats = stats
+        task.messageCount = messageCount
+        task.startedAt = startedAt
+        return task
+    }
+
+    func testFormatDurationMatchesTheWebChips() {
+        XCTAssertEqual(ThreadChatFacts.formatDuration(850), "850ms")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(7_300), "7.3s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(42_000), "42s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(280_000), "4m40s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(1_336_000), "22m16s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(3_900_000), "1h05m")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(0), "0ms")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(999), "999ms")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(999.6), "1s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(1_000), "1s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(9_960), "10s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(59_600), "1m00s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(60_000), "1m00s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(3_599_400), "59m59s")
+        XCTAssertEqual(ThreadChatFacts.formatDuration(3_600_000), "1h00m")
+        XCTAssertNil(ThreadChatFacts.formatDuration(nil))
+        XCTAssertNil(ThreadChatFacts.formatDuration(.nan))
+        XCTAssertNil(ThreadChatFacts.formatDuration(.infinity))
+        XCTAssertNil(ThreadChatFacts.formatDuration(-1))
+    }
+
+    func testFormatRateNeverPrintsAFakeZero() {
+        XCTAssertEqual(ThreadChatFacts.formatRate(92.4), "92 tok/s")
+        XCTAssertEqual(ThreadChatFacts.formatRate(9.96), "10 tok/s")
+        XCTAssertEqual(ThreadChatFacts.formatRate(4.25), "4.3 tok/s")
+        XCTAssertEqual(ThreadChatFacts.formatRate(3), "3 tok/s")
+        XCTAssertNil(ThreadChatFacts.formatRate(0.033))
+        XCTAssertNil(ThreadChatFacts.formatRate(0.0999))
+        XCTAssertEqual(ThreadChatFacts.formatRate(0.1), "0.1 tok/s")
+        XCTAssertNil(ThreadChatFacts.formatRate(nil))
+        XCTAssertNil(ThreadChatFacts.formatRate(0))
+        XCTAssertNil(ThreadChatFacts.formatRate(-3))
+        let slow = ThreadChatFacts.deriveSessionStats(stats(turns: 1, tpsTokens: 10, tpsMs: 300_000), usage: usage(turns: 1))
+        XCTAssertNil(slow?.rate)
+        XCTAssertFalse(slow?.rows.map(\.label).contains("Tokens per second") ?? true)
+    }
+
+    func testSessionStatsBuildsTheChipAndLeavesUnknownRowsOut() {
+        let view = ThreadChatFacts.deriveSessionStats(
+            stats(turns: 2, steps: 27, modelMs: 280_000, toolMs: 1_336_000, ttftMsSum: 3_000, ttftSamples: 2, tpsTokens: 9_200, tpsMs: 100_000),
+            usage: usage(turns: 2)
+        )
+        XCTAssertEqual(view?.turns, "2 turns")
+        XCTAssertEqual(view?.steps, "27 steps")
+        XCTAssertEqual(view?.rate, "92 tok/s")
+        XCTAssertEqual(view?.rows.map(\.label), ["Model time", "Tool time", "Avg time to first token", "Tokens per second"])
+        XCTAssertEqual(view?.rows.map(\.value), ["4m40s", "22m16s", "1.5s", "92"])
+        XCTAssertNil(view?.note)
+
+        XCTAssertNil(ThreadChatFacts.deriveSessionStats(nil, usage: usage(turns: 3)))
+        XCTAssertNil(ThreadChatFacts.deriveSessionStats(stats(turns: 0), usage: usage()))
+
+        let sparse = ThreadChatFacts.deriveSessionStats(stats(turns: 1, modelMs: 6_000), usage: usage(turns: 1))
+        XCTAssertEqual(sparse?.rows.map(\.value), ["6s"])
+        XCTAssertNil(sparse?.steps)
+        XCTAssertNil(sparse?.rate)
+
+        let untimed = ThreadChatFacts.deriveSessionStats(
+            stats(modelMs: 1_000, ttftMsSum: 500, ttftSamples: 0, tpsTokens: 100, tpsMs: 0),
+            usage: usage(turns: 1)
+        )
+        XCTAssertEqual(untimed?.rows.map(\.label), ["Model time"])
+
+        let quick = ThreadChatFacts.deriveSessionStats(stats(steps: 1, modelMs: 900), usage: usage(turns: 1))
+        XCTAssertEqual(quick?.rows, [ThreadChatFacts.Row(label: "Model time", value: "900ms"), ThreadChatFacts.Row(label: "Tool time", value: "0ms")])
+        XCTAssertEqual(quick?.steps, "1 step")
+        XCTAssertEqual(ThreadChatFacts.deriveSessionStats(stats(turns: 1, modelMs: 10), usage: usage(turns: 1))?.turns, "1 turn")
+
+        let partial = ThreadChatFacts.deriveSessionStats(stats(turns: 2, steps: 5, modelMs: 8_000), usage: usage(turns: 7))
+        XCTAssertEqual(partial?.turns, "7 turns")
+        XCTAssertNil(partial?.steps)
+        XCTAssertEqual(partial?.note, "Timing covers 2 of 7 turns")
+    }
+
+    func testTokenUsageOmitsWhatTheEngineDidNotReport() {
+        XCTAssertEqual(ThreadChatFacts.cacheHitPercent(usage(input: 1_000, cachedInput: 910)), 91)
+        XCTAssertEqual(ThreadChatFacts.cacheHitPercent(usage(input: 1_000, cachedInput: 0)), 0)
+        XCTAssertEqual(ThreadChatFacts.cacheHitPercent(usage(input: 10_000, cachedInput: 9_999)), 99)
+        XCTAssertEqual(ThreadChatFacts.cacheHitPercent(usage(input: 10_000, cachedInput: 10_000)), 100)
+        XCTAssertNil(ThreadChatFacts.cacheHitPercent(usage(input: 1_000)))
+        XCTAssertNil(ThreadChatFacts.cacheHitPercent(usage(input: 0, cachedInput: 0)))
+        XCTAssertEqual(ThreadChatFacts.cacheHitPercent(usage(input: 100, cachedInput: 500)), 100)
+
+        let full = ThreadChatFacts.deriveTokenUsage(usage(input: 600_000, output: 45_000, cachedInput: 546_000, costUsd: 1.234, turns: 4))
+        XCTAssertEqual(full?.total, "645k tok")
+        XCTAssertEqual(full?.cacheHit, "91%")
+        XCTAssertEqual(full?.headline, "645k tokens")
+        XCTAssertEqual(full?.rows.map(\.label), ["Cache hit", "Uncached input", "Cached input", "Output", "Cost"])
+        XCTAssertEqual(full?.rows.map(\.value), ["91%", "54k", "546k", "45k", "$1.23"])
+
+        XCTAssertNil(ThreadChatFacts.deriveTokenUsage(nil))
+        XCTAssertNil(ThreadChatFacts.deriveTokenUsage(usage(turns: 1)))
+
+        let plain = ThreadChatFacts.deriveTokenUsage(usage(input: 12_000, output: 800, turns: 1))
+        XCTAssertNil(plain?.cacheHit)
+        XCTAssertEqual(plain?.rows.map(\.label), ["Input", "Output"])
+
+        let dsh = ThreadChatFacts.deriveTokenUsage(usage(input: 5_000, output: 0, cachedInput: 0, costUsd: nil, turns: 1))
+        XCTAssertEqual(dsh?.rows.map(\.label), ["Cache hit", "Uncached input", "Cached input"])
+        XCTAssertEqual(dsh?.rows.first?.value, "0%")
+
+        let free = ThreadChatFacts.deriveTokenUsage(usage(input: 100, output: 10, costUsd: 0, turns: 1))
+        XCTAssertEqual(free?.rows.last, ThreadChatFacts.Row(label: "Cost", value: "$0"))
+
+        let clamped = ThreadChatFacts.deriveTokenUsage(usage(input: 100, output: 5, cachedInput: 500, turns: 1))
+        XCTAssertEqual(clamped?.rows.map(\.value).prefix(3).map { $0 }, ["100%", "0", "100"])
+    }
+
+    func testStripUsesOnlyRealFieldsAndNamesTheTurn() {
+        let full = ThreadChatFacts.make(
+            status: ThreadChatFacts.turnLabel(streaming: true, busy: true),
+            model: "claude-opus",
+            engine: "Claude",
+            task: task(
+                usage: usage(input: 600_000, output: 45_000, cachedInput: 546_000, costUsd: 1.23, turns: 2),
+                stats: stats(turns: 2, steps: 27, modelMs: 280_000, toolMs: 1_336_000, ttftMsSum: 3_000, ttftSamples: 2, tpsTokens: 9_200, tpsMs: 100_000),
+                messageCount: 12,
+                startedAt: 1_700_000_000_000
+            ),
+            startedText: "Nov 14, 4:13 PM"
+        )
+        XCTAssertEqual(full.headline, "Replying · Claude · claude-opus")
+        XCTAssertEqual(full.context, "Started Nov 14, 4:13 PM · 12 messages")
+        XCTAssertEqual(full.sessionLine, "2 turns · 27 steps · 92 tok/s")
+        XCTAssertEqual(full.sessionAccessibility, "Session Statistics: 2 turns, 27 steps, 92 tok/s")
+        XCTAssertEqual(full.tokenLine, "645k tok · Cache hit 91% · $1.23")
+        XCTAssertEqual(full.tokenAccessibility, "Token Usage: 645k tok, cache hit 91%, cost $1.23")
+        XCTAssertTrue(full.hasContent)
+
+        let idle = ThreadChatFacts.make(
+            status: ThreadChatFacts.turnLabel(streaming: false, busy: false),
+            model: "gpt",
+            engine: "gpt",
+            task: nil,
+            startedText: nil
+        )
+        XCTAssertEqual(idle.headline, "Idle · gpt")
+        XCTAssertNil(idle.sessionLine)
+        XCTAssertNil(idle.tokenLine)
+        XCTAssertNil(idle.context)
+
+        let older = ThreadChatFacts.make(status: nil, model: nil, engine: nil, task: task(usage: usage(input: 100, output: 10, turns: 1)), startedText: nil)
+        XCTAssertNil(older.headline)
+        XCTAssertNil(older.sessionLine)
+        XCTAssertEqual(older.tokenLine, "110 tok")
+        XCTAssertFalse(older.details.contains { $0.label == "Cost" })
+    }
+
+    func testStartedDatePrefersTheFirstSpokenTime() {
+        let spoken = task(startedAt: 5_000, createdAt: 1_000)
+        XCTAssertEqual(ThreadChatFacts.startedDate(of: spoken), Date(timeIntervalSince1970: 5))
+        let created = task(createdAt: 2_000)
+        XCTAssertEqual(ThreadChatFacts.startedDate(of: created), Date(timeIntervalSince1970: 2))
+        XCTAssertNil(ThreadChatFacts.startedDate(of: task()))
+        XCTAssertNil(ThreadChatFacts.startedDate(of: nil))
+    }
+
+    func testMessageCaptionShowsTimeAndToolWithoutTheLog() {
+        XCTAssertEqual(
+            ThreadChatFacts.messageCaption(role: .user, speakerName: "ignored", time: "3:42 PM", toolName: nil, toolDuration: nil),
+            "You · 3:42 PM"
+        )
+        XCTAssertEqual(
+            ThreadChatFacts.messageCaption(role: .bot, speakerName: " Scout ", time: "3:42 PM", toolName: "read_file", toolDuration: "120ms"),
+            "Scout · 3:42 PM · read_file · 120ms"
+        )
+        XCTAssertEqual(
+            ThreadChatFacts.messageCaption(role: .bot, speakerName: "  ", time: nil, toolName: nil, toolDuration: nil),
+            "Bot"
+        )
+        XCTAssertEqual(
+            ThreadChatFacts.messageCaption(role: .system, speakerName: nil, time: nil, toolName: nil, toolDuration: nil),
+            "System"
+        )
+    }
+
+    func testTaskDecodesStatsWithoutDroppingAnOlderTask() throws {
+        let older = try JSONDecoder().decode(BotTask.self, from: Data(#"{"threadId":"t","title":"T","createdAt":1}"#.utf8))
+        XCTAssertNil(older.stats)
+        XCTAssertNil(older.messageCount)
+        XCTAssertNil(older.startedAt)
+
+        let json = """
+        {"threadId":"t","title":"T","createdAt":1,"messageCount":4,"startedAt":9,"stats":{"turns":2,"steps":1,"modelMs":10,"turnsText":"nope","bogus":true},"usage":{"input":3,"output":1,"turns":2}}
+        """
+        let decoded = try JSONDecoder().decode(BotTask.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.stats?.turns, 2)
+        let mistyped = try JSONDecoder().decode(BotTask.self, from: Data(#"{"threadId":"t","title":"T","createdAt":1,"stats":{"turns":"nope"}}"#.utf8))
+        XCTAssertEqual(mistyped.stats?.turns, 0)
+        XCTAssertEqual(decoded.stats?.steps, 1)
+        XCTAssertEqual(decoded.stats?.modelMs, 10)
+        XCTAssertEqual(decoded.messageCount, 4)
+        XCTAssertEqual(decoded.startedAt, 9)
+        XCTAssertEqual(decoded.usage?.input, 3)
+        XCTAssertEqual(ThreadChatFacts.task(in: [decoded], threadId: "t")?.threadId, "t")
+    }
+
+    func testTaskStatsOmitsAnOutOfRangeOrNonFiniteCount() throws {
+        let huge = #"{"threadId":"t","title":"T","createdAt":1,"stats":{"turns":1e20,"steps":3,"modelMs":12.5,"ttftSamples":1e20,"ttftMsSum":4}}"#
+        let decoded = try JSONDecoder().decode(BotTask.self, from: Data(huge.utf8))
+        XCTAssertEqual(decoded.threadId, "t")
+        XCTAssertEqual(decoded.stats?.turns, 0)
+        XCTAssertEqual(decoded.stats?.steps, 3)
+        XCTAssertEqual(decoded.stats?.modelMs, 12.5)
+        XCTAssertNil(decoded.stats?.ttftSamples)
+        XCTAssertEqual(decoded.stats?.ttftMsSum, 4)
+
+        let negative = #"{"threadId":"t","title":"T","createdAt":1,"stats":{"turns":-1e20,"steps":2.5,"ttftSamples":1.2}}"#
+        let below = try JSONDecoder().decode(BotTask.self, from: Data(negative.utf8))
+        XCTAssertEqual(below.stats?.turns, 0)
+        XCTAssertEqual(below.stats?.steps, 3)
+        XCTAssertEqual(below.stats?.ttftSamples, 1)
+
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "Infinity",
+            negativeInfinity: "-Infinity",
+            nan: "NaN"
+        )
+        let nonFinite = #"{"threadId":"t","title":"T","createdAt":1,"stats":{"turns":"Infinity","steps":"NaN","ttftSamples":"-Infinity","modelMs":8}}"#
+        let skipped = try decoder.decode(BotTask.self, from: Data(nonFinite.utf8))
+        XCTAssertEqual(skipped.stats?.turns, 0)
+        XCTAssertEqual(skipped.stats?.steps, 0)
+        XCTAssertNil(skipped.stats?.ttftSamples)
+        XCTAssertEqual(skipped.stats?.modelMs, 8)
+    }
+}
