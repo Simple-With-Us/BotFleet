@@ -247,6 +247,30 @@ public protocol EngineProcessLauncher: Sendable {
         threadId: String,
         engineId: String
     ) async throws -> EngineProcessSession
+
+    /// The launch that names the bot that owns the process.
+    ///
+    /// A room's thread belongs to the room and carries no bot of its own, so
+    /// a launcher that records process ownership needs the answering bot
+    /// named here.  A launcher that does not care about ownership keeps the
+    /// default.
+    func launch(
+        spec: EngineSpawnSpec,
+        threadId: String,
+        engineId: String,
+        botId: String
+    ) async throws -> EngineProcessSession
+}
+
+extension EngineProcessLauncher {
+    public func launch(
+        spec: EngineSpawnSpec,
+        threadId: String,
+        engineId: String,
+        botId: String
+    ) async throws -> EngineProcessSession {
+        try await launch(spec: spec, threadId: threadId, engineId: engineId)
+    }
 }
 
 // MARK: - Errors & Retry / Failover Classification

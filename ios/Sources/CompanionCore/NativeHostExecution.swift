@@ -139,12 +139,40 @@ public actor NativeHostProcessLedger: EngineProcessLauncher, NativeEventWaitProc
         guard !stopped, let thread = try await database.loadThread(id: threadId), let botId = thread.botId else {
             throw NativeRuntimeServicesError.stopped
         }
+        return try await launch(spec: spec, threadId: threadId, engineId: engineId, ownerBotId: botId)
+    }
+
+    /// The launch that names the bot that owns the process.
+    ///
+    /// A room's thread belongs to the room and carries no bot of its own, so
+    /// the answering bot is named here;  every other thread names its own
+    /// bot and the named bot must be that one.
+    public func launch(
+        spec: EngineSpawnSpec,
+        threadId: String,
+        engineId: String,
+        botId: String
+    ) async throws -> EngineProcessSession {
+        guard !stopped, let thread = try await database.loadThread(id: threadId) else {
+            throw NativeRuntimeServicesError.stopped
+        }
+        let ownerBotId = thread.botId ?? (botId.isEmpty ? nil : botId)
+        guard let ownerBotId else { throw NativeRuntimeServicesError.stopped }
+        return try await launch(spec: spec, threadId: threadId, engineId: engineId, ownerBotId: ownerBotId)
+    }
+
+    private func launch(
+        spec: EngineSpawnSpec,
+        threadId: String,
+        engineId: String,
+        ownerBotId: String
+    ) async throws -> EngineProcessSession {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
         let session = try await supervisor.launch(spec: spec, threadId: threadId, engineId: engineId)
         guard !stopped else { await session.cancel(); throw NativeRuntimeServicesError.stopped }
         if let identity = Self.startTime(pid: session.pid) {
             if records.count >= 4096, let old = records.first(where: { $0.value.finished })?.key { records.removeValue(forKey: old) }
-            records[session.pid] = Record(botId: botId, startTime: identity, finished: false)
+            records[session.pid] = Record(botId: ownerBotId, startTime: identity, finished: false)
             Task {
                 _ = await session.waitForExit()
                 self.markFinished(pid: session.pid, identity: identity)

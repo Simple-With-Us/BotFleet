@@ -213,6 +213,9 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     private let ownFileReadPolicy: NativeOwnFileReadPolicy?
     private let activitySampler: any NativeEngineActivitySampling
     private let quietClock: any NativeEngineQuietClock
+    private let launchPlanResolver: (any EngineLaunchPlanResolving)?
+    /// The plan this runner resolved once, kept for the turns that follow.
+    private var resolvedLaunchPlan: EngineLaunchPlan?
     private var quietEvidenceByThread: [String: NativeEngineQuietEvidence] = [:]
     private var activeSessions: [String: EngineProcessSession] = [:]
     private var activeSessionIds: [String: String] = [:]
@@ -228,7 +231,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         permissionHandler: PermissionHandler? = nil,
         ownFileReadPolicy: NativeOwnFileReadPolicy? = nil,
         activitySampler: any NativeEngineActivitySampling = NativeMacEngineActivitySampler(),
-        quietClock: any NativeEngineQuietClock = NativeMonotonicQuietClock()
+        quietClock: any NativeEngineQuietClock = NativeMonotonicQuietClock(),
+        launchPlanResolver: (any EngineLaunchPlanResolving)? = nil
     ) {
         self.harnessKind = harnessKind
         self.engineId = engineId ?? harnessKind.rawValue
@@ -238,11 +242,13 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         self.ownFileReadPolicy = ownFileReadPolicy
         self.activitySampler = activitySampler
         self.quietClock = quietClock
+        self.launchPlanResolver = launchPlanResolver
     }
 
     public static func buildSpawnSpec(
         harnessKind: AcpHarnessKind,
         executable: String? = nil,
+        launchPlan: EngineLaunchPlan? = nil,
         input: TurnInput
     ) -> EngineSpawnSpec {
         var env = input.environment
@@ -250,13 +256,29 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
             // Grok CLI uses subscription auth; remove ambient XAI_API_KEY so billing never flips to pay-as-you-go.
             env.removeValue(forKey: "XAI_API_KEY")
         }
+        for (key, value) in launchPlan?.environment ?? [:] {
+            env[key] = value
+        }
         return EngineSpawnSpec(
-            executable: executable ?? harnessKind.defaultExecutable,
-            arguments: harnessKind.buildSpawnArguments(input: input),
+            executable: launchPlan?.executable ?? executable ?? harnessKind.defaultExecutable,
+            arguments: launchPlan?.arguments ?? harnessKind.buildSpawnArguments(input: input),
             workingDirectory: input.workingDirectory,
             environment: env,
             unsetEnvironmentKeys: harnessKind == .grok ? ["XAI_API_KEY"] : []
         )
+    }
+
+    /// The plan this runner launches under, resolved once and kept.
+    ///
+    /// A surface that answers under more than one program is picked on the
+    /// host, not in the matrix row, so the plan is resolved from the turn's
+    /// own environment and then reused by the turns that follow.
+    private func resolveLaunchPlan(input: TurnInput) async -> EngineLaunchPlan? {
+        guard let launchPlanResolver else { return nil }
+        if let resolvedLaunchPlan { return resolvedLaunchPlan }
+        let plan = await launchPlanResolver.launchPlan(engineId: engineId, environment: input.environment)
+        if let plan { resolvedLaunchPlan = plan }
+        return plan
     }
 
     public func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
@@ -265,8 +287,19 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         }
 
         let acpServers = try input.toolPreparation?.acpServers(forBot: input.botId) ?? []
-        let spec = Self.buildSpawnSpec(harnessKind: harnessKind, executable: executable, input: input)
-        let session = try await launcher.launch(spec: spec, threadId: input.threadId, engineId: engineId)
+        let launchPlan = await resolveLaunchPlan(input: input)
+        let spec = Self.buildSpawnSpec(
+            harnessKind: harnessKind,
+            executable: executable,
+            launchPlan: launchPlan,
+            input: input
+        )
+        let session = try await launcher.launch(
+            spec: spec,
+            threadId: input.threadId,
+            engineId: engineId,
+            botId: input.botId
+        )
         let sessionToken = UUID()
         activeSessions[input.threadId] = session
         activeSessionTokens[input.threadId] = sessionToken
@@ -464,6 +497,33 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                     }
                 }
 
+                // 3b. The posture the launch plan needs.
+                //
+                // The plan names the session config options the surface must be
+                // put into before the prompt is sent.  One the session does
+                // not advertise is skipped, because that surface has no such
+                // control;  one it advertises under other values is refused,
+                // because running under a posture the app did not ask for is
+                // not the posture it named.
+                if let launchPlan {
+                    for (configId, requestedValue) in launchPlan.sessionConfigOptions.sorted(by: { $0.key < $1.key }) {
+                        guard let advertised = Self.advertisedConfigValues(configId: configId, sessionReply: sessionReply) else {
+                            continue
+                        }
+                        guard advertised.contains(requestedValue) else {
+                            throw EngineDriverError.protocolError(
+                                code: "config_mismatch",
+                                message: "\(kind.rawValue) cannot be put on the '\(configId)' value this launch needs"
+                            )
+                        }
+                        try await coordinator.applyConfigOption(
+                            sessionId: sessionId,
+                            configId: configId,
+                            requestedValue: requestedValue
+                        )
+                    }
+                }
+
                 // 4. Open Gate 1 (`promptSent = true`) immediately before sending `session/prompt`.
                 await coordinator.markPromptSent()
 
@@ -530,10 +590,12 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     }
 
     public func quietActivity(threadId: String) async -> NativeEngineQuietActivity {
-        guard let session = activeSessions[threadId], let token = activeSessionTokens[threadId],
+        // The local name says which token it is:  the session's, not a
+        // credential.
+        guard let session = activeSessions[threadId], let sessionToken = activeSessionTokens[threadId],
               let evidence = quietEvidenceByThread[threadId] else { return .unknown }
         let sample = await activitySampler.sample(rootPID: session.pid)
-        guard activeSessionTokens[threadId] == token else { return .unknown }
+        guard activeSessionTokens[threadId] == sessionToken else { return .unknown }
         return await evidence.activity(process: sample)
     }
 
@@ -668,6 +730,15 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     /// position, not a model id, so it is left alone.
     private static func prefixedModelId(_ wireValue: String) -> String? {
         McodeModelWireValue.parse(wireValue)?.modelId
+    }
+
+    /// The values a session advertises for one config option, or nil when
+    /// the session advertises no such option.
+    public static func advertisedConfigValues(configId: String, sessionReply: [String: Any]) -> [String]? {
+        let configOptions = sessionReply["configOptions"] as? [[String: Any]] ?? []
+        guard let option = configOptions.first(where: { ($0["id"] as? String) == configId }) else { return nil }
+        let options = option["options"] as? [[String: Any]] ?? []
+        return options.compactMap { $0["value"] as? String }
     }
 
     /// Resolves a Muse picker id against the adapter's advertised `model` config option.

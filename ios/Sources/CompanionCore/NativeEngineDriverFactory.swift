@@ -63,7 +63,16 @@ public enum NativeEngineDriverFactory {
         case .mcode:
             return AcpProcessRunner(harnessKind: .mcode, engineId: id.rawValue, executable: executable, launcher: launcher)
         case .muse:
-            return AcpProcessRunner(harnessKind: .muse, engineId: id.rawValue, executable: executable, launcher: launcher)
+            // Muse answers under two surfaces:  its own ACP v1 server and
+            // the community adapter.  The plan resolver picks the one this
+            // host can offer the saved model on.
+            return AcpProcessRunner(
+                harnessKind: .muse,
+                engineId: id.rawValue,
+                executable: executable,
+                launcher: launcher,
+                launchPlanResolver: MuseAcpLaunchPlanResolver()
+            )
         case .cursor:
             // Cursor Agent rides the runner's vanilla ACP path: auth is CLI-
             // managed login (`cursor-agent` owns the credential), and model
