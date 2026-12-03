@@ -1441,6 +1441,7 @@ describe("opt-in prompt capture", () => {
     process.env.SENTRY_AI_PROMPT_CAPTURE = "1";
     const { sink, spans } = recordingSink();
     observeRuntimeEvent(base({ type: "turn.started" }), sink);
+    // scan:allow(synthetic placeholder key for sentry redaction test; not a real credential)
     captureTurnPrompt("thread-1", "turn-1", "User asked about sk-live-not-a-real-key-aaaaaaaa");
     observeRuntimeEvent(
       base({ type: "content.delta", streamKind: "assistant_text", delta: "Here is the " }),
@@ -1452,6 +1453,7 @@ describe("opt-in prompt capture", () => {
     );
     observeRuntimeEvent(base({ type: "turn.completed", ok: true }), sink);
     expect(spans[0].attributes["gen_ai.input.messages"]).toMatch(/User asked about/);
+    // scan:allow(synthetic placeholder key for sentry redaction test; not a real credential)
     expect(spans[0].attributes["gen_ai.input.messages"]).not.toContain("sk-live-not-a-real-key-aaaaaaaa");
     expect(spans[0].attributes["gen_ai.output.messages"]).toBe("Here is the answer.");
   });
