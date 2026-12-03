@@ -105,7 +105,18 @@ public struct NativeDesktopFleetSource: Sendable {
         var rooms: [Room] = []
         for record in try await database.loadRooms() {
             guard let data = record.rawJSON.data(using: .utf8),
-                  var room = try? decoder.decode(Room.self, from: data) else { continue }
+                  var room = try? decoder.decode(Room.self, from: data) else {
+                skipped.append(NativeDesktopFleetSkip(
+                    botId: record.id, reason: "the stored record does not decode as a room"
+                ))
+                continue
+            }
+            guard room.id == record.id else {
+                skipped.append(NativeDesktopFleetSkip(
+                    botId: record.id, reason: "the stored record names another room id"
+                ))
+                continue
+            }
             let page = try? await recentTranscript(threadId: record.threadId)
             room.messages = page?.messages
             room.hasMore = page?.hasMore
