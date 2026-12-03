@@ -92,6 +92,12 @@ public enum MacNativeConversationExport {
     public static func conversations(database: DatabaseService) async throws -> MacFileExports.Conversations {
         let storedBots = try await database.loadBots()
         let rooms = try await database.loadNativeRooms()
+            + (try await database.loadRooms()).compactMap { record -> Room? in
+                guard let data = record.rawJSON.data(using: .utf8),
+                      let room = try? JSONDecoder().decode(Room.self, from: data),
+                      room.id == record.id else { return nil }
+                return room
+            }
         let decoder = JSONDecoder()
         var bots: [BotRecord] = []
         var messagesByThread: [String: [MessageRecord]] = [:]
