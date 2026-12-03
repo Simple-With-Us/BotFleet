@@ -102,7 +102,7 @@ struct MuseAcpLaunchPlanTests {
             isExecutable: { path in path == "/opt/muse/muse" || path == "/opt/muse/muse-code-acp" },
             nativeSupport: { executable, _ in
                 probeLog.record(executable)
-                return true
+                return .supported
             }
         )
         let plan = try #require(await resolver.launchPlan(
@@ -118,6 +118,43 @@ struct MuseAcpLaunchPlanTests {
             engineId: "cursor",
             environment: ["PATH": "/opt/muse", "HOME": "/Users/jay"]
         ) == nil)
+    }
+
+    @Test("A probe that ran out of time asks again instead of pinning the adapter")
+    func unknownProbeIsNotACachedAnswer() async throws {
+        let probeLog = ProbeLog()
+        let resolver = MuseAcpLaunchPlanResolver(
+            isExecutable: { path in path == "/opt/muse/muse" || path == "/opt/muse/muse-code-acp" },
+            nativeSupport: { executable, _ in
+                probeLog.record(executable)
+                return .unknown
+            }
+        )
+        // No plan:  the turn runs the matrix row's own executable, and the
+        // next turn probes again.
+        #expect(await resolver.launchPlan(
+            engineId: "muse",
+            environment: ["PATH": "/opt/muse", "HOME": "/Users/jay"]
+        ) == nil)
+        #expect(await resolver.launchPlan(
+            engineId: "muse",
+            environment: ["PATH": "/opt/muse", "HOME": "/Users/jay"]
+        ) == nil)
+        #expect(probeLog.executables.count == 2)
+    }
+
+    @Test("A Muse build without the ACP subcommand keeps the adapter")
+    func unsupportedProbeUsesTheAdapter() async throws {
+        let resolver = MuseAcpLaunchPlanResolver(
+            isExecutable: { path in path == "/opt/muse/muse" || path == "/opt/muse/muse-code-acp" },
+            nativeSupport: { _, _ in .unsupported }
+        )
+        let plan = try #require(await resolver.launchPlan(
+            engineId: "muse",
+            environment: ["PATH": "/opt/muse", "HOME": "/Users/jay"]
+        ))
+        #expect(plan.executable == "/opt/muse/muse-code-acp")
+        #expect(plan.arguments.isEmpty)
     }
 
     @Test("A saved contributor model resolves against the native surface's plain ids")

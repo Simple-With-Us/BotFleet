@@ -75,12 +75,12 @@ public enum MuseAcpLaunchResolver {
 /// probe runs once per app run rather than once per turn.
 public struct MuseAcpLaunchPlanResolver: EngineLaunchPlanResolving {
     private let isExecutable: @Sendable (String) -> Bool
-    private let nativeSupport: @Sendable (String, [String: String]) async -> Bool
+    private let nativeSupport: @Sendable (String, [String: String]) async -> MuseAcpNativeSupport
 
     public init(
         isExecutable: @escaping @Sendable (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
-        nativeSupport: @escaping @Sendable (String, [String: String]) async -> Bool = { executable, environment in
-            await MuseAcpNativeSupport.supported(executable: executable, environment: environment)
+        nativeSupport: @escaping @Sendable (String, [String: String]) async -> MuseAcpNativeSupport = { executable, environment in
+            await MuseAcpNativeSupportProbe.probe(executable: executable, environment: environment)
         }
     ) {
         self.isExecutable = isExecutable
@@ -101,52 +101,81 @@ public struct MuseAcpLaunchPlanResolver: EngineLaunchPlanResolving {
             home: environment["HOME"],
             isExecutable: isExecutable
         )
-        let nativeSupported = await nativeSupport(muse ?? "", environment)
-        return MuseAcpLaunchResolver.resolve(
-            museExecutable: muse,
-            adapterExecutable: adapter,
-            nativeSupported: nativeSupported
-        )?.launch
+        let support = await nativeSupport(muse ?? "", environment)
+        switch support {
+        case .unknown:
+            // The probe did not answer, so this turn runs the matrix row's
+            // own executable and the next turn asks again.  A probe that ran
+            // out of time says nothing about the Muse build.
+            return nil
+        case .supported:
+            return MuseAcpLaunchResolver.resolve(
+                museExecutable: muse,
+                adapterExecutable: adapter,
+                nativeSupported: true
+            )?.launch
+        case .unsupported:
+            return MuseAcpLaunchResolver.resolve(
+                museExecutable: muse,
+                adapterExecutable: adapter,
+                nativeSupported: false
+            )?.launch
+        }
     }
+}
+
+/// What the `muse acp --help` probe found.
+public enum MuseAcpNativeSupport: Equatable, Sendable {
+    /// The installed Muse Code serves ACP itself.
+    case supported
+    /// The installed Muse Code has no ACP subcommand.
+    case unsupported
+    /// The probe did not finish in time, so the answer is not known.
+    case unknown
 }
 
 /// Whether the installed Muse Code serves ACP itself.
 ///
 /// Only macOS can ask:  the probe runs the Muse binary, and iOS has no
 /// process launcher, so the iOS client keeps the adapter.
-public enum MuseAcpNativeSupport {
-    public static func supported(executable: String, environment: [String: String]) async -> Bool {
+public enum MuseAcpNativeSupportProbe {
+    public static func probe(executable: String, environment: [String: String]) async -> MuseAcpNativeSupport {
         #if os(macOS)
         return await MuseAcpNativeSupportCache.shared.answer(executable: executable, environment: environment)
         #else
-        return false
+        return .unsupported
         #endif
     }
 }
 
 #if os(macOS)
 /// The cached answer of the `muse acp --help` probe.
+///
+/// Only a definitive answer is kept.  A probe that ran out of time says
+/// nothing about the Muse build, so it is asked again on the next turn
+/// instead of pinning the host to the adapter for the life of the app.
 actor MuseAcpNativeSupportCache {
     static let shared = MuseAcpNativeSupportCache()
 
-    private var answers: [String: Bool] = [:]
+    private var answers: [String: MuseAcpNativeSupport] = [:]
 
-    func answer(executable: String, environment: [String: String]) async -> Bool {
-        guard !executable.isEmpty else { return false }
+    func answer(executable: String, environment: [String: String]) async -> MuseAcpNativeSupport {
+        guard !executable.isEmpty else { return .unsupported }
         let key = executable + "|" + (environment["HOME"] ?? "")
         if let cached = answers[key] { return cached }
         let outcome = await Self.run(executable: executable, environment: environment)
-        answers[key] = outcome
+        if outcome != .unknown { answers[key] = outcome }
         return outcome
     }
 
     /// `muse acp --help` answers on a build that serves ACP itself.
     ///
-    /// The probe is bounded:  a Muse that hangs on the subcommand is treated
-    /// as a build without native ACP, and the probe is killed rather than
-    /// left running.
-    private static func run(executable: String, environment: [String: String]) async -> Bool {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+    /// The probe is bounded:  a Muse that hangs on the subcommand is killed
+    /// rather than left running, and the answer it gave is "unknown" rather
+    /// than "no", because a slow probe on a loaded machine says nothing
+    /// about the build.
+    private static func run(executable: String, environment: [String: String]) async -> MuseAcpNativeSupport {
+        await withCheckedContinuation { (continuation: CheckedContinuation<MuseAcpNativeSupport, Never>) in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = ["acp", "--help"]
@@ -170,6 +199,7 @@ actor MuseAcpNativeSupportCache {
                 return
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                settlement.markTimedOut()
                 if process.isRunning { process.terminate() }
                 settlement.finish(status: nil)
             }
@@ -180,18 +210,37 @@ actor MuseAcpNativeSupportCache {
 /// Resumes the probe's continuation once, with the probe's answer.
 private final class MuseAcpProbeSettlement: @unchecked Sendable {
     private let lock = NSLock()
-    private var continuation: CheckedContinuation<Bool, Never>?
+    private var continuation: CheckedContinuation<MuseAcpNativeSupport, Never>?
+    private var timedOut = false
 
-    init(continuation: CheckedContinuation<Bool, Never>) {
+    init(continuation: CheckedContinuation<MuseAcpNativeSupport, Never>) {
         self.continuation = continuation
+    }
+
+    /// The probe ran out of time, so the answer is unknown however the
+    /// process ends.
+    func markTimedOut() {
+        lock.lock()
+        timedOut = true
+        lock.unlock()
     }
 
     func finish(status: Int32?) {
         lock.lock()
         let pending = continuation
         continuation = nil
+        let wasTimedOut = timedOut
         lock.unlock()
-        pending?.resume(returning: status == 0)
+        guard let pending else { return }
+        if wasTimedOut {
+            pending.resume(returning: .unknown)
+            return
+        }
+        guard let status else {
+            pending.resume(returning: .unknown)
+            return
+        }
+        pending.resume(returning: status == 0 ? .supported : .unsupported)
     }
 }
 #endif
