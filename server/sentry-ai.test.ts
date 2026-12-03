@@ -1,4 +1,3 @@
-// gb-plumber harmless probe
 import { afterEach, describe, expect, it } from "vitest";
 import {
   annotatePromptBudget,
