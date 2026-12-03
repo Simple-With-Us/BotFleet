@@ -1589,6 +1589,7 @@
     {"path":"server/task-workspace-context.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/team-library.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/team-manifest.ts","category":"runtime","reason":"Import from server/index.ts"},
+    {"path":"server/team-preview.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/telemetry-outbox.ts","category":"runtime","reason":"Import from server/telemetry.ts"},
     {"path":"server/telemetry.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/test-parent-watchdog.ts","category":"runtime","reason":"Import from server/index.ts"},

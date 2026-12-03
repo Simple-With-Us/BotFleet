@@ -141,6 +141,40 @@ struct ChatView: View {
         session.state.visibleTranscript(forThread: displayedThreadId)
     }
 
+    /// Facts for the conversation on screen. Viewing another thread does not
+    /// claim that thread is the one working.
+    private var threadFacts: ThreadChatFacts.Strip {
+        let task: BotTask?
+        let selection: ModelSelection?
+        switch current {
+        case let .bot(bot):
+            task = ThreadChatFacts.task(in: bot.tasks, threadId: displayedThreadId)
+            selection = BotConversationModelSelection.selection(for: bot, inThread: displayedThreadId)
+        case let .room(room):
+            task = ThreadChatFacts.task(in: room.tasks, threadId: displayedThreadId)
+            selection = nil
+        }
+        let engine = selection.flatMap { selection in
+            session.instanceDriverKinds[selection.instanceId].map {
+                ProviderMarkRouting.displayName(for: $0, model: selection.model)
+            }
+        }
+        let streaming = !(session.state.streaming[displayedThreadId] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+        let status = (streaming || !viewingOther)
+            ? ThreadChatFacts.turnLabel(streaming: streaming, busy: !viewingOther && current.busy)
+            : nil
+        let started = ThreadChatFacts.startedDate(of: task)?.formatted(date: .abbreviated, time: .shortened)
+        return ThreadChatFacts.make(
+            status: status,
+            model: selection?.model,
+            engine: engine,
+            task: task,
+            startedText: started
+        )
+    }
+
     /// Unread elsewhere — what the back pill's badge counts, like Messages.
     private var unreadElsewhere: Int {
         let mine = current.unread ? 1 : 0
@@ -261,6 +295,7 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             transcriptColumn
+            ThreadFactsStrip(facts: threadFacts)
             if case let .bot(bot) = current {
                 ContextMeterStrip(bot: bot, threadId: displayedThreadId, viewingOther: viewingOther)
             }
@@ -2293,6 +2328,13 @@ struct MessageRow: View {
         VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 6) {
             content
 
+            if message.at > 0 {
+                Text(message.date.formatted(date: .omitted, time: .shortened))
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+                    .accessibilityHidden(true)
+            }
+
             if let comm = message.comm {
                 if message.automationSource == "delegation" {
                     Label("From @\(comm.withName)", systemImage: "arrow.down.left.bubble")
@@ -3440,7 +3482,7 @@ struct AttachedImageView: View {
         .task {
             guard image == nil, let fetch = ChatAttachments.fetchPath(forDiskPath: path) else { return }
             let data = await session.avatarData(forPath: fetch)
-            image = data.flatMap(UIImage.init(data:))
+            if let data { image = await decodeImage(data) }
         }
     }
 }
@@ -3475,7 +3517,7 @@ struct ScreenShot: View {
             } else {
                 data = nil
             }
-            image = data.flatMap(UIImage.init(data:))
+            if let data { image = await decodeImage(data) }
         }
     }
 }
