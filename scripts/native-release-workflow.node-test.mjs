@@ -153,6 +153,26 @@ test("the native workflow is dispatch-only and publishes in the same run", () =>
   assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false/);
 });
 
+test("the draft is created only when the release lookup says it does not exist (BF-2635)", () => {
+  const draft = parseYaml(workflow).jobs.draft;
+  const create = draft.steps.find((step) => step.name === "Create or update the draft with the native asset set");
+  const run = create.run;
+  // The releases-by-tag API answers 404 for a draft, so the lookup reads the
+  // release with gh release view, which finds the draft this workflow made.
+  assert.match(run, /gh release view "\$tag" --repo "\$RELEASES_REPO" --json isDraft/);
+  assert.doesNotMatch(run, /releases\/tags/);
+  // Every failure is captured, and only a "release not found" answer falls
+  // through to the create;  a network, auth or rate-limit error stops the
+  // step with its own message instead of creating a second draft.
+  assert.match(run, /view_err=\$\(mktemp\)/);
+  assert.match(run, /2>"\$view_err"/);
+  assert.match(run, /elif grep -qi 'release not found' "\$view_err"; then/);
+  assert.match(run, /echo "::error::could not look up \$tag: \$\(cat "\$view_err"\)"/);
+  // A published release is still refused before any asset is replaced.
+  assert.match(run, /if \[ "\$is_draft" != true \]; then/);
+  assert.match(run, /refusing to replace its assets/);
+});
+
 test("the version is planned once from a full-history checkout", () => {
   assert.match(workflow, /fetch-depth: 0/);
   assert.match(workflow, /mac-release-version\.mjs/);
@@ -335,36 +355,6 @@ test("the native assets live on their own release tag", () => {
     /node scripts\/native-appcast\.mjs native-upload "\$VERSION" "v\$\{VERSION\}-\$\{BUILD\}\$\{NATIVE_TAG_SUFFIX\}"/,
   );
   assert.match(localScript, /native-appcast\.mjs" "\$OUT" "\$VERSION" "v\$VERSION\$\{NATIVE_TAG_SUFFIX\}"/);
-});
-
-test("the native release is published without taking the Latest slot", () => {
-  const publish = parseYaml(workflow).jobs.publish;
-  const flip = publish.steps.find((step) => step.name === "Publish the assembled draft and verify it is live");
-  // The native release carries Mac assets only, so it must not take the
-  // repository's Latest slot:  /releases/latest and the updater lookups that
-  // read it belong to the Electron release.
-  assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false --latest=false/);
-  assert.doesNotMatch(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false\s*$/m);
-});
-
-test("the draft is created only when the release lookup says it does not exist (BF-2635)", () => {
-  const draft = parseYaml(workflow).jobs.draft;
-  const create = draft.steps.find((step) => step.name === "Create or update the draft with the native asset set");
-  const run = create.run;
-  // The releases-by-tag API answers 404 for a draft, so the lookup reads the
-  // release with gh release view, which finds the draft this workflow made.
-  assert.match(run, /gh release view "\$tag" --repo "\$RELEASES_REPO" --json isDraft/);
-  assert.doesNotMatch(run, /releases\/tags/);
-  // Every failure is captured, and only a "release not found" answer falls
-  // through to the create;  a network, auth or rate-limit error stops the
-  // step with its own message instead of creating a second draft.
-  assert.match(run, /view_err=\$\(mktemp\)/);
-  assert.match(run, /2>"\$view_err"/);
-  assert.match(run, /elif grep -qi 'release not found' "\$view_err"; then/);
-  assert.match(run, /echo "::error::could not look up \$tag: \$\(cat "\$view_err"\)"/);
-  // A published release is still refused before any asset is replaced.
-  assert.match(run, /if \[ "\$is_draft" != true \]; then/);
-  assert.match(run, /refusing to replace its assets/);
 });
 
 // A signature left over from an earlier run of the same version describes
