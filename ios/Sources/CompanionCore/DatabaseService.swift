@@ -481,6 +481,13 @@ public actor DatabaseService {
             raw_json TEXT NOT NULL
         );
 
+        CREATE TRIGGER IF NOT EXISTS room_thread_stays_unowned
+        BEFORE UPDATE OF bot_id ON threads
+        WHEN NEW.bot_id IS NOT NULL AND EXISTS (SELECT 1 FROM rooms WHERE thread_id = OLD.id)
+        BEGIN
+            SELECT RAISE(ABORT, 'Room threads cannot be assigned to a bot');
+        END;
+
         CREATE TABLE IF NOT EXISTS routines (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
