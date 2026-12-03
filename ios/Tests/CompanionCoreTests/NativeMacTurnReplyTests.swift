@@ -66,9 +66,9 @@ struct NativeMacTurnReplyTests {
     @Test("A Finder PATH still finds a program in the grok install directory")
     func finderPathFindsGrokBin() throws {
         let home = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: [REDACTED]) // pragma: allowlist secret
-        let bin = home.appendingPathComponent(".grok/bin", isDirectory: [REDACTED]) // pragma: allowlist secret
-        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: [REDACTED]) // pragma: allowlist secret
+            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: true) // pragma: allowlist secret
+        let bin = home.appendingPathComponent(".grok/bin", isDirectory: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true) // pragma: allowlist secret
         defer { try? FileManager.default.removeItem(at: home) }
         let program = bin.appendingPathComponent("grok")
         try Data("#!/bin/sh\n".utf8).write(to: program)
@@ -86,9 +86,9 @@ struct NativeMacTurnReplyTests {
     @Test("A Finder PATH still finds a program in the opencode install directory")
     func finderPathFindsOpencodeBin() throws {
         let home = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: [REDACTED]) // pragma: allowlist secret
-        let bin = home.appendingPathComponent(".opencode/bin", isDirectory: [REDACTED]) // pragma: allowlist secret
-        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: [REDACTED]) // pragma: allowlist secret
+            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: true) // pragma: allowlist secret
+        let bin = home.appendingPathComponent(".opencode/bin", isDirectory: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true) // pragma: allowlist secret
         defer { try? FileManager.default.removeItem(at: home) }
         let program = bin.appendingPathComponent("opencode")
         try Data("#!/bin/sh\n".utf8).write(to: program)
@@ -106,15 +106,15 @@ struct NativeMacTurnReplyTests {
     @Test("nvm version bin directories are newest node first")
     func nvmBinsNewestFirst() throws {
         let home = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: [REDACTED]) // pragma: allowlist secret
-        let nvmBase = home.appendingPathComponent(".nvm/versions/node", isDirectory: [REDACTED]) // pragma: allowlist secret
+            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: true) // pragma: allowlist secret
+        let nvmBase = home.appendingPathComponent(".nvm/versions/node", isDirectory: true) // pragma: allowlist secret
         try FileManager.default.createDirectory(
-            at: nvmBase.appendingPathComponent("v9.0.0/bin", isDirectory: [REDACTED]), // pragma: allowlist secret
-            withIntermediateDirectories: [REDACTED] // pragma: allowlist secret
+            at: nvmBase.appendingPathComponent("v9.0.0/bin", isDirectory: true), // pragma: allowlist secret
+            withIntermediateDirectories: true // pragma: allowlist secret
         )
         try FileManager.default.createDirectory(
-            at: nvmBase.appendingPathComponent("v24.2.0/bin", isDirectory: [REDACTED]), // pragma: allowlist secret
-            withIntermediateDirectories: [REDACTED] // pragma: allowlist secret
+            at: nvmBase.appendingPathComponent("v24.2.0/bin", isDirectory: true), // pragma: allowlist secret
+            withIntermediateDirectories: true // pragma: allowlist secret
         )
         defer { try? FileManager.default.removeItem(at: home) }
         let path = MacCliSearchPath.augmented(path: "/usr/bin", home: home.path)
@@ -130,11 +130,11 @@ struct NativeMacTurnReplyTests {
     @Test("The canonical mcode directory wins over a matching symlink in local bin")
     func canonicalMcodeBeatsLocalSymlinkFarm() throws {
         let home = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: [REDACTED]) // pragma: allowlist secret
-        let farm = home.appendingPathComponent(".local/bin", isDirectory: [REDACTED]) // pragma: allowlist secret
-        let canonical = home.appendingPathComponent(".minimax-code/bin", isDirectory: [REDACTED]) // pragma: allowlist secret
-        try FileManager.default.createDirectory(at: farm, withIntermediateDirectories: [REDACTED]) // pragma: allowlist secret
-        try FileManager.default.createDirectory(at: canonical, withIntermediateDirectories: [REDACTED]) // pragma: allowlist secret
+            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: true) // pragma: allowlist secret
+        let farm = home.appendingPathComponent(".local/bin", isDirectory: true) // pragma: allowlist secret
+        let canonical = home.appendingPathComponent(".minimax-code/bin", isDirectory: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(at: farm, withIntermediateDirectories: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(at: canonical, withIntermediateDirectories: true) // pragma: allowlist secret
         defer { try? FileManager.default.removeItem(at: home) }
         let farmBinary = farm.appendingPathComponent("mcode")
         let realBinary = canonical.appendingPathComponent("mcode")
