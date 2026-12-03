@@ -132,6 +132,21 @@ public enum MuseAcpNativeSupport: Equatable, Sendable {
     case unsupported
     /// The probe did not finish in time, so the answer is not known.
     case unknown
+
+    /// The answer the probe's exit code carries.
+    ///
+    /// Zero is the build serving ACP itself, and a non-zero code that is
+    /// not an execution failure is a build without the subcommand.  A
+    /// process that could not be executed at all (126, 127) says nothing
+    /// about the build, so it is "unknown" and asked again rather than a
+    /// "no" that would hold for the life of the app.
+    public static func support(forExitStatus status: Int32) -> MuseAcpNativeSupport {
+        switch status {
+        case 0: return .supported
+        case 126, 127: return .unknown
+        default: return .unsupported
+        }
+    }
 }
 
 /// Whether the installed Muse Code serves ACP itself.
@@ -174,12 +189,22 @@ actor MuseAcpNativeSupportCache {
     /// rather than left running, and the answer it gave is "unknown" rather
     /// than "no", because a slow probe on a loaded machine says nothing
     /// about the build.
+    ///
+    /// The probe runs with the same path the engine launch resolves the Muse
+    /// binary with:  an app opened from the Finder inherits a short `PATH`,
+    /// and the Muse launcher needs what it needs to run.  A probe that could
+    /// not execute at all says nothing about the build either, so it is
+    /// "unknown" and asked again, never "no".
     private static func run(executable: String, environment: [String: String]) async -> MuseAcpNativeSupport {
         await withCheckedContinuation { (continuation: CheckedContinuation<MuseAcpNativeSupport, Never>) in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = ["acp", "--help"]
             var childEnvironment = environment
+            childEnvironment["PATH"] = MacCliSearchPath.augmented(
+                path: environment["PATH"],
+                home: environment["HOME"]
+            )
             childEnvironment["MUSE_EXPERIMENTAL_ACP"] = "on"
             process.environment = childEnvironment
             process.standardInput = FileHandle.nullDevice
@@ -240,7 +265,7 @@ private final class MuseAcpProbeSettlement: @unchecked Sendable {
             pending.resume(returning: .unknown)
             return
         }
-        pending.resume(returning: status == 0 ? .supported : .unsupported)
+        pending.resume(returning: MuseAcpNativeSupport.support(forExitStatus: status))
     }
 }
 #endif

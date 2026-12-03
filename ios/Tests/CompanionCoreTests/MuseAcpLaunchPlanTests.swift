@@ -247,3 +247,25 @@ private final class ProbeLog: @unchecked Sendable {
         return seen
     }
 }
+
+@Suite("The Muse ACP probe's answers")
+struct MuseAcpProbeAnswerTests {
+    @Test("An exit code that cannot execute the binary is unknown, not a no")
+    func executionFailureIsUnknown() {
+        #expect(MuseAcpNativeSupport.support(forExitStatus: 0) == .supported)
+        #expect(MuseAcpNativeSupport.support(forExitStatus: 1) == .unsupported)
+        #expect(MuseAcpNativeSupport.support(forExitStatus: 2) == .unsupported)
+        #expect(MuseAcpNativeSupport.support(forExitStatus: 126) == .unknown)
+        #expect(MuseAcpNativeSupport.support(forExitStatus: 127) == .unknown)
+    }
+
+    @Test("The probe runs with the user's own directories on the path")
+    func probePathIsAugmented() {
+        // An app opened from the Finder inherits a short path, and the Muse
+        // launcher needs what it needs to run.
+        let augmented = MacCliSearchPath.augmented(path: "/usr/bin:/bin", home: "/Users/jay")
+        #expect(augmented.hasPrefix("/usr/bin:/bin"))
+        #expect(augmented.contains("/Users/jay/.local/bin"))
+        #expect(augmented.contains("/opt/homebrew/bin"))
+    }
+}

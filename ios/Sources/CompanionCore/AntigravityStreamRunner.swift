@@ -127,7 +127,12 @@ public actor AntigravityStreamRunner: EngineDriver {
             input: input,
             isAutoApproved: isAutoApproved
         )
-        let session = try await launcher.launch(spec: spec, threadId: input.threadId, engineId: engineId)
+        let session = try await launcher.launch(
+            spec: spec,
+            threadId: input.threadId,
+            engineId: engineId,
+            botId: input.botId
+        )
         guard activeSessions[input.threadId] == nil else {
             await session.cancel()
             throw EngineDriverError.turnAlreadyActive(threadId: input.threadId)

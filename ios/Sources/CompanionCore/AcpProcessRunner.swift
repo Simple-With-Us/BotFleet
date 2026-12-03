@@ -218,6 +218,10 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     private var resolvedLaunchPlan: EngineLaunchPlan?
     private var quietEvidenceByThread: [String: NativeEngineQuietEvidence] = [:]
     private var activeSessions: [String: EngineProcessSession] = [:]
+    /// Threads whose turn is launching.  A turn claims its thread before its
+    /// first suspension point, so two turns for one thread cannot both pass
+    /// the "already active" guard.
+    private var reservedThreads: Set<String> = []
     private var activeSessionIds: [String: String] = [:]
     /// Identifies the turn that owns each registered session, so a turn that is winding down cannot
     /// clear a newer turn's session for the same thread.
@@ -282,11 +286,16 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     }
 
     public func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
-        guard activeSessions[input.threadId] == nil else {
+        guard activeSessions[input.threadId] == nil, !reservedThreads.contains(input.threadId) else {
             throw EngineDriverError.turnAlreadyActive(threadId: input.threadId)
         }
 
         let acpServers = try input.toolPreparation?.acpServers(forBot: input.botId) ?? []
+        // The thread is claimed before the first suspension point, so two
+        // turns for one thread cannot both pass the guard and launch two
+        // engines:  the second one would overwrite the first turn's session
+        // and orphan its process.
+        reservedThreads.insert(input.threadId)
         let launchPlan = await resolveLaunchPlan(input: input)
         let spec = Self.buildSpawnSpec(
             harnessKind: harnessKind,
@@ -294,15 +303,22 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
             launchPlan: launchPlan,
             input: input
         )
-        let session = try await launcher.launch(
-            spec: spec,
-            threadId: input.threadId,
-            engineId: engineId,
-            botId: input.botId
-        )
+        let session: EngineProcessSession
+        do {
+            session = try await launcher.launch(
+                spec: spec,
+                threadId: input.threadId,
+                engineId: engineId,
+                botId: input.botId
+            )
+        } catch {
+            reservedThreads.remove(input.threadId)
+            throw error
+        }
         let sessionToken = UUID()
         activeSessions[input.threadId] = session
         activeSessionTokens[input.threadId] = sessionToken
+        reservedThreads.remove(input.threadId)
         let quietEvidence = NativeEngineQuietEvidence()
         quietEvidenceByThread[input.threadId] = quietEvidence
         let quietClock = self.quietClock
@@ -499,24 +515,21 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
 
                 // 3b. The posture the launch plan needs.
                 //
-                // The plan names the session config options the surface must be
-                // put into before the prompt is sent.  One the session does
-                // not advertise is skipped, because that surface has no such
-                // control;  one it advertises under other values is refused,
-                // because running under a posture the app did not ask for is
-                // not the posture it named.
+                // The posture is mandatory:  a surface that will not take it
+                // must not run the turn under its own default, because that
+                // default can be "allow all".  The round-trip answer is the
+                // check, so an advertisement that cannot be read cannot
+                // refuse the turn either:  the surface's own answer decides.
                 if let launchPlan {
                     for (configId, requestedValue) in launchPlan.sessionConfigOptions.sorted(by: { $0.key < $1.key }) {
-                        guard let advertised = Self.advertisedConfigValues(configId: configId, sessionReply: sessionReply) else {
-                            continue
-                        }
-                        guard advertised.contains(requestedValue) else {
+                        if let advertised = Self.advertisedConfigValues(configId: configId, sessionReply: sessionReply),
+                           !advertised.contains(requestedValue) {
                             throw EngineDriverError.protocolError(
                                 code: "config_mismatch",
                                 message: "\(kind.rawValue) cannot be put on the '\(configId)' value this launch needs"
                             )
                         }
-                        try await coordinator.applyConfigOption(
+                        try await coordinator.applyRequiredConfigOption(
                             sessionId: sessionId,
                             configId: configId,
                             requestedValue: requestedValue
@@ -733,12 +746,18 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     }
 
     /// The values a session advertises for one config option, or nil when
-    /// the session advertises no such option.
+    /// the session advertises no such option or its values cannot be read.
+    ///
+    /// A malformed advertisement is "not advertised" and not "advertised
+    /// under other values":  the two are different answers, and a caller
+    /// that treats a malformed advertisement as a mismatch turns a surface
+    /// that cannot describe itself into a refused turn.
     public static func advertisedConfigValues(configId: String, sessionReply: [String: Any]) -> [String]? {
         let configOptions = sessionReply["configOptions"] as? [[String: Any]] ?? []
         guard let option = configOptions.first(where: { ($0["id"] as? String) == configId }) else { return nil }
         let options = option["options"] as? [[String: Any]] ?? []
-        return options.compactMap { $0["value"] as? String }
+        let values = options.compactMap { $0["value"] as? String }
+        return values.isEmpty ? nil : values
     }
 
     /// Resolves a Muse picker id against the adapter's advertised `model` config option.
@@ -944,6 +963,44 @@ private actor AcpRpcSessionCoordinator {
         } else {
             continuation.yield(.configUpdated(key: configId, value: requestedValue))
         }
+    }
+
+    /// Applies a config option the turn cannot run without.
+    ///
+    /// The round-trip answer is the only evidence that the switch took, so
+    /// a reply that carries no `configOptions` array at all is not evidence
+    /// and the turn is refused.  A surface that ignored the switch, or that
+    /// answered with another value, is refused the same way:  the option
+    /// named a posture, and a turn must not run under another one.
+    func applyRequiredConfigOption(sessionId: String, configId: String, requestedValue: String) async throws {
+        let reply = try await sendRequest(
+            method: "session/set_config_option",
+            params: [
+                "sessionId": sessionId,
+                "configId": configId,
+                "value": requestedValue
+            ]
+        )
+        guard let options = reply["configOptions"] as? [[String: Any]] else {
+            throw EngineDriverError.protocolError(
+                code: "config_mismatch",
+                message: "\(harnessKind.rawValue) did not confirm config '\(configId)' = '\(requestedValue)'"
+            )
+        }
+        guard let matching = options.first(where: { ($0["id"] as? String) == configId }),
+              let reported = matching["currentValue"] as? String else {
+            throw EngineDriverError.protocolError(
+                code: "config_mismatch",
+                message: "\(harnessKind.rawValue) did not acknowledge config '\(configId)' = '\(requestedValue)'"
+            )
+        }
+        guard reported == requestedValue else {
+            throw EngineDriverError.protocolError(
+                code: "config_mismatch",
+                message: "\(harnessKind.rawValue) did not apply config '\(configId)' = '\(requestedValue)' (still '\(reported)')"
+            )
+        }
+        continuation.yield(.configUpdated(key: configId, value: reported))
     }
 
     func completeWithPromptResult(_ result: [String: Any]) {
