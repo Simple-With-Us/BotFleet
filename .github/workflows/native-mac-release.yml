@@ -733,7 +733,10 @@ jobs:
             echo "::error::$tag carries $assets native assets; refusing to publish an incomplete set"
             exit 1
           fi
-          gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false
+          # The native release carries Mac assets only, so it must not take
+          # the repository's Latest slot:  /releases/latest and the updater
+          # lookups that read it belong to the Electron release.
+          gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest=false
           is_draft=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft)
           if [ "$is_draft" != false ]; then
             echo "::error::$tag is still a draft after the publish call"

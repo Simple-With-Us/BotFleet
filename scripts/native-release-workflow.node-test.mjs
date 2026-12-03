@@ -337,6 +337,16 @@ test("the native assets live on their own release tag", () => {
   assert.match(localScript, /native-appcast\.mjs" "\$OUT" "\$VERSION" "v\$VERSION\$\{NATIVE_TAG_SUFFIX\}"/);
 });
 
+test("the native release is published without taking the Latest slot", () => {
+  const publish = parseYaml(workflow).jobs.publish;
+  const flip = publish.steps.find((step) => step.name === "Publish the assembled draft and verify it is live");
+  // The native release carries Mac assets only, so it must not take the
+  // repository's Latest slot:  /releases/latest and the updater lookups that
+  // read it belong to the Electron release.
+  assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false --latest=false/);
+  assert.doesNotMatch(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false\s*$/m);
+});
+
 test("the draft is created only when the release lookup says it does not exist (BF-2635)", () => {
   const draft = parseYaml(workflow).jobs.draft;
   const create = draft.steps.find((step) => step.name === "Create or update the draft with the native asset set");
