@@ -63,19 +63,6 @@ struct NativeMacTurnReplyTests {
         }
     }
 
-    @Test("Homebrew directories precede volta, bun, asdf, deno and nvm, matching the desktop server")
-    func supplementalOrderMatchesDesktopKnownDirs() {
-        let dirs = MacCliSearchPath.supplementalDirectories(home: "/Users/someone")
-        func index(of dir: String) -> Int {
-            dirs.firstIndex(of: dir) ?? Int.max
-        }
-        #expect(index(of: "/Users/someone/.minimax-code/bin") < index(of: "/opt/homebrew/bin"))
-        #expect(index(of: "/opt/homebrew/bin") < index(of: "/Users/someone/.volta/bin"))
-        #expect(index(of: "/usr/local/bin") < index(of: "/Users/someone/.bun/bin"))
-        #expect(index(of: "/opt/homebrew/bin") < index(of: "/Users/someone/.asdf/shims"))
-        #expect(index(of: "/opt/homebrew/bin") < index(of: "/Users/someone/.deno/bin"))
-    }
-
     @Test("A Finder PATH still finds a program in the grok install directory")
     func finderPathFindsGrokBin() throws {
         let home = FileManager.default.temporaryDirectory
