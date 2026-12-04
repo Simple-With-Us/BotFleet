@@ -13,16 +13,9 @@ public enum MacCliSearchPath {
     /// entries stay first, so an explicit location still wins.  Order matches
     /// `knownDirs()` in `server/env-path.ts`, plus nvm version bins.
     public static func supplementalDirectories(home: String?) -> [String] {
-        var directories = [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin",
-        ]
+        var directories: [String] = []
         if let home = normalizedHome(home) {
-            var userDirs: [String] = [
+            directories.append(contentsOf: [
                 "\(home)/.minimax-code/bin",
                 "\(home)/.kimi-code/bin",
                 "\(home)/.local/bin",
@@ -32,6 +25,18 @@ public enum MacCliSearchPath {
                 "\(home)/.claude/local",
                 "\(home)/apps/clutch-runtime",
                 "\(home)/apps/dsh-runtime",
+            ])
+        }
+        directories.append(contentsOf: [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ])
+        if let home = normalizedHome(home) {
+            var userDirs: [String] = [
                 "\(home)/.volta/bin",
                 "\(home)/.bun/bin",
                 "\(home)/.asdf/shims",
@@ -39,7 +44,7 @@ public enum MacCliSearchPath {
                 "\(home)/bin",
             ]
             userDirs.append(contentsOf: nvmBinDirectories(home: home))
-            directories.insert(contentsOf: userDirs, at: 0)
+            directories.append(contentsOf: userDirs)
         }
         return directories
     }
