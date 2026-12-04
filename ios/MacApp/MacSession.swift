@@ -94,6 +94,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
     @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
+    private var historicalImageCache: [String: Data] = [:]
     @Published public var isSending: Bool = false
     @Published public private(set) var isCreatingBot = false
     @Published private var isDeletingBot = false
@@ -630,9 +631,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard card.isPending, let requestId = card.requestId, !requestId.isEmpty,
               let composer = composerTarget, composer.threadId == threadId,
               transcriptHarness(for: composer) != nil, !isViewingOtherThread else { return nil }
-        let activeLeafId = activeBot?.activeLeafId
-        if let activeLeafId, state.messages[threadId]?.contains(where: { $0.id == activeLeafId }) != true {
-            return nil
+        // The bot's active leaf only fences the bot's own conversation.  A
+        // displayed thread that does not contain it (a room, another thread)
+        // is checked against its own transcript instead of being blocked.
+        let activeLeafId = activeBot?.activeLeafId.flatMap { leafId in
+            state.messages[threadId]?.contains(where: { $0.id == leafId }) == true ? leafId : nil
         }
         guard state.visibleTranscript(forThread: threadId, activeLeafId: activeLeafId).contains(where: {
             $0.id == messageId && $0.kind == .options && $0.card == card
@@ -684,6 +687,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             state.apply(.messagePatch(threadId: threadId, message: settled))
             transcriptCardReplies.removeValue(forKey: address)
         }
+        if transcriptCardReplies[address] == .sent {
+            // The settled card may still arrive on the stream, which clears
+            // this entry.  If it never does, do not strand the choices in
+            // .sent: after a bounded wait the reply becomes retryable.
+            let generation = target.composer.generation
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard let self, self.connectionGeneration == generation,
+                      self.transcriptCardReplies[address] == .sent else { return }
+                self.transcriptCardReplies[address] = .failed
+            }
+        }
         return true
     }
 
@@ -693,8 +708,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
               state.messages[target.threadId]?.contains(where: {
                   $0.id == messageID && $0.kind == .screen && $0.hasImage == true
               }) == true, !Task.isCancelled else { return nil }
+        let cacheKey = "\(target.threadId)/\(messageID)"
+        if let cached = historicalImageCache[cacheKey] { return cached }
         let data = try await client.image(threadId: target.threadId, messageId: messageID, usesCache: false)
-        return composerTarget == target && !Task.isCancelled ? data : nil
+        guard composerTarget == target && !Task.isCancelled, let data else { return nil }
+        historicalImageCache[cacheKey] = data
+        return data
     }
 
     private func transcriptHarness(for target: ComposerTarget) -> CompanionClient? {
@@ -1807,6 +1826,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         loadingOlderTranscripts.removeAll()
         olderTranscriptErrors.removeAll()
         transcriptCardReplies.removeAll()
+        historicalImageCache.removeAll()
         isSending = false
         isCreatingThread = false
         isCreatingBot = false
