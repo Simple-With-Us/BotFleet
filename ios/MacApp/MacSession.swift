@@ -211,6 +211,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Published model windows, keyed by instance and model.  Empty until a
     /// conversation asks for them.
     @Published public private(set) var modelWindows: [String: Int] = [:]
+    /// instanceId to driver kind, from the same instance list as `modelWindows`.
+    /// Empty until that list arrives, and never guessed from the instance id.
+    @Published public private(set) var instanceDriverKinds: [String: String] = [:]
     /// Bumped whenever something asks the composer to take the keyboard.
     @Published public var composerFocusToken: Int = 0
 
@@ -1253,6 +1256,55 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         #endif
     }
 
+    /// Capture the destination before any preview. Switching a host or
+    /// replacing the connection cannot retarget an open import or its undo.
+    struct TeamImportTarget: Identifiable {
+        let id: UUID
+        let route: MacWindowRoute
+        let client: CompanionClient
+        let connectionGeneration: UUID
+    }
+
+    @Published var teamImportTarget: TeamImportTarget?
+
+    /// Whether the window shows a harness the team routes live on.  The
+    /// preview route is a harness route, so the harness-free native engine
+    /// has no team import route to call and this row stays off there.
+    var canUseTeamRoutes: Bool {
+        client != nil && !isNativeConnection && status.isConnected
+    }
+
+    var canImportBots: Bool { canUseTeamRoutes && teamImportTarget == nil && !isPresentingNewRoom }
+
+    func presentTeamImport() {
+        guard canImportBots, let client else { return }
+        teamImportTarget = TeamImportTarget(
+            id: UUID(), route: shownHost, client: client, connectionGeneration: connectionGeneration
+        )
+    }
+
+    func canUseTeamImportTarget(_ target: TeamImportTarget) -> Bool {
+        teamImportTarget?.id == target.id && canUseTeamRoutes
+            && connectionGeneration == target.connectionGeneration && shownHost == target.route
+    }
+
+    // An explicit Undo can resume after reconnecting to the original host.
+    // It still gets a generation fence so it cannot continue after a switch.
+    func teamImportUndoTarget(for original: TeamImportTarget) -> TeamImportTarget? {
+        guard teamImportTarget?.id == original.id, canUseTeamRoutes, shownHost == original.route,
+              let client, let originalURL = original.client.connection.baseURL,
+              client.connection.baseURL == originalURL else { return nil }
+        return TeamImportTarget(
+            id: original.id, route: shownHost, client: client, connectionGeneration: connectionGeneration
+        )
+    }
+
+    func applyTeamImportUndo(_ step: MacTeamImport.UndoStep, bot: Bot?, on target: TeamImportTarget) {
+        guard canUseTeamImportTarget(target) else { return }
+        if let bot { state.apply(.bot(bot)) }
+        if case .deleteRoom(let id) = step { state.apply(.roomDeleted(groupId: id)) }
+    }
+
     /// True while the sheet that makes a room is open.  File › New Room…
     /// opens it, and the window owns the sheet.
     @Published public var isPresentingNewRoom = false
@@ -1260,7 +1312,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Whether File › New Room… can open its sheet now: a harness answers,
     /// which is where a room is made.  The native engine, which answers This
     /// Mac when the harness is uninstalled, makes bots only.
-    public var canCreateRoom: Bool { nativeChat == nil && client != nil && status.isConnected }
+    public var canCreateRoom: Bool {
+        (nativeChat != nil || client != nil) && status.isConnected
+    }
 
     /// Makes a room on the connected harness and shows it, the way the phone
     /// does.  The harness does not broadcast a room it just made, so the new
@@ -1274,14 +1328,27 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         bulletin: String? = nil,
         defaultResponder: GroupResponder? = nil
     ) async throws -> Room {
-        guard let client else { throw MacNewRoomForm.Error.noHarness }
-        let room = try await client.createRoom(
-            name: name,
-            memberIds: memberIds,
-            cwd: cwd,
-            bulletin: bulletin,
-            defaultResponder: defaultResponder
-        )
+        let room: Room
+        if let nativeChat {
+            // The native engine holds the room itself, so File > New Room...
+            // works on a Mac with no harness installed.
+            room = try await nativeChat.createRoom(
+                name: name,
+                memberIds: memberIds,
+                bulletin: bulletin,
+                defaultResponder: defaultResponder
+            )
+        } else if let client {
+            room = try await client.createRoom(
+                name: name,
+                memberIds: memberIds,
+                cwd: cwd,
+                bulletin: bulletin,
+                defaultResponder: defaultResponder
+            )
+        } else {
+            throw MacNewRoomForm.Error.noHarness
+        }
         state.apply(.room(room))
         // A room shows its own conversation, not one a bot was showing.
         selectedThreadId = nil
@@ -1938,8 +2005,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// window as they come.  Returns once the turn has started; the reply
     /// keeps streaming after that, like a harness reply does.
     private func sendNative(_ text: String, chat: NativeDesktopChat, target: ComposerTarget) async -> Bool {
-        guard composerTarget == target, canSubmitMessage, !Task.isCancelled,
-              case .bot(let botId) = target.destination else { return false }
+        guard composerTarget == target, canSubmitMessage, !Task.isCancelled else { return false }
+        let botId: String
+        switch target.destination {
+        case .bot(let id):
+            botId = id
+        case .room(let roomId):
+            // A room's turn runs on one of its members, the one the room
+            // names, and in the room's own conversation.
+            guard let room = state.rooms.first(where: { $0.id == roomId }),
+                  let responder = room.defaultResponder.botId,
+                  room.memberIds.contains(responder) else { return false }
+            botId = responder
+        }
         let threadId = target.threadId
         let generation = target.generation
         isSending = true
@@ -1949,9 +2027,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
         let frames: AsyncStream<Frame>
         do {
-            frames = try await chat.send(botId: botId, threadId: threadId, text: text)
+            let roomId: String? = {
+                if case .room(let id) = target.destination { return id }
+                return nil
+            }()
+            frames = try await chat.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            // A refused send stores a plain line in the conversation.  Show
+            // it here; the status line repeats the same sentence.
+            let stored = await chat.settledFrames(threadId: threadId)
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            for settled in stored { state.apply(settled) }
+            status = .failed(NativeTurnFailureCopy.statusLine(for: error))
             fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
         }
@@ -2919,7 +3007,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard let client else { return }
         guard let list = try? await client.instanceList() else { return }
         var next: [String: Int] = [:]
+        var kinds: [String: String] = [:]
         for instance in list.instances {
+            if !instance.driverKind.isEmpty {
+                kinds[instance.instanceId] = instance.driverKind
+            }
             for option in instance.models.options {
                 if let window = option.contextWindow, window > 0 {
                     next["\(instance.instanceId)\u{1e}\(option.id)"] = window
@@ -2927,6 +3019,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             }
         }
         modelWindows = next
+        instanceDriverKinds = kinds
     }
 
     /// Nil means compact started.  A string is the reason it did not.
