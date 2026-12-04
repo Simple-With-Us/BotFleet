@@ -28,7 +28,7 @@ struct MacTranscriptCardView: View {
             } else if let target = session.transcriptCardTarget(threadId: threadId, messageId: messageId, card: card) {
                 pendingActions(for: target)
             } else if !card.options.isEmpty {
-                Text(verbatim: card.options.joined(separator: " · "))
+                Text(verbatim: card.options.map { card.displayChoice(for: $0) }.joined(separator: " · "))
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
