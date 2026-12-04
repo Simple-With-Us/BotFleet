@@ -1172,11 +1172,11 @@ public struct CompanionClient: Sendable {
 
     // MARK: - Doing
 
-    /// Make a new bot. The harness picks its name, colour and greeting — the
-    /// phone deliberately does not, so a bot created here is indistinguishable
-    /// from one created on the desktop.
-    public func createBot() async throws -> Bot {
-        try await send(try makeRequest("POST", "/api/bots"), as: CreatedBot.self).bot
+    /// A blank or omitted name lets the harness choose the bot's default name.
+    public func createBot(name: String? = nil) async throws -> Bot {
+        let name = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let body = name.isEmpty ? nil : ["name": name]
+        return try await send(try makeRequest("POST", "/api/bots", body: body), as: CreatedBot.self).bot
     }
 
     /// The paired-device profile contract is deliberately narrower than the

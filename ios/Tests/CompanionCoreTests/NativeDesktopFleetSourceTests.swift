@@ -104,6 +104,67 @@ struct NativeDesktopFleetSourceTests {
         #expect(short.hasMore == true)
     }
 
+    @Test("Older native pages keep tied messages, typed metadata and thread scope")
+    func olderTranscriptPagesUseExactCursorOrder() async throws {
+        let database = try await makeStore()
+        let threadId = "thread-a"
+        let pageSize = NativeDesktopFleetSource.pageSize
+        let total = pageSize * 2 + 1
+        let ids = (0..<total).map { String(format: "m%04d", $0) }
+        let activityIndex = pageSize - 1
+        for index in ids.indices.reversed() {
+            let time = 1_700_000_000 + Double(index / 5)
+            let id = ids[index]
+            if index == activityIndex {
+                let raw = #"{"id":"\#(id)","at":\#(Int64(time * 1000)),"role":"bot","kind":"activity","parentId":"\#(ids[index - 1])","tool":{"name":"read_file","detail":"Read fixture.txt"}}"#
+                try await database.insertMessage(MessageRecord(
+                    id: id, threadId: threadId, role: "bot", kind: "activity", content: raw, createdAt: time
+                ))
+            } else {
+                try await database.insertMessage(
+                    record(id, role: "user", content: "message \(index)", at: time)
+                )
+            }
+        }
+        try await database.upsertThread(ThreadRecord(id: "another-thread", title: "Another Conversation"))
+        try await database.insertMessage(MessageRecord(
+            id: "foreign-cursor", threadId: "another-thread", role: "user",
+            content: "A later row in another conversation", createdAt: 1_700_001_000
+        ))
+
+        let source = NativeDesktopFleetSource(database: database)
+        let recent = try await source.recentTranscript(threadId: threadId)
+        #expect(recent.messages.map(\.id) == Array(ids.suffix(pageSize)))
+        #expect(recent.hasMore)
+
+        let cursor = try #require(recent.messages.first?.id)
+        let older = try await source.olderTranscript(threadId: threadId, before: cursor)
+        #expect(older.messages.map(\.id) == Array(ids[1...pageSize]))
+        #expect(older.hasMore == true)
+        // The page boundary falls within one timestamp, but across two IDs.
+        #expect(older.messages.last?.at == recent.messages.first?.at)
+        let activity = try #require(older.messages.first { $0.id == ids[activityIndex] })
+        #expect(activity.kind == .activity)
+        #expect(activity.text == "Read fixture.txt")
+        #expect(activity.parentId == ids[activityIndex - 1])
+        #expect(activity.tool?.name == "read_file")
+
+        let olderCursor = try #require(older.messages.first?.id)
+        let oldest = try await source.olderTranscript(threadId: threadId, before: olderCursor)
+        #expect(oldest.messages.map(\.id) == [ids[0]])
+        #expect(oldest.hasMore == false)
+
+        let exact = try await database.loadOlderMessages(forThread: threadId, before: ids[pageSize], limit: pageSize)
+        #expect(exact.messages.map(\.id) == Array(ids.prefix(pageSize)))
+        #expect(!exact.hasMore)
+
+        for invalidCursor in ["missing", "foreign-cursor", cursor + "\0suffix", ids[0]] {
+            let empty = try await source.olderTranscript(threadId: threadId, before: invalidCursor)
+            #expect(empty.messages.isEmpty)
+            #expect(empty.hasMore == false)
+        }
+    }
+
     @Test("A record that does not decode as a bot is named, not shown")
     func undecodableBotSkipped() async throws {
         let database = try await makeStore()
@@ -169,6 +230,73 @@ struct NativeDesktopFleetSourceTests {
     func emptyKindReadsAsText() {
         let blank = MessageRecord(id: "k", threadId: "thread-a", role: "assistant", kind: " ", content: "x", createdAt: 1, model: nil)
         #expect(NativeDesktopFleetSource.message(from: blank)?.kind == .text)
+    }
+
+    @Test("Old imported activity reads as a typed row without rewriting the store")
+    func oldImportedActivityHydrates() async throws {
+        let database = try await makeStore()
+        let content = #"{"id":"event","at":1700000000125,"role":"bot","kind":"activity","parentId":"question","tool":{"name":"read_file","ok":true,"spoken":"reading a file","kind":"read","detail":"Read fixture.txt","itemId":"step-a","turnId":"turn-a","durationMs":23},"audio":"an unsupported field shape"}"#
+        let stored = MessageRecord(
+            id: "event", threadId: "thread-a", role: "bot", kind: "activity", content: content,
+            createdAt: 1_700_000_000.125, activeLeafId: "event"
+        )
+        try await database.insertMessage(stored)
+
+        let source = NativeDesktopFleetSource(database: database)
+        let snapshot = try await source.snapshot()
+        let event = try #require(snapshot.fleet.bots.first?.messages?.first)
+        #expect(event.role == .bot)
+        #expect(event.kind == .activity)
+        #expect(event.at == 1_700_000_000_125)
+        #expect(event.text == "Read fixture.txt")
+        #expect(event.parentId == "question")
+        #expect(event.tool?.name == "read_file")
+        #expect(event.tool?.ok == true)
+        #expect(event.tool?.spoken == "reading a file")
+        #expect(event.tool?.detail == "Read fixture.txt")
+        #expect(event.tool?.itemId == "step-a")
+        #expect(event.tool?.durationMs == 23)
+        #expect(event.audio == nil)
+        #expect(try await database.loadAllMessages(forThread: "thread-a") == [stored])
+
+        let settled = await source.settledFrames(threadId: "thread-a")
+        if case let .message(threadId, message)? = settled.first {
+            #expect(threadId == "thread-a")
+            #expect(message == event)
+        } else {
+            Issue.record("Expected the same structured activity in the settled transcript")
+        }
+    }
+
+    @Test("Stored metadata augments a row without replacing the native columns or ordinary JSON prose")
+    func storedFieldsAndJSONProse() throws {
+        let jsonProse = #"{"id":"answer","at":1700000000125,"role":"assistant","kind":"text","text":"The JSON itself is the reply."}"#
+        let prose = MessageRecord(
+            id: "answer", threadId: "thread-a", role: "assistant", content: jsonProse, createdAt: 1_700_000_000.125
+        )
+        #expect(NativeDesktopFleetSource.message(from: prose)?.text == jsonProse)
+
+        let jsonWithoutRowIdentity = #"{"id":"other","at":1700000000125,"role":"bot","kind":"activity","tool":{"name":"example"}}"#
+        let example = MessageRecord(
+            id: "example", threadId: "thread-a", role: "bot", content: jsonWithoutRowIdentity,
+            createdAt: 1_700_000_000.125
+        )
+        #expect(NativeDesktopFleetSource.message(from: example)?.text == jsonWithoutRowIdentity)
+        #expect(NativeDesktopFleetSource.message(from: example)?.tool == nil)
+
+        let row = MessageRecord(
+            id: "notice", threadId: "thread-a", role: "system", content: "Scheduled body", createdAt: 42,
+            metadataJSON: #"{"id":"wrong","at":99,"role":"user","kind":"activity","text":"wrong","parentId":"older","automationSource":"schedule","tool":{"name":"fixture"},"card":{"invalid":true}}"#
+        )
+        let message = try #require(NativeDesktopFleetSource.message(from: row))
+        #expect(message.id == "notice")
+        #expect(message.at == 42_000)
+        #expect(message.role == .system)
+        #expect(message.kind == .text)
+        #expect(message.text == "Scheduled body")
+        #expect(message.parentId == "older")
+        #expect(message.automationSource == "schedule")
+        #expect(message.tool?.name == "fixture")
     }
 
     // MARK: - Fixture

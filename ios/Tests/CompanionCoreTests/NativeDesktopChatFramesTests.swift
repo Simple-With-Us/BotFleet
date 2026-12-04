@@ -28,14 +28,43 @@ struct NativeDesktopChatFramesTests {
         #expect(state.streaming["thread-a"] == nil)
     }
 
-    @Test("A failed turn clears the live bubble instead of leaving a half answer")
-    func errorClears() {
+    @Test("A failed turn shows a safe system notice and preserves the conversation's active leaf")
+    func errorClears() throws {
         var state = CompanionState()
+        var bot = Bot(
+            id: "bot", threadId: "thread-a", name: "Bot", title: "", description: "",
+            notifications: false, color: "green", unread: false,
+            modelSelection: .init(instanceId: "instance", model: "model"), createdAt: 1
+        )
+        bot.activeLeafId = "durable-prompt"
+        state.bots = [bot]
         for frame in NativeDesktopChatFrames.frames(for: .textDelta("partial"), threadId: "thread-a") { state.apply(frame) }
-        for frame in NativeDesktopChatFrames.frames(for: .error(code: "x", message: "boom"), threadId: "thread-a") {
+        for frame in NativeDesktopChatFrames.frames(for: .error(code: "unrecognized-provider-detail", message: "raw provider output"), threadId: "thread-a") {
             state.apply(frame)
         }
         #expect(state.streaming["thread-a"] == nil)
+        let notice = try #require(state.transcript(forThread: "thread-a").first)
+        #expect(notice.role == .system && notice.kind == .text)
+        #expect(notice.text == "The engine could not finish this turn.")
+        #expect(state.bots.first?.activeLeafId == "durable-prompt")
+    }
+
+    @Test("Only known timeout codes present a timeout", arguments: ["stall_timeout", "prompt_timeout", "timeout"])
+    func timeoutExplanation(code: String) {
+        var state = CompanionState()
+        for frame in NativeDesktopChatFrames.frames(for: .error(code: code, message: "raw diagnostic"), threadId: "thread-a") {
+            state.apply(frame)
+        }
+        #expect(state.transcript(forThread: "thread-a").first?.text == "The engine timed out before it could finish this turn.")
+    }
+
+    @Test("Stopping a turn leaves no failure notice", arguments: ["cancelled", "interrupted"])
+    func stopHasNoNotice(code: String) {
+        var state = CompanionState()
+        let frames = NativeDesktopChatFrames.frames(for: .error(code: code, message: "stopped"), threadId: "thread-a")
+        for frame in frames { state.apply(frame) }
+        #expect(frames.count == 1)
+        #expect(state.transcript(forThread: "thread-a").isEmpty)
     }
 
     @Test("Events the window has no fold for become no frames")
@@ -106,6 +135,7 @@ struct NativeDesktopChatFramesTests {
         }
         #expect(types == ["content.delta", "turn.aborted"])
         #expect(state.streaming["thread-a"] == nil)
+        #expect(state.transcript(forThread: "thread-a").isEmpty)
     }
 
     @Test("A failed stream ends with turn.failed, after the settled frames")
@@ -117,8 +147,9 @@ struct NativeDesktopChatFramesTests {
         var types: [String] = []
         for await frame in NativeDesktopChatFrames.frames(from: events, threadId: "thread-a", settled: settled) {
             if case let .runtime(event) = frame { types.append(event.type) }
+            if case .messagePatch = frame { types.append("failure notice") }
         }
-        #expect(types == ["content.delta", "test.settled", "turn.failed"])
+        #expect(types == ["content.delta", "test.settled", "failure notice", "turn.failed"])
     }
 
     @Test("Deltas after the turn has ended are dropped, not streamed")
@@ -151,8 +182,9 @@ struct NativeDesktopChatFramesTests {
         var types: [String] = []
         for await frame in NativeDesktopChatFrames.frames(from: events, threadId: "thread-a") {
             if case let .runtime(event) = frame { types.append(event.type) }
+            if case .messagePatch = frame { types.append("failure notice") }
         }
-        #expect(types == ["content.delta", "turn.failed"])
+        #expect(types == ["content.delta", "failure notice", "turn.failed"])
     }
 
     @Test("The settled hook runs only after the whole stream has ended")

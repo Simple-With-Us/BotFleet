@@ -58,6 +58,7 @@ struct MacPhoneSettings: View {
                                 }
                             )
                         )
+                        .help("Allow the BotFleet iPhone app to connect to this Mac.")
                         Text(session.companionListenerState.summary)
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -140,6 +141,7 @@ struct MacPhoneSettings: View {
                             await reload()
                         }
                     }
+                    .help("Invalidate this code so it cannot be used to pair another phone.")
                 } else {
                     Button("Show Pairing Code") {
                         Task {
@@ -150,6 +152,7 @@ struct MacPhoneSettings: View {
                             await reload()
                         }
                     }
+                    .help("Create a temporary code to pair an iPhone with this Mac.")
                 }
             }
             .padding(8)
@@ -183,6 +186,7 @@ struct MacPhoneSettings: View {
                                     }
                                 }
                             }
+                            .help("Disconnect \(device.name) from this Mac and require pairing again.")
                         }
                         Divider()
                     }
@@ -190,6 +194,7 @@ struct MacPhoneSettings: View {
                 Button("Refresh") {
                     Task { await reload() }
                 }
+                .help("Reload paired phones, the current code, and available routes on this Mac.")
                 .font(.caption)
             }
             .padding(8)
@@ -333,6 +338,7 @@ private struct ServerPairingCard: View {
                             await reload()
                         }
                     }
+                    .help("Invalidate this server’s pairing code.")
                 } else {
                     Button("Show Server Pairing Code") {
                         Task {
@@ -343,6 +349,7 @@ private struct ServerPairingCard: View {
                             await reload()
                         }
                     }
+                    .help("Create a temporary code to pair an iPhone with this server.")
                 }
 
                 Divider()
@@ -368,6 +375,7 @@ private struct ServerPairingCard: View {
                                 }
                             }
                         }
+                        .help("Disconnect \(device.name) from this server and require pairing again.")
                     }
                     Divider()
                 }
@@ -396,6 +404,7 @@ private struct ServerPairingCard: View {
                 Button("Refresh") {
                     Task { await reload() }
                 }
+                .help("Reload the server’s paired phones, current code, and available routes.")
                 .font(.caption)
             }
             .padding(8)

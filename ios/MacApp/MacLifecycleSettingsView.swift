@@ -49,6 +49,7 @@ struct MacLifecycleSettingsView: View {
                         Task { await session.startServer() }
                     }
                     .disabled(session.startServerRefusal != nil)
+                    .help(session.startServerRefusal ?? "Launch the BotFleet Server installed on this Mac.")
                     if session.isStartingServer {
                         ProgressView().controlSize(.small)
                     }
@@ -102,6 +103,7 @@ struct MacLifecycleSettingsView: View {
                         Task { await session.refreshControlStatus() }
                     }
                     .disabled(session.isRefreshingControlStatus)
+                    .help("Read the latest server status, active bots, and virtual machines.")
                     Spacer()
                 }
                 .padding(.top, 4)
@@ -127,10 +129,12 @@ struct MacLifecycleSettingsView: View {
                         Task { await session.startSharedVM() }
                     }
                     .disabled(!canStart || session.isControllingVM)
+                    .help("Make the shared virtual machine available to bots on this Mac.")
                     Button("Stop Local VMs…", role: .destructive) {
                         Task { await session.stopLocalVMs() }
                     }
                     .disabled(!canStop || session.isControllingVM)
+                    .help(canStop ? "Stop every virtual machine managed by this server." : "No local virtual machines are running.")
                     if session.isControllingVM {
                         ProgressView().controlSize(.small)
                     }
@@ -168,6 +172,7 @@ struct MacLifecycleSettingsView: View {
                             set: { session.setStartsAtLogin($0) }
                         )
                     )
+                    .help("Launch the local BotFleet Server automatically when you sign in to macOS.")
                     Text(
                         session.startupPolicy.isExplicit
                             ? "The wrapper starts the server at login because this setting says so."

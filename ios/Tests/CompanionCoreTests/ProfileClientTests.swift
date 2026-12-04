@@ -66,6 +66,24 @@ final class ProfileClientTests: XCTestCase {
         super.tearDown()
     }
 
+    func testCreateBotSendsOnlyAnExplicitNameAndKeepsDefaultBodyAbsent() async throws {
+        ProfileRequestStub.responseBody = Self.botResponse
+
+        _ = try await client.createBot(name: "  Ada  ")
+        let named = try XCTUnwrap(ProfileRequestStub.capturedRequest)
+        XCTAssertEqual(named.httpMethod, "POST")
+        XCTAssertEqual(named.url?.path, "/api/bots")
+        let data = try XCTUnwrap(ProfileRequestStub.capturedBody)
+        let fields = try JSONDecoder().decode([String: String].self, from: data)
+        XCTAssertEqual(fields, ["name": "Ada"])
+
+        _ = try await client.createBot()
+        let original = try XCTUnwrap(ProfileRequestStub.capturedRequest)
+        XCTAssertEqual(original.httpMethod, "POST")
+        XCTAssertEqual(original.url?.path, "/api/bots")
+        XCTAssertNil(ProfileRequestStub.capturedBody)
+    }
+
     func testProfilePatchEncodesMaxToolRoundsSetAndClear() throws {
         let setData = try JSONEncoder().encode(BotProfilePatch(maxToolRounds: .set(40)))
         let setBody = try XCTUnwrap(JSONSerialization.jsonObject(with: setData) as? [String: Any])

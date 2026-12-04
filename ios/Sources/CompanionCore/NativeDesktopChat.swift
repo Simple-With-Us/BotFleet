@@ -113,6 +113,19 @@ public enum NativeDesktopCreateBotError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum NativeDesktopBotManagementError: LocalizedError, Equatable, Sendable {
+    case unsupportedProfileFields, invalidName, profileTooLong, botBusy
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedProfileFields: return "This Mac can edit the bot’s name, title, description, and notifications."
+        case .invalidName: return "Enter a bot name of up to 100 characters."
+        case .profileTooLong: return "Keep the title within 200 characters and the description within 4,000 characters."
+        case .botBusy: return "Wait for the bot’s active turn to finish before deleting it."
+        }
+    }
+}
+
 /// The Mac app's chat window on the native engine (`BF-2705`, slice 2b), for
 /// a Mac whose Node harness is no longer installed.
 ///
@@ -158,6 +171,11 @@ public struct NativeDesktopChat: Sendable {
         try await source.recentTranscript(threadId: threadId)
     }
 
+    /// One page immediately before a stored message in the same thread.
+    public func olderTranscript(threadId: String, before messageId: String) async throws -> ThreadPage {
+        try await source.olderTranscript(threadId: threadId, before: messageId)
+    }
+
     /// Waits for the stored bots to register, moves each registered bot onto
     /// the native runtime, then reads the fleet.  A bot that cannot move is
     /// named in `cutoverSkipped` and costs no other bot its move.  Throws only
@@ -183,7 +201,8 @@ public struct NativeDesktopChat: Sendable {
                 }
                 try await engineSwitch.switchToNativeSwift(
                     botId: botId,
-                    historySnapshot: BotHistoryImportSnapshot(botId: botId, threads: [thread], messagesByThread: [:])
+                    historySnapshot: BotHistoryImportSnapshot(botId: botId, threads: [thread], messagesByThread: [:]),
+                    requiresStoredBot: true
                 )
                 nativeBots.append(botId)
             } catch {
@@ -197,6 +216,37 @@ public struct NativeDesktopChat: Sendable {
             nativeBots: nativeBots,
             cutoverSkipped: skipped
         )
+    }
+
+    /// Display-only edits leave engine registration and stored transcripts alone.
+    public func updateProfile(botId: String, patch: BotProfilePatch) async throws -> Bot {
+        try await service.updateProfile(botId: botId, patch: patch)
+        guard var bot = try await source.snapshot().fleet.bots.first(where: { $0.id == botId }) else {
+            throw DatabaseError.notFound
+        }
+        // The window already owns the live transcript and may be receiving deltas.
+        // An ordinary profile frame returns the reconciled tasks without replacing
+        // messages or clearing a turn which is still streaming.
+        bot.messages = nil
+        return bot
+    }
+
+    public func deleteBot(id: String) async throws {
+        // The startup task may still be installing a profile from an earlier roster.
+        _ = await registration()
+        let context = runtime.macExecutionContext
+        let coordinator = runtime.runtime.engineCoordinator
+        let waits = runtime.runtime.waitRegistry
+        try await runtime.runtime.engineSwitch.deleteDesktopBot(botId: id) { owner in
+            if owner != .nativeSwift, await context.registeredProfile(forBotId: id) != nil {
+                throw NativeDesktopChatError.runtimeNotNative(botId: id)
+            }
+            guard await !coordinator.isBotActive(botId: id) else { throw NativeDesktopBotManagementError.botBusy }
+            try await database.deleteDesktopBot(id: id)
+            await waits.forgetDeletedBot(id)
+            await context.unregister(botId: id)
+            await coordinator.setFallbackChain(forBot: id, engineIds: [])
+        }
     }
 
     /// Creates a conversation in the native store without changing the bot's main thread.
@@ -269,6 +319,9 @@ public struct NativeDesktopChat: Sendable {
         }
         let existingBots = try await database.loadBots()
         let resolvedName = Self.resolveBotName(requested: name, existing: existingBots)
+        guard resolvedName.utf16.count <= 100, !resolvedName.contains("\0") else {
+            throw NativeDesktopBotManagementError.invalidName
+        }
         let palette = ["#4f46e5", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6"]
         let resolvedColor = palette[existingBots.count % palette.count]
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -368,7 +421,8 @@ public struct NativeDesktopChat: Sendable {
             await runtime.macExecutionContext.invalidateCredentialsCache()
             try await runtime.runtime.engineSwitch.switchToNativeSwift(
                 botId: botId,
-                historySnapshot: BotHistoryImportSnapshot(botId: botId, threads: [threadRecord], messagesByThread: [:])
+                historySnapshot: BotHistoryImportSnapshot(botId: botId, threads: [threadRecord], messagesByThread: [:]),
+                requiresStoredBot: true
             )
         } catch {
             try? await database.deleteBot(id: botId)

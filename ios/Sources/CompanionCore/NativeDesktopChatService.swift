@@ -82,6 +82,23 @@ public actor NativeDesktopChatService {
         self.engineSwitch = engineSwitch
     }
 
+    func updateProfile(botId: String, patch: BotProfilePatch) async throws {
+        // Imported bots can have readable profiles and histories even when their
+        // engine has no native driver.  A registered bot keeps its runtime fence.
+        guard await executionContext.registeredProfile(forBotId: botId) != nil else {
+            try await database.updateDesktopBotProfile(id: botId, patch: patch)
+            return
+        }
+        let work = try await beginNativeWork(botId: botId)
+        do {
+            try await database.updateDesktopBotProfile(id: botId, patch: patch)
+        } catch {
+            await engineSwitch.endTurn(botId: botId, turnId: work)
+            throw error
+        }
+        await engineSwitch.endTurn(botId: botId, turnId: work)
+    }
+
     func createThread(botId: String) async throws -> BotTask {
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
             throw NativeDesktopChatError.botNotRegistered(botId: botId)

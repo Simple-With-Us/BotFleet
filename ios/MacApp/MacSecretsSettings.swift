@@ -16,6 +16,7 @@ struct MacSecretsSettings: View {
                     ForEach(coordinator.hosts) { host in Text(host.name).tag(host.id) }
                 }
                 .disabled(coordinator.isSaving)
+                .help("Choose where BotFleet reads and applies these settings.")
 
                 Text("Infisical is optional.\u{00A0} Credentials and token references are managed on the selected host.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -23,11 +24,13 @@ struct MacSecretsSettings: View {
                 GroupBox("Infisical") {
                     VStack(alignment: .leading, spacing: 12) {
                         Toggle("Enable Infisical", isOn: $coordinator.draft.enabled)
+                            .help("Use Infisical as a source of credentials on the selected host.")
                         Picker("Authentication", selection: $coordinator.draft.authMethod) {
                             ForEach(InfisicalAuthMethod.allCases, id: \.self) { method in
                                 Text(method.title).tag(method)
                             }
                         }
+                        .help("Choose how the selected host signs in to Infisical.")
                         Text("Service tokens use only their configured scopes.\u{00A0} Machine identity authentication uses the selected host's existing protected app credentials only when explicitly selected.")
                             .font(.caption).foregroundStyle(.secondary)
                         TextField("Infisical Site", text: $coordinator.draft.siteUrl)
@@ -69,6 +72,7 @@ struct MacSecretsSettings: View {
                             source.name = "source-\(coordinator.draft.readSources.count + 1)"
                             coordinator.draft.readSources.append(source)
                         }
+                        .help("Add a project and folder with its own token references.")
                     }.padding(8)
                 }
                 .disabled(coordinator.snapshot == nil || coordinator.isSaving || coordinator.isLoading)
@@ -76,10 +80,12 @@ struct MacSecretsSettings: View {
                 HStack {
                     Button("Refresh") { Task { await coordinator.refresh() } }
                         .disabled(coordinator.isLoading || coordinator.isSaving)
+                        .help("Replace the current draft with the settings saved on this host.")
                     Button(coordinator.isSaving ? "Saving…" : "Save Secrets Settings") {
                         Task { await coordinator.save() }
                     }
                     .disabled(coordinator.snapshot == nil || coordinator.isLoading || coordinator.isSaving)
+                    .help("Apply the configuration and token references to this host.")
                     if coordinator.isLoading || coordinator.isSaving { ProgressView().controlSize(.small) }
                 }
                 if let error = coordinator.errorMessage { Text(error).font(.callout).foregroundStyle(.red) }
@@ -112,6 +118,7 @@ private struct InfisicalTokenSourceEditor: View {
                 HStack {
                     TextField("Source Name", text: $source.name)
                     Button("Remove Source", role: .destructive, action: remove)
+                        .help("Drop this source from the draft.\u{00A0} Save to apply the change.")
                 }
                 TextField("Project ID", text: $source.projectId)
                 HStack {
