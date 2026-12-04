@@ -55,6 +55,9 @@ public struct MacRootView: View {
         } message: { _ in
             Text("This permanently deletes the bot and its conversations and stops its scheduled work.")
         }
+        .sheet(item: $session.teamImportTarget) { target in
+            MacImportBotsSheet(target: target)
+        }
         .onAppear {
             #if os(macOS)
             session.registerSettingsSceneOpener { openSettings() }
@@ -576,6 +579,8 @@ struct MacDetailChatView: View {
 
                 Divider()
 
+                factsStrip
+
                 if let task = session.viewedThread {
                     // This conversation keeps its own transcript and send route.
                     MacViewingThreadBanner(task: task)
@@ -656,12 +661,48 @@ struct MacDetailChatView: View {
         .frame(maxWidth: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
     }
+
+    private var factsStrip: some View {
+        ThreadFactsStrip(facts: threadFacts)
+    }
+
+    /// Facts for the conversation on screen. A thread that is only being
+    /// read does not inherit the bot's working state.
+    private var threadFacts: ThreadChatFacts.Strip {
+        let bot = session.activeBot
+        let room = session.activeRoom
+        let threadId = session.activeThreadId ?? ""
+        let task = bot.flatMap { ThreadChatFacts.task(in: $0.tasks, threadId: threadId) }
+            ?? room.flatMap { ThreadChatFacts.task(in: $0.tasks, threadId: threadId) }
+        let selection = bot.flatMap { BotConversationModelSelection.selection(for: $0, inThread: threadId) }
+        let engine = selection.flatMap { selection in
+            session.instanceDriverKinds[selection.instanceId].map {
+                ProviderMarkRouting.displayName(for: $0, model: selection.model)
+            }
+        }
+        let streaming = !(session.activeStreamingText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let busy = !session.isViewingOtherThread && (
+            bot?.busy == true || room?.isWorking == true || session.hasActiveTurnOnScreen
+        )
+        let status = (streaming || !session.isViewingOtherThread)
+            ? ThreadChatFacts.turnLabel(streaming: streaming, busy: busy)
+            : nil
+        let started = ThreadChatFacts.startedDate(of: task)?.formatted(date: .abbreviated, time: .shortened)
+        return ThreadChatFacts.make(
+            status: status,
+            model: selection?.model,
+            engine: engine,
+            task: task,
+            startedText: started
+        )
+    }
 }
 
 struct MacMessageBubbleView: View {
     let message: Message
     let threadId: String
     let senderName: String
+    var speakerName: String? = nil
     let renderedBlocks: [MacRenderedMarkdownBlock]
     var compactSettled = false
     var onQuoteInReply: ((String) -> Void)?
@@ -695,18 +736,10 @@ struct MacMessageBubbleView: View {
                     .accessibilityHidden(true)
             }
 
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {
-                if !isUser {
-                    HStack(spacing: 7) {
-                        Text(message.role == .system ? "System" : senderName)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(.primary)
-                        Text(message.date, format: .dateTime.hour().minute())
-                            .foregroundStyle(.secondary)
-                    }
+            VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
+                Text(messageCaption)
                     .font(.caption)
                     .accessibilityElement(children: .combine)
-                }
 
                 messageContent
                     .textSelection(.enabled)
@@ -774,6 +807,21 @@ struct MacMessageBubbleView: View {
         } else {
             MarkdownText(renderedBlocks: renderedBlocks)
         }
+    }
+
+    private var messageCaption: String {
+        let duration: String? = {
+            guard let ms = message.tool?.durationMs, ms > 0 else { return nil }
+            return ThreadChatFacts.formatDuration(Double(ms))
+        }()
+        let time = message.at > 0 ? message.date.formatted(date: .omitted, time: .shortened) : nil
+        return ThreadChatFacts.messageCaption(
+            role: message.role,
+            speakerName: speakerName,
+            time: time,
+            toolName: message.tool?.name,
+            toolDuration: duration
+        )
     }
 
     private func copyToPasteboard(_ string: String) {
