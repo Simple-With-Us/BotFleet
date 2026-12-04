@@ -64,8 +64,11 @@ actor NativeDesktopRoomService {
     func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw NativeDesktopChatError.emptyMessage }
-        guard let room = try await database.loadNativeRoom(id: roomId) ?? database.loadRoom(id: roomId),
-              room.threadId == threadId else {
+        var resolvedRoom = try await database.loadNativeRoom(id: roomId)
+        if resolvedRoom == nil {
+            resolvedRoom = try await database.loadRoom(id: roomId)
+        }
+        guard let room = resolvedRoom, room.threadId == threadId else {
             throw NativeDesktopRoomError.wrongThread
         }
         let roster = try await storedBots()
