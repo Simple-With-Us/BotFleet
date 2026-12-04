@@ -108,6 +108,15 @@ Seed a disposable conversation with more than 100 messages, including messages w
 4. Repeat with the window near the latest message.  The next reply remains visible as it arrives.
 5. Delay the earlier page, choose **Jump to Latest** while it loads, and then let the page finish.  The window stays at the latest message and the earlier page becomes available above.
 
+## Questions And Captured Screenshots
+
+Use an isolated harness with a waiting question, a permission request, an inline PNG, and a historical screenshot with only `hasImage` in its message row.  Each screenshot should have a caption.
+
+1. Answer the question using a choice, then repeat with a typed answer.  The harness receives one answer for the displayed request.  The thread shows the settled answer when the harness updates the card.
+2. Check that the permission card shows any hold explanation.  Select **Deny** in the fixture and check that the harness receives a denial for that request.  An engine choice labeled “Always allow” appears as “Allow once.”
+3. Click each screenshot row.  Both captions stay visible, and the historical image is requested only when opened.  **Copy Image** copies the original PNG or JPEG bytes.
+4. Switch to a separate fixture showing a native transcript.  Inline screenshots still open.  A screenshot whose pixels live only on the harness reports that it is unavailable, and historical requests display their details as part of the transcript.
+
 ## What Is Still Open
 
 - **Open Logs Folder** is not carried over, as above.

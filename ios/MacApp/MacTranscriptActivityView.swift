@@ -154,7 +154,7 @@ struct MacTranscriptActivityRunView: View {
     }
 }
 
-private struct MacTranscriptDisclosureStyle: DisclosureGroupStyle {
+struct MacTranscriptDisclosureStyle: DisclosureGroupStyle {
     var expandHelp: String
     var collapseHelp: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

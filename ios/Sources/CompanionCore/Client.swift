@@ -1110,8 +1110,12 @@ public struct CompanionClient: Sendable {
     }
 
     /// The pixels of one screen message.
-    public func image(threadId: String, messageId: String) async throws -> Data {
-        let imageRequest = try makeRequest("GET", "/api/threads/\(threadId)/messages/\(messageId)/image")
+    public func image(threadId: String, messageId: String, usesCache: Bool = true) async throws -> Data {
+        var imageRequest = try makeRequest("GET", "/api/threads/\(threadId)/messages/\(messageId)/image")
+        if !usesCache {
+            imageRequest.cachePolicy = .reloadIgnoringLocalCacheData
+            imageRequest.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        }
         let (data, response) = try await perform(imageRequest)
         try Self.check(response, data)
         return data
