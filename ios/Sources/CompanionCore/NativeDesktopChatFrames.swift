@@ -29,24 +29,8 @@ public enum NativeDesktopChatFrames {
             ))]
         case .completed:
             return [turnEnd("turn.completed", threadId: threadId)]
-        case .error(let code, _):
-            let end = turnEnd("turn.failed", threadId: threadId)
-            let explanation: String
-            switch code {
-            case "cancelled", "interrupted":
-                return [end]
-            case "stall_timeout", "prompt_timeout", "timeout":
-                explanation = "The engine timed out before it could finish this turn."
-            default:
-                explanation = "The engine could not finish this turn."
-            }
-            var notice = Message(
-                id: "native-turn-notice-" + UUID().uuidString,
-                role: .system, kind: .text, at: Date().timeIntervalSince1970 * 1000
-            )
-            notice.text = explanation
-            // A patch inserts a window-only notice without making it the bot's active branch leaf.
-            return [.messagePatch(threadId: threadId, message: notice), end]
+        case .error:
+            return [turnEnd("turn.failed", threadId: threadId)]
         case .sessionStarted, .toolCall, .toolResult, .permissionRequest, .configUpdated:
             return []
         }
@@ -90,13 +74,13 @@ public enum NativeDesktopChatFrames {
     ) -> AsyncStream<Frame> {
         AsyncStream(bufferingPolicy: .unbounded) { continuation in
             let relay = Task {
-                var ending: [Frame]?
+                var ending: Frame?
                 for await event in events {
                     switch event {
                     case .completed:
-                        if ending == nil { ending = frames(for: event, threadId: threadId) }
+                        if ending == nil { ending = turnEnd("turn.completed", threadId: threadId) }
                     case .error:
-                        ending = frames(for: event, threadId: threadId)
+                        ending = turnEnd("turn.failed", threadId: threadId)
                     default:
                         guard ending == nil else { continue }
                         for frame in NativeDesktopChatFrames.frames(for: event, threadId: threadId) {
@@ -109,9 +93,7 @@ public enum NativeDesktopChatFrames {
                         continuation.yield(frame)
                     }
                 }
-                for frame in ending ?? [turnEnd("turn.aborted", threadId: threadId)] {
-                    continuation.yield(frame)
-                }
+                continuation.yield(ending ?? turnEnd("turn.aborted", threadId: threadId))
                 continuation.finish()
             }
             continuation.onTermination = { _ in relay.cancel() }
