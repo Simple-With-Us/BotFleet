@@ -34,7 +34,7 @@ struct MacTranscriptScreenshotView: View {
                 collapseHelp: "Hide the captured screenshot"
             ))
             if let caption = message.text, !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(verbatim: caption)
+                MarkdownText(renderedBlocks: session.transcriptEngine.renderedBlocks(for: message))
                     .font(.callout)
                     .textSelection(.enabled)
             }
