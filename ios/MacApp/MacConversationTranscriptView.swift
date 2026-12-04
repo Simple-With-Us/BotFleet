@@ -196,6 +196,7 @@ struct MacConversationTranscriptView: View {
                 message: message,
                 threadId: threadId,
                 senderName: message.from?.name ?? session.activeTitle,
+                speakerName: message.from?.name ?? session.activeTitle,
                 renderedBlocks: session.transcriptEngine.renderedBlocks(for: message),
                 compactSettled: messageIndices[message.id].map {
                     MacContextFill.compactSettled(message, in: messages, at: $0)
