@@ -711,7 +711,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let cacheKey = "\(target.threadId)/\(messageID)"
         if let cached = historicalImageCache[cacheKey] { return cached }
         let data = try await client.image(threadId: target.threadId, messageId: messageID, usesCache: false)
-        guard composerTarget == target && !Task.isCancelled, let data else { return nil }
+        guard composerTarget == target && !Task.isCancelled else { return nil }
         historicalImageCache[cacheKey] = data
         return data
     }
