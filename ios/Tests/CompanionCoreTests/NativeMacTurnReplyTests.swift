@@ -44,6 +44,126 @@ struct NativeMacTurnReplyTests {
         #expect(path.contains("/opt/homebrew/bin"))
     }
 
+    @Test("The widened PATH lists the same well-known install dirs as the desktop server")
+    func augmentedPathIncludesDesktopKnownDirs() {
+        let path = MacCliSearchPath.augmented(path: "/usr/bin:/bin", home: "/Users/someone")
+        for fragment in [
+            "/Users/someone/.minimax-code/bin",
+            "/Users/someone/.kimi-code/bin",
+            "/Users/someone/.grok/bin",
+            "/Users/someone/.opencode/bin",
+            "/Users/someone/.claude/local",
+            "/Users/someone/apps/clutch-runtime",
+            "/Users/someone/apps/dsh-runtime",
+            "/Users/someone/.bun/bin",
+            "/Users/someone/.asdf/shims",
+            "/Users/someone/.deno/bin",
+        ] {
+            #expect(path.contains(fragment), "missing \(fragment)")
+        }
+    }
+
+    @Test("A Finder PATH still finds a program in the grok install directory")
+    func finderPathFindsGrokBin() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: true) // pragma: allowlist secret
+        let bin = home.appendingPathComponent(".grok/bin", isDirectory: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true) // pragma: allowlist secret
+        defer { try? FileManager.default.removeItem(at: home) }
+        let program = bin.appendingPathComponent("grok")
+        try Data("#!/bin/sh\n".utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
+
+        let found = MacCliSearchPath.resolve(
+            executable: "grok",
+            path: "/usr/bin:/bin:/usr/sbin:/sbin",
+            home: home.path,
+            isExecutable: { FileManager.default.isExecutableFile(atPath: $0) }
+        )
+        #expect(found == program.path)
+    }
+
+    @Test("A Finder PATH still finds a program in the opencode install directory")
+    func finderPathFindsOpencodeBin() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: true) // pragma: allowlist secret
+        let bin = home.appendingPathComponent(".opencode/bin", isDirectory: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true) // pragma: allowlist secret
+        defer { try? FileManager.default.removeItem(at: home) }
+        let program = bin.appendingPathComponent("opencode")
+        try Data("#!/bin/sh\n".utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: program.path)
+
+        let found = MacCliSearchPath.resolve(
+            executable: "opencode",
+            path: "/usr/bin:/bin:/usr/sbin:/sbin",
+            home: home.path,
+            isExecutable: { FileManager.default.isExecutableFile(atPath: $0) }
+        )
+        #expect(found == program.path)
+    }
+
+    @Test("nvm version bin directories are newest node first")
+    func nvmBinsNewestFirst() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: true) // pragma: allowlist secret
+        let nvmBase = home.appendingPathComponent(".nvm/versions/node", isDirectory: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(
+            at: nvmBase.appendingPathComponent("v9.0.0/bin", isDirectory: true), // pragma: allowlist secret
+            withIntermediateDirectories: true // pragma: allowlist secret
+        )
+        try FileManager.default.createDirectory(
+            at: nvmBase.appendingPathComponent("v24.2.0/bin", isDirectory: true), // pragma: allowlist secret
+            withIntermediateDirectories: true // pragma: allowlist secret
+        )
+        defer { try? FileManager.default.removeItem(at: home) }
+        let path = MacCliSearchPath.augmented(path: "/usr/bin", home: home.path)
+        let v24 = path.range(of: "\(home.path)/.nvm/versions/node/v24.2.0/bin")
+        let v9 = path.range(of: "\(home.path)/.nvm/versions/node/v9.0.0/bin")
+        #expect(v24 != nil)
+        #expect(v9 != nil)
+        if let v24, let v9 {
+            #expect(v24.lowerBound < v9.lowerBound)
+        }
+    }
+
+    @Test("The canonical mcode directory wins over a matching symlink in local bin")
+    func canonicalMcodeBeatsLocalSymlinkFarm() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cli-home-\(UUID().uuidString)", isDirectory: true) // pragma: allowlist secret
+        let farm = home.appendingPathComponent(".local/bin", isDirectory: true) // pragma: allowlist secret
+        let canonical = home.appendingPathComponent(".minimax-code/bin", isDirectory: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(at: farm, withIntermediateDirectories: true) // pragma: allowlist secret
+        try FileManager.default.createDirectory(at: canonical, withIntermediateDirectories: true) // pragma: allowlist secret
+        defer { try? FileManager.default.removeItem(at: home) }
+        let farmBinary = farm.appendingPathComponent("mcode")
+        let realBinary = canonical.appendingPathComponent("mcode")
+        try Data("#!/bin/sh\necho farm\n".utf8).write(to: farmBinary)
+        try Data("#!/bin/sh\necho real\n".utf8).write(to: realBinary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: farmBinary.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: realBinary.path)
+
+        let path = MacCliSearchPath.augmented(
+            path: "/usr/bin:\(farm.path)",
+            home: home.path
+        )
+        let farmIdx = path.range(of: farm.path)?.lowerBound
+        let canonIdx = path.range(of: canonical.path)?.lowerBound
+        #expect(farmIdx != nil)
+        #expect(canonIdx != nil)
+        if let farmIdx, let canonIdx {
+            #expect(canonIdx < farmIdx)
+        }
+
+        let found = MacCliSearchPath.resolve(
+            executable: "mcode",
+            path: "/usr/bin:\(farm.path)",
+            home: home.path,
+            isExecutable: { FileManager.default.isExecutableFile(atPath: $0) }
+        )
+        #expect(found == realBinary.path)
+    }
+
     @Test("A missing engine is explained without program names or protocol words")
     func missingProgramCopy() {
         let sentence = NativeTurnFailureCopy.sentence(

@@ -10,23 +10,41 @@ import Foundation
 /// starts, and the typed message is the only row left in the store.
 public enum MacCliSearchPath {
     /// Directories added after the caller's own `PATH`.  The caller's
-    /// entries stay first, so an explicit location still wins.
+    /// entries stay first, so an explicit location still wins.  Order matches
+    /// `knownDirs()` in `server/env-path.ts`, plus nvm version bins.
     public static func supplementalDirectories(home: String?) -> [String] {
-        var directories = [
+        var directories: [String] = []
+        if let home = normalizedHome(home) {
+            directories.append(contentsOf: [
+                "\(home)/.minimax-code/bin",
+                "\(home)/.kimi-code/bin",
+                "\(home)/.local/bin",
+                "\(home)/.npm-global/bin",
+                "\(home)/.grok/bin",
+                "\(home)/.opencode/bin",
+                "\(home)/.claude/local",
+                "\(home)/apps/clutch-runtime",
+                "\(home)/apps/dsh-runtime",
+            ])
+        }
+        directories.append(contentsOf: [
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "/usr/bin",
             "/bin",
             "/usr/sbin",
             "/sbin",
-        ]
+        ])
         if let home = normalizedHome(home) {
-            directories.insert(contentsOf: [
-                "\(home)/.local/bin",
-                "\(home)/bin",
-                "\(home)/.npm-global/bin",
+            var userDirs: [String] = [
                 "\(home)/.volta/bin",
-            ], at: 0)
+                "\(home)/.bun/bin",
+                "\(home)/.asdf/shims",
+                "\(home)/.deno/bin",
+                "\(home)/bin",
+            ]
+            userDirs.append(contentsOf: nvmBinDirectories(home: home))
+            directories.append(contentsOf: userDirs)
         }
         return directories
     }
@@ -45,6 +63,9 @@ public enum MacCliSearchPath {
         }
         for directory in supplementalDirectories(home: home) {
             append(directory)
+        }
+        if let home = normalizedHome(home) {
+            parts = promoteCanonicalInstallerDirs(parts: parts, home: home)
         }
         return parts.joined(separator: ":")
     }
@@ -81,6 +102,52 @@ public enum MacCliSearchPath {
             if isExecutable(candidate) { return candidate }
         }
         return nil
+    }
+
+    /// nvm keeps every node version's bin dir separately; newest semver first.
+    static func nvmBinDirectories(home: String) -> [String] {
+        let base = "\(home)/.nvm/versions/node"
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: base) else {
+            return []
+        }
+        let versions = names.filter { $0.hasPrefix("v") }
+        let sorted = versions.sorted { lhs, rhs in
+            lhs.compare(rhs, options: .numeric) == .orderedDescending
+        }
+        return sorted.map { "\(base)/\($0)/bin" }
+    }
+
+    /// Move canonical installer dirs ahead of `~/.local/bin` when the farm
+    /// shadows that installer's CLI — same rule as `promoteCanonicalDirs` in
+    /// `server/env-path.ts`.
+    private static func promoteCanonicalInstallerDirs(parts: [String], home: String) -> [String] {
+        let symlinkFarm = "\(home)/.local/bin"
+        guard let farmIndex = parts.firstIndex(of: symlinkFarm) else { return parts }
+        let canonicals: [(dir: String, shim: String)] = [
+            ("\(home)/.minimax-code/bin", "mcode"),
+            ("\(home)/.kimi-code/bin", "kimi"),
+        ]
+        let fm = FileManager.default
+        let toHoist = canonicals.filter { entry in
+            guard let dirIndex = parts.firstIndex(of: entry.dir), dirIndex > farmIndex else { return false }
+            return fm.fileExists(atPath: "\(symlinkFarm)/\(entry.shim)")
+                && fm.fileExists(atPath: "\(entry.dir)/\(entry.shim)")
+        }.map(\.dir)
+        if toHoist.isEmpty { return parts }
+        var out: [String] = []
+        var seen = Set<String>()
+        for part in parts {
+            if part == symlinkFarm {
+                for dir in toHoist where !seen.contains(dir) {
+                    out.append(dir)
+                    seen.insert(dir)
+                }
+            }
+            if seen.contains(part) { continue }
+            out.append(part)
+            seen.insert(part)
+        }
+        return out
     }
 
     private static func normalizedHome(_ home: String?) -> String? {
