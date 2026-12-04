@@ -1811,7 +1811,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             NSLog("BF-2705: bot %@ stays off the native engine: %@", skip.botId, skip.reason)
         }
         for skip in start.snapshot.skipped {
-            NSLog("BF-2705: bot %@ is not shown: %@", skip.botId, skip.reason)
+            switch skip.subject {
+            case .bot:
+                NSLog("BF-2705: bot %@ is not shown: %@", skip.botId, skip.reason)
+            case .room:
+                NSLog("BF-2705: room %@ is not shown: %@", skip.botId, skip.reason)
+            }
         }
         nativeStore = store
         nativeChat = chat
