@@ -488,6 +488,13 @@ public actor DatabaseService {
             SELECT RAISE(ABORT, 'Room threads cannot be assigned to a bot');
         END;
 
+        CREATE TRIGGER IF NOT EXISTS room_thread_is_not_a_bot_main_thread
+        BEFORE INSERT ON bots
+        WHEN EXISTS (SELECT 1 FROM rooms WHERE thread_id = NEW.thread_id)
+        BEGIN
+            SELECT RAISE(ABORT, 'Room threads cannot be used as a bot main thread');
+        END;
+
         CREATE TABLE IF NOT EXISTS routines (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -853,7 +860,7 @@ public actor DatabaseService {
         }
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
-            guard let room = try loadNativeRoom(id: roomId) else { throw DatabaseError.notFound }
+            guard let room = try loadNativeRoom(id: roomId) ?? loadRoom(id: roomId) else { throw DatabaseError.notFound }
             guard room.threadId.utf8.elementsEqual(message.threadId.utf8) else {
                 throw DatabaseError.executionFailed("Room message targets a different thread")
             }
@@ -1716,6 +1723,13 @@ public actor DatabaseService {
             ))
         }
         return results
+    }
+
+    /// One room from the new `rooms` store by id, decoded from its stored
+    /// JSON, or nil when no such room is stored there.
+    public func loadRoom(id: String) throws -> Room? {
+        guard let record = try loadRooms().first(where: { $0.id == id }) else { return nil }
+        return try? JSONDecoder().decode(Room.self, from: Data(record.rawJSON.utf8))
     }
 
     public func loadBots() throws -> [StoredBotRecord] {
