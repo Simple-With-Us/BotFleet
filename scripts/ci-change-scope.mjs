@@ -70,6 +70,9 @@ export function isMacAppPath(path) {
     path.startsWith("ios/MacUpdater/") ||
     path.startsWith("ios/Assets.xcassets/") ||
     path.startsWith("ios/Sources/CompanionCore/") ||
+    // ThreadFactsStrip lives under App/ but project.yml compiles it into
+    // BotFleetMac too, so it is a Mac composition input.
+    path === "ios/App/ThreadFactsStrip.swift" || path.startsWith("ios/App/ThreadFactsStrip.swift/") ||
     path === "ios/Package.swift" ||
     (path.startsWith("ios/") && path.endsWith("/Package.resolved")) ||
     path === "ios/project.yml" ||

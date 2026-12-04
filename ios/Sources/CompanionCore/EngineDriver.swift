@@ -247,6 +247,30 @@ public protocol EngineProcessLauncher: Sendable {
         threadId: String,
         engineId: String
     ) async throws -> EngineProcessSession
+
+    /// The launch that names the bot that owns the process.
+    ///
+    /// A room's thread belongs to the room and carries no bot of its own, so
+    /// a launcher that records process ownership needs the answering bot
+    /// named here.  A launcher that does not care about ownership keeps the
+    /// default.
+    func launch(
+        spec: EngineSpawnSpec,
+        threadId: String,
+        engineId: String,
+        botId: String
+    ) async throws -> EngineProcessSession
+}
+
+extension EngineProcessLauncher {
+    public func launch(
+        spec: EngineSpawnSpec,
+        threadId: String,
+        engineId: String,
+        botId: String
+    ) async throws -> EngineProcessSession {
+        try await launch(spec: spec, threadId: threadId, engineId: engineId)
+    }
 }
 
 // MARK: - Errors & Retry / Failover Classification
@@ -612,6 +636,43 @@ public actor TurnDispatcherActor {
         activeTurns[threadId]?.generation == generation
     }
 
+    /// Writes a plain explanation into the conversation when a turn that
+    /// already stored the person's message cannot reply.  A stopped turn
+    /// stays quiet.  A store that cannot take the line still ends the
+    /// stream, so the window is not left waiting.
+    private func recordUnansweredTurn(threadId: String, code: String, detail: String) async {
+        guard let database else { return }
+        let text = NativeTurnFailureCopy.sentence(code: code, detail: detail)
+        guard !text.isEmpty else { return }
+        NSLog("%@", text)
+        let existing = (try? await database.loadMessages(forThread: threadId)) ?? []
+        let createdAt = max(Date().timeIntervalSince1970, (existing.map(\.createdAt).max() ?? 0) + 0.001)
+        do {
+            try await database.insertMessage(
+                MessageRecord(
+                    id: "notice-\(UUID().uuidString)",
+                    threadId: threadId,
+                    role: "assistant",
+                    kind: "text",
+                    content: text,
+                    createdAt: createdAt
+                )
+            )
+        } catch {
+            return
+        }
+    }
+
+    private func endUnanswered(
+        threadId: String,
+        code: String,
+        message: String,
+        continuation: AsyncStream<TurnEvent>.Continuation
+    ) async {
+        await recordUnansweredTurn(threadId: threadId, code: code, detail: message)
+        continuation.yield(.error(code: code, message: message))
+    }
+
     private func runTurnPipeline(
         input: TurnInput,
         fallbackChain: [any EngineDriver],
@@ -626,13 +687,16 @@ public actor TurnDispatcherActor {
         if let database {
             do {
                 let now = Date().timeIntervalSince1970
-                // Preserve the existing title and bot ownership when persisting a native turn.
+                // Preserve the existing title and bot ownership when persisting a
+                // native turn.  A room's thread belongs to the room and to
+                // no bot, so a turn in it must not hand the thread to the
+                // bot that answered.
                 let existing = try await database.loadThread(id: input.threadId)
                 try await database.upsertThread(
                     ThreadRecord(
                         id: input.threadId,
                         title: existing?.title ?? input.threadId,
-                        botId: existing?.botId ?? input.botId,
+                        botId: existing.map { $0.botId } ?? input.botId,
                         createdAt: existing?.createdAt ?? now,
                         updatedAt: now
                     )
@@ -651,7 +715,12 @@ public actor TurnDispatcherActor {
             } catch {
                 if requiresDurablePersistence {
                     persistenceFailed = true
-                    continuation.yield(.error(code: "persistence_failed", message: "Native turn input could not be persisted"))
+                    await endUnanswered(
+                        threadId: input.threadId,
+                        code: "persistence_failed",
+                        message: "Native turn input could not be persisted",
+                        continuation: continuation
+                    )
                     return
                 }
             }
@@ -766,8 +835,16 @@ public actor TurnDispatcherActor {
                         continue engineLoop
                     }
 
-                    // Terminal failure on the final eligible engine: emit the error event.
-                    continuation.yield(errorEvent)
+                    // Terminal failure on the final eligible engine: say so in the
+                    // conversation, then emit the error event.
+                    if case .error(let code, let message) = errorEvent {
+                        await endUnanswered(
+                            threadId: input.threadId,
+                            code: code,
+                            message: message,
+                            continuation: continuation
+                        )
+                    }
                     return
                 }
 
@@ -790,7 +867,12 @@ public actor TurnDispatcherActor {
                         } catch {
                             if requiresDurablePersistence {
                                 persistenceFailed = true
-                                continuation.yield(.error(code: "persistence_failed", message: "Native turn output could not be persisted"))
+                                await endUnanswered(
+                                    threadId: input.threadId,
+                                    code: "persistence_failed",
+                                    message: "Native turn output could not be persisted",
+                                    continuation: continuation
+                                )
                             }
                         }
                     }
@@ -802,11 +884,11 @@ public actor TurnDispatcherActor {
                 // tool call exists, re-running the prompt on the next engine would duplicate text or
                 // side-effects.  That is the same rule `TurnRetryClassifier` applies to error paths.
                 if sawVisibleOutput {
-                    continuation.yield(
-                        TurnEvent.error(
-                            code: "eof_before_result",
-                            message: "Engine stream ended before completing the turn after producing output"
-                        )
+                    await endUnanswered(
+                        threadId: input.threadId,
+                        code: "eof_before_result",
+                        message: "Engine stream ended before completing the turn after visible output",
+                        continuation: continuation
                     )
                     return
                 }
@@ -817,20 +899,32 @@ public actor TurnDispatcherActor {
                 }
 
                 // Last engine in the chain: the turn still ends with exactly one terminal event.
-                continuation.yield(
-                    TurnEvent.error(
-                        code: "eof_before_result",
-                        message: "Engine stream ended before completing the turn"
-                    )
+                await endUnanswered(
+                    threadId: input.threadId,
+                    code: "eof_before_result",
+                    message: "Engine stream ended before completing the turn",
+                    continuation: continuation
                 )
                 return
             }
         }
 
         if let lastErrorEvent {
-            continuation.yield(lastErrorEvent)
+            if case .error(let code, let message) = lastErrorEvent {
+                await endUnanswered(
+                    threadId: input.threadId,
+                    code: code,
+                    message: message,
+                    continuation: continuation
+                )
+            }
         } else {
-            continuation.yield(.error(code: "all_routes_held", message: "The selected engines are temporarily unavailable.\u{00A0} The turn can resume when a limit clears."))
+            await endUnanswered(
+                threadId: input.threadId,
+                code: "all_routes_held",
+                message: "The selected engines are temporarily unavailable.\u{00A0} The turn can resume when a limit clears.",
+                continuation: continuation
+            )
         }
     }
 

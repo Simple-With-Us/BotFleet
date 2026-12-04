@@ -9,6 +9,7 @@
 import Foundation
 #if os(macOS)
 import AVFoundation
+import Darwin
 import Speech
 #endif
 
@@ -802,17 +803,55 @@ public final class MacVoiceCaptureCoordinator: @unchecked Sendable {
         Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil
     }
 
+    /// Whether this process may raise a privacy prompt itself (BF-2743).
+    ///
+    /// TCC reads the usage descriptions of the RESPONSIBLE process, not of the
+    /// running bundle.  When another app's process tree starts BotFleet (an
+    /// agent harness, a terminal, an IDE), that app stays responsible, and a
+    /// prompt it has no usage description for aborts BotFleet with
+    /// `__TCC_CRASHING_DUE_TO_PRIVACY_VIOLATION__` even though BotFleet's own
+    /// Info.plist declares the string.  BOTFLEET-87 was this:  the build ran
+    /// inside ZCode's coalition, and ZCode declares no speech-recognition
+    /// string.  A status that is already decided is still read, because only
+    /// the prompt itself aborts;  an undecided one is reported as a refusal
+    /// until BotFleet is opened from Finder, the Dock or `open`.
+    public static var isOwnResponsibleProcess: Bool {
+        mayPromptForPrivacyAccess(responsiblePid: responsibleProcessId(), ownPid: getpid())
+    }
+
+    /// The pure rule behind `isOwnResponsibleProcess`:  prompt only when this
+    /// process is its own responsible process.  An unknown answer (the lookup
+    /// is missing or fails) keeps today's behaviour and allows the prompt.
+    public static func mayPromptForPrivacyAccess(responsiblePid: pid_t?, ownPid: pid_t) -> Bool {
+        guard let responsiblePid, responsiblePid > 0 else { return true }
+        return responsiblePid == ownPid
+    }
+
+    /// Asks libquarantine's `responsibility_get_pid_responsible_for_pid` which
+    /// process TCC will hold responsible for this one.  The symbol is looked
+    /// up at run time, so a system without it answers `nil`.
+    private static func responsibleProcessId() -> pid_t? {
+        typealias ResponsibleFor = @convention(c) (pid_t) -> pid_t
+        let defaultHandle = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
+        guard let symbol = dlsym(defaultHandle, "responsibility_get_pid_responsible_for_pid") else {
+            return nil
+        }
+        let responsibleFor = unsafeBitCast(symbol, to: ResponsibleFor.self)
+        return responsibleFor(getpid())
+    }
+
     /// Requests microphone and speech-recognition authorization.  Nothing is
     /// asked before the user asks for dictation, and a bundle missing the
     /// matching usage description is never asked at all.
     public static func requestPermissions() async -> PermissionOutcome {
         var micGranted = false
         var speechGranted = false
+        let mayPrompt = isOwnResponsibleProcess
         if microphoneUsageDescriptionDeclared {
-            micGranted = await requestMicrophoneAccess()
+            micGranted = await requestMicrophoneAccess(mayPrompt: mayPrompt)
         }
         if speechUsageDescriptionDeclared {
-            speechGranted = await requestSpeechAccess()
+            speechGranted = await requestSpeechAccess(mayPrompt: mayPrompt)
         }
         let hasInputDevice = AVCaptureDevice.default(for: .audio) != nil
         let localeSupported = SFSpeechRecognizer(locale: Locale.current) != nil
@@ -824,13 +863,14 @@ public final class MacVoiceCaptureCoordinator: @unchecked Sendable {
         )
     }
 
-    private static func requestMicrophoneAccess() async -> Bool {
+    private static func requestMicrophoneAccess(mayPrompt: Bool) async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             return true
         case .denied, .restricted:
             return false
         case .notDetermined:
+            guard mayPrompt else { return false }
             return await withCheckedContinuation { continuation in
                 AVCaptureDevice.requestAccess(for: .audio) { granted in
                     continuation.resume(returning: granted)
@@ -841,13 +881,14 @@ public final class MacVoiceCaptureCoordinator: @unchecked Sendable {
         }
     }
 
-    private static func requestSpeechAccess() async -> Bool {
+    private static func requestSpeechAccess(mayPrompt: Bool) async -> Bool {
         switch SFSpeechRecognizer.authorizationStatus() {
         case .authorized:
             return true
         case .denied, .restricted:
             return false
         case .notDetermined:
+            guard mayPrompt else { return false }
             return await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { status in
                     continuation.resume(returning: status == .authorized)

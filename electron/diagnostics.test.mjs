@@ -131,6 +131,7 @@ describe("buildDiagnosticsReport", () => {
         vps: { sshAlias: "" },
         profile: { name: "Ada" },
         instances: [{ driver: "claudeAgent", environment: { TOKEN: "hunter2" } }],
+        // scan:allow(synthetic placeholder key for log redaction test; not a real credential)
         note: "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
       },
       logTail: "",
@@ -169,11 +170,14 @@ describe("buildDiagnosticsReport", () => {
       appInfo,
       configSummary: {},
       logTail: [
+        // scan:allow(synthetic placeholder key for log redaction test; not a real credential)
         'config {"apiKey":"sk-proj-abcdefghijklmnop"}',
+        // scan:allow(synthetic test fixture for log redaction; not a real credential)
         "Authorization: Bearer abcdefghijklmnop",
         "password=hunter2000",
       ].join("\n"),
     });
+    // scan:allow(synthetic placeholder key for log redaction test; not a real credential)
     expect(report).not.toContain("sk-proj-abcdefghijklmnop");
     expect(report).not.toContain("abcdefghijklmnop");
     expect(report).not.toContain("hunter2000");
@@ -202,6 +206,7 @@ describe("buildDiagnosticsReport", () => {
     expect(report).toContain("«redacted");
   });
 
+  // scan:allow(synthetic test fixture for log redaction; not a real credential)
   it.each(["Bearer abcdefghijklmnop", "Basic dXNlcjpwYXNzd29yZA=="])(
     "masks the full Authorization credential for %s",
     (authorization) => {
@@ -222,6 +227,7 @@ describe("buildDiagnosticsReport", () => {
       configSummary: {},
       logTail: [
         "loading credential",
+        // scan:allow(synthetic test fixture for log redaction; not a real credential)
         "-----BEGIN PRIVATE KEY-----",
         "super-secret-line-one",
         "super-secret-line-two",

@@ -37,6 +37,18 @@ Use temporary data directories, free ports, `BOTFLEET_DISABLE_CONTAINER_RUNTIME=
 
 The Mac-asleep iPhone profile is a separate recipe, not a variant of the awake server-first one.  The topology note records that nothing on the Linux server dispatches APNs notifications while the Mac listener is asleep, so the profile names a real gap and its key stays false until a human runs it with the phone.  A receipt from `server-first-placement` never stands in for it, and the Mac-only startup never stands in for it either:  the two startup profiles are captured separately, and neither one is proof of the other.
 
+## Retired Recipes (Dec 1, 2026)
+
+The topology ruling of Nov 26 puts the server first with the native Mac app and iOS as clients, and BF-2514 retired the Mac's Node harness.  The Mac therefore does not become a worker for the server, and the recipes that need a Node harness on a Mac are retired with that ruling.
+
+**The retired recipes** are the twelve no seat has run:   `fresh-mac-only-install`, `server-first-placement`, `server-saturation-overflow`, `both-hosts-pressure-queue`, `disconnect-no-duplicate`, `mode-change-fence`, `forced-takeover-and-return`, `settings-saved-vs-applied`, `headroom-enforced-mac`, `rollback-keeps-epoch`, `connect-and-revert-clean` and `mac-high-cpu-accepted`.  Each of them starts a Node harness on the Mac and that harness no longer exists;  nine of them start a second one on the server as well, and `fresh-mac-only-install` starts only the Mac's.
+
+**The three owner hand runs** stay with the owner:   `headroom-enforced-server`, `other-apps-unchanged` and `server-first-mac-asleep-iphone`.  The last one starts a harness on the Mac too, so it cannot be run as it stands either, and whether it is kept is the owner's call.
+
+A retired recipe is not asserted and is not run.  It is also not satisfied: `scripts/check-placement-evidence.mjs` still requires all seventeen keys, so `placement-evidence` stays unmet, and the decommission gate that reads it stays unmet with it.  That is the consequence of the ruling, written down here so a reader does not take the retired recipes for pending work.
+
+BF-2559 closes on what shipped: the Mac-only default, the server's storage guard and the two inventories.  Mac-only work stays with the native app's own engine, and the Mac window reaches the server's bots as a client (BF-2721), not as a worker.
+
 The seven remaining keys are specified in [Headroom Evidence](headroom.md).  Together these are the plan's seventeen recipes; none may be replaced by a successful typecheck or a review decision.
 
 ## Candidate Packet Before Hand Runs

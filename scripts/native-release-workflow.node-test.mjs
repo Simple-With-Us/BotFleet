@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -135,11 +135,52 @@ test("ci.yml compiles the Mac app composition out of the required gate (BF-2628)
   assert.doesNotMatch(ci, /needs:[^\n]*mac-native-build/);
 });
 
-test("the native workflow is dispatch-only and never publishes", () => {
+test("the native workflow is dispatch-only and publishes in the same run", () => {
   assert.match(workflow, /workflow_dispatch:/);
   assert.doesNotMatch(workflow, /^\s+push:/m);
-  assert.doesNotMatch(workflow, /--draft=false/);
-  assert.doesNotMatch(workflow, /gh release edit/);
+  // Owner ruling 2026-12-02:  Mac app publishing is automatic and never
+  // waits on a manual publish.  The publish job runs after the asset
+  // jobs, flips the assembled draft live, and the flip step is the one
+  // place --draft=false may appear.
+  const publish = parseYaml(workflow).jobs.publish;
+  assert.deepEqual([...publish.needs].sort(), ["draft", "native-host-draft", "prepare"]);
+  assert.match(publish.if, /needs\.draft\.result == 'success'/);
+  // A skipped host attach counts only when no host was requested:  a
+  // failed host build skips the attach job, and the release must not
+  // publish without the requested artifact.
+  assert.match(publish.if, /needs\.native-host-draft\.result == 'skipped' && !inputs\.native-host/);
+  const flip = publish.steps.find((step) => step.name === "Publish the assembled draft and verify it is live");
+  assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false/);
+});
+
+test("the native release is published without taking the Latest slot", () => {
+  const publish = parseYaml(workflow).jobs.publish;
+  const flip = publish.steps.find((step) => step.name === "Publish the assembled draft and verify it is live");
+  // The native release carries Mac assets only, so it must not take the
+  // repository's Latest slot:  /releases/latest and the updater lookups that
+  // read it belong to the Electron release.
+  assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false --latest=false/);
+  assert.doesNotMatch(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false\s*$/m);
+});
+
+test("the draft is created only when the release lookup says it does not exist (BF-2635)", () => {
+  const draft = parseYaml(workflow).jobs.draft;
+  const create = draft.steps.find((step) => step.name === "Create or update the draft with the native asset set");
+  const run = create.run;
+  // The releases-by-tag API answers 404 for a draft, so the lookup reads the
+  // release with gh release view, which finds the draft this workflow made.
+  assert.match(run, /gh release view "\$tag" --repo "\$RELEASES_REPO" --json isDraft/);
+  assert.doesNotMatch(run, /releases\/tags/);
+  // Every failure is captured, and only a "release not found" answer falls
+  // through to the create;  a network, auth or rate-limit error stops the
+  // step with its own message instead of creating a second draft.
+  assert.match(run, /view_err=\$\(mktemp\)/);
+  assert.match(run, /2>"\$view_err"/);
+  assert.match(run, /elif grep -qi 'release not found' "\$view_err"; then/);
+  assert.match(run, /echo "::error::could not look up \$tag: \$\(cat "\$view_err"\)"/);
+  // A published release is still refused before any asset is replaced.
+  assert.match(run, /if \[ "\$is_draft" != true \]; then/);
+  assert.match(run, /refusing to replace its assets/);
 });
 
 test("the version is planned once from a full-history checkout", () => {
@@ -526,4 +567,127 @@ test("the release path regenerates the Mac plist, so the plist cannot be the onl
   // wrong, so assert the regeneration is still there.
   assert.match(localScript, /xcodegen generate/);
   assert.match(workflow, /xcodegen generate/);
+});
+
+// The optional native headless host (BF-2635) rides the same dispatch as an
+// opt-in job and shares what the app's release is pinned to:  one commit, one
+// planned build, one Developer ID certificate.  Its separation from the GUI
+// release is proved in scripts/native-host-independent-path.node-test.mjs;
+// these hold the host job to the release's own pins.
+test("the optional native host is built from the pinned commit with the app's planned build and certificate", () => {
+  const parsed = parseYaml(workflow);
+  const host = parsed.jobs["mac-native-host"];
+  const checkout = host.steps.find((step) => String(step.uses).startsWith("actions/checkout"));
+  assert.equal(checkout.with.ref, "${{ needs.prepare.outputs.sha }}");
+  assert.equal(checkout.with["persist-credentials"], false);
+  assert.equal(checkout.uses, parsed.jobs["mac-native"].steps[0].uses);
+  assert.equal(host.env.DEVELOPER_DIR, parsed.jobs["mac-native"].env.DEVELOPER_DIR);
+  assert.ok(host.steps.some((step) => step.run === "bash scripts/ios-assert-xcode.sh 27.0"));
+  const packager = host.steps.find((step) => step.name === "Package, sign and notarize the native host");
+  assert.equal(packager.env.BUILD, "${{ needs.prepare.outputs.build }}");
+  assert.match(packager.run, /--build "\$BUILD"/);
+  // The packager reads the notarization credentials itself, with the lane's
+  // own read token and from the folder that token covers.  The APPLE trio is
+  // never handed to it through the environment, so no step here carries it.
+  assert.equal(packager.env.INFISICAL_NATIVE_RELEASE_READ_TOKEN, "${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}");
+  assert.deepEqual(Object.keys(packager.env).sort(), ["BUILD", "INFISICAL_NATIVE_RELEASE_READ_TOKEN"]);
+  // It signs through the throwaway keychain the import step fills, with the
+  // identity selector the app's archive uses, and it never builds unsigned.
+  assert.match(packager.run, /--sign-identity "Developer ID Application"/);
+  assert.match(packager.run, /--keychain "\$RUNNER_TEMP\/native-host\.keychain-db"/);
+  assert.doesNotMatch(packager.run, /--unsigned-dev/);
+  const imported = host.steps.find((step) => step.name === "Import the Developer ID certificate into a throwaway keychain");
+  assert.match(imported.run, /KEYCHAIN="\$RUNNER_TEMP\/native-host\.keychain-db"/);
+  const certificate = host.steps.find((step) => step.uses === "./.github/actions/infisical-secrets");
+  assert.equal(certificate.name, "Load the Developer ID certificate for the native host");
+  assert.deepEqual(certificate.with.names.split(/\s+/), ["MAC_CERT_P12_BASE64", "MAC_CERT_PASSWORD"]);
+  assert.equal(certificate.with.required, certificate.with.names);
+  // The output lands outside the checkout:  the packager refuses to write
+  // inside the repository, and it refuses a dirty tree for a release build.
+  assert.match(packager.run, /--repo-root \./);
+  assert.match(packager.run, /--output "\$RUNNER_TEMP\/native-host"/);
+});
+
+test("the native host artifact is verified against the pins before anything is uploaded, and re-checked before it is attached", () => {
+  const parsed = parseYaml(workflow);
+  const host = parsed.jobs["mac-native-host"];
+  const names = host.steps.map((step) => step.name);
+  const order = ["Package, sign and notarize the native host",
+    "Verify the packaged native host against the pinned commit and build", "Stage the native host artifact and its receipt"];
+  const positions = order.map((name) => names.indexOf(name));
+  assert.ok(positions.every((position, index) => position > (positions[index - 1] ?? -1)), `host steps run out of order: ${names.join(", ")}`);
+  // The upload is the last step of the job, and its artifact is its own.
+  const upload = host.steps.at(-1);
+  assert.ok(String(upload.uses).startsWith("actions/upload-artifact"));
+  assert.equal(upload.with.name, "native-mac-host-release");
+  assert.notEqual(upload.with.name, parsed.jobs["mac-native"].steps.at(-1).with.name);
+  const verify = host.steps.find((step) => step.id === "verify");
+  assert.equal(verify.env.SOURCE_COMMIT, "${{ needs.prepare.outputs.sha }}");
+  assert.equal(verify.env.BUILD, "${{ needs.prepare.outputs.build }}");
+  assert.match(verify.run, /verify-native-host-artifact\.mjs release "\$RUNNER_TEMP\/native-host" \\\n\s+--source "\$SOURCE_COMMIT" --build "\$BUILD"\)" \|\| \{/);
+  const staged = host.steps.find((step) => step.name === "Stage the native host artifact and its receipt");
+  assert.equal(staged.env.ARTIFACT, "${{ steps.verify.outputs.artifact }}");
+  assert.match(staged.run, /cp "\$RUNNER_TEMP\/native-host\/\$ARTIFACT" "\$RUNNER_TEMP\/native-host-upload\/"/);
+
+  const attach = parsed.jobs["native-host-draft"];
+  assert.equal(attach.steps.find((step) => String(step.uses).startsWith("actions/download-artifact")).with.name, "native-mac-host-release");
+  const recheck = attach.steps.find((step) => step.name === "Verify the downloaded bytes are the ones the macOS job verified");
+  assert.equal(recheck.env.ARTIFACT_SHA256, "${{ needs.mac-native-host.outputs.artifact_sha256 }}");
+  assert.match(recheck.run, /release host-assets \\\n\s+--source "\$SOURCE_COMMIT" --build "\$BUILD" \\\n\s+--expect-artifact-sha256 "\$ARTIFACT_SHA256" --no-mount/);
+  const attachNames = attach.steps.map((step) => step.name);
+  assert.ok(attachNames.indexOf(recheck.name) < attachNames.indexOf("Attach the native host artifact to the draft"));
+  const attachStep = attach.steps.find((step) => step.name === "Attach the native host artifact to the draft");
+  assert.equal(attachStep.env.ARTIFACT, "${{ needs.mac-native-host.outputs.artifact }}");
+  // The same tag the app's draft job uploads to, the same draft guard, and
+  // only the verified artifact:  the receipt stays an Actions artifact.
+  assert.match(attachStep.run, /tag="v\$\{VERSION\}-\$\{BUILD\}\$\{NATIVE_TAG_SUFFIX\}"/);
+  // The draft state comes from gh release view, which resolves drafts;
+  // the releases-by-tag API 404s on them (run 46772489697).
+  assert.match(attachStep.run, /gh release view "\$tag" --repo "\$RELEASES_REPO" --json isDraft/);
+  assert.doesNotMatch(attachStep.run, /releases\/tags/);
+  assert.match(attachStep.run, /gh release upload "\$tag" "\$ARTIFACT" --repo "\$RELEASES_REPO" --clobber/);
+});
+
+/** Run the host job's verify step in real bash against a stand-in for the verifier, so the shipped step text is what is exercised. */
+function runHostVerifyStep(verifierStatus, verifierStdout) {
+  const step = parseYaml(workflow).jobs["mac-native-host"].steps.find((entry) => entry.id === "verify");
+  const directory = mkdtempSync(join(tmpdir(), "botfleet-native-host-verify-"));
+  try {
+    const bin = join(directory, "bin"), spoken = join(directory, "verifier.out"), output = join(directory, "github-output");
+    mkdirSync(bin);
+    writeFileSync(spoken, verifierStdout);
+    writeFileSync(output, "");
+    writeFileSync(join(bin, "node"), '#!/bin/sh\ncat "${SPOKEN}"\nexit "${VERIFIER_STATUS}"\n', { mode: 0o755 });
+    const result = runShell(
+      `export PATH="${bin}:$PATH"\nexport SPOKEN="${spoken}" VERIFIER_STATUS=${verifierStatus}\n` +
+        `export RUNNER_TEMP="${directory}" GITHUB_OUTPUT="${output}" SOURCE_COMMIT=${"a".repeat(40)} BUILD=202611270252\n` +
+        step.run);
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr, output: readFileSync(output, "utf8") };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("the host verify step hands the verifier's artifact and digest onward, and stops the job when the verifier refuses", () => {
+  const digest = "b".repeat(64), artifact = "BotFleetNativeHost-0.1.0-202611270252.dmg";
+  const passing = [
+    `PASS native host artifact ${artifact}: source ${"a".repeat(40)}, build 202611270252, arm64+x86_64, developer-id, signature verified, mounted and verified.`,
+    `artifact=${artifact}`,
+    `artifact_sha256=${digest}`,
+  ].join("\n");
+  const ok = runHostVerifyStep(0, passing);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /^PASS native host artifact/m);
+  assert.equal(ok.output, `artifact=${artifact}\nartifact_sha256=${digest}\n`);
+  // A refusal fails the step, and publishes no artifact or digest for a later
+  // job to attach.
+  const refused = runHostVerifyStep(1, "");
+  assert.equal(refused.status, 1);
+  assert.equal(refused.output, "");
+  assert.match(refused.stdout + refused.stderr, /did not verify against the pinned commit and build/);
+  // A pass line without a digest is not a pass:  the step fails rather than
+  // exporting an empty pin.
+  const truncated = runHostVerifyStep(0, `PASS native host artifact x.\nartifact=${artifact}\n`);
+  assert.equal(truncated.status, 1);
+  assert.equal(truncated.output, "");
 });

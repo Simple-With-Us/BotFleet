@@ -115,7 +115,12 @@ public actor ClaudeStreamRunner: EngineDriver {
         }
 
         let spec = Self.buildSpawnSpec(executable: executable, input: input)
-        let session = try await launcher.launch(spec: spec, threadId: input.threadId, engineId: engineId)
+        let session = try await launcher.launch(
+            spec: spec,
+            threadId: input.threadId,
+            engineId: engineId,
+            botId: input.botId
+        )
         let sessionToken = UUID()
         activeSessions[input.threadId] = session
         activeSessionTokens[input.threadId] = sessionToken

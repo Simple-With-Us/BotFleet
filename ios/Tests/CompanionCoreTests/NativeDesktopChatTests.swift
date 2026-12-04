@@ -135,6 +135,50 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["hello"])
     }
 
+    @Test("A turn the engine cannot start stays in the conversation with a plain explanation")
+    func missingEngineIsExplainedInTheConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        await fixture.engine.failWith(.spawnFailed("Executable 'muse-code-acp' not found"))
+        let chat = fixture.chat(registered: ["bot-a"])
+        var state = CompanionState()
+        state.hydrate(try await chat.start().snapshot.fleet)
+
+        for await frame in try await chat.send(botId: "bot-a", threadId: "thread-a", text: "is this working?") {
+            state.apply(frame)
+        }
+
+        let transcript = try #require(state.messages["thread-a"])
+        #expect(transcript.map(\.text) == [
+            "is this working?",
+            "This bot could not start on this Mac.\u{00A0} It could not find what it needs to run.",
+        ])
+        let explanation = try #require(transcript.last?.text)
+        for hidden in ["spawn", "ACP", "muse-code-acp", "harness", "coordinator", "engine", "turn"] {
+            #expect(!explanation.localizedCaseInsensitiveContains(hidden))
+        }
+        let stored = try await chat.recentTranscript(threadId: "thread-a")
+        #expect(stored.messages.map(\.text) == transcript.map(\.text))
+        #expect(await fixture.engine.prompts == ["is this working?"])
+    }
+
+    @Test("A turn that cannot start explains that in the conversation")
+    func unstartedTurnIsExplainedInTheConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+
+        await #expect(throws: NativeDesktopChatError.runtimeNotNative(botId: "bot-a")) {
+            _ = try await chat.send(botId: "bot-a", threadId: "thread-a", text: "is this working?")
+        }
+
+        let stored = try await chat.recentTranscript(threadId: "thread-a")
+        #expect(stored.messages.map(\.text) == ["This bot cannot reply on this Mac yet."])
+        #expect(await fixture.engine.prompts.isEmpty)
+    }
+
     @Test("A message to a bot that was not moved is refused before any engine runs")
     func sendBeforeStartIsFenced() async throws {
         let fixture = try await makeFixture()
@@ -292,6 +336,64 @@ struct NativeDesktopChatTests {
             Issue.record("Expected unregister after deleteBot to invalidate cached credentials immediately")
             return
         }
+    }
+
+    @Test("A room made on the native engine is listed with its own conversation and answers in")
+    func aRoomIsMadeListedAndAnsweredIn() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        try await fixture.register("bot-b", thread: "thread-b")
+        try await fixture.register("bot-c", thread: "thread-c")
+        let chat = fixture.chat(registered: ["bot-a", "bot-b"])
+        _ = try await chat.start()
+
+        let room = try await chat.createRoom(name: "Launch Crew", memberIds: ["bot-a", "bot-b"])
+        #expect(room.name == "Launch Crew")
+        #expect(room.memberIds == ["bot-a", "bot-b"])
+        // The room answers on one of its members, and it has its own
+        // conversation rather than one of the bots'.
+        #expect(room.defaultResponder.botId == "bot-a")
+        #expect(room.threadId != "thread-a")
+        #expect(room.threadId != "thread-b")
+
+        // The roster lists the room, with the transcript of its own thread.
+        let source = NativeDesktopFleetSource(database: fixture.database)
+        let snapshot = try await source.snapshot()
+        let listed = try #require(snapshot.fleet.groups.first)
+        #expect(listed.id == room.id)
+        #expect(listed.threadId == room.threadId)
+        #expect(listed.memberIds == ["bot-a", "bot-b"])
+        #expect(listed.messages?.isEmpty != false)
+
+        // A message in the room runs on the member that answers it, and it
+        // lands in the room's conversation.
+        for await _ in try await chat.send(
+            botId: "bot-a", threadId: room.threadId, text: "room turn", roomId: room.id
+        ) {}
+        let input = try #require(await fixture.engine.inputs.first)
+        #expect(input.threadId == room.threadId)
+        #expect(input.prompt == "room turn")
+        let transcript = try await source.recentTranscript(threadId: room.threadId)
+        #expect(transcript.messages.map(\.text) == ["room turn", "hi from native"])
+        // The bots' own conversations are untouched by the room's turn.
+        let botThread = try await source.recentTranscript(threadId: "thread-a")
+        #expect(botThread.messages.isEmpty)
+        // And the room's conversation is not the responder's, so it does
+        // not turn up in that bot's conversation list.
+        let bots = try await source.snapshot().fleet.bots
+        let responder = try #require(bots.first { $0.id == "bot-a" })
+        #expect(responder.tasks?.contains { $0.threadId == room.threadId } != true)
+
+        // A bot that is not a member cannot answer in the room, even
+        // though it has an engine on this Mac.
+        await #expect(throws: NativeDesktopChatError.roomNotOwned(roomId: room.id)) {
+            _ = try await chat.send(
+                botId: "bot-c", threadId: room.threadId, text: "not a member", roomId: room.id
+            )
+        }
+        let afterRefusal = try await source.recentTranscript(threadId: room.threadId)
+        #expect(afterRefusal.messages.map(\.text) == ["room turn", "hi from native"])
     }
 
     @Test("An owned secondary conversation survives reopening and sends to its own history")
@@ -573,10 +675,16 @@ private actor ChatFixtureEngine: EngineDriver {
     static let id = "chat-host-fixture"
     nonisolated let engineId = ChatFixtureEngine.id
     private(set) var inputs: [TurnInput] = []
+    private var failure: EngineDriverError?
     var prompts: [String] { inputs.map(\.prompt) }
+
+    func failWith(_ error: EngineDriverError) {
+        failure = error
+    }
 
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
         inputs.append(input)
+        if let failure { throw failure }
         return AsyncStream { continuation in
             continuation.yield(.textDelta("hi from native"))
             continuation.yield(.completed(stopReason: "end_turn", inputTokens: 1, outputTokens: 1))

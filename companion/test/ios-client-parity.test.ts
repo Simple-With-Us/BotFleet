@@ -73,11 +73,9 @@ describe("the native client against the allowlist", () => {
 });
 
 describe("the routes only the Mac window builds", () => {
-  // The Mac window is the computer, so it exports what the phone may not.
-  // Those routes are built in a file the phone does not compile, through a
-  // transport that takes its path as an argument, so `clientRoutes()` above
-  // stays the list of what the phone can reach.  This holds that line.
-  const exports = "MacFileExports.swift";
+  // The team library and file exports remain computer-only. The shared
+  // transport takes a path but the paired phone builds none of these calls.
+  const macFiles = ["MacFileExports.swift", "MacTeamImport.swift"];
 
   /** Whether a Swift source is wrapped, whole, in a macOS-only condition. */
   const compiledOnMacOnly = (source: string) =>
@@ -93,16 +91,20 @@ describe("the routes only the Mac window builds", () => {
     return [...found.values()];
   };
 
-  it("are written in a file the phone does not compile", () => {
-    expect(compiledOnMacOnly(read(exports))).toBe(true);
+  it("are written in files the phone does not compile", () => {
+    for (const file of macFiles) expect(compiledOnMacOnly(read(file)), file).toBe(true);
   });
 
   it("are routes the sidecar refuses the phone", () => {
     // A guard that matched nothing would pass forever.
-    const routes = macOnlyRoutes(exports);
+    const routes = macFiles.flatMap(macOnlyRoutes);
     expect(routes).toEqual(expect.arrayContaining([
       { method: "POST", path: "/api/teams/export" },
       { method: "GET", path: "/api/transcripts/export" },
+      { method: "POST", path: "/api/teams/preview" },
+      { method: "GET", path: "/api/teams/scout" },
+      { method: "GET", path: "/api/teams/scout/directory" },
+      { method: "POST", path: "/api/teams/import" },
     ]));
     for (const route of routes) {
       expect(denyReason({ ...route, authenticated: true }), `${route.method} ${route.path}`).not.toBeNull();
@@ -122,7 +124,7 @@ describe("the routes only the Mac window builds", () => {
         .filter(({ source }) => source.includes("computerRoute("))
         .map(({ file, source }) => ({ file, macOnly: compiledOnMacOnly(source) })),
     );
-    expect(callers).toEqual([{ file: exports, macOnly: true }]);
+    expect(callers).toEqual(macFiles.map((file) => ({ file, macOnly: true })));
   });
 });
 
