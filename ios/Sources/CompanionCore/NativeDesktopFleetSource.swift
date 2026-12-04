@@ -1,12 +1,21 @@
 import Foundation
 
-/// A stored bot the window could not show, and why.
+/// A stored record the window could not show, and why.  The subject says
+/// whether the record is a bot or a room, so a room's id is never reported
+/// as a missing bot.
 public struct NativeDesktopFleetSkip: Equatable, Sendable {
+    public enum Subject: Equatable, Sendable {
+        case bot
+        case room
+    }
+
     public let botId: String
+    public let subject: Subject
     public let reason: String
 
-    public init(botId: String, reason: String) {
+    public init(botId: String, subject: Subject = .bot, reason: String) {
         self.botId = botId
+        self.subject = subject
         self.reason = reason
     }
 }
@@ -107,19 +116,26 @@ public struct NativeDesktopFleetSource: Sendable {
             guard let data = record.rawJSON.data(using: .utf8),
                   var room = try? decoder.decode(Room.self, from: data) else {
                 skipped.append(NativeDesktopFleetSkip(
-                    botId: record.id, reason: "the stored record does not decode as a room"
+                    botId: record.id, subject: .room, reason: "the stored record does not decode as a room"
                 ))
                 continue
             }
             guard room.id == record.id else {
                 skipped.append(NativeDesktopFleetSkip(
-                    botId: record.id, reason: "the stored record names another room id"
+                    botId: record.id, subject: .room, reason: "the stored record names another room id"
                 ))
                 continue
             }
-            let page = try? await recentTranscript(threadId: record.threadId)
-            room.messages = page?.messages
-            room.hasMore = page?.hasMore
+            do {
+                let page = try await recentTranscript(threadId: record.threadId)
+                room.messages = page.messages
+                room.hasMore = page.hasMore
+            } catch {
+                skipped.append(NativeDesktopFleetSkip(
+                    botId: record.id, subject: .room, reason: "the stored transcript cannot be read"
+                ))
+                continue
+            }
             rooms.append(room)
         }
         var nativeRooms = try await database.loadNativeRooms()
