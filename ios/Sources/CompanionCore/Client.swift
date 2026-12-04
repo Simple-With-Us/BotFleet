@@ -463,7 +463,10 @@ public struct CompanionClient: Sendable {
 
     // MARK: - Requests
 
-    private func makeRequest(_ method: String, _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil, percentEncodedPath: Bool = false) throws -> URLRequest {
+    private func makeRequest(
+        _ method: String, _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil,
+        percentEncodedPath: Bool = false, percentEncodedQuery: String? = nil
+    ) throws -> URLRequest {
         guard let base = connection.baseURL,
               var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
         else { throw APIError.badURL }
@@ -472,7 +475,8 @@ public struct CompanionClient: Sendable {
         } else {
             components.path = path
         }
-        components.queryItems = query.isEmpty ? nil : query
+        if let percentEncodedQuery { components.percentEncodedQuery = percentEncodedQuery }
+        else { components.queryItems = query.isEmpty ? nil : query }
         guard let url = components.url else { throw APIError.badURL }
         if let hostOrigin, !hostOrigin.contains(url) { throw SavedHostError.differentOrigin }
 
@@ -501,9 +505,10 @@ public struct CompanionClient: Sendable {
         _ method: String,
         _ path: String,
         encodedBody body: Body,
-        percentEncodedPath: Bool = false
+        percentEncodedPath: Bool = false,
+        query: [URLQueryItem] = []
     ) throws -> URLRequest {
-        var request = try makeRequest(method, path, percentEncodedPath: percentEncodedPath)
+        var request = try makeRequest(method, path, query: query, percentEncodedPath: percentEncodedPath)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
         return request
@@ -572,21 +577,31 @@ public struct CompanionClient: Sendable {
         throw APIError.status(code: http.statusCode, message: message)
     }
 
-    /// A route only the Mac window builds, such as the exports in
-    /// `MacFileExports.swift`.  It goes by the same address, token, gate
+    /// A route only the Mac window builds, such as team import or file
+    /// export. It goes by the same address, token, gate
     /// credential and origin fence as every other call.  The path arrives as
     /// an argument rather than written here, so this file stays the list of
     /// routes the paired phone can reach;  the test that reads it also holds
     /// every caller of this method inside a file the phone does not compile.
     /// `timeout` is the idle interval in seconds;  an export that reads the
     /// whole store before its first byte takes a longer one.
+    static func computerQuery(_ query: [URLQueryItem]) -> String? {
+        guard !query.isEmpty else { return nil }
+        var components = URLComponents()
+        components.queryItems = query
+        // URLComponents leaves '+' alone. The harness's URLSearchParams
+        // treats it as a space, so encode the literal before sending it.
+        return components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    }
+
     func computerRoute(
         _ method: String,
         _ path: String,
         body: Data? = nil,
+        query: [URLQueryItem] = [],
         timeout: TimeInterval = 20
     ) async throws -> Data {
-        var request = try makeRequest(method, path)
+        var request = try makeRequest(method, path, percentEncodedQuery: Self.computerQuery(query))
         request.timeoutInterval = timeout
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1190,9 +1205,10 @@ public struct CompanionClient: Sendable {
     /// Section and Pin Message, through the desktop's bot PATCH.  The sidecar
     /// refuses any field `BotOrganizePatch` cannot encode, so nothing else
     /// about the bot can change through this call.
-    public func organizeBot(id: String, patch: BotOrganizePatch) async throws -> Bot {
-        try await send(
-            try makeRequest("PATCH", "/api/bots/\(id)", encodedBody: patch),
+    public func organizeBot(id: String, patch: BotOrganizePatch, preserveSectionChief: Bool = false) async throws -> Bot {
+        let query = preserveSectionChief ? [URLQueryItem(name: "preserveSectionChief", value: "true")] : []
+        return try await send(
+            try makeRequest("PATCH", "/api/bots/\(id)", encodedBody: patch, query: query),
             as: BotResponse.self
         ).bot
     }
