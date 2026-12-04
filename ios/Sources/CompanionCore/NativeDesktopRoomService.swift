@@ -64,7 +64,8 @@ actor NativeDesktopRoomService {
     func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw NativeDesktopChatError.emptyMessage }
-        guard let room = try await database.loadNativeRoom(id: roomId), room.threadId == threadId else {
+        guard let room = try await database.loadNativeRoom(id: roomId) ?? database.loadRoom(id: roomId),
+              room.threadId == threadId else {
             throw NativeDesktopRoomError.wrongThread
         }
         let roster = try await storedBots()
@@ -153,6 +154,12 @@ actor NativeDesktopRoomService {
     }
 
     private func speak(_ botId: String, in state: Room, output: AsyncStream<Frame>.Continuation) async throws -> String? {
+        // A member the Node harness still owns is fenced before any turn
+        // preparation, so the room round names that fence instead of
+        // whatever a later preparation step happens to report.
+        guard await engineSwitch.owner(for: botId) == .nativeSwift else {
+            throw NativeDesktopChatError.runtimeNotNative(botId: botId)
+        }
         let roster = try await storedBots()
         let members = state.memberIds.compactMap { roster[$0] }
         guard let speaker = members.first(where: { $0.id == botId }), speaker.hidden != true, !speaker.isOff else { return nil }
