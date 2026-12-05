@@ -607,6 +607,14 @@ struct MacDetailChatView: View {
                 }
                 .id(session.composerTarget)
 
+                if let card = session.visibleNativePresetCard {
+                    Divider()
+                    MacNativePresetQuestionCard(question: card.question) { choice in
+                        await session.answerNativePreset(choice, for: card)
+                    }
+                    .id(card.question.id)
+                }
+
                 Divider()
 
                 factsStrip

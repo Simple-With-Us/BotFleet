@@ -189,6 +189,7 @@ private final class SupervisedProcessState: @unchecked Sendable {
         }
         try data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            try NativeCodexQuestionWrite.checkIfScoped()
             var totalWritten = 0
             while totalWritten < rawBuffer.count {
                 let n = Darwin.write(fd, base.advanced(by: totalWritten), rawBuffer.count - totalWritten)
@@ -620,6 +621,7 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
             stdoutLines: stdoutLines,
             stderrChunks: stderrChunks,
             writeStdinLine: { line in
+                try NativeCodexQuestionWrite.checkIfScoped()
                 if let tee {
                     tee(NativeProtocolRecord(engineId: engineId, threadId: threadId, direction: .outbound, line: line))
                 }

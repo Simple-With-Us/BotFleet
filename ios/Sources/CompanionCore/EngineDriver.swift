@@ -74,6 +74,8 @@ public enum TurnEvent: Equatable, Sendable, Codable {
     case toolCall(id: String, name: String, argumentsJSON: String)
     case toolResult(id: String, output: String, isError: Bool)
     case permissionRequest(id: String, tool: String, description: String)
+    case questionPresented
+    case questionResolved
     case configUpdated(key: String, value: String)
     case completed(stopReason: String, inputTokens: Int?, outputTokens: Int?)
     case error(code: String, message: String)
@@ -85,9 +87,9 @@ public enum TurnEvent: Equatable, Sendable, Codable {
             return !text.isEmpty
         case .reasoningDelta(let text):
             return !text.isEmpty
-        case .toolCall, .toolResult, .permissionRequest:
+        case .toolCall, .toolResult, .permissionRequest, .questionPresented:
             return true
-        case .sessionStarted, .configUpdated, .completed, .error:
+        case .sessionStarted, .configUpdated, .completed, .error, .questionResolved:
             return false
         }
     }
@@ -597,18 +599,33 @@ public actor TurnDispatcherActor {
         )
 
         let generation = UUID()
-        let task = Task { [weak self] in
+        var presetScope = NativeCodexPresetScope.current
+        if transcriptOwner != .dispatcher || presetScope?.matches(input) != true || presetScope?.generation != nil {
+            presetScope = nil
+        }
+        presetScope?.generation = generation
+
+        let task = Task { [weak self, presetScope] in
             guard let self else {
                 continuation.finish()
                 return
             }
-            await self.runTurnPipeline(
-                input: input,
-                fallbackChain: fallbackChain,
-                transcriptOwner: transcriptOwner,
-                generation: generation,
-                continuation: continuation
-            )
+            let scope: NativeCodexPresetScope?
+            if let presetScope, await presetScope.questions.bind(generation: generation) {
+                scope = presetScope
+            } else {
+                scope = nil
+            }
+            await NativeCodexPresetScope.$current.withValue(scope) {
+                await self.runTurnPipeline(
+                    input: input,
+                    fallbackChain: fallbackChain,
+                    transcriptOwner: transcriptOwner,
+                    generation: generation,
+                    continuation: continuation
+                )
+            }
+            await scope?.questions.close()
         }
 
         activeTurns[input.threadId] = ActiveTurnContext(
@@ -778,9 +795,13 @@ public actor TurnDispatcherActor {
                 var didComplete = false
                 var activityPrefix = ""
                 var pendingWorkTools: Set<String> = []
+                var presetScope = NativeCodexPresetScope.current
+                presetScope?.attempt = UUID()
 
                 do {
-                    let driverStream = try await driver.sendTurn(input: engineInput)
+                    let driverStream = try await NativeCodexPresetScope.$current.withValue(presetScope) {
+                        try await driver.sendTurn(input: engineInput)
+                    }
                     let outcome = await consumeWithStallWatchdog(
                         driverStream: driverStream,
                         driver: driver,
@@ -839,6 +860,13 @@ public actor TurnDispatcherActor {
                 if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return }
 
                 if let err = terminalError, !didComplete {
+                    // The watchdog can stop the event stream just before the
+                    // mailbox presents a question. The original attempt still
+                    // owns that visible work even if its marker was dropped.
+                    if !sawVisibleOutput, let presetScope, let attempt = presetScope.attempt {
+                        sawVisibleOutput = await presetScope.questions.didPresent(generation: generation, attempt: attempt)
+                        guard !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation) else { return }
+                    }
                     await recovery.markUnhealthy(route: route)
                     let limit = NativeEngineLimitClassifier.classify(code: err.code, message: err.message)
                     if let limit {
