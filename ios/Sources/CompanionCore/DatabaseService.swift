@@ -1005,20 +1005,50 @@ public actor DatabaseService {
         _ = try writeMessage(message, insertOnly: false)
     }
 
-    /// Claims the message ID without overwriting any existing row.
-    func insertMessageIfAbsent(_ message: MessageRecord) throws -> Bool {
-        guard !message.id.isEmpty, !message.id.utf8.contains(0) else {
-            throw DatabaseError.executionFailed("Invalid native message ID")
-        }
+    enum CompanionPromptClaim: Sendable {
+        case stored
+        case duplicate
+        case invalidMessageId
+        case conversationUnavailable
+    }
+
+    /// Recheck the paired conversation and claim the prompt in one transaction.
+    /// A deleted conversation cannot be recreated by an in-flight send.
+    func claimCompanionPrompt(_ message: MessageRecord, botId: String, roomId: String?) throws -> CompanionPromptClaim {
+        guard !message.id.isEmpty, !message.id.utf8.contains(0) else { return .invalidMessageId }
+        guard !message.threadId.isEmpty, !message.threadId.utf8.contains(0),
+              !botId.isEmpty, !botId.utf8.contains(0),
+              roomId.map({ !$0.isEmpty && !$0.utf8.contains(0) }) ?? true else { return .conversationUnavailable }
+        try Task.checkCancellation()
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
-            let inserted = try writeMessage(message, insertOnly: true)
+            let claim: CompanionPromptClaim
+            if try canClaimCompanionPrompt(threadId: message.threadId, botId: botId, roomId: roomId) {
+                try Task.checkCancellation()
+                claim = try writeMessage(message, insertOnly: true) ? .stored : .duplicate
+            } else {
+                claim = .conversationUnavailable
+            }
             try execute(sql: "COMMIT;")
-            return inserted
+            return claim
         } catch {
             try? execute(sql: "ROLLBACK;")
             throw error
         }
+    }
+
+    private func canClaimCompanionPrompt(threadId: String, botId: String, roomId: String?) throws -> Bool {
+        guard let thread = try loadThread(id: threadId),
+              thread.id.utf8.elementsEqual(threadId.utf8),
+              try containsBot(id: botId) else { return false }
+        if let roomId {
+            guard thread.botId == nil,
+                  let room = try loadRoom(id: roomId),
+                  room.id.utf8.elementsEqual(roomId.utf8),
+                  room.threadId.utf8.elementsEqual(threadId.utf8) else { return false }
+            return room.memberIds.contains { $0.utf8.elementsEqual(botId.utf8) }
+        }
+        return thread.botId?.utf8.elementsEqual(botId.utf8) == true
     }
 
     private func writeMessage(_ message: MessageRecord, insertOnly: Bool) throws -> Bool {
@@ -2352,7 +2382,11 @@ public actor DatabaseService {
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: break
+        case SQLITE_DONE: return nil
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
 
         let threadId = String(cString: sqlite3_column_text(stmt, 0))
         let title = String(cString: sqlite3_column_text(stmt, 1))

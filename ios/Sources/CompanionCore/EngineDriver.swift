@@ -456,10 +456,10 @@ public struct BoundedTurnEventBuffer: Sendable {
 /// Trusted caller identity retained through the turn and driver teardown.
 enum NativeTurnOrigin: Sendable {
     case unscoped
-    case companion(userMessageId: String)
+    case companion(userMessageId: String, roomId: String? = nil)
 
     var userMessageId: String? {
-        if case .companion(let id) = self { return id }
+        if case .companion(let id, _) = self { return id }
         return nil
     }
 }
@@ -673,7 +673,7 @@ public actor TurnDispatcherActor {
                 transcriptOwner: transcriptOwner,
                 generation: generation,
                 continuation: continuation,
-                userMessageId: origin.userMessageId,
+                origin: origin,
                 pendingAdmission: admission.map { ($0, stream) },
                 turnTools: turnTools
             )
@@ -774,13 +774,74 @@ public actor TurnDispatcherActor {
         continuation.yield(.error(code: code, message: message))
     }
 
+    private func prepareCompanionTurn(
+        input: TurnInput, userMessageId: String, roomId: String?, turnTools: NativeTurnToolsActor?
+    ) async throws -> TurnInput {
+        try Task.checkCancellation()
+        let preparation = if let turnTools {
+            await turnTools.prepare(botId: input.botId)
+        } else {
+            input.toolPreparation
+        }
+        let prepared: TurnInput
+        do {
+            prepared = try input.withToolPreparation(preparation)
+        } catch {
+            throw EngineDriverError.protocolError(
+                code: "tool_preparation_failed", message: "Native turn tools could not be prepared"
+            )
+        }
+        try Task.checkCancellation()
+
+        let claim: DatabaseService.CompanionPromptClaim
+        do {
+            guard let database else { throw DatabaseError.openFailed("Native turn store unavailable") }
+            claim = try await database.claimCompanionPrompt(
+                MessageRecord(
+                    id: userMessageId,
+                    threadId: input.threadId,
+                    role: "user",
+                    kind: "text",
+                    content: input.prompt,
+                    createdAt: Date().timeIntervalSince1970,
+                    model: input.modelId
+                ),
+                botId: input.botId, roomId: roomId
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if requiresDurablePersistence { persistenceFailed = true }
+            throw EngineDriverError.protocolError(
+                code: "persistence_failed", message: "Native turn input could not be persisted"
+            )
+        }
+
+        switch claim {
+        case .stored:
+            // The committed user message is also the durable acceptance receipt.
+            // A transport retry cannot safely repeat an accepted turn's tool work.
+            return prepared
+        case .duplicate:
+            throw EngineDriverError.protocolError(
+                code: "duplicate_user_message_id", message: "The message ID is already in use"
+            )
+        case .invalidMessageId:
+            throw EngineDriverError.protocolError(
+                code: "invalid_user_message_id", message: "The message ID is invalid"
+            )
+        case .conversationUnavailable:
+            throw NativeDesktopChatError.threadNotOwned(threadId: input.threadId)
+        }
+    }
+
     private func runTurnPipeline(
         input originalInput: TurnInput,
         fallbackChain: [any EngineDriver],
         transcriptOwner: NativeTranscriptOwner,
         generation: UUID,
         continuation: AsyncStream<TurnEvent>.Continuation,
-        userMessageId: String?,
+        origin: NativeTurnOrigin,
         pendingAdmission: (CheckedContinuation<AsyncStream<TurnEvent>, Error>, AsyncStream<TurnEvent>)?,
         turnTools: NativeTurnToolsActor?
     ) async {
@@ -789,36 +850,25 @@ public actor TurnDispatcherActor {
             continuation.finish()
         }
 
-        if let userMessageId, let (admission, stream) = pendingAdmission {
+        let input: TurnInput
+        if case .companion(let userMessageId, let roomId) = origin, let (admission, stream) = pendingAdmission {
             do {
-                try Task.checkCancellation()
-                guard let database else {
-                    throw EngineDriverError.protocolError(
-                        code: "persistence_failed", message: "Native turn input could not be persisted"
-                    )
-                }
-                let inserted = try await database.insertMessageIfAbsent(
-                    MessageRecord(
-                        id: userMessageId,
-                        threadId: originalInput.threadId,
-                        role: "user",
-                        kind: "text",
-                        content: originalInput.prompt,
-                        createdAt: Date().timeIntervalSince1970,
-                        model: originalInput.modelId
-                    )
+                input = try await prepareCompanionTurn(
+                    input: originalInput, userMessageId: userMessageId, roomId: roomId, turnTools: turnTools
                 )
-                guard inserted else {
-                    throw EngineDriverError.protocolError(
-                        code: "duplicate_user_message_id", message: "The message ID is already in use"
-                    )
-                }
                 admission.resume(returning: stream)
+            } catch is CancellationError {
+                admission.resume(throwing: EngineDriverError.cancelled(threadId: originalInput.threadId))
+                return
             } catch {
                 admission.resume(throwing: error)
                 return
             }
-        } else if transcriptOwner == .dispatcher, let database {
+        } else {
+            input = originalInput
+        }
+
+        if pendingAdmission == nil, transcriptOwner == .dispatcher, let database {
             do {
                 let now = Date().timeIntervalSince1970
                 // Preserve the existing title and bot ownership when persisting a
@@ -858,22 +908,6 @@ public actor TurnDispatcherActor {
                     return
                 }
             }
-        }
-
-        let input: TurnInput
-        if let turnTools {
-            guard !Task.isCancelled, dispatchIsCurrent(threadId: originalInput.threadId, generation: generation) else { return }
-            do {
-                input = try originalInput.withToolPreparation(await turnTools.prepare(botId: originalInput.botId))
-            } catch {
-                await endUnanswered(
-                    threadId: originalInput.threadId, code: "tool_preparation_failed",
-                    message: "Native turn tools could not be prepared", continuation: continuation
-                )
-                return
-            }
-        } else {
-            input = originalInput
         }
 
         var accumulatedText = ""
@@ -1148,7 +1182,7 @@ public actor EngineCoordinatorActor {
         async throws -> AsyncStream<TurnEvent> {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let preparedInput: TurnInput
-        if case .companion = origin, turnTools != nil {
+        if case .companion = origin, transcriptOwner == .dispatcher {
             preparedInput = input
         } else if let turnTools {
             preparedInput = try input.withToolPreparation(await turnTools.prepare(botId: input.botId))

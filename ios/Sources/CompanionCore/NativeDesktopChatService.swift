@@ -190,7 +190,7 @@ public actor NativeDesktopChatService {
         botId: String, threadId: String, text: String, roomId: String? = nil, userMessageId: String
     ) async throws -> AsyncStream<TurnEvent> {
         try await send(botId: botId, threadId: threadId, text: text, roomId: roomId,
-                       origin: .companion(userMessageId: userMessageId))
+                       origin: .companion(userMessageId: userMessageId, roomId: roomId))
     }
 
     private func send(
@@ -242,6 +242,8 @@ public actor NativeDesktopChatService {
             try await refuse(.turnAlreadyActive(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
         } catch {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
+            // A refused receipt cannot add a notice to a conversation that changed owners.
+            if case .threadNotOwned? = error as? NativeDesktopChatError { throw error }
             if case .protocolError(code: "duplicate_user_message_id", message: _)? = error as? EngineDriverError {
                 throw error
             }
