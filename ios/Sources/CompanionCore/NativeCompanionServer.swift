@@ -2126,7 +2126,7 @@ public actor NativeCompanionServer {
         return nil
     }
 
-    private static func isValidIdentifier(_ value: String) -> Bool {
+    static func isValidIdentifier(_ value: String) -> Bool {
         guard !value.isEmpty else { return false }
         return value.unicodeScalars.allSatisfy { scalar in
             CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_"
