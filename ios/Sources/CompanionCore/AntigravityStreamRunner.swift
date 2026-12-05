@@ -140,7 +140,7 @@ public actor AntigravityStreamRunner: EngineDriver {
             useStdin: useStdin
         )
         try Task.checkCancellation()
-        let session = try await launcher.launch(
+        let session = try await launcher.launchTurn(
             spec: spec,
             threadId: input.threadId,
             engineId: engineId,

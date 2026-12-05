@@ -122,16 +122,6 @@ actor NativeHostExecutionContext: NativeExecutionContextSource, NativeEventWaitW
     }
 }
 
-/// Trusted only within the task that dispatches one Room speaker's turn.
-struct NativeRoomLaunchAuthority: Sendable {
-    @TaskLocal static var current: NativeRoomLaunchAuthority?
-
-    let roomId: String
-    let roomThreadId: String
-    let invocationId: String
-    let responderBotId: String
-}
-
 /// The launch ledger contains only sessions this host launched, and never infers ownership from a PID probe.
 /// Public so the Mac app composition can reuse the same owned-process source as the headless host.
 public actor NativeHostProcessLedger: EngineProcessLauncher, NativeEventWaitProcessOwnershipSource {
@@ -173,11 +163,15 @@ public actor NativeHostProcessLedger: EngineProcessLauncher, NativeEventWaitProc
                 throw NativeRuntimeServicesError.stopped
             }
             try Task.checkCancellation()
+            try authority.lifetime.promptGate.check()
             let session = try await launch(spec: spec, threadId: threadId, engineId: engineId, ownerBotId: botId)
-            if Task.isCancelled {
+            do {
+                try Task.checkCancellation()
+                try authority.lifetime.promptGate.check()
+            } catch {
                 await session.cancel()
                 _ = await session.waitForExit()
-                throw CancellationError()
+                throw error
             }
             return session
         }

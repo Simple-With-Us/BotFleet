@@ -219,6 +219,7 @@ public struct EngineProcessSession: Sendable {
     public let closeStdin: @Sendable () async -> Void
     public let cancel: @Sendable () async -> Void
     public let waitForExit: @Sendable () async -> ProcessExitReason
+    private(set) var isRoomProcess = false
 
     public init(
         pid: Int32,
@@ -241,6 +242,19 @@ public struct EngineProcessSession: Sendable {
     func cancelAndWaitForExit() async {
         await cancel()
         _ = await waitForExit()
+    }
+
+    func ownedByRoom(
+        writeStdinLine: @escaping @Sendable (String) async throws -> Void,
+        cancel: @escaping @Sendable () async -> Void,
+        waitForExit: @escaping @Sendable () async -> ProcessExitReason
+    ) -> Self {
+        var session = Self(
+            pid: pid, stdoutLines: stdoutLines, stderrChunks: stderrChunks,
+            writeStdinLine: writeStdinLine, closeStdin: closeStdin, cancel: cancel, waitForExit: waitForExit
+        )
+        session.isRoomProcess = true
+        return session
     }
 }
 
@@ -275,6 +289,31 @@ extension EngineProcessLauncher {
         botId: String
     ) async throws -> EngineProcessSession {
         try await launch(spec: spec, threadId: threadId, engineId: engineId)
+    }
+
+    func launchTurn(
+        spec: EngineSpawnSpec,
+        threadId: String,
+        engineId: String,
+        botId: String
+    ) async throws -> EngineProcessSession {
+        guard let authority = NativeRoomLaunchAuthority.current else {
+            return try await launch(spec: spec, threadId: threadId, engineId: engineId, botId: botId)
+        }
+        guard threadId.utf8.elementsEqual(authority.invocationId.utf8),
+              botId.utf8.elementsEqual(authority.responderBotId.utf8) else {
+            throw EngineDriverError.cancelled(threadId: threadId)
+        }
+        try authority.lifetime.promptGate.check()
+        let session = try await launch(spec: spec, threadId: threadId, engineId: engineId, botId: botId)
+        let tracked = authority.lifetime.track(session)
+        do {
+            try authority.lifetime.promptGate.check()
+        } catch {
+            await tracked.cancelAndWaitForExit()
+            throw error
+        }
+        return tracked
     }
 }
 
@@ -482,6 +521,7 @@ public actor TurnDispatcherActor {
         let botId: String
         let origin: NativeTurnOrigin
         let transcriptOwner: NativeTranscriptOwner
+        let roomInvocation: NativeRoomInvocationLifetime?
         var currentEngine: any EngineDriver
         var currentModelId: String?
         let task: Task<Void, Never>
@@ -494,6 +534,7 @@ public actor TurnDispatcherActor {
         let botId: String
         let origin: NativeTurnOrigin
         let transcriptOwner: NativeTranscriptOwner
+        let roomInvocation: NativeRoomInvocationLifetime?
         let task: Task<Void, Never>
     }
     private var cancellations: [UUID: Cancellation] = [:]
@@ -570,10 +611,12 @@ public actor TurnDispatcherActor {
 
     private func cancelTurn(threadId: String, generation: UUID) async {
         guard let task = beginCancellation(threadId: threadId, generation: generation) else { return }
-        let roomPipeline = cancellations[generation]?.transcriptOwner == .room ? unsettledTasks[generation] : nil
+        let cancellation = cancellations[generation]
+        let roomPipeline = cancellation?.transcriptOwner == .room ? unsettledTasks[generation] : nil
         await task.value
         // A Room cannot release its speaker while the launcher still owns the process handoff.
         await roomPipeline?.value
+        await cancellation?.roomInvocation?.cancelProcessesAndWait()
         finishCancellation(threadId: threadId, generation: generation)
     }
 
@@ -583,11 +626,12 @@ public actor TurnDispatcherActor {
             return cancellation.threadId == threadId ? cancellation.task : nil
         }
         guard let active = activeTurns[threadId], active.generation == generation else { return nil }
+        active.roomInvocation?.promptGate.revoke()
         let driver = active.currentEngine
         let task = Task { await driver.cancelTurn(threadId: threadId) }
         cancellations[generation] = Cancellation(
             threadId: threadId, botId: active.botId, origin: active.origin,
-            transcriptOwner: active.transcriptOwner, task: task
+            transcriptOwner: active.transcriptOwner, roomInvocation: active.roomInvocation, task: task
         )
         cancellationByThread[threadId] = generation
         activeTurns.removeValue(forKey: threadId)
@@ -693,6 +737,7 @@ public actor TurnDispatcherActor {
             botId: input.botId,
             origin: origin,
             transcriptOwner: transcriptOwner,
+            roomInvocation: transcriptOwner == .room ? NativeRoomLaunchAuthority.current?.lifetime : nil,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
             task: task

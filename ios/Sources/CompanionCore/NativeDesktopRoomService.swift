@@ -192,12 +192,19 @@ actor NativeDesktopRoomService {
             if let current = try await storedBots()[botId], current.id.utf8.elementsEqual(botId.utf8),
                current.hidden != true, !current.isOff {
                 try Task.checkCancellation()
-                reply = try await runSpeaker(current, input: input, in: state, authority: authority, output: output)
+                reply = try await withTaskCancellationHandler {
+                    try await runSpeaker(current, input: input, in: state, authority: authority, output: output)
+                } onCancel: {
+                    authority.lifetime.promptGate.revoke()
+                }
             }
         } catch {
             // The provider ID is private to this invocation.  Join its exact
             // teardown before releasing the native-vs-Node ownership fence.
-            if Task.isCancelled { await engineCoordinator.cancelTurn(threadId: providerId) }
+            if Task.isCancelled {
+                await engineCoordinator.cancelTurn(threadId: providerId)
+                await authority.lifetime.cancelProcessesAndWait()
+            }
             await engineSwitch.endTurn(botId: botId, turnId: providerId)
             throw error
         }
