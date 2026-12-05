@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { parse as parseYaml } from "yaml";
+import { generateAppcast } from "./native-appcast.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const workflow = readFileSync(join(ROOT, ".github/workflows/native-mac-release.yml"), "utf8");
@@ -153,14 +155,138 @@ test("the native workflow is dispatch-only and publishes in the same run", () =>
   assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false/);
 });
 
-test("the native release is published without taking the Latest slot", () => {
-  const publish = parseYaml(workflow).jobs.publish;
-  const flip = publish.steps.find((step) => step.name === "Publish the assembled draft and verify it is live");
-  // The native release carries Mac assets only, so it must not take the
-  // repository's Latest slot:  /releases/latest and the updater lookups that
-  // read it belong to the Electron release.
+test("only the guarded promotion job advances Latest", () => {
+  const parsed = parseYaml(workflow);
+  const { prepare, publish, promote } = parsed.jobs;
+  const flip = publish.steps.find((step) => step.id === "publish");
   assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false --latest=false/);
-  assert.doesNotMatch(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false\s*$/m);
+  assert.equal(parsed.on.workflow_dispatch.inputs["promote-tag"].type, "string");
+  assert.equal(prepare.if, "${{ !inputs.promote-tag }}");
+  assert.deepEqual(promote.needs, ["prepare", "publish"]);
+  assert.match(promote.if, /!cancelled\(\) && \(inputs\.promote-tag != '' \|\|/);
+  assert.match(promote.if, /github\.ref == 'refs\/heads\/main' && needs\.publish\.result == 'success' && needs\.prepare\.outputs\.sha == github\.sha/);
+  const step = promote.steps.find((entry) => entry.run);
+  assert.equal(step.env.PREPARED_SHA, "${{ needs.prepare.outputs.sha }}");
+  assert.equal(step.env.INFISICAL_NATIVE_RELEASE_READ_TOKEN, "${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}");
+  assert.equal(promote.concurrency["cancel-in-progress"], false);
+  assert.equal(promote.permissions.contents, "write");
+});
+
+const stableTag = "v0.1.0-202612031201-native";
+const priorTag = "v0.1.0-202612022143-native";
+
+function runPromotion({ tag = stableTag, latest = priorTag, ref = "refs/heads/main", draft = false,
+  prerelease = false, missing = false, corrupt = false, foreignEnclosure = false,
+  stuckLatest = false, inputRef = "", automatic = false, corruptMetadata = false, legacyAsset = false,
+  preparedSHA = automatic ? "a".repeat(40) : "" } = {}) {
+  const step = parseYaml(workflow).jobs.promote.steps.find((entry) => entry.run);
+  const directory = mkdtempSync(join(tmpdir(), "botfleet-stable-release-"));
+  try {
+    const bin = join(directory, "bin"), fixture = join(directory, "fixture");
+    mkdirSync(bin);
+    mkdirSync(fixture);
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const key = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
+    const zip = "BotFleetMac-0.1.0.zip", dmg = "BotFleetMac-0.1.0.dmg";
+    const bytes = Buffer.from("test archive");
+    writeFileSync(join(fixture, zip), bytes);
+    writeFileSync(join(fixture, dmg), "test disk image");
+    writeFileSync(join(fixture, `${zip}.edsig`), sign(null, bytes, privateKey).toString("base64"));
+    generateAppcast({ releaseDir: fixture, version: "0.1.0", build: "202612031201",
+      tag: foreignEnclosure ? priorTag : stableTag });
+    if (corrupt) writeFileSync(join(fixture, zip), "bad  archive");
+    const names = [zip, "appcast.xml", "BotFleetNativeHost-0.1.0-202612031201.dmg"];
+    if (!missing) names.push(dmg);
+    if (legacyAsset) names.push("latest-mac.yml");
+    writeFileSync(join(fixture, "release.json"), JSON.stringify({
+      id: 42, tag_name: stableTag, draft, prerelease, published_at: "2026-12-03T18:01:00Z",
+      assets: names.map((name, id) => {
+        const data = [zip, dmg, "appcast.xml"].includes(name) ? readFileSync(join(fixture, name)) : Buffer.from("auxiliary asset");
+        const size = data.length + Number(corruptMetadata && name === dmg);
+        return { id, name, state: "uploaded", size, digest: `sha256:${createHash("sha256").update(data).digest("hex")}` };
+      }),
+    }));
+    writeFileSync(join(bin, "gh"), `#!/bin/bash
+set -eu
+case "$1 $2" in
+  "api repos/Simple-With-Us/BotFleet/releases/tags/$CANDIDATE") cat "$FIXTURE/release.json" ;;
+  "api repos/Simple-With-Us/BotFleet/releases/latest")
+    if [[ -f "$FIXTURE/patch" && "$STUCK_LATEST" == false ]]; then
+      printf '%s\\n' "$CANDIDATE"
+    else
+      printf '%s\\n' "$LATEST_FIXTURE"
+    fi ;;
+  "api --method") printf '%s\\n' "$*" > "$FIXTURE/patch" ;;
+  "release download")
+    [[ "$3" == "$CANDIDATE" && "$6" == --dir ]]
+    cp "$FIXTURE/"{BotFleetMac-0.1.0.zip,BotFleetMac-0.1.0.dmg,appcast.xml} "$7" ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+    writeFileSync(join(bin, "node"), `#!/bin/bash
+set -eu
+if [[ "$1" == scripts/native-update-release-config.mjs ]]; then
+  printf 'BOTFLEET_NATIVE_UPDATE_PUBLIC_KEY=%s\\n' "$FIXTURE_KEY" > "$3"
+else
+  exec "$REAL_NODE" "$@"
+fi
+`, { mode: 0o755 });
+    const result = spawnSync("bash", ["-eo", "pipefail", "-c", step.run], {
+      cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`,
+        FIXTURE: fixture, FIXTURE_KEY: key, REAL_NODE: process.execPath, LATEST_FIXTURE: latest,
+        STUCK_LATEST: String(stuckLatest), GITHUB_REF: ref, INPUT_REF: inputRef, INPUT_DRAFT: "false",
+        INPUT_UNSIGNED: "false", INPUT_HOST: "false", CANDIDATE: stableTag,
+        GITHUB_SHA: "a".repeat(40), PREPARED_SHA: preparedSHA,
+        PROMOTE_TAG: automatic ? "" : tag, PUBLISHED_TAG: automatic ? tag : "", RELEASES_REPO: "Simple-With-Us/BotFleet" },
+    });
+    let patch;
+    try { patch = readFileSync(join(fixture, "patch"), "utf8"); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    return { status: result.status, output: result.stdout + result.stderr, patch };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("manual and automatic stable promotion patch only Latest after verifying the published archive", () => {
+  for (const automatic of [false, true]) {
+    const result = runPromotion({ automatic });
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /Ed25519 verified/);
+    assert.match(result.output, /Verified v0\.1\.0-202612031201-native is Latest/);
+    assert.equal(result.patch, "api --method PATCH repos/Simple-With-Us/BotFleet/releases/42 -f make_latest=true\n");
+  }
+  const current = runPromotion({ latest: stableTag });
+  assert.equal(current.status, 0, current.output);
+  assert.match(current.output, /already Latest/);
+  assert.equal(current.patch, undefined);
+});
+
+test("stable promotion refuses bad inputs, release state, artifacts and backward builds before writing", () => {
+  for (const [fixture, error] of [
+    [{ ref: "refs/heads/feature" }, /from main/],
+    [{ inputRef: "feature" }, /on its own/],
+    [{ automatic: true, inputRef: "feature", preparedSHA: "b".repeat(40) }, /verified source to match/],
+    [{ tag: "v1.0.2040" }, /stable .*native tag/],
+    [{ draft: true }, /published stable release/],
+    [{ prerelease: true }, /published stable release/],
+    [{ missing: true }, /named ZIP, DMG and appcast/],
+    [{ legacyAsset: true }, /named ZIP, DMG and appcast/],
+    [{ corrupt: true }, /signature verification failed/],
+    [{ corruptMetadata: true }, /does not match its metadata/],
+    [{ foreignEnclosure: true }, /this release's verified ZIP/],
+    [{ latest: "v0.1.0-202612040000-native" }, /newer than Latest/],
+    [{ latest: "v1.0.2040" }, /recognized stable native tag/],
+  ]) {
+    const result = runPromotion(fixture);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, error);
+    assert.equal(result.patch, undefined);
+  }
+  const stuck = runPromotion({ stuckLatest: true });
+  assert.equal(stuck.status, 1, stuck.output);
+  assert.ok(stuck.patch);
+  assert.match(stuck.output, /did not resolve to the promoted tag/);
 });
 
 test("the draft is created only when the release lookup says it does not exist (BF-2635)", () => {
