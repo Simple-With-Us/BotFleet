@@ -97,7 +97,7 @@ it("real client, real boundary, real lease service, over node:http", async () =>
   if (assigned.outcome !== "accepted" || !assigned.reply.accepted) throw new Error("no lease");
   const { leaseId } = assigned.reply.lease;
   const payload = await client.payload({ jobId: "job-1", leaseId });
-  expect(payload).toMatchObject({ outcome: "accepted", reply: { command: "printf ok", cwd: "/fixture", timeoutMs: 60_000 } });
+  expect(payload).toMatchObject({ outcome: "accepted", reply: { command: "printf ok", cwd: "/fixture", timeoutMs: 60_000, reportOutput: true } });
   expect(await client.stopReceipt({ jobId: "job-1", leaseId })).toMatchObject({ outcome: "accepted" });
   expect(await client.heartbeat({ leases: [leaseId], admission: { admit: true }, sample })).toMatchObject({ outcome: "accepted" });
   expect(await client.report({ jobId: "job-1", leaseId, status: "completed", exitCode: 0, signal: null, endedAt: 2000 })).toMatchObject({ outcome: "accepted" });
@@ -226,8 +226,10 @@ it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined).e
     });
     const frames: JobsFrame[] = [];
     const spawn = vi.fn((): never => { throw new Error("The controller must never spawn the fixture job"); });
+    let conversationDeleted = false;
     const jobs = new JobRegistry({
       dir: join(cwd, "jobs"), dataDir: cwd, platform: "linux",
+      stopReason: () => conversationDeleted ? { reason: "fixture conversation was deleted", forget: true } : null,
       placementBridge: bridge, placementMode: () => bridge.mode(), placementActiveJobs: () => service.activeJobs(),
       settings: () => DEFAULT_JOBS_SETTINGS, spendBlocked: () => false, spawn, listProcesses: async () => [],
       probe: { swapUsedPercent: () => null, freeDiskBytes: () => null },
@@ -236,12 +238,13 @@ it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined).e
     registry = jobs;
     const botId = "fixture-bot";
     const threadId = "fixture-thread";
-    const host = createTurnToolHost({
-      botId, threadId, cwd, commsDepth: 0, localComputer: true,
+    const makeHost = (ownerBotId: string, ownerThreadId: string) => createTurnToolHost({
+      botId: ownerBotId, threadId: ownerThreadId, cwd, commsDepth: 0, localComputer: true,
       // SAFETY: This fixture calls only job tools, whose executors never read these agent dependencies.
       deps: {} as TurnToolHostDeps,
       jobs: { registry: jobs, onComplete: "notice", maxWaitSeconds: 30 },
     });
+    const host = makeHost(botId, threadId);
     const call = { id: "fixture-call", name: "job_start", arguments: { command, timeout_minutes: 1 } };
     const signal = new AbortController().signal;
     const deny = vi.fn<TurnToolRuntime["requestApproval"]>(async () => "rejected");
@@ -282,9 +285,12 @@ it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined).e
       const intent = WORKER_INTENTS.find((name) => request.url === `/api/placement/worker/${name}`);
       if (intent) observedIntents.push(intent);
     });
+    const readOutput = { id: "fixture-output", name: "job_output", arguments: { job_id: jobId } };
+    expect((await host.execute(readOutput, { signal, requestApproval: deny })).content).toContain("(no new output)");
+    expect(jobs.readForOwner(jobId, { limit: 4096 })?.text ?? "").toBe("");
     const observeOutput = vi.fn();
     const terminalOutput = host.execute({
-      id: "fixture-output", name: "job_output", arguments: { job_id: jobId, wait_seconds: 30 },
+      ...readOutput, arguments: { ...readOutput.arguments, wait_seconds: 30 },
     }, { signal, requestApproval: deny }).then((result) => {
       observeOutput(result);
       return result;
@@ -333,7 +339,26 @@ it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined).e
     expect(jobs.frameJobs(threadId)).toMatchObject([terminal]);
     await vi.waitFor(() => expect(frames.at(-1)).toMatchObject({ kind: "jobs", threadId, jobs: [terminal] }));
     await vi.waitFor(() => expect(observeOutput).toHaveBeenCalledOnce());
-    expect(await terminalOutput).toEqual(expect.objectContaining({ kind: "result", content: expect.stringContaining("status: completed, exit code: 0") }));
+    const output = await terminalOutput;
+    expect(output).toMatchObject({ kind: "result", content: expect.stringContaining("status: completed, exit code: 0") });
+    const ownerOutput = jobs.readForOwner(jobId, { limit: 4096 });
+    const ownerText = ownerOutput?.text ?? "";
+    if (workKind === "xcode") {
+      expect(ownerText).toMatch(/^Xcode /m);
+      expect(ownerText).toMatch(/^Build version /m);
+    } else {
+      expect(ownerText).toBe("placement-overflow");
+    }
+    expect(output.content).toContain(`[UNTRUSTED JOB OUTPUT ${jobId}:`);
+    expect(output.content).toContain(`\n${ownerText.trimEnd()}\n[/UNTRUSTED JOB OUTPUT]`);
+    expect((await host.execute(readOutput, { signal, requestApproval: deny })).content).toContain("(no new output)");
+    expect(jobs.readForOwner(jobId, { limit: 4096 })?.text).toBe(ownerText);
+    const refused = await makeHost("another-bot", threadId).execute(readOutput, { signal, requestApproval: deny });
+    expect(refused.kind).toBe("error");
+    expect(refused.content).not.toContain(ownerText.trimEnd());
+    conversationDeleted = true;
+    expect(jobs.readForOwner(jobId, { limit: 4096 })).toBeNull();
+    expect(jobs.readForModel(jobId, 4096)).toBeNull();
     expect(spawn).not.toHaveBeenCalled();
   },
   55_000,

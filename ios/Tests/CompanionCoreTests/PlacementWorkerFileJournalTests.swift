@@ -43,6 +43,33 @@ final class PlacementWorkerFileJournalTests: XCTestCase {
         }
     }
 
+    func testMaximumEscapedOutputSurvivesReopenAndMetadataKeepsItsOwnLimit() throws {
+        let directory = try makeDirectory()
+        let lease = try makeLease()
+        let cap = Worker.CommandOutput.maxUTF8Bytes
+        let output = Worker.CommandOutput(text: String(repeating: "\u{0000}", count: cap), truncated: true)
+        let report = Worker.Report(jobId: lease.jobId, leaseId: lease.leaseId, status: .completed, endedAt: 10, output: output)
+        do {
+            let journal = try Journal(directory: directory, workerHostId: workerId)
+            try journal.replace(with: .terminal(lease, report))
+
+            var oversized = report
+            oversized.output?.text.append("x")
+            XCTAssertThrowsError(try journal.replace(with: .terminal(lease, oversized)))
+            oversized = report
+            oversized.reason = String(repeating: "x", count: 16 * 1024)
+            XCTAssertThrowsError(try journal.replace(with: .terminal(lease, oversized)))
+        }
+        let journal = try Journal(directory: directory, workerHostId: workerId)
+        guard case .terminal(let reopened, let replay) = try journal.load() else {
+            return XCTFail("Missing terminal report")
+        }
+        XCTAssertEqual(reopened, lease)
+        XCTAssertEqual(replay.output, output)
+        try journal.replace(with: nil)
+        XCTAssertNil(try journal.load())
+    }
+
     func testReadsValidMetadataWithAlternateJSONFormatting() throws {
         let directory = try makeDirectory()
         let state = directory.appendingPathComponent("worker.json")

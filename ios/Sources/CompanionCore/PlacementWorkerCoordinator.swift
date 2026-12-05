@@ -37,6 +37,7 @@ actor PlacementWorkerCoordinator {
         var status: Worker.ReportStatus
         var exitCode: Int?
         var signal: String?
+        var output: Worker.CommandOutput?
     }
 
     /// Bounded synchronous fixture effects. Start returns only after the
@@ -56,6 +57,7 @@ actor PlacementWorkerCoordinator {
     private struct Active {
         var lease: Worker.Lease
         var execution: any Execution
+        var reportOutput: Bool
         var stopRequested = false
     }
 
@@ -109,7 +111,9 @@ actor PlacementWorkerCoordinator {
         if let active {
             guard case .starting(let lease) = entry, active.lease == lease else { throw Failure.uncertainExecution }
             if let exit = try active.execution.poll() {
-                try recordTerminal(lease, exit: exit, stopped: active.stopRequested)
+                try recordTerminal(
+                    lease, exit: exit, stopped: active.stopRequested, output: active.reportOutput ? exit.output : nil
+                )
                 self.active = nil
             }
         } else if case .starting = entry {
@@ -200,7 +204,7 @@ actor PlacementWorkerCoordinator {
             try journal.replace(with: .held(lease))
             throw CancellationError()
         }
-        active = Active(lease: lease, execution: try start(lease, payload))
+        active = Active(lease: lease, execution: try start(lease, payload), reportOutput: payload.reportOutput)
     }
 
     private func heartbeat(_ observation: Observation, fence: Worker.Fence) async throws -> [String] {
@@ -248,12 +252,14 @@ actor PlacementWorkerCoordinator {
         _ = try? await transport.stopReceipt(jobId: lease.jobId, leaseId: lease.leaseId)
     }
 
-    private func recordTerminal(_ lease: Worker.Lease, exit: Exit, stopped: Bool) throws {
+    private func recordTerminal(
+        _ lease: Worker.Lease, exit: Exit, stopped: Bool, output: Worker.CommandOutput? = nil
+    ) throws {
         let endedAt = now()
         guard endedAt.isFinite else { throw Failure.invalidSample }
         let report = Worker.Report(
             jobId: lease.jobId, leaseId: lease.leaseId, status: stopped ? .killed : exit.status,
-            exitCode: exit.exitCode, signal: exit.signal, endedAt: endedAt
+            exitCode: exit.exitCode, signal: exit.signal, endedAt: endedAt, output: output
         )
         try journal.replace(with: .terminal(lease, report))
     }

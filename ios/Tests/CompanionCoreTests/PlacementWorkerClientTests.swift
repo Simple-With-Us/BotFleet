@@ -128,6 +128,42 @@ final class PlacementWorkerClientTests: XCTestCase {
         XCTAssertEqual(adopted, reply)
     }
 
+    func testPayloadOutputCapabilityIsOptIn() async throws {
+        let client = try mockedWorker()
+        let controllerId = controllerId
+        defer { PlacementWorkerFixtureProtocol.handler = nil }
+
+        for capability in [nil, false, true] as [Bool?] {
+            PlacementWorkerFixtureProtocol.handler = { _ in
+                var payload: [String: Any] = [
+                    "controllerId": controllerId, "epoch": 0, "accepted": true,
+                    "command": "fixture", "cwd": "/fixture", "timeoutMs": 100,
+                ]
+                if let capability { payload["reportOutput"] = capability }
+                return (200, payload)
+            }
+            let payload = try await client.payload(jobId: "job-1", leaseId: "lease-1")
+            XCTAssertEqual(payload.reportOutput, capability == true)
+        }
+        PlacementWorkerFixtureProtocol.handler = { _ in
+            (200, ["controllerId": controllerId, "epoch": 0, "accepted": false, "reportOutput": true])
+        }
+        await expectFailure(.invalidResponse) {
+            try await client.payload(jobId: "job-1", leaseId: "lease-1")
+        }
+    }
+
+    func testOutputCaptureTruncatesAtACompleteLine() {
+        let cap = Worker.CommandOutput.maxUTF8Bytes
+        let firstLine = "fixture stdout\n"
+        let bytes = Data((firstLine + String(repeating: "é", count: cap)).utf8.prefix(cap + 1))
+        let output = Worker.CommandOutput.capture(bytes)
+        XCTAssertEqual(output.text, firstLine)
+        XCTAssertTrue(output.truncated)
+        XCTAssertEqual(Worker.CommandOutput.capture(Data("portable output".utf8)),
+                       .init(text: "portable output", truncated: false))
+    }
+
     func testRejectsCleartextOffLoopback() {
         XCTAssertThrowsError(try makeWorker(origin: "http://worker.fixture.test:7800")) { error in
             XCTAssertEqual(error as? SavedHostError, .invalidOrigin)
@@ -207,7 +243,7 @@ final class PlacementWorkerClientTests: XCTestCase {
             start: { lease, payload in
                 guard lease.jobId == jobId, lease.host == expectedHost, lease.controller == expectedFence,
                       !lease.leaseId.isEmpty, payload.command == kind.command, payload.cwd == cwd,
-                      payload.timeoutMs == 60_000,
+                      payload.timeoutMs == 60_000, payload.reportOutput,
                       try workerDirectory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
                     throw Worker.Failure.invalidConfiguration
                 }
@@ -223,7 +259,9 @@ final class PlacementWorkerClientTests: XCTestCase {
         while clock.now < deadline {
             try await coordinator.tick()
             if try journal.load() == nil {
-                let result = try String(contentsOf: output, encoding: .utf8)
+                let bytes = try MacFixtureExecution.readOutputPrefix(output)
+                XCTAssertLessThanOrEqual(bytes.count, Worker.CommandOutput.maxUTF8Bytes)
+                let result = try XCTUnwrap(String(data: bytes, encoding: .utf8))
                 switch kind {
                 case .xcode:
                     let lines = result.split(whereSeparator: \.isNewline)
@@ -306,8 +344,10 @@ private enum MacFixtureWork: String {
 
 private final class MacFixtureExecution: PlacementWorkerCoordinator.Execution, @unchecked Sendable {
     private let process = Process()
+    private let output: URL
 
     init(kind: MacFixtureWork, cwd: URL, privateDirectory: URL, output: URL) throws {
+        self.output = output
         // An existing output file detects any second launch in this fixture.
         try Data().write(to: output, options: .withoutOverwriting)
         let handle = try FileHandle(forWritingTo: output)
@@ -336,7 +376,18 @@ private final class MacFixtureExecution: PlacementWorkerCoordinator.Execution, @
     func poll() -> PlacementWorkerCoordinator.Exit? {
         guard !process.isRunning else { return nil }
         let code = Int(process.terminationStatus)
-        return .init(status: code == 0 ? .completed : .failed, exitCode: code)
+        return .init(status: code == 0 ? .completed : .failed, exitCode: code, output: capturedOutput())
+    }
+
+    private func capturedOutput() -> PlacementWorkerClient.CommandOutput? {
+        guard let bytes = try? Self.readOutputPrefix(output) else { return nil }
+        return PlacementWorkerClient.CommandOutput.capture(bytes)
+    }
+
+    static func readOutputPrefix(_ file: URL) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        return try handle.read(upToCount: PlacementWorkerClient.CommandOutput.maxUTF8Bytes + 1) ?? Data()
     }
 
     func stop() {

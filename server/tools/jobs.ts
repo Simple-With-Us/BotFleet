@@ -78,6 +78,7 @@ const fail = (content: string, detail: string): TurnToolOutcome => ({ kind: "err
 /** The fence around what a job printed. */
 export const JOB_OUTPUT_OPEN = "[UNTRUSTED JOB OUTPUT";
 export const JOB_OUTPUT_CLOSE = "[/UNTRUSTED JOB OUTPUT]";
+export const WORKER_OUTPUT_TRUNCATED = `[The worker captured only the first ${JOB_OUTPUT_MAX_BYTES / 1024} KiB of output.]`;
 
 /** A closing tag inside the output would let the job end the fence and
  *  write lines that read as BotFleet's own.  Defused, visibly. */
@@ -183,6 +184,7 @@ export function createJobTools(options: JobToolsOptions) {
     } else {
       parts.push("(no new output)");
     }
+    if (chunk?.captureTruncated) parts.push(WORKER_OUTPUT_TRUNCATED);
     if (chunk && chunk.remaining > 0) {
       parts.push(`[${chunk.remaining} more bytes not shown; call job_output again to read them]`);
     } else if (chunk && chunk.held > 0 && isJobActive(job)) {
@@ -191,7 +193,8 @@ export function createJobTools(options: JobToolsOptions) {
       parts.push("[the line the job is printing now is shown once it ends]");
     }
     if (asked > options.maxWaitSeconds && isJobActive(job)) {
-      parts.push(`[waited the ${options.maxWaitSeconds}-second maximum; the job is still running and you will be told when it ends]`);
+      const notification = job.onComplete === "none" ? "" : " and you will be told when it ends";
+      parts.push(`[waited the ${options.maxWaitSeconds}-second maximum; the job is still running${notification}]`);
     }
     parts.push(jobStatusLine(job, now()));
     return { kind: "result", content: parts.join("\n") };

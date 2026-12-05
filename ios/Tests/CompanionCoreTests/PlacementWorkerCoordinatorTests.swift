@@ -5,6 +5,7 @@ import XCTest
 final class PlacementWorkerCoordinatorTests: XCTestCase {
     func testCommitsLeaseBeforeStartingAndReplaysExactTerminalResult() async throws {
         let fixture = try Fixture()
+        await fixture.transport.enableReportOutput()
         try await fixture.coordinator.tick()
         XCTAssertEqual(fixture.executor.starts, 1)
         let firstHeartbeats = await fixture.transport.heartbeats
@@ -17,7 +18,8 @@ final class PlacementWorkerCoordinatorTests: XCTestCase {
         XCTAssertEqual(activeHeartbeat?.leases, ["lease-1"])
         XCTAssertEqual(activeHeartbeat?.admit, false)
 
-        fixture.executor.exit = .init(status: .completed, exitCode: 0)
+        let output = Worker.CommandOutput(text: "fixture stdout\n", truncated: false)
+        fixture.executor.exit = .init(status: .completed, exitCode: 0, output: output)
         await fixture.transport.dropNextReport()
         do {
             try await fixture.coordinator.tick()
@@ -30,9 +32,23 @@ final class PlacementWorkerCoordinatorTests: XCTestCase {
         XCTAssertNil(try fixture.journal.load())
         XCTAssertEqual(fixture.executor.starts, 1)
         let reports = await fixture.transport.reports
+        XCTAssertEqual(reports.map(\.output), [output, output])
         XCTAssertEqual(reports.map(\.endedAt), [42, 42])
         XCTAssertEqual(reports.map(\.leaseId), ["lease-1", "lease-1"])
         XCTAssertEqual(reports.map(\.status.rawValue), ["completed", "completed"])
+    }
+
+    func testControllerWithoutOutputCapabilityStillSettles() async throws {
+        let fixture = try Fixture()
+        try await fixture.coordinator.tick()
+        fixture.executor.exit = .init(
+            status: .completed, exitCode: 0, output: .init(text: "fixture stdout", truncated: false)
+        )
+        try await fixture.coordinator.tick()
+        let reports = await fixture.transport.reports
+        XCTAssertEqual(reports.count, 1)
+        XCTAssertNil(reports.first?.output)
+        XCTAssertNil(try fixture.journal.load())
     }
 
     func testPendingStopBeforeStartWinsWithoutAnAcknowledgement() async throws {
@@ -244,6 +260,7 @@ private actor FixtureTransport: Coordinator.Transport {
     var nextStops: [String] = []
     var advanced = false
     var reportDropped = false
+    var reportOutput = false
     var gate: PayloadGate?
 
     init(lease: Worker.Lease) {
@@ -254,6 +271,7 @@ private actor FixtureTransport: Coordinator.Transport {
     func sendStopsOnFinalHeartbeat(_ leases: [String]) { nextStops = leases }
     func advanceOnFinalHeartbeat() { advanced = true }
     func advanceFence() { controller = .init(controllerId: controller.controllerId, epoch: controller.epoch + 1) }
+    func enableReportOutput() { reportOutput = true }
     func dropNextReport() { reportDropped = true }
     func suspendPayload(on gate: PayloadGate) { self.gate = gate }
 
@@ -273,7 +291,7 @@ private actor FixtureTransport: Coordinator.Transport {
 
     func payload(jobId: String, leaseId: String) async -> Worker.Payload {
         if let gate { await gate.suspend() }
-        return .init(command: "fixture", cwd: "/fixture", timeoutMs: 100)
+        return .init(command: "fixture", cwd: "/fixture", timeoutMs: 100, reportOutput: reportOutput)
     }
 
     func report(_ report: Worker.Report) throws -> Worker.Fence {

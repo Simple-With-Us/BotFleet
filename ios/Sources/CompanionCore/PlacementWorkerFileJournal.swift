@@ -56,6 +56,7 @@ final class PlacementWorkerFileJournal: PlacementWorkerCoordinator.Journal, @unc
             if phase == .terminal {
                 guard let report, report.jobId == lease.jobId, report.leaseId == lease.leaseId,
                       report.endedAt.isFinite,
+                      report.output.map({ $0.text.utf8.count <= Worker.CommandOutput.maxUTF8Bytes }) ?? true,
                       report.exitCode.map({ (-9_007_199_254_740_991...9_007_199_254_740_991).contains($0) }) ?? true
                 else { throw Failure.invalidState }
                 return .terminal(lease, report)
@@ -67,7 +68,9 @@ final class PlacementWorkerFileJournal: PlacementWorkerCoordinator.Journal, @unc
 
     private static let lockName = "worker.lock"
     private static let stateName = "worker.json"
-    private static let maxBytes = 16 * 1024
+    private static let maxMetadataBytes = 16 * 1024
+    // A one-byte control character can take six bytes when JSON-escaped.
+    private static let maxBytes = maxMetadataBytes + 6 * Worker.CommandOutput.maxUTF8Bytes + 64
 
     private let path: String
     private let directory: Int32
@@ -231,7 +234,7 @@ final class PlacementWorkerFileJournal: PlacementWorkerCoordinator.Journal, @unc
 
     private static func validateMetadataKeys(_ bytes: Data) throws {
         let required: Set<String> = ["version", "workerHostId", "phase"]
-        guard let root = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+        guard var root = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
               required.isSubset(of: root.keys),
               Set(root.keys).isSubset(of: required.union(["lease", "report"])) else { throw Failure.invalidState }
         if let rawLease = root["lease"] {
@@ -241,18 +244,32 @@ final class PlacementWorkerFileJournal: PlacementWorkerCoordinator.Journal, @unc
         }
         if let rawReport = root["report"] {
             let required: Set<String> = ["jobId", "leaseId", "status", "exitCode", "signal", "endedAt"]
-            guard let report = rawReport as? [String: Any],
+            guard var report = rawReport as? [String: Any],
                   required.isSubset(of: report.keys),
-                  Set(report.keys).isSubset(of: required.union(["reason"])),
+                  Set(report.keys).isSubset(of: required.union(["reason", "output"])),
                   report["reason"] == nil || report["reason"] is String else { throw Failure.invalidState }
+            if let rawOutput = report.removeValue(forKey: "output") {
+                guard let output = rawOutput as? [String: Any],
+                      Set(output.keys) == ["text", "truncated"] else { throw Failure.invalidState }
+                root["report"] = report
+                let metadata = try JSONSerialization.data(withJSONObject: root)
+                guard metadata.count <= maxMetadataBytes else { throw Failure.invalidState }
+                return
+            }
         }
+        guard bytes.count <= maxMetadataBytes else { throw Failure.invalidState }
     }
 
     private static func encode(_ state: State) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
+        if state.report?.output != nil {
+            var metadata = state
+            metadata.report?.output = nil
+            guard try encoder.encode(metadata).count <= maxMetadataBytes else { throw Failure.invalidState }
+        }
         let bytes = try encoder.encode(state)
-        guard bytes.count <= maxBytes else { throw Failure.invalidState }
+        guard bytes.count <= (state.report?.output == nil ? maxMetadataBytes : maxBytes) else { throw Failure.invalidState }
         return bytes
     }
 

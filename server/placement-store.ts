@@ -6,7 +6,7 @@ import { z } from "zod";
 import { HOST_ID_PATTERN, type HostId, type Lease } from "../shared/placement.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { loadControllerEpoch, openControllerEpochStore, type ControllerEpochStore } from "./placement-identity.ts";
-import { JOB_RECORD_MAX } from "../shared/jobs.ts";
+import { JOB_OUTPUT_MAX_BYTES, JOB_RECORD_MAX } from "../shared/jobs.ts";
 
 const host = z.string().regex(HOST_ID_PATTERN).transform((value) => {
   // SAFETY: the regex checks exactly the HostId wire shape.
@@ -15,6 +15,14 @@ const host = z.string().regex(HOST_ID_PATTERN).transform((value) => {
 const epoch = z.number().int().nonnegative().safe();
 const controllerSchema = z.object({ controllerId: host, epoch }).strict();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
+export const placementOutputSchema = z.object({
+  text: z.string().refine((text) => Buffer.byteLength(text, "utf8") <= JOB_OUTPUT_MAX_BYTES),
+  truncated: z.boolean(),
+}).strict();
+const reportOutputSchema = z.object({
+  jobId: z.string().min(1), digest, receivedAt: z.number().finite(),
+  output: placementOutputSchema.nullable(),
+}).strict();
 const reportSchema = z.object({
   status: z.enum(["completed", "failed", "killed", "lost"]), exitCode: z.number().int().nullable(),
   signal: z.string().nullable(), endedAt: z.number().finite(), reason: z.string().optional(),
@@ -38,6 +46,8 @@ const leaseSchema = z.object({
 const stateSchema = z.object({
   controller: controllerSchema, reconcile: z.boolean(), jobs: z.array(jobSchema), leases: z.array(leaseSchema),
   pendingStops: z.array(z.object({ hostId: host, leaseId: z.string().min(1) }).strict()),
+  // Loaded only when this job's report is being settled or its output read.
+  reportOutput: reportOutputSchema.optional(),
 }).strict();
 const markerSchema = z.object({
   format: z.literal("botfleet-placement-sqlite"), version: z.literal(1), migrationId: z.uuid(),
@@ -78,6 +88,10 @@ function validateState(state: PlacementState): void {
   const jobs = new Map(state.jobs.map((job) => [job.jobId, job]));
   const leases = new Map(state.leases.map((lease) => [lease.leaseId, lease]));
   if (jobs.size !== state.jobs.length || leases.size !== state.leases.length) throw new PlacementStoreError();
+  if (state.reportOutput) {
+    const job = jobs.get(state.reportOutput.jobId);
+    if (!job?.report || !job.leaseId || !TERMINAL.has(job.status)) throw new PlacementStoreError();
+  }
   if (state.jobs.filter((job) => !TERMINAL.has(job.status)).length > PLACEMENT_ACTIVE_LIMIT) throw new PlacementStoreError();
   for (const job of jobs.values()) {
     if (job.fingerprint !== placementFingerprint(job)) throw new PlacementStoreError();
@@ -175,6 +189,8 @@ export interface PlacementScope {
   recent?: boolean;
   jobIds?: readonly string[];
   leaseIds?: readonly string[];
+  reportOutputJobId?: string;
+  pruneReportOutputBefore?: number;
 }
 export interface PlacementStoreMetrics { queries: number; rowsRead: number; rowsWritten: number }
 
@@ -213,6 +229,17 @@ const SQL_SCHEMA = `
   CREATE TRIGGER placement_active_update BEFORE UPDATE ON placement_jobs WHEN OLD.active=0 AND NEW.active=1 AND
     (SELECT count(*) FROM placement_jobs WHERE active=1)>=${PLACEMENT_ACTIVE_LIMIT}
     BEGIN SELECT RAISE(FAIL,'unresolved placement capacity'); END;
+`;
+// Additive to normalized-v1: a rollback reader still sees the original jobs,
+// terminal reports and fences. Only the separate capture can expire.
+const REPORT_OUTPUT_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS placement_job_outputs (
+    sequence INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE REFERENCES placement_jobs(job_id),
+    digest TEXT NOT NULL, received_at REAL NOT NULL, output_json TEXT
+  );
+  CREATE INDEX IF NOT EXISTS placement_job_outputs_retained
+    ON placement_job_outputs(sequence DESC) WHERE output_json IS NOT NULL;
 `;
 type SqlRow = Record<string, SQLOutputValue>;
 
@@ -310,6 +337,7 @@ export function openPlacementStore(dataDir: string, hostId: HostId, platform: No
         db.exec("COMMIT");
       } catch (error) { db.exec("ROLLBACK"); throw error; }
     }
+    db.exec(REPORT_OUTPUT_SCHEMA);
     checkSidecars(path);
     migrationId = meta.migrationId;
   } catch (error) {
@@ -385,7 +413,10 @@ export function openPlacementStore(dataDir: string, hostId: HostId, platform: No
     } else {
       if (scope.active) addJobs(all("SELECT * FROM placement_jobs WHERE active=1 ORDER BY job_id LIMIT ?", [PLACEMENT_ACTIVE_LIMIT + 1]));
       if (scope.recent) addJobs(all("SELECT * FROM placement_jobs WHERE active=0 AND hidden=0 ORDER BY finished_at DESC,job_id DESC LIMIT ?", [PLACEMENT_RECENT_LIMIT]));
-      const requestedJobs = [...new Set(scope.jobIds ?? [])].filter((id) => !jobs.has(id));
+      const requestedJobs = [...new Set([
+        ...(scope.jobIds ?? []),
+        ...(scope.reportOutputJobId === undefined ? [] : [scope.reportOutputJobId]),
+      ])].filter((id) => !jobs.has(id));
       if (requestedJobs.length) addJobs(all(`SELECT * FROM placement_jobs WHERE job_id IN (${placeholders(requestedJobs)})`, requestedJobs));
       for (let round = 0; round < 2; round++) {
         const ids = new Set(scope.leaseIds ?? []);
@@ -405,6 +436,15 @@ export function openPlacementStore(dataDir: string, hostId: HostId, platform: No
         hostId: host.parse(row.host_id), leaseId: String(row.lease_id),
       })),
     };
+    if (scope.reportOutputJobId !== undefined) {
+      const row = get("SELECT job_id,digest,received_at,output_json FROM placement_job_outputs WHERE job_id=?", [scope.reportOutputJobId]);
+      if (row) state.reportOutput = reportOutputSchema.parse({
+        jobId: row.job_id,
+        digest: row.digest,
+        receivedAt: row.received_at,
+        output: row.output_json === null ? null : JSON.parse(String(row.output_json)),
+      });
+    }
     stateSchema.parse(state);
     validateState(state);
     return state;
@@ -450,6 +490,18 @@ export function openPlacementStore(dataDir: string, hostId: HostId, platform: No
         run("INSERT INTO placement_lease_tombstones(lease_id,state,revocation_id) VALUES(?,?,?)", [lease.leaseId, lease.state, lease.revocationId ?? null]);
       }
     }
+    const output = state.reportOutput;
+    if (previous.reportOutput) {
+      if (JSON.stringify(previous.reportOutput) !== JSON.stringify(output)) throw new PlacementStoreError();
+    } else if (output) {
+      const old = oldJobs.get(output.jobId);
+      if (!old || TERMINAL.has(old.status) || output.output === null) throw new PlacementStoreError();
+      run("INSERT INTO placement_job_outputs(job_id,digest,received_at,output_json) VALUES(?,?,?,?)",
+        [output.jobId, output.digest, output.receivedAt, JSON.stringify(output.output)]);
+      run(`UPDATE placement_job_outputs SET output_json=NULL WHERE sequence IN (
+        SELECT sequence FROM placement_job_outputs WHERE output_json IS NOT NULL
+        ORDER BY sequence DESC LIMIT -1 OFFSET ?)`, [PLACEMENT_RECENT_LIMIT]);
+    }
     const stops = new Map(state.pendingStops.map((stop) => [stop.leaseId, stop]));
     const oldStops = new Map(previous.pendingStops.map((stop) => [stop.leaseId, stop]));
     for (const id of oldStops.keys()) if (!stops.has(id)) run("DELETE FROM placement_pending_stops WHERE lease_id=?", [id]);
@@ -485,6 +537,10 @@ export function openPlacementStore(dataDir: string, hostId: HostId, platform: No
       if (!complete && !scope.active && JSON.stringify({ controller: state.controller, reconcile: state.reconcile })
         !== JSON.stringify({ controller: previous.controller, reconcile: previous.reconcile })) throw new PlacementStoreError();
       persist(previous, state);
+      if (scope.pruneReportOutputBefore !== undefined) {
+        run("UPDATE placement_job_outputs SET output_json=NULL WHERE output_json IS NOT NULL AND received_at<?",
+          [scope.pruneReportOutputBefore]);
+      }
       checkBinding();
       database.exec("COMMIT");
       checkSidecars(path);

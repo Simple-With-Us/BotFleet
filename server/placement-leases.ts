@@ -17,10 +17,10 @@
 import { randomUUID } from "node:crypto";
 import type { ControllerEpochStore } from "./placement-identity.ts";
 import type { PlacementModeView } from "./placement-mode-store.ts";
-import { commandDigest, issuedLease, placementFingerprint, PLACEMENT_ACTIVE_LIMIT, PLACEMENT_QUEUE_EXPIRED_REASON, PlacementStoreError, type PlacementScope, type PlacementState, type PlacementStore, type StoredPlacementJob, type StoredPlacementLease } from "./placement-store.ts";
+import { commandDigest, issuedLease, placementFingerprint, placementOutputSchema, PLACEMENT_ACTIVE_LIMIT, PLACEMENT_QUEUE_EXPIRED_REASON, PlacementStoreError, type PlacementScope, type PlacementState, type PlacementStore, type StoredPlacementJob, type StoredPlacementLease } from "./placement-store.ts";
 import { PLACEMENT_QUEUE_WINDOW_MS, type PlacementPayloads } from "./placement-payloads.ts";
 import { z } from "zod";
-import { JOB_CAP_PER_BOT, JOB_CAP_PER_THREAD, type JobSnapshot } from "../shared/jobs.ts";
+import { JOB_CAP_PER_BOT, JOB_CAP_PER_THREAD, JOB_FINISHED_MAX_AGE_MS, JOB_OUTPUT_MAX_BYTES, type JobSnapshot } from "../shared/jobs.ts";
 import { derivedCapability, hostCanRunCommand } from "../shared/mac-only-capabilities.ts";
 import { redactSecretsInText } from "./redact.ts";
 import { commandLabel } from "./tools/process-group.ts";
@@ -43,6 +43,7 @@ import {
   type Lease,
   type LeaseReleaseMessage,
   type LeaseReleaseReply,
+  type PlacementJobOutput,
   type PlacementMessage,
   type RegisterMessage,
   type RegisterReply,
@@ -131,10 +132,24 @@ export type PlacementOwnerStopReply = ({ accepted: true } | { accepted: false; r
 
 export interface WorkerAssignmentMessage extends PlacementMessage { hostId: HostId }
 export interface WorkerLeaseMessage extends WorkerAssignmentMessage { jobId: string; leaseId: string }
-export type WorkerPayloadReply = ({ accepted: true; command: string; cwd: string; timeoutMs: number } | { accepted: false; reason: string }) & ControllerEpoch;
+export type WorkerPayloadReply = (
+  | { accepted: true; command: string; cwd: string; timeoutMs: number; reportOutput?: true }
+  | { accepted: false; reason: string }
+) & ControllerEpoch;
 export type WorkerStopReceiptReply = ({ accepted: true } | { accepted: false; reason: string }) & ControllerEpoch;
 
 const TERMINAL: readonly PlacementJobStatus[] = ["completed", "failed", "killed", "lost"];
+
+function redactReportOutput(output: PlacementJobOutput): PlacementJobOutput {
+  const bytes = Buffer.from(redactSecretsInText(output.text));
+  if (!output.truncated && bytes.length <= JOB_OUTPUT_MAX_BYTES) {
+    return { text: bytes.toString("utf8"), truncated: false };
+  }
+  // Once shortened, expose only whole lines from the beginning. Redact
+  // before clipping so a boundary cannot leave a fragment of a credential.
+  const prefix = bytes.subarray(0, JOB_OUTPUT_MAX_BYTES);
+  return { text: prefix.subarray(0, prefix.lastIndexOf(0x0a) + 1).toString("utf8"), truncated: true };
+}
 function restoreMap<K, V>(target: Map<K, V>, source: Map<K, V>): void {
   target.clear();
   for (const [key, value] of source) target.set(key, value);
@@ -176,7 +191,10 @@ export class PlacementLeaseService {
     this.unreachableAfterMs = deps.unreachableAfterMs ?? (() => 30_000);
     this.newLeaseId = deps.newLeaseId ?? (() => `lease_${randomUUID()}`);
     if (this.store) {
-      this.store.transactionScope({ active: true }, (state) => this.reconcilePayloads(state));
+      this.store.transactionScope(
+        { active: true, pruneReportOutputBefore: this.now() - JOB_FINISHED_MAX_AGE_MS },
+        (state) => this.reconcilePayloads(state),
+      );
       this.installState(this.store.readScope({ active: true }));
       this.cleanupPayloads();
     }
@@ -233,7 +251,7 @@ export class PlacementLeaseService {
     if (this.store) job.command = TERMINAL.includes(job.status) ? "" : this.payloads?.read(this.storedJob(job)) ?? "";
   }
 
-  private mutate<T>(operation: () => T, scope: PlacementScope = {}, reconcileForAdmission = false): T {
+  private mutate<T>(operation: (state?: PlacementState) => T, scope: PlacementScope = {}, reconcileForAdmission = false): T {
     if (!this.store) return operation();
     const before = {
       current: { ...this.current }, reconcile: this.reconcileState,
@@ -252,7 +270,7 @@ export class PlacementLeaseService {
         // Orphans are reclaimed only before new payload publication, using
         // fresh committed references while this writer still owns the lock.
         if (reconcileForAdmission) this.reconcilePayloads(state);
-        const reply = operation();
+        const reply = operation(state);
         state.controller = { ...this.current };
         state.reconcile = this.reconcileState;
         state.jobs = [...this.jobs.values()].map((job) => this.storedJob(job));
@@ -394,6 +412,17 @@ export class PlacementLeaseService {
         reason: reason === undefined ? undefined : redactSecretsInText(reason),
       };
     });
+  }
+
+  /** Private output is visible only at the same durable fence as its job. */
+  ownerJobOutput(expected: ControllerEpoch, jobId: string): PlacementJobOutput | null {
+    if (!this.store || expected.controllerId !== this.hostId) return null;
+    const state = this.store.readScope({ reportOutputJobId: jobId });
+    if (state.controller.controllerId !== expected.controllerId || state.controller.epoch !== expected.epoch) return null;
+    const job = state.jobs.find((job) => job.jobId === jobId);
+    const capture = state.reportOutput;
+    if (!job || job.hidden || !capture || capture.receivedAt < this.now() - JOB_FINISHED_MAX_AGE_MS) return null;
+    return capture.output;
   }
 
   /** The jobs this authority still holds, named by their bot and their
@@ -776,7 +805,12 @@ export class PlacementLeaseService {
       if (!found.job.command) {
         return { ok: true, reply: { accepted: false, reason: "Private placement payload is missing or damaged; the job is held without execution", ...this.current } };
       }
-      return { ok: true, reply: { accepted: true, command: found.job.command, cwd: found.job.cwd, timeoutMs: found.job.timeoutMs, ...this.current } };
+      const reply: WorkerPayloadReply = {
+        accepted: true, command: found.job.command, cwd: found.job.cwd, timeoutMs: found.job.timeoutMs,
+        ...this.current,
+      };
+      if (this.store) reply.reportOutput = true;
+      return { ok: true, reply };
     }, { jobIds: [message.jobId], leaseIds: [message.leaseId] });
   }
 
@@ -1010,10 +1044,13 @@ export class PlacementLeaseService {
    *  first report settles the job, a replay of it is acknowledged and
    *  applies nothing twice. */
   report(message: ReportMessage): LeaseResult<ReportReply> {
-    return this.mutate(() => this.reportNow(message), { jobIds: [message.jobId], leaseIds: [message.leaseId] });
+    return this.mutate((state) => this.reportNow(message, state), {
+      reportOutputJobId: message.jobId,
+      leaseIds: [message.leaseId],
+    });
   }
 
-  private reportNow(message: ReportMessage): LeaseResult<ReportReply> {
+  private reportNow(message: ReportMessage, state?: PlacementState): LeaseResult<ReportReply> {
     const stale = this.fence(message);
     const issued = this.leases.get(message.leaseId);
     const issuingFence = this.store && message.version === PLACEMENT_WIRE_VERSION && issued?.controllerId === message.controllerId && issued.epoch === message.epoch;
@@ -1026,18 +1063,29 @@ export class PlacementLeaseService {
     if (job.leaseId !== message.leaseId || job.host !== message.hostId) {
       return refuse(`lease ${message.leaseId} does not hold job ${message.jobId}`);
     }
+    const output = message.output;
+    if (output && (!state || !placementOutputSchema.safeParse(output).success)) {
+      return refuse("The controller could not accept the worker output capture");
+    }
+    const outputDigest = output && commandDigest(JSON.stringify([output.text, output.truncated]));
     if (TERMINAL.includes(job.status)) {
       const replayed =
         job.report?.status === message.status &&
         job.report.exitCode === message.exitCode &&
         job.report.signal === message.signal &&
-        job.report.endedAt === message.endedAt && job.report.reason === message.reason;
+        job.report.endedAt === message.endedAt && job.report.reason === message.reason &&
+        state?.reportOutput?.digest === outputDigest;
       return replayed
         ? { ok: true, reply: { accepted: true, ...this.current } }
         : refuse(`job ${message.jobId} already reported as ${job.status}`);
     }
     job.status = message.status;
     job.report = { status: message.status, exitCode: message.exitCode, signal: message.signal, endedAt: message.endedAt, reason: message.reason };
+    if (state && output && outputDigest) {
+      state.reportOutput = {
+        jobId: job.jobId, digest: outputDigest, receivedAt: this.now(), output: redactReportOutput(output),
+      };
+    }
     if (issued) issued.state = "settled";
     this.clearPendingStop(job.host, job.leaseId);
     return { ok: true, reply: { accepted: true, ...this.current } };
@@ -1074,7 +1122,7 @@ export class PlacementLeaseService {
   /** Mark quiet workers' leased jobs unreachable.  Returns the jobs whose
    *  state changed; nothing is requeued, so nothing runs twice. */
   sweepUnreachable(at = this.now()): string[] {
-    return this.mutate(() => this.sweepUnreachableNow(at));
+    return this.mutate(() => this.sweepUnreachableNow(at), { pruneReportOutputBefore: at - JOB_FINISHED_MAX_AGE_MS });
   }
 
   private sweepUnreachableNow(at: number): string[] {
@@ -1209,7 +1257,7 @@ export const placementMessageSchemas = {
     ...fenced, jobId: z.string().min(1), leaseId: z.string().min(1), hostId,
     status: z.enum(["completed", "failed", "killed", "lost"]),
     exitCode: z.number().int().nullable(), signal: z.string().nullable(),
-    endedAt: z.number(), reason: z.string().optional(),
+    endedAt: z.number(), reason: z.string().optional(), output: placementOutputSchema.optional(),
   }).strict(),
 };
 

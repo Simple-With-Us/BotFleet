@@ -86,7 +86,7 @@ export interface PlacementBridgeDeps {
   /** Optional forwarder to the controller when this host does not hold the controller. */
   forward?: (message: EnqueueMessage) => PlacementEnqueueResult;
   /** Optional owner-facing reads and stops from the durable controller. */
-  jobs?: Pick<PlacementLeaseService, "ownerJobSnapshots" | "stopOwnedJob">;
+  jobs?: Pick<PlacementLeaseService, "ownerJobSnapshots" | "ownerJobOutput" | "stopOwnedJob">;
 }
 
 /** How often the unreachable sweep runs when nothing else says. */
@@ -149,6 +149,16 @@ export class PlacementControllerBridge {
       return view ? this.deps.jobs.ownerJobSnapshots(view, jobId) : [];
     } catch {
       return [];
+    }
+  }
+
+  getJobOutput(jobId: string) {
+    if (!this.deps.jobs) return null;
+    try {
+      const view = this.ownerJobView();
+      return view ? this.deps.jobs.ownerJobOutput(view, jobId) : null;
+    } catch {
+      return null;
     }
   }
 

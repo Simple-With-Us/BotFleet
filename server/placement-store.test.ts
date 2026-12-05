@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { JOB_FINISHED_MAX_AGE_MS } from "../shared/jobs.ts";
 import { PLACEMENT_WIRE_VERSION, type CapacitySample, type ClaimReply, type ControllerEpoch, type HostId, type Lease, type ReportMessage } from "../shared/placement.ts";
 import { loadControllerEpoch } from "./placement-identity.ts";
 import { PlacementLeaseService, placementLeaseRoute, type LeaseResult } from "./placement-leases.ts";
@@ -750,6 +751,67 @@ describe.skipIf(process.platform === "win32")("transactional placement authority
       db.exec("DROP TRIGGER fixture_fail");
       expect(current.service.claim({ ...fence, hostId: workerId, jobId: "job-1" })).toMatchObject({ reply: { accepted: true } });
     } finally { db.close(); }
+  });
+
+  it("commits a worker capture with settlement and expires only its content", () => {
+    const current = create();
+    current.service.enqueue(message());
+    ready(current.service);
+    const lease = claimed(current.service.claim({ ...fence, hostId: workerId, jobId: "job-1" }));
+    const output = { text: "first line\nlast complete line\n", truncated: true };
+    // A worker's clock cannot extend retention on the controller.
+    const report = { ...finalReport(lease), endedAt: 1e12, output };
+    const db = new DatabaseSync(current.store.path);
+    try {
+      db.exec("CREATE TRIGGER fixture_output_fail BEFORE INSERT ON placement_job_outputs BEGIN SELECT RAISE(FAIL, 'fixture output failure'); END");
+      expect(placementLeaseRoute(owner, "report", report, current.service)).toMatchObject({ status: 503 });
+      expect(current.service.job("job-1")?.status).toBe("dispatching");
+      expect(current.service.ownerJobOutput(initial, "job-1")).toBeNull();
+      expect(current.store.read().leases).toMatchObject([{ ...lease, state: "active" }]);
+      db.exec("DROP TRIGGER fixture_output_fail");
+      expect(current.service.report(report)).toMatchObject({ reply: { accepted: true } });
+    } finally { db.close(); }
+
+    current.store.close();
+    const reopened = create(current.dir, current.clock);
+    expect(reopened.service.job("job-1")?.status).toBe("completed");
+    expect(reopened.service.ownerJobOutput(initial, "job-1")).toEqual(output);
+    expect(reopened.service.report(report)).toMatchObject({ reply: { accepted: true } });
+
+    reopened.clock.now += JOB_FINISHED_MAX_AGE_MS + 1;
+    expect(reopened.service.ownerJobOutput(initial, "job-1")).toBeNull();
+    reopened.service.sweepUnreachable();
+    expect(reopened.store.readScope({ reportOutputJobId: "job-1" }).reportOutput?.output).toBeNull();
+    expect(reopened.service.report(report)).toMatchObject({ reply: { accepted: true } });
+    expect(reopened.service.report({ ...report, output: { ...output, text: "different" } }))
+      .toMatchObject({ reply: { accepted: false } });
+    expect(reopened.store.read().leases).toMatchObject([{ ...lease, state: "settled" }]);
+    expect(reopened.service.ownerJobOutput(initial, "job-1")).toBeNull();
+  });
+
+  it("adds capture storage to a v1 authority and keeps only the latest bounded set", () => {
+    const legacy = create();
+    const oldDb = new DatabaseSync(legacy.store.path);
+    try { oldDb.exec("DROP TABLE placement_job_outputs"); }
+    finally { oldDb.close(); legacy.store.close(); }
+
+    const current = create(legacy.dir);
+    ready(current.service);
+    const reports: ReportMessage[] = [];
+    for (let index = 0; index <= PLACEMENT_RECENT_LIMIT; index += 1) {
+      const jobId = `job-output-${index}`;
+      current.service.enqueue(message(jobId));
+      const lease = claimed(current.service.claim({ ...fence, hostId: workerId, jobId }));
+      const report = { ...finalReport(lease), output: { text: `stdout ${index}`, truncated: false } };
+      expect(current.service.report(report)).toMatchObject({ reply: { accepted: true } });
+      reports.push(report);
+    }
+    const first = reports[0]!;
+    const latest = reports.at(-1)!;
+    expect(current.store.readScope({ reportOutputJobId: first.jobId }).reportOutput?.output).toBeNull();
+    expect(current.service.ownerJobOutput(initial, latest.jobId)).toEqual(latest.output);
+    expect(current.service.report(first)).toMatchObject({ reply: { accepted: true } });
+    expect(current.service.ownerJobOutput(initial, first.jobId)).toBeNull();
   });
 
   it("reopens and deduplicates every terminal report status", () => {

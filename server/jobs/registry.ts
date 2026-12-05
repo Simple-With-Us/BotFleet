@@ -58,6 +58,7 @@ import {
   JOB_CAP_PER_HOST,
   JOB_CAP_PER_THREAD,
   JOB_DEFAULT_MINUTES,
+  JOB_FINISHED_MAX_AGE_MS,
   JOB_LOG_MAX_BYTES,
   JOB_MODEL_MAX_MINUTES,
   JOB_OWNER_MAX_MINUTES,
@@ -74,7 +75,7 @@ import {
 } from "../../shared/jobs.ts";
 import { writeFileAtomic } from "../atomic.ts";
 import { loadHostId } from "../host-id.ts";
-import { HOST_ID_PATTERN, type HostId, type PlacementMode } from "../../shared/placement.ts";
+import { HOST_ID_PATTERN, type HostId, type PlacementJobOutput, type PlacementMode } from "../../shared/placement.ts";
 import type { PlacementControllerBridge } from "../placement-controller-bridge.ts";
 import type { PlacementWorkerRuntime } from "../placement-worker-runtime.ts";
 import { redactSecretsInText } from "../redact.ts";
@@ -262,6 +263,8 @@ export interface JobOutputChunk {
   dropped: number;
   /** Bytes of a line the job is still printing, held back until it ends. */
   held: number;
+  /** The worker omitted subsequent output at its capture limit. */
+  captureTruncated?: true;
 }
 
 export interface OwnerOutput {
@@ -273,6 +276,8 @@ export interface OwnerOutput {
   end: number;
   /** Logical bytes no longer on disk (the 8 MiB cap). */
   dropped: number;
+  /** The worker omitted subsequent output at its capture limit. */
+  captureTruncated?: true;
 }
 
 export interface JobRegistryDeps {
@@ -373,7 +378,7 @@ const FORGET_CHECK_MS = 60_000;
 /** The logs of finished jobs are kept for a week, and no more than this much
  *  of them: the oldest go first.  (500 records of 8 MiB each would be 4 GiB on
  *  a Mac whose disk gates sit at 2 GB free.) */
-export const JOB_FINISHED_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+export { JOB_FINISHED_MAX_AGE_MS } from "../../shared/jobs.ts";
 export const JOB_FINISHED_LOG_BUDGET_BYTES = 256 * 1024 * 1024;
 
 /** A waiting deadline independent of the execution timeout. */
@@ -529,9 +534,26 @@ function utf8Boundary(buffer: Buffer, length: number): number {
   return end;
 }
 
+/** The capture was redacted before storage. Byte paging only needs to
+ *  preserve complete UTF-8 characters. */
+function readWorkerCapture(capture: PlacementJobOutput, since: number | undefined, limit: number): OwnerOutput {
+  const bytes = Buffer.from(capture.text);
+  const end = bytes.length;
+  let from = Math.max(0, Math.min(since ?? end - limit, end));
+  while (from < end && (bytes[from]! & 0xc0) === 0x80) from += 1;
+  const available = bytes.subarray(from);
+  const to = from + utf8Boundary(available, Math.min(available.length, limit));
+  const output: OwnerOutput = {
+    text: bytes.subarray(from, to).toString("utf8"), from, to, end, dropped: 0,
+  };
+  if (capture.truncated) output.captureTruncated = true;
+  return output;
+}
+
 export class JobRegistry {
   private readonly passive: boolean;
   private readonly records = new Map<string, JobRecord>();
+  private readonly placementOutputCursors = new Map<string, number>();
   private readonly deps: JobRegistryDeps;
   private readonly now: () => number;
   private readonly probe: HostProbe;
@@ -1051,7 +1073,26 @@ export class JobRegistry {
    *  advancing the model's own cursor. */
   readForModel(id: string, maxBytes: number): JobOutputChunk | null {
     const record = this.records.get(id);
-    if (!record) return null;
+    if (!record) {
+      const capture = this.readPlacedOutput(id);
+      if (!capture) {
+        this.placementOutputCursors.delete(id);
+        return null;
+      }
+      const cursor = this.placementOutputCursors.get(id);
+      const chunk = readWorkerCapture(capture, cursor ?? 0, maxBytes);
+      this.placementOutputCursors.delete(id);
+      this.placementOutputCursors.set(id, chunk.to);
+      if (this.placementOutputCursors.size > JOB_RECORD_MAX) {
+        const oldest = this.placementOutputCursors.keys().next().value;
+        if (oldest !== undefined) this.placementOutputCursors.delete(oldest);
+      }
+      const output: JobOutputChunk = {
+        text: chunk.text, remaining: chunk.end - chunk.to, dropped: 0, held: 0,
+      };
+      if (cursor === undefined && chunk.captureTruncated) output.captureTruncated = true;
+      return output;
+    }
     const chunk = this.readLog(record, record.modelCursor, maxBytes);
     record.modelCursor = chunk.to;
     return {
@@ -1066,7 +1107,10 @@ export class JobRegistry {
    *  bytes when no offset is given.  Read-only apart from the owner cursor. */
   readForOwner(id: string, options: { since?: number; limit: number }): OwnerOutput | null {
     const record = this.records.get(id);
-    if (!record) return null;
+    if (!record) {
+      const capture = this.readPlacedOutput(id);
+      return capture ? readWorkerCapture(capture, options.since, options.limit) : null;
+    }
     const end = this.logicalEnd(record);
     const from = options.since === undefined ? Math.max(record.droppedBytes, end - options.limit) : options.since;
     // "The newest N bytes" starts wherever N lands, which can be inside a
@@ -1074,6 +1118,16 @@ export class JobRegistry {
     const chunk = this.readLog(record, from, options.limit, options.since === undefined && from > record.droppedBytes);
     record.ownerCursor = Math.max(record.ownerCursor, chunk.to);
     return { text: chunk.text, from: chunk.from, to: chunk.to, end: chunk.end, dropped: record.droppedBytes };
+  }
+
+  private readPlacedOutput(id: string): PlacementJobOutput | null {
+    const bridge = this.deps.placementBridge;
+    if (!bridge) return null;
+    if (this.deps.stopReason) {
+      const job = bridge.getJob(id);
+      if (!job || this.deps.stopReason(job)?.forget) return null;
+    }
+    return bridge.getJobOutput(id);
   }
 
   /** Resolves when the job is no longer running, `ms` passes, or `signal`

@@ -31,6 +31,35 @@ public actor PlacementWorkerClient: CustomReflectable {
         case completed, failed, killed, lost
     }
 
+    public struct CommandOutput: Codable, Equatable, Sendable {
+        public static let maxUTF8Bytes = 16 * 1024
+
+        public var text: String
+        public var truncated: Bool
+
+        /// Converts a prefix of merged stdout and stderr to a reportable result.
+        /// The caller reads one extra byte to detect truncation.
+        static func capture(_ bytes: Data) -> Self {
+            let cap = maxUTF8Bytes
+            let prefix = bytes.prefix(cap)
+            let raw = bytes.count > cap ? completeLines(in: prefix) : prefix
+            let text = Redact.redactSecretsInText(String(decoding: raw, as: UTF8.self))
+            guard text.utf8.count <= cap else {
+                let lines = completeLines(in: text.utf8.prefix(cap))
+                return Self(text: String(decoding: lines, as: UTF8.self), truncated: true)
+            }
+            return Self(text: text, truncated: bytes.count > cap)
+        }
+
+        private static func completeLines<Bytes: BidirectionalCollection>(in bytes: Bytes) -> Bytes.SubSequence
+        where Bytes.Element == UInt8 {
+            guard let newline = bytes.lastIndex(of: 0x0A) else {
+                return bytes.prefix(0)
+            }
+            return bytes.prefix(through: newline)
+        }
+    }
+
     public struct Report: Codable, Sendable {
         public var jobId: String
         public var leaseId: String
@@ -39,6 +68,7 @@ public actor PlacementWorkerClient: CustomReflectable {
         public var signal: String?
         public var endedAt: Double
         public var reason: String?
+        public var output: CommandOutput?
 
         public init(
             jobId: String,
@@ -47,7 +77,8 @@ public actor PlacementWorkerClient: CustomReflectable {
             exitCode: Int? = nil,
             signal: String? = nil,
             endedAt: Double,
-            reason: String? = nil
+            reason: String? = nil,
+            output: CommandOutput? = nil
         ) {
             self.jobId = jobId
             self.leaseId = leaseId
@@ -56,10 +87,11 @@ public actor PlacementWorkerClient: CustomReflectable {
             self.signal = signal
             self.endedAt = endedAt
             self.reason = reason
+            self.output = output
         }
 
         private enum CodingKeys: String, CodingKey {
-            case jobId, leaseId, status, exitCode, signal, endedAt, reason
+            case jobId, leaseId, status, exitCode, signal, endedAt, reason, output
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -71,6 +103,7 @@ public actor PlacementWorkerClient: CustomReflectable {
             try body.encode(signal, forKey: .signal)
             try body.encode(endedAt, forKey: .endedAt)
             try body.encodeIfPresent(reason, forKey: .reason)
+            try body.encodeIfPresent(output, forKey: .output)
         }
     }
 
@@ -106,6 +139,14 @@ public actor PlacementWorkerClient: CustomReflectable {
         public let command: String
         public let cwd: String
         public let timeoutMs: Double
+        public let reportOutput: Bool
+
+        init(command: String, cwd: String, timeoutMs: Double, reportOutput: Bool = false) {
+            self.command = command
+            self.cwd = cwd
+            self.timeoutMs = timeoutMs
+            self.reportOutput = reportOutput
+        }
     }
 
     public enum Failure: Error, Equatable, Sendable {
@@ -214,19 +255,20 @@ public actor PlacementWorkerClient: CustomReflectable {
         let request = try leaseFields(jobId: jobId, leaseId: leaseId)
         let reply: Reply<PayloadReply> = try await call(.payload, request)
         let body = reply.body
-        if reply.accepted == false, body.command != nil || body.cwd != nil || body.timeoutMs != nil {
+        if reply.accepted == false, body.command != nil || body.cwd != nil || body.timeoutMs != nil || body.reportOutput != nil {
             throw Failure.invalidResponse
         }
         try requireAcceptance(reply)
         guard let command = body.command, !command.isEmpty, command.utf16.count <= 16_000,
               let cwd = body.cwd, !cwd.isEmpty,
               let timeoutMs = body.timeoutMs, timeoutMs.isFinite, timeoutMs > 0 else { throw Failure.invalidResponse }
-        return Payload(command: command, cwd: cwd, timeoutMs: timeoutMs)
+        return Payload(command: command, cwd: cwd, timeoutMs: timeoutMs, reportOutput: body.reportOutput == true)
     }
 
     public func report(_ report: Report) async throws -> Fence {
         _ = try leaseFields(jobId: report.jobId, leaseId: report.leaseId)
         guard report.endedAt.isFinite,
+              report.output.map({ $0.text.utf8.count <= CommandOutput.maxUTF8Bytes }) ?? true,
               report.exitCode.map({ (-Self.maxWireInteger...Self.maxWireInteger).contains($0) }) ?? true else {
             throw Failure.invalidRequest
         }
@@ -453,6 +495,7 @@ private extension PlacementWorkerClient {
         var command: String?
         var cwd: String?
         var timeoutMs: Double?
+        var reportOutput: Bool?
     }
 
     struct StopReceiptReply: Decodable {
