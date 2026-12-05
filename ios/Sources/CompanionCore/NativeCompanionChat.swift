@@ -1,14 +1,27 @@
 import CryptoKit
 import Foundation
 
-/// Owns paired bot turns independently of any event-stream subscriber.
+/// Owns paired turns independently of any event-stream subscriber.
 actor NativeCompanionChat {
-    struct Destination: Equatable, Sendable {
-        let botId: String
-        let threadId: String
+    enum Destination: Equatable, Sendable {
+        case bot(id: String, threadId: String)
+        case room(id: String, threadId: String)
+
+        init(botId: String, threadId: String) { self = .bot(id: botId, threadId: threadId) }
+
+        var threadId: String {
+            switch self {
+            case .bot(_, let threadId), .room(_, let threadId): threadId
+            }
+        }
 
         static func == (left: Self, right: Self) -> Bool {
-            left.botId.utf8.elementsEqual(right.botId.utf8) && left.threadId.utf8.elementsEqual(right.threadId.utf8)
+            switch (left, right) {
+            case (.bot(let leftID, let leftThread), .bot(let rightID, let rightThread)),
+                 (.room(let leftID, let leftThread), .room(let rightID, let rightThread)):
+                leftID.utf8.elementsEqual(rightID.utf8) && leftThread.utf8.elementsEqual(rightThread.utf8)
+            default: false
+            }
         }
     }
 
@@ -30,6 +43,17 @@ actor NativeCompanionChat {
     typealias Send = @Sendable (_ botId: String, _ threadId: String, _ text: String, _ messageId: String)
         async throws -> AsyncStream<Frame>
     typealias Stop = @Sendable (_ threadId: String, _ messageId: String) async -> Void
+
+    struct RoomTurns: Sendable {
+        let send: @Sendable (_ roomId: String, _ threadId: String, _ text: String, _ messageId: String)
+            async throws -> AsyncStream<Frame>
+        let stop: @Sendable (_ roomId: String, _ threadId: String, _ messageId: String) async -> Void
+    }
+
+    private enum OwnedDestination {
+        case bot(StoredBotRecord)
+        case nativeRoom
+    }
 
     private struct BotAvailability: Decodable {
         var off: Bool?
@@ -53,12 +77,14 @@ actor NativeCompanionChat {
     private let database: DatabaseService
     private let send: Send
     private let stop: Stop
+    private let roomTurns: RoomTurns?
     private var admissions: [String: Admission] = [:]
     private var turns: [Data: Turn] = [:]
     private var observers: [UUID: AsyncStream<Event>.Continuation] = [:]
 
-    init(database: DatabaseService, stop: @escaping Stop, send: @escaping Send) {
+    init(database: DatabaseService, roomTurns: RoomTurns? = nil, stop: @escaping Stop, send: @escaping Send) {
         self.database = database
+        self.roomTurns = roomTurns
         self.stop = stop
         self.send = send
     }
@@ -112,7 +138,12 @@ actor NativeCompanionChat {
 
     private func beginStop(_ key: Data) {
         guard let turn = turns[key], turn.reader != nil, turn.stopTask == nil else { return }
-        turns[key]?.stopTask = Task { await stop(turn.destination.threadId, turn.messageId) }
+        turns[key]?.stopTask = Task {
+            switch turn.destination {
+            case .bot(_, let threadId): await stop(threadId, turn.messageId)
+            case .room(let roomId, let threadId): await roomTurns?.stop(roomId, threadId, turn.messageId)
+            }
+        }
     }
 
     func activeDestinations() -> [Destination] { turns.values.map(\.destination) }
@@ -129,17 +160,20 @@ actor NativeCompanionChat {
 
     private func admit(_ destination: Destination, text: String, messageId: String) async throws -> Receipt {
         let threadId = destination.threadId
-        let botId = destination.botId
-        guard !threadId.isEmpty, !threadId.utf8.contains(0),
-              let thread = try await database.loadThread(id: threadId),
-              thread.id.utf8.elementsEqual(threadId.utf8),
-              thread.botId?.utf8.elementsEqual(botId.utf8) == true,
-              let bot = try await database.loadBot(id: botId) else { throw Failure.missingConversation }
-
+        let owned = try await validate(destination)
         let receipt = Receipt(threadId: threadId, messageId: messageId)
         if let prior = try await acceptedReceipt(receipt, text: text) { return prior }
-        guard let availability = try? JSONDecoder().decode(BotAvailability.self, from: Data(bot.rawJSON.utf8)),
-              availability.off != true else { throw Failure.unavailable }
+
+        let dispatch: () async throws -> AsyncStream<Frame>
+        switch owned {
+        case .bot(let bot):
+            guard let availability = try? JSONDecoder().decode(BotAvailability.self, from: Data(bot.rawJSON.utf8)),
+                  availability.off != true else { throw Failure.unavailable }
+            dispatch = { try await self.send(bot.id, threadId, text, messageId) }
+        case .nativeRoom:
+            guard case .room(let roomId, _) = destination, let roomTurns else { throw Failure.unavailable }
+            dispatch = { try await roomTurns.send(roomId, threadId, text, messageId) }
+        }
 
         let key = Data(threadId.utf8)
         guard turns[key] == nil else { throw Failure.busy }
@@ -151,7 +185,7 @@ actor NativeCompanionChat {
         do {
             let page = try await database.loadRecentMessages(forThread: threadId, limit: NativeDesktopFleetSource.pageSize)
             knownMessageIDs = Set(page.messages.map(\.id))
-            frames = try await send(botId, threadId, text, messageId)
+            frames = try await dispatch()
         } catch {
             if turns[key]?.generation == generation {
                 turns.removeValue(forKey: key)
@@ -170,6 +204,30 @@ actor NativeCompanionChat {
         turns[key]?.reader = Task { await consume(frames, turn: turn, key: key, knownMessageIDs: knownMessageIDs) }
         if turn.stopRequested { beginStop(key) }
         return receipt
+    }
+
+    private func validate(_ destination: Destination) async throws -> OwnedDestination {
+        let threadId = destination.threadId
+        guard !threadId.isEmpty, !threadId.utf8.contains(0),
+              let thread = try await database.loadThread(id: threadId),
+              thread.id.utf8.elementsEqual(threadId.utf8) else { throw Failure.missingConversation }
+        switch destination {
+        case .bot(let botId, _):
+            guard thread.botId?.utf8.elementsEqual(botId.utf8) == true,
+                  let bot = try await database.loadBot(id: botId) else { throw Failure.missingConversation }
+            return .bot(bot)
+        case .room(let roomId, _):
+            guard thread.botId == nil else { throw Failure.missingConversation }
+            if let room = try await database.loadNativeRoom(id: roomId) {
+                guard room.threadId.utf8.elementsEqual(threadId.utf8) else { throw Failure.missingConversation }
+                return .nativeRoom
+            }
+            if let legacy = try await database.loadLegacyRoom(id: roomId),
+               legacy.threadId.utf8.elementsEqual(threadId.utf8) {
+                throw Failure.unavailable
+            }
+            throw Failure.missingConversation
+        }
     }
 
     private func acceptedReceipt(_ receipt: Receipt, text: String) async throws -> Receipt? {
@@ -199,6 +257,8 @@ actor NativeCompanionChat {
                 guard frameThread.utf8.elementsEqual(threadId.utf8), seenMessages.insert(message.id).inserted else { continue }
             case .messagePatch(let frameThread, _):
                 guard frameThread.utf8.elementsEqual(threadId.utf8) else { continue }
+            case .room(let room):
+                guard destination == .room(id: room.id, threadId: room.threadId) else { continue }
             case .runtime(let event):
                 guard event.threadId.utf8.elementsEqual(threadId.utf8) else { continue }
                 if ["turn.completed", "turn.failed", "turn.aborted"].contains(event.type) {
@@ -213,9 +273,12 @@ actor NativeCompanionChat {
 
         // A closed frame stream alone does not release a driver in teardown.
         await turns[key]?.stopTask?.value
-        guard turns[key]?.generation == turn.generation else { return }
+        guard let settled = turns[key], settled.generation == turn.generation else { return }
         turns.removeValue(forKey: key)
-        publish(.frame(.runtime(ending ?? RuntimeEvent(type: "turn.aborted", threadId: threadId))))
+        let fallback: String
+        if case .room = destination, !settled.stopRequested { fallback = "turn.completed" }
+        else { fallback = "turn.aborted" }
+        publish(.frame(.runtime(ending ?? RuntimeEvent(type: fallback, threadId: threadId))))
         publish(.busy(destination, false))
     }
 

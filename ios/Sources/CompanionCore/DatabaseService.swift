@@ -938,13 +938,17 @@ public actor DatabaseService {
     /// and the insert together even when a second SQLite connection writes.
     /// Return the committed record with its resolved parent link.
     @discardableResult
-    func saveNativeRoomMessage(_ message: MessageRecord, roomId: String) throws -> MessageRecord {
+    func saveNativeRoomMessage(_ message: MessageRecord, roomId: String, requireNewID: Bool = false) throws -> MessageRecord {
         guard !message.id.isEmpty, !message.id.utf8.contains(0), message.createdAt.isFinite else {
             throw DatabaseError.executionFailed("Invalid native room message record")
         }
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
-            guard let room = try loadNativeRoom(id: roomId) ?? loadRoom(id: roomId) else { throw DatabaseError.notFound }
+            var room = try loadNativeRoom(id: roomId)
+            if !requireNewID && room == nil {
+                room = try loadRoom(id: roomId)
+            }
+            guard let room else { throw DatabaseError.notFound }
             guard room.threadId.utf8.elementsEqual(message.threadId.utf8) else {
                 throw DatabaseError.executionFailed("Room message targets a different thread")
             }
@@ -963,7 +967,15 @@ public actor DatabaseService {
                 activeLeafId: message.activeLeafId,
                 metadataJSON: String(decoding: try JSONSerialization.data(withJSONObject: metadata), as: UTF8.self)
             )
-            try insertMessage(stored)
+            if requireNewID {
+                guard try writeMessage(stored, insertOnly: true) else {
+                    throw EngineDriverError.protocolError(
+                        code: "duplicate_user_message_id", message: "The message ID is already in use"
+                    )
+                }
+            } else {
+                try insertMessage(stored)
+            }
             try execute(sql: "COMMIT;")
             return stored
         } catch {
@@ -2105,6 +2117,36 @@ public actor DatabaseService {
         case SQLITE_ROW:
             guard let rawJSON = sqlite3_column_text(stmt, 0) else { return nil }
             return try? JSONDecoder().decode(Room.self, from: Data(String(cString: rawJSON).utf8))
+        case SQLITE_DONE:
+            return nil
+        default:
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    func loadLegacyRoom(id: String) throws -> Room? {
+        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+            SELECT thread_id, raw_json FROM rooms WHERE id = ?1
+            AND NOT EXISTS (
+                SELECT 1 FROM native_rooms WHERE native_rooms.id = rooms.id OR native_rooms.thread_id = rooms.thread_id
+            );
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            guard let threadID = sqlite3_column_text(stmt, 0), let rawJSON = sqlite3_column_text(stmt, 1),
+                  let room = try? JSONDecoder().decode(Room.self, from: Data(String(cString: rawJSON).utf8)),
+                  room.id.utf8.elementsEqual(id.utf8),
+                  room.threadId.utf8.elementsEqual(String(cString: threadID).utf8) else { return nil }
+            return room
         case SQLITE_DONE:
             return nil
         default:
