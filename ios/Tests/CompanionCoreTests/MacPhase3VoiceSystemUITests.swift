@@ -466,7 +466,8 @@ final class MacPhase3VoiceSystemUITests: XCTestCase {
         guard case .deliver(let approvalPayload) = approvalDecision else {
             return XCTFail("Expected approval notification delivery")
         }
-        XCTAssertEqual(approvalPayload.actionTitles, ["Approve", "Deny"])
+        XCTAssertEqual(approvalPayload.actionTitles, ["Open"])
+        XCTAssertFalse(approvalPayload.supportsInlineTextReply)
         XCTAssertEqual(approvalPayload.interruptionLevel, .timeSensitive)
 
         let questionDecision = coordinator.handleEvent(
@@ -481,8 +482,8 @@ final class MacPhase3VoiceSystemUITests: XCTestCase {
         guard case .deliver(let questionPayload) = questionDecision else {
             return XCTFail("Expected question notification delivery")
         }
-        XCTAssertEqual(questionPayload.actionTitles, ["Reply"])
-        XCTAssertTrue(questionPayload.supportsInlineTextReply)
+        XCTAssertEqual(questionPayload.actionTitles, ["Open"])
+        XCTAssertFalse(questionPayload.supportsInlineTextReply)
         XCTAssertEqual(questionPayload.interruptionLevel, .timeSensitive)
 
         let mentionDecision = coordinator.handleEvent(

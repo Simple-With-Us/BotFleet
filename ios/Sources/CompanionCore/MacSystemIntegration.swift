@@ -970,15 +970,160 @@ public enum MacCandidateNotificationEvent: Equatable, Sendable {
     }
 }
 
+/// A stable saved host identity and the runtime used for a desktop alert.
+public enum MacNotificationSource: Equatable, Sendable {
+    case nativeMac
+    case localHarness
+    case server(recordID: UUID, pinnedHostID: String)
+
+    fileprivate var payloadValue: String {
+        switch self {
+        case .nativeMac: return "native-mac"
+        case .localHarness: return "local-harness"
+        case .server(let id, let pinned): return "server:\(id.uuidString):\(pinned)"
+        }
+    }
+
+    fileprivate init?(payloadValue: String) {
+        switch payloadValue {
+        case "native-mac": self = .nativeMac
+        case "local-harness": self = .localHarness
+        default:
+            let fields = payloadValue.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+            guard fields.count == 3, fields[0] == "server", let id = UUID(uuidString: String(fields[1])),
+                  HostRecord.validHostId(String(fields[2])) else { return nil }
+            self = .server(recordID: id, pinnedHostID: String(fields[2]))
+        }
+    }
+}
+
+public struct MacNotificationOpenTarget: Equatable, Sendable {
+    public enum Conversation: Equatable, Sendable {
+        case bot(id: String, threadID: String)
+        case room(id: String)
+    }
+
+    public let source: MacNotificationSource
+    private let botID: String
+    private let threadID: String
+
+    public func conversation(source: MacNotificationSource, bots: [Bot], rooms: [Room]) -> Conversation? {
+        guard source == self.source else { return nil }
+        let botOwners = bots.filter { MacThreadList.lists(threadID, of: $0) }
+        let roomOwners = rooms.filter { room in
+            room.threadId == threadID || room.tasks?.contains { $0.threadId == threadID } == true
+        }
+        guard botOwners.count + roomOwners.count == 1 else { return nil }
+        if let bot = botOwners.first, bot.id.utf8.elementsEqual(botID.utf8),
+           bots.filter({ $0.id == botID }).count == 1,
+           bot.threadId.utf8.elementsEqual(threadID.utf8) ||
+                bot.tasks?.contains(where: { $0.threadId.utf8.elementsEqual(threadID.utf8) }) == true {
+            return .bot(id: botID, threadID: threadID)
+        }
+        if let room = roomOwners.first, room.threadId.utf8.elementsEqual(threadID.utf8),
+           rooms.filter({ $0.id == room.id }).count == 1,
+           room.memberIds.contains(where: { $0.utf8.elementsEqual(botID.utf8) }) {
+            return .room(id: room.id)
+        }
+        return nil
+    }
+
+    fileprivate init?(userInfo: [AnyHashable: Any]) {
+        guard let value = userInfo["macNotificationSource"] as? String,
+              let source = MacNotificationSource(payloadValue: value),
+              let botID = userInfo["botId"] as? String, Self.validID(botID),
+              let threadID = userInfo["threadId"] as? String, Self.validID(threadID) else { return nil }
+        self.source = source
+        self.botID = botID
+        self.threadID = threadID
+    }
+
+    private static func validID(_ id: String) -> Bool {
+        !id.isEmpty && id.unicodeScalars.allSatisfy {
+            !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0)
+        }
+    }
+}
+
+public enum MacNotificationResponse: Equatable, Sendable {
+    case activate
+    case open(MacNotificationOpenTarget)
+
+    public init?(actionIdentifier: String, userInfo: [AnyHashable: Any]) {
+        guard actionIdentifier == UNNotificationDefaultActionIdentifier ||
+              actionIdentifier == NotificationActionIdentifier.open else { return nil }
+        self = MacNotificationOpenTarget(userInfo: userInfo).map(Self.open) ?? .activate
+    }
+}
+
+/// Holds a single click only until the initial connection settles.
+public struct MacNotificationStartupOpen: Sendable {
+    private enum Phase: Sendable {
+        case resolving
+        case connecting(MacNotificationSource)
+        case finished
+    }
+
+    private var phase = Phase.resolving
+    private var pending: MacNotificationOpenTarget?
+
+    public init() {}
+
+    public mutating func receive(_ target: MacNotificationOpenTarget) {
+        switch phase {
+        case .resolving: pending = target
+        case .connecting(let source): pending = target.source == source ? target : nil
+        case .finished: break
+        }
+    }
+
+    public mutating func begin(source: MacNotificationSource?) {
+        guard case .resolving = phase, let source else {
+            cancel()
+            return
+        }
+        phase = .connecting(source)
+        if pending?.source != source { pending = nil }
+    }
+
+    public mutating func finish(source: MacNotificationSource?) -> MacNotificationOpenTarget? {
+        defer { cancel() }
+        guard case .connecting(let expected) = phase, source == expected else { return nil }
+        return pending
+    }
+
+    public mutating func cancel() {
+        phase = .finished
+        pending = nil
+    }
+}
+
 /// Builds and submits the macOS notification for a deliverable payload.
 public enum MacNotificationCenter {
-    /// Registers the notification categories the app's payloads carry.
+    fileprivate static let openActionTitle = "Open"
+
+    /// Keep the category identities of existing banners and offer navigation on Mac.
+    static func categories() -> Set<UNNotificationCategory> {
+        let open = UNNotificationAction(
+            identifier: NotificationActionIdentifier.open, title: openActionTitle, options: [.foreground]
+        )
+        let identifiers = [
+            NotificationCategoryIdentifier.approval, NotificationCategoryIdentifier.question,
+            NotificationCategoryIdentifier.update
+        ]
+        return Set(identifiers.map { UNNotificationCategory(identifier: $0, actions: [open], intentIdentifiers: [], options: []) })
+    }
+
     public static func registerCategories() {
-        UNUserNotificationCenter.current().setNotificationCategories(NotificationCategories.all())
+        UNUserNotificationCenter.current().setNotificationCategories(categories())
+    }
+
+    public static func userInfo(for payload: MacDeliverableNotification, source: MacNotificationSource) -> [String: String] {
+        ["botId": payload.botId, "threadId": payload.threadId, "macNotificationSource": source.payloadValue]
     }
 
     /// Hands a payload to `UNUserNotificationCenter`.
-    public static func submit(_ payload: MacDeliverableNotification) {
+    public static func submit(_ payload: MacDeliverableNotification, source: MacNotificationSource?) {
         #if os(macOS)
         let content = UNMutableNotificationContent()
         content.title = payload.title
@@ -986,6 +1131,7 @@ public enum MacNotificationCenter {
         content.categoryIdentifier = payload.categoryIdentifier
         content.interruptionLevel = payload.interruptionLevel.unNotificationInterruptionLevel
         content.threadIdentifier = payload.threadId
+        if let source { content.userInfo = userInfo(for: payload, source: source) }
         let request = UNNotificationRequest(
             identifier: payload.identifier,
             content: content,
@@ -1163,7 +1309,7 @@ public final class MacNotificationCoordinator: @unchecked Sendable {
                 title: "\(botName) needs approval",
                 body: summary,
                 categoryIdentifier: NotificationCategoryIdentifier.approval,
-                actionTitles: ["Approve", "Deny"],
+                actionTitles: [MacNotificationCenter.openActionTitle],
                 supportsInlineTextReply: false,
                 interruptionLevel: .timeSensitive,
                 threadId: threadId,
@@ -1176,8 +1322,8 @@ public final class MacNotificationCoordinator: @unchecked Sendable {
                 title: "\(botName) asked a question",
                 body: question,
                 categoryIdentifier: NotificationCategoryIdentifier.question,
-                actionTitles: ["Reply"],
-                supportsInlineTextReply: true,
+                actionTitles: [MacNotificationCenter.openActionTitle],
+                supportsInlineTextReply: false,
                 interruptionLevel: .timeSensitive,
                 threadId: threadId,
                 botId: botId,
@@ -1189,7 +1335,7 @@ public final class MacNotificationCoordinator: @unchecked Sendable {
                 title: botName,
                 body: message,
                 categoryIdentifier: NotificationCategoryIdentifier.update,
-                actionTitles: ["Open"],
+                actionTitles: [MacNotificationCenter.openActionTitle],
                 supportsInlineTextReply: false,
                 // An ordinary banner, not a Focus-mode interruption:  the
                 // paired phone delivers a takeover the same way, and a

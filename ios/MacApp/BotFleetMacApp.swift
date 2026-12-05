@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UserNotifications
 import CompanionCore
 
 /// Application delegate for the native macOS desktop app.
@@ -10,11 +11,38 @@ import CompanionCore
 /// as soon as `willTerminateNotification` is delivered, so a detached `Task`
 /// in a notification handler is abandoned before the shutdown request ever
 /// reaches the harness.
-final class BotFleetMacAppDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class BotFleetMacAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     /// The session that owns the lifecycle policy.  Weak, because the session
     /// outlives neither the delegate nor the app, and the delegate must not
     /// keep it alive across a termination.
-    weak var session: MacSession?
+    weak var session: MacSession? {
+        didSet {
+            guard let session, let pendingNotification else { return }
+            self.pendingNotification = nil
+            session.openMacNotification(pendingNotification)
+        }
+    }
+    private var pendingNotification: MacNotificationResponse?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        MacNotificationCenter.registerCategories()
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        guard let action = MacNotificationResponse(
+            actionIdentifier: response.actionIdentifier, userInfo: response.notification.request.content.userInfo
+        ) else { return }
+        await handleNotificationResponse(action)
+    }
+
+    private func handleNotificationResponse(_ action: MacNotificationResponse) {
+        if let session { session.openMacNotification(action) }
+        else { pendingNotification = action }
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let session else { return .terminateNow }
