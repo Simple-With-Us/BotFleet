@@ -73,6 +73,39 @@ final class MacWindowRouteTests: XCTestCase {
         XCTAssertNil(MacWindowRoute.launchRecord(hosts: [.thisMac, untested], placement: placement))
     }
 
+    func testExplicitStartupServerDoesNotDependOnPlacement() throws {
+        let chosen = try server()
+        let choice = MacWindowStartupChoice.server(id: chosen.id)
+        let hosts = [HostRecord.thisMac, chosen]
+        XCTAssertEqual(MacWindowStartupChoice(storedValue: choice.storedValue), choice)
+        XCTAssertEqual(choice.effective(in: hosts), choice)
+        XCTAssertEqual(MacWindowRoute.launchRecord(hosts: hosts, placement: PlacementSettings(), startup: choice), chosen)
+    }
+
+    func testExplicitThisMacOverridesAppliedServerFirst() throws {
+        let chosen = try server()
+        let hosts = [HostRecord.thisMac, chosen]
+        var placement = PlacementSettings()
+        placement.applied = PlacementSelection(mode: .serverFirst, serverID: chosen.id)
+        XCTAssertEqual(MacWindowStartupChoice(storedValue: MacWindowStartupChoice.thisMac.storedValue), .thisMac)
+        XCTAssertNil(MacWindowRoute.launchRecord(hosts: hosts, placement: placement, startup: .thisMac))
+    }
+
+    func testUnavailableExplicitStartupServerShowsAndOpensThisMac() throws {
+        let placed = try server()
+        let untested = try server(tested: false)
+        let invalid = try server(id: "invalid-record-id")
+        let hosts = [HostRecord.thisMac, placed, untested, invalid]
+        var placement = PlacementSettings()
+        placement.applied = PlacementSelection(mode: .serverFirst, serverID: placed.id)
+        XCTAssertEqual(MacWindowRoute.startupServers(in: hosts), [placed])
+        for id in [UUID().uuidString, untested.id, invalid.id] {
+            let choice = MacWindowStartupChoice.server(id: id)
+            XCTAssertEqual(choice.effective(in: hosts), .thisMac)
+            XCTAssertNil(MacWindowRoute.launchRecord(hosts: hosts, placement: placement, startup: choice))
+        }
+    }
+
     // MARK: - The servers the Fleet menu can switch to
 
     func testTheSwitchMenuListsTestedServersInNameOrder() throws {

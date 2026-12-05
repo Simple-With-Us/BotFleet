@@ -19,11 +19,15 @@ struct MacServersSettings: View {
     let shown: MacWindowRoute
     let onLocalSaved: (HostRecord) -> Void
     let onShow: (HostRecord) -> Void
+    @AppStorage(MacWindowStartupChoice.defaultsKey) private var startupHost =
+        MacWindowStartupChoice.currentPlacement.storedValue
     @State private var editor: ServerEditor?
     @State private var removing: HostRecord?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            startupPicker
+            Divider()
             Text("Choose which host’s chats to open in this window.")
                 .font(.callout).foregroundStyle(.secondary)
             //  This Mac IS a host, so the empty state belongs to an empty
@@ -110,6 +114,33 @@ struct MacServersSettings: View {
             }
         } message: {
             Text("Removing this server keeps its finished job history on this Mac and forgets its address and token.")
+        }
+    }
+
+    private var startupPicker: some View {
+        let choice = MacWindowStartupChoice(storedValue: startupHost)
+        let effective = choice.effective(in: coordinator.hosts)
+        return VStack(alignment: .leading, spacing: 4) {
+            Picker("Open Chats On Startup", selection: Binding(
+                get: { effective },
+                set: { startupHost = $0.storedValue }
+            )) {
+                Text("Use Current Placement").tag(MacWindowStartupChoice.currentPlacement)
+                Text("This Mac").tag(MacWindowStartupChoice.thisMac)
+                ForEach(MacWindowRoute.startupServers(in: coordinator.hosts)) { host in
+                    Text(MacWindowRoute.menuLabel(host, in: coordinator.hosts))
+                        .tag(MacWindowStartupChoice.server(id: host.id))
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(!coordinator.isLoaded)
+            .help("Choose the host for the chat window when BotFleet launches.")
+            Text("Applies the next time you launch BotFleet.")
+                .font(.caption).foregroundStyle(.secondary)
+            if coordinator.isLoaded && choice != effective {
+                Text("The saved startup server is unavailable.\u{00A0} BotFleet will open This Mac’s chats.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
