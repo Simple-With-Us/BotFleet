@@ -72,7 +72,7 @@ struct MacPhoneSettings: View {
                     devicesCard
                     routesCard
                 } else {
-                    Text("Turn on phone pairing to show a code.")
+                    Text("Turn on phone pairing to show a code and QR.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -120,7 +120,7 @@ struct MacPhoneSettings: View {
     }
 
     private var pairingCard: some View {
-        GroupBox("Pairing Code") {
+        GroupBox("Pairing Code and QR") {
             VStack(alignment: .leading, spacing: 12) {
                 if let window, inviteURL != nil {
                     if let qr = renderedQR {
@@ -143,7 +143,7 @@ struct MacPhoneSettings: View {
                     }
                     .help("Invalidate this code so it cannot be used to pair another phone.")
                 } else {
-                    Button("Show Pairing Code") {
+                    Button("Show Pairing Code and QR") {
                         Task {
                             errorMessage = nil
                             if await session.openPhonePairingWindow() == nil {
@@ -152,7 +152,7 @@ struct MacPhoneSettings: View {
                             await reload()
                         }
                     }
-                    .help("Create a temporary code to pair an iPhone with this Mac.")
+                    .help("Show a temporary code and scannable QR to pair an iPhone with this Mac.")
                 }
             }
             .padding(8)
@@ -203,7 +203,7 @@ struct MacPhoneSettings: View {
     }
 
     private var routesCard: some View {
-        GroupBox("Advertised Routes (Read-Only)") {
+        GroupBox("Phone Pairing Addresses") {
             VStack(alignment: .leading, spacing: 8) {
                 if routes.isEmpty {
                     Text(serverName.isEmpty ? "No routes advertised yet." : "\(serverName) advertises no routes yet.")
@@ -214,13 +214,7 @@ struct MacPhoneSettings: View {
                         .foregroundColor(.secondary)
                 } else {
                     ForEach(routes) { route in
-                        HStack {
-                            Text(route.url).font(.body)
-                            Spacer()
-                            Label(route.kindLabel, systemImage: route.protected ? "lock.fill" : "house")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
+                        PairingEndpointRow(route: route, hostName: "This Mac")
                         Divider()
                     }
                 }
@@ -312,7 +306,7 @@ private struct ServerPairingCard: View {
     var body: some View {
         GroupBox("Pair With \(title.isEmpty ? "The Server" : title)") {
             VStack(alignment: .leading, spacing: 12) {
-                Text("A phone paired here syncs with the server, not with this Mac.")
+                Text("A phone paired here syncs with this server.\u{00A0} Use the phone pairing addresses below when entering an address on your iPhone.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
@@ -340,7 +334,7 @@ private struct ServerPairingCard: View {
                     }
                     .help("Invalidate this server’s pairing code.")
                 } else {
-                    Button("Show Server Pairing Code") {
+                    Button("Show Server Pairing Code and QR") {
                         Task {
                             if await backend.openPairingWindow() == nil {
                                 errorMessage = (await backend.lastError)?.errorDescription
@@ -349,7 +343,7 @@ private struct ServerPairingCard: View {
                             await reload()
                         }
                     }
-                    .help("Create a temporary code to pair an iPhone with this server.")
+                    .help("Show a temporary code and scannable QR to pair an iPhone with this server.")
                 }
 
                 Divider()
@@ -382,17 +376,11 @@ private struct ServerPairingCard: View {
 
                 Text(snapshot.routes.isEmpty
                      ? (snapshot.serverName.isEmpty ? "No routes advertised yet." : "\(snapshot.serverName) advertises no routes yet.")
-                     : "Advertised Routes (Read-Only)")
+                     : "Phone Pairing Addresses")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 ForEach(snapshot.routes) { route in
-                    HStack {
-                        Text(route.url).font(.body)
-                        Spacer()
-                        Label(route.kindLabel, systemImage: route.protected ? "lock.fill" : "house")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
+                    PairingEndpointRow(route: route, hostName: title.isEmpty ? "The Server" : title)
                     Divider()
                 }
 
@@ -438,5 +426,42 @@ private struct ServerPairingCard: View {
             renderedQRKey = nil
             renderedQR = nil
         }
+    }
+}
+
+private struct PairingEndpointRow: View {
+    var route: PhoneRouteRow
+    var hostName: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(route.endpoint?.url ?? route.url)
+                    .font(.body)
+                    .textSelection(.enabled)
+                Spacer()
+                Label(route.kindLabel, systemImage: route.protected ? "lock.fill" : "house")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let endpoint = route.endpoint {
+                Text("Port \(endpoint.port, format: .number.grouping(.never))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("Copy URL") { copy(endpoint.url) }
+                        .accessibilityLabel("Copy \(route.kindLabel) pairing URL for \(hostName)")
+                        .help("Copy this phone pairing address.")
+                    Button("Copy Port") { copy(String(endpoint.port)) }
+                        .accessibilityLabel("Copy \(route.kindLabel) pairing port for \(hostName)")
+                        .help("Copy the port for this phone pairing address.")
+                }
+            }
+        }
+    }
+
+    private func copy(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
     }
 }

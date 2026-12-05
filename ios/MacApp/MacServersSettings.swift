@@ -24,7 +24,7 @@ struct MacServersSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("This Mac runs your bots, or a saved server does.\u{00A0} Show a server in the window to chat with its bots.")
+            Text("Choose which host’s chats to open in this window.")
                 .font(.callout).foregroundStyle(.secondary)
             //  This Mac IS a host, so the empty state belongs to an empty
             //  list.  The old check asked whether every host is local and
@@ -68,11 +68,16 @@ struct MacServersSettings: View {
                             // The window shows one host at a time (BF-2721).  A
                             // server connects with the token saved when it was
                             // tested, so one never tested cannot be shown yet.
-                            HStack {
-                                let isShown = shown.shows(host)
+                            if shown.shows(host) {
+                                Text("Chats Open")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel("Chats from \(host.name) are open")
+                            } else {
                                 let untested = !host.isLocal && host.hostId == nil
-                                Button(isShown ? "Shown In The Window" : "Show In The Window") { onShow(host) }
-                                    .disabled(isShown || untested)
+                                Button(host.isLocal ? "Open This Mac’s Chats" : "Open Server Chats") { onShow(host) }
+                                    .disabled(untested)
+                                    .accessibilityLabel("Open chats from \(host.name)")
                                     .help(showHelp(host, untested: untested))
                             }
                             if !host.isLocal, let reason = coordinator.removalReason(host) {
@@ -109,10 +114,10 @@ struct MacServersSettings: View {
     }
 
     private func showHelp(_ host: HostRecord, untested: Bool) -> String {
-        if untested { return "Test this server first: the window connects with the token saved for it." }
+        if untested { return "Test this server first to open its chats." }
         return host.isLocal
-            ? "Chat with the bots on this Mac."
-            : "Chat with this server's bots.\u{00A0} Nothing of it runs on this Mac."
+            ? "Open chats from This Mac in the current window."
+            : "Open chats from \(host.name) in the current window."
     }
 }
 
@@ -132,13 +137,15 @@ private struct ServerEditorSheet: View {
             case .add:
                 Text("Add A Server").font(.headline)
                 TextField("Name", text: $name)
-                TextField("Server URL", text: $address)
-                Text("Use an HTTPS address.\u{00A0} You can enter a token when you test the server.").font(.caption)
+                TextField("Desktop Server URL", text: $address)
+                Text("Enter the server’s desktop HTTPS URL, including its port if required.\u{00A0} The phone pairing address is in Settings → Phone.\u{00A0} You can enter a token when you test the server.")
+                    .font(.caption)
             case .local:
                 Text("This Mac Address").font(.headline)
                 TextField("Host", text: $address)
                 TextField("Port", value: $port, format: .number.grouping(.never))
-                Text("Use a loopback address for the server running on this Mac.").font(.caption)
+                Text("Use the loopback address and port for this Mac’s desktop server.\u{00A0} The phone pairing address is in Settings → Phone.")
+                    .font(.caption)
             case .rename:
                 Text("Rename Server").font(.headline)
                 TextField("Name", text: $name)
