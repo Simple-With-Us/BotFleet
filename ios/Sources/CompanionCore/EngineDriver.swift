@@ -453,6 +453,24 @@ public struct BoundedTurnEventBuffer: Sendable {
 
 // MARK: - TurnDispatcherActor & EngineCoordinatorActor
 
+/// The dispatcher accepts one source for a turn. Only a foreground Mac window
+/// can grant a paired phone Stop access outside the companion broker.
+enum NativeTurnOrigin: Sendable {
+    case unscoped
+    case companion(userMessageId: String)
+    case macWindow(NativeCompanionChat.Destination)
+
+    var userMessageId: String? {
+        if case .companion(let id) = self { return id }
+        return nil
+    }
+
+    var desktopDestination: NativeCompanionChat.Destination? {
+        if case .macWindow(let destination) = self { return destination }
+        return nil
+    }
+}
+
 /// Per-thread turn dispatcher managing active turn state, stall detection, retry/failover across
 /// a fallback chain of `EngineDriver`s, and SQLite transcript persistence via `DatabaseService`.
 public actor TurnDispatcherActor {
@@ -460,8 +478,7 @@ public actor TurnDispatcherActor {
         let generation: UUID
         let threadId: String
         let botId: String
-        let userMessageId: String?
-        let desktopDestination: NativeCompanionChat.Destination?
+        let origin: NativeTurnOrigin
         var currentEngine: any EngineDriver
         var currentModelId: String?
         let task: Task<Void, Never>
@@ -472,7 +489,7 @@ public actor TurnDispatcherActor {
     private struct Cancellation {
         let threadId: String
         let botId: String
-        let userMessageId: String?
+        let origin: NativeTurnOrigin
         let task: Task<Void, Never>
     }
     private var cancellations: [UUID: Cancellation] = [:]
@@ -523,17 +540,17 @@ public actor TurnDispatcherActor {
     /// Turns owned outside the paired-chat broker, including driver teardown.
     func nonCompanionTurns() -> [String: String] {
         var owners: [String: String] = [:]
-        for turn in activeTurns.values where turn.userMessageId == nil {
+        for turn in activeTurns.values where turn.origin.userMessageId == nil {
             owners[turn.threadId] = turn.botId
         }
-        for turn in cancellations.values where turn.userMessageId == nil {
+        for turn in cancellations.values where turn.origin.userMessageId == nil {
             owners[turn.threadId] = turn.botId
         }
         return owners
     }
 
     func desktopTurnGeneration(for destination: NativeCompanionChat.Destination) -> UUID? {
-        guard let active = activeTurns[destination.threadId], active.desktopDestination == destination else { return nil }
+        guard let active = activeTurns[destination.threadId], active.origin.desktopDestination == destination else { return nil }
         return active.generation
     }
 
@@ -548,10 +565,10 @@ public actor TurnDispatcherActor {
     }
 
     func cancelTurn(threadId: String, userMessageId: String) async {
-        if let active = activeTurns[threadId], active.userMessageId == userMessageId {
+        if let active = activeTurns[threadId], active.origin.userMessageId == userMessageId {
             await cancelTurn(threadId: threadId, generation: active.generation)
         } else if let generation = cancellationByThread[threadId],
-                  cancellations[generation]?.userMessageId == userMessageId {
+                  cancellations[generation]?.origin.userMessageId == userMessageId {
             await cancelTurn(threadId: threadId, generation: generation)
         }
     }
@@ -572,7 +589,7 @@ public actor TurnDispatcherActor {
         guard let active = activeTurns[threadId], active.generation == generation else { return nil }
         let driver = active.currentEngine
         let task = Task { await driver.cancelTurn(threadId: threadId) }
-        cancellations[generation] = Cancellation(threadId: threadId, botId: active.botId, userMessageId: active.userMessageId, task: task)
+        cancellations[generation] = Cancellation(threadId: threadId, botId: active.botId, origin: active.origin, task: task)
         cancellationByThread[threadId] = generation
         activeTurns.removeValue(forKey: threadId)
         active.task.cancel()
@@ -590,29 +607,25 @@ public actor TurnDispatcherActor {
         input: TurnInput,
         fallbackChain: [any EngineDriver]
     ) throws -> AsyncStream<TurnEvent> {
-        try dispatchTurn(input: input, fallbackChain: fallbackChain, userMessageId: nil, admission: nil, turnTools: nil)
+        try dispatchTurn(input: input, fallbackChain: fallbackChain, origin: .unscoped, admission: nil, turnTools: nil)
     }
 
     func dispatchTurn(
         input: TurnInput,
         fallbackChain: [any EngineDriver],
-        userMessageId: String? = nil,
-        desktopDestination: NativeCompanionChat.Destination? = nil,
+        origin: NativeTurnOrigin,
         turnTools: NativeTurnToolsActor? = nil
     ) async throws -> AsyncStream<TurnEvent> {
-        guard userMessageId != nil else {
-            return try dispatchTurn(
-                input: input, fallbackChain: fallbackChain, userMessageId: nil, desktopDestination: desktopDestination,
-                admission: nil, turnTools: nil
-            )
+        guard case .companion = origin else {
+            return try dispatchTurn(input: input, fallbackChain: fallbackChain, origin: origin, admission: nil, turnTools: nil)
         }
         try Task.checkCancellation()
         // The dispatcher reserves the thread before the persistence task can run.
         return try await withCheckedThrowingContinuation { admission in
             do {
                 _ = try dispatchTurn(
-                    input: input, fallbackChain: fallbackChain, userMessageId: userMessageId,
-                    desktopDestination: desktopDestination, admission: admission, turnTools: turnTools
+                    input: input, fallbackChain: fallbackChain, origin: origin,
+                    admission: admission, turnTools: turnTools
                 )
             } catch {
                 admission.resume(throwing: error)
@@ -623,8 +636,7 @@ public actor TurnDispatcherActor {
     private func dispatchTurn(
         input: TurnInput,
         fallbackChain: [any EngineDriver],
-        userMessageId: String?,
-        desktopDestination: NativeCompanionChat.Destination? = nil,
+        origin: NativeTurnOrigin,
         admission: CheckedContinuation<AsyncStream<TurnEvent>, Error>?,
         turnTools: NativeTurnToolsActor?
     ) throws -> AsyncStream<TurnEvent> {
@@ -652,7 +664,7 @@ public actor TurnDispatcherActor {
                 fallbackChain: fallbackChain,
                 generation: generation,
                 continuation: continuation,
-                userMessageId: userMessageId,
+                userMessageId: origin.userMessageId,
                 pendingAdmission: admission.map { ($0, stream) },
                 turnTools: turnTools
             )
@@ -662,8 +674,7 @@ public actor TurnDispatcherActor {
             generation: generation,
             threadId: input.threadId,
             botId: input.botId,
-            userMessageId: userMessageId,
-            desktopDestination: desktopDestination,
+            origin: origin,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
             task: task
@@ -1113,15 +1124,13 @@ public actor EngineCoordinatorActor {
     }
 
     public func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
-        try await sendTurn(input: input, userMessageId: nil)
+        try await sendTurn(input: input, origin: .unscoped)
     }
 
-    func sendTurn(
-        input: TurnInput, userMessageId: String? = nil, desktopDestination: NativeCompanionChat.Destination? = nil
-    ) async throws -> AsyncStream<TurnEvent> {
+    func sendTurn(input: TurnInput, origin: NativeTurnOrigin) async throws -> AsyncStream<TurnEvent> {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let preparedInput: TurnInput
-        if userMessageId != nil, turnTools != nil {
+        if case .companion = origin, turnTools != nil {
             preparedInput = input
         } else if let turnTools {
             preparedInput = try input.withToolPreparation(await turnTools.prepare(botId: input.botId))
@@ -1135,8 +1144,7 @@ public actor EngineCoordinatorActor {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
         }
         return try await dispatcher.dispatchTurn(
-            input: preparedInput, fallbackChain: chain, userMessageId: userMessageId,
-            desktopDestination: desktopDestination, turnTools: turnTools
+            input: preparedInput, fallbackChain: chain, origin: origin, turnTools: turnTools
         )
     }
 

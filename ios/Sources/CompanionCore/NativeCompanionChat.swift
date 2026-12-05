@@ -47,6 +47,11 @@ public actor NativeCompanionChat {
         var hidden: Bool?
     }
 
+    private enum OwnedDestination {
+        case bot(String)
+        case room(Room)
+    }
+
     private struct Admission {
         var destination: Destination
         var text: String
@@ -147,7 +152,7 @@ public actor NativeCompanionChat {
     }
 
     public func activeDestinations() -> [Destination] {
-        turns.values.compactMap { $0.reader == nil ? nil : $0.destination }
+        turns.values.map(\.destination)
     }
 
     public func events() -> AsyncStream<Event> {
@@ -161,12 +166,22 @@ public actor NativeCompanionChat {
     }
 
     private func admit(_ destination: Destination, text: String, messageId: String) async throws -> Receipt {
-        let (botId, roomId) = try await responder(for: destination)
+        let owned = try await validatedDestination(destination)
         let threadId = destination.threadId
         let receipt = Receipt(threadId: threadId, messageId: messageId)
         if let prior = try await acceptedReceipt(receipt, text: text) { return prior }
 
-        guard let botId, try await isAvailable(botId, includeHidden: roomId == nil) else { throw Failure.unavailable }
+        let botId: String
+        let roomId: String?
+        switch owned {
+        case .bot(let id):
+            botId = id
+            roomId = nil
+        case .room(let room):
+            botId = try await responder(for: room)
+            roomId = room.id
+        }
+        guard try await isAvailable(botId, includeHidden: roomId == nil) else { throw Failure.unavailable }
         guard turns[threadId] == nil else { throw Failure.busy }
         let generation = UUID()
         turns[threadId] = Turn(id: generation, destination: destination, messageId: messageId)
@@ -180,6 +195,9 @@ public actor NativeCompanionChat {
         } catch {
             if turns[threadId]?.id == generation {
                 turns.removeValue(forKey: threadId)
+                // A roster snapshot or earlier turn's refresh may have
+                // already observed this reservation before it failed.
+                publish(.busy(destination, false))
             }
             if let error = error as? NativeDesktopChatError,
                case .turnAlreadyActive = error { throw Failure.busy }
@@ -212,7 +230,7 @@ public actor NativeCompanionChat {
         return receipt
     }
 
-    private func responder(for destination: Destination) async throws -> (botId: String?, roomId: String?) {
+    private func validatedDestination(_ destination: Destination) async throws -> OwnedDestination {
         guard try await database.hasCompanionConversation(destination.threadId),
               let thread = try await database.loadThread(id: destination.threadId) else {
             throw Failure.missingConversation
@@ -220,28 +238,32 @@ public actor NativeCompanionChat {
         switch destination {
         case .bot(let botId, _):
             guard thread.botId == botId else { throw Failure.missingConversation }
-            return (botId, nil)
+            return .bot(botId)
         case .room(let roomId, let threadId):
-            guard let room = try await database.loadRoom(id: roomId),
+            guard thread.botId == nil, let room = try await database.loadRoom(id: roomId),
                   room.threadId == threadId else { throw Failure.missingConversation }
-            // The standalone paired route runs one engine turn. The hosted
-            // mentions/everyone policies cannot be represented by a fallback
-            // to an arbitrary member.
-            switch room.defaultResponder.kind {
-            case "mentions", "everyone":
-                throw Failure.unsupportedRoomResponder
-            default:
-                break
-            }
-            if let lead = room.defaultResponder.botId, room.memberIds.contains(lead),
-               try await isAvailable(lead) {
-                return (lead, roomId)
-            }
-            for member in room.memberIds {
-                if try await isAvailable(member) { return (member, roomId) }
-            }
-            throw Failure.unavailable
+            return .room(room)
         }
+    }
+
+    private func responder(for room: Room) async throws -> String {
+        // The standalone paired route runs one engine turn. The hosted
+        // mentions/everyone policies cannot be represented by a fallback
+        // to an arbitrary member.
+        switch room.defaultResponder.kind {
+        case "mentions", "everyone":
+            throw Failure.unsupportedRoomResponder
+        default:
+            break
+        }
+        if let lead = room.defaultResponder.botId, room.memberIds.contains(lead),
+           try await isAvailable(lead) {
+            return lead
+        }
+        for member in room.memberIds {
+            if try await isAvailable(member) { return member }
+        }
+        throw Failure.unavailable
     }
 
     private func isAvailable(_ botId: String, includeHidden: Bool = false) async throws -> Bool {

@@ -283,9 +283,25 @@ public struct NativeDesktopChat: Sendable {
         roomId: String? = nil,
         userMessageId: String? = nil
     ) async throws -> AsyncStream<Frame> {
-        let events = try await service.send(
-            botId: botId, threadId: threadId, text: text, roomId: roomId, userMessageId: userMessageId
-        )
+        let events: AsyncStream<TurnEvent>
+        if let userMessageId {
+            events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId,
+                                            userMessageId: userMessageId)
+        } else {
+            events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
+        }
+        return frames(from: events, threadId: threadId)
+    }
+
+    /// Sends from the active Mac conversation and permits an exactly targeted paired Stop.
+    public func sendFromMacWindow(
+        botId: String, threadId: String, text: String, roomId: String? = nil
+    ) async throws -> AsyncStream<Frame> {
+        let events = try await service.sendFromMacWindow(botId: botId, threadId: threadId, text: text, roomId: roomId)
+        return frames(from: events, threadId: threadId)
+    }
+
+    private func frames(from events: AsyncStream<TurnEvent>, threadId: String) -> AsyncStream<Frame> {
         let source = self.source
         return NativeDesktopChatFrames.frames(
             from: events,

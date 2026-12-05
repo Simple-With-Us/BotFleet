@@ -2391,37 +2391,33 @@ public actor NativeCompanionServer {
 
     private func broadcastNativeChatEvent(_ event: NativeCompanionChat.Event) async {
         switch event {
-        case .busy(.bot(let id, let threadID), let busy):
+        case .busy(.bot(let id, _), _):
             guard var bot = try? await NativeDesktopFleetSource(database: database).botSummary(id: id) else { return }
-            if busy {
-                bot.busy = true
-                bot.inflightThreadId = threadID
-            } else {
-                bot.busy = false
-                bot.inflightThreadId = nil
-                let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
-                for thread in otherTurns.keys.sorted() where otherTurns[thread] == id {
-                    if (try? await database.loadThread(id: thread))?.botId == id {
-                        bot.busy = true
-                        bot.inflightThreadId = thread
-                        break
-                    }
-                }
-                // A replacement that arrived during cancellation still owns
-                // the current roster activity, even if it came from a phone.
-                for case .bot(let activeID, let activeThread) in await nativeChat?.activeDestinations() ?? []
-                    where activeID == id {
+            bot.busy = false
+            bot.inflightThreadId = nil
+            let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
+            for thread in otherTurns.keys.sorted() where otherTurns[thread] == id {
+                if (try? await database.loadThread(id: thread))?.botId == id {
                     bot.busy = true
-                    bot.inflightThreadId = activeThread
+                    bot.inflightThreadId = thread
                     break
                 }
             }
+            // A delivery may lag behind either completion or a replacement
+            // admission. Refresh the live reservation rather than replaying
+            // the busy flag that was true when the event was queued.
+            for case .bot(let activeID, let activeThread) in await nativeChat?.activeDestinations() ?? []
+                where activeID == id {
+                bot.busy = true
+                bot.inflightThreadId = activeThread
+                break
+            }
             broadcastNativeChatPayload(bot, kind: "bot", key: "bot")
-        case .busy(.room(let id, let threadID), let busy):
+        case .busy(.room(let id, _), _):
             guard var room = try? await nativeChatRoom(id) else { return }
             let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
             let active = await nativeChat?.activeDestinations() ?? []
-            room.working = busy || otherTurns[room.threadId] != nil || active.contains(.room(id: id, threadId: threadID))
+            room.working = otherTurns[room.threadId] != nil || active.contains(.room(id: id, threadId: room.threadId))
             room.messages = nil
             room.hasMore = nil
             broadcastNativeChatPayload(room, kind: "group", key: "group")

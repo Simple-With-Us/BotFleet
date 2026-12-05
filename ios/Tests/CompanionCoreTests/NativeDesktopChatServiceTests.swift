@@ -271,7 +271,9 @@ struct NativeDesktopChatServiceTests {
             }
         }
 
-        let desktop = try await fixture.service.send(botId: "bot-a", threadId: "thread-a", text: "Desktop turn")
+        let desktop = try await fixture.service.sendFromMacWindow(
+            botId: "bot-a", threadId: "thread-a", text: "Desktop turn"
+        )
         let initial = try #require(try await frames().first)
         guard case .hello(let cursor, false) = initial.frame else {
             Issue.record("Expected a fresh paired event cursor")
@@ -299,7 +301,9 @@ struct NativeDesktopChatServiceTests {
         })
         for await _ in desktop {}
 
-        let replacement = try await fixture.service.send(botId: "bot-a", threadId: "thread-a", text: "Replacement")
+        let replacement = try await fixture.service.sendFromMacWindow(
+            botId: "bot-a", threadId: "thread-a", text: "Replacement"
+        )
         #expect(await dispatch.stopDesktopTurn(destination, generation: generation) == false)
         #expect(await dispatch.isTurnActive(threadId: "thread-a"))
         #expect(await engine.cancelledThreads == ["thread-a"])
@@ -315,13 +319,23 @@ struct NativeDesktopChatServiceTests {
         await dispatch.cancelTurn(threadId: "thread-a")
         for await _ in background {}
 
-        let persistedTurn = try await dispatch.sendTurn(
-            input: TurnInput(threadId: "thread-a", botId: "bot-a", prompt: "Admitted desktop turn"),
-            userMessageId: UUID().uuidString, desktopDestination: destination
+        let unscoped = try await fixture.service.send(botId: "bot-a", threadId: "thread-a", text: "Unscoped service turn")
+        #expect(await dispatch.desktopTurnGeneration(for: destination) == nil)
+        #expect(try await stop("thread-a") == 409)
+        #expect(await dispatch.isTurnActive(threadId: "thread-a"))
+        await dispatch.cancelTurn(threadId: "thread-a")
+        for await _ in unscoped {}
+
+        let promptID = UUID().uuidString
+        let admitted = try await fixture.service.send(
+            botId: "bot-a", threadId: "thread-a", text: "Admitted companion turn", userMessageId: promptID
         )
-        let admitted = try #require(await dispatch.desktopTurnGeneration(for: destination))
-        #expect(await dispatch.stopDesktopTurn(destination, generation: admitted))
-        for await _ in persistedTurn {}
+        #expect(try await fixture.database.loadMessage(id: promptID)?.threadId == "thread-a")
+        #expect(await dispatch.desktopTurnGeneration(for: destination) == nil)
+        #expect(await dispatch.stopDesktopTurn(destination, generation: generation) == false)
+        #expect(await dispatch.isTurnActive(threadId: "thread-a"))
+        await dispatch.cancelTurn(threadId: "thread-a", userMessageId: promptID)
+        for await _ in admitted {}
     }
 
     private func settledCompanionEvents(

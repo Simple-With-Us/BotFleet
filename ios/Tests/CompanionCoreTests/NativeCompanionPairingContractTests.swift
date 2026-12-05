@@ -740,14 +740,47 @@ struct NativeCompanionPairingContractTests {
                 id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1,
                 rawJSON: String(decoding: try JSONEncoder().encode(configuredRoom), as: UTF8.self)
             ))
-            try await client.send(
-                text: "Room prompt", toRoom: "room-a", threadId: "thread-room", idempotencyKey: "room"
-            )
+            let roomRequestID = UUID().uuidString
+            try await client.send(text: "Room prompt", toRoom: "room-a", threadId: "thread-room", idempotencyKey: roomRequestID)
             let workingRoom = try await client.fleet(messages: 0)
             #expect(workingRoom.groups.first?.isWorking == true)
             try await client.interrupt(groupId: "room-a", threadId: "thread-room")
             let roomPage = try await client.messages(threadId: "thread-room")
             #expect(roomPage.messages.map(\.text) == ["Room prompt"])
+            configuredRoom.defaultResponder = GroupResponder(kind: "everyone")
+            configuredRoom.memberIds = []
+            try await db.upsertRoom(StoredRoomRecord(
+                id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1,
+                rawJSON: String(decoding: try JSONEncoder().encode(configuredRoom), as: UTF8.self)
+            ))
+            func roomRetry(_ text: String, threadID: String = "thread-room", authenticated: Bool = true) async throws
+                -> CompanionHTTPResponse {
+                let body = try JSONEncoder().encode(["text": text, "threadId": threadID, "idempotencyKey": roomRequestID])
+                return await server.handleRequest(.init(
+                    method: "POST", path: "/api/groups/room-a/messages",
+                    headers: authenticated ? ["Authorization": "Bearer \(pairing.token)"] : [:], body: body
+                ))
+            }
+            let retry = try await roomRetry("Room prompt")
+            #expect(retry.statusCode == 202)
+            struct Receipt: Decodable {
+                let threadId: String
+                let messageId: String
+            }
+            let replayed = try retry.decodeJSON(Receipt.self)
+            #expect(replayed.threadId == "thread-room")
+            #expect(replayed.messageId == roomPage.messages.first?.id)
+            let conflict = try await roomRetry("Different room prompt")
+            #expect(conflict.statusCode == 409)
+            #expect(try conflict.decodeJSON([String: String].self)["error"] == "This idempotency key was already used for a different message.")
+            #expect(try await roomRetry("Room prompt", threadID: "thread-task").statusCode == 409)
+            #expect(try await roomRetry("Room prompt", authenticated: false).statusCode == 401)
+            await #expect(throws: NativeCompanionChat.Failure.unsupportedRoomResponder) {
+                _ = try await chat.submit(
+                    .room(id: "room-a", threadId: "thread-room"), text: "Room prompt",
+                    requestID: roomRequestID, deviceID: UUID().uuidString
+                )
+            }
             #expect(await turn.starts.map(\.threadID) == ["thread-a", "thread-task", "thread-room"])
             #expect(await turn.starts.last?.roomID == "room-a")
         } catch {
@@ -759,6 +792,52 @@ struct NativeCompanionPairingContractTests {
         if let deviceID { await server.revokeDevice(id: deviceID) }
         await turn.finish()
         await server.stopListening()
+    }
+
+    @Test("Busy projection follows the phone reservation before reader install and clears on failed admission")
+    func rosterBusyDuringPendingPhoneAdmission() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(ThreadRecord(id: "thread-a", title: "Fixture", botId: "bot-a"))
+        let bot = try #require(try await NativeDesktopFleetSource(database: db).botSummary(id: "bot-a"))
+        let destination = NativeCompanionChat.Destination.bot(id: bot.id, threadId: bot.threadId)
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let (release, finish) = AsyncStream<Void>.makeStream()
+        let chat = NativeCompanionChat(database: db) { _, _, _, _, _ in
+            start.yield(())
+            for await _ in release { break }
+            throw NativeDesktopChatError.turnAlreadyActive(threadId: bot.threadId)
+        }
+        let events = await chat.events()
+        let submission = Task {
+            defer { start.finish() }
+            return try await chat.submit(destination, text: "Fixture", requestID: UUID().uuidString, deviceID: UUID().uuidString)
+        }
+        defer { finish.finish() }
+        var starts = started.makeAsyncIterator()
+        try #require(await starts.next() != nil)
+        var fleet = Fleet(bots: [bot], groups: [])
+        NativeCompanionServer.projectNativeChatActivity(await chat.activeDestinations(), otherTurns: [:], into: &fleet)
+        #expect(fleet.bots.first?.busy == true)
+        #expect(fleet.bots.first?.inflightThreadId == bot.threadId)
+
+        finish.finish()
+        await #expect(throws: NativeCompanionChat.Failure.busy) { _ = try await submission.value }
+        #expect(await chat.activeDestinations().isEmpty)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for await event in events {
+                    if case .busy(let target, false) = event, target == destination { return }
+                }
+                throw SocketFixtureError.missingFrames
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw SocketFixtureError.timeout
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
     }
 
     private actor SocketTurnFixture {

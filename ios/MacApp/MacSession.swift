@@ -2052,7 +2052,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 if case .room(let id) = target.destination { return id }
                 return nil
             }()
-            frames = try await chat.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
+            frames = try await chat.sendFromMacWindow(botId: botId, threadId: threadId, text: text, roomId: roomId)
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
             // A refused send stores a plain line in the conversation.  Show

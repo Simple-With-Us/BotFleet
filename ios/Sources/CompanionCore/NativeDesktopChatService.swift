@@ -182,16 +182,27 @@ public actor NativeDesktopChatService {
         text: String,
         roomId: String? = nil
     ) async throws -> AsyncStream<TurnEvent> {
-        try await send(botId: botId, threadId: threadId, text: text, roomId: roomId, userMessageId: nil)
+        try await send(botId: botId, threadId: threadId, text: text, roomId: roomId, origin: .unscoped)
     }
 
-    /// Lets a trusted runtime caller supply a validated, durable prompt identity.
+    /// Lets the paired broker supply a validated, durable prompt identity.
     func send(
-        botId: String,
-        threadId: String,
-        text: String,
-        roomId: String? = nil,
-        userMessageId: String? = nil
+        botId: String, threadId: String, text: String, roomId: String? = nil, userMessageId: String
+    ) async throws -> AsyncStream<TurnEvent> {
+        try await send(botId: botId, threadId: threadId, text: text, roomId: roomId,
+                       origin: .companion(userMessageId: userMessageId))
+    }
+
+    func sendFromMacWindow(
+        botId: String, threadId: String, text: String, roomId: String? = nil
+    ) async throws -> AsyncStream<TurnEvent> {
+        let destination: NativeCompanionChat.Destination = roomId.map { .room(id: $0, threadId: threadId) }
+            ?? .bot(id: botId, threadId: threadId)
+        return try await send(botId: botId, threadId: threadId, text: text, roomId: roomId, origin: .macWindow(destination))
+    }
+
+    private func send(
+        botId: String, threadId: String, text: String, roomId: String?, origin: NativeTurnOrigin
     ) async throws -> AsyncStream<TurnEvent> {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
@@ -233,13 +244,7 @@ public actor NativeDesktopChatService {
 
         let upstream: AsyncStream<TurnEvent>
         do {
-            // Only a desktop conversation can be stopped through the paired
-            // chat route. Scheduled work also has no companion message ID.
-            let destination: NativeCompanionChat.Destination = roomId.map { .room(id: $0, threadId: threadId) }
-                ?? .bot(id: botId, threadId: threadId)
-            upstream = try await engineCoordinator.sendTurn(
-                input: input, userMessageId: userMessageId, desktopDestination: userMessageId == nil ? destination : nil
-            )
+            upstream = try await engineCoordinator.sendTurn(input: input, origin: origin)
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
             try await refuse(.turnAlreadyActive(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
