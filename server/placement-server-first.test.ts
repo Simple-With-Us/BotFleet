@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { PLACEMENT_WIRE_VERSION, type AdmissionVerdict, type Capability, type CapacitySample, type HostId } from "../shared/placement.ts";
+import { PLACEMENT_WIRE_VERSION, type AdmissionVerdict, type Capability, type CapacitySample, type HostId, type WorkerHeartbeatOrder } from "../shared/placement.ts";
 import { PlacementLeaseService } from "./placement-leases.ts";
 import type { PlacementModeView } from "./placement-mode-store.ts";
 import { PlacementPayloadSpool } from "./placement-payloads.ts";
@@ -43,13 +43,21 @@ function fixture(allowOverflowToThisMac: boolean, hostId: HostId = serverId) {
     serverFirst: { readMode: () => state.mode, macWorkerId: macId },
   });
   let sampleAt = 0;
-  function register(hostId: HostId, at = ++sampleAt, capabilities: Capability[] = ["shell", "macos"]) {
+  const registrations = new Map<HostId, WorkerHeartbeatOrder>();
+  function register(hostId: HostId, at = ++sampleAt, capabilities: Capability[] = ["shell", "macos"], currentFence = fence) {
     const role = hostId === serverId ? "controller" : "worker";
-    expect(service.register({ ...fence, hostId, role, capabilities, sample: { ...sample, at } }))
-      .toMatchObject({ ok: true, reply: { accepted: true } });
+    const result = service.register({ ...currentFence, hostId, role, capabilities, sample: { ...sample, at } });
+    if (!result.ok || !result.reply.accepted || !result.reply.registrationId) throw new Error("fixture did not issue a registration");
+    registrations.set(hostId, { registrationId: result.reply.registrationId, sequence: 0 });
+    return result.reply.registrationId;
   }
-  function sendHeartbeat(hostId: HostId, admission: AdmissionVerdict, at: number, leases: string[] = []) {
-    return service.heartbeat({ ...fence, hostId, admission, sample: { ...sample, at }, leases });
+  function sendHeartbeat(hostId: HostId, admission: AdmissionVerdict, at: number, leases: string[] = [], order?: WorkerHeartbeatOrder) {
+    const registered = registrations.get(hostId);
+    if (!registered) throw new Error("fixture heartbeat requires a registration");
+    return service.heartbeat({
+      ...fence, hostId, admission, sample: { ...sample, at }, leases,
+      order: order ?? { registrationId: registered.registrationId, sequence: ++registered.sequence },
+    });
   }
   function heartbeat(hostId: HostId, admission: AdmissionVerdict = { admit: true }, at = ++sampleAt) {
     expect(sendHeartbeat(hostId, admission, at)).toMatchObject({ ok: true });
@@ -143,67 +151,79 @@ describe("Server First placement through the controller lease book", () => {
     expect(f.job()).toMatchObject({ status: "queued" });
   });
 
-  it("refuses delayed holds and never extends a hold using a duplicate sample", () => {
+  it("refuses reordered holds and never extends a hold using a duplicate heartbeat", () => {
     const f = fixture(true);
     f.ready(macId);
-    f.register(serverId, 1_000_000);
+    const registrationId = f.register(serverId, 1_000_000);
+    f.heartbeat(serverId, { admit: true }, 1_000_010);
     f.heartbeat(serverId, { admit: true }, 1_000_020);
     f.enqueue();
-    expect(f.sendHeartbeat(serverId, { admit: false }, 1_000_010)).toMatchObject({ ok: false });
+    expect(f.sendHeartbeat(serverId, { admit: false }, 1_000_040, [], { registrationId, sequence: 1 }))
+      .toMatchObject({ ok: false });
     expect(f.assign(macId)).toMatchObject({ reply: { accepted: false, reason: expect.stringContaining("while it admits") } });
     f.heartbeat(serverId, { admit: false }, 1_000_030);
     f.state.now += windowMs - 1;
-    expect(f.sendHeartbeat(serverId, { admit: false }, 1_000_030)).toMatchObject({ ok: false });
+    expect(f.sendHeartbeat(serverId, { admit: false }, 1_000_030, [], { registrationId, sequence: 3 }))
+      .toMatchObject({ ok: false });
     f.state.now += 2;
     f.heartbeat(macId);
     expect(f.assign(macId)).toMatchObject({ reply: { accepted: false, reason: expect.stringContaining("fresh") } });
     expect(f.job()).toMatchObject({ status: "queued" });
   });
 
-  it("refuses a duplicate heartbeat before folding its claimed leases", () => {
+  it("folds held leases after a clock rollback only when the heartbeat sequence advances", () => {
     const f = fixture(false);
-    f.register(serverId, 100);
+    const registrationId = f.register(serverId, 100);
     f.heartbeat(serverId, { admit: true }, 100);
     f.enqueue();
     const issued = f.claim(serverId);
     if (!issued.ok || !issued.reply.accepted) throw new Error("fixture did not issue a lease");
     const held = [issued.reply.lease.leaseId];
-    expect(f.sendHeartbeat(serverId, { admit: true }, 100, held)).toMatchObject({ ok: false });
+    const duplicate = f.sendHeartbeat(serverId, { admit: true }, 101, held, { registrationId, sequence: 1 });
+    expect(duplicate).toMatchObject({ ok: false });
+    expect(duplicate).not.toHaveProperty("registrationRequired");
+    expect(f.sendHeartbeat(serverId, { admit: true }, 101, held, { registrationId, sequence: Number.MAX_SAFE_INTEGER + 1 }))
+      .toMatchObject({ ok: false });
     expect(f.job()).toMatchObject({ status: "dispatching" });
-    expect(f.sendHeartbeat(serverId, { admit: true }, 101, held)).toMatchObject({ ok: true });
+    expect(f.sendHeartbeat(serverId, { admit: true }, 50, held)).toMatchObject({ ok: true });
     expect(f.job()).toMatchObject({ status: "running" });
   });
 
-  it("keeps both timestamp floors after same-epoch re-registration", () => {
+  it("fences delayed heartbeats when the worker re-registers in the same epoch", () => {
     const f = fixture(true);
-    f.ready(macId);
-    f.register(serverId, 100);
+    const macRegistration = f.register(macId);
+    f.heartbeat(macId);
+    const oldRegistration = f.register(serverId, 100);
     f.heartbeat(serverId, { admit: true }, 110);
     f.enqueue();
-    f.register(serverId, 95);
-    expect(f.sendHeartbeat(serverId, { admit: false }, 110)).toMatchObject({ ok: false });
-    f.register(serverId, 120);
-    expect(f.sendHeartbeat(serverId, { admit: false }, 115)).toMatchObject({ ok: false });
-    f.register(serverId, 116);
-    expect(f.sendHeartbeat(serverId, { admit: false }, 119)).toMatchObject({ ok: false });
+    const newRegistration = f.register(serverId, 95);
+    expect(newRegistration).not.toBe(oldRegistration);
+    const delayed = { registrationId: oldRegistration, sequence: 2 };
+    expect(f.sendHeartbeat(serverId, { admit: false }, 125, [], delayed))
+      .toMatchObject({ ok: false, registrationRequired: true });
+    expect(f.sendHeartbeat(serverId, { admit: false }, 125, [], { registrationId: macRegistration, sequence: 2 }))
+      .toMatchObject({ ok: false, registrationRequired: true });
     expect(f.assign(macId)).toMatchObject({ reply: { accepted: false } });
-    f.heartbeat(serverId, { admit: false }, 120);
+    f.heartbeat(serverId, { admit: true }, 96);
+    expect(f.sendHeartbeat(serverId, { admit: false }, 125, [], delayed)).toMatchObject({ ok: false });
+    expect(f.assign(macId)).toMatchObject({ reply: { accepted: false, reason: expect.stringContaining("while it admits") } });
+    f.heartbeat(serverId, { admit: false }, 97);
     expect(f.assign(macId)).toMatchObject({ reply: { accepted: true, lease: { host: macId } } });
   });
 
   it("accepts a fresh sample stream at a higher controller epoch", () => {
     const f = fixture(false);
-    f.register(serverId, 9000);
+    const oldRegistration = f.register(serverId, 9000);
     f.heartbeat(serverId, { admit: true }, 9000);
     const nextFence = { ...fence, epoch: fence.epoch + 1 };
     expect(f.service.takeover({ ...nextFence, reconcile: false })).toMatchObject({ reply: { accepted: true } });
     const restartedSample = { ...sample, at: 1 };
-    expect(f.service.register({ ...nextFence, hostId: serverId, role: "controller", capabilities: ["shell"], sample: restartedSample }))
-      .toMatchObject({ reply: { accepted: true } });
-    expect(f.service.heartbeat({ ...nextFence, hostId: serverId, leases: [], admission: { admit: true }, sample: restartedSample }))
-      .toMatchObject({ ok: true });
-    expect(f.service.heartbeat({ ...fence, hostId: serverId, leases: [], admission: { admit: false }, sample: { ...sample, at: 9999 } }))
-      .toMatchObject({ ok: false });
+    const registrationId = f.register(serverId, 1, ["shell"], nextFence);
+    const heartbeat = { ...nextFence, hostId: serverId, leases: [], admission: { admit: true }, sample: restartedSample };
+    expect(f.service.heartbeat({ ...heartbeat, order: { registrationId: oldRegistration, sequence: 2 } }))
+      .toMatchObject({ ok: false, registrationRequired: true });
+    expect(f.service.heartbeat({ ...heartbeat, order: { registrationId, sequence: 1 } })).toMatchObject({ ok: true });
+    expect(f.service.heartbeat({ ...heartbeat, ...fence, order: { registrationId, sequence: 2 } })).toMatchObject({ ok: false });
   });
 
   it("fails closed on either stale mode fence or an unacknowledged view", () => {

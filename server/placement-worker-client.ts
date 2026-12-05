@@ -32,6 +32,7 @@ import {
   type RegisterReply,
   type ReportMessage,
   type ReportReply,
+  type WorkerHeartbeatOrder,
 } from "../shared/placement.ts";
 
 /** The worker route prefix shared with classifyWorkerRequest. */
@@ -109,7 +110,7 @@ export function workerAuthorizationHeader(credential: WorkerCredential): string 
  *  callers branch on outcomes instead of try/catch. */
 export type WorkerCallOutcome<T> =
   | { outcome: "accepted"; reply: T }
-  | { outcome: "refused"; status: number; reason: string }
+  | { outcome: "refused"; status: number; reason: string; registrationRequired?: true }
   | { outcome: "inactive"; reason: string }
   | { outcome: "link-failed"; reason: string };
 
@@ -147,11 +148,12 @@ const pairFields = {
   controllerId: hostField,
   epoch: z.number().int().nonnegative(),
 };
-const replyPair = z.object(pairFields).strip();
+const replyPair = z.object({ ...pairFields, registrationRequired: z.boolean().optional() }).strip();
 const registerReply = z.object({
   ...pairFields,
   accepted: z.boolean(),
   reason: z.string().optional(),
+  registrationId: z.uuid().optional(),
 }).strip().transform((value) => {
   // SAFETY: the parse above checked every field; this assertion only re-tags
   // the validated accepted flag into RegisterReply's literal variants.
@@ -235,6 +237,8 @@ const workerBodyFields = z.record(z.string(), z.unknown());
 
 export class PlacementWorkerClient {
   private believed: ControllerEpoch;
+  private registration?: { id: string | undefined; sequence: number };
+  private registrationTail: Promise<void> = Promise.resolve();
   private readonly credential: WorkerCredential;
   private readonly workerHostId: HostId;
   private readonly audience: HostId;
@@ -284,6 +288,7 @@ export class PlacementWorkerClient {
   private adopt(reply: { controllerId: HostId; epoch: number }): void {
     if (reply.epoch > this.believed.epoch) {
       this.believed = { controllerId: reply.controllerId, epoch: reply.epoch };
+      this.registration = undefined;
     }
   }
 
@@ -328,7 +333,12 @@ export class PlacementWorkerClient {
       // is newer so the worker converges, and refuse either way.
       const pair = replyPair.safeParse(parsed);
       if (pair.success) this.adopt(pair.data);
-      return { outcome: "refused", status: response.status, reason: errorReason(parsed, `the controller refused ${intent}`) };
+      const registrationRequired = intent === "heartbeat" && response.status === 409 && pair.success
+        && pair.data.registrationRequired && pair.data.controllerId === body.controllerId && pair.data.epoch === body.epoch;
+      return {
+        outcome: "refused", status: response.status, reason: errorReason(parsed, `the controller refused ${intent}`),
+        ...(registrationRequired ? { registrationRequired: true } : {}),
+      };
     }
     const checked = replySchema.safeParse(parsed);
     if (!checked.success) {
@@ -346,11 +356,35 @@ export class PlacementWorkerClient {
    *  and the controller's worker route registers this principal as a worker
    *  from its verified credential class, never from a body field. */
   register(input: { capabilities: Capability[]; sample: CapacitySample }): Promise<WorkerCallOutcome<RegisterReply>> {
-    return this.call("register", { capabilities: input.capabilities, sample: input.sample }, registerReply);
+    // Serialize registrations so their acknowledgements follow the controller's receipt replacement order.
+    const pending = this.registrationTail.then<WorkerCallOutcome<RegisterReply>>(async () => {
+      const fence = this.believed;
+      const outcome = await this.call("register", { capabilities: input.capabilities, sample: input.sample }, registerReply);
+      if (outcome.outcome !== "accepted" || !outcome.reply.accepted) return outcome;
+      if (this.believed !== fence || outcome.reply.epoch !== fence.epoch || outcome.reply.controllerId !== fence.controllerId) {
+        return { outcome: "link-failed", reason: "Controller changed during worker registration" };
+      }
+      this.registration = { id: outcome.reply.registrationId, sequence: 0 };
+      return outcome;
+    });
+    this.registrationTail = pending.then(() => undefined, () => undefined);
+    return pending;
   }
 
-  heartbeat(input: { leases: string[]; admission: AdmissionVerdict; sample: CapacitySample }): Promise<WorkerCallOutcome<HeartbeatReply>> {
-    return this.call("heartbeat", { leases: input.leases, admission: input.admission, sample: input.sample }, heartbeatReply);
+  async heartbeat(input: { leases: string[]; admission: AdmissionVerdict; sample: CapacitySample }): Promise<WorkerCallOutcome<HeartbeatReply>> {
+    const registration = this.registration;
+    let order: WorkerHeartbeatOrder | undefined;
+    // A missing receipt or an exhausted sequence asks the opted-in controller for a fresh registration.
+    if (registration?.id && registration.sequence < Number.MAX_SAFE_INTEGER) {
+      order = { registrationId: registration.id, sequence: ++registration.sequence };
+    }
+    const outcome = await this.call("heartbeat", {
+      leases: input.leases, admission: input.admission, sample: input.sample, ...(order ? { order } : {}),
+    }, heartbeatReply);
+    if (outcome.outcome === "refused" && outcome.registrationRequired && this.registration !== registration) {
+      return { outcome: "refused", status: outcome.status, reason: outcome.reason };
+    }
+    return outcome;
   }
 
   /** Ask for work.  The controller selects the oldest job eligible for this

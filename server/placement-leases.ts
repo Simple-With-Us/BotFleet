@@ -90,7 +90,7 @@ interface WorkerBook {
   capabilities: Capability[];
   lastSeen: number;
   heartbeatEpoch?: number;
-  sampleOrder?: { epoch: number; registeredAt: number; heartbeatAt?: number };
+  heartbeatOrder?: { epoch: number; registrationId: string; sequence: number };
   admission: AdmissionVerdict;
 }
 
@@ -115,7 +115,9 @@ export interface PlacementLeaseDeps {
   newLeaseId?: () => string;
 }
 
-export type LeaseResult<T> = { ok: true; reply: T } | { ok: false; reason: string; controller: ControllerEpoch };
+export type LeaseResult<T> =
+  | { ok: true; reply: T }
+  | { ok: false; reason: string; controller: ControllerEpoch; registrationRequired?: true };
 
 export interface WorkerAssignmentMessage extends PlacementMessage { hostId: HostId }
 export interface WorkerLeaseMessage extends WorkerAssignmentMessage { jobId: string; leaseId: string }
@@ -392,9 +394,12 @@ export class PlacementLeaseService {
     return expired;
   }
 
-  private refused<T>(reason: string): LeaseResult<T> {
+  private refused<T>(reason: string, registrationRequired = false): LeaseResult<T> {
     // Last verified context is never authorization to mutate after a failed read.
-    return { ok: false, reason, controller: { ...this.current } };
+    return {
+      ok: false, reason, controller: { ...this.current },
+      ...(registrationRequired ? { registrationRequired: true } : {}),
+    };
   }
 
   private clearPendingStop(hostId: HostId | undefined, leaseId: string | undefined): void {
@@ -414,24 +419,20 @@ export class PlacementLeaseService {
   private registerNow(message: RegisterMessage): LeaseResult<RegisterReply> {
     const stale = this.fence(message);
     if (stale) return { ok: true, reply: { accepted: false, reason: stale, ...this.current } };
+    if (this.serverFirst && !Number.isFinite(message.sample.at)) {
+      return { ok: true, reply: { accepted: false, reason: "Invalid registration sample time", ...this.current } };
+    }
+    const registrationId = this.serverFirst ? randomUUID() : undefined;
     const worker: WorkerBook = {
       hostId: message.hostId,
       role: message.role,
       capabilities: message.capabilities,
       lastSeen: this.now(),
       admission: this.store ? { admit: false, reason: "Waiting for a fresh worker heartbeat" } : { admit: true },
+      ...(registrationId ? { heartbeatOrder: { epoch: this.current.epoch, registrationId, sequence: 0 } } : {}),
     };
-    if (this.serverFirst) {
-      const at = message.sample.at;
-      if (!Number.isFinite(at)) return { ok: true, reply: { accepted: false, reason: "Invalid registration sample time", ...this.current } };
-      const prior = this.workers.get(message.hostId)?.sampleOrder;
-      // Re-registration resets admission, while keeping the sender's same-epoch ordering floors.
-      worker.sampleOrder = prior?.epoch === this.current.epoch
-        ? { ...prior, registeredAt: Math.max(prior.registeredAt, at) }
-        : { epoch: this.current.epoch, registeredAt: at };
-    }
     this.workers.set(message.hostId, worker);
-    return { ok: true, reply: { accepted: true, ...this.current } };
+    return { ok: true, reply: { accepted: true, ...this.current, ...(registrationId ? { registrationId } : {}) } };
   }
 
   heartbeat(message: HeartbeatMessage): LeaseResult<HeartbeatReply> {
@@ -442,16 +443,18 @@ export class PlacementLeaseService {
     const stale = this.fence(message);
     if (stale) return this.refused(stale);
     const worker = this.workers.get(message.hostId);
-    if (!worker) return this.refused(`${message.hostId} is not registered with this controller`);
+    if (!worker) return this.refused(`${message.hostId} is not registered with this controller`, Boolean(this.serverFirst));
     if (this.serverFirst) {
-      const order = worker.sampleOrder;
-      const at = message.sample.at;
-      // Sender timestamps order this worker's messages.  Controller receipt time measures freshness.
-      if (!order || order.epoch !== this.current.epoch) return this.refused("A current worker registration is required");
-      if (!Number.isFinite(at) || at < order.registeredAt || (order.heartbeatAt !== undefined && at <= order.heartbeatAt)) {
-        return this.refused("Heartbeat sample is older than the registration or is not newer than the last heartbeat");
+      const registered = worker.heartbeatOrder;
+      const order = message.order;
+      if (!registered || !order || registered.epoch !== this.current.epoch || order.registrationId !== registered.registrationId) {
+        return this.refused("A current worker registration is required", true);
       }
-      order.heartbeatAt = at;
+      if (!Number.isSafeInteger(order.sequence) || order.sequence <= registered.sequence) {
+        return this.refused("Heartbeat sequence must advance within the current worker registration");
+      }
+      if (!Number.isFinite(message.sample.at)) return this.refused("Invalid heartbeat sample time");
+      registered.sequence = order.sequence;
     }
     worker.lastSeen = this.now();
     worker.heartbeatEpoch = this.current.epoch;
@@ -1078,6 +1081,7 @@ export const placementMessageSchemas = {
   heartbeat: z.object({
     ...fenced, hostId, leases: z.array(z.string().min(1)),
     admission: z.object({ admit: z.boolean(), reason: z.string().optional() }).strict(), sample,
+    order: z.object({ registrationId: z.uuid(), sequence: z.number().int().positive().safe() }).strict().optional(),
   }).strict(),
   claim: z.object({ ...fenced, hostId, jobId: z.string().min(1) }).strict(),
   dispatch: z.object({

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createServer as createNetServer } from "node:net";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { PLACEMENT_WIRE_VERSION, type CapacitySample, type HostId } from "../shared/placement.ts";
+import { PLACEMENT_WIRE_VERSION, type Capability, type CapacitySample, type HostId } from "../shared/placement.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { createWorkerRequestBoundary, privateWorkerAuthorizationSource, type WorkerAuthorization } from "./placement-worker-auth.ts";
 import { nodeHttpWorkerLink, PlacementWorkerClient, workerAuthorizationHeader, type WorkerCredential } from "./placement-worker-client.ts";
@@ -50,6 +50,8 @@ interface FixtureReply {
   error?: string;
   accepted?: boolean;
   reason?: string;
+  registrationId?: string;
+  registrationRequired?: true;
   controllerId?: string;
   epoch?: number;
   pendingStops?: string[];
@@ -67,7 +69,7 @@ function jsonResponse(status: number, body: FixtureReply): Response {
 
 
 /** A fake link that records the exact request and answers from a script. */
-function scriptedLink(respond: (observed: ObservedRequest) => Response) {
+function scriptedLink(respond: (observed: ObservedRequest) => Response | Promise<Response>) {
   const requests: ObservedRequest[] = [];
   const client = new PlacementWorkerClient({
     credential,
@@ -135,7 +137,7 @@ describe("worker client request shape", () => {
     // host id shape; the assertion only lets a runtime-invalid value reach it.
     const badHost = "not-a-host".slice(0) as HostId;
     expect(() => new PlacementWorkerClient({
-      credential: { credentialId: "not-a-uuid", secret: credential.secret },
+      credential: { ...credential, credentialId: "not-a-uuid" },
       workerHostId: worker, audience, controller: { controllerId: audience, epoch: 0 }, baseUrl,
       fetchImpl: async () => jsonResponse(200, {}),
     })).toThrow(TypeError);
@@ -161,6 +163,87 @@ describe("worker client request shape", () => {
       fetchImpl: async () => jsonResponse(200, {}),
     });
     expect(httpsAway.controller()).toEqual({ controllerId: audience, epoch: 0 });
+  });
+});
+
+describe("worker client heartbeat ordering", () => {
+  const firstReceipt = "00000000-0000-4000-8000-000000000001";
+  const secondReceipt = "00000000-0000-4000-8000-000000000002";
+  const register: { capabilities: Capability[]; sample: CapacitySample } = { capabilities: ["shell"], sample };
+  const heartbeat = { leases: [], admission: { admit: true }, sample };
+  const replyPair = { controllerId: audience, epoch: 0 };
+
+  it("sends ordering only after the controller advertises a receipt", async () => {
+    let registrationId: string | undefined;
+    const { client, requests } = scriptedLink(({ url }) => url.endsWith("/register")
+      ? jsonResponse(200, { ...replyPair, accepted: true, registrationId })
+      : jsonResponse(200, { ...replyPair, pendingStops: [] }));
+    await client.register(register);
+    await client.heartbeat(heartbeat);
+    expect(requests[1]?.body).not.toHaveProperty("order");
+
+    registrationId = firstReceipt;
+    await client.register(register);
+    await Promise.all([
+      client.heartbeat(heartbeat),
+      client.heartbeat({ ...heartbeat, sample: { ...sample, at: 0 } }),
+    ]);
+    expect(requests[3]?.body.order).toEqual({ registrationId: firstReceipt, sequence: 1 });
+    expect(requests[4]?.body).toMatchObject({ order: { registrationId: firstReceipt, sequence: 2 }, sample: { at: 0 } });
+  });
+
+  it("serializes registrations and keeps the last acknowledgement's receipt", async () => {
+    let answerFirst!: (reply: Response) => void;
+    const delayed = new Promise<Response>((resolve) => { answerFirst = resolve; });
+    let registrations = 0;
+    const { client, requests } = scriptedLink(({ url }) => {
+      if (url.endsWith("/heartbeat")) return jsonResponse(200, { ...replyPair, pendingStops: [] });
+      if (++registrations === 1) return delayed;
+      return jsonResponse(200, { ...replyPair, accepted: true, registrationId: secondReceipt });
+    });
+    const first = client.register(register);
+    const second = client.register(register);
+    await Promise.resolve();
+    expect(registrations).toBe(1);
+    answerFirst(jsonResponse(200, { ...replyPair, accepted: true, registrationId: firstReceipt }));
+    await Promise.all([first, second]);
+    expect(registrations).toBe(2);
+    await client.heartbeat(heartbeat);
+    expect(requests[2]?.body.order).toEqual({ registrationId: secondReceipt, sequence: 1 });
+  });
+
+  it("discards a registration acknowledgement from a superseded controller fence", async () => {
+    let answerRegister!: (reply: Response) => void;
+    const delayed = new Promise<Response>((resolve) => { answerRegister = resolve; });
+    const nextFence = { ...replyPair, epoch: 1 };
+    const { client, requests } = scriptedLink(({ url }) => {
+      if (url.endsWith("/register")) return delayed;
+      if (url.endsWith("/assignment")) return jsonResponse(409, { ...nextFence, error: "stale controller" });
+      return jsonResponse(200, { ...nextFence, pendingStops: [] });
+    });
+    const registering = client.register(register);
+    await Promise.resolve();
+    await client.assignment();
+    answerRegister(jsonResponse(200, { ...replyPair, accepted: true, registrationId: firstReceipt }));
+    expect(await registering).toEqual({ outcome: "link-failed", reason: "Controller changed during worker registration" });
+    await client.heartbeat(heartbeat);
+    expect(requests[2]?.body.epoch).toBe(1);
+    expect(requests[2]?.body).not.toHaveProperty("order");
+  });
+
+  it("ignores a delayed re-registration request after replacing the receipt", async () => {
+    let answerHeartbeat!: (reply: Response) => void;
+    const delayed = new Promise<Response>((resolve) => { answerHeartbeat = resolve; });
+    let registrationId = firstReceipt;
+    const { client } = scriptedLink(({ url }) => url.endsWith("/register")
+      ? jsonResponse(200, { ...replyPair, accepted: true, registrationId })
+      : delayed);
+    await client.register(register);
+    const oldHeartbeat = client.heartbeat(heartbeat);
+    registrationId = secondReceipt;
+    await client.register(register);
+    answerHeartbeat(jsonResponse(409, { ...replyPair, error: "registration required", registrationRequired: true }));
+    expect(await oldHeartbeat).toEqual({ outcome: "refused", status: 409, reason: "registration required" });
   });
 });
 
