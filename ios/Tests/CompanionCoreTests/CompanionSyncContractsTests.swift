@@ -254,8 +254,8 @@ struct CompanionSyncContractsTests {
     @Test("Every companion response carries private no-store headers and proper HTTP reason phrases")
     func privateResponseHeadersAndWireStatusLines() async throws {
         let db = try DatabaseService(path: ":memory:")
-        let token = "bf_tok_headers_test"
-        let server = NativeCompanionServer(database: db, pairedTokens: [token], pairingCode: "123456")
+        let token = UUID().uuidString
+        let server = NativeCompanionServer(database: db, pairedTokens: [token], pairingCode: NativeCompanionServer.makePairingCode())
 
         let checks: [CompanionHTTPResponse] = [
             await server.handleRequest(CompanionHTTPRequest(method: "GET", path: "/api/health")),
@@ -284,15 +284,21 @@ struct CompanionSyncContractsTests {
         let unauthWire = String(decoding: NativeCompanionServer.serializeHTTPResponse(checks[1]), as: UTF8.self)
         #expect(unauthWire.hasPrefix("HTTP/1.1 401 Unauthorized\r\n"))
         #expect(unauthWire.contains("Cache-Control: private, no-store\r\n"))
+        #expect(unauthWire.contains("Connection: close\r\n"))
 
         let originWire = String(decoding: NativeCompanionServer.serializeHTTPResponse(checks[2]), as: UTF8.self)
         #expect(originWire.hasPrefix("HTTP/1.1 403 Forbidden\r\n"))
 
         let noContentWire = String(
-            decoding: NativeCompanionServer.serializeHTTPResponse(CompanionHTTPResponse(statusCode: 204, body: Data())),
+            decoding: NativeCompanionServer.serializeHTTPResponse(CompanionHTTPResponse(
+                statusCode: 204, headers: ["connection": "keep-alive"], body: Data()
+            )),
             as: UTF8.self
         )
         #expect(noContentWire.hasPrefix("HTTP/1.1 204 No Content\r\n"))
+        let connectionHeaders = noContentWire.components(separatedBy: "\r\n")
+            .filter { $0.lowercased().hasPrefix("connection:") }
+        #expect(connectionHeaders == ["Connection: close"])
 
         let unknownWire = String(
             decoding: NativeCompanionServer.serializeHTTPResponse(CompanionHTTPResponse(statusCode: 599, body: Data())),
@@ -339,7 +345,7 @@ struct CompanionSyncContractsTests {
         #expect(opened.hosts == ["ada-mac.tail0000.ts.net", "192.168.1.25", "ada-mac.local"])
 
         let db = try DatabaseService(path: ":memory:")
-        let token = "bf_tok_adv_meta"
+        let token = UUID().uuidString
         let server = NativeCompanionServer(database: db, pairedTokens: [token], endpointAdvertisement: opened)
         let harness = SyncContractHarness(server: server)
         defer { harness.close() }
@@ -410,7 +416,7 @@ struct CompanionSyncContractsTests {
     @Test("SSE emits hello cursor, sequenced Frame.message events, cursor replay, and 400 on invalid cursor")
     func sseHandshakeReplayAndMessageFrames() async throws {
         let db = try DatabaseService(path: ":memory:")
-        let token = "bf_tok_sse_sync"
+        let token = UUID().uuidString
         let server = NativeCompanionServer(database: db, pairedTokens: [token])
         let harness = SyncContractHarness(server: server)
         defer { harness.close() }
@@ -572,13 +578,14 @@ struct CompanionSyncContractsTests {
         defer { try? FileManager.default.removeItem(at: paths.dir) }
 
         let db = try DatabaseService(path: ":memory:")
-        let server = NativeCompanionServer(database: db, deviceStoreURL: paths.store, pairingCode: "654321")
+        let pairingCode = NativeCompanionServer.makePairingCode()
+        let server = NativeCompanionServer(database: db, deviceStoreURL: paths.store, pairingCode: pairingCode)
         let harness = SyncContractHarness(server: server)
         defer { harness.close() }
 
         let paired = try await CompanionClient.pairFirstReachable(
             connection: harness.connection,
-            credential: "654321",
+            credential: pairingCode,
             deviceName: "Jay's iPhone",
             session: harness.session
         )
@@ -672,11 +679,11 @@ struct CompanionSyncContractsTests {
             production: true
         )
         let transport = MockAPNsTransport()
-        let tokenConnected = "bf_tok_push_connected"
-        let tokenDisconnected = "bf_tok_push_disconnected"
+        let tokenConnected = UUID().uuidString
+        let offlineToken = UUID().uuidString
         let server = NativeCompanionServer(
             database: db,
-            pairedTokens: [tokenConnected, tokenDisconnected],
+            pairedTokens: [tokenConnected, offlineToken],
             deviceStoreURL: paths.store,
             apnsProvider: provider,
             apnsTransport: { request in await transport.send(request) },
@@ -691,7 +698,7 @@ struct CompanionSyncContractsTests {
         let connectedHex = String(repeating: "11", count: 32)
         let disconnectedHex = String(repeating: "22", count: 32)
         try await harness.client(token: tokenConnected).registerPushToken(connectedHex)
-        try await harness.client(token: tokenDisconnected).registerPushToken(disconnectedHex)
+        try await harness.client(token: offlineToken).registerPushToken(disconnectedHex)
 
         // Identify which device id belongs to `tokenConnected`.
         let authConnected = await server.authorizeEventsStream(
@@ -754,18 +761,18 @@ struct CompanionSyncContractsTests {
         await transport.resetCaptured()
         await transport.enqueue(statusCode: 410, jsonBody: "{\"reason\":\"Unregistered\"}")
         _ = await server.publishNotification(approval)
-        let after410 = try await harness.client(token: tokenDisconnected).pushSenderHealth()
+        let after410 = try await harness.client(token: offlineToken).pushSenderHealth()
         #expect(after410.sent == 1)
         #expect(after410.failed == 1)
         #expect(after410.tokensRegistered == 1) // connectedHex remains registered; disconnectedHex was cleared
 
         // Re-registering allows pushes again; 403 InvalidProviderToken latches provider keyRejected.
         let replacementHex = String(repeating: "33", count: 32)
-        try await harness.client(token: tokenDisconnected).registerPushToken(replacementHex)
+        try await harness.client(token: offlineToken).registerPushToken(replacementHex)
         await transport.resetCaptured()
         await transport.enqueue(statusCode: 403, jsonBody: "{\"reason\":\"InvalidProviderToken\"}")
         _ = await server.publishNotification(approval)
-        let after403 = try await harness.client(token: tokenDisconnected).pushSenderHealth()
+        let after403 = try await harness.client(token: offlineToken).pushSenderHealth()
         #expect(after403.keyRejected == "403 InvalidProviderToken")
 
         // Subsequent publishNotification must not call APNs transport while keyRejected is latched.

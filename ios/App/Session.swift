@@ -8,6 +8,7 @@
 // down deliberately when the app leaves the screen, and on the way back the
 // server is asked what was missed rather than being asked for everything.
 import Foundation
+import Combine
 import OSLog
 import SwiftUI
 import CompanionCore
@@ -137,12 +138,15 @@ final class Session: ObservableObject {
     private var previewVoiceOptions: [Voice]?
     @Published private(set) var speakingMessageId: String?
 
+    @Published private(set) var nativeChatTextOnly: Bool?
+    @Published private(set) var chatRouteGeneration = 0
+    private var chatCapabilityWaitDeadline: ContinuousClock.Instant?
     @Published private var dialedHostName: String?
     private var client: CompanionClient? {
         didSet {
             let hostChanged = oldValue?.connection.id != client?.connection.id
             if hostChanged || oldValue?.connection.baseURL != client?.connection.baseURL {
-                notificationRouteGeneration &+= 1
+                resetChatCapabilities()
                 clearNotificationFocus()
             }
             if hostChanged {
@@ -223,7 +227,15 @@ final class Session: ObservableObject {
     private var streamGeneration = 0
     /// Bumped on pair / restore / sign-out so an in-flight instances warm
     /// cannot write the previous computer's provider map onto a new pairing.
-    private var pairingGeneration = 0
+    private var pairingGeneration = 0 {
+        didSet { resetChatCapabilities() }
+    }
+
+    private func resetChatCapabilities() {
+        chatRouteGeneration &+= 1
+        chatCapabilityWaitDeadline = nil
+        nativeChatTextOnly = nil
+    }
     private var reconnectBackoff = ReconnectBackoff()
     /// Open computer panels per bot.  A view can be pushed twice in a
     /// navigation stack; its last close releases that bot's subscription.
@@ -336,7 +348,6 @@ final class Session: ObservableObject {
     /// paired client can be rebuilt after unlock.
     private var pendingNotification: NotificationTarget?
     private var notificationHostGeneration = 0
-    private var notificationRouteGeneration = 0
     private var notificationOpenGeneration = 0
     private var notificationFocusedMessageID: String?
     private var notificationRetry: (target: NotificationTarget, context: NotificationOpenContext)?
@@ -351,7 +362,7 @@ final class Session: ObservableObject {
     private var notificationOpenContext: NotificationOpenContext {
         NotificationOpenContext(
             pairing: pairingGeneration, host: notificationHostGeneration,
-            route: notificationRouteGeneration, request: notificationOpenGeneration
+            route: chatRouteGeneration, request: notificationOpenGeneration
         )
     }
 
@@ -361,11 +372,11 @@ final class Session: ObservableObject {
     }
 
     static let connectionKey = CompanionConnectionStore.connectionKey
-    /// The last `PostedPushToken` this phone successfully posted — see
-    /// `registerPushToken`.  IO17: without this, a token iOS hands back
-    /// unchanged on almost every launch was POSTed unconditionally, every
-    /// launch, forever.
-    private static let postedPushTokenKey = "companion.pushToken.posted"
+    private static let postedPushTokenKey = "companion.pushToken.postedByPairing"
+    private static let legacyPostedPushTokenKey = "companion.pushToken.posted"
+    private var devicePushToken: String?
+    private var pushRegistrationRunning = false
+    private var pushRegistrationRequested = false
 
     // MARK: - Pairing
 
@@ -870,6 +881,7 @@ final class Session: ObservableObject {
         // removed, so a later re-pair to the very same Mac must be free to
         // post again even if the token itself never changed.
         UserDefaults.standard.removeObject(forKey: Self.postedPushTokenKey)
+        UserDefaults.standard.removeObject(forKey: Self.legacyPostedPushTokenKey)
         connection = nil
         client = nil
         token = nil
@@ -1108,7 +1120,7 @@ final class Session: ObservableObject {
     private func run() async {
         while !Task.isCancelled {
             guard let client else { return }
-            let notificationRoute = notificationRouteGeneration
+            let notificationRoute = chatRouteGeneration
             status = .connecting
             log.info("opening stream, cursor=\(self.state.cursor ?? "none", privacy: .public)")
             var isGatewayFailure = false
@@ -1157,21 +1169,20 @@ final class Session: ObservableObject {
 
                     if case let .hello(cursor, resumed) = frame.frame {
                         log.info("stream live, resumed=\(resumed, privacy: .public)")
-                        // false means the server could not replay the gap —
-                        // the one case that costs a full hydrate. Commit the
-                        // hello cursor only after that hydrate succeeds: if
-                        // the request dies halfway through replay/hydration,
-                        // reconnecting must still ask for the missing gap.
-                        if !resumed {
-                            // A stream that cannot resume is usually a restarted
-                            // harness, whose describedAt clock owes nothing to
-                            // the last process's.  Keep the roster, drop the
-                            // mark, so the next fetch is not judged against it.
-                            instanceRoster.forgetOrder()
+                        // Hydrate when replay cannot bridge the gap or the
+                        // dialed endpoint has yet to advertise its capabilities.
+                        // A replay gap keeps its previous cursor until hydration
+                        // succeeds, so a failed request can ask for that gap again.
+                        if !resumed || nativeChatTextOnly == nil {
+                            if !resumed {
+                                // A restarted harness has a new describedAt clock.
+                                // Keep the roster but drop its previous ordering mark.
+                                instanceRoster.forgetOrder()
+                            }
                             coldHydration: while true {
                                 switch try await hydrateSnapshot(using: client) {
                                 case .applied:
-                                    state.resetCursor(cursor)
+                                    if !resumed { state.resetCursor(cursor) }
                                     break coldHydration
                                 case .newerState:
                                     // A local action changed state while the
@@ -1185,6 +1196,7 @@ final class Session: ObservableObject {
                         }
                         status = .live
                         retryNotificationOnReadyRoute(notificationRoute)
+                        Task { await self.registerDevicePushTokenIfNeeded() }
                         // Remember what actually carried the stream for
                         // display and legacy ordering. Typed routes retain
                         // their explicit security priority next launch.
@@ -1283,8 +1295,7 @@ final class Session: ObservableObject {
     /// boundary: a live reducer update or a pairing/client replacement.
     private func hydrateSnapshot(using requestClient: CompanionClient? = nil) async throws -> SnapshotHydrationOutcome {
         guard let requestClient = requestClient ?? client else { return .pairingChanged }
-        let generation = pairingGeneration
-        let route = notificationRouteGeneration
+        let generation = chatRouteGeneration
         let hydrationToken = state.hydrationToken
         let previousBots = state.bots
         let previousRooms = state.rooms
@@ -1293,10 +1304,10 @@ final class Session: ObservableObject {
         let previousPending = state.pendingQueued
         let fleet = try await requestClient.fleet(messages: 1)
         try Task.checkCancellation()
-        guard pairingGeneration == generation, notificationRouteGeneration == route,
-              client?.connection.id == requestClient.connection.id,
+        guard chatRouteGeneration == generation, client?.connection.id == requestClient.connection.id,
               client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
+        nativeChatTextOnly = fleet.nativeChatTextOnly
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
         NotificationCoordinator.shared.setBadge(state.unreadCount)
         return .applied(changed:
@@ -1347,6 +1358,10 @@ final class Session: ObservableObject {
     private func dropServerPairing() {
         guard var mac = connection, let server = mac.bridgeConnection else { return }
         Keychain.remove(server.id)
+        var receipts = pushTokenReceipts
+        // Dialing a bridge address preserves this pairing ID.
+        receipts.forget(pairingID: server.id)
+        savePushTokenReceipts(receipts)
         bridgeToken = nil
         mac.bridgeConnection = nil
         connection = mac
@@ -1672,6 +1687,74 @@ final class Session: ObservableObject {
         let clientNonce: String
     }
 
+    private func checkChatRoute(_ generation: Int) -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard chatRouteGeneration == generation, client != nil else {
+            actionError = "The connection changed. Try again on the current host."
+            return false
+        }
+        return true
+    }
+
+    /// The stream already loads capabilities for this route. A recording or
+    /// queue action can wait briefly for that reply without starting another fetch.
+    private func allowsLegacyChatAction(
+        on generation: Int, unsupported: String, waiting: String
+    ) async -> Bool {
+        guard client != nil else {
+            if !Task.isCancelled { actionError = waiting }
+            return false
+        }
+        guard checkChatRoute(generation) else { return false }
+        if nativeChatTextOnly == nil { await waitBrieflyForChatCapabilities(on: generation) }
+        guard checkChatRoute(generation) else { return false }
+        switch nativeChatTextOnly {
+        case .some(true):
+            actionError = unsupported
+        case nil:
+            actionError = waiting
+        case .some(false):
+            return true
+        }
+        return false
+    }
+
+    private func waitBrieflyForChatCapabilities(on generation: Int) async {
+        guard generation == chatRouteGeneration, nativeChatTextOnly == nil, !Task.isCancelled else { return }
+        let clock = ContinuousClock()
+        // Every action on this route shares one wait budget. Hydration can
+        // still enable the actions later, even after this deadline expires.
+        let deadline = chatCapabilityWaitDeadline ?? clock.now.advanced(by: .seconds(1))
+        chatCapabilityWaitDeadline = deadline
+        guard clock.now < deadline else { return }
+        let (updates, continuation) = AsyncStream<Bool?>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let subscription = $nativeChatTextOnly.dropFirst().sink { continuation.yield($0) }
+        defer {
+            subscription.cancel()
+            continuation.finish()
+        }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { for await _ in updates { return } }
+            group.addTask { try? await clock.sleep(until: deadline) }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    func allowsRecordingStart(on generation: Int) async -> Bool {
+        await allowsLegacyChatAction(
+            on: generation, unsupported: "This Mac accepts text messages only.",
+            waiting: "Wait for the connection before starting a recording."
+        )
+    }
+
+    func allowsRecordedSend(on generation: Int) async -> Bool {
+        await allowsLegacyChatAction(
+            on: generation, unsupported: "This Mac accepts text messages only.\u{00A0} Your recording is still here.",
+            waiting: "Wait for the connection before sending your recording."
+        )
+    }
+
     @discardableResult
     /// Sends a message.
     ///
@@ -1686,9 +1769,20 @@ final class Session: ObservableObject {
         intoConversation viewedThreadId: String? = nil,
         attachments: [PendingChatAttachment] = [],
         recording: (data: Data, transcript: String)? = nil,
-        busyDelivery: String? = nil
+        busyDelivery: String? = nil,
+        on expectedRouteGeneration: Int? = nil
     ) async -> MessageSendOutcome {
         guard let client else { return MessageSendOutcome(ok: false, clientNonce: "") }
+        let routeGeneration = expectedRouteGeneration ?? chatRouteGeneration
+        if recording != nil, !(await allowsRecordedSend(on: routeGeneration)) {
+            return MessageSendOutcome(ok: false, clientNonce: "")
+        }
+        if busyDelivery != nil, !(await allowsLegacyChatAction(
+            on: routeGeneration, unsupported: "This Mac cannot queue messages yet.",
+            waiting: "Wait for the connection before queueing a message."
+        )) {
+            return MessageSendOutcome(ok: false, clientNonce: "")
+        }
         var clientNonce = ""
         do {
             var prompt = text
@@ -1696,6 +1790,7 @@ final class Session: ObservableObject {
                 var uploaded: [ChatPromptAttachment] = []
                 uploaded.reserveCapacity(attachments.count)
                 for item in attachments {
+                    guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
                     let saved = try await client.uploadChatAttachment(
                         data: item.data,
                         mime: item.mime,
@@ -1708,11 +1803,13 @@ final class Session: ObservableObject {
             guard !prompt.isEmpty else { return MessageSendOutcome(ok: false, clientNonce: "") }
             let savedRecording: IncomingRecording?
             if let recording {
+                guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
                 let path = try await client.uploadRecording(recording.data)
                 savedRecording = IncomingRecording(path: path, transcript: recording.transcript)
             } else {
                 savedRecording = nil
             }
+            guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
             var threadId: String
             switch chat {
             case let .bot(bot): threadId = bot.threadId
@@ -1725,7 +1822,11 @@ final class Session: ObservableObject {
             // that conversation, so it is routed there and not to the active
             // one the person is not looking at.
             if case let .bot(bot) = chat, let viewed = viewedThreadId, viewed != threadId {
-                let route = ConversationSendRoute.route(hasHarness: true, busy: bot.busy == true)
+                let route = ConversationSendRoute.route(
+                    hasHarness: true,
+                    busy: bot.busy == true,
+                    supportsDirectConversationSend: state.supportsDirectConversationSend
+                )
                 switch route {
                 case .perContext:
                     return await sendIntoViewedConversation(
@@ -1734,14 +1835,18 @@ final class Session: ObservableObject {
                         threadId: viewed,
                         localId: localId,
                         rawText: text,
-                        attachments: attachments
+                        attachments: attachments,
+                        client: client,
+                        routeGeneration: routeGeneration
                     )
                 case .switchThenSend:
                     // The bot is idle, so the conversation on screen can
                     // become its active one;  the harness refuses a switch
                     // while it works, which is why the busy case queues.
                     do {
-                        state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: viewed)))
+                        let updated = try await client.switchTask(botId: bot.id, threadId: viewed)
+                        guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: localId) }
+                        state.apply(.bot(updated))
                         // The send below goes to the conversation the bot
                         // has just made active, not the one it left.
                         threadId = viewed
@@ -1831,9 +1936,11 @@ final class Session: ObservableObject {
         threadId: String,
         localId: String,
         rawText: String,
-        attachments: [PendingChatAttachment]
+        attachments: [PendingChatAttachment],
+        client: CompanionClient,
+        routeGeneration: Int
     ) async -> MessageSendOutcome {
-        guard let client else { return MessageSendOutcome(ok: false, clientNonce: localId) }
+        guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: localId) }
         state.rememberPendingSend(
             threadId: threadId,
             id: localId,
@@ -1875,23 +1982,60 @@ final class Session: ObservableObject {
         }
     }
 
-    /// iOS hands the device token back on almost every launch, unchanged —
-    /// posting it unconditionally meant every launch was a POST the sidecar
-    /// already had the answer to.  Skip it unless the token itself changed
-    /// or the paired endpoint did (a token is meaningless to a *different*
-    /// Mac, so re-pairing must still post it).  See IO17.
     func registerPushToken(_ hex: String) async {
-        let candidate = PostedPushToken(
-            token: hex,
-            endpointURL: connection?.activeEndpoint?.url ?? connection?.host
-        )
-        let lastPosted = UserDefaults.standard.data(forKey: Self.postedPushTokenKey)
-            .flatMap { try? JSONDecoder().decode(PostedPushToken.self, from: $0) }
-        guard PushTokenRegistration.shouldPost(candidate, lastPosted: lastPosted) else { return }
+        devicePushToken = hex
+        // The old receipt used the primary endpoint even when the request
+        // went to the bridge. Discard it and let each pairing confirm once.
+        UserDefaults.standard.removeObject(forKey: Self.legacyPostedPushTokenKey)
+        await registerDevicePushTokenIfNeeded()
+    }
 
-        let posted = await perform(quietly: true) { try await $0.registerPushToken(hex) }
-        guard posted, let data = try? JSONEncoder().encode(candidate) else { return }
+    private var pushTokenReceipts: PushTokenRegistration {
+        UserDefaults.standard.data(forKey: Self.postedPushTokenKey)
+            .flatMap { try? JSONDecoder().decode(PushTokenRegistration.self, from: $0) }
+            ?? PushTokenRegistration()
+    }
+
+    private func savePushTokenReceipts(_ receipts: PushTokenRegistration) {
+        guard let data = try? JSONEncoder().encode(receipts) else { return }
         UserDefaults.standard.set(data, forKey: Self.postedPushTokenKey)
+    }
+
+    private func registerDevicePushTokenIfNeeded() async {
+        pushRegistrationRequested = true
+        guard !pushRegistrationRunning else { return }
+        pushRegistrationRunning = true
+        defer { pushRegistrationRunning = false }
+
+        // Reconnects and token rotation can arrive during a POST. Serializing
+        // requests prevents an earlier token from overwriting a newer one.
+        while pushRegistrationRequested {
+            pushRegistrationRequested = false
+            guard let hex = devicePushToken, let client, let endpoint = client.connection.baseURL else { continue }
+            let pairingID = client.connection.id
+            let generation = pairingGeneration
+            guard pushTokenReceipts.shouldPost(hex, pairingID: pairingID) else { continue }
+
+            do {
+                try await client.registerPushToken(hex)
+                guard pairingGeneration == generation,
+                      connection?.id == pairingID || connection?.bridgeConnection?.id == pairingID
+                else { continue }
+                // A route change can leave a successful request in flight
+                // for the previous host. Credit only the pairing it reached.
+                var receipts = pushTokenReceipts
+                receipts.recordSuccess(hex, pairingID: pairingID)
+                savePushTokenReceipts(receipts)
+            } catch let error as APIError where error.isUnauthorized {
+                if pairingGeneration == generation,
+                   self.client?.connection.id == pairingID,
+                   self.client?.connection.baseURL == endpoint {
+                    status = .unauthorized
+                }
+            } catch {
+                // Leave the receipt unchanged so the next connection can retry.
+            }
+        }
     }
 
     /// Hand a Live Activity token to the sidecar.
@@ -2384,7 +2528,7 @@ final class Session: ObservableObject {
     func interrupt(bot: Bot) async {
         guard let client else { return }
         do {
-            try await client.interrupt(botId: bot.id, threadId: bot.threadId)
+            try await client.interrupt(botId: bot.id, threadId: bot.inflightThreadId ?? bot.threadId)
         } catch let error as APIError where error.isUnauthorized {
             status = .unauthorized
         } catch let error as APIError where error.isConflict {
@@ -4264,7 +4408,7 @@ final class Session: ObservableObject {
     }
 
     private func retryNotificationOnReadyRoute(_ route: Int) {
-        guard route == notificationRouteGeneration, let retry = notificationRetry,
+        guard route == chatRouteGeneration, let retry = notificationRetry,
               retry.context.route != route, isSameNotificationOpen(retry.context), let client else { return }
         let context = notificationOpenContext
         Task { [weak self] in

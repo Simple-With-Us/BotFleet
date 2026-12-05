@@ -23,6 +23,7 @@ public final class NativeMacRuntimeHost: @unchecked Sendable {
         /// runtime opened.  Await its value to know which bots have a
         /// native profile and driver.
         public let registration: Task<MacBotRegistrationReport, Never>
+        public let companionChat: NativeCompanionChat
     }
 
     /// Opens the store and builds the runtime over it.  Runs at most once
@@ -51,13 +52,16 @@ public final class NativeMacRuntimeHost: @unchecked Sendable {
         let runtime = built.runtime
         let database = built.database
         let prepare = self.prepare
+        let registration = Task {
+            await prepare?(database)
+            return await runtime.registerStoredBots()
+        }
+        let chat = NativeDesktopChat(database: database, runtime: runtime, registration: { await registration.value })
         let value = Opened(
             database: database,
             runtime: runtime,
-            registration: Task {
-                await prepare?(database)
-                return await runtime.registerStoredBots()
-            }
+            registration: registration,
+            companionChat: NativeCompanionChat(database: database, chat: chat)
         )
         opened = value
         return value
@@ -182,31 +186,13 @@ public struct NativeDesktopChat: Sendable {
     /// when the store's bot table cannot be read at all.
     public func start() async throws -> NativeDesktopChatStart {
         let report = await registration()
-        let engineSwitch = runtime.runtime.engineSwitch
         var nativeBots: [String] = []
         var skipped: [NativeDesktopCutoverSkip] = []
         for botId in report.registered {
-            if await engineSwitch.owner(for: botId) == .nativeSwift {
+            if let failure = await establishNativeOwner(botId: botId) {
+                skipped.append(failure)
+            } else {
                 nativeBots.append(botId)
-                continue
-            }
-            guard let profile = await runtime.macExecutionContext.registeredProfile(forBotId: botId) else {
-                skipped.append(NativeDesktopCutoverSkip(botId: botId, reason: "no native profile is registered for it"))
-                continue
-            }
-            do {
-                guard let thread = try await database.loadThread(id: profile.threadId), thread.botId == botId else {
-                    skipped.append(NativeDesktopCutoverSkip(botId: botId, reason: "its thread is not in the native store"))
-                    continue
-                }
-                try await engineSwitch.switchToNativeSwift(
-                    botId: botId,
-                    historySnapshot: BotHistoryImportSnapshot(botId: botId, threads: [thread], messagesByThread: [:]),
-                    requiresStoredBot: true
-                )
-                nativeBots.append(botId)
-            } catch {
-                skipped.append(NativeDesktopCutoverSkip(botId: botId, reason: String(describing: error)))
             }
         }
         let snapshot = try await source.snapshot()
@@ -249,6 +235,36 @@ public struct NativeDesktopChat: Sendable {
         }
     }
 
+    /// A paired phone may be the first client to use this local bot. Use the
+    /// same ownership gate as the window for that bot alone.
+    func prepareCompanionTurn(botId: String) async throws {
+        _ = await registration()
+        if await establishNativeOwner(botId: botId) != nil {
+            throw NativeDesktopChatError.runtimeNotNative(botId: botId)
+        }
+    }
+
+    private func establishNativeOwner(botId: String) async -> NativeDesktopCutoverSkip? {
+        let engineSwitch = runtime.runtime.engineSwitch
+        if await engineSwitch.owner(for: botId) == .nativeSwift { return nil }
+        guard let profile = await runtime.macExecutionContext.registeredProfile(forBotId: botId) else {
+            return NativeDesktopCutoverSkip(botId: botId, reason: "no native profile is registered for it")
+        }
+        do {
+            guard let thread = try await database.loadThread(id: profile.threadId), thread.botId == botId else {
+                return NativeDesktopCutoverSkip(botId: botId, reason: "its thread is not in the native store")
+            }
+            try await engineSwitch.switchToNativeSwift(
+                botId: botId,
+                historySnapshot: BotHistoryImportSnapshot(botId: botId, threads: [thread], messagesByThread: [:]),
+                requiresStoredBot: true
+            )
+            return nil
+        } catch {
+            return NativeDesktopCutoverSkip(botId: botId, reason: String(describing: error))
+        }
+    }
+
     /// Creates a conversation in the native store without changing the bot's main thread.
     public func createThread(botId: String) async throws -> BotTask {
         try await service.createThread(botId: botId)
@@ -264,15 +280,38 @@ public struct NativeDesktopChat: Sendable {
         botId: String,
         threadId: String,
         text: String,
-        roomId: String? = nil
+        roomId: String? = nil,
+        userMessageId: String? = nil
     ) async throws -> AsyncStream<Frame> {
-        let events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
+        let events: AsyncStream<TurnEvent>
+        if let userMessageId {
+            events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId,
+                                            userMessageId: userMessageId)
+        } else {
+            events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
+        }
+        return frames(from: events, threadId: threadId)
+    }
+
+    /// Sends from the active Mac conversation and permits an exactly targeted paired Stop.
+    public func sendFromMacWindow(
+        botId: String, threadId: String, text: String, roomId: String? = nil
+    ) async throws -> AsyncStream<Frame> {
+        let events = try await service.sendFromMacWindow(botId: botId, threadId: threadId, text: text, roomId: roomId)
+        return frames(from: events, threadId: threadId)
+    }
+
+    private func frames(from events: AsyncStream<TurnEvent>, threadId: String) -> AsyncStream<Frame> {
         let source = self.source
         return NativeDesktopChatFrames.frames(
             from: events,
             threadId: threadId,
             settled: { await source.settledFrames(threadId: threadId) }
         )
+    }
+
+    func cancelCompanionTurn(threadId: String, userMessageId: String) async {
+        await runtime.runtime.engineCoordinator.cancelTurn(threadId: threadId, userMessageId: userMessageId)
     }
 
     #if os(macOS)
@@ -285,7 +324,54 @@ public struct NativeDesktopChat: Sendable {
     public func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
         try await runtime.desktopRoomService.send(roomId: roomId, threadId: threadId, text: text)
     }
+
+    public func sendFromMacWindow(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
+        try await runtime.desktopRoomService.send(
+            roomId: roomId, threadId: threadId, text: text, origin: .macWindow(.room(id: roomId, threadId: threadId))
+        )
+    }
     #endif
+
+    func sendCompanionRoom(roomId: String, threadId: String, text: String, userMessageId: String) async throws -> AsyncStream<Frame> {
+#if os(macOS)
+        _ = await registration()
+        return try await runtime.desktopRoomService.send(
+            roomId: roomId, threadId: threadId, text: text, origin: .companion(userMessageId: userMessageId)
+        ).frames
+#else
+        throw NativeCompanionChat.Failure.unavailable
+#endif
+    }
+
+    func cancelCompanionRoom(roomId: String, threadId: String, userMessageId: String) async {
+#if os(macOS)
+        await runtime.desktopRoomService.stopCompanion(roomId: roomId, threadId: threadId, userMessageId: userMessageId)
+#endif
+    }
+
+    func foregroundRoomDestinations() async -> [NativeCompanionChat.Destination] {
+#if os(macOS)
+        await runtime.desktopRoomService.foregroundDestinations()
+#else
+        []
+#endif
+    }
+
+    func foregroundRoomGeneration(for destination: NativeCompanionChat.Destination) async -> UUID? {
+#if os(macOS)
+        await runtime.desktopRoomService.foregroundGeneration(for: destination)
+#else
+        nil
+#endif
+    }
+
+    func stopForegroundRoom(_ destination: NativeCompanionChat.Destination, generation: UUID) async -> Bool {
+#if os(macOS)
+        await runtime.desktopRoomService.stopForeground(destination, generation: generation)
+#else
+        false
+#endif
+    }
 
     /// The thread's newest stored messages as frames, for showing the
     /// person's own message as soon as the turn has stored it.

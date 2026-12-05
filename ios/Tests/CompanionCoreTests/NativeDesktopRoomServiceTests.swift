@@ -4,6 +4,83 @@ import Testing
 @testable import CompanionCore
 
 struct NativeDesktopRoomServiceTests {
+    @Test func pairedPhoneUsesNativeRoomHistoryAdmissionAndExactStop() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let runtime = NativeMacCompanionRuntime(
+            database: fixture.database, workspacesRoot: fixture.base.appendingPathComponent("workspaces"),
+            engineCoordinator: fixture.coordinator, engineSwitch: fixture.engineSwitch, executionContext: fixture.context
+        )
+        let desktop = NativeDesktopChat(database: fixture.database, runtime: runtime, registration: { .init() })
+        let broker = NativeCompanionChat(database: fixture.database, chat: desktop)
+        let pairingCode = String(Int.random(in: 100_000...999_999))
+        let server = NativeCompanionServer(
+            database: fixture.database, pairingCode: pairingCode, nativeRuntime: runtime.runtime, nativeChat: broker
+        )
+        let room = try await desktop.createRoom(.init(
+            name: "Paired Fixture", memberIds: ["a", "b"], cwd: "", bulletin: "",
+            defaultResponder: .init(kind: "everyone")
+        ))
+        let paired = await server.handleRequest(.init(
+            method: "POST", path: "/api/pair",
+            body: try JSONEncoder().encode(["code": pairingCode, "deviceName": "Fixture Phone"])
+        ))
+        let pairing = try paired.decodeJSON(PairResponse.self)
+        let headers = ["Authorization": "Bearer \(pairing.token)"]
+        let roomPath = "/api/groups/\(room.id)"
+        let fleetPath = "/api/bots?messages=0"
+        let historyPath = "/api/threads/\(room.threadId)/messages?limit=50"
+        func send(_ text: String, key: String) async throws -> CompanionHTTPResponse {
+            await server.handleRequest(.init(
+                method: "POST", path: "\(roomPath)/messages", headers: headers,
+                body: try JSONEncoder().encode(["threadId": room.threadId, "text": text, "idempotencyKey": key])
+            ))
+        }
+        func stop(threadId: String) async throws -> CompanionHTTPResponse {
+            await server.handleRequest(.init(
+                method: "POST", path: "\(roomPath)/interrupt", headers: headers,
+                body: try JSONEncoder().encode(["threadId": threadId])
+            ))
+        }
+
+        let listed = await server.handleRequest(.init(method: "GET", path: fleetPath, headers: headers))
+        #expect(try listed.decodeJSON(Fleet.self).groups.first?.id == room.id)
+        #expect(try listed.decodeJSON(Fleet.self).groups.first?.messages == [])
+        let key = UUID().uuidString
+        let accepted = try await send("Paired Round", key: key)
+        #expect(accepted.statusCode == 202)
+        struct Receipt: Decodable { let messageId: String }
+        let receipt = try accepted.decodeJSON(Receipt.self)
+        try await waitUntil { await broker.activeDestinations().isEmpty }
+        let replay = try await send("Paired Round", key: key)
+        #expect(try replay.decodeJSON(Receipt.self).messageId == receipt.messageId)
+        #expect(await fixture.engine.inputs.map(\.botId) == ["a", "b"])
+        let history = await server.handleRequest(.init(method: "GET", path: historyPath, headers: headers))
+        let messages = try history.decodeJSON(ThreadPage.self).messages
+        #expect(messages.first?.id == receipt.messageId)
+        #expect(messages.compactMap(\.from?.botId) == ["a", "b"])
+        #expect(messages.count == 3)
+
+        await fixture.engine.holdNextResponse()
+        #expect(try await send("Paired Stop", key: UUID().uuidString).statusCode == 202)
+        try await waitUntil { await fixture.engine.inputs.count == 3 }
+        let phoneProvider = try #require(await fixture.engine.inputs.last?.threadId)
+        #expect(try await stop(threadId: "main-a").statusCode == 409)
+        #expect(try await stop(threadId: room.threadId).statusCode == 200)
+        #expect(await fixture.engine.cancelled == [phoneProvider])
+
+        await fixture.engine.holdNextResponse()
+        let foreground = try await desktop.sendFromMacWindow(roomId: room.id, threadId: room.threadId, text: "Mac Stop")
+        try await waitUntil { await fixture.engine.inputs.count == 4 }
+        let macProvider = try #require(await fixture.engine.inputs.last?.threadId)
+        let active = await server.handleRequest(.init(method: "GET", path: fleetPath, headers: headers))
+        #expect(try active.decodeJSON(Fleet.self).groups.first?.isWorking == true)
+        #expect(try await stop(threadId: room.threadId).statusCode == 200)
+        #expect(await fixture.engine.cancelled == [phoneProvider, macProvider])
+        for await _ in foreground.frames {}
+        try await runtime.shutdownAndDrain()
+    }
+
     @Test func creationAndSharedContext() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.clean() }
@@ -271,6 +348,7 @@ private actor RoomFixtureEngine: EngineDriver {
     nonisolated let engineId = "room-fixture"
     private let hold: Bool
     private let replies: [String: String]
+    private var shouldHoldNextResponse = false
     private var pending: [String: AsyncStream<TurnEvent>.Continuation] = [:]
     private(set) var inputs: [TurnInput] = []
     private(set) var cancelled: [String] = []
@@ -284,7 +362,10 @@ private actor RoomFixtureEngine: EngineDriver {
         inputs.append(input)
         let (stream, output) = AsyncStream<TurnEvent>.makeStream()
         output.yield(.textDelta(replies[input.botId] ?? "Reply from " + input.botId))
-        if hold { pending[input.threadId] = output }
+        if hold || shouldHoldNextResponse {
+            shouldHoldNextResponse = false
+            pending[input.threadId] = output
+        }
         else {
             output.yield(.completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil))
             output.finish()
@@ -295,6 +376,8 @@ private actor RoomFixtureEngine: EngineDriver {
     private var shouldHoldCancellation = false
     private var cancellationGate: CheckedContinuation<Void, Never>?
     var cancellationWaiting: Bool { cancellationGate != nil }
+
+    func holdNextResponse() { shouldHoldNextResponse = true }
 
     func holdNextCancellation() { shouldHoldCancellation = true }
 

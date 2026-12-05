@@ -514,6 +514,8 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
     public var maxToolRounds: Int? = nil
     public var createdAt: Double
     public var busy: Bool?
+    /// The conversation of the running turn, when the host reports it.
+    public var inflightThreadId: String? = nil
     public var pinned: Bool?
     public var hidden: Bool?
     /// The bot's On/Off switch (`shared/bot-power.ts`).  True means Off:
@@ -657,18 +659,29 @@ private struct Lossy<Element: Decodable>: Decodable {
 public struct Fleet: Decodable, Sendable {
     public var bots: [Bot]
     public var groups: [Room]
+    public var supportsDirectConversationSend: Bool
+    public private(set) var nativeChatTextOnly = false
+    /// Live messages are appended by time instead of following an active leaf.
+    public private(set) var usesChronologicalTranscript = false
 
-    private enum CodingKeys: String, CodingKey { case bots, groups }
+    private enum CodingKeys: String, CodingKey {
+        case bots, groups, supportsDirectConversationSend, nativeChatTextOnly, usesChronologicalTranscript
+    }
 
-    public init(bots: [Bot], groups: [Room]) {
+    public init(bots: [Bot], groups: [Room], supportsDirectConversationSend: Bool = false) {
         self.bots = bots
         self.groups = groups
+        self.supportsDirectConversationSend = supportsDirectConversationSend
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         bots = try container.decodeIfPresent([Lossy<Bot>].self, forKey: .bots)?.compactMap(\.value) ?? []
         groups = try container.decodeIfPresent([Lossy<Room>].self, forKey: .groups)?.compactMap(\.value) ?? []
+        supportsDirectConversationSend = (try? container.decode(Bool.self, forKey: .supportsDirectConversationSend)) ?? false
+        nativeChatTextOnly = (try? container.decode(Bool.self, forKey: .nativeChatTextOnly)) ?? false
+        usesChronologicalTranscript = (try? container.decode(Bool.self, forKey: .usesChronologicalTranscript))
+            ?? nativeChatTextOnly
     }
 }
 

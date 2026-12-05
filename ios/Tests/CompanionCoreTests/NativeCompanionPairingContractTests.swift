@@ -295,6 +295,707 @@ struct NativeCompanionPairingContractTests {
         #expect(metadata.serverName == PairingFixture.serverName)
     }
 
+    @Test("Indexed room lookup preserves stored room and conversation identity")
+    func indexedRoomLookupPreservesIdentity() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        func rawRoom(id: String, threadID: String) -> String {
+            """
+            {"id":"\(id)","threadId":"\(threadID)","name":"Room","memberIds":[],
+            "defaultResponder":{"kind":"mentions"},"bulletin":"","unread":false,"createdAt":1}
+            """
+        }
+        for (id, decodedID, decodedThread) in [
+            ("room-a", "room-a", "thread-room"),
+            ("wrong-id", "another-room", "thread-room"),
+            ("wrong-thread", "wrong-thread", "another-thread"),
+        ] {
+            try await db.upsertRoom(StoredRoomRecord(
+                id: id, name: "Room", threadId: "thread-room", createdAt: 1,
+                rawJSON: rawRoom(id: decodedID, threadID: decodedThread)
+            ))
+        }
+        #expect(try await db.loadRoom(id: "room-a")?.threadId == "thread-room")
+        for id in ["missing", "wrong-id", "wrong-thread", "room-a\0suffix"] {
+            #expect(try await db.loadRoom(id: id) == nil)
+        }
+    }
+
+    @Test("The paired phone hydrates the native fleet and pages exact in-thread message IDs")
+    func pairedPhoneReadsNativeFleetAndHistory() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertBot(StoredBotRecord(id: "invalid", name: "Invalid", createdAt: 2, rawJSON: "{}"))
+        let rawRoom = #"""
+        {"id":"room-a","threadId":"thread-room","name":"Room","memberIds":["bot-a"],
+        "defaultResponder":{"kind":"mentions"},"bulletin":"","unread":false,"createdAt":1}
+        """#
+        try await db.upsertRoom(StoredRoomRecord(
+            id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1, rawJSON: rawRoom
+        ))
+        for thread in [
+            ThreadRecord(id: "thread-a", title: "Main", botId: "bot-a"),
+            ThreadRecord(id: "thread-task", title: "Task", botId: "bot-a"),
+            ThreadRecord(id: "thread-room", title: "Room"),
+            ThreadRecord(id: "thread-orphan", title: "Orphan")
+        ] {
+            try await db.upsertThread(thread)
+        }
+
+        let rows: [(id: String, thread: String, role: String, time: Double)] = [
+            ("msg-c", "thread-a", "assistant", 10),
+            ("msg-a", "thread-a", "user", 10),
+            ("msg-b", "thread-a", "assistant", 10),
+            ("msg-d", "thread-a", "user", 11),
+            ("room-msg", "thread-room", "user", 11),
+            ("orphan-msg", "thread-orphan", "user", 11)
+        ]
+        for row in rows {
+            try await db.insertMessage(MessageRecord(
+                id: row.id, threadId: row.thread, role: row.role, content: row.id, createdAt: row.time
+            ))
+        }
+        let legacyBot = CompanionBotRecord(id: "legacy", name: "Legacy", title: "Fixture")
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code, bots: [legacyBot])
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let paired = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let client = harness.client(token: paired.token)
+        let fleet = try await client.fleet(messages: 1)
+        let bot = try #require(fleet.bots.first)
+        #expect(fleet.bots.map(\.id) == ["bot-a"])
+        #expect(bot.tasks?.map(\.threadId) == ["thread-task"])
+        #expect(bot.messages?.map(\.id) == ["msg-d"])
+        #expect(bot.messages?.first?.at == 11_000)
+        #expect(bot.hasMore == true)
+        #expect(fleet.groups.map(\.id) == ["room-a"])
+        #expect(fleet.groups.first?.messages?.map(\.id) == ["room-msg"])
+        #expect(fleet.groups.first?.hasMore == false)
+        let zero = try await client.fleet(messages: 0)
+        #expect(zero.bots.first?.messages == [])
+        #expect(zero.bots.first?.hasMore == true)
+
+        let latest = try await client.messages(threadId: "thread-a", limit: 2)
+        #expect(latest.messages.map(\.id) == ["msg-c", "msg-d"])
+        #expect(latest.messages.map(\.at) == [10_000, 11_000])
+        #expect(latest.messages.map(\.role) == [.bot, .user])
+        #expect(latest.hasMore == true)
+        let before = try await client.messages(threadId: "thread-a", before: "msg-c", limit: 2)
+        #expect(before.messages.map(\.id) == ["msg-a", "msg-b"])
+        #expect(before.hasMore == false)
+        let around = try await client.messages(threadId: "thread-a", around: "msg-d", limit: 3)
+        #expect(around.messages.map(\.id) == ["msg-b", "msg-c", "msg-d"])
+        #expect(around.hasMore == true)
+        let firstWindow = try await client.messages(threadId: "thread-a", around: "msg-a", limit: 2)
+        #expect(firstWindow.messages.map(\.id) == ["msg-a", "msg-b"])
+        #expect(firstWindow.hasMore == false) // Newer rows do not affect the backwards cursor.
+        let middleWindow = try await client.messages(threadId: "thread-a", around: "msg-b", limit: 2)
+        #expect(middleWindow.messages.map(\.id) == ["msg-b", "msg-c"])
+        #expect(middleWindow.hasMore == true)
+        let roomPage = try await client.messages(threadId: "thread-room")
+        #expect(roomPage.messages.map(\.id) == ["room-msg"])
+        let taskPage = try await client.messages(threadId: "thread-task")
+        #expect(taskPage.messages.isEmpty)
+        #expect(taskPage.hasMore == false)
+
+        let headers = ["Authorization": "Bearer \(paired.token)"]
+        let legacy = await server.handleRequest(.init(method: "GET", path: "/api/bots", headers: headers))
+        #expect(try JSONDecoder().decode([CompanionBotRecord].self, from: legacy.body) == [legacyBot])
+        for route in ["/api/threads/thread-a", "/api/threads/thread-a/messages"] {
+            let thread = await server.handleRequest(.init(method: "GET", path: route, headers: headers))
+            let body = try #require(JSONSerialization.jsonObject(with: thread.body) as? [String: Any])
+            #expect(body["id"] as? String == "thread-a")
+            #expect(body["hasMore"] == nil)
+            let messages = try #require(body["messages"] as? [[String: Any]])
+            #expect(messages.count == 4)
+            #expect(messages.contains { $0["content"] as? String == "msg-a" && $0["createdAt"] as? Double == 10 })
+        }
+        for query in [
+            "/api/threads/thread-a/messages?before=room-msg",
+            "/api/threads/thread-a/messages?around=missing",
+            "/api/threads/thread-missing/messages?limit=1",
+            "/api/threads/thread-orphan/messages?limit=1",
+            "/api/threads/thread-orphan",
+            "/api/threads/thread-orphan/messages"
+        ] {
+            let response = await server.handleRequest(.init(method: "GET", path: query, headers: headers))
+            #expect(response.statusCode == 404)
+        }
+        let zeroPage = try await client.messages(threadId: "thread-a", limit: 0)
+        #expect(zeroPage.messages.isEmpty)
+        #expect(zeroPage.hasMore == true)
+        let maxPage = try await client.messages(threadId: "thread-a", limit: 200)
+        #expect(maxPage.messages.map(\.id) == ["msg-a", "msg-b", "msg-c", "msg-d"])
+        #expect(maxPage.hasMore == false)
+
+        let path = "/api/threads/thread-a/messages"
+        let emptyCursor = await server.handleRequest(.init(
+            method: "GET", path: path, queryItems: ["before": ""], headers: headers
+        ))
+        #expect(emptyCursor.statusCode == 200)
+        #expect(try JSONDecoder().decode(ThreadPage.self, from: emptyCursor.body).messages.map(\.id) ==
+                ["msg-a", "msg-b", "msg-c", "msg-d"])
+
+        let largestCursor = String(repeating: "a", count: CompanionFieldLimits.messageId)
+        let unknownCursor = await server.handleRequest(.init(
+            method: "GET", path: path, queryItems: ["before": largestCursor], headers: headers
+        ))
+        #expect(unknownCursor.statusCode == 404)
+
+        for badQuery in [
+            ["limit": "201"], ["limit": "0000"], ["limit": "-1"],
+            ["before": largestCursor + "a"], ["around": String(repeating: "é", count: 65)],
+            ["before": "msg-c\u{0000}extra"], ["before": "msg-a", "around": "msg-c"],
+        ] {
+            let response = await server.handleRequest(.init(
+                method: "GET", path: path, queryItems: badQuery, headers: headers
+            ))
+            #expect(response.statusCode == 400)
+        }
+
+        let forged = await #expect(throws: APIError.self) {
+            _ = try await harness.client(token: UUID().uuidString).fleet(messages: 1)
+        }
+        #expect(forged?.isUnauthorized == true)
+        let revoked = await server.revokeDevice(id: paired.device.id)
+        #expect(revoked)
+        let afterRevoke = await #expect(throws: APIError.self) {
+            _ = try await client.messages(threadId: "thread-a")
+        }
+        #expect(afterRevoke?.isUnauthorized == true)
+    }
+
+    @Test("A loopback phone pairs, reads native history, and resumes its event stream")
+    func pairedPhoneReadsAndResumesOverLoopback() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(ThreadRecord(id: "thread-a", title: "Main", botId: "bot-a"))
+        try await db.insertMessage(MessageRecord(
+            id: "loopback-message", threadId: "thread-a", role: "assistant",
+            content: "Fixture response", createdAt: 12
+        ))
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        var deviceId: String?
+        var stage = "binding the listener"
+        do {
+            let port = try #require(try await server.startListening(port: 0))
+            let endpoint = try #require(CompanionEndpoint.direct(
+                host: "127.0.0.1", port: Int(port), priority: 0
+            ))
+            await server.setEndpointAdvertisement(
+                CompanionEndpointAdvertisement(serverName: "Loopback Fixture", endpoints: [endpoint])
+            )
+            let connection = Connection(name: "Loopback Fixture", host: "127.0.0.1", port: Int(port))
+            stage = "checking health and pairing"
+            let pairing = try await CompanionClient.pairFirstReachable(
+                connection: connection, credential: PairingFixture.code,
+                deviceName: PairingFixture.deviceName, session: session
+            )
+            deviceId = pairing.response.device.id
+            let client = CompanionClient(
+                connection: pairing.connection, token: pairing.response.token, session: session
+            )
+
+            stage = "reading the cold event hello"
+            let cold = try await Self.readSocketFrames(client: client, since: nil, count: 1)
+            guard case .hello(let cursor, let coldResumed) = try #require(cold.first).frame else {
+                Issue.record("Expected a cold hello from the native event stream")
+                throw SocketFixtureError.unexpectedFrame
+            }
+            #expect(!cursor.isEmpty)
+            #expect(!coldResumed)
+            stage = "hydrating the fleet"
+            let fleet = try await client.fleet(messages: 1)
+            #expect(fleet.bots.map(\.id) == ["bot-a"])
+            #expect(fleet.bots.first?.messages?.map(\.id) == ["loopback-message"])
+            stage = "reading thread history"
+            let page = try await client.messages(threadId: "thread-a", limit: 1)
+            #expect(page.messages.map(\.text) == ["Fixture response"])
+            #expect(page.messages.map(\.at) == [12_000])
+            #expect(page.hasMore == false)
+
+            let notification = NotificationFrame(
+                kind: "done", botId: "bot-a", botName: "Ava", threadId: "thread-a",
+                title: "Fixture Complete", body: "A replayable fixture event."
+            )
+            let seq = await server.publishNotification(notification)
+            stage = "resuming the event stream"
+            let replay = try await Self.readSocketFrames(client: client, since: cursor, count: 2)
+            guard case .hello(let replayCursor, let resumed) = replay[0].frame,
+                  case .notify(let replayedNotification) = replay[1].frame else {
+                Issue.record("Expected a resumed hello followed by the missed notification")
+                throw SocketFixtureError.unexpectedFrame
+            }
+            #expect(resumed)
+            #expect(replayCursor.hasSuffix(":\(seq)"))
+            #expect(replay[1].seq == seq)
+            #expect(replayedNotification == notification)
+            stage = "checking authenticated metadata"
+            let metadata = try await client.connectionMetadata()
+            #expect(metadata.serverName == "Loopback Fixture")
+            #expect(metadata.endpoints == [endpoint])
+        } catch {
+            if let deviceId { await server.revokeDevice(id: deviceId) }
+            await server.stopListening()
+            Issue.record("Loopback fixture failed while \(stage): \(error.localizedDescription)")
+            return
+        }
+        if let deviceId { await server.revokeDevice(id: deviceId) }
+        await server.stopListening()
+        #expect(await server.listeningPort == nil)
+    }
+
+    @Test("Paired fleet hydration preserves stored activity and reports native window turns")
+    func pairedFleetShowsWindowTurns() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        let snapshot = try await NativeDesktopFleetSource(database: db).snapshot(messageLimit: 0)
+        var storedBusy = try #require(snapshot.fleet.bots.first)
+        storedBusy.id = "bot-stored-busy"
+        storedBusy.busy = true
+        storedBusy.inflightThreadId = "thread-stored-busy"
+        var fleet = Fleet(bots: snapshot.fleet.bots + [storedBusy], groups: [])
+
+        NativeCompanionServer.projectNativeChatActivity([], otherTurns: ["desktop-task": "bot-a"], into: &fleet)
+
+        #expect(fleet.bots.first?.busy == true)
+        #expect(fleet.bots.first?.inflightThreadId == "desktop-task")
+        #expect(fleet.bots.last?.busy == true)
+        #expect(fleet.bots.last?.inflightThreadId == "thread-stored-busy")
+
+        NativeCompanionServer.projectNativeChatActivity(
+            [.bot(id: "bot-a", threadId: "phone-task")],
+            otherTurns: ["desktop-task": "bot-a"], into: &fleet
+        )
+        #expect(fleet.bots.first?.inflightThreadId == "phone-task")
+    }
+
+    @Test("Native chat validates typed request bodies before looking up their destination")
+    func nativeChatValidatesTypedRequestBodies() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(ThreadRecord(id: "thread-a", title: "Fixture", botId: "bot-a"))
+        let chat = NativeCompanionChat(database: db) { _, _, _, _, _ in
+            Issue.record("An invalid request reached native chat admission.")
+            throw NativeCompanionChat.Failure.unavailable
+        }
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code, nativeChat: chat)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let pairing = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        func post(_ path: String, _ body: String?) async -> CompanionHTTPResponse {
+            await server.handleRequest(.init(
+                method: "POST", path: path, headers: ["Authorization": "Bearer \(pairing.token)"],
+                body: body.map { Data($0.utf8) }
+            ))
+        }
+
+        let requiredRoutes = [
+            "/api/bots/missing/messages", "/api/groups/missing/messages",
+            "/api/bots/missing/interrupt", "/api/groups/missing/interrupt",
+        ]
+        let invalidIDs = ["{}", #"{"threadId":null}"#, #"{"threadId":7}"#, #"{"threadId":""}"#, #"{"threadId":"bad id"}"#]
+        for path in requiredRoutes {
+            for body in invalidIDs {
+                let response = await post(path, body)
+                #expect(response.statusCode == 400)
+                #expect(try response.decodeJSON([String: String].self)["error"] == "A valid conversation ID is required.")
+            }
+        }
+
+        let send = "/api/bots/bot-a/messages"
+        for malformed in [nil, "", "{", "[]", "null"] as [String?] {
+            let response = await post(send, malformed)
+            #expect(response.statusCode == 400)
+            #expect(try response.decodeJSON([String: String].self)["error"] == "A JSON object is required.")
+        }
+        for (path, body) in [
+            (send, #"{"threadId":"thread-a","text":"Fixture","idempotencyKey":"fixture","recording":null}"#),
+            ("/api/bots/bot-a/interrupt", #"{"threadId":"thread-a","text":"Fixture"}"#),
+        ] {
+            let response = await post(path, body)
+            #expect(response.statusCode == 400)
+            #expect(try response.decodeJSON([String: String].self)["error"] == "Native chat does not support those message options.")
+        }
+        let badText = await post(send, #"{"threadId":"thread-a","text":true,"idempotencyKey":"fixture"}"#)
+        let badRequestID = await post(send, #"{"threadId":"thread-a","text":"Fixture","idempotencyKey":false}"#)
+        #expect(badText.statusCode == 400)
+        #expect(try badText.decodeJSON([String: String].self)["error"] == "A valid message is required.")
+        #expect(badRequestID.statusCode == 400)
+        #expect(try badRequestID.decodeJSON([String: String].self)["error"] == "A valid idempotency key is required.")
+
+        let mismatch = await post(send, #"{"threadId":"another-thread","text":"Fixture","idempotencyKey":"fixture"}"#)
+        #expect(mismatch.statusCode == 409)
+        #expect(try mismatch.decodeJSON([String: String].self)["error"] == "This conversation changed. Reload and try again.")
+        let detached = "/api/bots/bot-a/threads/thread-task/messages"
+        #expect(await post(detached, #"{"threadId":null,"text":"Fixture","idempotencyKey":"fixture"}"#).statusCode == 400)
+        #expect(await post(detached, #"{"threadId":"another-thread","text":"Fixture","idempotencyKey":"fixture"}"#).statusCode == 409)
+        #expect(await post(detached, #"{"text":"Fixture","idempotencyKey":"fixture"}"#).statusCode == 404)
+    }
+
+    @Test("Paired phone sends and stops native conversations without losing the sequenced events")
+    func pairedPhoneSendsAndStopsNativeChat() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        for thread in [
+            ThreadRecord(id: "thread-a", title: "Main", botId: "bot-a"),
+            ThreadRecord(id: "thread-task", title: "Task", botId: "bot-a"),
+            ThreadRecord(id: "thread-room", title: "Room"),
+            ThreadRecord(id: "thread-foreign", title: "Foreign", botId: "bot-foreign")
+        ] {
+            try await db.upsertThread(thread)
+        }
+        let room = #"""
+        {"id":"room-a","threadId":"thread-room","name":"Room","memberIds":["bot-a"],
+        "defaultResponder":{"kind":"member","botId":"bot-a"},"bulletin":"","unread":false,"createdAt":1}
+        """#
+        try await db.upsertRoom(StoredRoomRecord(
+            id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1, rawJSON: room
+        ))
+        let turn = SocketTurnFixture(database: db)
+        let chat = NativeCompanionChat(database: db) { _, threadID, text, roomID, messageID in
+            try await turn.start(threadID: threadID, text: text, roomID: roomID, messageID: messageID)
+        }
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code, nativeChat: chat)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        var deviceID: String?
+        do {
+            let port = try #require(try await server.startListening(port: 0))
+            let connection = Connection(name: "Chat Fixture", host: "127.0.0.1", port: Int(port))
+            let pairing = try await CompanionClient.pair(
+                connection: connection, credential: PairingFixture.code,
+                deviceName: PairingFixture.deviceName, session: session
+            )
+            deviceID = pairing.device.id
+            let client = CompanionClient(connection: connection, token: pairing.token, session: session)
+            let cold = try await Self.readSocketFrames(client: client, since: nil, count: 1)
+            guard case .hello(let cursor, false) = cold[0].frame else { throw SocketFixtureError.unexpectedFrame }
+            let response = try await client.send(
+                text: "Fixture prompt", toBot: "bot-a", threadId: "thread-a", idempotencyKey: "native-send"
+            )
+            #expect(response.ok == true)
+            #expect(response.threadId == "thread-a")
+            let replay = try await Self.readSocketFrames(client: client, since: cursor, count: 7)
+            guard case .hello(_, true) = replay[0].frame,
+                  case .bot(let busyBot) = replay[1].frame,
+                  case .message(let threadID, let prompt) = replay[2].frame,
+                  case .runtime(let delta) = replay[3].frame,
+                  case .runtime(let reasoning) = replay[4].frame,
+                  case .runtime(let suppressed) = replay[5].frame,
+                  case .message(_, let reply) = replay[6].frame else {
+                throw SocketFixtureError.unexpectedFrame
+            }
+            #expect(busyBot.busy == true)
+            #expect(busyBot.tasks?.map(\.threadId) == ["thread-task"])
+            #expect(threadID == "thread-a")
+            #expect(prompt.role == .user)
+            #expect(prompt.text == "Fixture prompt")
+            #expect(delta.threadId == threadID)
+            #expect(delta.type == "content.delta")
+            #expect(delta.delta == SocketTurnFixture.fixturePrefix)
+            #expect(reasoning.delta == "Unrelated reasoning.")
+            #expect(suppressed.delta == "")
+            #expect(reply.role == .bot)
+            #expect(reply.text?.contains("«redacted") == true)
+            #expect(reply.text?.contains(SocketTurnFixture.fixtureSuffix) == false)
+            #expect(replay.dropFirst().compactMap(\.seq) == [1, 2, 3, 4, 5, 6])
+            let streamID = try #require(cursor.split(separator: ":").first)
+            let lastSeq = try #require(replay[6].seq)
+            let liveCursor = "\(streamID):\(lastSeq)"
+            let working = try await client.fleet(messages: 0)
+            #expect(working.bots.first?.busy == true)
+            #expect(working.bots.first?.inflightThreadId == threadID)
+            #expect(working.supportsDirectConversationSend)
+            #expect(working.nativeChatTextOnly)
+
+            for suffix in ["messages", "interrupt"] {
+                let legacyWrite = await server.handleRequest(.init(
+                    method: "POST",
+                    path: "/api/threads/thread-a/\(suffix)",
+                    headers: ["Authorization": "Bearer \(pairing.token)"],
+                    jsonString: #"{"content":"Fixture legacy mutation"}"#
+                ))
+                #expect(legacyWrite.statusCode == 403)
+            }
+            #expect(try await db.loadThread(id: threadID)?.botId == "bot-a")
+            #expect(try await db.loadMessage(id: prompt.id)?.content == "Fixture prompt")
+
+            let duplicate = try await client.send(
+                text: "Fixture prompt", toBot: "bot-a", threadId: "thread-a", idempotencyKey: "native-send"
+            )
+            #expect(duplicate.threadId == threadID)
+            #expect(await turn.starts.count == 1)
+            let badStop = await #expect(throws: APIError.self) {
+                try await client.interrupt(botId: "bot-a", threadId: "thread-task")
+            }
+            #expect(badStop?.statusCode == 409)
+            let staleSend = await #expect(throws: APIError.self) {
+                try await client.send(
+                    text: "Other task", toBot: "bot-a", threadId: "thread-task", idempotencyKey: "stale"
+                )
+            }
+            #expect(staleSend?.statusCode == 409)
+            let foreignSend = await #expect(throws: APIError.self) {
+                try await client.send(
+                    text: "Foreign task", toBot: "bot-a", otherThread: "thread-foreign", idempotencyKey: "foreign"
+                )
+            }
+            #expect(foreignSend?.statusCode == 404)
+            let unsupportedSend = await #expect(throws: APIError.self) {
+                try await client.send(
+                    text: "Queue", toBot: "bot-a", threadId: "thread-a", idempotencyKey: "queue", busyDelivery: "queue"
+                )
+            }
+            #expect(unsupportedSend?.statusCode == 400)
+            let recordingSend = await #expect(throws: APIError.self) {
+                try await client.send(
+                    text: "Dictated draft", toBot: "bot-a", threadId: "thread-a", idempotencyKey: "audio",
+                    recording: IncomingRecording(path: "synthetic-recording.wav", transcript: "Dictated draft")
+                )
+            }
+            #expect(recordingSend?.statusCode == 400)
+            #expect(await turn.starts.count == 1)
+            let forgedClient = CompanionClient(connection: connection, token: "bf_tok_unpaired_fixture", session: session)
+            let forged = await #expect(throws: APIError.self) {
+                try await forgedClient.interrupt(botId: "bot-a", threadId: "thread-a")
+            }
+            #expect(forged?.isUnauthorized == true)
+
+            try await client.interrupt(botId: "bot-a", threadId: "thread-a")
+            let stopped = try await Self.readSocketFrames(client: client, since: liveCursor, count: 3)
+            guard case .hello(_, true) = stopped[0].frame,
+                  case .runtime(let ending) = stopped[1].frame,
+                  case .bot(let idleBot) = stopped[2].frame else { throw SocketFixtureError.unexpectedFrame }
+            #expect(ending.type == "turn.aborted")
+            #expect(ending.threadId == threadID)
+            #expect(idleBot.busy == false)
+            #expect(idleBot.inflightThreadId == nil)
+            let page = try await client.messages(threadId: threadID)
+            #expect(page.messages.map(\.id) == [prompt.id])
+
+            let task = try await client.send(
+                text: "Task prompt", toBot: "bot-a", otherThread: "thread-task", idempotencyKey: "task"
+            )
+            #expect(task.threadId == "thread-task")
+            try await client.interrupt(botId: "bot-a", threadId: "thread-task")
+            var configuredRoom = try JSONDecoder().decode(Room.self, from: Data(room.utf8))
+            for policy in ["mentions", "everyone"] {
+                configuredRoom.defaultResponder = GroupResponder(kind: policy)
+                try await db.upsertRoom(StoredRoomRecord(
+                    id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1,
+                    rawJSON: String(decoding: try JSONEncoder().encode(configuredRoom), as: UTF8.self)
+                ))
+                let unsupported = await #expect(throws: APIError.self) {
+                    try await client.send(
+                        text: "Room prompt", toRoom: "room-a", threadId: "thread-room", idempotencyKey: policy
+                    )
+                }
+                #expect(unsupported?.statusCode == 409)
+            }
+            #expect(await turn.starts.count == 2)
+            configuredRoom.defaultResponder = GroupResponder(kind: "member", botId: "former-member")
+            try await db.upsertRoom(StoredRoomRecord(
+                id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1,
+                rawJSON: String(decoding: try JSONEncoder().encode(configuredRoom), as: UTF8.self)
+            ))
+            let roomRequestID = UUID().uuidString
+            try await client.send(text: "Room prompt", toRoom: "room-a", threadId: "thread-room", idempotencyKey: roomRequestID)
+            let workingRoom = try await client.fleet(messages: 0)
+            #expect(workingRoom.groups.first?.isWorking == true)
+            try await client.interrupt(groupId: "room-a", threadId: "thread-room")
+            let roomPage = try await client.messages(threadId: "thread-room")
+            #expect(roomPage.messages.map(\.text) == ["Room prompt"])
+            configuredRoom.defaultResponder = GroupResponder(kind: "everyone")
+            configuredRoom.memberIds = []
+            try await db.upsertRoom(StoredRoomRecord(
+                id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1,
+                rawJSON: String(decoding: try JSONEncoder().encode(configuredRoom), as: UTF8.self)
+            ))
+            func roomRetry(_ text: String, threadID: String = "thread-room", authenticated: Bool = true) async throws
+                -> CompanionHTTPResponse {
+                let body = try JSONEncoder().encode(["text": text, "threadId": threadID, "idempotencyKey": roomRequestID])
+                return await server.handleRequest(.init(
+                    method: "POST", path: "/api/groups/room-a/messages",
+                    headers: authenticated ? ["Authorization": "Bearer \(pairing.token)"] : [:], body: body
+                ))
+            }
+            let retry = try await roomRetry("Room prompt")
+            #expect(retry.statusCode == 202)
+            struct Receipt: Decodable {
+                let threadId: String
+                let messageId: String
+            }
+            let replayed = try retry.decodeJSON(Receipt.self)
+            #expect(replayed.threadId == "thread-room")
+            #expect(replayed.messageId == roomPage.messages.first?.id)
+            let conflict = try await roomRetry("Different room prompt")
+            #expect(conflict.statusCode == 409)
+            #expect(try conflict.decodeJSON([String: String].self)["error"] == "This idempotency key was already used for a different message.")
+            #expect(try await roomRetry("Room prompt", threadID: "thread-task").statusCode == 409)
+            #expect(try await roomRetry("Room prompt", authenticated: false).statusCode == 401)
+            await #expect(throws: NativeCompanionChat.Failure.unsupportedRoomResponder) {
+                _ = try await chat.submit(
+                    .room(id: "room-a", threadId: "thread-room"), text: "Room prompt",
+                    requestID: roomRequestID, deviceID: UUID().uuidString
+                )
+            }
+            #expect(await turn.starts.map(\.threadID) == ["thread-a", "thread-task", "thread-room"])
+            #expect(await turn.starts.last?.roomID == "room-a")
+        } catch {
+            if let deviceID { await server.revokeDevice(id: deviceID) }
+            await turn.finish()
+            await server.stopListening()
+            throw error
+        }
+        if let deviceID { await server.revokeDevice(id: deviceID) }
+        await turn.finish()
+        await server.stopListening()
+    }
+
+    @Test("Busy projection follows the phone reservation before reader install and clears on failed admission")
+    func rosterBusyDuringPendingPhoneAdmission() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(ThreadRecord(id: "thread-a", title: "Fixture", botId: "bot-a"))
+        let bot = try #require(try await NativeDesktopFleetSource(database: db).botSummary(id: "bot-a"))
+        let destination = NativeCompanionChat.Destination.bot(id: bot.id, threadId: bot.threadId)
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let (release, finish) = AsyncStream<Void>.makeStream()
+        let chat = NativeCompanionChat(database: db) { _, _, _, _, _ in
+            start.yield(())
+            for await _ in release { break }
+            throw NativeDesktopChatError.turnAlreadyActive(threadId: bot.threadId)
+        }
+        let events = await chat.events()
+        let submission = Task {
+            defer { start.finish() }
+            return try await chat.submit(destination, text: "Fixture", requestID: UUID().uuidString, deviceID: UUID().uuidString)
+        }
+        defer { finish.finish() }
+        var starts = started.makeAsyncIterator()
+        try #require(await starts.next() != nil)
+        var fleet = Fleet(bots: [bot], groups: [])
+        NativeCompanionServer.projectNativeChatActivity(await chat.activeDestinations(), otherTurns: [:], into: &fleet)
+        #expect(fleet.bots.first?.busy == true)
+        #expect(fleet.bots.first?.inflightThreadId == bot.threadId)
+
+        finish.finish()
+        await #expect(throws: NativeCompanionChat.Failure.busy) { _ = try await submission.value }
+        #expect(await chat.activeDestinations().isEmpty)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for await event in events {
+                    if case .busy(let target, false) = event, target == destination { return }
+                }
+                throw SocketFixtureError.missingFrames
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw SocketFixtureError.timeout
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
+    }
+
+    private actor SocketTurnFixture {
+        static let fixturePrefix = "sk_"
+        static let fixtureSuffix = "live_" + String(repeating: "0", count: 14)
+
+        struct Start: Sendable {
+            var threadID: String
+            var roomID: String?
+        }
+
+        let database: DatabaseService
+        private(set) var starts: [Start] = []
+        private var continuations: [AsyncStream<Frame>.Continuation] = []
+
+        init(database: DatabaseService) {
+            self.database = database
+        }
+
+        func start(threadID: String, text: String, roomID: String?, messageID: String) async throws -> AsyncStream<Frame> {
+            try await database.insertMessage(MessageRecord(
+                id: messageID, threadId: threadID, role: "user", content: text, createdAt: 13
+            ))
+            starts.append(Start(threadID: threadID, roomID: roomID))
+            let (stream, continuation) = AsyncStream<Frame>.makeStream()
+            continuations.append(continuation)
+            if threadID == "thread-a" {
+                for (delta, kind) in [
+                    (Self.fixturePrefix, "assistant_text"),
+                    ("Unrelated reasoning.", "reasoning_text"),
+                    (Self.fixtureSuffix, "assistant_text")
+                ] {
+                    continuation.yield(.runtime(RuntimeEvent(
+                        type: "content.delta", threadId: threadID, delta: delta, streamKind: kind
+                    )))
+                }
+                let settled = MessageRecord(
+                    id: "assistant-fixture", threadId: threadID, role: "assistant",
+                    content: Self.fixturePrefix + Self.fixtureSuffix, createdAt: 14
+                )
+                if let message = NativeDesktopFleetSource.message(from: settled) {
+                    continuation.yield(.message(threadId: threadID, message: message))
+                }
+            }
+            return stream
+        }
+
+        func finish() {
+            for continuation in continuations { continuation.finish() }
+            continuations.removeAll()
+        }
+    }
+
+    private enum SocketFixtureError: Error {
+        case missingFrames
+        case timeout
+        case unexpectedFrame
+    }
+
+    private static func readSocketFrames(
+        client: CompanionClient, since: String?, count: Int
+    ) async throws -> [StreamFrame] {
+        try await withThrowingTaskGroup(of: [StreamFrame].self) { group in
+            group.addTask {
+                var frames: [StreamFrame] = []
+                for try await frame in try client.events(since: since) {
+                    frames.append(frame)
+                    if frames.count == count { return frames }
+                }
+                throw SocketFixtureError.missingFrames
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw SocketFixtureError.timeout
+            }
+            defer { group.cancelAll() }
+            guard let frames = try await group.next() else { throw SocketFixtureError.missingFrames }
+            return frames
+        }
+    }
+
+    private static func insertMainBot(into db: DatabaseService) async throws {
+        let rawBot = #"""
+        {"id":"bot-a","threadId":"thread-a","name":"Ava","title":"Assistant","description":"",
+        "notifications":false,"color":"#3366ff","unread":false,
+        "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
+        """#
+        try await db.upsertBot(StoredBotRecord(
+            id: "bot-a", name: "Ava", threadId: "thread-a", createdAt: 1, rawJSON: rawBot
+        ))
+    }
+
     @Test("The QR credential pairs the real client and spends the manual code with it")
     func qrCredentialPairsThroughTheRealClient() async throws {
         let db = try DatabaseService(path: ":memory:")
@@ -551,7 +1252,7 @@ struct NativeCompanionPairingContractTests {
         }
         #expect(unauthenticated?.isUnauthorized == true)
         let unpaired = await #expect(throws: APIError.self) {
-            _ = try await harness.client(token: "bf_tok_not_paired").connectionMetadata()
+            _ = try await harness.client(token: UUID().uuidString).connectionMetadata()
         }
         #expect(unpaired?.isUnauthorized == true)
 
