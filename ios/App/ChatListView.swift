@@ -509,7 +509,8 @@ struct ChatListView: View {
         switch session.status {
         case .live: return "\(name) · connected"
         case .connecting: return "\(name) · connecting…"
-        case .offline, .macOffline: return "\(name) · offline"
+        case .offline: return "\(name) · offline"
+        case .macOffline: return "Mac offline"
         case .unauthorized: return "\(name) · unpaired"
         case .unpaired: return "Not paired"
         }
