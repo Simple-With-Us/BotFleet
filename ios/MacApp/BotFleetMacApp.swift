@@ -114,6 +114,7 @@ struct BotFleetMacApp: App {
         .commands {
             SidebarCommands()
             NativeUpdatesCommands(service: updater.service)
+            MacFindConversationCommands()
 
             //  The File menu's New Window never made sense for one window.
             //  The group is what the window can create and save, plus the

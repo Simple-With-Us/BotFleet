@@ -144,6 +144,53 @@ public struct NativeDesktopFleetSource: Sendable {
         return ThreadPage(messages: page.messages.compactMap(Self.message(from:)), hasMore: page.hasMore)
     }
 
+    func transcript(threadId: String, around messageId: String, limit: Int) async throws -> ThreadPage {
+        let page = try await database.loadMessages(forThread: threadId, around: messageId, limit: limit)
+        return ThreadPage(messages: page.messages.compactMap(Self.message(from:)), hasMore: page.hasMore)
+    }
+
+    func search(_ query: String, inThread threadId: String, limit: Int) async throws -> [SearchHit] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let marker = UUID().uuidString
+        let startMarker = "\u{E000}\(marker)"
+        let endMarker = "\u{E001}\(marker)"
+        let results = try await database.searchTranscript(
+            query: needle, inThread: threadId, limit: limit, snippetStart: startMarker, snippetEnd: endMarker
+        )
+        guard !results.isEmpty else { return [] }
+        let thread = try await database.loadThread(id: threadId)
+        return results.compactMap { record, highlighted in
+            guard let message = Self.message(from: record) else { return nil }
+            var snippet = highlighted
+            var match = NSRange(location: 0, length: 0)
+            if message.text == record.content {
+                if let start = highlighted.range(of: startMarker),
+                   let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {
+                    match = NSRange(
+                        location: highlighted[..<start.lowerBound].utf16.count,
+                        length: highlighted[start.upperBound..<end.lowerBound].utf16.count
+                    )
+                }
+                snippet = highlighted.replacingOccurrences(of: startMarker, with: "").replacingOccurrences(of: endMarker, with: "")
+            } else {
+                // Older imports can have a whole JSON message in the FTS
+                // column.  Show a match only in text the transcript displays.
+                guard let text = message.text, let range = text.range(of: needle, options: .caseInsensitive) else { return nil }
+                let lower = text.index(range.lowerBound, offsetBy: -60, limitedBy: text.startIndex) ?? text.startIndex
+                let upper = text.index(range.upperBound, offsetBy: 90, limitedBy: text.endIndex) ?? text.endIndex
+                let prefix = lower == text.startIndex ? "" : "…"
+                snippet = prefix + text[lower..<upper] + (upper == text.endIndex ? "" : "…")
+                match = NSRange(location: prefix.utf16.count + text[lower..<range.lowerBound].utf16.count,
+                                length: text[range].utf16.count)
+            }
+            return SearchHit(
+                threadId: threadId, messageId: message.id, at: message.at, role: message.role, kind: message.kind,
+                snippet: snippet, matchStart: match.location, matchLength: match.length,
+                botId: thread?.botId, name: thread?.title ?? "", from: message.from?.name, onActivePath: true
+            )
+        }
+    }
+
     /// One stored message in the window's shape, or nil when it cannot be
     /// read as one.  A stored kind left empty reads as text, the kind every
     /// dispatcher-written message has.

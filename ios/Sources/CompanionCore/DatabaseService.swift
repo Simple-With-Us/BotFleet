@@ -369,6 +369,7 @@ public actor DatabaseService {
         );
 
         CREATE INDEX IF NOT EXISTS idx_messages_thread_created ON messages(thread_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_messages_thread_created_id ON messages(thread_id, created_at, id);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
             content,
@@ -942,6 +943,64 @@ public actor DatabaseService {
         return try loadMessagePage(forThread: threadId, limit: limit, before: messageId)
     }
 
+    /// An oldest-first page centred on a message in this thread.  At either
+    /// edge, fill spare room from the other side.  The anchor, neighbours and
+    /// older-page flag are read from the same SQLite snapshot.
+    func loadMessages(
+        forThread threadId: String,
+        around messageId: String,
+        limit: Int
+    ) throws -> (messages: [MessageRecord], hasMore: Bool) {
+        guard !threadId.utf8.contains(0), !messageId.utf8.contains(0) else { return ([], false) }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let pageSize = min(max(limit, 1), 100)
+        let sql = """
+        WITH anchor AS (
+            SELECT id, created_at FROM messages WHERE thread_id = ?1 AND id = ?2
+        ), older AS (
+            SELECT id, created_at FROM messages
+            WHERE thread_id = ?1 AND (created_at, id) < (SELECT created_at, id FROM anchor)
+            ORDER BY created_at DESC, id DESC LIMIT ?3
+        ), newer AS (
+            SELECT id, created_at FROM messages
+            WHERE thread_id = ?1 AND (created_at, id) > (SELECT created_at, id FROM anchor)
+            ORDER BY created_at, id LIMIT (?3 - 1)
+        ), bounds AS (
+            SELECT count(*) AS availableOlder,
+                   min(count(*), max((?3 - 1) / 2, ?3 - 1 - (SELECT count(*) FROM newer))) AS takeOlder
+            FROM older
+        ), page AS (
+            SELECT id FROM anchor
+            UNION ALL
+            SELECT id FROM (
+                SELECT id FROM older ORDER BY created_at DESC, id DESC LIMIT (SELECT takeOlder FROM bounds)
+            )
+            UNION ALL
+            SELECT id FROM (
+                SELECT id FROM newer ORDER BY created_at, id LIMIT (?3 - 1 - (SELECT takeOlder FROM bounds))
+            )
+        )
+        SELECT m.id, m.thread_id, m.role, m.kind, m.content, m.created_at, m.model, m.active_leaf_id, m.metadata_json,
+               bounds.availableOlder > bounds.takeOlder
+        FROM page JOIN messages m ON m.id = page.id CROSS JOIN bounds
+        ORDER BY m.created_at, m.id;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (messageId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 3, Int32(pageSize))
+
+        var hasMore = false
+        let messages = try readMessageRows(stmt) {
+            hasMore = sqlite3_column_int(stmt, 9) != 0
+        }
+        return (messages, hasMore)
+    }
+
     private func loadMessagePage(
         forThread threadId: String,
         limit: Int,
@@ -987,11 +1046,12 @@ public actor DatabaseService {
     /// Every row of a prepared `messages` SELECT whose columns are, in order,
     /// id, thread_id, role, kind, content, created_at, model, active_leaf_id
     /// and metadata_json.
-    private func readMessageRows(_ stmt: OpaquePointer?) throws -> [MessageRecord] {
+    private func readMessageRows(_ stmt: OpaquePointer?, readExtraColumns: () -> Void = {}) throws -> [MessageRecord] {
         var results: [MessageRecord] = []
         var step = sqlite3_step(stmt)
         while step == SQLITE_ROW {
             results.append(messageRecord(from: stmt))
+            readExtraColumns()
             step = sqlite3_step(stmt)
         }
         guard step == SQLITE_DONE else {
@@ -1033,7 +1093,21 @@ public actor DatabaseService {
 
     /// Full-text search across transcripts using SQLite3 FTS5 with BM25 ranking and highlighted snippets.
     public func search(query: String, inThread threadId: String? = nil, limit: Int = 50) throws -> [DatabaseSearchResult] {
-        try performSearch(query: query, inThread: threadId, limit: limit).results
+        try searchMeasuringLatency(query: query, inThread: threadId, limit: limit).results
+    }
+
+    func searchTranscript(
+        query: String,
+        inThread threadId: String,
+        limit: Int,
+        snippetStart: String,
+        snippetEnd: String
+    ) throws -> [(record: MessageRecord, snippet: String)] {
+        guard !threadId.isEmpty, limit > 0 else { return [] }
+        return try performSearch(
+            query: query, inThread: threadId, limit: min(limit, 100),
+            snippetStart: snippetStart, snippetEnd: snippetEnd
+        ).matches
     }
 
     /// Runs the same FTS5 search as `search(query:inThread:limit:)` and reports
@@ -1048,17 +1122,28 @@ public actor DatabaseService {
         inThread threadId: String? = nil,
         limit: Int = 50
     ) throws -> (results: [DatabaseSearchResult], durationMs: Double) {
-        try performSearch(query: query, inThread: threadId, limit: limit)
+        let search = try performSearch(query: query, inThread: threadId, limit: limit, snippetStart: "<b>", snippetEnd: "</b>")
+        let results = search.matches.map { record, snippet in
+            DatabaseSearchResult(
+                id: record.id, threadId: record.threadId, snippet: snippet,
+                content: record.content, createdAt: record.createdAt
+            )
+        }
+        return (results, search.durationMs)
     }
 
     private func performSearch(
         query: String,
         inThread threadId: String?,
-        limit: Int
-    ) throws -> (results: [DatabaseSearchResult], durationMs: Double) {
+        limit: Int,
+        snippetStart: String,
+        snippetEnd: String
+    ) throws -> (matches: [(record: MessageRecord, snippet: String)], durationMs: Double) {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanQuery.isEmpty else { return ([], 0) }
+        guard !cleanQuery.isEmpty,
+              !cleanQuery.utf8.contains(0),
+              threadId?.utf8.contains(0) != true else { return ([], 0) }
 
         // Sanitize query tokens for FTS5 syntax
         let formattedQuery = cleanQuery
@@ -1067,31 +1152,18 @@ public actor DatabaseService {
             .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }
             .joined(separator: " ")
 
-        let sql = threadId == nil
-            ? """
-            SELECT m.id, m.thread_id, fts.snip, m.content, m.created_at
-            FROM (
-                SELECT rowid, snippet(messages_fts, 0, '<b>', '</b>', '…', 32) AS snip, rank
-                FROM messages_fts
-                WHERE messages_fts MATCH ?1
-                ORDER BY rank
-                LIMIT ?2
-            ) fts
-            JOIN messages m ON m.rowid = fts.rowid
-            ORDER BY fts.rank;
-            """
-            : """
-            SELECT m.id, m.thread_id, fts.snip, m.content, m.created_at
-            FROM (
-                SELECT rowid, snippet(messages_fts, 0, '<b>', '</b>', '…', 32) AS snip, rank
-                FROM messages_fts
-                WHERE messages_fts MATCH ?1 AND thread_id = ?3
-                ORDER BY rank
-                LIMIT ?2
-            ) fts
-            JOIN messages m ON m.rowid = fts.rowid
-            ORDER BY fts.rank;
-            """
+        let sql = """
+        SELECT m.id, m.thread_id, m.role, m.kind, m.content, m.created_at, m.model, m.active_leaf_id, m.metadata_json, fts.snip
+        FROM (
+            SELECT rowid, snippet(messages_fts, 0, ?3, ?4, '…', 32) AS snip, rank
+            FROM messages_fts
+            WHERE messages_fts MATCH ?1 \(threadId == nil ? "" : "AND thread_id = ?5")
+            ORDER BY rank
+            LIMIT ?2
+        ) fts
+        JOIN messages m ON m.rowid = fts.rowid \(threadId == nil ? "" : "AND m.thread_id = ?5")
+        ORDER BY fts.rank;
+        """
 
         let queryBegin = DispatchTime.now().uptimeNanoseconds
 
@@ -1102,31 +1174,21 @@ public actor DatabaseService {
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, (formattedQuery as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 2, Int32(limit))
-        if let threadId = threadId {
-            sqlite3_bind_text(stmt, 3, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 2, Int32(clamping: limit))
+        sqlite3_bind_text(stmt, 3, (snippetStart as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 4, (snippetEnd as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if let threadId {
+            sqlite3_bind_text(stmt, 5, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
         }
 
-        var results: [DatabaseSearchResult] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = String(cString: sqlite3_column_text(stmt, 0))
-            let threadId = String(cString: sqlite3_column_text(stmt, 1))
-            let snippet = String(cString: sqlite3_column_text(stmt, 2))
-            let content = String(cString: sqlite3_column_text(stmt, 3))
-            let createdAt = sqlite3_column_double(stmt, 4)
-
-            results.append(DatabaseSearchResult(
-                id: id,
-                threadId: threadId,
-                snippet: snippet,
-                content: content,
-                createdAt: createdAt
-            ))
+        var snippets: [String] = []
+        let records = try readMessageRows(stmt) {
+            snippets.append(String(cString: sqlite3_column_text(stmt, 9)))
         }
 
         let queryEnd = DispatchTime.now().uptimeNanoseconds
         let durationMs = Double(queryEnd - queryBegin) / 1_000_000.0
-        return (results, durationMs)
+        return (zip(records, snippets).map { (record: $0.0, snippet: $0.1) }, durationMs)
     }
 
     // MARK: - Routine Runs

@@ -165,6 +165,72 @@ struct NativeDesktopFleetSourceTests {
         }
     }
 
+    @Test("An exact native window keeps tied rows in order, clamps its size and rejects foreign anchors")
+    func aroundTranscript() async throws {
+        let database = try await makeStore()
+        let source = NativeDesktopFleetSource(database: database)
+        let ids = (0..<120).map { String(format: "m%03d", $0) }
+        for id in ids.reversed() {
+            try await database.insertMessage(record(id, role: "assistant", content: id, at: 10))
+        }
+        try await database.upsertThread(ThreadRecord(id: "foreign-thread", title: "Foreign"))
+        try await database.insertMessage(MessageRecord(
+            id: "foreign-anchor", threadId: "foreign-thread", role: "user", content: "hello", createdAt: 10
+        ))
+
+        let middle = try await source.transcript(threadId: "thread-a", around: ids[60], limit: 4)
+        #expect(middle.messages.map(\.id) == Array(ids[59...62]))
+        #expect(middle.messages.allSatisfy { $0.role == .bot && $0.at == 10_000 })
+        #expect(middle.hasMore == true)
+        let clamped = try await source.transcript(threadId: "thread-a", around: ids[60], limit: Int.max)
+        #expect(clamped.messages.map(\.id) == Array(ids[11...110]))
+
+        let first = try await source.transcript(threadId: "thread-a", around: ids[0], limit: 4)
+        #expect(first.messages.map(\.id) == Array(ids.prefix(4)))
+        #expect(first.hasMore == false)
+        let last = try await source.transcript(threadId: "thread-a", around: ids[119], limit: 4)
+        #expect(last.messages.map(\.id) == Array(ids.suffix(4)))
+        #expect(last.hasMore == true)
+
+        for anchor in ["missing", "foreign-anchor", ids[60] + "\0suffix"] {
+            let page = try await source.transcript(threadId: "thread-a", around: anchor, limit: 4)
+            #expect(page.messages.isEmpty)
+            #expect(page.hasMore == false)
+        }
+    }
+
+    @Test("Native search scopes matches to one thread and projects display text")
+    func scopedTranscriptSearch() async throws {
+        let database = try await makeStore()
+        let source = NativeDesktopFleetSource(database: database)
+        try await database.insertMessage(record("match", role: "assistant", content: "📌 catalog", at: 10))
+        try await database.insertMessage(MessageRecord(
+            id: "legacy", threadId: "thread-a", role: "bot", kind: "activity",
+            content: #"{"id":"legacy","at":11,"role":"bot","kind":"activity","tool":{"name":"read_file","detail":"Read fixture catalog","internal":"private-keyword"}}"#,
+            createdAt: 11
+        ))
+        try await database.upsertThread(ThreadRecord(id: "foreign-thread", title: "Foreign"))
+        try await database.insertMessage(MessageRecord(
+            id: "foreign-match", threadId: "foreign-thread", role: "user", content: "catalog", createdAt: 10
+        ))
+
+        let hits = try await source.search("catalog", inThread: "thread-a", limit: 10)
+        #expect(Set(hits.map(\.messageId)) == Set(["match", "legacy"]))
+        #expect(hits.allSatisfy { $0.threadId == "thread-a" && $0.role == .bot })
+        let text = try #require(hits.first { $0.messageId == "match" })
+        #expect(text.snippet == "📌 catalog")
+        #expect(text.matchStart == 3)
+        #expect(text.matchLength == 7)
+        #expect(text.kind == .text)
+        let legacy = try #require(hits.first { $0.messageId == "legacy" })
+        #expect(legacy.snippet == "Read fixture catalog")
+        #expect(legacy.kind == .activity)
+        let metadataOnly = try await source.search("private-keyword", inThread: "thread-a", limit: 10)
+        #expect(metadataOnly.isEmpty)
+        let invalidScope = try await source.search("catalog", inThread: "thread-a\0foreign", limit: 10)
+        #expect(invalidScope.isEmpty)
+    }
+
     @Test("A record that does not decode as a bot is named, not shown")
     func undecodableBotSkipped() async throws {
         let database = try await makeStore()

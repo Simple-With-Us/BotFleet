@@ -611,6 +611,55 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    enum ConversationFindError: Error {
+        case disconnected
+        case missingMessage
+    }
+
+    var canFindConversation: Bool {
+        guard status.isConnected, let target = composerTarget, Self.isTranscriptRouteID(target.threadId) else {
+            return false
+        }
+        return nativeChat != nil || transcriptHarness(for: target) != nil
+    }
+
+    func findMessages(_ query: String, in target: ComposerTarget) async throws -> [SearchHit] {
+        try Task.checkCancellation()
+        guard canFindConversation, composerTarget == target else { throw ConversationFindError.disconnected }
+        let hits: [SearchHit]
+        if let nativeChat {
+            hits = try await nativeChat.search(query, inThread: target.threadId)
+        } else if let client = transcriptHarness(for: target) {
+            hits = try await client.search(query, inThread: target.threadId)
+        } else {
+            throw ConversationFindError.disconnected
+        }
+        try Task.checkCancellation()
+        guard status.isConnected, composerTarget == target else { throw CancellationError() }
+        return hits.filter { $0.threadId.utf8.elementsEqual(target.threadId.utf8) }
+    }
+
+    func findMessageContext(_ hit: SearchHit, in target: ComposerTarget) async throws -> [Message] {
+        try Task.checkCancellation()
+        guard canFindConversation, composerTarget == target, hit.threadId.utf8.elementsEqual(target.threadId.utf8) else {
+            throw ConversationFindError.disconnected
+        }
+        let page: ThreadPage
+        if let nativeChat {
+            page = try await nativeChat.transcript(threadId: target.threadId, around: hit.messageId, limit: 25)
+        } else if let client = transcriptHarness(for: target) {
+            page = try await client.messages(threadId: target.threadId, around: hit.messageId, limit: 25)
+        } else {
+            throw ConversationFindError.disconnected
+        }
+        try Task.checkCancellation()
+        guard status.isConnected, composerTarget == target else { throw CancellationError() }
+        guard page.messages.contains(where: { $0.id.utf8.elementsEqual(hit.messageId.utf8) }) else {
+            throw ConversationFindError.missingMessage
+        }
+        return page.messages
+    }
+
     struct TranscriptCardTarget: Equatable {
         let composer: ComposerTarget
         let messageId: String

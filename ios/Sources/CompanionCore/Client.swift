@@ -790,11 +790,12 @@ public struct CompanionClient: Sendable {
         return try await send(try makeRequest("GET", "/api/threads/\(threadId)/messages", query: query), as: ThreadPage.self)
     }
 
-    public func search(_ query: String, limit: Int = 40) async throws -> [SearchHit] {
-        let items = [
+    public func search(_ query: String, inThread threadId: String? = nil, limit: Int = 40) async throws -> [SearchHit] {
+        var items = [
             URLQueryItem(name: "q", value: query),
             URLQueryItem(name: "limit", value: String(limit)),
         ]
+        if let threadId { items.append(URLQueryItem(name: "threadId", value: threadId)) }
         return try await send(try makeRequest("GET", "/api/search", query: items), as: SearchResponse.self).hits
     }
 
