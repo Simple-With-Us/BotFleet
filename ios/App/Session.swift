@@ -1258,6 +1258,11 @@ final class Session: ObservableObject {
 
     // MARK: - Which address to dial
 
+    /// The host selected for this session, with the saved pairing name during restore.
+    var selectedHostName: String? {
+        client?.connection.name ?? connection?.name
+    }
+
     /// The client for one route of the walk: the pairing that owns the route
     /// and the token that belongs to that pairing and to nothing else. Nil
     /// when that token is not in hand.

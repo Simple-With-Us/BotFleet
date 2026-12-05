@@ -505,12 +505,11 @@ struct ChatListView: View {
     }
 
     private var headerSubtitle: String {
-        let name = session.connection?.name ?? "Not paired"
+        let name = session.selectedHostName ?? "Not paired"
         switch session.status {
         case .live: return "\(name) · connected"
         case .connecting: return "\(name) · connecting…"
-        case .offline: return "\(name) · offline"
-        case .macOffline: return "\(name) · Mac offline"
+        case .offline, .macOffline: return "\(name) · offline"
         case .unauthorized: return "\(name) · unpaired"
         case .unpaired: return "Not paired"
         }
