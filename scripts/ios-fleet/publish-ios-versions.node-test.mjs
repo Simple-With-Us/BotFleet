@@ -32,9 +32,9 @@ const FLEET = {
   },
 };
 
-function run(args, env = {}) {
+function run(args, env = {}, script = SCRIPT) {
   // Both fixture paths are children of a file, so the installed helpers cannot run.
-  return spawnSync("bash", [SCRIPT, ...args], {
+  return spawnSync("bash", [script, ...args], {
     encoding: "utf8",
     env: {
       ...process.env,
@@ -886,17 +886,15 @@ test("the local cache is written only after the publish, never before a failed o
   const args = ["--bundle-id", "com.socratictrade.ios", "--version", "1.0.69"];
   const thin = { schemaVersion: 1, apps: { "com.socratictrade.ios": { marketingVersion: "1.0.68" } } };
   const bad = stubDir({ branch: { doc: thin } });
-  const failed = spawnSync("bash", [script, ...args], {
-    encoding: "utf8",
-    env: { ...process.env, FLEET_ICON_AUDIT: "off", PATH: `${bad}:${process.env.PATH}`, FAKE_GH_DIR: bad, GH_TOKEN: "ghp_notarealtoken", GITHUB_TOKEN: "" },
-  });
+  const failed = run(args, {
+    PATH: `${bad}:${process.env.PATH}`, FAKE_GH_DIR: bad, GH_TOKEN: "ghp_notarealtoken",
+  }, script);
   assert.notEqual(failed.status, 0);
   assert.ok(!existsSync(cache), "a failed publish must not write the local cache");
   const good = stubDir();
-  const done = spawnSync("bash", [script, ...args], {
-    encoding: "utf8",
-    env: { ...process.env, FLEET_ICON_AUDIT: "off", PATH: `${good}:${process.env.PATH}`, FAKE_GH_DIR: good, GH_TOKEN: "ghp_notarealtoken", GITHUB_TOKEN: "" },
-  });
+  const done = run(args, {
+    PATH: `${good}:${process.env.PATH}`, FAKE_GH_DIR: good, GH_TOKEN: "ghp_notarealtoken",
+  }, script);
   assert.equal(done.status, 0, done.stderr);
   assert.equal(JSON.parse(readFileSync(cache, "utf8")).apps["com.socratictrade.ios"].marketingVersion, "1.0.69");
   for (const d of [copy, bad, good]) rmSync(d, { recursive: true, force: true });
