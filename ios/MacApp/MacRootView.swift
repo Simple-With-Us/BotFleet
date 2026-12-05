@@ -85,7 +85,7 @@ public struct MacRootView: View {
             ToolbarItem(placement: .automatic) {
                 MacStatusPillView(
                     kind: session.status.statusPillKind,
-                    detailText: session.status.displayText
+                    detailText: statusPillDetail
                 )
             }
             ToolbarItem(placement: .primaryAction) {
@@ -95,6 +95,14 @@ public struct MacRootView: View {
             }
         }
     }
+
+    private var statusPillDetail: String? {
+        guard session.status.isConnected else { return session.status.displayText }
+        let servers = session.servers
+        guard let id = servers.connectedRecordID,
+              let host = servers.hosts.first(where: { $0.id == id }) else { return nil }
+        return "Chats From \(host.name)"
+    }
 }
 
 struct MacStatusPillView: View {
@@ -103,9 +111,6 @@ struct MacStatusPillView: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(pillColor)
-                .frame(width: 8, height: 8)
             Image(systemName: kind.symbolName)
                 .font(.caption2)
                 .foregroundColor(pillColor)
@@ -118,9 +123,15 @@ struct MacStatusPillView: View {
         .padding(.vertical, 3)
         .background(pillColor.opacity(0.12))
         .clipShape(Capsule())
-        .help(detailText ?? kind.label)
+        .help(helpText)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(kind.accessibilityLabel(detailText: detailText))
+    }
+
+    private var helpText: String {
+        let label = detailText ?? kind.label
+        guard kind == .connected else { return label }
+        return "\(label).\u{00A0} To manage bot execution, go to Settings › Servers › \(PlacementModeAvailability.sectionTitle)."
     }
 
     private var pillColor: Color {

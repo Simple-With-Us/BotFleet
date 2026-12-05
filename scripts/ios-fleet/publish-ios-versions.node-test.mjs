@@ -32,8 +32,20 @@ const FLEET = {
   },
 };
 
-function run(args, env = {}) {
-  return spawnSync("bash", [SCRIPT, ...args], { encoding: "utf8", env: { ...process.env, FLEET_ICON_AUDIT: "off", ...env } });
+function run(args, env = {}, script = SCRIPT) {
+  // Both fixture paths are children of a file, so the installed helpers cannot run.
+  return spawnSync("bash", [script, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      FLEET_ICON_AUDIT: "off",
+      FLEET_INFISICAL_READER: join(SCRIPT, "fixture-reader"),
+      FLEET_SHEET_SYNC: join(SCRIPT, "fixture-sheet-sync"),
+      GH_TOKEN: "",
+      GITHUB_TOKEN: "",
+      ...env,
+    },
+  });
 }
 
 function fixture(name, doc) {
@@ -280,6 +292,7 @@ if "/contents/" in path:
             S["raced"] = True
             br["doc"]["apps"]["raced.app"] = {"marketingVersion": "9.9.9"}
             br["ahead"] += 1
+            br["sha"] += "-raced"
             save(); sys.exit(1)
         if opt("-f") is None: sys.exit(1)
         fields = {}
@@ -291,37 +304,75 @@ if "/contents/" in path:
         if fields.get("sha") != blob(br["doc"]): save(); sys.exit(1)
         br["doc"] = json.loads(base64.b64decode(fields["content"]))
         br["ahead"] += 1
+        br["sha"] += "-published"
         save(); sys.exit(0)
-    if ref == "main": tsv(S["main"]["doc"])
+    if ref in ("main", S["main"]["sha"]): tsv(S["main"]["doc"])
     elif ref == "mbsha": tsv(br["mbDoc"])
-    elif br and ref == S["branchName"]: tsv(br["doc"])
+    elif br and ref in (S["branchName"], br["sha"]): tsv(br["doc"])
     else: sys.exit(1)
 elif "/git/ref/heads/" in path:
     name = path.split("/git/ref/heads/")[-1]
-    if name == "main": print("m1")
-    elif br and name == S["branchName"]: print("b1")
+    if name == "main":
+        if S.get("liveAdvance") and S["main"]["sha"] == "m1":
+            S["main"] = {"doc": S["liveAdvance"], "sha": "m2"}
+            save()
+        print(S["main"]["sha"])
+    elif br and name == S["branchName"]: print(br["sha"])
     else: sys.exit(1)
 elif "/compare/" in path:
-    if "merge_base_commit" in line: print("mbsha")
+    if "[.ahead_by, .behind_by, .merge_base_commit.sha]" in line:
+        if path.split("/compare/")[-1] != S["main"]["sha"] + "..." + br["sha"]: sys.exit(1)
+        print(str(br["ahead"]) + "\\t" + str(br["behind"]) + "\\tmbsha")
+    elif "merge_base_commit" in line: print("mbsha")
     else: print(str(br["ahead"]) + "\\t" + str(br["behind"]))
 elif "/git/refs/heads/" in path and method == "PATCH":
-    force = "force=true" in line
-    if force:
-        br["doc"] = S["main"]["doc"]; br["ahead"] = 0; br["behind"] = 0
+    destination = next((arg[4:] for arg in args if arg.startswith("sha=")), None)
+    if br is None or not destination or destination not in (S["main"]["sha"], S.get("mergeSha")):
+        sys.exit("invalid ref destination")
+    if S.get("refRace") and not S.get("refRaced"):
+        S["refRaced"] = True
+        br["doc"]["apps"]["raced.app"] = {"marketingVersion": "9.9.9"}
+        br["ahead"] += 1
+        br["sha"] += "-raced"
+        save()
+    if destination == S["main"]["sha"]:
+        if br["ahead"] and "force=true" not in line: sys.exit(1)
+        br["doc"] = S["main"]["doc"]
+        br["sha"] = destination
+        br["ahead"] = 0
     else:
-        if S.get("refRace"): sys.exit(1)
-        br["doc"] = S["treeDoc"]; br["behind"] = 0
+        if S.get("mergeParents") != [br["sha"], S["main"]["sha"]]: sys.exit(1)
+        br["doc"] = S["treeDoc"]
+        br["sha"] = destination
         S["merged"] = True
+    br["behind"] = 0
     save()
 elif "/git/refs" in path and method == "POST":
-    S["branch"] = {"doc": S["main"]["doc"], "ahead": 0, "behind": 0, "mbDoc": S["main"]["doc"]}; save()
+    S["branch"] = {"doc": S["main"]["doc"], "ahead": 0, "behind": 0, "mbDoc": S["main"]["doc"], "sha": S["main"]["sha"]}; save()
 elif "/git/commits/" in path: print("tree1")
 elif path.endswith("/git/trees"):
     body = json.loads(sys.stdin.read()); S["treeDoc"] = json.loads(body["tree"][0]["content"]); save(); print("tree2")
-elif path.endswith("/git/commits"):
-    sys.stdin.read(); print("commit2")
+elif path.endswith("/git/commits") and method == "POST":
+    commit_error = "invalid commit payload: expected a message, created tree, and exactly two non-empty parent SHAs"
+    try:
+        payload = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        sys.exit(commit_error)
+    if not isinstance(payload, dict) or set(payload) != {"message", "tree", "parents"}:
+        sys.exit(commit_error)
+    message, tree, parents = payload["message"], payload["tree"], payload["parents"]
+    if (not isinstance(message, str) or not message.strip()
+            or tree != "tree2" or "treeDoc" not in S
+            or not isinstance(parents, list) or len(parents) != 2
+            or not all(isinstance(parent, str) and parent.strip() for parent in parents)):
+        sys.exit(commit_error)
+    S["mergeParents"] = parents
+    S["mergeSha"] = "commit2"
+    save()
+    print(S["mergeSha"])
 elif "/pulls?head=" in path:
-    if S.get("prOpen"): print(1)
+    if S.get("prListFail"): sys.exit(1)
+    print(json.dumps([{"number": 1}] if S.get("prOpen") else []))
 elif path.endswith("/pulls") and method == "POST":
     S["prOpen"] = True; save(); print("https://github.com/Simple-With-Us/AI-Fleet-Coordinator/pull/1")
 sys.exit(0)
@@ -331,12 +382,14 @@ function stubDir(opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), "afc-ios-stub-"));
   const main = opts.live || FLEET;
   const state = {
-    main: { doc: main },
+    main: { doc: main, sha: "m1" },
     branchName: "ios-versions-publish/fleet",
     branch: opts.branch
-      ? { ahead: 1, behind: 0, mbDoc: main, ...opts.branch }
+      ? { ahead: 1, behind: 0, mbDoc: main, sha: "b1", ...opts.branch }
       : null,
-    prOpen: Boolean(opts.branch),
+    prOpen: opts.prOpen ?? Boolean(opts.branch),
+    prListFail: Boolean(opts.prListFail),
+    liveAdvance: opts.liveAdvance,
     mergeFail: Boolean(opts.mergeFail),
     race: Boolean(opts.race),
     refRace: Boolean(opts.refRace),
@@ -350,12 +403,73 @@ function stubDir(opts = {}) {
 const stateOf = (stub) => JSON.parse(readFileSync(join(stub, "state.json"), "utf8"));
 const callsOf = (stub) => readFileSync(join(stub, "calls.log"), "utf8");
 
+test("fake GitHub rejects malformed commit payloads and unknown ref destinations without saving", (t) => {
+  const stub = stubDir({ branch: { doc: FLEET }, refRace: true });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+  const repo = "repos/Simple-With-Us/AI-Fleet-Coordinator";
+  const api = (method, path, args, input) => spawnSync(
+    join(stub, "gh"),
+    ["api", "--method", method, repo + path, ...args],
+    { encoding: "utf8", input, env: { PATH: process.env.PATH, FAKE_GH_DIR: stub } },
+  );
+  const commit = { message: "Merge fixture manifests", tree: "tree2", parents: ["b1", "m1"] };
+  const makeCommit = (payload) => api("POST", "/git/commits", ["--input", "-"], payload);
+  const updateRef = (args) => api("PATCH", "/git/refs/heads/ios-versions-publish/fleet", args);
+
+  const createdTree = api("POST", "/git/trees", ["--input", "-"],
+    JSON.stringify({ tree: [{ content: JSON.stringify(FLEET) }] }));
+  assert.equal(createdTree.status, 0, createdTree.stderr);
+  const beforeCommit = stateOf(stub);
+  for (const invalid of [null, [], { ...commit, message: "" }, { ...commit, tree: "unknown" },
+    { ...commit, parents: ["b1"] }, { ...commit, parents: ["b1", ""] },
+    { ...commit, parents: ["b1", 42] }]) {
+    const result = makeCommit(JSON.stringify(invalid));
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /invalid commit payload/);
+    assert.deepEqual(stateOf(stub), beforeCommit);
+  }
+  const uncreated = updateRef(["-f", "sha=commit2"]);
+  assert.notEqual(uncreated.status, 0);
+  assert.match(uncreated.stderr, /invalid ref destination/);
+  assert.deepEqual(stateOf(stub), beforeCommit);
+
+  const createdCommit = makeCommit(JSON.stringify(commit));
+  assert.equal(createdCommit.status, 0, createdCommit.stderr);
+  assert.equal(createdCommit.stdout.trim(), "commit2");
+  const beforeRef = stateOf(stub);
+  for (const args of [[], ["-f", "sha="], ["-f", "sha=unknown"]]) {
+    const result = updateRef(args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /invalid ref destination/);
+    assert.deepEqual(stateOf(stub), beforeRef);
+  }
+});
+
 function publish(stub, extra = [], env = {}) {
   return run(
     ["--bundle-id", "com.socratictrade.ios", "--version", "1.0.69", "--skip-local-write", ...extra],
     { PATH: `${stub}:${process.env.PATH}`, FAKE_GH_DIR: stub, GH_TOKEN: "ghp_notarealtoken", GITHUB_TOKEN: "", ...env },
   );
 }
+
+test("a failed pull request lookup leaves the branch available for a later publish", (t) => {
+  const stub = stubDir({ prListFail: true });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const unavailable = publish(stub);
+  assert.notEqual(unavailable.status, 0);
+  assert.match(unavailable.stderr, /could not list open pull requests/);
+  assert.doesNotMatch(callsOf(stub), /method POST .*\/pulls |gh pr merge/);
+  const pending = stateOf(stub);
+  assert.equal(pending.prOpen, false);
+  assert.equal(pending.branch.doc.apps["com.socratictrade.ios"].marketingVersion, "1.0.69");
+
+  writeFileSync(join(stub, "state.json"), JSON.stringify({ ...pending, prListFail: false }));
+  const recovered = publish(stub);
+  assert.equal(recovered.status, 0, recovered.stderr || recovered.stdout);
+  assert.equal(stateOf(stub).prOpen, true);
+  assert.equal(callsOf(stub).match(/method POST .*\/pulls /g)?.length, 1);
+});
 
 test("a failed auto-merge arm exits nonzero after the pull request exists", () => {
   const stub = stubDir({ mergeFail: true });
@@ -422,6 +536,170 @@ test("when the default branch moved, the branch is merged up without a force and
   rmSync(stub, { recursive: true, force: true });
 });
 
+test("a writer racing an ancestor fast-forward keeps its pending update", (t) => {
+  const live = structuredClone(FLEET);
+  live.apps["trade.congress.ios"].marketingVersion = "1.0.81";
+  const stub = stubDir({
+    live,
+    branch: { doc: FLEET, mbDoc: FLEET, ahead: 0, behind: 1 },
+    refRace: true,
+  });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const res = publish(stub);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const st = stateOf(stub);
+  assert.equal(st.refRaced, true);
+  assert.equal(st.merged, true);
+  assert.deepEqual(st.mergeParents, ["b1-raced", "m1"]);
+  assert.deepEqual(st.branch.doc.apps["raced.app"], { marketingVersion: "9.9.9" });
+  assert.deepEqual(st.branch.doc.apps["trade.congress.ios"], live.apps["trade.congress.ios"]);
+  assert.doesNotMatch(callsOf(stub), /force=true/);
+});
+
+test("a branch that is only behind fast-forwards to the pinned base", (t) => {
+  const live = structuredClone(FLEET);
+  live.apps["trade.congress.ios"].marketingVersion = "1.0.81";
+  const stub = stubDir({ live, branch: { doc: FLEET, ahead: 0, behind: 1 } });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const res = publish(stub);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const st = stateOf(stub);
+  assert.deepEqual(st.branch.doc.apps["trade.congress.ios"], live.apps["trade.congress.ios"]);
+  assert.match(callsOf(stub), /--method PATCH .*\/git\/refs\/heads\/ios-versions-publish\/fleet -f sha=m1 -F force=false/);
+  assert.doesNotMatch(callsOf(stub), /force=true/);
+});
+
+function dealDexBuild(build) {
+  const doc = structuredClone(FLEET);
+  doc.apps["net.dealdex"].build = build;
+  return doc;
+}
+
+for (const [liveBuild, branchBuild] of [["10", "9"], ["9", "10"]]) {
+  test(`live build ${liveBuild} and pending build ${branchBuild} preserve the higher compatible row`, (t) => {
+    const live = dealDexBuild(liveBuild);
+    live.apps["trade.congress.ios"].marketingVersion = "1.0.81";
+    const pending = dealDexBuild(branchBuild);
+    pending.apps["pending.app"] = { marketingVersion: "1.0.1" };
+    const stub = stubDir({ live, branch: { doc: pending, mbDoc: dealDexBuild("8"), behind: 1 } });
+    t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+    const res = publish(stub);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const { branch, mergeParents } = stateOf(stub);
+    assert.deepEqual(branch.doc.apps["net.dealdex"], dealDexBuild("10").apps["net.dealdex"]);
+    assert.deepEqual(branch.doc.apps["pending.app"], pending.apps["pending.app"]);
+    assert.deepEqual(branch.doc.apps["trade.congress.ios"], live.apps["trade.congress.ios"]);
+    assert.equal(branch.doc.apps["com.socratictrade.ios"].marketingVersion, "1.0.69");
+    assert.deepEqual(mergeParents, ["b1", "m1"]);
+    assert.match(callsOf(stub), /\/compare\/m1\.\.\.b1/);
+    assert.match(callsOf(stub), /\/contents\/site\/ios-versions\.json\?ref=b1/);
+    assert.doesNotMatch(callsOf(stub), /\/contents\/site\/ios-versions\.json\?ref=ios-versions-publish\/fleet/);
+  });
+}
+
+test("a stale same-train publish leaves the newer main entry and metadata alone", (t) => {
+  const stub = stubDir({ live: dealDexBuild("12") });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10", "--display-name", "Old Name"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stderr, /skipping older net\.dealdex build 10 \(recorded build 12\)/);
+  assert.equal(stateOf(stub).branch, null);
+  assert.doesNotMatch(callsOf(stub), /--method (PATCH|POST|PUT)/);
+});
+
+test("a main advance after initial seeding prevents a stale write", (t) => {
+  const stub = stubDir({ live: dealDexBuild("9"), liveAdvance: dealDexBuild("12") });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stderr, /skipping older net\.dealdex build 10 \(recorded build 12\)/);
+  assert.match(callsOf(stub), /\/contents\/site\/ios-versions\.json\?ref=m2/);
+  assert.equal(stateOf(stub).branch, null);
+  assert.doesNotMatch(callsOf(stub), /--method (PATCH|POST|PUT)/);
+});
+
+for (const [description, behind] of [["divergent", 1], ["already based", 0]]) {
+  test("an already recorded stale build reconciles the " + description + " branch and keeps unrelated pending updates", (t) => {
+    const live = dealDexBuild("12");
+    const pending = dealDexBuild("9");
+    pending.apps["pending.app"] = { marketingVersion: "1.0.1" };
+    const stub = stubDir({ live, branch: { doc: pending, mbDoc: dealDexBuild("8"), behind } });
+    t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+    const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10"]);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const state = stateOf(stub);
+    assert.deepEqual(state.main.doc, live);
+    assert.deepEqual(state.branch.doc.apps["net.dealdex"], live.apps["net.dealdex"]);
+    assert.deepEqual(state.branch.doc.apps["pending.app"], pending.apps["pending.app"]);
+    assert.equal(state.prOpen, true);
+    const calls = callsOf(stub);
+    assert.doesNotMatch(calls, /force=true|--method (?:POST|PATCH) [^\n]*\/pulls(?:\/1)?(?: |$)/m);
+    if (behind) {
+      assert.deepEqual(state.mergeParents, ["b1", "m1"]);
+      assert.match(calls, /--method PATCH [^\n]*\/git\/refs\/heads\/ios-versions-publish\/fleet [^\n]*force=false/);
+      assert.doesNotMatch(calls, /--method PUT/);
+    } else {
+      assert.match(calls, /--method PUT [^\n]*\/contents\/site\/ios-versions\.json/);
+    }
+  });
+}
+
+test("an already recorded stale build creates no pull request after reconciliation clears the pending change", (t) => {
+  const live = dealDexBuild("12");
+  const stub = stubDir({ live, branch: { doc: dealDexBuild("9"), mbDoc: dealDexBuild("8"), behind: 1 }, prOpen: false });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const state = stateOf(stub);
+  assert.deepEqual(state.branch.doc, live);
+  assert.equal(state.prOpen, false);
+  assert.doesNotMatch(callsOf(stub), /--method (?:POST|PATCH) [^\n]*\/pulls(?:\/1)?(?: |$)/m);
+});
+
+test("a stale request refuses incompatible pending metadata and preserves a higher pending build", async (t) => {
+  for (const [build, conflict] of [["9", true], ["13", false]]) {
+    await t.test("pending build " + build, (subtest) => {
+      const pending = dealDexBuild(build);
+      if (conflict) pending.apps["net.dealdex"].displayName = "Pending Name";
+      const stub = stubDir({ live: dealDexBuild("12"), branch: { doc: pending } });
+      subtest.after(() => rmSync(stub, { recursive: true, force: true }));
+
+      const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10"]);
+      if (conflict) {
+        assert.notEqual(res.status, 0);
+        assert.match(res.stderr, /pending .* metadata differs from main/i);
+      } else {
+        assert.equal(res.status, 0, res.stderr || res.stdout);
+      }
+      assert.deepEqual(stateOf(stub).branch.doc, pending);
+      assert.doesNotMatch(callsOf(stub), /--method (?:PUT|POST|PATCH)/);
+    });
+  }
+});
+
+test("a stale input leaves the newer pending build available for a pull request", (t) => {
+  const live = dealDexBuild("9");
+  const pending = dealDexBuild("12");
+  pending.apps["pending.app"] = { marketingVersion: "1.0.1" };
+  const stub = stubDir({ live, branch: { doc: pending }, prOpen: false });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stderr, /skipping older net\.dealdex build 10 \(recorded build 12\)/);
+  const st = stateOf(stub);
+  assert.deepEqual(st.branch.doc, pending);
+  assert.equal(st.prOpen, true);
+  assert.doesNotMatch(callsOf(stub), /--method PUT/);
+});
+
 test("an app both the branch and the default branch changed differently is refused, nothing written", () => {
   const live = JSON.parse(JSON.stringify(FLEET));
   live.apps["net.dealdex"].marketingVersion = "1.0.9";
@@ -434,6 +712,32 @@ test("an app both the branch and the default branch changed differently is refus
   assert.doesNotMatch(callsOf(stub), /--method PUT/);
   assert.doesNotMatch(callsOf(stub), /force=true/);
   rmSync(stub, { recursive: true, force: true });
+});
+
+test("overlapping metadata changes, ambiguous builds, and removals require reconciliation", async (t) => {
+  const cases = {
+    "changed metadata": (live) => { live.apps["net.dealdex"].displayName = "Different Name"; },
+    "legacy build": (live) => { live.apps["net.dealdex"].build = "2.9"; },
+    "equal build with different formatting": (live) => { live.apps["net.dealdex"].build = "009"; },
+    "default branch removal": (live) => { delete live.apps["net.dealdex"]; },
+    "pending branch removal": (_, pending) => { delete pending.apps["net.dealdex"]; },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    await t.test(name, (subtest) => {
+      const live = dealDexBuild("10");
+      const pending = dealDexBuild("9");
+      change(live, pending);
+      const stub = stubDir({ live, branch: { doc: pending, mbDoc: dealDexBuild("8"), behind: 1 } });
+      subtest.after(() => rmSync(stub, { recursive: true, force: true }));
+
+      const res = publish(stub);
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /changed net\.dealdex differently/);
+      assert.equal((res.stderr.match(/Reconcile by hand/g) || []).length, 1);
+      assert.doesNotMatch(callsOf(stub), /--method (PATCH|POST|PUT)/);
+      assert.deepEqual(stateOf(stub).branch.doc, pending);
+    });
+  }
 });
 
 test("a document that drops an app the default branch has is refused before any write", () => {
@@ -582,17 +886,15 @@ test("the local cache is written only after the publish, never before a failed o
   const args = ["--bundle-id", "com.socratictrade.ios", "--version", "1.0.69"];
   const thin = { schemaVersion: 1, apps: { "com.socratictrade.ios": { marketingVersion: "1.0.68" } } };
   const bad = stubDir({ branch: { doc: thin } });
-  const failed = spawnSync("bash", [script, ...args], {
-    encoding: "utf8",
-    env: { ...process.env, FLEET_ICON_AUDIT: "off", PATH: `${bad}:${process.env.PATH}`, FAKE_GH_DIR: bad, GH_TOKEN: "ghp_notarealtoken", GITHUB_TOKEN: "" },
-  });
+  const failed = run(args, {
+    PATH: `${bad}:${process.env.PATH}`, FAKE_GH_DIR: bad, GH_TOKEN: "ghp_notarealtoken",
+  }, script);
   assert.notEqual(failed.status, 0);
   assert.ok(!existsSync(cache), "a failed publish must not write the local cache");
   const good = stubDir();
-  const done = spawnSync("bash", [script, ...args], {
-    encoding: "utf8",
-    env: { ...process.env, FLEET_ICON_AUDIT: "off", PATH: `${good}:${process.env.PATH}`, FAKE_GH_DIR: good, GH_TOKEN: "ghp_notarealtoken", GITHUB_TOKEN: "" },
-  });
+  const done = run(args, {
+    PATH: `${good}:${process.env.PATH}`, FAKE_GH_DIR: good, GH_TOKEN: "ghp_notarealtoken",
+  }, script);
   assert.equal(done.status, 0, done.stderr);
   assert.equal(JSON.parse(readFileSync(cache, "utf8")).apps["com.socratictrade.ios"].marketingVersion, "1.0.69");
   for (const d of [copy, bad, good]) rmSync(d, { recursive: true, force: true });
