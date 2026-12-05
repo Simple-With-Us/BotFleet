@@ -111,6 +111,7 @@ private actor NativeQuietTurnState {
     private var runningTools: Set<String> = []
     private var toolOverflow = false
     private var awaitingPermission = false
+    private var awaitingQuestion = false
     private var finished = false
     private var stopped: NativeEngineQuietOutcome?
 
@@ -125,6 +126,8 @@ private actor NativeQuietTurnState {
             lastProgressAt = at; awaitingPermission = false
         case .toolResult(let id, _, _): runningTools.remove(id); lastProgressAt = at; awaitingPermission = false
         case .permissionRequest: awaitingPermission = true
+        case .questionPresented: awaitingQuestion = true
+        case .questionResolved: awaitingQuestion = false; lastProgressAt = at
         case .textDelta, .reasoningDelta: lastProgressAt = at; awaitingPermission = false
         default: break
         }
@@ -137,7 +140,7 @@ private actor NativeQuietTurnState {
         if let at = activity.lastLogAt, at.isFinite, at <= now { lastLogAt = max(lastLogAt ?? at, at) }
         let quietSince = max(lastEventAt, lastLogAt ?? lastEventAt)
         let quietFor = max(0, now - quietSince)
-        let toolRunning = !runningTools.isEmpty || toolOverflow || awaitingPermission
+        let toolRunning = !runningTools.isEmpty || toolOverflow || awaitingPermission || awaitingQuestion
         if !toolRunning, let limit = activity.providerLimit, limit.observedAt <= now,
            limit.observedAt >= (lastProgressAt ?? -.infinity),
            now - max(quietSince, limit.observedAt) >= policy.limitQuietSeconds {
@@ -150,7 +153,7 @@ private actor NativeQuietTurnState {
                 noSignsSince = noSignsSince ?? now
                 if now - noSignsSince! >= policy.noSignsSeconds { stopped = .stalled }
             } else { noSignsSince = nil }
-            if quietFor >= policy.hardQuietSeconds { stopped = .stalled }
+            if !awaitingQuestion, quietFor >= policy.hardQuietSeconds { stopped = .stalled }
         }
         return stopped
     }
