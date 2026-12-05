@@ -16,7 +16,6 @@ test("every managed action caller supplies a scoped token and no machine identit
   const expectedCallers = new Map([
     ["ios-ship.yml:plan-build", 1],
     ["ios-ship.yml:ship", 1],
-    ["native-mac-release.yml:prepare", 1],
     ["native-mac-release.yml:mac-native", 4],
     ["sentry-ci-report.yml:report", 1],
     ["sentry-deploy.yml:record-production-deploy", 1],
