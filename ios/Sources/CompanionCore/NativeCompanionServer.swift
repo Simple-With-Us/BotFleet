@@ -2153,11 +2153,59 @@ public actor NativeCompanionServer {
         case stopBot(String)
         case stopRoom(String)
 
-        var supportedFields: Set<String> {
-            switch self {
-            case .sendBot, .sendRoom: ["text", "threadId", "idempotencyKey"]
-            case .stopBot, .stopRoom: ["threadId"]
+        var detachedThreadID: String? {
+            if case .sendBot(_, let task) = self { return task }
+            return nil
+        }
+    }
+
+    private enum NativeChatBodyFailure: Error {
+        case unsupportedFields
+        case invalidThreadID
+    }
+
+    private struct NativeChatBodyKey: CodingKey {
+        let stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { return nil }
+
+        static let threadID = Self(stringValue: "threadId")
+        static let text = Self(stringValue: "text")
+        static let requestID = Self(stringValue: "idempotencyKey")
+
+        static func decodeFields(_ decoder: Decoder, allowing keys: Self...) throws -> KeyedDecodingContainer<Self> {
+            let fields = try decoder.container(keyedBy: Self.self)
+            guard Set(fields.allKeys.map(\.stringValue)).isSubset(of: keys.map(\.stringValue)) else {
+                throw NativeChatBodyFailure.unsupportedFields
             }
+            return fields
+        }
+    }
+
+    private struct NativeChatSendBody: Decodable {
+        let threadID: String?
+        let text: String?
+        let requestID: String?
+
+        init(from decoder: Decoder) throws {
+            let fields = try NativeChatBodyKey.decodeFields(decoder, allowing: .threadID, .text, .requestID)
+            threadID = try? fields.decode(String.self, forKey: .threadID)
+            if threadID == nil, fields.contains(.threadID) { throw NativeChatBodyFailure.invalidThreadID }
+            text = try? fields.decode(String.self, forKey: .text)
+            requestID = try? fields.decode(String.self, forKey: .requestID)
+        }
+    }
+
+    private struct NativeChatStopBody: Decodable {
+        let threadID: String
+
+        init(from decoder: Decoder) throws {
+            let fields = try NativeChatBodyKey.decodeFields(decoder, allowing: .threadID)
+            guard let threadID = try? fields.decode(String.self, forKey: .threadID) else {
+                throw NativeChatBodyFailure.invalidThreadID
+            }
+            self.threadID = threadID
         }
     }
 
@@ -2207,25 +2255,41 @@ public actor NativeCompanionServer {
         _ route: NativeChatRoute, request: CompanionHTTPRequest, deviceID: String
     ) async -> CompanionHTTPResponse {
         guard let nativeChat else { return .error(404, "no_route") }
-        guard let data = request.body,
-              let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        guard let data = request.body else { return .error(400, "A JSON object is required.") }
+        let threadID: String
+        let sendBody: NativeChatSendBody?
+        do {
+            let decoder = JSONDecoder()
+            switch route {
+            case .sendBot, .sendRoom:
+                let body = try decoder.decode(NativeChatSendBody.self, from: data)
+                guard let selectedThreadID = body.threadID ?? route.detachedThreadID else {
+                    throw NativeChatBodyFailure.invalidThreadID
+                }
+                threadID = selectedThreadID
+                sendBody = body
+            case .stopBot, .stopRoom:
+                threadID = try decoder.decode(NativeChatStopBody.self, from: data).threadID
+                sendBody = nil
+            }
+        } catch NativeChatBodyFailure.unsupportedFields {
+            return .error(400, "Native chat does not support those message options.")
+        } catch NativeChatBodyFailure.invalidThreadID {
+            return .error(400, "A valid conversation ID is required.")
+        } catch {
             return .error(400, "A JSON object is required.")
         }
-        guard Set(body.keys).isSubset(of: route.supportedFields) else {
-            return .error(400, "Native chat does not support those message options.")
-        }
-        let threadID = body["threadId"] as? String
-        if body["threadId"] != nil, threadID.map(Self.isValidIdentifier) != true {
+        guard Self.isValidIdentifier(threadID) else {
             return .error(400, "A valid conversation ID is required.")
         }
 
         // Capture the turn before resolving ownership through SQLite. If it
         // finishes during those awaits, this request cannot stop its replacement.
         let stopGeneration: ChatStopGeneration?
-        switch (route, threadID) {
-        case (.stopBot(let id), let threadID?):
+        switch route {
+        case .stopBot(let id):
             stopGeneration = await chatStopGeneration(nativeChat: nativeChat, destination: .bot(id: id, threadId: threadID))
-        case (.stopRoom(let id), let threadID?):
+        case .stopRoom(let id):
             stopGeneration = await chatStopGeneration(nativeChat: nativeChat, destination: .room(id: id, threadId: threadID))
         default:
             stopGeneration = nil
@@ -2240,13 +2304,13 @@ public actor NativeCompanionServer {
             }
             switch route {
             case .sendBot, .sendRoom:
-                guard let text = body["text"] as? String,
+                guard let text = sendBody?.text,
                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       text.utf8.count <= CompanionFieldLimits.messageContent,
                       !text.utf8.contains(0) else {
                     return .error(400, "A valid message is required.")
                 }
-                guard let requestID = body["idempotencyKey"] as? String,
+                guard let requestID = sendBody?.requestID,
                       NativeCompanionChat.isValidRequestID(requestID) else {
                     return .error(400, "A valid idempotency key is required.")
                 }
@@ -2290,13 +2354,13 @@ public actor NativeCompanionServer {
     }
 
     private func nativeChatDestination(
-        _ route: NativeChatRoute, threadID: String?
+        _ route: NativeChatRoute, threadID: String
     ) async throws -> NativeCompanionChat.Destination {
         switch route {
         case .sendBot(let id, let task):
             let bot = try await nativeChatBot(id)
             if let task {
-                guard task != bot.threadId, threadID == nil || threadID == task else {
+                guard task != bot.threadId, threadID == task else {
                     throw ChatRouteFailure.threadMismatch
                 }
             } else if threadID != bot.threadId {
@@ -2305,7 +2369,6 @@ public actor NativeCompanionServer {
             return try await ownedBotChat(id: id, threadID: task ?? bot.threadId)
         case .stopBot(let id):
             let bot = try await nativeChatBot(id)
-            guard let threadID else { throw ChatRouteFailure.threadMismatch }
             return try await ownedBotChat(id: bot.id, threadID: threadID)
         case .sendRoom(let id), .stopRoom(let id):
             let room = try await nativeChatRoom(id)

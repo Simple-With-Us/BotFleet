@@ -574,6 +574,72 @@ struct NativeCompanionPairingContractTests {
         #expect(fleet.bots.first?.inflightThreadId == "phone-task")
     }
 
+    @Test("Native chat validates typed request bodies before looking up their destination")
+    func nativeChatValidatesTypedRequestBodies() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(ThreadRecord(id: "thread-a", title: "Fixture", botId: "bot-a"))
+        let chat = NativeCompanionChat(database: db) { _, _, _, _, _ in
+            Issue.record("An invalid request reached native chat admission.")
+            throw NativeCompanionChat.Failure.unavailable
+        }
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code, nativeChat: chat)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let pairing = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        func post(_ path: String, _ body: String?) async -> CompanionHTTPResponse {
+            await server.handleRequest(.init(
+                method: "POST", path: path, headers: ["Authorization": "Bearer \(pairing.token)"],
+                body: body.map { Data($0.utf8) }
+            ))
+        }
+
+        let requiredRoutes = [
+            "/api/bots/missing/messages", "/api/groups/missing/messages",
+            "/api/bots/missing/interrupt", "/api/groups/missing/interrupt",
+        ]
+        let invalidIDs = ["{}", #"{"threadId":null}"#, #"{"threadId":7}"#, #"{"threadId":""}"#, #"{"threadId":"bad id"}"#]
+        for path in requiredRoutes {
+            for body in invalidIDs {
+                let response = await post(path, body)
+                #expect(response.statusCode == 400)
+                #expect(try response.decodeJSON([String: String].self)["error"] == "A valid conversation ID is required.")
+            }
+        }
+
+        let send = "/api/bots/bot-a/messages"
+        for malformed in [nil, "", "{", "[]", "null"] as [String?] {
+            let response = await post(send, malformed)
+            #expect(response.statusCode == 400)
+            #expect(try response.decodeJSON([String: String].self)["error"] == "A JSON object is required.")
+        }
+        for (path, body) in [
+            (send, #"{"threadId":"thread-a","text":"Fixture","idempotencyKey":"fixture","recording":null}"#),
+            ("/api/bots/bot-a/interrupt", #"{"threadId":"thread-a","text":"Fixture"}"#),
+        ] {
+            let response = await post(path, body)
+            #expect(response.statusCode == 400)
+            #expect(try response.decodeJSON([String: String].self)["error"] == "Native chat does not support those message options.")
+        }
+        let badText = await post(send, #"{"threadId":"thread-a","text":true,"idempotencyKey":"fixture"}"#)
+        let badRequestID = await post(send, #"{"threadId":"thread-a","text":"Fixture","idempotencyKey":false}"#)
+        #expect(badText.statusCode == 400)
+        #expect(try badText.decodeJSON([String: String].self)["error"] == "A valid message is required.")
+        #expect(badRequestID.statusCode == 400)
+        #expect(try badRequestID.decodeJSON([String: String].self)["error"] == "A valid idempotency key is required.")
+
+        let mismatch = await post(send, #"{"threadId":"another-thread","text":"Fixture","idempotencyKey":"fixture"}"#)
+        #expect(mismatch.statusCode == 409)
+        #expect(try mismatch.decodeJSON([String: String].self)["error"] == "This conversation changed. Reload and try again.")
+        let detached = "/api/bots/bot-a/threads/thread-task/messages"
+        #expect(await post(detached, #"{"threadId":null,"text":"Fixture","idempotencyKey":"fixture"}"#).statusCode == 400)
+        #expect(await post(detached, #"{"threadId":"another-thread","text":"Fixture","idempotencyKey":"fixture"}"#).statusCode == 409)
+        #expect(await post(detached, #"{"text":"Fixture","idempotencyKey":"fixture"}"#).statusCode == 404)
+    }
+
     @Test("Paired phone sends and stops native conversations without losing the sequenced events")
     func pairedPhoneSendsAndStopsNativeChat() async throws {
         let db = try DatabaseService(path: ":memory:")
