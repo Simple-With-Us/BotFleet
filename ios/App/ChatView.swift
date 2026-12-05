@@ -1714,8 +1714,10 @@ struct ChatView: View {
                         )
                         .frame(minHeight: 44)
                         .onChange(of: draft) { _, value in
+                            let showsCommands = ComposerInputChrome.showsSlashCommandBar(draft: value)
+                            guard showCommandHUD != showsCommands else { return }
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
-                                showCommandHUD = ComposerInputChrome.showsSlashCommandBar(draft: value)
+                                showCommandHUD = showsCommands
                             }
                         }
                     }

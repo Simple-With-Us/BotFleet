@@ -32,6 +32,7 @@ struct ComposerMultilineField: UIViewRepresentable {
         // whole draft so overflow can actually scroll rather than truncate.
         view.textContainer.maximumNumberOfLines = 0
         view.delegate = context.coordinator
+        view.accessibilityIdentifier = "conversation-composer"
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         context.coordinator.textView = view
         context.coordinator.applyAccessory(to: view, enabled: usesKeyboardAccessory)
@@ -46,9 +47,10 @@ struct ComposerMultilineField: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.text = $text
+        context.coordinator.isFocused = $isFocused
         context.coordinator.onHideKeyboard = onHideKeyboard
-        let accessoryChanged = context.coordinator.accessoryEnabled != usesKeyboardAccessory
-        context.coordinator.applyAccessory(to: uiView, enabled: usesKeyboardAccessory)
+        let accessoryChanged = context.coordinator.applyAccessory(to: uiView, enabled: usesKeyboardAccessory)
         if uiView.text != text {
             let selectedRange = uiView.selectedRange
             let contentOffset = uiView.contentOffset
@@ -60,18 +62,17 @@ struct ComposerMultilineField: UIViewRepresentable {
             let location = min(selectedRange.location, length)
             let rangeLength = min(selectedRange.length, length - location)
             uiView.selectedRange = NSRange(location: location, length: rangeLength)
-            (uiView as? ComposerTextView)?.reconcileScrollState()
-            uiView.contentOffset = uiView.isScrollEnabled ? contentOffset : .zero
-            (uiView as? ComposerTextView)?.ensureSelectionVisible()
+            if uiView.isScrollEnabled, uiView.contentOffset != contentOffset {
+                uiView.setContentOffset(contentOffset, animated: false)
+            }
+            (uiView as? ComposerTextView)?.draftDidChange()
         }
-        // A typed edit already matches the binding. It must still reconcile
-        // growth and shrinkage, independently of programmatic text assignment.
-        (uiView as? ComposerTextView)?.reconcileScrollState()
-        uiView.isEditable = isEditable
-        uiView.isSelectable = isEditable
+        if uiView.isEditable != isEditable { uiView.isEditable = isEditable }
+        if uiView.isSelectable != isEditable { uiView.isSelectable = isEditable }
         // Announce the placeholder only while the draft is empty; once there is
         // typed content, a nil label lets VoiceOver read the text itself.
-        uiView.accessibilityLabel = text.isEmpty ? placeholder : nil
+        let accessibilityLabel = text.isEmpty ? placeholder : nil
+        if uiView.accessibilityLabel != accessibilityLabel { uiView.accessibilityLabel = accessibilityLabel }
         // Reconcile first-responder state unconditionally: when editing is
         // disabled (dictation hand-off), a lingering first responder would
         // leave a stale isFocused binding behind.
@@ -92,11 +93,32 @@ struct ComposerMultilineField: UIViewRepresentable {
 /// 8-line maximum so a long draft expands the composer instead of scrolling
 /// inside a one-line strip.
 private final class ComposerTextView: UITextView {
-    private var measuredText: String?
-    private var measuredWidth: CGFloat = 0
-    private var measuredFont: UIFont?
-    private var measuredInsets: UIEdgeInsets = .zero
-    private var measuredHeight: CGFloat = 44
+    private struct SizeRequest: Equatable {
+        let text: String
+        let width: CGFloat
+        let font: UIFont
+        let insets: UIEdgeInsets
+    }
+
+    private struct DraftSize {
+        let height: CGFloat
+        let overflows: Bool
+    }
+
+    private static let visibleLineLimit = 8
+
+    // SwiftUI asks for sizes at proposed widths during layout. The detached
+    // text view measures those proposals without changing the active keyboard
+    // field's viewport, selection, or input configuration.
+    private lazy var sizingView: UITextView = {
+        let view = UITextView()
+        view.isScrollEnabled = false
+        view.textContainer.lineFragmentPadding = 0
+        view.textContainer.maximumNumberOfLines = Self.visibleLineLimit + 1
+        return view
+    }()
+    private var recentSizes: [(request: SizeRequest, size: DraftSize)] = []
+    private var cachedHeightLimit: (font: UIFont, insets: UIEdgeInsets, height: CGFloat)?
 
     private var lastLayoutSize: CGSize = .zero
     private var lastLayoutSelection: NSRange?
@@ -104,59 +126,73 @@ private final class ComposerTextView: UITextView {
 
     override func layoutSubviews() {
         let oldSize = lastLayoutSize
-        let oldVisible = CGRect(origin: contentOffset, size: oldSize)
-        let oldCaret = selectedTextRange.map { caretRect(for: $0.start) }
+        let resized = oldSize != bounds.size
+        let caretWasVisible: Bool
+        if resized, isScrollEnabled, let selection = selectedTextRange {
+            caretWasVisible = CGRect(origin: contentOffset, size: oldSize).contains(caretRect(for: selection.start))
+        } else {
+            caretWasVisible = false
+        }
         let selectionChanged = lastLayoutSelection != selectedRange
         let textChanged = lastLayoutText != text
         super.layoutSubviews()
-        reconcileScrollState()
-        // Offset-only layouts include the person's deliberate scroll gesture.
-        // Follow edits/selection movement, or a resize that hid a caret that
-        // was visible before it, never an unchanged offscreen selection.
-        if selectionChanged || textChanged ||
-            (oldSize != bounds.size && oldCaret.map { oldVisible.contains($0) } == true) {
-            ensureSelectionVisible()
-        }
+
         lastLayoutSize = bounds.size
         lastLayoutSelection = selectedRange
         lastLayoutText = text
-    }
-
-    func reconcileScrollState(width proposedWidth: CGFloat? = nil) {
-        let width = proposedWidth ?? (bounds.width > 0 ? bounds.width : frame.width)
-        guard width > 0, let font else { return }
-        let currentText = text ?? ""
-        let maxLines = 8
-        guard measuredText != currentText || measuredWidth != width
-            || measuredFont != font || measuredInsets != textContainerInset else { return }
-        // Cache before toggling, since UIKit may request layout synchronously.
-        measuredText = currentText
-        measuredWidth = width
-        measuredFont = font
-        measuredInsets = textContainerInset
-        let insets = textContainerInset.top + textContainerInset.bottom
-        let minHeight = ceil(font.lineHeight + insets)
-        let maxHeight = ceil(font.lineHeight * CGFloat(maxLines) + insets)
-        // UITextView's scrolling fit can use the current viewport. Measure the
-        // full draft independently, then restore the final scroll mode/offset.
-        let savedOffset = contentOffset
-        let wasScrolling = isScrollEnabled
-        if wasScrolling { isScrollEnabled = false }
-        let contentHeight = ceil(sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
-        if wasScrolling { isScrollEnabled = true }
-        contentOffset = savedOffset
-        let previousHeight = measuredHeight
-        measuredHeight = min(max(contentHeight, minHeight), maxHeight)
-        let shouldScroll = contentHeight > maxHeight
-        if isScrollEnabled != shouldScroll {
-            let savedOffset = contentOffset
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let size = draftSize(at: bounds.width)
+        let shouldScroll = size.overflows || size.height > bounds.height + 1
+        let scrollModeChanged = isScrollEnabled != shouldScroll
+        if scrollModeChanged {
             isScrollEnabled = shouldScroll
-            contentOffset = shouldScroll ? savedOffset : .zero
+            if !shouldScroll, contentOffset != .zero { setContentOffset(.zero, animated: false) }
+        }
+        // Offset-only layouts include the person's deliberate scroll gesture.
+        // Follow edits/selection movement, or a resize that hid a caret that
+        // was visible before it, never an unchanged offscreen selection.
+        if scrollModeChanged || selectionChanged || textChanged || caretWasVisible {
             ensureSelectionVisible()
         }
-        if previousHeight != measuredHeight {
-            invalidateIntrinsicContentSize()
+    }
+
+    func draftDidChange() {
+        invalidateIntrinsicContentSize()
+        setNeedsLayout()
+    }
+
+    private func draftSize(at width: CGFloat) -> DraftSize {
+        guard width > 0, let font else { return DraftSize(height: 44, overflows: false) }
+        let request = SizeRequest(text: text ?? "", width: width, font: font, insets: textContainerInset)
+        if let cached = recentSizes.first(where: { $0.request == request }) { return cached.size }
+
+        let verticalInsets = request.insets.top + request.insets.bottom
+        let minimum = ceil(font.lineHeight + verticalInsets)
+        let maximum = maximumDraftHeight
+        let measuredText = request.text.last?.isNewline == true ? request.text + "\u{200B}" : request.text
+        if sizingView.text != measuredText { sizingView.text = measuredText }
+        let measured = ceil(sizingView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        let size = DraftSize(height: min(max(measured, minimum), maximum), overflows: measured > maximum)
+        if recentSizes.count == 2 { recentSizes.removeFirst() }
+        recentSizes.append((request, size))
+        return size
+    }
+
+    var maximumDraftHeight: CGFloat {
+        guard let font else { return 44 }
+        let insets = textContainerInset
+        if let cachedHeightLimit, cachedHeightLimit.font == font, cachedHeightLimit.insets == insets {
+            return cachedHeightLimit.height
         }
+        // TextKit rounds the height of each line independently. Measure the
+        // eight-line cap with the same font and insets used for drafts.
+        sizingView.font = font
+        sizingView.textContainerInset = insets
+        sizingView.text = String(repeating: "M\n", count: Self.visibleLineLimit - 1) + "M"
+        let proposal = CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        let limit = ceil(sizingView.sizeThatFits(proposal).height)
+        cachedHeightLimit = (font, insets, limit)
+        return limit
     }
 
     func ensureSelectionVisible() {
@@ -181,17 +217,16 @@ private final class ComposerTextView: UITextView {
         }
         let maxY = max(0, contentSize.height - bounds.height)
         let maxX = max(0, contentSize.width - bounds.width)
-        setContentOffset(CGPoint(x: min(max(0, desired.x), maxX), y: min(max(0, desired.y), maxY)), animated: false)
+        desired = CGPoint(x: min(max(0, desired.x), maxX), y: min(max(0, desired.y), maxY))
+        if desired != contentOffset { setContentOffset(desired, animated: false) }
     }
 
     func fittedHeight(width: CGFloat) -> CGFloat {
-        reconcileScrollState(width: width)
-        return measuredHeight
+        draftSize(at: width).height
     }
 
     override var intrinsicContentSize: CGSize {
-        reconcileScrollState()
-        return CGSize(width: UIView.noIntrinsicMetric, height: measuredHeight)
+        CGSize(width: UIView.noIntrinsicMetric, height: fittedHeight(width: bounds.width))
     }
 }
 
@@ -201,7 +236,6 @@ final class Coordinator: NSObject, UITextViewDelegate {
     var onHideKeyboard: () -> Void
     weak var textView: UITextView?
     private var accessoryView: ComposerKeyboardAccessoryView?
-    private(set) var accessoryEnabled = false
 
     init(text: Binding<String>, isFocused: Binding<Bool>, onHideKeyboard: @escaping () -> Void) {
         self.text = text
@@ -209,31 +243,30 @@ final class Coordinator: NSObject, UITextViewDelegate {
         self.onHideKeyboard = onHideKeyboard
     }
 
-    func applyAccessory(to textView: UITextView, enabled: Bool) {
-        if enabled {
-            if accessoryView == nil {
-                let bar = ComposerKeyboardAccessoryView()
-                bar.onHide = { [weak self] in
-                    guard let self else { return }
-                    self.isFocused.wrappedValue = false
-                    self.textView?.resignFirstResponder()
-                    self.onHideKeyboard()
-                }
-                accessoryView = bar
+    @discardableResult
+    func applyAccessory(to textView: UITextView, enabled: Bool) -> Bool {
+        if enabled, accessoryView == nil {
+            let bar = ComposerKeyboardAccessoryView()
+            bar.onHide = { [weak self] in
+                guard let self else { return }
+                self.isFocused.wrappedValue = false
+                self.textView?.resignFirstResponder()
+                self.onHideKeyboard()
             }
-            textView.inputAccessoryView = accessoryView
-        } else {
-            textView.inputAccessoryView = nil
+            accessoryView = bar
         }
-        accessoryEnabled = enabled
+        let desired = enabled ? accessoryView : nil
+        guard textView.inputAccessoryView !== desired else { return false }
+        textView.inputAccessoryView = desired
+        return true
     }
 
     func textViewDidChange(_ textView: UITextView) {
-        (textView as? ComposerTextView)?.reconcileScrollState()
         let value = textView.text ?? ""
         if text.wrappedValue != value {
             text.wrappedValue = value
         }
+        (textView as? ComposerTextView)?.draftDidChange()
     }
 
     func textViewDidBeginEditing(_ textView: UITextView) {
@@ -323,6 +356,7 @@ struct ComposerScrollRegressionPreview: View {
     @MainActor
     private func exerciseComposer() async {
         var checks: [String: Bool] = [:]
+        var detailChecks: [String: Bool] = [:]
         var captures: [(String, UIImage)] = []
         func settle() async {
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -349,6 +383,12 @@ struct ComposerScrollRegressionPreview: View {
             captures.append((title, image))
         }
         checks["initial short draft does not scroll"] = !field.isScrollEnabled
+        field.insertText("a")
+        field.delegate?.textViewDidChange?(field)
+        detailChecks["first typed character reaches the draft"] = field.text == "a" && draft == "a"
+        field.deleteBackward()
+        field.delegate?.textViewDidChange?(field)
+        detailChecks["deleting the first character clears the draft"] = field.text.isEmpty && draft.isEmpty
         // UIKit input plus the real coordinator path, before SwiftUI's binding
         // update. This reproduces the equality-guard bug rather than assigning
         // only the SwiftUI draft programmatically.
@@ -356,7 +396,7 @@ struct ComposerScrollRegressionPreview: View {
         field.delegate?.textViewDidChange?(field)
         await settle()
         checks["typed growth enables scrolling"] = field.isScrollEnabled
-        let cap = ceil((field.font?.lineHeight ?? 0) * 8 + field.textContainerInset.top + field.textContainerInset.bottom)
+        let cap = field.maximumDraftHeight
         checks["typed growth viewport is capped at eight lines"] = field.bounds.height <= cap + 1 && field.bounds.height >= cap - 1
         checks["typed input reached the binding"] = draft == field.text
         capture("Typed growth: fourteen lines, scrolling enabled")
@@ -374,6 +414,10 @@ struct ComposerScrollRegressionPreview: View {
         fieldWidth = 320
         await settle()
         checks["wider width disables overflow scrolling"] = !field.isScrollEnabled
+        let wideOffset = field.contentOffset
+        _ = field.fittedHeight(width: 80)
+        detailChecks["proposed width cannot change the live scroll mode"] = !field.isScrollEnabled
+        detailChecks["proposed width cannot move the live viewport"] = field.contentOffset == wideOffset
         capture("Resize: same draft at wider width, scrolling disabled")
         draft = (1...20).map { "Programmatic synthetic line \($0)" }.joined(separator: "\n")
         await settle()
@@ -417,18 +461,32 @@ struct ComposerScrollRegressionPreview: View {
         } else {
             checks["horizontal drift recovers visible cursor"] = false
         }
-        writeResult(checks, captures: captures)
-        summary = checks.values.allSatisfy { $0 } ? "PASS: composer regression" : "FAIL: composer regression"
+        fieldHeight = nil
+        draft = (1...8).map { "Boundary line \($0)" }.joined(separator: "\n")
+        await settle()
+        detailChecks["eight lines fit without scrolling"] = !field.isScrollEnabled
+        draft += "\n"
+        await settle()
+        detailChecks["empty ninth line enables scrolling"] = field.isScrollEnabled
+        draft = (1...5).map { "Constrained line \($0)" }.joined(separator: "\n")
+        fieldHeight = 70
+        await settle()
+        detailChecks["constrained viewport scrolls even below eight lines"] = field.isScrollEnabled
+        let passed = writeResult(checks, detailChecks: detailChecks, captures: captures)
+        summary = passed ? "PASS: composer regression" : "FAIL: composer regression"
     }
 
-    private func writeResult(_ checks: [String: Bool], captures: [(String, UIImage)]) {
-        guard let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+    @discardableResult
+    private func writeResult(
+        _ checks: [String: Bool], detailChecks: [String: Bool] = [:], captures: [(String, UIImage)]
+    ) -> Bool {
+        guard let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return false }
+        let passed = !checks.isEmpty && checks.values.allSatisfy { $0 } && detailChecks.values.allSatisfy { $0 }
         let width: CGFloat = 360
         let height = captures.reduce(CGFloat(70)) { $0 + 36 + $1.1.size.height * 336 / max($1.1.size.width, 1) }
         let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: height)).image { context in
             UIColor.systemBackground.setFill()
             context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            let passed = checks.values.allSatisfy { $0 }
             let title = passed ? "PASS: real composer regression" : "FAIL: real composer regression"
             (title as NSString).draw(at: CGPoint(x: 12, y: 12), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 16), .foregroundColor: passed ? UIColor.systemGreen : UIColor.systemRed])
             var y: CGFloat = 60
@@ -442,10 +500,15 @@ struct ComposerScrollRegressionPreview: View {
         }
         do {
             try image.pngData()?.write(to: directory.appendingPathComponent("composer-regression.png"), options: .atomic)
-            let report = try JSONSerialization.data(withJSONObject: ["checks": checks, "passed": !checks.isEmpty && checks.values.allSatisfy { $0 }], options: [.sortedKeys])
+            let report = try JSONSerialization.data(withJSONObject: [
+                "checks": checks,
+                "detailChecks": detailChecks,
+                "passed": passed,
+            ], options: [.sortedKeys])
             try report.write(to: directory.appendingPathComponent("composer-regression.json"), options: .atomic)
+            return passed
         } catch {
-            summary = "FAIL: regression capture unavailable"
+            return false
         }
     }
 }
