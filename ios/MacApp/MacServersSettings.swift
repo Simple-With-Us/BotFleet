@@ -43,7 +43,13 @@ struct MacServersSettings: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Label(host.name, systemImage: host.isLocal ? "desktopcomputer" : "server.rack")
                                 .font(.headline)
-                            Text(host.origin.url.absoluteString).font(.caption).foregroundStyle(.secondary)
+                            Text(host.origin.url.absoluteString)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .accessibilityLabel("Desktop address for \(host.name)")
+                                .accessibilityValue(host.origin.url.absoluteString)
+                                .help("Use this address to open chats from the Mac app.\u{00A0} Get phone pairing addresses in Phone settings.")
                             Text(coordinator.statuses[host.id] ?? (host.isLocal ? "Used by this app" : "Not tested in this session"))
                                 .font(.callout).textSelection(.enabled)
                             HStack {
