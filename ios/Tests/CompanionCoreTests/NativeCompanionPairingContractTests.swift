@@ -261,6 +261,109 @@ struct NativeCompanionPairingContractTests {
         #expect(identity.ready == true)
     }
 
+    @Test("A paired phone searches exact native bot and room messages using the existing client")
+    func pairedPhoneSearchesNativeTranscripts() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        func storeBot(id: String, threadID: String) async throws {
+            let raw = """
+            {"id":"\(id)","threadId":"\(threadID)","name":"Ava","title":"Assistant","description":"",
+             "notifications":false,"color":"#3366ff","unread":false,
+             "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
+            """
+            try await db.upsertBot(StoredBotRecord(id: id, name: "Ava", threadId: threadID, createdAt: 1, rawJSON: raw))
+        }
+        try await storeBot(id: "bot-a", threadID: "thread-bot")
+        try await storeBot(id: "bot-b", threadID: "thread-ambiguous")
+        try await storeBot(id: "bot-c", threadID: "thread-ambiguous")
+        let room = Room(
+            id: "room-a", threadId: "thread-room", name: "Engineering", memberIds: ["bot-a"],
+            defaultResponder: .init(kind: "mentions"), bulletin: "", unread: false, createdAt: 1
+        )
+        try await db.insertNativeRoom(room)
+        var legacy = room
+        legacy.id = "legacy-room"
+        legacy.threadId = "thread-legacy"
+        legacy.name = "Legacy"
+        try await db.upsertRoom(.init(
+            id: legacy.id, name: legacy.name, threadId: legacy.threadId, createdAt: 1,
+            rawJSON: String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self)
+        ))
+        for (id, owner) in [
+            ("thread-bot", "bot-a"), ("thread-detached", "bot-a"), ("thread-ambiguous", "bot-b"),
+            ("thread-orphan", nil), ("thread-legacy", nil)
+        ] {
+            try await db.upsertThread(ThreadRecord(id: id, title: id, botId: owner))
+        }
+        for (id, threadID) in [
+            ("anchor-bot", "thread-bot"), ("anchor-room", room.threadId),
+            ("anchor-legacy", legacy.threadId), ("anchor-detached", "thread-detached"),
+            ("anchor-orphan", "thread-orphan"), ("anchor-ambiguous", "thread-ambiguous")
+        ] {
+            try await db.insertMessage(MessageRecord(
+                id: id, threadId: threadID, role: "assistant", content: "📌 zirconium",
+                createdAt: 12, metadataJSON: ##"{"from":{"botId":"bot-a","name":"Ava","color":"#3366ff"}}"##
+            ))
+        }
+        try await db.insertMessage(MessageRecord(
+            id: "hidden-metadata", threadId: "thread-bot", role: "assistant",
+            content: #"{"id":"hidden-metadata","at":11,"role":"bot","kind":"text","text":"Visible only","debug":"zirconium"}"#,
+            createdAt: 11
+        ))
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+
+        let denied = await #expect(throws: APIError.self) {
+            _ = try await harness.client(token: nil).search("zirconium")
+        }
+        #expect(denied?.statusCode == 401)
+        let pairing = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let client = harness.client(token: pairing.token)
+        let hits = try await client.search("zirconium")
+        #expect(Set(hits.map(\.messageId)) == ["anchor-bot", "anchor-room", "anchor-legacy"])
+
+        let bot = try #require(hits.first { $0.messageId == "anchor-bot" })
+        #expect(bot.threadId == "thread-bot" && bot.botId == "bot-a" && bot.groupId == nil)
+        #expect(bot.name == "Ava" && bot.task == nil && bot.onActivePath)
+        #expect(bot.role == .bot && bot.kind == .text && bot.at == 12_000)
+        #expect(bot.snippet == "📌 zirconium" && bot.matchStart == 3 && bot.matchLength == 9)
+        let roomHit = try #require(hits.first { $0.messageId == "anchor-room" })
+        #expect(roomHit.threadId == room.threadId && roomHit.groupId == room.id && roomHit.botId == nil)
+        #expect(roomHit.name == "Engineering" && roomHit.from == "Ava" && roomHit.task == nil)
+
+        let raw = try await db.search(query: "zirconium")
+        let wire = await server.handleRequest(CompanionHTTPRequest(
+            method: "GET", path: "/api/search?q=zirconium",
+            headers: ["Authorization": "Bearer \(pairing.token)"]
+        ))
+        let decoded = try wire.decodeJSON(CompanionSearchResponse.self)
+        #expect(decoded.results == raw.map(CompanionSearchItem.init(from:)))
+        #expect(decoded.hits == hits)
+        #expect(hits.map(\.messageId) == raw.map(\.id).filter(Set(hits.map(\.messageId)).contains))
+        // All top-ranked rows in the first fallback window are unopenable.
+        // The phone's limit counts eligible hits, while legacy callers still
+        // receive the original ranked page.
+        for index in 0..<34 {
+            try await db.insertMessage(MessageRecord(
+                id: "unopenable-\(index)", threadId: "thread-orphan", role: "user",
+                content: "titanite titanite titanite", createdAt: 10
+            ))
+        }
+        try await db.insertMessage(MessageRecord(
+            id: "room-later", threadId: room.threadId, role: "user",
+            content: "The range marker is titanite and will appear after other matches.", createdAt: 12
+        ))
+        let rawLimited = try await db.search(query: "titanite", limit: 1)
+        #expect(rawLimited.first?.threadId == "thread-orphan")
+        let limited = try await client.search("titanite", limit: 1)
+        #expect(limited.map(\.messageId) == ["room-later"])
+        let missing = try await client.search("no-such-fixture-word")
+        #expect(missing.isEmpty)
+    }
+
     @Test("The manual code pairs the real client, and the envelope decodes as PairResponse")
     func manualCodePairsThroughTheRealClient() async throws {
         let db = try DatabaseService(path: ":memory:")
@@ -551,7 +654,7 @@ struct NativeCompanionPairingContractTests {
         }
         #expect(unauthenticated?.isUnauthorized == true)
         let unpaired = await #expect(throws: APIError.self) {
-            _ = try await harness.client(token: "bf_tok_not_paired").connectionMetadata()
+            _ = try await harness.client(token: UUID().uuidString).connectionMetadata()
         }
         #expect(unpaired?.isUnauthorized == true)
 
