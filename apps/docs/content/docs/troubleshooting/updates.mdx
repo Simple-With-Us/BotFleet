@@ -1,25 +1,21 @@
 ---
-title: Desktop updates
-description: Recover from a stuck download or restart and understand supported update paths.
+title: Desktop Updates
+description: Check for a signed Mac update, recover from a stalled install, or update a separate host.
 icon: RefreshCw
 ---
 
-Automatic updates are designed for macOS and Windows; Ubuntu packages are updated by installing a newly downloaded package.  Today the [current release](https://github.com/Simple-With-Us/BotFleet/releases/latest) carries macOS installers but not the `latest-mac.yml` feed the updater reads, so **Check for updates** cannot find anything yet.  Until a release ships with its feed files, install newer builds by downloading them.
+The native Mac app uses Sparkle to check for signed releases.  Choose **BotFleet › Check For Updates…** in the Mac menu bar and follow the installer when a newer build is available.
 
-On a Mac that runs the harness from its own checkout there is a second path that does not need a published release at all: the app and the paired phone can ask the harness whether `~/apps/botfleet-server` is behind `origin/main`, and start the transactional updater from the Updates card.  See [Updating a self-hosted Mac](/docs/self-hosting/updating-this-mac).
+## If an Update Stalls
 
-## The download keeps spinning
+Quit and reopen BotFleet, then check again.  If the update still stalls, quit the app and replace it in Applications using the `BotFleetMac-<version>.dmg` from the newest published native Mac release.  BotFleet stores your conversations and settings outside the app bundle. [BotFleet Releases](https://github.com/Simple-With-Us/BotFleet/releases)
 
-Leave the app open long enough for one complete attempt, then quit and reopen it.  A failed differential update should fall back to the full package.  If the same release remains stuck, download the current installer from the [official releases repository](https://github.com/Simple-With-Us/BotFleet/releases/latest) and install it over the existing copy.
+## Check the Installed Version
 
-## Restart to update does nothing
+Choose **BotFleet › About BotFleet** to see the installed version.  A source change reaches the desktop app when a release publishes it.
 
-Quit BotFleet completely and launch it again. If the version did not change, install the latest release manually. Your conversations and settings live outside the application bundle and are not removed by replacing the app.
+## Update the Host or iPhone
 
-## Verify the installed version
-
-Open **App settings** and check the displayed version. A commit merged to `main` is not in the desktop app until a release workflow publishes a new version.
-
-<Callout type="warn" title="Use official artifacts">
-  Do not install update files forwarded through chat or uploaded to an unrelated repository.  Use the [BotFleet Releases page](https://github.com/Simple-With-Us/BotFleet/releases) and its checksums.
-</Callout>
+- Use the deployment updater for the headless Linux service. [Linux deployment guide](https://github.com/Simple-With-Us/BotFleet/blob/main/deploy/linux-server/README.md)
+- Use the checkout updater for a separately managed Mac harness. [Updating a Self-Hosted Mac](/docs/self-hosting/updating-this-mac)
+- Update the iPhone companion through [TestFlight](https://testflight.apple.com/join/ER6sPNMh).
