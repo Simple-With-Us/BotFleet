@@ -519,6 +519,18 @@ public actor TurnDispatcherActor {
         activeTurns.count + cancellations.count
     }
 
+    /// Turns owned outside the paired-chat broker, including driver teardown.
+    func nonCompanionTurns() -> [String: String] {
+        var owners: [String: String] = [:]
+        for turn in activeTurns.values where turn.userMessageId == nil {
+            owners[turn.threadId] = turn.botId
+        }
+        for turn in cancellations.values where turn.userMessageId == nil {
+            owners[turn.threadId] = turn.botId
+        }
+        return owners
+    }
+
     public func cancelTurn(threadId: String) async {
         guard let generation = activeTurns[threadId]?.generation ?? cancellationByThread[threadId] else { return }
         await cancelTurn(threadId: threadId, generation: generation)
@@ -1112,6 +1124,10 @@ public actor EngineCoordinatorActor {
     /// How many turns are in flight right now.  Read-only composition glue
     /// for the Mac app's graceful-stop drain counters.
     public func activeTurnCount() async -> Int { await dispatcher.activeTurnCount() }
+
+    func nonCompanionTurns() async -> [String: String] {
+        await dispatcher.nonCompanionTurns()
+    }
 
     public func cancelTurn(threadId: String) async {
         await dispatcher.cancelTurn(threadId: threadId)

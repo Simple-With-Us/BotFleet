@@ -484,6 +484,31 @@ struct NativeCompanionPairingContractTests {
         #expect(await server.listeningPort == nil)
     }
 
+    @Test("Paired fleet hydration preserves stored activity and reports native window turns")
+    func pairedFleetShowsWindowTurns() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        let snapshot = try await NativeDesktopFleetSource(database: db).snapshot(messageLimit: 0)
+        var storedBusy = try #require(snapshot.fleet.bots.first)
+        storedBusy.id = "bot-stored-busy"
+        storedBusy.busy = true
+        storedBusy.inflightThreadId = "thread-stored-busy"
+        var fleet = Fleet(bots: snapshot.fleet.bots + [storedBusy], groups: [])
+
+        NativeCompanionServer.projectNativeChatActivity([], otherTurns: ["desktop-task": "bot-a"], into: &fleet)
+
+        #expect(fleet.bots.first?.busy == true)
+        #expect(fleet.bots.first?.inflightThreadId == "desktop-task")
+        #expect(fleet.bots.last?.busy == true)
+        #expect(fleet.bots.last?.inflightThreadId == "thread-stored-busy")
+
+        NativeCompanionServer.projectNativeChatActivity(
+            [.bot(id: "bot-a", threadId: "phone-task")],
+            otherTurns: ["desktop-task": "bot-a"], into: &fleet
+        )
+        #expect(fleet.bots.first?.inflightThreadId == "phone-task")
+    }
+
     @Test("Paired phone sends and stops native conversations without losing the sequenced events")
     func pairedPhoneSendsAndStopsNativeChat() async throws {
         let db = try DatabaseService(path: ":memory:")
@@ -630,6 +655,26 @@ struct NativeCompanionPairingContractTests {
             )
             #expect(task.threadId == "thread-task")
             try await client.interrupt(botId: "bot-a", threadId: "thread-task")
+            var configuredRoom = try JSONDecoder().decode(Room.self, from: Data(room.utf8))
+            for policy in ["mentions", "everyone"] {
+                configuredRoom.defaultResponder = GroupResponder(kind: policy)
+                try await db.upsertRoom(StoredRoomRecord(
+                    id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1,
+                    rawJSON: String(decoding: try JSONEncoder().encode(configuredRoom), as: UTF8.self)
+                ))
+                let unsupported = await #expect(throws: APIError.self) {
+                    try await client.send(
+                        text: "Room prompt", toRoom: "room-a", threadId: "thread-room", idempotencyKey: policy
+                    )
+                }
+                #expect(unsupported?.statusCode == 409)
+            }
+            #expect(await turn.starts.count == 2)
+            configuredRoom.defaultResponder = GroupResponder(kind: "member", botId: "former-member")
+            try await db.upsertRoom(StoredRoomRecord(
+                id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1,
+                rawJSON: String(decoding: try JSONEncoder().encode(configuredRoom), as: UTF8.self)
+            ))
             try await client.send(
                 text: "Room prompt", toRoom: "room-a", threadId: "thread-room", idempotencyKey: "room"
             )

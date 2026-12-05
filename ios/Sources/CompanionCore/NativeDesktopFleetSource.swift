@@ -78,20 +78,7 @@ public struct NativeDesktopFleetSource: Sendable {
                 bot.messages = page.messages
                 bot.hasMore = page.hasMore
 
-                // SQLite's unlimited window keeps a bot's older conversations visible.
-                let ownedThreads = try await database.loadThreads(forBot: bot.id, limit: -1)
-                let persistedTasks = Dictionary(
-                    (bot.tasks ?? []).map { ($0.threadId, $0) },
-                    uniquingKeysWith: { first, _ in first }
-                )
-                let tasks = ownedThreads.compactMap { thread -> BotTask? in
-                    let existing = persistedTasks[thread.id]
-                    guard thread.id != bot.threadId || existing != nil else { return nil }
-                    return Self.task(from: thread, metadata: existing)
-                }
-                if bot.tasks != nil || !tasks.isEmpty {
-                    bot.tasks = tasks
-                }
+                bot = try await withOwnedTasks(bot)
             } catch {
                 skipped.append(NativeDesktopFleetSkip(
                     botId: record.id, reason: "the stored transcript cannot be read"
@@ -112,6 +99,36 @@ public struct NativeDesktopFleetSource: Sendable {
             rooms.append(room)
         }
         return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms), skipped: skipped)
+    }
+
+    /// One roster row for an event update, without querying any transcript.
+    func botSummary(id: String) async throws -> Bot? {
+        guard let record = try await database.loadBot(id: id),
+              var bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+              bot.id == record.id else { return nil }
+        if let main = try await database.loadThread(id: bot.threadId), main.botId != bot.id { return nil }
+        bot.messages = nil
+        bot.hasMore = nil
+        return try await withOwnedTasks(bot)
+    }
+
+    private func withOwnedTasks(_ stored: Bot) async throws -> Bot {
+        var bot = stored
+        // SQLite's unlimited window keeps a bot's older conversations visible.
+        let ownedThreads = try await database.loadThreads(forBot: bot.id, limit: -1)
+        let persistedTasks = Dictionary(
+            (bot.tasks ?? []).map { ($0.threadId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let tasks = ownedThreads.compactMap { thread -> BotTask? in
+            let existing = persistedTasks[thread.id]
+            guard thread.id != bot.threadId || existing != nil else { return nil }
+            return Self.task(from: thread, metadata: existing)
+        }
+        if bot.tasks != nil || !tasks.isEmpty {
+            bot.tasks = tasks
+        }
+        return bot
     }
 
     static func task(from thread: ThreadRecord, metadata: BotTask? = nil) -> BotTask {

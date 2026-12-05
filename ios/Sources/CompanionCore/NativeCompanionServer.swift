@@ -1467,7 +1467,11 @@ public actor NativeCompanionServer {
                 var fleet = try await NativeDesktopFleetSource(database: database)
                     .snapshot(messageLimit: min(limit, 200)).fleet
                 if let nativeChat {
-                    projectNativeChatActivity(await nativeChat.activeDestinations(), into: &fleet)
+                    Self.projectNativeChatActivity(
+                        await nativeChat.activeDestinations(),
+                        otherTurns: await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:],
+                        into: &fleet
+                    )
                 }
                 return .json(200, FleetEnvelope(
                     bots: fleet.bots, groups: fleet.groups,
@@ -2248,6 +2252,8 @@ public actor NativeCompanionServer {
             return .error(409, "The bot is already working.")
         } catch NativeCompanionChat.Failure.conflict {
             return .error(409, "This idempotency key was already used for a different message.")
+        } catch NativeCompanionChat.Failure.unsupportedRoomResponder {
+            return .error(409, "This Mac supports paired room chat with a lead bot.\u{00A0} Choose a lead bot to send here.")
         } catch NativeCompanionChat.Failure.unavailable {
             return .error(503, "This conversation is unavailable on the Mac.")
         } catch {
@@ -2291,7 +2297,7 @@ public actor NativeCompanionServer {
     }
 
     private func nativeChatBot(_ id: String) async throws -> Bot {
-        guard let record = try await database.loadBots().first(where: { $0.id == id }),
+        guard let record = try await database.loadBot(id: id),
               let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
               bot.id == id, record.threadId == nil || record.threadId == bot.threadId else {
             throw ChatRouteFailure.missingConversation
@@ -2308,8 +2314,14 @@ public actor NativeCompanionServer {
         return room
     }
 
-    private func projectNativeChatActivity(_ active: [NativeCompanionChat.Destination], into fleet: inout Fleet) {
+    static func projectNativeChatActivity(
+        _ active: [NativeCompanionChat.Destination], otherTurns: [String: String], into fleet: inout Fleet
+    ) {
+        let roomThreads = Set(fleet.groups.map(\.threadId))
         var busyBotThreads: [String: String] = [:]
+        for (thread, owner) in otherTurns.sorted(by: { $0.key < $1.key }) where !roomThreads.contains(thread) {
+            if busyBotThreads[owner] == nil { busyBotThreads[owner] = thread }
+        }
         var workingRooms: Set<String> = []
         for destination in active {
             switch destination {
@@ -2318,12 +2330,15 @@ public actor NativeCompanionServer {
             }
         }
         for index in fleet.bots.indices {
-            let threadID = busyBotThreads[fleet.bots[index].id]
-            fleet.bots[index].busy = threadID != nil
+            guard let threadID = busyBotThreads[fleet.bots[index].id] else { continue }
+            fleet.bots[index].busy = true
             fleet.bots[index].inflightThreadId = threadID
         }
         for index in fleet.groups.indices {
-            fleet.groups[index].working = workingRooms.contains(fleet.groups[index].id)
+            let room = fleet.groups[index]
+            if workingRooms.contains(room.id) || otherTurns[room.threadId] != nil {
+                fleet.groups[index].working = true
+            }
         }
     }
 
@@ -2353,16 +2368,26 @@ public actor NativeCompanionServer {
     private func broadcastNativeChatEvent(_ event: NativeCompanionChat.Event) async {
         switch event {
         case .busy(.bot(let id, let threadID), let busy):
-            guard var bot = try? await NativeDesktopFleetSource(database: database)
-                .snapshot(messageLimit: 0).fleet.bots.first(where: { $0.id == id }) else { return }
-            bot.busy = busy
-            bot.inflightThreadId = busy ? threadID : nil
-            bot.messages = nil
-            bot.hasMore = nil
+            guard var bot = try? await NativeDesktopFleetSource(database: database).botSummary(id: id) else { return }
+            if busy {
+                bot.busy = true
+                bot.inflightThreadId = threadID
+            } else {
+                bot.busy = bot.busy ?? false
+                let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
+                for thread in otherTurns.keys.sorted() where otherTurns[thread] == id {
+                    if (try? await database.loadThread(id: thread))?.botId == id {
+                        bot.busy = true
+                        bot.inflightThreadId = thread
+                        break
+                    }
+                }
+            }
             broadcastNativeChatPayload(bot, kind: "bot", key: "bot")
         case .busy(.room(let id, _), let busy):
             guard var room = try? await nativeChatRoom(id) else { return }
-            room.working = busy
+            let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
+            if busy || otherTurns[room.threadId] != nil { room.working = true }
             room.messages = nil
             room.hasMore = nil
             broadcastNativeChatPayload(room, kind: "group", key: "group")

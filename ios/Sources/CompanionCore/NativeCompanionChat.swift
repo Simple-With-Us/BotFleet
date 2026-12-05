@@ -26,6 +26,7 @@ public actor NativeCompanionChat {
         case invalidRequestID
         case missingConversation
         case unavailable
+        case unsupportedRoomResponder
         case busy
         case conflict
     }
@@ -43,6 +44,7 @@ public actor NativeCompanionChat {
 
     private struct BotAvailability: Decodable {
         var off: Bool?
+        var hidden: Bool?
     }
 
     private struct Admission {
@@ -169,10 +171,7 @@ public actor NativeCompanionChat {
             return receipt
         }
 
-        guard let botId,
-              let bot = try await database.loadBots().first(where: { $0.id == botId }),
-              let availability = try? JSONDecoder().decode(BotAvailability.self, from: Data(bot.rawJSON.utf8)),
-              availability.off != true else { throw Failure.unavailable }
+        guard let botId, try await isAvailable(botId, includeHidden: roomId == nil) else { throw Failure.unavailable }
         guard turns[threadId] == nil else { throw Failure.busy }
         let generation = UUID()
         turns[threadId] = Turn(id: generation, destination: destination, messageId: messageId)
@@ -218,9 +217,31 @@ public actor NativeCompanionChat {
             guard let record = try await database.loadRooms().first(where: { $0.id == roomId && $0.threadId == threadId }),
                   let room = try? JSONDecoder().decode(Room.self, from: Data(record.rawJSON.utf8)),
                   room.id == roomId, room.threadId == threadId else { throw Failure.missingConversation }
-            let botId = room.defaultResponder.botId.flatMap { room.memberIds.contains($0) ? $0 : nil }
-            return (botId, roomId)
+            // The standalone paired route runs one engine turn. The hosted
+            // mentions/everyone policies cannot be represented by a fallback
+            // to an arbitrary member.
+            switch room.defaultResponder.kind {
+            case "mentions", "everyone":
+                throw Failure.unsupportedRoomResponder
+            default:
+                break
+            }
+            if let lead = room.defaultResponder.botId, room.memberIds.contains(lead),
+               try await isAvailable(lead) {
+                return (lead, roomId)
+            }
+            for member in room.memberIds {
+                if try await isAvailable(member) { return (member, roomId) }
+            }
+            throw Failure.unavailable
         }
+    }
+
+    private func isAvailable(_ botId: String, includeHidden: Bool = false) async throws -> Bool {
+        guard let bot = try await database.loadBot(id: botId),
+              let availability = try? JSONDecoder().decode(BotAvailability.self, from: Data(bot.rawJSON.utf8))
+        else { return false }
+        return availability.off != true && (includeHidden || availability.hidden != true)
     }
 
     private func consume(

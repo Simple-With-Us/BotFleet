@@ -1811,22 +1811,38 @@ public actor DatabaseService {
 
         var results: [StoredBotRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = String(cString: sqlite3_column_text(stmt, 0))
-            let name = String(cString: sqlite3_column_text(stmt, 1))
-            let threadId = sqlite3_column_type(stmt, 2) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 2)) : nil
-            let createdAt = sqlite3_column_double(stmt, 3)
-            let snoozedUntil = sqlite3_column_type(stmt, 4) != SQLITE_NULL ? sqlite3_column_double(stmt, 4) : nil
-            let rawJSON = String(cString: sqlite3_column_text(stmt, 5))
-            results.append(StoredBotRecord(
-                id: id,
-                name: name,
-                threadId: threadId,
-                createdAt: createdAt,
-                snoozedUntil: snoozedUntil,
-                rawJSON: rawJSON
-            ))
+            results.append(storedBot(from: stmt))
         }
         return results
+    }
+
+    func loadBot(id: String) throws -> StoredBotRecord? {
+        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = "SELECT id, name, thread_id, created_at, snoozed_until, raw_json FROM bots WHERE id = ?1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return storedBot(from: stmt)
+        case SQLITE_DONE: return nil
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    private func storedBot(from stmt: OpaquePointer?) -> StoredBotRecord {
+        let id = String(cString: sqlite3_column_text(stmt, 0))
+        let name = String(cString: sqlite3_column_text(stmt, 1))
+        let threadId = sqlite3_column_type(stmt, 2) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 2)) : nil
+        let createdAt = sqlite3_column_double(stmt, 3)
+        let snoozedUntil = sqlite3_column_type(stmt, 4) != SQLITE_NULL ? sqlite3_column_double(stmt, 4) : nil
+        let rawJSON = String(cString: sqlite3_column_text(stmt, 5))
+        return StoredBotRecord(
+            id: id, name: name, threadId: threadId, createdAt: createdAt, snoozedUntil: snoozedUntil, rawJSON: rawJSON
+        )
     }
 
     public func upsertRoutine(_ routine: StoredRoutineRecord) throws {
