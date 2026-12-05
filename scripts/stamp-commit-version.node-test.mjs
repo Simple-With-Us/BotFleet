@@ -151,10 +151,10 @@ describe("the command line", () => {
 describe("native workflow wiring", () => {
   const text = readFileSync(join(ROOT, ".github", "workflows", "native-mac-release.yml"), "utf8");
 
-  it("checks out full history and plans the version before the overwrite guard", () => {
+  it("pins the source and captures the build before archiving", () => {
     assert.match(text, /fetch-depth: 0/);
-    const plan = text.indexOf("mac-release-version.mjs");
-    const guard = text.indexOf("is already published");
+    const plan = text.indexOf("native-mac-build-plan.mjs plan");
+    const guard = text.indexOf("xcodebuild archive");
     assert.ok(plan !== -1 && guard !== -1 && plan < guard);
   });
 });

@@ -42,7 +42,7 @@ struct ChatView: View {
     @State private var recordingCapabilityTask: Task<Void, Never>?
     @State private var shareFile: ShareFile?
     @State private var composerFocusAfterPlusDismiss = false
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
     @StateObject private var dictation = SpeechDictation()
     /// Whether the transcript follows the newest message.  Off while the
     /// reader is scrolled up, so arriving text never moves what they are
@@ -317,6 +317,15 @@ struct ChatView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+#if DEBUG
+        .background {
+            if let probe = ChatFirstKeystrokeProbe.matching(session: session, threadID: displayedThreadId) {
+                ChatFirstKeystrokeProbe.WindowMarker(probe: probe)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+#endif
         .overlay(alignment: .bottom) { plusSheet }
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)
@@ -1734,10 +1743,7 @@ struct ChatView: View {
                         }
                         ComposerMultilineField(
                             text: $draft,
-                            isFocused: Binding(
-                                get: { composerFocused },
-                                set: { composerFocused = $0 }
-                            ),
+                            isFocused: $composerFocused,
                             placeholder: composerPrompt,
                             isEditable: !dictation.isListening && !dictation.isStarting,
                             usesKeyboardAccessory: composerKeyboardAccessoryAvailable,
@@ -1745,6 +1751,10 @@ struct ChatView: View {
                         )
                         .frame(minHeight: 44)
                         .onChange(of: draft) { _, value in
+#if DEBUG
+                            ChatFirstKeystrokeProbe.matching(session: session, threadID: displayedThreadId)?
+                                .draftChanged(length: value.utf16.count)
+#endif
                             let showsCommands = ComposerInputChrome.showsSlashCommandBar(draft: value)
                             guard showCommandHUD != showsCommands else { return }
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {

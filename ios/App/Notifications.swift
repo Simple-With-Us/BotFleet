@@ -141,7 +141,7 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         content.sound = .default
         content.categoryIdentifier = NotificationCategoryIdentifier.update
         content.threadIdentifier = target.threadId
-        content.userInfo = ["threadId": target.threadId, "botId": target.botId]
+        content.userInfo = target.followUpUserInfo
         center.add(UNNotificationRequest(
             identifier: "botfleet.followup.\(target.threadId).\(UUID().uuidString)",
             content: content,

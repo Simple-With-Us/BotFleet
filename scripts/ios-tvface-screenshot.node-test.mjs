@@ -140,5 +140,5 @@ test("composer capture reuses the isolated simulator and requires exact successf
   assert.match(SCRIPT, /value is not True/);
   assert.match(SCRIPT, /ios-join-preview-captures\.swift/);
   assert.equal((SCRIPT.match(/  capture_composer_regression\n/g) ?? []).length, 1);
-  assert.ok(SCRIPT.endsWith("capture_composer_regression\n"));
+  assert.ok(SCRIPT.endsWith("capture_composer_regression\ncapture_chat_keyboard_regression\n"));
 });
