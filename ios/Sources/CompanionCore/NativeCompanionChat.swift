@@ -36,7 +36,13 @@ actor NativeCompanionChat {
 
     enum Event: Sendable {
         case busy(Destination, Bool)
+        case foregroundTerminal(Destination, NativeForegroundChatActivity.Ending)
         case frame(Frame)
+    }
+
+    enum StopTarget: Equatable, Sendable {
+        case paired(UUID)
+        case foreground(UUID)
     }
 
     /// Returns frames after the caller's durable prompt ID has been committed.
@@ -78,13 +84,19 @@ actor NativeCompanionChat {
     private let send: Send
     private let stop: Stop
     private let roomTurns: RoomTurns?
+    private let foreground: NativeForegroundChatActivity?
+    private var foregroundObserver: Task<Void, Never>?
     private var admissions: [String: Admission] = [:]
     private var turns: [Data: Turn] = [:]
     private var observers: [UUID: AsyncStream<Event>.Continuation] = [:]
 
-    init(database: DatabaseService, roomTurns: RoomTurns? = nil, stop: @escaping Stop, send: @escaping Send) {
+    init(
+        database: DatabaseService, roomTurns: RoomTurns? = nil, foreground: NativeForegroundChatActivity? = nil,
+        stop: @escaping Stop, send: @escaping Send
+    ) {
         self.database = database
         self.roomTurns = roomTurns
+        self.foreground = foreground
         self.stop = stop
         self.send = send
     }
@@ -118,6 +130,25 @@ actor NativeCompanionChat {
         return turn.generation
     }
 
+    func stopTarget(for destination: Destination) -> StopTarget? {
+        switch (generation(for: destination), foreground?.generation(for: destination)) {
+        case (.some(let generation), nil): .paired(generation)
+        case (nil, .some(let generation)): .foreground(generation)
+        // A phone admission can briefly overlap a Mac turn before the
+        // dispatcher refuses it. The request cannot choose between owners.
+        default: nil
+        }
+    }
+
+    func interrupt(_ destination: Destination, target: StopTarget) async -> Bool {
+        guard stopTarget(for: destination) == target else { return false }
+        switch target {
+        case .paired(let generation): return await interrupt(destination, generation: generation)
+        case .foreground(let generation):
+            return await foreground?.interrupt(destination, generation: generation) == true
+        }
+    }
+
     func interrupt(_ destination: Destination, generation: UUID) async -> Bool {
         let key = Data(destination.threadId.utf8)
         guard var turn = turns[key], turn.destination == destination, turn.generation == generation else { return false }
@@ -146,7 +177,9 @@ actor NativeCompanionChat {
         }
     }
 
-    func activeDestinations() -> [Destination] { turns.values.map(\.destination) }
+    func activeDestinations() -> [Destination] {
+        turns.values.map(\.destination) + (foreground?.activeDestinations() ?? [])
+    }
 
     func events() -> AsyncStream<Event> {
         let id = UUID()
@@ -155,7 +188,26 @@ actor NativeCompanionChat {
         continuation.onTermination = { [weak self] _ in
             Task { await self?.removeObserver(id) }
         }
+        if foregroundObserver == nil, let events = foreground?.events() {
+            foregroundObserver = Task { [weak self] in
+                for await event in events {
+                    guard let self, !Task.isCancelled else { return }
+                    await self.publishForeground(event)
+                }
+            }
+        }
         return stream
+    }
+
+    deinit { foregroundObserver?.cancel() }
+
+    private func publishForeground(_ event: NativeForegroundChatActivity.Event) {
+        switch event {
+        case .began(let destination): publish(.busy(destination, true))
+        case .ended(let destination, let ending):
+            publish(.foregroundTerminal(destination, ending))
+            publish(.busy(destination, false))
+        }
     }
 
     private func admit(_ destination: Destination, text: String, messageId: String) async throws -> Receipt {

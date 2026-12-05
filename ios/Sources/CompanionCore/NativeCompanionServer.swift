@@ -2302,11 +2302,11 @@ public actor NativeCompanionServer {
             }
 
             // Pin Stop to the turn seen before the ownership lookups suspend.
-            let stopGeneration: UUID?
+            let stopTarget: NativeCompanionChat.StopTarget?
             if let stopDestination {
-                stopGeneration = await broker.generation(for: stopDestination)
+                stopTarget = await broker.stopTarget(for: stopDestination)
             } else {
-                stopGeneration = nil
+                stopTarget = nil
             }
             let destination = try await nativeChatDestination(route, threadID: threadID)
             guard authenticatedDevice(request)?.id == deviceID else {
@@ -2318,7 +2318,7 @@ public actor NativeCompanionServer {
                 )
                 return .json(202, ["threadId": receipt.threadId, "messageId": receipt.messageId])
             }
-            guard let stopGeneration, await broker.interrupt(destination, generation: stopGeneration) else {
+            guard let stopTarget, await broker.interrupt(destination, target: stopTarget) else {
                 return .error(409, "There is no active turn in this conversation.")
             }
             return .json(200, ["ok": true, "stopped": true])
@@ -2419,6 +2419,11 @@ public actor NativeCompanionServer {
 
     private func broadcastNativeChatEvent(_ event: NativeCompanionChat.Event) async {
         switch event {
+        case .foregroundTerminal(let destination, let ending):
+            // A replacement already captured by either owner has its own lifecycle.
+            guard let nativeChat, await !nativeChat.activeDestinations().contains(destination) else { return }
+            let event = RuntimeEvent(type: ending.rawValue, threadId: destination.threadId)
+            broadcastNativeChatPayload(event, kind: "runtime", key: "event")
         case .busy(.bot(let id, _), _):
             guard var bot = try? await nativeChatBot(id),
                   let ownedThreads = try? await database.loadThreads(forBot: id, limit: -1),

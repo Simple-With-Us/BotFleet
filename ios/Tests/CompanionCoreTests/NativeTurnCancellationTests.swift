@@ -4,6 +4,53 @@ import Testing
 
 @Suite("Native Turn Cancellation Drain")
 struct NativeTurnCancellationTests {
+    @Test("Foreground Stop keeps the exact admission until driver teardown")
+    func foregroundStopDrainsBeforeReusingThread() async throws {
+        let gate = CancellationReleaseGate()
+        let driver = GatedCancellationDriver(gate: gate)
+        let dispatcher = TurnDispatcherActor(maxRetriesPerEngine: 0)
+        let foreground = NativeForegroundChatActivity()
+        let destination = NativeCompanionChat.Destination.bot(id: "bot", threadId: "thread")
+        let input = TurnInput(threadId: "thread", botId: "bot", prompt: "fixture")
+        var activity = foreground.events().makeAsyncIterator()
+        let original = try await dispatcher.dispatchTurn(
+            input: input, fallbackChain: [driver], origin: .macWindow, foreground: foreground
+        )
+        let consumer = Task { for await _ in original {} }
+        await driver.waitForSendCount(1)
+        let generation = try #require(foreground.generation(for: destination))
+        guard case .began(let began) = await activity.next() else {
+            Issue.record("The foreground admission was missing")
+            return
+        }
+        #expect(began == destination)
+
+        let stopping = Task { await foreground.interrupt(destination, generation: generation) }
+        await gate.waitUntilEntered()
+        await driver.waitForConsumerTermination()
+        #expect(foreground.generation(for: destination) == generation)
+        await #expect(throws: EngineDriverError.turnAlreadyActive(threadId: input.threadId)) {
+            try await dispatcher.dispatchTurn(input: input, fallbackChain: [driver])
+        }
+        await gate.release()
+        #expect(await stopping.value)
+        await consumer.value
+        guard case .ended(let ended, .aborted) = await activity.next() else {
+            Issue.record("Driver teardown did not settle the foreground admission")
+            return
+        }
+        #expect(ended == destination)
+        #expect(foreground.generation(for: destination) == nil)
+
+        let routine = try await dispatcher.dispatchTurn(input: input, fallbackChain: [driver])
+        let routineConsumer = Task { for await _ in routine {} }
+        await driver.waitForSendCount(2)
+        #expect(await !foreground.interrupt(destination, generation: generation))
+        #expect(await driver.cancellationCount == 1)
+        await dispatcher.cancelTurn(threadId: input.threadId)
+        await routineConsumer.value
+    }
+
     @Test("Consumer termination retains ownership while duplicate cancellation and shutdown join teardown")
     func consumerCancellationDrainsBeforeShutdown() async throws {
         let gate = CancellationReleaseGate()

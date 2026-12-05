@@ -535,6 +535,39 @@ struct NativeCompanionPairingContractTests {
         #expect(await server.listeningPort == nil)
     }
 
+    @Test("A pinned foreground Stop refuses overlapping and replacement paired ownership")
+    func stopTargetDoesNotFallThroughToAnotherOwner() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(ThreadRecord(id: "thread-a", title: "Main", botId: "bot-a"))
+        let driver = PairedTurnFixture(database: db)
+        let foreground = NativeForegroundChatActivity()
+        let destination = NativeCompanionChat.Destination.bot(id: "bot-a", threadId: "thread-a")
+        let foregroundGeneration = UUID()
+        foreground.begin(destination, generation: foregroundGeneration) {
+            Issue.record("An ambiguous or stale Stop reached the foreground owner")
+            return true
+        }
+        let broker = NativeCompanionChat(database: db, foreground: foreground, stop: { threadId, messageId in
+            await driver.stop(threadId: threadId, messageId: messageId)
+        }, send: { _, threadId, text, messageId in
+            try await driver.start(threadId: threadId, roomId: nil, text: text, messageId: messageId)
+        })
+        let pinned = try #require(await broker.stopTarget(for: destination))
+        #expect(pinned == .foreground(foregroundGeneration))
+
+        let receipt = try await broker.submit(destination, text: "Fixture", requestID: "overlap", deviceID: "fixture-device")
+        #expect(await broker.stopTarget(for: destination) == nil)
+        #expect(await !broker.interrupt(destination, target: pinned))
+        #expect(await driver.stopped.isEmpty)
+
+        foreground.finish(destination, generation: foregroundGeneration, ending: .completed)
+        #expect(await !broker.interrupt(destination, target: pinned))
+        let replacement = try #require(await broker.stopTarget(for: destination))
+        #expect(await broker.interrupt(destination, target: replacement))
+        #expect(await driver.stopped.map(\.messageId) == [receipt.messageId])
+    }
+
     @Test("Authorized native Send and exact Stop publish sequenced phone frames and close access on revoke")
     func pairedNativeSendStopAndReplay() async throws {
         let db = try DatabaseService(path: ":memory:")

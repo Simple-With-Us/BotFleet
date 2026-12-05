@@ -189,6 +189,176 @@ struct NativeDesktopChatTests {
         #expect(await fixture.owner("bot-b") == .nativeSwift)
         try await fixture.runtime.shutdownAndDrain()
     }
+
+    @Test("Paired clients see only eligible Mac activity and stop its exact turn", .timeLimit(.minutes(1)))
+    func pairedMacForegroundActivity() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        await fixture.engine.holdReplies()
+        for (botID, threadID) in [("bot-a", "thread-a"), ("bot-b", "thread-b")] {
+            let json = Self.botJSON(id: botID, threadId: threadID)
+                .replacingOccurrences(of: "claude", with: "fixture-unsupported")
+            try await fixture.database.upsertBot(.init(
+                id: botID, name: botID, threadId: threadID, createdAt: 1, rawJSON: json
+            ))
+        }
+        let host = NativeMacRuntimeHost(prepare: { _ in
+            try? await fixture.register("bot-a", thread: "thread-a")
+            try? await fixture.register("bot-b", thread: "thread-b")
+        }) { (fixture.database, fixture.runtime) }
+        let opened = try host.open()
+        _ = await opened.registration.value
+        let chat = fixture.chat(registered: ["bot-a", "bot-b"])
+        let start = try await chat.start()
+        try #require(start.nativeBots == ["bot-a", "bot-b"])
+        let detached = try await chat.createThread(botId: "bot-a")
+        let room = Room(
+            id: "room-window", threadId: "thread-room-window", name: "Window Room",
+            memberIds: ["bot-b"], defaultResponder: .init(kind: "member", botId: "bot-b"),
+            bulletin: "", unread: false, createdAt: 2
+        )
+        try await fixture.database.insertNativeRoom(room)
+
+        let code = String(format: "%06d", Int.random(in: 0..<1_000_000))
+        let server = NativeCompanionServer(
+            database: fixture.database, pairingCode: code, pairedChatHost: opened
+        )
+        let port = try #require(try await server.startListening(port: 0))
+        let session = URLSession(configuration: .ephemeral)
+        let streamSession = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        defer { streamSession.invalidateAndCancel() }
+        do {
+            let connection = Connection(name: "Fixture", host: "127.0.0.1", port: Int(port))
+            let pair = try await CompanionClient.pair(
+                connection: connection, credential: code, deviceName: "Fixture phone", session: session
+            )
+            let client = CompanionClient(connection: connection, token: pair.token, session: session)
+            let streamClient = CompanionClient(connection: connection, token: pair.token, session: streamSession)
+            let connected = try await Self.readActivityFrames(streamClient, count: 1)
+            guard case .hello(let cursor, false) = connected[0].frame else { throw HostFixtureError.missingActivity }
+            await #expect(throws: NativeDesktopChatError.threadNotOwned(threadId: "thread-a")) {
+                _ = try await chat.sendFromMacWindow(botId: "bot-b", threadId: "thread-a", text: "Wrong bot")
+            }
+            await #expect(throws: NativeDesktopRoomError.wrongThread) {
+                _ = try await chat.sendFromMacWindow(roomId: room.id, threadId: "thread-a", text: "Wrong room")
+            }
+            #expect(try await fixture.database.loadAllMessages(forThread: "thread-a").isEmpty)
+
+            let original = try await chat.sendFromMacWindow(botId: "bot-a", threadId: "thread-a", text: "Mac original")
+            var originalFrames = original.makeAsyncIterator()
+            try #require(await originalFrames.next() != nil)
+            let exact = NativeCompanionChat.Destination.bot(id: "bot-a", threadId: "thread-a")
+            let activity = fixture.runtime.foregroundChat
+            let priorGeneration = try #require(activity.generation(for: exact))
+            let fresh = try await client.fleet(messages: 0)
+            #expect(fresh.bots.first { $0.id == "bot-a" }?.busy == true)
+            let beginning = try await Self.readActivityFrames(streamClient, since: cursor, count: 2)
+            guard case .bot(let began) = beginning[1].frame else { throw HostFixtureError.missingActivity }
+            #expect(began.busy == true)
+            let headers = ["Authorization": "Bearer \(pair.token)"]
+            let wrongBot = await server.handleRequest(.init(
+                method: "POST", path: "/api/bots/bot-b/interrupt", headers: headers, jsonString: #"{"threadId":"thread-a"}"#
+            ))
+            let wrongThread = await server.handleRequest(.init(
+                method: "POST", path: "/api/bots/bot-a/interrupt", headers: headers,
+                jsonString: #"{"threadId":"\#(detached.threadId)"}"#
+            ))
+            let denied = await server.handleRequest(.init(
+                method: "POST", path: "/api/bots/bot-a/interrupt", jsonString: #"{"threadId":"thread-a"}"#
+            ))
+            #expect(wrongBot.statusCode == 404)
+            #expect(wrongThread.statusCode == 409)
+            #expect(denied.statusCode == 401)
+            #expect(await fixture.engine.cancelledThreads.isEmpty)
+
+            try await client.interrupt(botId: "bot-a", threadId: "thread-a")
+            while await originalFrames.next() != nil {}
+            let replay = try await Self.readActivityFrames(streamClient, since: cursor, count: 4)
+            guard case .hello(_, true) = replay[0].frame, case .bot(let active) = replay[1].frame,
+                  case .runtime(let ended) = replay[2].frame, case .bot(let idle) = replay[3].frame else {
+                throw HostFixtureError.missingActivity
+            }
+            #expect(active.busy == true && active.messages == nil && idle.busy == false)
+            #expect(ended.type == "turn.aborted" && ended.threadId == "thread-a" && ended.delta == nil)
+            let sequence = replay.dropFirst().compactMap(\.seq)
+            #expect(sequence.count == 3 && sequence == sequence.sorted() && Set(sequence).count == 3)
+            let streamID = try #require(cursor.split(separator: ":").first)
+            let lastSequence = try #require(replay.last?.seq)
+            let afterOriginal = "\(streamID):\(lastSequence)"
+
+            let replacement = try await chat.sendFromMacWindow(botId: "bot-a", threadId: "thread-a", text: "Mac replacement")
+            var replacementFrames = replacement.makeAsyncIterator()
+            try #require(await replacementFrames.next() != nil)
+            #expect(activity.generation(for: exact) != priorGeneration)
+            #expect(await !activity.interrupt(exact, generation: priorGeneration))
+            let secondary = try await chat.sendFromMacWindow(botId: "bot-a", threadId: detached.threadId, text: "Mac secondary")
+            var secondaryFrames = secondary.makeAsyncIterator()
+            try #require(await secondaryFrames.next() != nil)
+            #expect(activity.generation(for: .bot(id: "bot-a", threadId: detached.threadId)) == nil)
+
+            let round = try await chat.sendFromMacWindow(roomId: room.id, threadId: room.threadId, text: "Mac Room")
+            var roomFrames = round.frames.makeAsyncIterator()
+            while let frame = await roomFrames.next() {
+                if case .runtime(let event) = frame, event.type == "content.delta" { break }
+            }
+            let working = try await client.fleet(messages: 0)
+            #expect(working.groups.first { $0.id == room.id }?.isWorking == true)
+            let roomBegan = try await Self.readActivityFrames(streamClient, since: afterOriginal, count: 3)
+            guard case .room(let activeRoom) = roomBegan[2].frame else { throw HostFixtureError.missingActivity }
+            #expect(activeRoom.id == room.id && activeRoom.isWorking && activeRoom.messages == nil)
+            try await client.interrupt(groupId: room.id, threadId: room.threadId)
+            while await roomFrames.next() != nil {}
+            let stopped = try await client.fleet(messages: 0)
+            #expect(stopped.groups.first { $0.id == room.id }?.isWorking == false)
+            #expect(stopped.bots.first { $0.id == "bot-a" }?.busy == true)
+            let roomEnded = try await Self.readActivityFrames(streamClient, since: afterOriginal, count: 5)
+            guard case .runtime(let roomTerminal) = roomEnded[3].frame,
+                  case .room(let idleRoom) = roomEnded[4].frame else { throw HostFixtureError.missingActivity }
+            #expect(roomTerminal.type == "turn.aborted" && roomTerminal.threadId == room.threadId && roomTerminal.delta == nil)
+            #expect(idleRoom.id == room.id && !idleRoom.isWorking)
+            let cancellations = await fixture.engine.cancelledThreads
+            #expect(cancellations.count == 2 && cancellations.first == "thread-a")
+            #expect(cancellations.last?.hasPrefix("room-turn-") == true)
+
+            await fixture.engine.complete(threadId: "thread-a")
+            while await replacementFrames.next() != nil {}
+            let afterMain = try await client.fleet(messages: 0)
+            let idleBot = try #require(afterMain.bots.first { $0.id == "bot-a" })
+            #expect(idleBot.busy != true)
+            #expect(await fixture.runtime.runtime.engineCoordinator.isTurnActive(threadId: detached.threadId))
+            await fixture.engine.complete(threadId: detached.threadId)
+            while await secondaryFrames.next() != nil {}
+        } catch {
+            await server.stopListening()
+            try await fixture.runtime.shutdownAndDrain()
+            throw error
+        }
+        await server.stopListening()
+        try await fixture.runtime.shutdownAndDrain()
+    }
+
+    private static func readActivityFrames(
+        _ client: CompanionClient, since: String? = nil, count: Int
+    ) async throws -> [StreamFrame] {
+        try await withThrowingTaskGroup(of: [StreamFrame].self) { group in
+            group.addTask {
+                var frames: [StreamFrame] = []
+                for try await frame in try client.events(since: since) {
+                    frames.append(frame)
+                    if frames.count == count { return frames }
+                }
+                throw HostFixtureError.missingActivity
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw HostFixtureError.missingActivity
+            }
+            defer { group.cancelAll() }
+            guard let frames = try await group.next() else { throw HostFixtureError.missingActivity }
+            return frames
+        }
+    }
     #endif
 
     @Test("A build that throws opens nothing, and the next open tries again")
@@ -847,7 +1017,7 @@ struct NativeDesktopChatTests {
 }
 
 private enum HostFixtureError: Error, Equatable {
-    case storeUnavailable
+    case storeUnavailable, missingActivity
 }
 
 private final class BuildCounter: @unchecked Sendable {
@@ -877,16 +1047,27 @@ private actor ChatFixtureEngine: EngineDriver {
     static let id = "chat-host-fixture"
     nonisolated let engineId = ChatFixtureEngine.id
     private(set) var inputs: [TurnInput] = []
+    private(set) var cancelledThreads: [String] = []
     private var failure: EngineDriverError?
+    private var pending: [String: AsyncStream<TurnEvent>.Continuation] = [:]
+    private var holdsReplies = false
     var prompts: [String] { inputs.map(\.prompt) }
 
     func failWith(_ error: EngineDriverError) {
         failure = error
     }
 
+    func holdReplies() { holdsReplies = true }
+
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
         inputs.append(input)
         if let failure { throw failure }
+        if holdsReplies {
+            let (stream, continuation) = AsyncStream<TurnEvent>.makeStream()
+            pending[input.threadId] = continuation
+            continuation.yield(.textDelta("hi from native"))
+            return stream
+        }
         return AsyncStream { continuation in
             continuation.yield(.textDelta("hi from native"))
             continuation.yield(.completed(stopReason: "end_turn", inputTokens: 1, outputTokens: 1))
@@ -894,7 +1075,17 @@ private actor ChatFixtureEngine: EngineDriver {
         }
     }
 
-    func cancelTurn(threadId: String) async {}
+    func complete(threadId: String) {
+        guard let continuation = pending.removeValue(forKey: threadId) else { return }
+        continuation.yield(.completed(stopReason: "end_turn", inputTokens: 1, outputTokens: 1))
+        continuation.finish()
+    }
+
+    func cancelTurn(threadId: String) async {
+        guard let continuation = pending.removeValue(forKey: threadId) else { return }
+        cancelledThreads.append(threadId)
+        continuation.finish()
+    }
 }
 
 private actor NativeDeletionFixtureGate {

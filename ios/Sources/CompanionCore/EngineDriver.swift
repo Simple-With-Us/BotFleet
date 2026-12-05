@@ -457,6 +457,12 @@ public struct BoundedTurnEventBuffer: Sendable {
 enum NativeTurnOrigin: Sendable {
     case unscoped
     case companion(userMessageId: String)
+    case macWindow
+
+    var isMacWindow: Bool {
+        if case .macWindow = self { return true }
+        return false
+    }
 
     var userMessageId: String? {
         if case .companion(let id) = self { return id }
@@ -477,6 +483,7 @@ public actor TurnDispatcherActor {
         let botId: String
         let origin: NativeTurnOrigin
         let transcriptOwner: NativeTranscriptOwner
+        let foreground: NativeForegroundChatActivity?
         var currentEngine: any EngineDriver
         var currentModelId: String?
         let task: Task<Void, Never>
@@ -489,7 +496,9 @@ public actor TurnDispatcherActor {
         let botId: String
         let origin: NativeTurnOrigin
         let transcriptOwner: NativeTranscriptOwner
+        let foreground: NativeForegroundChatActivity?
         let task: Task<Void, Never>
+        var driverStopped = false
     }
     private var cancellations: [UUID: Cancellation] = [:]
     private var cancellationByThread: [String: UUID] = [:]
@@ -563,6 +572,22 @@ public actor TurnDispatcherActor {
         }
     }
 
+    private func stopMacWindowTurn(botId: String, threadId: String, generation: UUID) async -> Bool {
+        let active = activeTurns[threadId]
+        let cancellation = cancellations[generation]
+        let ownsActive = active?.foreground != nil && active?.generation == generation
+            && active?.botId.utf8.elementsEqual(botId.utf8) == true
+            && active?.threadId.utf8.elementsEqual(threadId.utf8) == true
+        let ownsCancellation = cancellation?.foreground != nil
+            && cancellation?.botId.utf8.elementsEqual(botId.utf8) == true
+            && cancellation?.threadId.utf8.elementsEqual(threadId.utf8) == true
+        guard ownsActive || ownsCancellation else { return false }
+        let pipeline = unsettledTasks[generation]
+        await cancelTurn(threadId: threadId, generation: generation)
+        await pipeline?.value
+        return true
+    }
+
     private func cancelTurn(threadId: String, generation: UUID) async {
         guard let task = beginCancellation(threadId: threadId, generation: generation) else { return }
         await task.value
@@ -579,7 +604,7 @@ public actor TurnDispatcherActor {
         let task = Task { await driver.cancelTurn(threadId: threadId) }
         cancellations[generation] = Cancellation(
             threadId: threadId, botId: active.botId, origin: active.origin,
-            transcriptOwner: active.transcriptOwner, task: task
+            transcriptOwner: active.transcriptOwner, foreground: active.foreground, task: task
         )
         cancellationByThread[threadId] = generation
         activeTurns.removeValue(forKey: threadId)
@@ -588,8 +613,16 @@ public actor TurnDispatcherActor {
     }
 
     private func finishCancellation(threadId: String, generation: UUID) {
+        guard let cancellation = cancellations[generation] else { return }
+        if cancellation.foreground != nil, unsettledTasks[generation] != nil {
+            cancellations[generation]?.driverStopped = true
+            return
+        }
         cancellations.removeValue(forKey: generation)
         if cancellationByThread[threadId] == generation { cancellationByThread.removeValue(forKey: threadId) }
+        cancellation.foreground?.finish(
+            .bot(id: cancellation.botId, threadId: cancellation.threadId), generation: generation, ending: .aborted
+        )
     }
 
     /// Dispatches a turn across the provided ordered fallback chain of drivers.
@@ -609,12 +642,13 @@ public actor TurnDispatcherActor {
         fallbackChain: [any EngineDriver],
         origin: NativeTurnOrigin,
         transcriptOwner: NativeTranscriptOwner = .dispatcher,
+        foreground: NativeForegroundChatActivity? = nil,
         turnTools: NativeTurnToolsActor? = nil
     ) async throws -> AsyncStream<TurnEvent> {
         guard transcriptOwner == .dispatcher, case .companion = origin else {
             return try dispatchTurn(
                 input: input, fallbackChain: fallbackChain, origin: origin,
-                transcriptOwner: transcriptOwner, admission: nil, turnTools: nil
+                transcriptOwner: transcriptOwner, foreground: foreground, admission: nil, turnTools: nil
             )
         }
         try Task.checkCancellation()
@@ -636,6 +670,7 @@ public actor TurnDispatcherActor {
         fallbackChain: [any EngineDriver],
         origin: NativeTurnOrigin,
         transcriptOwner: NativeTranscriptOwner,
+        foreground: NativeForegroundChatActivity? = nil,
         admission: CheckedContinuation<AsyncStream<TurnEvent>, Error>?,
         turnTools: NativeTurnToolsActor?
     ) throws -> AsyncStream<TurnEvent> {
@@ -661,6 +696,7 @@ public actor TurnDispatcherActor {
         )
 
         let generation = UUID()
+        let foreground = origin.isMacWindow && transcriptOwner == .dispatcher ? foreground : nil
         let task = Task { [weak self] in
             guard let self else {
                 admission?.resume(throwing: EngineDriverError.cancelled(threadId: input.threadId))
@@ -685,11 +721,16 @@ public actor TurnDispatcherActor {
             botId: input.botId,
             origin: origin,
             transcriptOwner: transcriptOwner,
+            foreground: foreground,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
             task: task
         )
         unsettledTasks[generation] = task
+        foreground?.begin(.bot(id: input.botId, threadId: input.threadId), generation: generation) {
+            [weak self, botId = input.botId, threadId = input.threadId] in
+            await self?.stopMacWindowTurn(botId: botId, threadId: threadId, generation: generation) == true
+        }
 
         continuation.onTermination = { [weak self] termination in
             if case .cancelled = termination {
@@ -708,10 +749,17 @@ public actor TurnDispatcherActor {
         }
     }
 
-    private func finishTurn(threadId: String, generation: UUID) {
+    private func finishTurn(threadId: String, generation: UUID, ending: NativeForegroundChatActivity.Ending) {
         unsettledTasks.removeValue(forKey: generation)
-        guard activeTurns[threadId]?.generation == generation else { return }
+        if cancellations[generation]?.driverStopped == true {
+            finishCancellation(threadId: threadId, generation: generation)
+            return
+        }
+        guard let active = activeTurns[threadId], active.generation == generation else { return }
         activeTurns.removeValue(forKey: threadId)
+        active.foreground?.finish(
+            .bot(id: active.botId, threadId: active.threadId), generation: generation, ending: ending
+        )
     }
 
     /// Fence admission before cancelling owned turns, then await their persistence and stream settlement.
@@ -784,8 +832,9 @@ public actor TurnDispatcherActor {
         pendingAdmission: (CheckedContinuation<AsyncStream<TurnEvent>, Error>, AsyncStream<TurnEvent>)?,
         turnTools: NativeTurnToolsActor?
     ) async {
+        var ending: NativeForegroundChatActivity.Ending = .failed
         defer {
-            finishTurn(threadId: originalInput.threadId, generation: generation)
+            finishTurn(threadId: originalInput.threadId, generation: generation, ending: ending)
             continuation.finish()
         }
 
@@ -988,6 +1037,7 @@ public actor TurnDispatcherActor {
                     // Terminal failure on the final eligible engine: say so in the
                     // conversation, then emit the error event.
                     if case .error(let code, let message) = errorEvent {
+                        if code == "cancelled" { ending = .aborted }
                         await endUnanswered(
                             threadId: input.threadId,
                             code: code,
@@ -999,6 +1049,7 @@ public actor TurnDispatcherActor {
                 }
 
                 if didComplete {
+                    ending = .completed
                     await recovery.markHealthy(route: route)
                     await recovery.clearSuccessfulQuota(route: route)
                     if transcriptOwner == .dispatcher, let database, !accumulatedText.isEmpty {
@@ -1016,6 +1067,7 @@ public actor TurnDispatcherActor {
                             )
                         } catch {
                             if requiresDurablePersistence {
+                                ending = .failed
                                 persistenceFailed = true
                                 await endUnanswered(
                                     threadId: input.threadId,
@@ -1144,8 +1196,10 @@ public actor EngineCoordinatorActor {
         try await sendTurn(input: input, origin: .unscoped, transcriptOwner: .room)
     }
 
-    func sendTurn(input: TurnInput, origin: NativeTurnOrigin, transcriptOwner: NativeTranscriptOwner = .dispatcher)
-        async throws -> AsyncStream<TurnEvent> {
+    func sendTurn(
+        input: TurnInput, origin: NativeTurnOrigin, transcriptOwner: NativeTranscriptOwner = .dispatcher,
+        foreground: NativeForegroundChatActivity? = nil
+    ) async throws -> AsyncStream<TurnEvent> {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let preparedInput: TurnInput
         if case .companion = origin, turnTools != nil {
@@ -1164,7 +1218,8 @@ public actor EngineCoordinatorActor {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
         }
         return try await dispatcher.dispatchTurn(
-            input: preparedInput, fallbackChain: chain, origin: origin, transcriptOwner: transcriptOwner, turnTools: turnTools
+            input: preparedInput, fallbackChain: chain, origin: origin, transcriptOwner: transcriptOwner,
+            foreground: foreground, turnTools: turnTools
         )
     }
 

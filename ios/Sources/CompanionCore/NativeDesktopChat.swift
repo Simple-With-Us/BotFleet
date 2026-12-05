@@ -263,7 +263,7 @@ public struct NativeDesktopChat: Sendable {
         #else
         let rooms: NativeCompanionChat.RoomTurns? = nil
         #endif
-        return NativeCompanionChat(database: database, roomTurns: rooms, stop: { threadId, messageId in
+        return NativeCompanionChat(database: database, roomTurns: rooms, foreground: runtime.foregroundChat, stop: { threadId, messageId in
             await runtime.runtime.engineCoordinator.cancelTurn(threadId: threadId, userMessageId: messageId)
         }, send: { botId, threadId, text, messageId in
             _ = await registration()
@@ -361,6 +361,14 @@ public struct NativeDesktopChat: Sendable {
         return frames(from: events, threadId: threadId)
     }
 
+    /// Makes an admitted main-bot turn visible to this Mac's paired clients.
+    public func sendFromMacWindow(botId: String, threadId: String, text: String) async throws -> AsyncStream<Frame> {
+        let events = try await service.sendFromMacWindow(
+            botId: botId, threadId: threadId, text: text, foreground: runtime.foregroundChat
+        )
+        return frames(from: events, threadId: threadId)
+    }
+
     private func frames(from events: AsyncStream<TurnEvent>, threadId: String) -> AsyncStream<Frame> {
         let source = self.source
         return NativeDesktopChatFrames.frames(
@@ -379,6 +387,13 @@ public struct NativeDesktopChat: Sendable {
     /// Starts a room round and streams its messages, speakers and activity.
     public func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
         try await runtime.desktopRoomService.send(roomId: roomId, threadId: threadId, text: text)
+    }
+
+    /// Makes this typed Room round visible to the paired iPhone.
+    public func sendFromMacWindow(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
+        try await runtime.desktopRoomService.sendFromMacWindow(
+            roomId: roomId, threadId: threadId, text: text, foreground: runtime.foregroundChat
+        )
     }
     #endif
 

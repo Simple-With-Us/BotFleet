@@ -193,12 +193,20 @@ public actor NativeDesktopChatService {
                        origin: .companion(userMessageId: userMessageId))
     }
 
+    func sendFromMacWindow(
+        botId: String, threadId: String, text: String, foreground: NativeForegroundChatActivity
+    ) async throws -> AsyncStream<TurnEvent> {
+        try await send(botId: botId, threadId: threadId, text: text, roomId: nil, origin: .macWindow,
+                       foreground: foreground)
+    }
+
     private func send(
-        botId: String, threadId: String, text: String, roomId: String?, origin: NativeTurnOrigin
+        botId: String, threadId: String, text: String, roomId: String?, origin: NativeTurnOrigin,
+        foreground: NativeForegroundChatActivity? = nil
     ) async throws -> AsyncStream<TurnEvent> {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
-        guard await executionContext.registeredProfile(forBotId: botId) != nil else {
+        guard let profile = await executionContext.registeredProfile(forBotId: botId) else {
             try await refuse(.botNotRegistered(botId: botId), on: threadId, botId: botId, roomId: roomId)
         }
         guard let thread = try await database.loadThread(id: threadId) else {
@@ -216,12 +224,26 @@ public actor NativeDesktopChatService {
             try await refuse(.threadNotOwned(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
         }
 
+        var resolvedOrigin = origin
+        if origin.isMacWindow {
+            guard profile.id.utf8.elementsEqual(botId.utf8), thread.id.utf8.elementsEqual(threadId.utf8),
+                  thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
+                throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+            }
+            resolvedOrigin = if profile.threadId.utf8.elementsEqual(threadId.utf8),
+                                await storedMainThreadMatches(threadId, botId: botId) {
+                .macWindow
+            } else {
+                .unscoped
+            }
+        }
+
         let input: TurnInput
         switch try await executionContext.resolveDesktopTurn(botId: botId, thread: thread, prompt: prompt) {
         case .held(let reason):
             try await refuse(.held(reason), on: threadId, botId: botId, roomId: roomId)
         case .ready(let prepared):
-            guard prepared.botId == botId, prepared.threadId == threadId else {
+            guard prepared.botId.utf8.elementsEqual(botId.utf8), prepared.threadId.utf8.elementsEqual(threadId.utf8) else {
                 try await refuse(.held(.credentialsUnavailable), on: threadId, botId: botId, roomId: roomId)
             }
             input = prepared
@@ -236,7 +258,7 @@ public actor NativeDesktopChatService {
 
         let upstream: AsyncStream<TurnEvent>
         do {
-            upstream = try await engineCoordinator.sendTurn(input: input, origin: origin)
+            upstream = try await engineCoordinator.sendTurn(input: input, origin: resolvedOrigin, foreground: foreground)
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
             try await refuse(.turnAlreadyActive(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
@@ -270,6 +292,14 @@ public actor NativeDesktopChatService {
                 relay.cancel()
             }
         }
+    }
+
+    private func storedMainThreadMatches(_ threadId: String, botId: String) async -> Bool {
+        guard let record = try? await database.loadBot(id: botId), record.id.utf8.elementsEqual(botId.utf8),
+              let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+              bot.id.utf8.elementsEqual(botId.utf8) else { return false }
+        return bot.threadId.utf8.elementsEqual(threadId.utf8)
+            && (record.threadId?.utf8.elementsEqual(threadId.utf8) ?? true)
     }
 
     /// Stores the plain explanation, then throws.  The window reads the
