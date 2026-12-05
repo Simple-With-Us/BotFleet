@@ -1,7 +1,7 @@
 // Run with:  node --test deploy/linux-server/start.node-test.mjs
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -104,18 +104,38 @@ test("start.sh rejects a bad heap with exit 2 before reaching the server", { ski
   }
 }));
 
-async function probeHealth(t, responses) {
+function runBash(args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile("bash", args, { timeout: 45_000, ...options }, (error, stdout, stderr) => {
+      if (error && !Number.isInteger(error.code)) return reject(error);
+      resolve({ status: error?.code ?? 0, stdout, stderr });
+    });
+  });
+}
+
+async function probeHealth(t, responses, { elapsedPerSleep = 61, parser = "node" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "botfleet-health-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(join(root, "node", "bin"), { recursive: true });
-  symlinkSync(process.execPath, join(root, "node", "bin", "node"));
+  const bin = join(root, "node", "bin");
+  mkdirSync(bin, { recursive: true });
+  if (parser === "node") {
+    symlinkSync(process.execPath, join(bin, "node"));
+  } else if (parser === "broken") {
+    writeFileSync(join(bin, "node"), "#!/bin/sh\nexit 127\n", { mode: 0o755 });
+  } else if (parser === "rejecting") {
+    writeFileSync(join(bin, "node"), `#!/bin/sh\ncase "$2" in 'require("node:fs")') exit 0 ;; esac\nexit 1\n`, { mode: 0o755 });
+  }
 
   const requests = [];
   const server = createServer((req, res) => {
     requests.push([req.method, req.url]);
-    const { status = 200, body } = responses[Math.min(requests.length - 1, responses.length - 1)];
-    res.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
-    res.end(body);
+    const { status = 200, delay = 0, body } = responses[Math.min(requests.length - 1, responses.length - 1)];
+    const reply = () => {
+      res.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
+      res.end(body);
+    };
+    if (delay > 0) setTimeout(reply, delay);
+    else reply();
   });
   t.after(() => new Promise((resolve) => server.close(resolve)));
   await new Promise((resolve, reject) => {
@@ -123,47 +143,112 @@ async function probeHealth(t, responses) {
     server.listen(0, "127.0.0.1", resolve);
   });
 
-  // Each sleep advances Bash's clock halfway through the wait budget.
-  // The real request and parser run twice at most, without wall-clock sleeps.
+  // Advance Bash's deadline clock without wall-clock sleeps between requests.
   const script = `
     set -euo pipefail
     BF_ROOT="$2"
     . "$1"
     as_user() { "$@"; }
-    sleep() { SECONDS=$((SECONDS + 31)); }
+    elapsed_per_sleep="$4"
+    unset SECONDS
+    SECONDS=0
+    sleep() { SECONDS=$((SECONDS + elapsed_per_sleep)); }
+    curl() {
+      printf '%s\\n' "$@" >>"$BF_ROOT/curl-args"
+      command curl "$@"
+    }
     wait_for_health "$3"
   `;
-  const result = await new Promise((resolve, reject) => {
-    execFile("bash", ["-c", script, "health-fixture", commonSh, root, String(server.address().port)],
-      { timeout: 10_000 }, (error, stdout, stderr) => {
-        if (error && !Number.isInteger(error.code)) return reject(error);
-        resolve({ status: error?.code ?? 0, stdout, stderr });
-      });
-  });
-  assert.deepEqual(requests, [["GET", "/api/health"], ["GET", "/api/health"]]);
-  assert.equal(result.stdout, "");
-  assert.equal(result.stderr, "");
-  return result.status;
+  const result = await runBash(["-c", script, "health-fixture", commonSh, root, String(server.address().port), String(elapsedPerSleep)]);
+  const argsPath = join(root, "curl-args");
+  const curlArgs = existsSync(argsPath) ? readFileSync(argsPath, "utf8").trimEnd().split("\n") : [];
+  const timeouts = curlArgs.flatMap((arg, index) => arg === "--max-time" ? [Number(curlArgs[index + 1])] : []);
+  return { ...result, requests, timeouts };
 }
 
-test("Linux health wait polls past HTTP 200 while BotFleet boots", { skip: process.platform === "win32" }, async (t) => {
-  const status = await probeHealth(t, [
-    { body: '{"app":"botfleet","ready":false,"booting":true}' },
+const readyHealth = '{"app":"botfleet","ready":true,"degraded":false}';
+const bootingHealth = '{"app":"botfleet","ready":false,"booting":true}';
+const healthRequest = ["GET", "/api/health"];
+
+test("Linux readiness keeps polling past 60 seconds and rejects a degraded harness", { skip: process.platform === "win32" }, async (t) => {
+  const result = await probeHealth(t, [
+    { body: bootingHealth },
     { body: '{"app":"botfleet","ready":true,"degraded":true}' },
+    { body: readyHealth },
   ]);
-  assert.equal(status, 0);
+  assert.equal(result.status, 0);
+  assert.deepEqual(result.requests, [healthRequest, healthRequest, healthRequest]);
+});
+
+test("Linux readiness accepts a slow response", { skip: process.platform === "win32" }, async (t) => {
+  const result = await probeHealth(t, [{ delay: 2_200, body: readyHealth }]);
+  assert.equal(result.status, 0);
+  assert.deepEqual(result.requests, [healthRequest]);
+  assert.deepEqual(result.timeouts, [10]);
+});
+
+test("Linux readiness caps the final probe to the deadline", { skip: process.platform === "win32" }, async (t) => {
+  const result = await probeHealth(t, [{ body: bootingHealth }], { elapsedPerSleep: 175 });
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.requests, [healthRequest, healthRequest]);
+  assert.deepEqual(result.timeouts, [10, 5]);
 });
 
 test("Linux health wait times out on unsuitable responses", { skip: process.platform === "win32" }, async (t) => {
   for (const [name, response] of Object.entries({
     malformed: { body: '{"app":"botfleet",' },
     "wrong app": { body: '{"app":"another-app","ready":true}' },
-    "still booting": { body: '{"app":"botfleet","ready":false}' },
+    "still booting": { body: bootingHealth },
     "non-boolean readiness": { body: '{"app":"botfleet","ready":"true"}' },
-    "HTTP failure": { status: 503, body: '{"app":"botfleet","ready":true}' },
+    degraded: { body: '{"app":"botfleet","ready":true,"degraded":true}' },
+    "HTTP failure": { status: 503, body: readyHealth },
   })) {
     await t.test(name, async (subtest) => {
-      assert.equal(await probeHealth(subtest, [response]), 1);
+      const result = await probeHealth(subtest, [response]);
+      assert.equal(result.status, 1);
+      assert.deepEqual(result.requests, [healthRequest, healthRequest, healthRequest]);
+      assert.equal(result.stderr, "");
     });
   }
+});
+
+test("Linux readiness fails before probing when the bundled parser is unavailable", { skip: process.platform === "win32" }, async (t) => {
+  for (const parser of ["missing", "broken"]) {
+    await t.test(parser, async (subtest) => {
+      const result = await probeHealth(subtest, [{ body: readyHealth }], { parser });
+      assert.equal(result.status, 2);
+      assert.deepEqual(result.requests, []);
+      assert.match(result.stderr, /cannot start readiness parser .*node\/bin\/node/);
+    });
+  }
+});
+
+test("Linux readiness stops after a terminal parser error", { skip: process.platform === "win32" }, async (t) => {
+  const result = await probeHealth(t, [{ body: readyHealth }], { parser: "rejecting" });
+  assert.equal(result.status, 2);
+  assert.deepEqual(result.requests, [healthRequest]);
+  assert.match(result.stderr, /readiness parser .* failed with exit status 1/);
+});
+
+test("Linux updater dry run describes readiness without probing", { skip: process.platform === "win32" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "botfleet-update-dry-run-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const code = join(root, "code");
+  mkdirSync(join(code, ".git"), { recursive: true });
+  const script = join(root, "update.sh");
+  copyFileSync(join(directory, "update.sh"), script);
+  writeFileSync(join(root, "common.sh"), `
+    . "$COMMON_UNDER_TEST"
+    require_root() { :; }
+    require_under_volume() { :; }
+    as_user() { :; }
+    systemctl() { [ "$1" = is-active ]; }
+    wait_for_health() { echo "unexpected health probe" >&2; return 2; }
+  `);
+  const result = await runBash([script, "--dry-run"], {
+    env: { PATH: process.env.PATH, COMMON_UNDER_TEST: commonSh, BF_ROOT: root, BF_CODE: code, HARNESS_PORT: "47001" },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /would wait for http:\/\/127\.0\.0\.1:47001\/api\/health to report ready/);
+  assert.equal(result.stderr, "");
 });

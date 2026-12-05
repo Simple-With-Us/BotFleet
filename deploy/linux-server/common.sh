@@ -219,27 +219,45 @@ tailscale_dns_name() {
   printf '%s' "$name"
 }
 
-# Wait for the BotFleet harness to finish booting. HTTP 200 alone means it is listening.
+# Allow a full boot after the harness binds, including provider and vault initialization.
+HARNESS_READY_TIMEOUT_SECONDS=180
+
+# Return 1 if the harness never becomes healthy, or 2 if the bundled parser fails.
 wait_for_health() {
   local port="${1:-$HARNESS_PORT}"
-  local deadline=$((SECONDS + 60))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    if (
-      set -o pipefail
-      curl -q --noproxy '*' --max-time 2 -fs "http://127.0.0.1:${port}/api/health" |
-        as_user "$BF_ROOT/node/bin/node" -e '
-          const { readFileSync } = require("node:fs");
-          try {
-            const health = JSON.parse(readFileSync(0, "utf8"));
-            process.exitCode = health?.app === "botfleet" && health.ready === true ? 0 : 1;
-          } catch {
-            process.exitCode = 1;
-          }
-        '
-    ) >/dev/null 2>&1; then
-      return 0
+  local parser="$BF_ROOT/node/bin/node"
+  local deadline=$((SECONDS + HARNESS_READY_TIMEOUT_SECONDS))
+  local remaining probe_timeout health parser_status
+  if [ ! -x "$parser" ] || ! as_user "$parser" -e 'require("node:fs")' </dev/null >/dev/null 2>&1; then
+    printf 'error: cannot start readiness parser %s as %s\n' "$parser" "$BF_USER" >&2
+    return 2
+  fi
+
+  while :; do
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || break
+    probe_timeout=$((remaining < 10 ? remaining : 10))
+    if health="$(curl -q --noproxy '*' --connect-timeout 2 --max-time "$probe_timeout" -fs "http://127.0.0.1:${port}/api/health")"; then
+      if as_user "$parser" -e '
+        const { readFileSync } = require("node:fs");
+        const body = readFileSync(0, "utf8");
+        let health;
+        try { health = JSON.parse(body); } catch { process.exit(3); }
+        process.exitCode = health?.app === "botfleet" && health.ready === true && health.degraded !== true ? 0 : 3;
+      ' <<<"$health"; then
+        return 0
+      else
+        parser_status=$?
+        if [ "$parser_status" -ne 3 ]; then
+          printf 'error: readiness parser %s failed with exit status %s\n' "$parser" "$parser_status" >&2
+          return 2
+        fi
+      fi
     fi
-    sleep 2
+    remaining=$((deadline - SECONDS))
+    if [ "$remaining" -gt 0 ]; then
+      sleep "$((remaining < 2 ? remaining : 2))"
+    fi
   done
   return 1
 }

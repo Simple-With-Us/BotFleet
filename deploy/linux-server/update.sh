@@ -62,10 +62,14 @@ say "restarting the harness and the owner gate"
 run systemctl restart "$SERVER_UNIT" "$GATE_UNIT"
 
 say "waiting for the harness to become ready"
-if wait_for_health "$HARNESS_PORT"; then
+if [ "$DRY_RUN" -eq 1 ]; then
+  note "would wait for http://127.0.0.1:${HARNESS_PORT}/api/health to report ready"
+elif wait_for_health "$HARNESS_PORT"; then
   note "the harness is healthy on 127.0.0.1:${HARNESS_PORT}"
+elif [ "$?" -eq 1 ]; then
+  die "the harness did not become ready at http://127.0.0.1:${HARNESS_PORT}/api/health within ${HARNESS_READY_TIMEOUT_SECONDS}s; check $BF_ROOT/logs/server.log"
 else
-  die "the harness did not become ready at http://127.0.0.1:${HARNESS_PORT}/api/health within 60s; check $BF_ROOT/logs/server.log"
+  exit 1
 fi
 
 note "$SERVER_UNIT: $(systemctl is-active "$SERVER_UNIT" || true)"

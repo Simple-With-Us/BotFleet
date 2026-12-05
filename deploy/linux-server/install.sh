@@ -279,8 +279,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 if wait_for_health "$HARNESS_PORT"; then
   note "the harness is healthy on 127.0.0.1:${HARNESS_PORT}"
+elif [ "$?" -eq 1 ]; then
+  die "the harness did not become ready at http://127.0.0.1:${HARNESS_PORT}/api/health within ${HARNESS_READY_TIMEOUT_SECONDS}s; check $BF_ROOT/logs/server.log"
 else
-  die "the harness did not become ready at http://127.0.0.1:${HARNESS_PORT}/api/health within 60s; check $BF_ROOT/logs/server.log"
+  exit 1
 fi
 
 dns_name="$(tailscale_dns_name || true)"
