@@ -94,12 +94,17 @@ public actor CodexAppServerRunner: EngineDriver {
         }
 
         let spec = Self.buildSpawnSpec(executable: executable, input: input)
-        let session = try await launcher.launch(
+        try Task.checkCancellation()
+        let session = try await launcher.launchTurn(
             spec: spec,
             threadId: input.threadId,
             engineId: engineId,
             botId: input.botId
         )
+        if Task.isCancelled {
+            await session.cancelAndWaitForExit()
+            throw CancellationError()
+        }
         let sessionToken = UUID()
         activeSessions[input.threadId] = session
         activeSessionTokens[input.threadId] = sessionToken

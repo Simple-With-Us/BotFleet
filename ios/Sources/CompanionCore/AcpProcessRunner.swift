@@ -305,7 +305,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         )
         let session: EngineProcessSession
         do {
-            session = try await launcher.launch(
+            try Task.checkCancellation()
+            session = try await launcher.launchTurn(
                 spec: spec,
                 threadId: input.threadId,
                 engineId: engineId,
@@ -314,6 +315,11 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         } catch {
             reservedThreads.remove(input.threadId)
             throw error
+        }
+        if Task.isCancelled {
+            await session.cancelAndWaitForExit()
+            reservedThreads.remove(input.threadId)
+            throw CancellationError()
         }
         let sessionToken = UUID()
         activeSessions[input.threadId] = session
@@ -422,7 +428,9 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                     sessionId = createdId
                 }
 
-                await self?.recordSessionId(threadId: threadId, sessionId: sessionId)
+                if !session.isRoomProcess {
+                    await self?.recordSessionId(threadId: threadId, sessionId: sessionId)
+                }
                 continuation.yield(.sessionStarted(sessionId: sessionId))
 
                 // 3. Apply model & session config options (`session/set_config_option`).
@@ -588,7 +596,13 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         guard let session = activeSessions.removeValue(forKey: threadId) else { return }
         activeSessionTokens.removeValue(forKey: threadId)
         quietEvidenceByThread.removeValue(forKey: threadId)
-        if let sessionId = activeSessionIds.removeValue(forKey: threadId) {
+        let sessionId = activeSessionIds.removeValue(forKey: threadId)
+        if session.isRoomProcess {
+            // An advisory frame must never hold up the hard stop on a full pipe.
+            await session.cancelAndWaitForExit()
+            return
+        }
+        if let sessionId {
             let cancelFrame: [String: Any] = [
                 "jsonrpc": "2.0",
                 "method": "session/cancel",

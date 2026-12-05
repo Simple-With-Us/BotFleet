@@ -26,7 +26,10 @@ enum NativeRoomRouting {
         }
         if !found.isEmpty { return found }
         if policy.kind == "everyone" { return available }
-        if policy.kind == "member" { return available.filter { $0.id == policy.botId } }
+        // Older native Rooms persisted a selected member as "agent".
+        if policy.kind == "member" || policy.kind == "agent" {
+            return available.filter { $0.id == policy.botId }
+        }
         return []
     }
 
