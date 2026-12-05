@@ -140,6 +140,12 @@ final class Session: ObservableObject {
     @Published private var dialedHostName: String?
     private var client: CompanionClient? {
         didSet {
+            if oldValue?.connection.id != client?.connection.id
+                || oldValue?.connection.baseURL != client?.connection.baseURL {
+                notificationRouteGeneration &+= 1
+                clearNotificationFocus()
+                if notificationChat != nil { notificationChat = nil }
+            }
             let name = client?.connection.name
             if dialedHostName != name {
                 dialedHostName = name
@@ -325,6 +331,9 @@ final class Session: ObservableObject {
     /// is available. Retain the last explicitly tapped destination until the
     /// paired client can be rebuilt after unlock.
     private var pendingNotification: NotificationTarget?
+    private var notificationRouteGeneration = 0
+    private var notificationOpenGeneration = 0
+    private var notificationFocusedMessageID: String?
 
     static let connectionKey = CompanionConnectionStore.connectionKey
     /// The last `PostedPushToken` this phone successfully posted — see
@@ -870,7 +879,15 @@ final class Session: ObservableObject {
         }
         if client != nil, let pendingNotification {
             self.pendingNotification = nil
-            Task { [weak self] in await self?.openNotification(pendingNotification) }
+            let pairing = pairingGeneration
+            let route = notificationRouteGeneration
+            let request = notificationOpenGeneration
+            Task { [weak self] in
+                guard let self, self.pairingGeneration == pairing,
+                      self.notificationRouteGeneration == route,
+                      self.notificationOpenGeneration == request else { return }
+                await self.openNotification(pendingNotification)
+            }
         }
         // back before the grace period ran out: keep the stream, drop the task
         endLinger()
@@ -1243,6 +1260,7 @@ final class Session: ObservableObject {
     private func hydrateSnapshot(using requestClient: CompanionClient? = nil) async throws -> SnapshotHydrationOutcome {
         guard let requestClient = requestClient ?? client else { return .pairingChanged }
         let generation = pairingGeneration
+        let route = notificationRouteGeneration
         let hydrationToken = state.hydrationToken
         let previousBots = state.bots
         let previousRooms = state.rooms
@@ -1251,7 +1269,9 @@ final class Session: ObservableObject {
         let previousPending = state.pendingQueued
         let fleet = try await requestClient.fleet(messages: 1)
         try Task.checkCancellation()
-        guard pairingGeneration == generation else { return .pairingChanged }
+        guard pairingGeneration == generation, notificationRouteGeneration == route,
+              client?.connection.id == requestClient.connection.id,
+              client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
         NotificationCoordinator.shared.setBadge(state.unreadCount)
@@ -2607,6 +2627,7 @@ final class Session: ObservableObject {
 
     func consumeFocus(_ messageId: String) {
         if focusedMessageId == messageId { focusedMessageId = nil }
+        if notificationFocusedMessageID == messageId { notificationFocusedMessageID = nil }
     }
 
     func createTask(for bot: Bot, title: String?) async {
@@ -4197,6 +4218,8 @@ final class Session: ObservableObject {
     // MARK: - Notification navigation
 
     func openNotification(_ target: NotificationTarget) async {
+        notificationOpenGeneration &+= 1
+        clearNotificationFocus()
         guard let client else {
             // Do not carry a stale destination into a future, unrelated
             // pairing. Only a saved connection waiting for Keychain access is
@@ -4210,32 +4233,99 @@ final class Session: ObservableObject {
             return
         }
         pendingNotification = nil
+        let pairing = pairingGeneration
+        let route = notificationRouteGeneration
+        let request = notificationOpenGeneration
+        let wantsExactCard = target.requestId != nil && (target.kind == "approval" || target.kind == "question")
+        func isCurrent() -> Bool {
+            !Task.isCancelled && pairingGeneration == pairing
+                && notificationRouteGeneration == route && notificationOpenGeneration == request
+        }
+        func ownsTarget(_ bot: Bot) -> Bool {
+            bot.threadId == target.threadId || bot.tasks?.contains(where: { $0.threadId == target.threadId }) == true
+        }
         do {
             var bot = state.bot(target.botId)
-            if bot == nil {
+            let roomIsKnown = state.rooms.contains { $0.threadId == target.threadId }
+            if !roomIsKnown, bot == nil || (wantsExactCard && bot.map(ownsTarget) != true) {
                 if case .pairingChanged = try await hydrateSnapshot(using: client) { return }
+                guard isCurrent() else { return }
                 bot = state.bot(target.botId)
             }
             // A room's approval/question notification carries the asker bot
             // with the ROOM's thread id — open the room rather than asking
             // the bot to switch to a thread it does not own (a 404).
+            let chat: Chat
             if let room = state.rooms.first(where: { $0.threadId == target.threadId }) {
-                notificationChat = .room(room)
-                return
-            }
-            guard var selected = bot else { throw APIError.status(code: 404, message: "That bot no longer exists.") }
-            if target.requiresTaskSwitch(activeThreadId: selected.threadId) {
-                do {
-                    selected = try await client.switchTask(botId: selected.id, threadId: target.threadId)
-                    state.apply(.bot(selected))
-                } catch {
-                    // The thread may be gone (task deleted, stale payload).
-                    // Landing in the bot's current chat still beats an error
-                    // banner and no navigation at all.
+                chat = .room(room)
+            } else {
+                guard var selected = bot else {
+                    throw APIError.status(code: 404, message: "That bot no longer exists.")
                 }
+                if target.requiresTaskSwitch(activeThreadId: selected.threadId),
+                   !wantsExactCard || ownsTarget(selected) {
+                    do {
+                        let switched = try await client.switchTask(botId: selected.id, threadId: target.threadId)
+                        guard isCurrent() else { return }
+                        if switched.id == selected.id, switched.threadId == target.threadId {
+                            selected = switched
+                            state.apply(.bot(switched))
+                        }
+                    } catch {
+                        // A stale task can still open the bot's current chat.
+                        // Don't search for the notification card in that chat.
+                        guard isCurrent() else { return }
+                    }
+                }
+                chat = .bot(selected)
             }
-            notificationChat = .bot(selected)
-        } catch { recordActionError(error) }
+
+            func exactCard() -> String? {
+                let activeLeafID: String?
+                switch chat {
+                case .bot(let bot):
+                    guard let current = state.bot(bot.id), current.threadId == chat.threadId else { return nil }
+                    activeLeafID = current.activeLeafId
+                case .room(let room):
+                    guard state.rooms.contains(where: { $0.id == room.id && $0.threadId == chat.threadId })
+                    else { return nil }
+                    activeLeafID = nil
+                }
+                return target.pendingCardMessageID(in: state, resolvedThreadID: chat.threadId, activeLeafID: activeLeafID)
+            }
+            guard isCurrent() else { return }
+            notificationChat = chat
+            var messageID = exactCard()
+            if messageID == nil, wantsExactCard, chat.threadId == target.threadId,
+               let requestID = target.requestId {
+                // Cold hydration keeps a one-message preview. Fetch just the
+                // newest page for the resolved thread if we haven't seen the card.
+                let heldMessages = state.transcript(forThread: chat.threadId)
+                guard !heldMessages.contains(where: { $0.card?.requestId == requestID }) else { return }
+                let page = try? await client.messages(threadId: chat.threadId)
+                guard isCurrent(),
+                      notificationChat == chat || NotificationCoordinator.shared.viewingThreadId == chat.threadId
+                else { return }
+                if let page, state.transcript(forThread: chat.threadId) == heldMessages {
+                    state.merge(page, intoThread: chat.threadId)
+                }
+                messageID = exactCard()
+            }
+            guard isCurrent() else { return }
+            if let messageID {
+                notificationFocusedMessageID = messageID
+                focusedMessageId = messageID
+            }
+        } catch {
+            if isCurrent() { recordActionError(error) }
+        }
+    }
+
+    private func clearNotificationFocus() {
+        if let anchor = notificationFocusedMessageID, focusedMessageId == anchor {
+            focusedMessageId = nil
+        }
+        notificationFocusedMessageID = nil
     }
 
     func consumeNotificationChat() { notificationChat = nil }

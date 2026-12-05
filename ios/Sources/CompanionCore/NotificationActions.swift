@@ -125,6 +125,30 @@ public enum NotificationActionRoute: Equatable, Sendable {
 }
 
 public extension NotificationTarget {
+    /// A local Open-only follow-up carries the original request identity.
+    var followUpUserInfo: [String: String] {
+        var info = ["botId": botId, "threadId": threadId]
+        info["requestId"] = requestId
+        info["kind"] = kind
+        return info
+    }
+
+    /// Resolve only an unambiguous pending card in the conversation that
+    /// actually opened. A stale task switch can leave a different chat open.
+    func pendingCardMessageID(
+        in state: CompanionState, resolvedThreadID: String, activeLeafID: String?
+    ) -> String? {
+        guard resolvedThreadID == threadId, let requestId,
+              kind == "approval" || kind == "question" else { return nil }
+        let matches = state.visibleTranscript(forThread: resolvedThreadID, activeLeafId: activeLeafID).filter {
+            $0.kind == .options && $0.card?.requestId == requestId
+        }
+        guard matches.count == 1, let match = matches.first,
+              match.card?.isPending == true,
+              match.card?.isPermission == (kind == "approval") else { return nil }
+        return match.id
+    }
+
     /// Route a `UNNotificationResponse`, already unpacked into its two
     /// primitive fields, to what should happen next.  Local and remote
     /// notifications carry the same top-level `threadId`/`botId` keys (see
