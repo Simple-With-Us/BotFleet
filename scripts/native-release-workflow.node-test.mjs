@@ -28,7 +28,9 @@ const releaseJobSchema = z.object({
   needs: z.array(z.string()),
   steps: z.array(releaseStepSchema),
 });
+const concurrencySchema = z.object({ group: z.string(), "cancel-in-progress": z.boolean(), queue: z.literal("max") });
 const releaseWorkflowSchema = z.object({
+  concurrency: concurrencySchema,
   on: z.object({
     workflow_dispatch: z.object({
       inputs: z.object({ "promote-tag": z.object({ type: z.string() }) }),
@@ -39,7 +41,7 @@ const releaseWorkflowSchema = z.object({
     prepare: z.object({ if: z.string(), steps: z.array(releaseStepSchema) }),
     publish: releaseJobSchema,
     promote: releaseJobSchema.extend({
-      concurrency: z.object({ "cancel-in-progress": z.boolean() }),
+      concurrency: concurrencySchema,
       permissions: z.object({ contents: z.string() }),
     }),
   }),
@@ -206,7 +208,16 @@ test("only the guarded promotion job advances Latest", () => {
   assert.equal(step.env.INPUT_VERSION, "${{ inputs.version }}");
   assert.equal(step.env.INPUT_BUILD, "${{ inputs.build }}");
   assert.equal(step.env.INFISICAL_NATIVE_RELEASE_READ_TOKEN, "${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}");
-  assert.equal(promote.concurrency["cancel-in-progress"], false);
+  assert.deepEqual(validatedWorkflow.concurrency, {
+    group: "native-mac-release-${{ inputs.draft && 'published' || github.run_id }}",
+    "cancel-in-progress": false,
+    queue: "max",
+  });
+  assert.deepEqual(promote.concurrency, {
+    group: "native-mac-stable-latest",
+    "cancel-in-progress": false,
+    queue: "max",
+  });
   assert.equal(promote.permissions.contents, "write");
 });
 
@@ -392,9 +403,37 @@ test("native draft attachment fails closed on inventory, source, and same-name a
   const run = parseYaml(workflow).jobs.draft.steps.find((step) => step.id === "attach").run;
   assert.match(run, /gh api --paginate --slurp/);
   assert.match(run, /native-mac-build-plan\.mjs fresh/);
-  assert.match(run, /select\(\.draft and \.target_commitish == \$sha\)/);
+  assert.match(run, /\.tag_name == \$tag and \.draft == true/);
+  assert.match(run, /\.target_commitish == \$sha/);
+  assert.match(run, /draft does not name the pinned source commit/);
+  assert.match(run, /draft has no valid release ID/);
   assert.match(run, /refusing to replace/);
   assert.doesNotMatch(run, /--clobber/);
+});
+
+test("draft attachment reports why a release cannot be reused before uploading", () => {
+  const attach = parseYaml(workflow).jobs.draft.steps.find((step) => step.id === "attach");
+  const checks = attach.run.slice(attach.run.indexOf('if ! jq -e --arg tag'), attach.run.indexOf("expected='{}'"));
+  const tag = "v0.1.0-202612051200-native", sha = "a".repeat(40);
+  const entry = { id: 42, tag_name: tag, target_commitish: sha, draft: true };
+  for (const [record, diagnostic] of [
+    [entry, null],
+    [{ ...entry, draft: false }, /not the intended draft/],
+    [{ ...entry, tag_name: "v0.1.0-202612051201-native" }, /not the intended draft/],
+    [{ ...entry, target_commitish: "main" }, /does not name the pinned source commit/],
+    [{ ...entry, id: "42" }, /no valid release ID/],
+  ]) {
+    const result = spawnSync("bash", ["-e", "-c", checks + 'printf "%s" "$release_id"'], {
+      encoding: "utf8", env: { ...process.env, tag, SHA: sha, existing: JSON.stringify(record) },
+    });
+    if (diagnostic) {
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stdout, diagnostic);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "42");
+    }
+  }
 });
 
 test("the native archive job captures the version and build once and hands its artifact downstream", () => {
@@ -408,6 +447,7 @@ test("the native archive job captures the version and build once and hands its a
   assert.match(mac.steps[inventory].run, /gh api --paginate --slurp/);
   assert.match(mac.steps[inventory].run, /curl -fsSL/);
   assert.doesNotMatch(mac.steps[id].run, /gh api|curl/);
+  assert.match(mac.steps[id].run, /"\$RUNNER_TEMP\/stable-native-appcast\.xml" ""/);
   assert.match(mac.steps[id].run, /plan=\$\(node \.release-workflow\/scripts\/native-mac-build-plan\.mjs plan/);
   assert.match(mac.steps[id].run, /\$GITHUB_RUN_ATTEMPT/);
   assert.equal(mac.steps[archive].env.BUILD, "${{ steps.identity.outputs.build }}");
@@ -460,14 +500,18 @@ test("native inventory rejects collisions, higher draft and outlier releases, an
   const old = { tag_name: "v1.0.2304-native", draft: false };
   const check = (pages, extra = {}) => assertFreshNativeBuild({ version, build, pages, ...extra });
   assert.doesNotThrow(() => check([[old, { tag_name: "v1.0.999999999999", draft: false }]]));
-  assert.throws(() => check([[old], [candidate]]), /at or below/);
+  for (const bad of [null, {}, [], 7, "tag", { tag_name: " ", draft: false },
+    { tag_name: { toString: "native" }, draft: false }, { tag_name: "v1.0.2304-native", draft: "false" }]) {
+    assert.throws(() => check([[candidate], [bad]]), /Malformed release inventory/);
+  }
+  assert.throws(() => check([[old], [candidate]]), /already has a draft.*original artifacts/);
   assert.doesNotThrow(() => check([[old], [candidate]], { exemptDraftTag: candidate.tag_name }));
   assert.throws(() => check([[{ ...candidate, draft: false }]], { exemptDraftTag: candidate.tag_name }), /at or below/);
   assert.throws(() => check([[old], [{ tag_name: "v0.1.0-202612051201-native", draft: false }]]), /at or below/);
   assert.throws(() => check([[old]], { appcast: "<rss/>" }), /Sparkle/);
   assert.throws(() => check([[old]], { appcast: "<item><sparkle:version>202612051200</sparkle:version><sparkle:shortVersionString>0.1.0</sparkle:shortVersionString></item>" }), /at or below/);
   const otherSuffix = { ...candidate, tag_name: `v${version}-${build}-test-channel` };
-  assert.throws(() => check([[otherSuffix]], { tagSuffix: "-test-channel" }), /at or below/);
+  assert.throws(() => check([[otherSuffix]], { tagSuffix: "-test-channel" }), /already has a draft/);
   assert.doesNotThrow(() => check([[otherSuffix]], { tagSuffix: "-test-channel", exemptDraftTag: otherSuffix.tag_name }));
 });
 

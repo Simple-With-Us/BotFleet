@@ -29,24 +29,38 @@ export function nativeBuildPlan({ clock = new Date(), marketingFloor, version = 
   return { version: plannedVersion, build: plannedBuild };
 }
 
+function isReleaseInventoryEntry(release) {
+  // The release workflow checks out this policy without installing dependencies.
+  /* oxlint-disable anti-slop/no-runtime-typeof -- validate JSON record and scalar types at the release boundary. */
+  return release !== null && typeof release === "object" && !Array.isArray(release) &&
+    typeof release.tag_name === "string" && release.tag_name.trim().length > 0 &&
+    typeof release.draft === "boolean";
+  /* oxlint-enable anti-slop/no-runtime-typeof */
+}
+
 export function assertFreshNativeBuild({ version, build, pages, appcast, exemptDraftTag = "", tagSuffix = "-native" }) {
   if (!versionPattern.test(version) || !timestampPattern.test(build) || !Array.isArray(pages) ||
       pages.length === 0 || !pages.every(Array.isArray) || !/^-[A-Za-z0-9-]+$/.test(tagSuffix) ||
       (exemptDraftTag && exemptDraftTag !== `v${version}-${build}${tagSuffix}`)) {
     throw new Error("Complete native release inventory and a valid build identity are required.");
   }
+  const releases = pages.flat();
+  if (!releases.every(isReleaseInventoryEntry)) throw new Error("Malformed release inventory.");
+
   let floor = 0n;
-  for (const release of pages.flat()) {
-    if (!release || String(release.tag_name) !== release.tag_name ||
-        (release.draft !== true && release.draft !== false)) throw new Error("Malformed release inventory.");
-    const tag = release.tag_name;
-    if (!tag.endsWith(tagSuffix) || (release.draft && tag === exemptDraftTag)) continue;
+  const candidateTag = `v${version}-${build}${tagSuffix}`;
+  for (const { tag_name: tag, draft } of releases) {
+    if (!tag.endsWith(tagSuffix)) continue;
+    if (draft && tag === candidateTag) {
+      if (tag === exemptDraftTag) continue;
+      throw new Error(`Native build ${build} already has a draft. Retry the failed attachment or publication job with the original artifacts, or choose a newer build to archive again.`);
+    }
     const stem = tag.slice(0, -tagSuffix.length);
     const match = nativeTagStem.exec(stem);
     const existing = match?.[2] ?? legacyTagStem.exec(stem)?.[1];
     if (!existing) throw new Error(`Unrecognized native release tag ${tag}.`);
     if (BigInt(existing) > floor) floor = BigInt(existing);
-    if (!release.draft && match && timestampPattern.test(existing) && compareVersions(version, match[1]) < 0) {
+    if (!draft && match && timestampPattern.test(existing) && compareVersions(version, match[1]) < 0) {
       throw new Error(`Native marketing version ${version} is below the published native version ${match[1]}.`);
     }
   }

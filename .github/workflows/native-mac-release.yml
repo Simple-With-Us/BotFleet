@@ -59,6 +59,7 @@ on:
 concurrency:
   group: native-mac-release-${{ inputs.draft && 'published' || github.run_id }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -562,7 +563,18 @@ jobs:
             existing=$(jq -ce --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
               if length == 1 then .[0] else error("native draft identity unavailable") end' "$inventory")
           fi
-          release_id=$(jq -er --arg sha "$SHA" 'select(.draft and .target_commitish == $sha) | .id' <<< "$existing")
+          if ! jq -e --arg tag "$tag" '.tag_name == $tag and .draft == true' <<< "$existing" >/dev/null; then
+            echo "::error::$tag is not the intended draft; refusing to attach native assets."
+            exit 1
+          fi
+          if ! jq -e --arg sha "$SHA" '.target_commitish == $sha' <<< "$existing" >/dev/null; then
+            echo "::error::$tag draft does not name the pinned source commit; refusing to attach native assets."
+            exit 1
+          fi
+          if ! release_id=$(jq -er '.id | select(type == "number" and . > 0 and . == floor)' <<< "$existing"); then
+            echo "::error::$tag draft has no valid release ID; refusing to attach native assets."
+            exit 1
+          fi
           expected='{}'
           for name in "BotFleetMac-$VERSION.zip" "BotFleetMac-$VERSION.dmg" appcast.xml; do
             digest="sha256:$(sha256sum "assets/$name" | cut -d ' ' -f 1)"
@@ -853,6 +865,7 @@ jobs:
     concurrency:
       group: native-mac-stable-latest
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
