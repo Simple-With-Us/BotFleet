@@ -7,11 +7,40 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { parse as parseYaml } from "yaml";
+import { z } from "zod";
 import { generateAppcast } from "./native-appcast.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const workflow = readFileSync(join(ROOT, ".github/workflows/native-mac-release.yml"), "utf8");
 const localScript = readFileSync(join(ROOT, "scripts/mac-package.sh"), "utf8");
+const releaseStepSchema = z.object({
+  id: z.string().optional(),
+  name: z.string().optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  run: z.string().optional(),
+});
+const releaseJobSchema = z.object({
+  if: z.string(),
+  needs: z.array(z.string()),
+  steps: z.array(releaseStepSchema),
+});
+const releaseWorkflowSchema = z.object({
+  on: z.object({
+    workflow_dispatch: z.object({
+      inputs: z.object({ "promote-tag": z.object({ type: z.string() }) }),
+    }),
+  }),
+  env: z.object({ NATIVE_TAG_SUFFIX: z.string().min(1) }),
+  jobs: z.object({
+    prepare: z.object({ if: z.string() }),
+    publish: releaseJobSchema,
+    promote: releaseJobSchema.extend({
+      concurrency: z.object({ "cancel-in-progress": z.boolean() }),
+      permissions: z.object({ contents: z.string() }),
+    }),
+  }),
+});
+const validatedWorkflow = releaseWorkflowSchema.parse(parseYaml(workflow));
 
 test("only the native Mac target links Sparkle and retains explicit public update metadata", () => {
   const project = parseYaml(readFileSync(join(ROOT, "ios/project.yml"), "utf8"));
@@ -144,7 +173,7 @@ test("the native workflow is dispatch-only and publishes in the same run", () =>
   // waits on a manual publish.  The publish job runs after the asset
   // jobs, flips the assembled draft live, and the flip step is the one
   // place --draft=false may appear.
-  const publish = parseYaml(workflow).jobs.publish;
+  const { publish } = validatedWorkflow.jobs;
   assert.deepEqual([...publish.needs].sort(), ["draft", "native-host-draft", "prepare"]);
   assert.match(publish.if, /needs\.draft\.result == 'success'/);
   // A skipped host attach counts only when no host was requested:  a
@@ -156,15 +185,14 @@ test("the native workflow is dispatch-only and publishes in the same run", () =>
 });
 
 test("only the guarded promotion job advances Latest", () => {
-  const parsed = parseYaml(workflow);
-  const { prepare, publish, promote } = parsed.jobs;
+  const { prepare, publish, promote } = validatedWorkflow.jobs;
   const flip = publish.steps.find((step) => step.id === "publish");
   assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false --latest=false/);
-  assert.equal(parsed.on.workflow_dispatch.inputs["promote-tag"].type, "string");
+  assert.equal(validatedWorkflow.on.workflow_dispatch.inputs["promote-tag"].type, "string");
   assert.equal(prepare.if, "${{ !inputs.promote-tag }}");
   assert.deepEqual(promote.needs, ["prepare", "publish"]);
   assert.match(promote.if, /!cancelled\(\) && \(inputs\.promote-tag != '' \|\|/);
-  assert.match(promote.if, /github\.ref == 'refs\/heads\/main' && needs\.publish\.result == 'success' && needs\.prepare\.outputs\.sha == github\.sha/);
+  assert.match(promote.if, /github\.ref == 'refs\/heads\/main' && github\.ref_protected == true && needs\.publish\.result == 'success' && needs\.prepare\.outputs\.sha == github\.sha/);
   const step = promote.steps.find((entry) => entry.run);
   assert.equal(step.env.PREPARED_SHA, "${{ needs.prepare.outputs.sha }}");
   assert.equal(step.env.INFISICAL_NATIVE_RELEASE_READ_TOKEN, "${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}");
@@ -178,8 +206,9 @@ const priorTag = "v0.1.0-202612022143-native";
 function runPromotion({ tag = stableTag, latest = priorTag, ref = "refs/heads/main", draft = false,
   prerelease = false, missing = false, corrupt = false, foreignEnclosure = false,
   stuckLatest = false, inputRef = "", automatic = false, corruptMetadata = false, legacyAsset = false,
+  suffix = validatedWorkflow.env.NATIVE_TAG_SUFFIX, candidate = stableTag,
   preparedSHA = automatic ? "a".repeat(40) : "" } = {}) {
-  const step = parseYaml(workflow).jobs.promote.steps.find((entry) => entry.run);
+  const step = validatedWorkflow.jobs.promote.steps.find((entry) => entry.run);
   const directory = mkdtempSync(join(tmpdir(), "botfleet-stable-release-"));
   try {
     const bin = join(directory, "bin"), fixture = join(directory, "fixture");
@@ -193,13 +222,13 @@ function runPromotion({ tag = stableTag, latest = priorTag, ref = "refs/heads/ma
     writeFileSync(join(fixture, dmg), "test disk image");
     writeFileSync(join(fixture, `${zip}.edsig`), sign(null, bytes, privateKey).toString("base64"));
     generateAppcast({ releaseDir: fixture, version: "0.1.0", build: "202612031201",
-      tag: foreignEnclosure ? priorTag : stableTag });
+      tag: foreignEnclosure ? priorTag : candidate });
     if (corrupt) writeFileSync(join(fixture, zip), "bad  archive");
     const names = [zip, "appcast.xml", "BotFleetNativeHost-0.1.0-202612031201.dmg"];
     if (!missing) names.push(dmg);
     if (legacyAsset) names.push("latest-mac.yml");
     writeFileSync(join(fixture, "release.json"), JSON.stringify({
-      id: 42, tag_name: stableTag, draft, prerelease, published_at: "2026-12-03T18:01:00Z",
+      id: 42, tag_name: candidate, draft, prerelease, published_at: "2026-12-03T18:01:00Z",
       assets: names.map((name, id) => {
         const data = [zip, dmg, "appcast.xml"].includes(name) ? readFileSync(join(fixture, name)) : Buffer.from("auxiliary asset");
         const size = data.length + Number(corruptMetadata && name === dmg);
@@ -235,7 +264,7 @@ fi
       cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`,
         FIXTURE: fixture, FIXTURE_KEY: key, REAL_NODE: process.execPath, LATEST_FIXTURE: latest,
         STUCK_LATEST: String(stuckLatest), GITHUB_REF: ref, INPUT_REF: inputRef, INPUT_DRAFT: "false",
-        INPUT_UNSIGNED: "false", INPUT_HOST: "false", CANDIDATE: stableTag,
+        INPUT_UNSIGNED: "false", INPUT_HOST: "false", CANDIDATE: candidate, NATIVE_TAG_SUFFIX: suffix,
         GITHUB_SHA: "a".repeat(40), PREPARED_SHA: preparedSHA,
         PROMOTE_TAG: automatic ? "" : tag, PUBLISHED_TAG: automatic ? tag : "", RELEASES_REPO: "Simple-With-Us/BotFleet" },
     });
@@ -260,6 +289,14 @@ test("manual and automatic stable promotion patch only Latest after verifying th
   assert.equal(current.status, 0, current.output);
   assert.match(current.output, /already Latest/);
   assert.equal(current.patch, undefined);
+});
+
+test("stable promotion uses the configured suffix and orders different build lengths numerically", () => {
+  const suffix = "-native.release";
+  const candidate = "v0.1.0-202612031201" + suffix;
+  const result = runPromotion({ tag: candidate, latest: "v0.1.0-99999999999" + suffix, suffix, candidate });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.patch, /make_latest=true/);
 });
 
 test("stable promotion refuses bad inputs, release state, artifacts and backward builds before writing", () => {
