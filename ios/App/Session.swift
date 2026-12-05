@@ -1240,6 +1240,7 @@ final class Session: ObservableObject {
                 log.notice("stream ended without an error")
                 offlineMessage = "Lost the connection."
             } catch let error as APIError where error.isUnauthorized {
+                guard !Task.isCancelled else { return }
                 // A refusal on a server route is the server's pairing gone,
                 // and says nothing about the Mac's: that pairing is dropped
                 // and the walk goes on. From the Mac it is the whole pairing.
@@ -1938,9 +1939,12 @@ final class Session: ObservableObject {
                 receipts.recordSuccess(hex, pairingID: pairingID)
                 savePushTokenReceipts(receipts)
             } catch let error as APIError where error.isUnauthorized {
-                if pairingGeneration == generation, hasPushTokenPairing(pairingID),
-                   self.client?.connection.id == pairingID,
-                   self.client?.connection.baseURL == endpoint {
+                guard pairingGeneration == generation, hasPushTokenPairing(pairingID),
+                      self.client?.connection.id == pairingID,
+                      self.client?.connection.baseURL == endpoint else { continue }
+                if connection?.bridgeConnection?.id == pairingID {
+                    forgetServerPairing()
+                } else {
                     status = .unauthorized
                 }
             } catch {
