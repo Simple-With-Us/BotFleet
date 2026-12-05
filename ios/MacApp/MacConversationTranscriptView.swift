@@ -1,3 +1,4 @@
+import AppKit
 import CompanionCore
 import Observation
 import SwiftUI
@@ -67,6 +68,16 @@ struct MacConversationTranscriptView: View {
                                 )
                             }
                         }
+                        .background(alignment: .topLeading) {
+                            if #unavailable(macOS 15.0) {
+                                MacTranscriptLiveScroll { driver in
+                                    updateLegacyScrollPhase(driver, proxy: proxy)
+                                }
+                                .frame(width: 0, height: 0)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                            }
+                        }
                     }
                     .coordinateSpace(name: TranscriptScrollSpace.viewport)
                     .modifier(MacTranscriptScrollAnchors { driver, settled in
@@ -90,7 +101,13 @@ struct MacConversationTranscriptView: View {
                         }
                         messageToRestore = nil
                     }
-                    .onDisappear(perform: cancelPendingFollow)
+                    .onDisappear {
+                        if #unavailable(macOS 15.0) {
+                            updateScrollPhase(.system, settled: nil, proxy: proxy)
+                        } else {
+                            cancelPendingFollow()
+                        }
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         MacTranscriptLatestButton(tracking: scrollTracking) {
                             cancelPendingFollow()
@@ -277,6 +294,16 @@ struct MacConversationTranscriptView: View {
         if nextFollow.shouldRepin(at: settled, driver: .system) { scheduleFollow(proxy) }
     }
 
+    private func updateLegacyScrollPhase(_ driver: TranscriptScrollDriver, proxy: ScrollViewProxy) {
+        if driver == .system {
+            // A delayed wheel settlement cannot end a newer Jump to Latest.
+            guard scrollTracking.driver == .finger || scrollTracking.driver == .momentum else { return }
+            updateScrollPhase(.system, settled: scrollTracking.viewport?.sample, proxy: proxy)
+        } else if driver != scrollTracking.driver {
+            updateScrollPhase(driver, settled: nil, proxy: proxy)
+        }
+    }
+
     private func scheduleFollow(_ proxy: ScrollViewProxy) {
         guard scrollTracking.follow.isFollowing, !isRestoringHistory, scrollTracking.driver == .system else { return }
         let delay: Double
@@ -313,13 +340,25 @@ struct MacConversationTranscriptView: View {
         scrollTracking.lastFollow = now
         // Putting the final marker at the top clamps to the actual bottom
         // even when the lazy stack has only estimated the marker's position.
+        let scroll = { proxy.scrollTo(TranscriptAnchor.latest, anchor: .top) }
         if animated && !reduceMotion {
-            scrollTracking.appJumpUntil = now + 0.3
-            withAnimation(.smooth(duration: 0.3)) {
-                proxy.scrollTo(TranscriptAnchor.latest, anchor: .top)
+            let duration = 0.3
+            let jumpUntil = now + duration
+            scrollTracking.appJumpUntil = jumpUntil
+            if #available(macOS 15.0, *) {
+                withAnimation(.smooth(duration: duration), scroll)
+            } else {
+                updateScrollPhase(.animation, settled: nil, proxy: proxy)
+                withAnimation(.smooth(duration: duration), scroll)
+                // A SwiftUI transaction completion can precede the native scroll.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(duration))
+                    guard scrollTracking.driver == .animation, scrollTracking.appJumpUntil == jumpUntil else { return }
+                    updateScrollPhase(.system, settled: scrollTracking.viewport?.sample, proxy: proxy)
+                }
             }
         } else {
-            withoutScrollAnimation { proxy.scrollTo(TranscriptAnchor.latest, anchor: .top) }
+            withoutScrollAnimation(scroll)
         }
     }
 
@@ -427,6 +466,93 @@ private struct MacTranscriptScrollAnchors: ViewModifier {
                 }
         } else {
             content
+        }
+    }
+}
+
+private struct MacTranscriptLiveScroll: NSViewRepresentable {
+    let phaseChanged: (TranscriptScrollDriver) -> Void
+
+    func makeNSView(context: Context) -> Observer {
+        let view = Observer(frame: .zero)
+        view.phaseChanged = phaseChanged
+        return view
+    }
+
+    func updateNSView(_ view: Observer, context: Context) {
+        view.phaseChanged = phaseChanged
+        view.observeEnclosingScrollView()
+    }
+
+    static func dismantleNSView(_ view: Observer, coordinator: ()) {
+        view.stopObserving()
+        view.phaseChanged = nil
+    }
+
+    final class Observer: NSView {
+        var phaseChanged: ((TranscriptScrollDriver) -> Void)?
+        private weak var observedScrollView: NSScrollView?
+        private var isTracking = false
+        private var settlement: Task<Void, Never>?
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            observeEnclosingScrollView()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observeEnclosingScrollView()
+        }
+
+        func observeEnclosingScrollView() {
+            let scrollView = window == nil ? nil : enclosingScrollView
+            guard scrollView !== observedScrollView else { return }
+            stopObserving()
+            guard let scrollView else { return }
+            observedScrollView = scrollView
+
+            for name in [NSScrollView.willStartLiveScrollNotification,
+                         NSScrollView.didLiveScrollNotification,
+                         NSScrollView.didEndLiveScrollNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(liveScroll(_:)), name: name, object: scrollView)
+            }
+        }
+
+        func stopObserving() {
+            NotificationCenter.default.removeObserver(self)
+            observedScrollView = nil
+            isTracking = false
+            settlement?.cancel()
+            settlement = nil
+        }
+
+        @objc private func liveScroll(_ notification: Notification) {
+            if notification.name == NSScrollView.willStartLiveScrollNotification {
+                isTracking = true
+                settlement?.cancel()
+                settlement = nil
+                phaseChanged?(.finger)
+            } else if notification.name == NSScrollView.didEndLiveScrollNotification {
+                isTracking = false
+                settleAfterScroll()
+            } else {
+                let event = NSApp.currentEvent
+                let coasting = event?.type == .scrollWheel && event?.momentumPhase.isEmpty == false
+                phaseChanged?(coasting ? .momentum : .finger)
+                // Discrete mouse wheels can emit movement without a start or end.
+                if !isTracking { settleAfterScroll() }
+            }
+        }
+
+        private func settleAfterScroll() {
+            settlement?.cancel()
+            settlement = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(LegacyScrollActivity.lapse))
+                guard !Task.isCancelled, let self else { return }
+                settlement = nil
+                phaseChanged?(.system)
+            }
         }
     }
 }
