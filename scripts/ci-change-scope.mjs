@@ -11,10 +11,34 @@ const ROOT_DOCUMENTS = new Set([
 
 const FULL_CI_DOCUMENTS = new Set(["docs/secrets.md"]);
 
+// Code checked in under docs/ (for example the plugin examples) is still
+// code.  It must take the full CI path, not the documentation fast path.
+const DOCS_CODE_SUFFIXES = [
+  ".mjs",
+  ".cjs",
+  ".js",
+  ".mts",
+  ".cts",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".html",
+  ".htm",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".py",
+];
+
+function isDocsCodePath(path) {
+  return path.startsWith("docs/") && DOCS_CODE_SUFFIXES.some((suffix) => path.endsWith(suffix));
+}
+
 export function isDocumentationPath(path) {
   const marketingMarkdown = path.startsWith("marketing/") && path.endsWith(".md");
   return (
     !FULL_CI_DOCUMENTS.has(path) &&
+    !isDocsCodePath(path) &&
     (ROOT_DOCUMENTS.has(path) || path.startsWith("docs/") || marketingMarkdown)
   );
 }

@@ -1,5 +1,10 @@
 import XCTest
 @testable import CompanionCore
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// BF-2608 / BF-2609: the delta coalescer must be indistinguishable from the
 /// unbatched fold except in how many publishes it causes, and the transcript
@@ -139,17 +144,38 @@ final class StreamingBatchTests: XCTestCase {
     /// BF-2609 companion probe: the per-publish grouping cost the eager
     /// stack pays at the default page. Generous bound — this guards against
     /// an accidental quadratic, it is not a device benchmark.
-    func testGroupingStaysCheapAtDefaultAndExpandedSizes() {
+    func testGroupingStaysCheapAtDefaultAndExpandedSizes() throws {
+        let passesPerBatch = 20
+        let batchCount = 7
         for count in [50, 200, 500] {
             let messages = (0..<count).map { index in
                 Message(id: "m\(index)", role: index.isMultiple(of: 2) ? .user : .bot, kind: .text, at: Double(index), text: "line \(index)")
             }
-            let start = ContinuousClock.now
-            for _ in 0..<20 { _ = groupMessageRuns(messages) }
-            let elapsed = ContinuousClock.now - start
-            let millis = Double(elapsed.components.seconds) * 1_000
-                + Double(elapsed.components.attoseconds) / 1e15
-            XCTAssertLessThan(millis / 20, 5.0, "grouping \(count) messages took \(millis / 20) ms per pass")
+            XCTAssertEqual(groupMessageRuns(messages).count, count)
+            var samples: [Double] = []
+            for _ in 0..<batchCount {
+                let start = try groupingCPUTime()
+                var itemCount = 0
+                for _ in 0..<passesPerBatch { itemCount += groupMessageRuns(messages).count }
+                let end = try groupingCPUTime()
+                XCTAssertEqual(itemCount, count * passesPerBatch)
+                let millis = Double(end.tv_sec - start.tv_sec) * 1_000
+                    + Double(end.tv_nsec - start.tv_nsec) / 1_000_000
+                samples.append(millis / Double(passesPerBatch))
+            }
+            // Keep every sample in the failure output to show variation in
+            // the actual CPU cost, even when the median meets the budget.
+            let median = samples.sorted()[batchCount / 2]
+            XCTAssertGreaterThan(median, 0, "The thread CPU clock did not advance")
+            XCTAssertLessThan(median, 5.0, "grouping \(count) messages took \(median) CPU ms per pass (batch averages: \(samples) ms)")
         }
+    }
+
+    private func groupingCPUTime() throws -> timespec {
+        // Grouping is synchronous. The calling thread's CPU clock excludes
+        // time the hosted runner spends descheduled between instructions.
+        var sample = timespec()
+        let status = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &sample)
+        return try XCTUnwrap(status == 0 ? sample : nil, "Could not read the thread CPU clock")
     }
 }

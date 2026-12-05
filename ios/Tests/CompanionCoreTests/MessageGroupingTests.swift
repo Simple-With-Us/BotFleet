@@ -248,6 +248,21 @@ struct MessageGroupingTests {
 
     // MARK: - Nothing is dropped or reordered
 
+    @Test("an empty transcript has no rows")
+    func emptyTranscriptHasNoRows() {
+        #expect(groupMessageRuns([]).isEmpty)
+    }
+
+    @Test("a mirrored user row and bot reply from the same bot keep their shared run")
+    func mirroredBotKeepsRunIdentity() {
+        var mirrored = text("mirrored", role: .user, at: 1_000)
+        var reply = text("reply", at: 1_010)
+        let sender = Sender(botId: "peer-1", name: "Peer", color: "#888")
+        mirrored.from = sender
+        reply.from = sender
+        #expect(groupMessageRuns([mirrored, reply]) == [.run(id: mirrored.id, messages: [mirrored, reply])])
+    }
+
     @Test("grouping preserves every message in order")
     func groupingIsLossless() {
         let input = [
@@ -257,5 +272,9 @@ struct MessageGroupingTests {
         ]
         let items = groupMessageRuns(input)
         #expect(items.flatMap { $0.messages.map(\.id) } == input.map(\.id))
+        #expect(items == [
+            .message(input[0]), .run(id: "t1", messages: Array(input[1...2])),
+            .message(input[3]), .message(input[4]), .message(input[5]),
+        ])
     }
 }

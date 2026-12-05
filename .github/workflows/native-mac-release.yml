@@ -7,12 +7,9 @@
 # never a manual step (owner ruling 2026-12-02: Mac app publishing is not
 # the owner's act), exactly as in the other fleet Mac release pipelines.
 #
-# Why a second workflow instead of a release.yml job: the two apps share the
-# bundle identifier app.botfleet.macos, and their feeds are different formats
-# (latest-mac.yml for electron-updater, appcast.xml for Sparkle) over
-# disjoint asset names (BotFleet-* vs BotFleetMac-*).  One workflow per feed
-# keeps either pipeline runnable while the other shell still ships, and the
-# Phase 6 milestone retires release.yml only when the Electron shell does.
+# Native BotFleet owns the desktop release channel and serves Sparkle's
+# appcast.xml.  The retired Electron workflow's assets remain historical,
+# with their original release tags and distinct BotFleet-* asset names.
 #
 # Every gate below mirrors scripts/mac-package.sh, which see for the local
 # path: codesign BEFORE notarization (notarization accepts invalid
@@ -54,6 +51,10 @@ on:
         required: false
         type: boolean
         default: false
+      promote-tag:
+        description: "Verify an already-published stable native tag and set it as Latest without building (leave other inputs unset)"
+        required: false
+        type: string
 
 concurrency:
   group: native-mac-release-${{ inputs.draft && 'published' || github.run_id }}
@@ -77,6 +78,7 @@ env:
 jobs:
   prepare:
     name: Pin the release commit
+    if: ${{ !inputs.promote-tag }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
@@ -839,3 +841,128 @@ jobs:
             echo "::error::$tag does not resolve to the pinned source"; exit 1; }
           echo "published $tag: $(jq -r .html_url <<< "$release")"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  promote:
+    name: Verify and promote the stable native release
+    if: ${{ !cancelled() && (inputs.promote-tag != '' || (github.ref == 'refs/heads/main' && github.ref_protected == true && needs.publish.result == 'success' && needs.prepare.outputs.sha == github.sha)) }}
+    needs: [prepare, publish]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: native-mac-stable-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Use this dispatch's verifier even for a historical release.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the published assets and advance Latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INFISICAL_NATIVE_RELEASE_READ_TOKEN: ${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}
+          PROMOTE_TAG: ${{ inputs.promote-tag }}
+          PUBLISHED_TAG: ${{ needs.publish.outputs.tag }}
+          PREPARED_SHA: ${{ needs.prepare.outputs.sha }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_UNSIGNED: ${{ inputs.unsigned-draft }}
+          INPUT_HOST: ${{ inputs.native-host }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$GITHUB_REF" == refs/heads/main ]] || fail "Run stable promotion from main."
+          if [[ -n "$PROMOTE_TAG" && ( -n "$INPUT_REF" || -n "$INPUT_VERSION" || -n "$INPUT_BUILD" ||
+                                       "$INPUT_DRAFT" == true || "$INPUT_UNSIGNED" == true || "$INPUT_HOST" == true ) ]]; then
+            fail "Use promote-tag on its own."
+          fi
+          if [[ -z "$PROMOTE_TAG" && ( -z "$PREPARED_SHA" || "$PREPARED_SHA" != "$GITHUB_SHA" ) ]]; then
+            fail "Automatic promotion requires the verified source to match the workflow's main commit."
+          fi
+          tag=${PROMOTE_TAG:-$PUBLISHED_TAG}
+          native_tag='^v([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)$'
+          [[ -n "$NATIVE_TAG_SUFFIX" && "$tag" == *"$NATIVE_TAG_SUFFIX" &&
+             "${tag%"$NATIVE_TAG_SUFFIX"}" =~ $native_tag ]] ||
+            fail "Expected a stable v<version>-<numeric build>$NATIVE_TAG_SUFFIX tag."
+          version=${BASH_REMATCH[1]}
+          build=${BASH_REMATCH[2]}
+          zip="BotFleetMac-$version.zip"
+          dmg="BotFleetMac-$version.dmg"
+          endpoint="repos/$RELEASES_REPO/releases"
+
+          # Bind verification to the published release and the IDs of its
+          # three app assets. The optional native host asset is independent.
+          published_assets() {
+            gh api "$endpoint/tags/$tag" -H 'Cache-Control: no-cache' |
+              jq -ce --arg tag "$tag" --arg zip "$zip" --arg dmg "$dmg" '
+                select(.tag_name == $tag and .draft == false and .prerelease == false and .published_at != null) |
+                select(all(.assets[]; .name != "latest-mac.yml" and (.name | startswith("BotFleet-") | not))) |
+                {id, assets: [.assets[] | select(.name == $zip or .name == $dmg or .name == "appcast.xml") |
+                  {id, name, state, size, digest}] | sort_by(.name)} |
+                select((.assets | map(.name)) == ([$zip, $dmg, "appcast.xml"] | sort)) |
+                select((.id | type) == "number" and all(.assets[]; .state == "uploaded" and .size > 0))'
+          }
+          snapshot=$(published_assets) || fail "The published stable release must have its named ZIP, DMG and appcast."
+          assets=$(mktemp -d)
+          trap 'rm -rf "$assets"' EXIT
+          gh release download "$tag" --repo "$RELEASES_REPO" --dir "$assets" \
+            --pattern "$zip" --pattern "$dmg" --pattern appcast.xml
+          config="$assets/update-config.env"
+          node scripts/native-update-release-config.mjs --output "$config"
+          key=$(sed -n 's/^BOTFLEET_NATIVE_UPDATE_PUBLIC_KEY=//p' "$config")
+          node scripts/verify-native-release.mjs "$assets" "$version" --build "$build" --require-signature --public-key "$key"
+          EXPECTED_ENCLOSURE="https://github.com/$RELEASES_REPO/releases/download/$tag/$zip" \
+            ASSETS="$assets" SNAPSHOT="$snapshot" node --input-type=module <<'JS'
+          import { createHash } from "node:crypto";
+          import { readFileSync, statSync } from "node:fs";
+          import { join } from "node:path";
+          import { parseAppcast } from "./scripts/verify-native-release.mjs";
+          for (const { name, size, digest } of JSON.parse(process.env.SNAPSHOT).assets) {
+            const path = join(process.env.ASSETS, name);
+            if (statSync(path).size !== size ||
+                (digest && `sha256:${createHash("sha256").update(readFileSync(path)).digest("hex")}` !== digest)) {
+              throw new Error(`Published asset does not match its metadata: ${name}`);
+            }
+          }
+          const { items } = parseAppcast(readFileSync(join(process.env.ASSETS, "appcast.xml"), "utf8"));
+          if (items.length !== 1 || items[0].enclosureUrl !== process.env.EXPECTED_ENCLOSURE) {
+            throw new Error("The appcast must point to this release's verified ZIP.");
+          }
+          JS
+          [[ $(published_assets) == "$snapshot" ]] || fail "The release or its app assets changed during verification."
+          latest=$(gh api "$endpoint/latest" -H 'Cache-Control: no-cache' --jq .tag_name)
+          if [[ "$latest" == "$tag" ]]; then
+            echo "Verified $tag is already Latest."
+            exit 0
+          fi
+          prior_builds=()
+          # A newer native release can already be published off the Latest
+          # slot. Use the complete published inventory for either channel.
+          native_inventory=$(gh api "$endpoint?per_page=100" --paginate --slurp -H 'Cache-Control: no-cache' |
+            jq -er 'if (type == "array" and length > 0 and all(.[]; type == "array")) then
+              .[][] | select(.draft == false and .prerelease == false and .published_at != null) |
+              .tag_name | strings
+            else error("invalid release inventory") end') || fail "Could not read the published release inventory."
+          grep -Fxq -- "$tag" <<< "$native_inventory" || fail "The candidate is missing from the published release inventory."
+          while IFS= read -r previous_tag; do
+            if [[ "$previous_tag" != "$tag" && "$previous_tag" == *"$NATIVE_TAG_SUFFIX" &&
+                  "${previous_tag%"$NATIVE_TAG_SUFFIX"}" =~ $native_tag ]]; then
+              prior_builds+=("${BASH_REMATCH[2]}")
+            fi
+          done <<< "$native_inventory"
+          if [[ "$latest" == *"$NATIVE_TAG_SUFFIX" && "${latest%"$NATIVE_TAG_SUFFIX"}" =~ $native_tag ]]; then
+            prior_builds+=("${BASH_REMATCH[2]}")
+          fi
+          node -e 'const [build, ...prior] = process.argv.slice(1).map(BigInt); if (prior.some(value => value >= build)) process.exit(1)' \
+            "$build" "${prior_builds[@]}" || fail "The candidate build must be newer than the current native channel."
+          [[ $(gh api "$endpoint/latest" -H 'Cache-Control: no-cache' --jq .tag_name) == "$latest" ]] ||
+            fail "GitHub Latest changed during verification."
+          release_id=$(jq -er .id <<< "$snapshot")
+          gh api --method PATCH "$endpoint/$release_id" -f make_latest=true >/dev/null
+          verified_latest=$(gh api "$endpoint/latest" -H 'Cache-Control: no-cache' --jq .tag_name)
+          [[ "$verified_latest" == "$tag" ]] || fail "GitHub Latest did not resolve to the promoted tag."
+          echo "Verified $tag is Latest."

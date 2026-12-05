@@ -155,6 +155,16 @@ describe("parseKnobValue", () => {
     expect(cfg.jobs).toEqual({ webhookHotDeferMinutes: 20, webhookPayloadDedupeSeconds: 30 });
   });
 
+  it("warns when a vault knob value is clamped to its bounds", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const cfg: AppConfig = {};
+    resolveKnobFields(cfg, new Map([["BOTFLEET_WEBHOOK_PAYLOAD_DEDUPE_SECONDS", "99999"]]));
+    expect(cfg.jobs?.webhookPayloadDedupeSeconds).toBe(3600);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("clamped out-of-range value for knob BOTFLEET_WEBHOOK_PAYLOAD_DEDUPE_SECONDS"),
+    );
+  });
+
   it("clamps the auto-review limit per turn and applies it from the vault", () => {
     expect(parseKnobValue(spec("autoReview.maxReviewsPerTurn"), "50")).toBe(50);
     expect(parseKnobValue(spec("autoReview.maxReviewsPerTurn"), "0")).toBe(1);

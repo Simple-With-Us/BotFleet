@@ -4,7 +4,7 @@ Native BotFleetMac is the only supported desktop release. The Electron public re
 
 ## The Native Mac Build (BF-2486, Phase 6)
 
-The native `BotFleetMac` app has its own pipeline, **Actions → Native Mac Release → Run workflow**, with `scripts/mac-package.sh` as the local equivalent.  Both cut the same asset set from the same pinned commit, and neither ever publishes: tick **draft** to attach the verified assets to the `v<version>-<build>-native` draft, then publish by hand after checking them.  The version baked into the names differs by path: the workflow plans `0.1.0` with the commit's merge-stamp build from the shared planner, while the local script stamps `1.0.<commit_count>` offline (BF-2588).
+Build the native `BotFleetMac` app through **Actions → Native Mac Release → Run workflow**.  A default run uploads a private Actions artifact.  Selecting **draft** attaches the verified assets to `v<version>-<build>-native` and publishes the release in the same run.  For a local build from the selected commit, `scripts/mac-package.sh` assembles the same asset set using its offline version stamp.  The hosted workflow gets its version and build number from the shared release planner.
 
 Native assets are `BotFleetMac-<version>.zip`, `BotFleetMac-<version>.dmg` and one `appcast.xml` on the existing `v<version>-<build>-native` release tag. Keep this format and the native Sparkle feed unchanged; do not publish native packages as legacy Electron updates. `scripts/verify-native-release.mjs` rejects mixing the asset sets.
 

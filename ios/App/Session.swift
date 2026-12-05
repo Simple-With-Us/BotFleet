@@ -137,7 +137,15 @@ final class Session: ObservableObject {
     private var previewVoiceOptions: [Voice]?
     @Published private(set) var speakingMessageId: String?
 
-    private var client: CompanionClient?
+    @Published private var dialedHostName: String?
+    private var client: CompanionClient? {
+        didSet {
+            let name = client?.connection.name
+            if dialedHostName != name {
+                dialedHostName = name
+            }
+        }
+    }
     /// The device token, kept in memory so the client can be rebuilt when the
     /// dial moves to another stored host. The keychain remains the only place
     /// it is persisted.
@@ -1257,6 +1265,11 @@ final class Session: ObservableObject {
     }
 
     // MARK: - Which address to dial
+
+    /// The host selected for this session, with the saved pairing name during restore.
+    var selectedHostName: String? {
+        dialedHostName ?? connection?.name
+    }
 
     /// The client for one route of the walk: the pairing that owns the route
     /// and the token that belongs to that pairing and to nothing else. Nil
