@@ -113,7 +113,7 @@ function runBash(args, options = {}) {
   });
 }
 
-async function probeHealth(t, responses, { elapsedPerSleep = 61, parser = "node" } = {}) {
+async function probeHealth(t, responses, { elapsedPerSleep = 61, parser = "node", readinessTimeout = "" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "botfleet-health-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, "node", "bin");
@@ -159,7 +159,10 @@ async function probeHealth(t, responses, { elapsedPerSleep = 61, parser = "node"
     }
     wait_for_health "$3"
   `;
-  const result = await runBash(["-c", script, "health-fixture", commonSh, root, String(server.address().port), String(elapsedPerSleep)]);
+  const result = await runBash(
+    ["-c", script, "health-fixture", commonSh, root, String(server.address().port), String(elapsedPerSleep)],
+    { env: { ...process.env, HARNESS_READY_TIMEOUT_SECONDS: readinessTimeout } },
+  );
   const argsPath = join(root, "curl-args");
   const curlArgs = existsSync(argsPath) ? readFileSync(argsPath, "utf8").trimEnd().split("\n") : [];
   const timeouts = curlArgs.flatMap((arg, index) => arg === "--max-time" ? [Number(curlArgs[index + 1])] : []);
@@ -192,6 +195,20 @@ test("Linux readiness caps the final probe to the deadline", { skip: process.pla
   assert.equal(result.status, 1);
   assert.deepEqual(result.requests, [healthRequest, healthRequest]);
   assert.deepEqual(result.timeouts, [10, 5]);
+});
+
+test("Linux readiness honors a configured deadline and refuses invalid values before probing", { skip: process.platform === "win32" }, async (t) => {
+  const extended = await probeHealth(t, [{ body: bootingHealth }, { body: readyHealth }], {
+    elapsedPerSleep: 210, readinessTimeout: "240",
+  });
+  assert.equal(extended.status, 0);
+  assert.deepEqual(extended.requests, [healthRequest, healthRequest]);
+  for (const readinessTimeout of ["0", "1+9", "3601"]) {
+    const invalid = await probeHealth(t, [{ body: readyHealth }], { readinessTimeout });
+    assert.equal(invalid.status, 2);
+    assert.deepEqual(invalid.requests, []);
+    assert.match(invalid.stderr, /HARNESS_READY_TIMEOUT_SECONDS must be a whole number from 1 to 3600/);
+  }
 });
 
 test("Linux health wait times out on unsuitable responses", { skip: process.platform === "win32" }, async (t) => {
