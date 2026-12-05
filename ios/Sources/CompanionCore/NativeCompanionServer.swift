@@ -2183,6 +2183,24 @@ public actor NativeCompanionServer {
         case threadMismatch
     }
 
+    private enum ChatStopGeneration {
+        case companion(UUID)
+        case desktop(UUID)
+    }
+
+    private func chatStopGeneration(
+        nativeChat: NativeCompanionChat, destination: NativeCompanionChat.Destination
+    ) async -> ChatStopGeneration? {
+        async let companion = nativeChat.generation(for: destination)
+        async let desktop = nativeRuntime?.engineCoordinator.desktopTurnGeneration(for: destination)
+        switch await (companion, desktop) {
+        case (let generation?, nil): return .companion(generation)
+        case (nil, let generation?): return .desktop(generation)
+        // Two observations can straddle a turn change. Stop neither.
+        default: return nil
+        }
+    }
+
     private func handleNativeChatRoute(
         _ route: NativeChatRoute, request: CompanionHTTPRequest, deviceID: String
     ) async -> CompanionHTTPResponse {
@@ -2201,12 +2219,12 @@ public actor NativeCompanionServer {
 
         // Capture the turn before resolving ownership through SQLite. If it
         // finishes during those awaits, this request cannot stop its replacement.
-        let stopGeneration: UUID?
+        let stopGeneration: ChatStopGeneration?
         switch (route, threadID) {
         case (.stopBot(let id), let threadID?):
-            stopGeneration = await nativeChat.generation(for: .bot(id: id, threadId: threadID))
+            stopGeneration = await chatStopGeneration(nativeChat: nativeChat, destination: .bot(id: id, threadId: threadID))
         case (.stopRoom(let id), let threadID?):
-            stopGeneration = await nativeChat.generation(for: .room(id: id, threadId: threadID))
+            stopGeneration = await chatStopGeneration(nativeChat: nativeChat, destination: .room(id: id, threadId: threadID))
         default:
             stopGeneration = nil
         }
@@ -2235,9 +2253,17 @@ public actor NativeCompanionServer {
                 )
                 return .json(202, receipt)
             case .stopBot, .stopRoom:
-                guard let stopGeneration, await nativeChat.interrupt(destination, generation: stopGeneration) else {
-                    return .error(409, "There is no active turn in this conversation.")
+                let stopped: Bool
+                switch stopGeneration {
+                case .companion(let generation):
+                    stopped = await nativeChat.interrupt(destination, generation: generation)
+                case .desktop(let generation):
+                    stopped = await nativeRuntime?.engineCoordinator.stopDesktopTurn(destination, generation: generation) == true
+                    if stopped { await broadcastNativeChatEvent(.busy(destination, false)) }
+                case nil:
+                    stopped = false
                 }
+                guard stopped else { return .error(409, "There is no active turn in this conversation.") }
                 return .json(200, ["ok": true, "stopped": true])
             }
         } catch ChatRouteFailure.missingConversation, NativeCompanionChat.Failure.missingConversation {
@@ -2373,7 +2399,8 @@ public actor NativeCompanionServer {
                 bot.busy = true
                 bot.inflightThreadId = threadID
             } else {
-                bot.busy = bot.busy ?? false
+                bot.busy = false
+                bot.inflightThreadId = nil
                 let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
                 for thread in otherTurns.keys.sorted() where otherTurns[thread] == id {
                     if (try? await database.loadThread(id: thread))?.botId == id {
@@ -2382,12 +2409,21 @@ public actor NativeCompanionServer {
                         break
                     }
                 }
+                // A replacement that arrived during cancellation still owns
+                // the current roster activity, even if it came from a phone.
+                for case .bot(let activeID, let activeThread) in await nativeChat?.activeDestinations() ?? []
+                    where activeID == id {
+                    bot.busy = true
+                    bot.inflightThreadId = activeThread
+                    break
+                }
             }
             broadcastNativeChatPayload(bot, kind: "bot", key: "bot")
-        case .busy(.room(let id, _), let busy):
+        case .busy(.room(let id, let threadID), let busy):
             guard var room = try? await nativeChatRoom(id) else { return }
             let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
-            if busy || otherTurns[room.threadId] != nil { room.working = true }
+            let active = await nativeChat?.activeDestinations() ?? []
+            room.working = busy || otherTurns[room.threadId] != nil || active.contains(.room(id: id, threadId: threadID))
             room.messages = nil
             room.hasMore = nil
             broadcastNativeChatPayload(room, kind: "group", key: "group")

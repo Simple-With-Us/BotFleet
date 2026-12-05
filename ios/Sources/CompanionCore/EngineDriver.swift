@@ -461,6 +461,7 @@ public actor TurnDispatcherActor {
         let threadId: String
         let botId: String
         let userMessageId: String?
+        let desktopDestination: NativeCompanionChat.Destination?
         var currentEngine: any EngineDriver
         var currentModelId: String?
         let task: Task<Void, Never>
@@ -531,6 +532,16 @@ public actor TurnDispatcherActor {
         return owners
     }
 
+    func desktopTurnGeneration(for destination: NativeCompanionChat.Destination) -> UUID? {
+        guard let active = activeTurns[destination.threadId], active.desktopDestination == destination else { return nil }
+        return active.generation
+    }
+
+    func stopDesktopTurn(_ destination: NativeCompanionChat.Destination, generation: UUID) async -> Bool {
+        guard desktopTurnGeneration(for: destination) == generation else { return false }
+        return await cancelTurn(threadId: destination.threadId, generation: generation)
+    }
+
     public func cancelTurn(threadId: String) async {
         guard let generation = activeTurns[threadId]?.generation ?? cancellationByThread[threadId] else { return }
         await cancelTurn(threadId: threadId, generation: generation)
@@ -545,10 +556,12 @@ public actor TurnDispatcherActor {
         }
     }
 
-    private func cancelTurn(threadId: String, generation: UUID) async {
-        guard let task = beginCancellation(threadId: threadId, generation: generation) else { return }
+    @discardableResult
+    private func cancelTurn(threadId: String, generation: UUID) async -> Bool {
+        guard let task = beginCancellation(threadId: threadId, generation: generation) else { return false }
         await task.value
         finishCancellation(threadId: threadId, generation: generation)
+        return true
     }
 
     /// Register teardown ownership before yielding, so every stop caller joins the same driver cancellation.
@@ -584,10 +597,14 @@ public actor TurnDispatcherActor {
         input: TurnInput,
         fallbackChain: [any EngineDriver],
         userMessageId: String? = nil,
+        desktopDestination: NativeCompanionChat.Destination? = nil,
         turnTools: NativeTurnToolsActor? = nil
     ) async throws -> AsyncStream<TurnEvent> {
         guard userMessageId != nil else {
-            return try dispatchTurn(input: input, fallbackChain: fallbackChain, userMessageId: nil, admission: nil, turnTools: nil)
+            return try dispatchTurn(
+                input: input, fallbackChain: fallbackChain, userMessageId: nil, desktopDestination: desktopDestination,
+                admission: nil, turnTools: nil
+            )
         }
         try Task.checkCancellation()
         // The dispatcher reserves the thread before the persistence task can run.
@@ -607,6 +624,7 @@ public actor TurnDispatcherActor {
         input: TurnInput,
         fallbackChain: [any EngineDriver],
         userMessageId: String?,
+        desktopDestination: NativeCompanionChat.Destination? = nil,
         admission: CheckedContinuation<AsyncStream<TurnEvent>, Error>?,
         turnTools: NativeTurnToolsActor?
     ) throws -> AsyncStream<TurnEvent> {
@@ -645,6 +663,7 @@ public actor TurnDispatcherActor {
             threadId: input.threadId,
             botId: input.botId,
             userMessageId: userMessageId,
+            desktopDestination: desktopDestination,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
             task: task
@@ -1097,7 +1116,9 @@ public actor EngineCoordinatorActor {
         try await sendTurn(input: input, userMessageId: nil)
     }
 
-    func sendTurn(input: TurnInput, userMessageId: String? = nil) async throws -> AsyncStream<TurnEvent> {
+    func sendTurn(
+        input: TurnInput, userMessageId: String? = nil, desktopDestination: NativeCompanionChat.Destination? = nil
+    ) async throws -> AsyncStream<TurnEvent> {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let preparedInput: TurnInput
         if userMessageId != nil, turnTools != nil {
@@ -1114,7 +1135,8 @@ public actor EngineCoordinatorActor {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
         }
         return try await dispatcher.dispatchTurn(
-            input: preparedInput, fallbackChain: chain, userMessageId: userMessageId, turnTools: turnTools
+            input: preparedInput, fallbackChain: chain, userMessageId: userMessageId,
+            desktopDestination: desktopDestination, turnTools: turnTools
         )
     }
 
@@ -1127,6 +1149,14 @@ public actor EngineCoordinatorActor {
 
     func nonCompanionTurns() async -> [String: String] {
         await dispatcher.nonCompanionTurns()
+    }
+
+    func desktopTurnGeneration(for destination: NativeCompanionChat.Destination) async -> UUID? {
+        await dispatcher.desktopTurnGeneration(for: destination)
+    }
+
+    func stopDesktopTurn(_ destination: NativeCompanionChat.Destination, generation: UUID) async -> Bool {
+        await dispatcher.stopDesktopTurn(destination, generation: generation)
     }
 
     public func cancelTurn(threadId: String) async {

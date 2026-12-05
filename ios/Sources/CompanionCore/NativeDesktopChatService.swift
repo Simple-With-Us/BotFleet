@@ -233,7 +233,13 @@ public actor NativeDesktopChatService {
 
         let upstream: AsyncStream<TurnEvent>
         do {
-            upstream = try await engineCoordinator.sendTurn(input: input, userMessageId: userMessageId)
+            // Only a desktop conversation can be stopped through the paired
+            // chat route. Scheduled work also has no companion message ID.
+            let destination: NativeCompanionChat.Destination = roomId.map { .room(id: $0, threadId: threadId) }
+                ?? .bot(id: botId, threadId: threadId)
+            upstream = try await engineCoordinator.sendTurn(
+                input: input, userMessageId: userMessageId, desktopDestination: userMessageId == nil ? destination : nil
+            )
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
             try await refuse(.turnAlreadyActive(threadId: threadId), on: threadId, botId: botId, roomId: roomId)

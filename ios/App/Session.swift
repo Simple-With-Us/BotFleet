@@ -8,6 +8,7 @@
 // down deliberately when the app leaves the screen, and on the way back the
 // server is asked what was missed rather than being asked for everything.
 import Foundation
+import Combine
 import OSLog
 import SwiftUI
 import CompanionCore
@@ -138,12 +139,13 @@ final class Session: ObservableObject {
     @Published private(set) var speakingMessageId: String?
 
     @Published private(set) var nativeChatTextOnly: Bool?
+    @Published private(set) var chatRouteGeneration = 0
     @Published private var dialedHostName: String?
     private var client: CompanionClient? {
         didSet {
             if oldValue?.connection.id != client?.connection.id
                 || oldValue?.connection.baseURL != client?.connection.baseURL {
-                nativeChatTextOnly = nil
+                resetChatCapabilities()
             }
             let name = client?.connection.name
             if dialedHostName != name {
@@ -218,7 +220,14 @@ final class Session: ObservableObject {
     private var streamGeneration = 0
     /// Bumped on pair / restore / sign-out so an in-flight instances warm
     /// cannot write the previous computer's provider map onto a new pairing.
-    private var pairingGeneration = 0
+    private var pairingGeneration = 0 {
+        didSet { resetChatCapabilities() }
+    }
+
+    private func resetChatCapabilities() {
+        chatRouteGeneration &+= 1
+        nativeChatTextOnly = nil
+    }
     private var reconnectBackoff = ReconnectBackoff()
     /// Open computer panels per bot.  A view can be pushed twice in a
     /// navigation stack; its last close releases that bot's subscription.
@@ -1248,7 +1257,7 @@ final class Session: ObservableObject {
     /// boundary: a live reducer update or a pairing/client replacement.
     private func hydrateSnapshot(using requestClient: CompanionClient? = nil) async throws -> SnapshotHydrationOutcome {
         guard let requestClient = requestClient ?? client else { return .pairingChanged }
-        let generation = pairingGeneration
+        let generation = chatRouteGeneration
         let hydrationToken = state.hydrationToken
         let previousBots = state.bots
         let previousRooms = state.rooms
@@ -1257,7 +1266,7 @@ final class Session: ObservableObject {
         let previousPending = state.pendingQueued
         let fleet = try await requestClient.fleet(messages: 1)
         try Task.checkCancellation()
-        guard pairingGeneration == generation, client?.connection.id == requestClient.connection.id,
+        guard chatRouteGeneration == generation, client?.connection.id == requestClient.connection.id,
               client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
         nativeChatTextOnly = fleet.nativeChatTextOnly
@@ -1639,16 +1648,63 @@ final class Session: ObservableObject {
         let clientNonce: String
     }
 
-    func allowsRecordedMessage() -> Bool {
+    private func checkChatRoute(_ generation: Int) -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard chatRouteGeneration == generation, client != nil else {
+            actionError = "The connection changed. Try again on the current host."
+            return false
+        }
+        return true
+    }
+
+    /// The stream already loads capabilities for this route. A recording or
+    /// queue action can wait briefly for that reply without starting another fetch.
+    private func allowsLegacyChatAction(
+        on generation: Int, unsupported: String, waiting: String
+    ) async -> Bool {
+        guard client != nil else {
+            if !Task.isCancelled { actionError = waiting }
+            return false
+        }
+        guard checkChatRoute(generation) else { return false }
+        if nativeChatTextOnly == nil {
+            let (updates, continuation) = AsyncStream<Bool?>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let subscription = $nativeChatTextOnly.dropFirst().sink { continuation.yield($0) }
+            defer {
+                subscription.cancel()
+                continuation.finish()
+            }
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { for await _ in updates { return } }
+                group.addTask { try? await Task.sleep(for: .seconds(5)) }
+                await group.next()
+                group.cancelAll()
+            }
+        }
+        guard checkChatRoute(generation) else { return false }
         switch nativeChatTextOnly {
         case .some(true):
-            actionError = "This Mac accepts text messages only.\u{00A0} Your recording is still here."
+            actionError = unsupported
         case nil:
-            actionError = "Wait for the connection before sending your recording."
+            actionError = waiting
         case .some(false):
             return true
         }
         return false
+    }
+
+    func allowsRecordingStart(on generation: Int) async -> Bool {
+        await allowsLegacyChatAction(
+            on: generation, unsupported: "This Mac accepts text messages only.",
+            waiting: "Wait for the connection before starting a recording."
+        )
+    }
+
+    func allowsRecordedSend(on generation: Int) async -> Bool {
+        await allowsLegacyChatAction(
+            on: generation, unsupported: "This Mac accepts text messages only.\u{00A0} Your recording is still here.",
+            waiting: "Wait for the connection before sending your recording."
+        )
     }
 
     @discardableResult
@@ -1665,12 +1721,18 @@ final class Session: ObservableObject {
         intoConversation viewedThreadId: String? = nil,
         attachments: [PendingChatAttachment] = [],
         recording: (data: Data, transcript: String)? = nil,
-        busyDelivery: String? = nil
+        busyDelivery: String? = nil,
+        on expectedRouteGeneration: Int? = nil
     ) async -> MessageSendOutcome {
         guard let client else { return MessageSendOutcome(ok: false, clientNonce: "") }
-        if recording != nil, !allowsRecordedMessage() { return MessageSendOutcome(ok: false, clientNonce: "") }
-        if busyDelivery != nil, nativeChatTextOnly != false {
-            actionError = nativeChatTextOnly == true ? "This Mac cannot queue messages yet." : "Wait for the connection before queueing a message."
+        let routeGeneration = expectedRouteGeneration ?? chatRouteGeneration
+        if recording != nil, !(await allowsRecordedSend(on: routeGeneration)) {
+            return MessageSendOutcome(ok: false, clientNonce: "")
+        }
+        if busyDelivery != nil, !(await allowsLegacyChatAction(
+            on: routeGeneration, unsupported: "This Mac cannot queue messages yet.",
+            waiting: "Wait for the connection before queueing a message."
+        )) {
             return MessageSendOutcome(ok: false, clientNonce: "")
         }
         var clientNonce = ""
@@ -1680,6 +1742,7 @@ final class Session: ObservableObject {
                 var uploaded: [ChatPromptAttachment] = []
                 uploaded.reserveCapacity(attachments.count)
                 for item in attachments {
+                    guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
                     let saved = try await client.uploadChatAttachment(
                         data: item.data,
                         mime: item.mime,
@@ -1692,11 +1755,13 @@ final class Session: ObservableObject {
             guard !prompt.isEmpty else { return MessageSendOutcome(ok: false, clientNonce: "") }
             let savedRecording: IncomingRecording?
             if let recording {
+                guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
                 let path = try await client.uploadRecording(recording.data)
                 savedRecording = IncomingRecording(path: path, transcript: recording.transcript)
             } else {
                 savedRecording = nil
             }
+            guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
             var threadId: String
             switch chat {
             case let .bot(bot): threadId = bot.threadId
@@ -1722,14 +1787,18 @@ final class Session: ObservableObject {
                         threadId: viewed,
                         localId: localId,
                         rawText: text,
-                        attachments: attachments
+                        attachments: attachments,
+                        client: client,
+                        routeGeneration: routeGeneration
                     )
                 case .switchThenSend:
                     // The bot is idle, so the conversation on screen can
                     // become its active one;  the harness refuses a switch
                     // while it works, which is why the busy case queues.
                     do {
-                        state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: viewed)))
+                        let updated = try await client.switchTask(botId: bot.id, threadId: viewed)
+                        guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: localId) }
+                        state.apply(.bot(updated))
                         // The send below goes to the conversation the bot
                         // has just made active, not the one it left.
                         threadId = viewed
@@ -1819,9 +1888,11 @@ final class Session: ObservableObject {
         threadId: String,
         localId: String,
         rawText: String,
-        attachments: [PendingChatAttachment]
+        attachments: [PendingChatAttachment],
+        client: CompanionClient,
+        routeGeneration: Int
     ) async -> MessageSendOutcome {
-        guard let client else { return MessageSendOutcome(ok: false, clientNonce: localId) }
+        guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: localId) }
         state.rememberPendingSend(
             threadId: threadId,
             id: localId,
