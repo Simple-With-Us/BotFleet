@@ -131,6 +131,46 @@ public actor MacExecutionContext: NativeExecutionContextSource {
         return try await prepareTurn(profile: profile, threadId: thread.id, prompt: prompt)
     }
 
+    #if os(macOS)
+    /// A room may narrow every member's ordinary workspace to the same existing
+    /// directory.  It cannot grant access to a new folder on a bot's behalf.
+    func validateRoomFolder(_ path: String, forBotId botId: String) async throws -> String {
+        guard !stopped else { throw NativeRuntimeServicesError.stopped }
+        guard let workspace = try await workspaceSource.workspaceRoot(forRegisteredBotId: botId) else {
+            throw NativeDesktopRoomError.folderOutsideWorkspace
+        }
+        return try Self.roomFolder(path, inside: workspace)
+    }
+
+    private static func roomFolder(_ path: String, inside workspace: URL) throws -> String {
+        guard path.hasPrefix("/"), !path.contains("\0") else { throw NativeDesktopRoomError.folderOutsideWorkspace }
+        let allowed = workspace.resolvingSymlinksInPath().standardizedFileURL.path
+        let folder = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        var isDirectory: ObjCBool = false
+        guard allowed != "/", folder == allowed || folder.hasPrefix(allowed + "/"),
+              FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw NativeDesktopRoomError.folderOutsideWorkspace
+        }
+        return folder
+    }
+
+    /// The room service has resolved this speaker from the room's stored roster.
+    /// Use a fresh provider session so room context never enters a private thread.
+    func resolveRoomTurn(botId: String, providerThreadId: String, prompt: String, folder: String?) async throws -> TurnInput {
+        guard !stopped else { throw NativeRuntimeServicesError.stopped }
+        guard let profile = profiles[botId] else { throw NativeDesktopChatError.botNotRegistered(botId: botId) }
+        switch try await prepareTurn(profile: profile, threadId: providerThreadId, prompt: prompt) {
+        case .held(let reason): throw NativeDesktopChatError.held(reason)
+        case .ready(let input):
+            guard let folder else { return input }
+            guard let root = input.workingDirectory else { throw NativeDesktopRoomError.folderOutsideWorkspace }
+            let cwd = try Self.roomFolder(folder, inside: URL(fileURLWithPath: root))
+            return TurnInput(threadId: input.threadId, botId: botId, prompt: prompt, modelId: input.modelId,
+                             workingDirectory: cwd, environment: input.environment)
+        }
+    }
+    #endif
+
     private func prepareTurn(
         profile: MacBotExecutionProfile,
         threadId: String,

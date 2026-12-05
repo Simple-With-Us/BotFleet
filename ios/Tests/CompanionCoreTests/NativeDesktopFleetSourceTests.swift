@@ -189,6 +189,37 @@ struct NativeDesktopFleetSourceTests {
         #expect(snapshot.skipped.map(\.botId) == ["bot-c"])
     }
 
+    @Test("Legacy rooms can display only the transcript identified by both stored records")
+    func snapshotRejectsMismatchedLegacyRoomThread() async throws {
+        let database = try await makeStore()
+        try await database.insertMessage(record("bot-private", role: "user", content: "Bot transcript", at: 11))
+        let good = Room(
+            id: "room-good", threadId: "thread-room", name: "Room", memberIds: ["bot-a"],
+            defaultResponder: .init(kind: "mentions"), bulletin: "", unread: false, createdAt: 1
+        )
+        try await database.upsertThread(ThreadRecord(id: good.threadId, title: good.name))
+        try await database.insertMessage(MessageRecord(
+            id: "room-post", threadId: good.threadId, role: "user", content: "Room transcript", createdAt: 10
+        ))
+        let encoder = JSONEncoder()
+        try await database.upsertRoom(StoredRoomRecord(
+            id: good.id, name: good.name, threadId: good.threadId, createdAt: 1,
+            rawJSON: String(decoding: try encoder.encode(good), as: UTF8.self)
+        ))
+        var mismatched = good
+        mismatched.id = "room-mismatched"
+        try await database.upsertRoom(StoredRoomRecord(
+            id: mismatched.id, name: mismatched.name, threadId: "thread-a", createdAt: 2,
+            rawJSON: String(decoding: try encoder.encode(mismatched), as: UTF8.self)
+        ))
+
+        let snapshot = try await NativeDesktopFleetSource(database: database).snapshot()
+        #expect(snapshot.fleet.groups.map(\.id) == [good.id])
+        #expect(snapshot.fleet.groups.first?.messages?.map(\.id) == ["room-post"])
+        #expect(snapshot.skipped.map(\.botId) == [mismatched.id])
+        #expect(snapshot.skipped.first?.subject == .room)
+    }
+
     @Test("The snapshot hydrates CompanionState like a harness snapshot")
     func snapshotHydratesState() async throws {
         let database = try await makeStore()

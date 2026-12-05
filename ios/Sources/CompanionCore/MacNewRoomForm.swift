@@ -17,13 +17,12 @@ public enum MacNewRoomForm {
     }
 
     public enum Error: Swift.Error, Equatable, Sendable, LocalizedError {
-        /// The window is on the native engine, which makes bots only.
-        case noHarness
+        case disconnected
 
         public var errorDescription: String? {
             switch self {
-            case .noHarness:
-                return "Rooms are made by the BotFleet Server, which this Mac is not running."
+            case .disconnected:
+                return "Connect to This Mac or a BotFleet Server to create a room."
             }
         }
     }
@@ -45,6 +44,8 @@ public enum MacNewRoomForm {
         let ordered = roster.filter(members.contains)
         let responder: GroupResponder?
         switch responderKind {
+        case "everyone":
+            responder = GroupResponder(kind: "everyone")
         case "mentions":
             responder = GroupResponder(kind: "mentions")
         case "member":

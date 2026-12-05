@@ -141,7 +141,7 @@ final class MacFileExportsTests: XCTestCase {
         XCTAssertEqual(form.memberIds, ["one", "three"])
         XCTAssertEqual(form.name, "Desk")
         XCTAssertEqual(form.cwd, "/tmp")
-        XCTAssertNil(form.defaultResponder)
+        XCTAssertEqual(form.defaultResponder, GroupResponder(kind: "everyone"))
     }
 
     func testOnlyALeadBotCarriesABot() {
@@ -153,7 +153,7 @@ final class MacFileExportsTests: XCTestCase {
         }
         XCTAssertEqual(responder("member", lead: "one"), GroupResponder(kind: "member", botId: "one"))
         XCTAssertEqual(responder("mentions", lead: "one"), GroupResponder(kind: "mentions", botId: nil))
-        XCTAssertNil(responder("everyone", lead: "one"))
+        XCTAssertEqual(responder("everyone", lead: "one"), GroupResponder(kind: "everyone"))
     }
 
     func testALeadBotIsAlwaysAMemberSoTheHarnessTakesTheMode() {
@@ -199,10 +199,10 @@ final class MacFileExportsTests: XCTestCase {
         XCTAssertFalse(MacNewRoomForm.canSubmit(memberCount: 2, sending: true))
     }
 
-    func testTheNoServerRefusalSaysWhy() {
+    func testTheDisconnectedRefusalSaysHowToReconnect() {
         XCTAssertEqual(
-            MacNewRoomForm.Error.noHarness.errorDescription,
-            "Rooms are made by the BotFleet Server, which this Mac is not running."
+            MacNewRoomForm.Error.disconnected.errorDescription,
+            "Connect to This Mac or a BotFleet Server to create a room."
         )
     }
 }

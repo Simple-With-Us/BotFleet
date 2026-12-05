@@ -265,6 +265,79 @@ final class MacNativePlaybookExportTests: XCTestCase {
         XCTAssertEqual(document.members, 1)
     }
 
+    func testTheStoreExportsSharedRoomSetupInHarnessOrder() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        try await database.upsertBot(StoredBotRecord(
+            id: "private-lead", name: "Lead", threadId: "lead-thread", createdAt: 2,
+            rawJSON: #"{"name":"Lead","chiefOfStaff":true,"color":"purple"}"#
+        ))
+        try await database.upsertBot(StoredBotRecord(
+            id: "private-reviewer", name: "Reviewer", threadId: "reviewer-thread", createdAt: 1,
+            rawJSON: #"{"name":"Reviewer","color":"blue"}"#
+        ))
+        let withoutRoom = try await MacNativePlaybookExport.playbook(database: database)
+        try await database.insertNativeRoom(Room(
+            id: "private-room-id", threadId: "private-room-thread",
+            name: "Launch Desk", memberIds: ["private-reviewer", "private-lead"],
+            defaultResponder: GroupResponder(kind: "member", botId: "private-reviewer"),
+            bulletin: "  Post launch notes.\nBring the release checklist.  ",
+            unread: false, createdAt: 3_000, cwd: "/private/workspace"
+        ))
+
+        let mismatchedRoom = Room(
+            id: "legacy-room-id", threadId: "json-thread",
+            name: "Excluded Legacy Room", memberIds: ["private-lead"],
+            defaultResponder: GroupResponder(kind: "member", botId: "private-lead"),
+            bulletin: "", unread: false, createdAt: 4_000
+        )
+        try await database.upsertRoom(StoredRoomRecord(
+            id: mismatchedRoom.id, name: mismatchedRoom.name, threadId: "stored-thread",
+            createdAt: 4_000,
+            rawJSON: String(decoding: try JSONEncoder().encode(mismatchedRoom), as: UTF8.self)
+        ))
+
+        let document = try await MacNativePlaybookExport.playbook(database: database)
+        let roomYAML = """
+        chiefOfStaff: lead
+        rooms:
+          - key: launch-desk
+            name: Launch Desk
+            members:
+              - reviewer
+              - lead
+            bulletin: |-
+              Post launch notes.
+              Bring the release checklist.
+            defaultResponder:
+              kind: agent
+              agent: reviewer
+        ---
+        """
+        let roomSection = """
+
+        ## Shared rooms
+
+        ### Launch Desk
+
+        **Members:** `reviewer`, `lead`
+
+        **Default responder:** `reviewer`
+
+
+
+        Post launch notes.
+        Bring the release checklist.
+
+        ## Completion rule
+        """
+        // Match the harness package's field order and Markdown spacing.
+        let expected = withoutRoom.markdown
+            .replacingOccurrences(of: "chiefOfStaff: lead\n---", with: roomYAML)
+            .replacingOccurrences(of: "\n## Completion rule", with: roomSection)
+        XCTAssertEqual(document.members, 2)
+        XCTAssertEqual(document.markdown, expected)
+    }
+
     /// The harness's own file for a spread of awkward values, byte for byte.
     ///
     /// A value that reads as another type, a value that starts with an

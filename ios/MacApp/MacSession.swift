@@ -250,7 +250,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Native turns the window is reading, by thread, so Stop cancels the
     /// one in the open thread.  The id keeps a finished turn from removing
     /// a newer one on the same thread.
-    @Published private var nativeTurns: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    private struct NativeTurn {
+        let id: UUID
+        let task: Task<Void, Never>
+        let isRoom: Bool
+    }
+
+    @Published private var nativeTurns: [String: NativeTurn] = [:]
     private var streamTask: Task<Void, Never>?
     private var viewedThreadLoads: [String: Task<Void, Never>] = [:]
     private var connectionGeneration = UUID()
@@ -1328,46 +1334,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// opens it, and the window owns the sheet.
     @Published public var isPresentingNewRoom = false
 
-    /// Whether File › New Room… can open its sheet now: a harness answers,
-    /// which is where a room is made.  The native engine, which answers This
-    /// Mac when the harness is uninstalled, makes bots only.
-    public var canCreateRoom: Bool {
-        (nativeChat != nil || client != nil) && status.isConnected
-    }
+    public var canCreateRoom: Bool { status.isConnected && (nativeChat != nil || client != nil) }
 
-    /// Makes a room on the connected harness and shows it, the way the phone
-    /// does.  The harness does not broadcast a room it just made, so the new
-    /// one is folded in rather than waited for.  A refusal comes back as the
-    /// error, for the sheet to show.
+    /// Creates and selects a room on the host open when the sheet submits.
     @discardableResult
-    public func createRoom(
-        name: String?,
-        memberIds: [String],
-        cwd: String? = nil,
-        bulletin: String? = nil,
-        defaultResponder: GroupResponder? = nil
-    ) async throws -> Room {
+    public func createRoom(_ request: MacNewRoomForm.Submission) async throws -> Room {
+        guard canCreateRoom else { throw MacNewRoomForm.Error.disconnected }
+        let generation = connectionGeneration
         let room: Room
         if let nativeChat {
-            // The native engine holds the room itself, so File > New Room...
-            // works on a Mac with no harness installed.
-            room = try await nativeChat.createRoom(
-                name: name,
-                memberIds: memberIds,
-                bulletin: bulletin,
-                defaultResponder: defaultResponder
-            )
+            room = try await nativeChat.createRoom(request)
         } else if let client {
             room = try await client.createRoom(
-                name: name,
-                memberIds: memberIds,
-                cwd: cwd,
-                bulletin: bulletin,
-                defaultResponder: defaultResponder
+                name: request.name,
+                memberIds: request.memberIds,
+                cwd: request.cwd,
+                bulletin: request.bulletin,
+                defaultResponder: request.defaultResponder
             )
         } else {
-            throw MacNewRoomForm.Error.noHarness
+            throw MacNewRoomForm.Error.disconnected
         }
+        guard connectionGeneration == generation, !Task.isCancelled else { throw CancellationError() }
         state.apply(.room(room))
         // A room shows its own conversation, not one a bot was showing.
         selectedThreadId = nil
@@ -1737,7 +1725,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // it directly would hang quit past the bounded window when a
         // cancelled engine task never exits.
         let shutdownAck = MacNativeShutdownAck()
-        let runtime = macRuntime.runtime
+        let runtime = macRuntime
         Task.detached(priority: .utility) {
             do {
                 try await runtime.shutdownAndDrain()
@@ -1998,12 +1986,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// to follow: the window's own turns bring their frames with them.
     private func runNativeConnection(host: NativeMacRuntimeHost, generation: UUID) async {
         let chat: NativeDesktopChat
+        let store: DatabaseService
         let start: NativeDesktopChatStart
         do {
             // Opening creates the store's directory and opens SQLite, so it
             // runs off the main actor rather than holding the window.
             let opened = try await Task.detached { try host.open() }.value
-            nativeStore = opened.database
+            store = opened.database
             chat = NativeDesktopChat(opened: opened)
             start = try await chat.start()
         } catch {
@@ -2023,8 +2012,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             NSLog("BF-2705: bot %@ stays off the native engine: %@", skip.botId, skip.reason)
         }
         for skip in start.snapshot.skipped {
-            NSLog("BF-2705: bot %@ is not shown: %@", skip.botId, skip.reason)
+            switch skip.subject {
+            case .bot:
+                NSLog("BF-2705: bot %@ is not shown: %@", skip.botId, skip.reason)
+            case .room:
+                NSLog("BF-2705: room %@ is not shown: %@", skip.botId, skip.reason)
+            }
         }
+        nativeStore = store
         nativeChat = chat
         state.hydrate(start.snapshot.fleet)
         if selection == nil, let first = start.snapshot.fleet.bots.first {
@@ -2037,7 +2032,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     private var activeNativeTurnThreadId: String? {
-        guard nativeChat != nil, let bot = activeBot else { return nil }
+        guard nativeChat != nil else { return nil }
+        if let room = activeRoom {
+            return nativeTurns[room.threadId] == nil ? nil : room.threadId
+        }
+        guard let bot = activeBot else { return nil }
         return nativeTurns.keys.first { MacThreadList.lists($0, of: bot) }
     }
 
@@ -2054,18 +2053,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// keeps streaming after that, like a harness reply does.
     private func sendNative(_ text: String, chat: NativeDesktopChat, target: ComposerTarget) async -> Bool {
         guard composerTarget == target, canSubmitMessage, !Task.isCancelled else { return false }
-        let botId: String
-        switch target.destination {
-        case .bot(let id):
-            botId = id
-        case .room(let roomId):
-            // A room's turn runs on one of its members, the one the room
-            // names, and in the room's own conversation.
-            guard let room = state.rooms.first(where: { $0.id == roomId }),
-                  let responder = room.defaultResponder.botId,
-                  room.memberIds.contains(responder) else { return false }
-            botId = responder
-        }
         let threadId = target.threadId
         let generation = target.generation
         isSending = true
@@ -2074,12 +2061,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
 
         let frames: AsyncStream<Frame>
+        let roomTurn: NativeDesktopRoomTurn?
         do {
-            let roomId: String? = {
-                if case .room(let id) = target.destination { return id }
-                return nil
-            }()
-            frames = try await chat.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
+            switch target.destination {
+            case .bot(let botId):
+                frames = try await chat.send(botId: botId, threadId: threadId, text: text)
+                roomTurn = nil
+            case .room(let roomId):
+                let round = try await chat.send(roomId: roomId, threadId: threadId, text: text)
+                frames = round.frames
+                roomTurn = round
+            }
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
             // A refused send stores a plain line in the conversation.  Show
@@ -2092,44 +2084,68 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return false
         }
         guard connectionGeneration == generation, !Task.isCancelled else {
-            // Cancelling the stream's reader also cancels the native turn.
-            let reader = Task { for await _ in frames {} }
-            reader.cancel()
+            if let roomTurn {
+                await roomTurn.cancelAndDrain()
+            } else {
+                let reader = Task { for await _ in frames {} }
+                reader.cancel()
+            }
             return false
         }
         fleetActionErrorMessage = nil
         let turnId = UUID()
         let task = Task { [weak self] in
-            var showedPrompt = false
+            var needsSavedPrompt = roomTurn == nil
             for await frame in frames {
-                // The turn stores the person's message before its engine
-                // runs, so by the first frame it is in the store: show it
-                // first, before any live text, so the reply lands under it.
-                if !showedPrompt {
-                    showedPrompt = true
+                guard let self, !Task.isCancelled, self.connectionGeneration == generation,
+                      self.nativeTurns[threadId]?.id == turnId else { break }
+                // Bot turns store the prompt out of band. Room turns send
+                // their own prompt and attributed responses in order.
+                if needsSavedPrompt {
+                    needsSavedPrompt = false
                     let stored = await chat.settledFrames(threadId: threadId)
-                    guard let self, !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.connectionGeneration == generation,
+                          self.nativeTurns[threadId]?.id == turnId else { break }
                     for settled in stored { self.state.apply(settled) }
                 }
-                guard let self, !Task.isCancelled else { return }
                 self.state.apply(frame)
                 if self.activeThreadId == threadId, let streaming = self.state.streaming[threadId] {
                     self.transcriptEngine.updateStreamingText(streaming, messageId: "streaming:\(threadId)")
                 }
                 self.syncSystemSurfaces()
             }
-            guard let self, self.nativeTurns[threadId]?.id == turnId else { return }
+
+            var stoppedRoomFrames: [Frame]?
+            if Task.isCancelled, let roomTurn {
+                // Keep the composer gated until this exact round releases its speaker.
+                await roomTurn.cancelAndDrain()
+                guard let self, self.connectionGeneration == generation,
+                      self.nativeTurns[threadId]?.id == turnId else { return }
+                stoppedRoomFrames = await chat.settledFrames(threadId: threadId)
+            }
+
+            guard let self, self.connectionGeneration == generation,
+                  self.nativeTurns[threadId]?.id == turnId else { return }
+            if let stoppedRoomFrames {
+                for frame in stoppedRoomFrames { self.state.apply(frame) }
+                if var room = self.state.rooms.first(where: { $0.threadId == threadId }) {
+                    room.busyBotId = nil
+                    room.working = false
+                    self.state.apply(.room(room))
+                }
+            }
             self.nativeTurns[threadId] = nil
+            if stoppedRoomFrames != nil { self.syncSystemSurfaces() }
         }
-        nativeTurns[threadId] = (turnId, task)
+        nativeTurns[threadId] = NativeTurn(id: turnId, task: task, isRoom: roomTurn != nil)
         return true
     }
 
-    /// Stops the open thread's native turn: cancelling the window's read
-    /// cancels the engine turn under it, and the window clears its own live
-    /// bubble because no more frames will come to clear it.
+    /// Stops the window's reader and clears the partial reply immediately.
+    /// A room stays gated until its round finishes provider teardown.
     private func stopNativeTurn(threadId: String) {
-        guard let turn = nativeTurns.removeValue(forKey: threadId) else { return }
+        guard let turn = nativeTurns[threadId], !turn.task.isCancelled else { return }
+        if !turn.isRoom { nativeTurns[threadId] = nil }
         turn.task.cancel()
         state.clearStream(threadId)
         syncSystemSurfaces()
