@@ -679,6 +679,11 @@ export class JobRegistry {
     return this.list(filter).filter(isJobActive);
   }
 
+  /** Publish controller state through the same thread frames as local jobs. */
+  placementJobsChanged(threadIds: readonly string[]): void {
+    for (const threadId of threadIds) this.changed(threadId);
+  }
+
   // ── start ─────────────────────────────────────────────────────────────
 
   /** Why a job may not start for this bot on this thread right now, or null

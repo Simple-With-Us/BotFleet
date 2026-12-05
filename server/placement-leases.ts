@@ -107,6 +107,8 @@ export interface PlacementLeaseDeps {
   queueWindowMs?: () => number;
   /** Opt-in new-lease policy.  The paired Mac identity comes from enrollment. */
   serverFirst?: { readMode: () => PlacementModeView; macWorkerId: HostId };
+  /** Notify owner job views after a transaction commits visible changes. */
+  onOwnerJobsChanged?: (threadIds: readonly string[]) => void;
   /** Explicit legacy seam; production requires the transactional authority. */
   volatileForTests?: true;
   now?: () => number;
@@ -143,6 +145,7 @@ export const MAX_TAKEOVER_EPOCH_JUMP = 100_000;
 export class PlacementLeaseService {
   private readonly hostId: HostId;
   private readonly serverFirst: PlacementLeaseDeps["serverFirst"];
+  private readonly onOwnerJobsChanged: PlacementLeaseDeps["onOwnerJobsChanged"];
   private current: ControllerEpoch;
   private readonly controllerStore?: ControllerEpochStore;
   private readonly store?: PlacementStore;
@@ -163,6 +166,7 @@ export class PlacementLeaseService {
     if (!deps.store && !deps.controllerStore && !deps.volatileForTests) throw new Error("A placement authority is required");
     this.hostId = deps.hostId;
     this.serverFirst = deps.serverFirst;
+    this.onOwnerJobsChanged = deps.onOwnerJobsChanged;
     this.store = deps.store;
     this.payloads = deps.payloads;
     this.queueWindowMs = deps.queueWindowMs ?? (() => PLACEMENT_QUEUE_WINDOW_MS);
@@ -237,8 +241,12 @@ export class PlacementLeaseService {
       workers: structuredClone(this.workers), pendingStops: structuredClone(this.pendingStops),
     };
     let result: T;
+    const changedThreads = new Set<string>();
     try {
       result = this.store.transactionScope({ ...scope, active: true }, (state) => {
+        const previous = this.onOwnerJobsChanged
+          ? new Map(state.jobs.filter((job) => !job.hidden).map((job) => [job.jobId, JSON.stringify(job)]))
+          : undefined;
         this.installState(state);
         this.inTransaction = true;
         // Orphans are reclaimed only before new payload publication, using
@@ -250,6 +258,12 @@ export class PlacementLeaseService {
         state.jobs = [...this.jobs.values()].map((job) => this.storedJob(job));
         state.leases = [...this.leases.values()];
         state.pendingStops = [...this.pendingStops].flatMap(([hostId, ids]) => [...ids].map((leaseId) => ({ hostId, leaseId })));
+        if (previous) {
+          for (const job of state.jobs) {
+            const visible = job.hidden ? undefined : JSON.stringify(job);
+            if (visible !== previous.get(job.jobId)) changedThreads.add(job.threadId);
+          }
+        }
         return reply;
       });
     } catch {
@@ -264,6 +278,10 @@ export class PlacementLeaseService {
     // A post-commit cleanup failure must not roll memory back or report a failed write.
     try { this.cleanupPayloads(); }
     catch { /* The next mutation retries cleanup against committed metadata. */ }
+    if (changedThreads.size > 0) {
+      try { this.onOwnerJobsChanged?.([...changedThreads]); }
+      catch { /* The owner view can refresh the committed state on its next read. */ }
+    }
     return result;
   }
 
