@@ -387,11 +387,11 @@ final class Session: ObservableObject {
     }
 
     static let connectionKey = CompanionConnectionStore.connectionKey
-    /// The last `PostedPushToken` this phone successfully posted — see
-    /// `registerPushToken`.  IO17: without this, a token iOS hands back
-    /// unchanged on almost every launch was POSTed unconditionally, every
-    /// launch, forever.
-    private static let postedPushTokenKey = "companion.pushToken.posted"
+    private static let postedPushTokenKey = "companion.pushToken.postedByPairing"
+    private static let legacyPostedPushTokenKey = "companion.pushToken.posted"
+    private var devicePushToken: String?
+    private var pushRegistrationRunning = false
+    private var pushRegistrationRequested = false
 
     // MARK: - Pairing
 
@@ -896,6 +896,7 @@ final class Session: ObservableObject {
         // removed, so a later re-pair to the very same Mac must be free to
         // post again even if the token itself never changed.
         UserDefaults.standard.removeObject(forKey: Self.postedPushTokenKey)
+        UserDefaults.standard.removeObject(forKey: Self.legacyPostedPushTokenKey)
         connection = nil
         client = nil
         token = nil
@@ -1213,6 +1214,7 @@ final class Session: ObservableObject {
                         }
                         status = .live
                         retryNotificationOnReadyRoute(notificationRoute)
+                        Task { await self.registerDevicePushTokenIfNeeded() }
                         // Remember what actually carried the stream for
                         // display and legacy ordering. Typed routes retain
                         // their explicit security priority next launch.
@@ -1266,6 +1268,7 @@ final class Session: ObservableObject {
                 log.notice("stream ended without an error")
                 offlineMessage = "Lost the connection."
             } catch let error as APIError where error.isUnauthorized {
+                guard !Task.isCancelled else { return }
                 // A refusal on a server route is the server's pairing gone,
                 // and says nothing about the Mac's: that pairing is dropped
                 // and the walk goes on. From the Mac it is the whole pairing.
@@ -1392,6 +1395,7 @@ final class Session: ObservableObject {
     private func dropServerPairing() {
         guard var mac = connection, let server = mac.bridgeConnection else { return }
         Keychain.remove(server.id)
+        forgetPushTokenReceipt(for: server.id)
         bridgeToken = nil
         mac.bridgeConnection = nil
         connection = mac
@@ -1403,6 +1407,9 @@ final class Session: ObservableObject {
     private func adoptServerPairing(_ server: Connection, token: String) throws {
         guard var mac = connection else { return }
         try Keychain.save(token, for: server.id)
+        if let previousID = mac.bridgeConnection?.id, previousID != server.id {
+            forgetPushTokenReceipt(for: previousID)
+        }
         bridgeToken = token
         mac.bridgeConnection = server
         connection = mac
@@ -2049,23 +2056,75 @@ final class Session: ObservableObject {
         }
     }
 
-    /// iOS hands the device token back on almost every launch, unchanged —
-    /// posting it unconditionally meant every launch was a POST the sidecar
-    /// already had the answer to.  Skip it unless the token itself changed
-    /// or the paired endpoint did (a token is meaningless to a *different*
-    /// Mac, so re-pairing must still post it).  See IO17.
+    /// Keep the APNs token for whichever pairing the connection dials next.
     func registerPushToken(_ hex: String) async {
-        let candidate = PostedPushToken(
-            token: hex,
-            endpointURL: connection?.activeEndpoint?.url ?? connection?.host
-        )
-        let lastPosted = UserDefaults.standard.data(forKey: Self.postedPushTokenKey)
-            .flatMap { try? JSONDecoder().decode(PostedPushToken.self, from: $0) }
-        guard PushTokenRegistration.shouldPost(candidate, lastPosted: lastPosted) else { return }
+        devicePushToken = hex
+        // The old receipt used the primary endpoint even when the request
+        // went to the bridge. Discard it and let each pairing confirm once.
+        UserDefaults.standard.removeObject(forKey: Self.legacyPostedPushTokenKey)
+        await registerDevicePushTokenIfNeeded()
+    }
 
-        let posted = await perform(quietly: true) { try await $0.registerPushToken(hex) }
-        guard posted, let data = try? JSONEncoder().encode(candidate) else { return }
+    private var pushTokenReceipts: PushTokenRegistration {
+        UserDefaults.standard.data(forKey: Self.postedPushTokenKey)
+            .flatMap { try? JSONDecoder().decode(PushTokenRegistration.self, from: $0) }
+            ?? PushTokenRegistration()
+    }
+
+    private func savePushTokenReceipts(_ receipts: PushTokenRegistration) {
+        guard let data = try? JSONEncoder().encode(receipts) else { return }
         UserDefaults.standard.set(data, forKey: Self.postedPushTokenKey)
+    }
+
+    private func forgetPushTokenReceipt(for pairingID: String) {
+        var receipts = pushTokenReceipts
+        receipts.forget(pairingID: pairingID)
+        savePushTokenReceipts(receipts)
+    }
+
+    private func hasPushTokenPairing(_ pairingID: String) -> Bool {
+        connection?.id == pairingID || connection?.bridgeConnection?.id == pairingID
+    }
+
+    private func registerDevicePushTokenIfNeeded() async {
+        pushRegistrationRequested = true
+        guard !pushRegistrationRunning else { return }
+        pushRegistrationRunning = true
+        defer { pushRegistrationRunning = false }
+
+        // Reconnects and token rotation can arrive during a POST. Serializing
+        // requests prevents an earlier token from overwriting a newer one.
+        while pushRegistrationRequested {
+            pushRegistrationRequested = false
+            guard let hex = devicePushToken, let client, let endpoint = client.connection.baseURL else { continue }
+            let pairingID = client.connection.id
+            let generation = pairingGeneration
+            guard hasPushTokenPairing(pairingID),
+                  pushTokenReceipts.shouldPost(hex, pairingID: pairingID) else { continue }
+
+            do {
+                try await client.registerPushToken(hex)
+                guard pairingGeneration == generation,
+                      hasPushTokenPairing(pairingID)
+                else { continue }
+                // A route change can leave a successful request in flight
+                // for the previous host. Credit only the pairing it reached.
+                var receipts = pushTokenReceipts
+                receipts.recordSuccess(hex, pairingID: pairingID)
+                savePushTokenReceipts(receipts)
+            } catch let error as APIError where error.isUnauthorized {
+                guard pairingGeneration == generation, hasPushTokenPairing(pairingID),
+                      self.client?.connection.id == pairingID,
+                      self.client?.connection.baseURL == endpoint else { continue }
+                if connection?.bridgeConnection?.id == pairingID {
+                    forgetServerPairing()
+                } else {
+                    status = .unauthorized
+                }
+            } catch {
+                // Leave the receipt unchanged so the next connection can retry.
+            }
+        }
     }
 
     /// Hand a Live Activity token to the sidecar.
