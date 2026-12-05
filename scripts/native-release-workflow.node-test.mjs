@@ -195,6 +195,8 @@ test("only the guarded promotion job advances Latest", () => {
   const prepareCheckout = prepare.steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
   assert.equal(prepareCheckout.with.ref, "${{ inputs.ref || github.sha }}");
   assert.deepEqual(promote.needs, ["prepare", "publish"]);
+  const promoteCheckout = promote.steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
+  assert.equal(promoteCheckout.with.ref, "${{ github.sha }}");
   assert.match(promote.if, /!cancelled\(\) && \(inputs\.promote-tag != '' \|\|/);
   assert.match(promote.if, /github\.ref == 'refs\/heads\/main' && github\.ref_protected == true && needs\.publish\.result == 'success' && needs\.prepare\.outputs\.sha == github\.sha/);
   const step = promote.steps.find((entry) => entry.run);

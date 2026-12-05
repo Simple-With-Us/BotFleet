@@ -7,12 +7,9 @@
 # never a manual step (owner ruling 2026-12-02: Mac app publishing is not
 # the owner's act), exactly as in the other fleet Mac release pipelines.
 #
-# Why a second workflow instead of a release.yml job: the two apps share the
-# bundle identifier app.botfleet.macos, and their feeds are different formats
-# (latest-mac.yml for electron-updater, appcast.xml for Sparkle) over
-# disjoint asset names (BotFleet-* vs BotFleetMac-*).  One workflow per feed
-# keeps either pipeline runnable while the other shell still ships, and the
-# Phase 6 milestone retires release.yml only when the Electron shell does.
+# Native BotFleet owns the desktop release channel and serves Sparkle's
+# appcast.xml.  The retired Electron workflow's assets remain historical,
+# with their original release tags and distinct BotFleet-* asset names.
 #
 # Every gate below mirrors scripts/mac-package.sh, which see for the local
 # path: codesign BEFORE notarization (notarization accepts invalid
@@ -766,6 +763,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Use this dispatch's verifier even for a historical release.
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify the published assets and advance Latest
         shell: bash
