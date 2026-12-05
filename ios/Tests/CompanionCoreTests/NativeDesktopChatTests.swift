@@ -27,6 +27,115 @@ struct NativeDesktopChatTests {
         #expect(report.loadFailure == nil)
     }
 
+    @Test("Repeated opens attach the same broker without replacing server settings")
+    func openedHostAttachesBrokerOnce() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        let runtime = Self.runtime(over: database)
+        let host = NativeMacRuntimeHost { (database, runtime) }
+        let otherHost = NativeMacRuntimeHost { (database, runtime) }
+        let config = CompanionServerConfig(allowRemoteDesktopLaunch: true, autoUpdateEnabled: false)
+        let server = NativeCompanionServer(database: database, config: config, nativeRuntime: runtime.runtime)
+        let otherDatabase = try DatabaseService(path: ":memory:")
+        let unrelated = NativeCompanionServer(database: otherDatabase)
+
+        let first = try host.open()
+        let second = try host.open()
+        let replacement = try otherHost.open()
+        #expect(await first.attachPairedChat(to: server))
+        #expect(await second.attachPairedChat(to: server))
+        #expect(await !replacement.attachPairedChat(to: server))
+        #expect(await !first.attachPairedChat(to: unrelated))
+        #expect(await server.currentConfig() == config)
+    }
+
+    #if os(macOS)
+    @Test("Phone-first typed Room observes the Node owner fence and moves only its selected responder")
+    func phoneFirstTypedRoom() async throws {
+        struct Receipt: Decodable {
+            let threadId: String
+            let messageId: String
+        }
+
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        for (botID, threadID) in [("bot-a", "thread-a"), ("bot-b", "thread-b")] {
+            let json = Self.botJSON(id: botID, threadId: threadID)
+                .replacingOccurrences(of: "claude", with: "fixture-unsupported")
+            try await fixture.database.upsertBot(.init(
+                id: botID, name: botID, threadId: threadID, createdAt: 1, rawJSON: json
+            ))
+        }
+        let room = Room(
+            id: "room-cold", threadId: "thread-cold", name: "Cold Room",
+            memberIds: ["bot-a", "bot-b"], defaultResponder: .init(kind: "member", botId: "bot-a"),
+            bulletin: "", unread: false, createdAt: 2
+        )
+        try await fixture.database.insertNativeRoom(room)
+        try await fixture.runtime.runtime.engineSwitch.beginTurn(
+            botId: "bot-a", callerRuntime: .nodeHarness, turnId: "fixture-node"
+        )
+
+        let host = NativeMacRuntimeHost(prepare: { _ in
+            try? await fixture.register("bot-a", thread: "thread-a")
+            try? await fixture.register("bot-b", thread: "thread-b")
+        }) { (fixture.database, fixture.runtime) }
+        let opened = try host.open()
+        let fixtureIdentity = UUID().uuidString
+        let server = NativeCompanionServer(
+            database: fixture.database, pairedTokens: [fixtureIdentity], nativeRuntime: fixture.runtime.runtime
+        )
+        let headers = ["Authorization": "Bearer \(fixtureIdentity)"]
+        let request = CompanionHTTPRequest(
+            method: "POST", path: "/api/groups/room-cold/messages", headers: headers,
+            jsonString: #"{"threadId":"thread-cold","text":"Phone first","idempotencyKey":"cold-room"}"#
+        )
+        #expect(await server.handleRequest(request).statusCode == 404)
+        #expect(await opened.attachPairedChat(to: server))
+        #expect(await server.handleRequest(request).statusCode == 503)
+        try #require(await fixture.runtime.macExecutionContext.registeredProfile(forBotId: "bot-a") != nil)
+        #expect(await fixture.owner("bot-a") == .nodeHarness)
+        #expect(try await fixture.database.loadRecentMessages(forThread: room.threadId, limit: 10).messages.isEmpty)
+
+        await fixture.runtime.runtime.engineSwitch.endTurn(botId: "bot-a", turnId: "fixture-node")
+        let accepted = await server.handleRequest(request)
+        try #require(accepted.statusCode == 202)
+        let receipt = try accepted.decodeJSON(Receipt.self)
+        #expect(receipt.threadId == room.threadId)
+        #expect(try await fixture.database.loadMessage(id: receipt.messageId)?.content == "Phone first")
+        #expect(await fixture.owner("bot-a") == .nativeSwift)
+        #expect(await fixture.owner("bot-b") == .nodeHarness)
+
+        let replay = await server.handleRequest(request)
+        #expect(try replay.decodeJSON(Receipt.self).messageId == receipt.messageId)
+        let wrongThread = CompanionHTTPRequest(
+            method: "POST", path: "/api/groups/room-cold/interrupt", headers: headers,
+            jsonString: #"{"threadId":"thread-b"}"#
+        )
+        #expect(await server.handleRequest(wrongThread).statusCode == 409)
+
+        for _ in 0..<100 {
+            let page = try await fixture.database.loadRecentMessages(forThread: room.threadId, limit: 10)
+            if page.messages.contains(where: { $0.role == "assistant" }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let history = try await fixture.database.loadRecentMessages(forThread: room.threadId, limit: 10).messages
+        #expect(history.filter { $0.role == "user" }.count == 1)
+        #expect(history.filter { $0.role == "assistant" }.compactMap(NativeDesktopFleetSource.message)
+            .compactMap(\.from?.botId) == ["bot-a"])
+
+        let botRequest = CompanionHTTPRequest(
+            method: "POST", path: "/api/bots/bot-b/messages", headers: headers,
+            jsonString: #"{"threadId":"thread-b","text":"Direct phone turn","idempotencyKey":"cold-bot"}"#
+        )
+        let botAccepted = await server.handleRequest(botRequest)
+        try #require(botAccepted.statusCode == 202)
+        let botReceipt = try botAccepted.decodeJSON(Receipt.self)
+        #expect(try await fixture.database.loadMessage(id: botReceipt.messageId)?.content == "Direct phone turn")
+        #expect(await fixture.owner("bot-b") == .nativeSwift)
+        try await fixture.runtime.shutdownAndDrain()
+    }
+    #endif
+
     @Test("A build that throws opens nothing, and the next open tries again")
     func hostRetriesAfterFailedBuild() throws {
         let counter = BuildCounter()

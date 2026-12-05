@@ -20,6 +20,8 @@ public struct HydrationToken: Equatable, Sendable {
 public struct CompanionState: Sendable {
     public var bots: [Bot] = []
     public var rooms: [Room] = []
+    // Native live messages have no branch ancestry even if imported history does.
+    private var supportsConversationBranches = true
     /// Transcripts by thread, which is the key both bots and rooms share.
     public var messages: [String: [Message]] = [:]
     /// Whether there is more transcript above what we hold, per thread.
@@ -114,7 +116,7 @@ public struct CompanionState: Sendable {
     public func visibleTranscript(forThread threadId: String, activeLeafId: String?) -> [Message] {
         let all = transcript(forThread: threadId)
         let branch: [Message]
-        if let leafId = activeLeafId {
+        if supportsConversationBranches, let leafId = activeLeafId {
             let byId = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { _, newest in newest })
             if var current = byId[leafId] {
                 var visible: [Message] = []
@@ -373,6 +375,7 @@ public struct CompanionState: Sendable {
         hydrationRevision &+= 1
         bots = fleet.bots
         rooms = fleet.groups
+        supportsConversationBranches = !fleet.usesChronologicalTranscript
         let liveThreadIds = Set(fleet.bots.map(\.threadId) + fleet.groups.map(\.threadId))
         // A pin that outlived its task reads as no pin everywhere else
         // (`viewingThreadId(forBotId:)` refuses threads the owner bot no
@@ -528,7 +531,8 @@ public struct CompanionState: Sendable {
     /// "system" — Regenerate forks either role, so both need their
     /// siblings reachable through the version controls.
     public func versions(of message: Message, inThread threadId: String) -> [Message] {
-        guard message.role == .user || message.role == .system, message.kind == .text else { return [] }
+        guard supportsConversationBranches, message.role == .user || message.role == .system,
+              message.kind == .text else { return [] }
         return transcript(forThread: threadId)
             .filter { $0.role == message.role && $0.kind == .text && $0.parentId == message.parentId }
             .sorted { $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at }
@@ -563,7 +567,7 @@ public struct CompanionState: Sendable {
                     consumePendingMatchingText(threadId: threadId, text: text)
                 }
             }
-            if let index = bots.firstIndex(where: { $0.threadId == threadId }) {
+            if supportsConversationBranches, let index = bots.firstIndex(where: { $0.threadId == threadId }) {
                 bots[index].activeLeafId = message.id
             }
             // A settled reply supersedes whatever was streaming into it.
@@ -588,7 +592,7 @@ public struct CompanionState: Sendable {
             }
 
         case let .thread(threadId, activeLeafId):
-            if let index = bots.firstIndex(where: { $0.threadId == threadId }) {
+            if supportsConversationBranches, let index = bots.firstIndex(where: { $0.threadId == threadId }) {
                 bots[index].activeLeafId = activeLeafId
             }
             // A branch switch changes which in-flight tail is meaningful.
