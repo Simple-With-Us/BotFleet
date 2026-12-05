@@ -314,20 +314,22 @@ elif "/compare/" in path:
     elif "merge_base_commit" in line: print("mbsha")
     else: print(str(br["ahead"]) + "\\t" + str(br["behind"]))
 elif "/git/refs/heads/" in path and method == "PATCH":
+    destination = next((arg[4:] for arg in args if arg.startswith("sha=")), None)
+    if br is None or not destination or destination not in (S["main"]["sha"], S.get("mergeSha")):
+        sys.exit("invalid ref destination")
     if S.get("refRace") and not S.get("refRaced"):
         S["refRaced"] = True
         br["doc"]["apps"]["raced.app"] = {"marketingVersion": "9.9.9"}
         br["ahead"] += 1
         br["sha"] += "-raced"
         save()
-    destination = next((arg[4:] for arg in args if arg.startswith("sha=")), "")
     if destination == S["main"]["sha"]:
         if br["ahead"] and "force=true" not in line: sys.exit(1)
         br["doc"] = S["main"]["doc"]
         br["sha"] = destination
         br["ahead"] = 0
     else:
-        if S["mergeParents"] != [br["sha"], S["main"]["sha"]]: sys.exit(1)
+        if S.get("mergeParents") != [br["sha"], S["main"]["sha"]]: sys.exit(1)
         br["doc"] = S["treeDoc"]
         br["sha"] = destination
         S["merged"] = True
@@ -338,8 +340,24 @@ elif "/git/refs" in path and method == "POST":
 elif "/git/commits/" in path: print("tree1")
 elif path.endswith("/git/trees"):
     body = json.loads(sys.stdin.read()); S["treeDoc"] = json.loads(body["tree"][0]["content"]); save(); print("tree2")
-elif path.endswith("/git/commits"):
-    S["mergeParents"] = json.loads(sys.stdin.read())["parents"]; save(); print("commit2")
+elif path.endswith("/git/commits") and method == "POST":
+    commit_error = "invalid commit payload: expected a message, created tree, and exactly two non-empty parent SHAs"
+    try:
+        payload = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        sys.exit(commit_error)
+    if not isinstance(payload, dict) or set(payload) != {"message", "tree", "parents"}:
+        sys.exit(commit_error)
+    message, tree, parents = payload["message"], payload["tree"], payload["parents"]
+    if (not isinstance(message, str) or not message.strip()
+            or tree != "tree2" or "treeDoc" not in S
+            or not isinstance(parents, list) or len(parents) != 2
+            or not all(isinstance(parent, str) and parent.strip() for parent in parents)):
+        sys.exit(commit_error)
+    S["mergeParents"] = parents
+    S["mergeSha"] = "commit2"
+    save()
+    print(S["mergeSha"])
 elif "/pulls?head=" in path:
     if S.get("prOpen"): print(1)
 elif path.endswith("/pulls") and method == "POST":
@@ -370,6 +388,48 @@ function stubDir(opts = {}) {
 
 const stateOf = (stub) => JSON.parse(readFileSync(join(stub, "state.json"), "utf8"));
 const callsOf = (stub) => readFileSync(join(stub, "calls.log"), "utf8");
+
+test("fake GitHub rejects malformed commit payloads and unknown ref destinations without saving", (t) => {
+  const stub = stubDir({ branch: { doc: FLEET }, refRace: true });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+  const repo = "repos/Simple-With-Us/AI-Fleet-Coordinator";
+  const api = (method, path, args, input) => spawnSync(
+    join(stub, "gh"),
+    ["api", "--method", method, repo + path, ...args],
+    { encoding: "utf8", input, env: { PATH: process.env.PATH, FAKE_GH_DIR: stub } },
+  );
+  const commit = { message: "Merge fixture manifests", tree: "tree2", parents: ["b1", "m1"] };
+  const makeCommit = (payload) => api("POST", "/git/commits", ["--input", "-"], payload);
+  const updateRef = (args) => api("PATCH", "/git/refs/heads/ios-versions-publish/fleet", args);
+
+  const createdTree = api("POST", "/git/trees", ["--input", "-"],
+    JSON.stringify({ tree: [{ content: JSON.stringify(FLEET) }] }));
+  assert.equal(createdTree.status, 0, createdTree.stderr);
+  const beforeCommit = stateOf(stub);
+  for (const invalid of [null, [], { ...commit, message: "" }, { ...commit, tree: "unknown" },
+    { ...commit, parents: ["b1"] }, { ...commit, parents: ["b1", ""] },
+    { ...commit, parents: ["b1", 42] }]) {
+    const result = makeCommit(JSON.stringify(invalid));
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /invalid commit payload/);
+    assert.deepEqual(stateOf(stub), beforeCommit);
+  }
+  const uncreated = updateRef(["-f", "sha=commit2"]);
+  assert.notEqual(uncreated.status, 0);
+  assert.match(uncreated.stderr, /invalid ref destination/);
+  assert.deepEqual(stateOf(stub), beforeCommit);
+
+  const createdCommit = makeCommit(JSON.stringify(commit));
+  assert.equal(createdCommit.status, 0, createdCommit.stderr);
+  assert.equal(createdCommit.stdout.trim(), "commit2");
+  const beforeRef = stateOf(stub);
+  for (const args of [[], ["-f", "sha="], ["-f", "sha=unknown"]]) {
+    const result = updateRef(args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /invalid ref destination/);
+    assert.deepEqual(stateOf(stub), beforeRef);
+  }
+});
 
 function publish(stub, extra = [], env = {}) {
   return run(
