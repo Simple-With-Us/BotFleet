@@ -284,6 +284,18 @@ final class MacNativePlaybookExportTests: XCTestCase {
             unread: false, createdAt: 3_000, cwd: "/private/workspace"
         ))
 
+        let mismatchedRoom = Room(
+            id: "legacy-room-id", threadId: "json-thread",
+            name: "Excluded Legacy Room", memberIds: ["private-lead"],
+            defaultResponder: GroupResponder(kind: "member", botId: "private-lead"),
+            bulletin: "", unread: false, createdAt: 4_000
+        )
+        try await database.upsertRoom(StoredRoomRecord(
+            id: mismatchedRoom.id, name: mismatchedRoom.name, threadId: "stored-thread",
+            createdAt: 4_000,
+            rawJSON: String(decoding: try JSONEncoder().encode(mismatchedRoom), as: UTF8.self)
+        ))
+
         let document = try await MacNativePlaybookExport.playbook(database: database)
         let roomYAML = """
         chiefOfStaff: lead

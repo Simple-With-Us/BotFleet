@@ -99,7 +99,7 @@ public enum MacNativePlaybookExport {
             + (try await database.loadRooms()).compactMap { record -> Room? in
                 guard let data = record.rawJSON.data(using: .utf8),
                       let room = try? JSONDecoder().decode(Room.self, from: data),
-                      room.id == record.id else { return nil }
+                      NativeDesktopFleetSource.matchesStoredRoomIdentity(room, record: record) else { return nil }
                 return room
             }
         let routines = try await readRoutines(database)
