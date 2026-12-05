@@ -27,4 +27,10 @@ public struct CompanionHostStateCache: Sendable {
     public mutating func forget(pairingID: String) {
         if parked?.pairingID == pairingID { parked = nil }
     }
+
+    public mutating func updateParkedState(pairingID: String, _ update: (inout CompanionState) -> Void) {
+        guard var stored = parked, stored.pairingID == pairingID else { return }
+        update(&stored.state)
+        parked = stored
+    }
 }

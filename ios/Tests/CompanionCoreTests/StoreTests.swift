@@ -779,6 +779,69 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(cache.activate(pairingID: "mac", parking: CompanionState(), for: nil).messages.isEmpty)
     }
 
+    func testUnconfirmedSendRequiresExactReceiptEvidence() throws {
+        let sample = try fleet()
+        let threadID = try XCTUnwrap(sample.bots.first?.threadId)
+        var state = CompanionState()
+        state.hydrate(sample)
+        state.rememberPendingSend(
+            threadId: threadID, id: "local-nonce", text: "same text", queued: false, delivery: .unconfirmed
+        )
+
+        let other = message("another-send", text: "same text")
+        state.apply(.message(threadId: threadID, message: other))
+        var snapshot = sample
+        snapshot.bots[0].messages = [other]
+        state.hydrate(snapshot)
+        XCTAssertEqual(state.pendingQueued[threadID]?.map(\.delivery), [.unconfirmed])
+
+        let receipt = message("local-nonce", text: "same text")
+        state.apply(.message(threadId: threadID, message: receipt))
+        XCTAssertNil(state.pendingQueued[threadID])
+    }
+
+    func testFetchedReceiptRetiresOnlyTheMatchingPendingRow() {
+        var state = CompanionState()
+        state.rememberPendingQueued(threadId: "thread", queueId: "accepted-queue", text: "same text")
+        state.rememberPendingSend(
+            threadId: "thread", id: "ambiguous-nonce", text: "same text", queued: false, delivery: .unconfirmed
+        )
+        var delivered = message("landed", text: "same text")
+        delivered.queueId = "accepted-queue"
+        state.mergeLatestPage(ThreadPage(messages: [delivered], hasMore: false), intoThread: "thread")
+        XCTAssertEqual(state.visibleTranscript(forThread: "thread").map(\.id), ["landed", "ambiguous-nonce"])
+        XCTAssertEqual(state.pendingQueued["thread"]?.map(\.delivery), [.unconfirmed])
+    }
+
+    func testParkedSendUpdateAppliesOnlyToTheOriginPairing() {
+        var cache = CompanionHostStateCache()
+        var mac = CompanionState()
+        mac.rememberPendingSend(threadId: "same-thread", id: "same-local-id", text: "Mac prompt", queued: false)
+        var server = cache.activate(pairingID: "server", parking: mac, for: "mac")
+        server.rememberPendingSend(
+            threadId: "same-thread", id: "same-local-id", text: "Server prompt", queued: false
+        )
+
+        cache.updateParkedState(pairingID: "server") {
+            XCTFail("The current pairing is outside the parked cache")
+            $0.pendingQueued.removeAll()
+        }
+        cache.updateParkedState(pairingID: "mac") {
+            $0.promotePendingSend(threadId: "same-thread", from: "same-local-id", to: "mac-queued")
+        }
+        XCTAssertEqual(server.pendingQueued["same-thread"]?.map(\.queueId), ["same-local-id"])
+        mac = cache.activate(pairingID: "mac", parking: server, for: "server")
+        XCTAssertEqual(mac.pendingQueued["same-thread"]?.map(\.queueId), ["mac-queued"])
+        XCTAssertEqual(mac.pendingQueued["same-thread"]?.map(\.text), ["Mac prompt"])
+
+        cache.forget(pairingID: "server")
+        cache.updateParkedState(pairingID: "server") { _ in
+            XCTFail("Forgetting a pairing invalidates its parked send state")
+        }
+        server = cache.activate(pairingID: "server", parking: mac, for: "mac")
+        XCTAssertTrue(server.pendingQueued.isEmpty)
+    }
+
     func testPendingApprovalsOnlyCountTheActiveBranch() throws {
         var state = try hydrated()
         let bot = try XCTUnwrap(state.bots.first)

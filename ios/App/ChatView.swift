@@ -27,6 +27,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var draft = ""
+    @State private var isChatVisible = false
     @State private var pendingAttachments: [PendingChatAttachment] = []
     @State private var showingTasks = false
     @State private var showingRoutines = false
@@ -312,6 +313,12 @@ struct ChatView: View {
                 if current.isOff, case let .bot(bot) = current {
                     offComposer(for: bot)
                 } else {
+                    if let unsent = session.rejectedSendDraft(for: current, threadID: displayedThreadId) {
+                        Button("Restore Unsent Draft") { restoreRejectedDraft(unsent.id) }
+                            .buttonStyle(.bordered)
+                            .font(.footnote)
+                            .disabled(!canRestoreRejectedDraft)
+                    }
                     composer
                 }
             }
@@ -379,7 +386,10 @@ struct ChatView: View {
         .onChange(of: current.unread) { _, unread in
             if unread, let initialTranscript { Task { await session.markRead(in: initialTranscript) } }
         }
-        .onAppear { NotificationCoordinator.shared.viewingThreadId = displayedThreadId }
+        .onAppear {
+            isChatVisible = true
+            NotificationCoordinator.shared.viewingThreadId = displayedThreadId
+        }
         .onChange(of: threadId) { _, newId in
             dictation.stop()
             NotificationCoordinator.shared.viewingThreadId = newId
@@ -397,6 +407,7 @@ struct ChatView: View {
             scrollTracker.reset()
         }
         .onDisappear {
+            isChatVisible = false
             dictation.stop()
             if NotificationCoordinator.shared.viewingThreadId == displayedThreadId {
                 NotificationCoordinator.shared.viewingThreadId = nil
@@ -1311,7 +1322,7 @@ struct ChatView: View {
     }
 
     @discardableResult
-    private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Void, Never>? {
+    private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Bool, Never>? {
         // This also cancels an in-flight permission prompt before it can
         // open the microphone after the message has already been sent.
         dictation.stop()
@@ -1346,11 +1357,6 @@ struct ChatView: View {
         bottomScrollRequest &+= 1
         SoundEffects.playSent()
         Haptics.impact(.medium)
-        let priorUserMessageIDs = Set(
-            session.state.transcript(forThread: threadId)
-                .filter { $0.role == .user }
-                .map(\.id)
-        )
         let sentText = text
         sending = true
         var delivery = busyDelivery
@@ -1370,22 +1376,27 @@ struct ChatView: View {
                 from: target
             )
             sending = false
-            guard session.isCurrentSendDestination(target, for: current, threadID: displayedThreadId) else { return }
-            let transcript = session.state.transcript(forThread: threadId)
-            guard ComposerSendRecovery.shouldRestoreClearedDraft(
-                sendSucceeded: outcome.ok,
-                clientNonce: outcome.clientNonce,
-                sentText: sentText,
-                priorUserMessageIDs: priorUserMessageIDs,
-                transcript: transcript
-            ) else { return }
-            if draft.isEmpty { draft = sentText }
-            if pendingAttachments.isEmpty { replacePendingAttachments(outgoing) }
-            if let recording, dictation.recordedWAV == nil {
-                dictation.restoreRecording(recording.data, transcript: recording.transcript)
+            if !outcome.ok, session.isCurrentSendDestination(target, for: current, threadID: displayedThreadId) {
+                restoreRejectedDraft(outcome.clientNonce)
             }
+            return outcome.ok
         }
         return task
+    }
+
+    private var canRestoreRejectedDraft: Bool {
+        isChatVisible && !viewingOther && !current.isOff && !sending && draft.isEmpty && pendingAttachments.isEmpty
+            && !dictation.isListening && !dictation.isStarting && dictation.recordedWAV == nil
+    }
+
+    private func restoreRejectedDraft(_ id: String) {
+        guard canRestoreRejectedDraft,
+              let unsent = session.takeRejectedSendDraft(id, for: current, threadID: displayedThreadId) else { return }
+        draft = unsent.text
+        replacePendingAttachments(unsent.attachments)
+        if let recording = unsent.recording {
+            dictation.restoreRecording(recording.data, transcript: recording.transcript)
+        }
     }
 
     private func steerSend() {
@@ -1401,7 +1412,7 @@ struct ChatView: View {
         guard let target = session.transcriptTarget(for: current, threadID: threadId),
               let sent = submit() else { return }
         Task {
-            await sent.value
+            guard await sent.value else { return }
             guard session.isCurrentTranscript(target), current.threadId == target.threadID, current.busy else { return }
             switch current {
             case let .bot(bot): await session.interrupt(bot: bot)
@@ -1580,7 +1591,7 @@ struct ChatView: View {
                 .transition(.opacity)
             }
 
-            let queuedSends = session.state.pendingQueued[current.threadId] ?? []
+            let queuedSends = session.state.pendingQueued[current.threadId]?.filter(\.queued) ?? []
             if !queuedSends.isEmpty {
                 VStack(spacing: 6) {
                     ForEach(queuedSends, id: \.queueId) { item in
@@ -2224,6 +2235,11 @@ struct MessageRow: View {
 
     private static let reactionChoices = ["👍", "❤️", "😂", "🎉", "👀"]
 
+    private var pendingDelivery: QueuedSend.Delivery? {
+        guard message.role == .user, message.queueId == message.id else { return nil }
+        return session.state.pendingQueued[tid]?.first(where: { $0.queueId == message.id })?.delivery
+    }
+
     private var versions: [Message] {
         session.state.versions(of: message, inThread: tid)
     }
@@ -2377,7 +2393,11 @@ struct MessageRow: View {
             // Stay up while `message.queued` is true, even after `bot.busy`
             // flips false.  Gating on busy made the chip vanish in the gap
             // between turn-end and the drain frame (Sentry on #224).
-            if message.queued == true {
+            if pendingDelivery == .unconfirmed {
+                Text("Delivery Unconfirmed")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            } else if message.queued == true {
                 HStack(spacing: 4) {
                     Image(systemName: "clock")
                     Text("Queued — sends when this turn finishes")
@@ -2515,7 +2535,7 @@ struct MessageRow: View {
             // Pins, reactions and retries all write against the thread on
             // screen, which a viewed thread is not allowed to be. Copying
             // and the timestamp stay, because they write nothing.
-            if !readOnly {
+            if !readOnly && pendingDelivery == nil {
                 // One pin per chat, shown above the transcript.  Pinning another
                 // message replaces it, as on the desktop.
                 if BotOrganize.canPin(message) {

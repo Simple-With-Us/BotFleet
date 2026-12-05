@@ -231,6 +231,24 @@ final class TaskSafetyClientTests: XCTestCase {
         XCTAssertEqual(try json(requests[1].body)["idempotencyKey"], "stable-key")
     }
 
+    func testSendCanSurfaceALostResponseWithoutASecondPost() async throws {
+        TaskSafetyRequestStub.reset(failFirstTransport: true)
+        do {
+            _ = try await client.send(
+                text: "Could have arrived",
+                toBot: "bot-1",
+                threadId: "task-visible",
+                idempotencyKey: "single-attempt",
+                retryOnTransportFailure: false
+            )
+            XCTFail("expected the original transport error")
+        } catch let error as APIError {
+            guard case .transport = error else { return XCTFail("expected a transport error") }
+        }
+        let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+        XCTAssertEqual(try json(request.body)["idempotencyKey"], "single-attempt")
+    }
+
     func testTaskConflictIsReturnedWithoutRetryingTheAction() async throws {
         TaskSafetyRequestStub.reset(
             statusCode: 409,

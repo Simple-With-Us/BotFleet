@@ -533,21 +533,23 @@ public struct CompanionClient: Sendable {
     /// Only requests carrying an idempotency key use this retry path.  The
     /// request is constructed once, so the retry cannot acquire a new key
     /// after the server committed the first attempt but its response was lost.
-    private func sendIdempotent<T: Decodable>(_ request: URLRequest, as type: T.Type) async throws -> T {
+    private func sendIdempotent<T: Decodable>(
+        _ request: URLRequest, as type: T.Type, retryOnTransportFailure: Bool
+    ) async throws -> T {
         do {
             return try await send(request, as: type)
         } catch let error as APIError {
-            guard case .transport = error else { throw error }
+            guard retryOnTransportFailure, case .transport = error else { throw error }
             try Task.checkCancellation()
             return try await send(request, as: type)
         }
     }
 
-    private func sendIdempotent(_ request: URLRequest) async throws {
+    private func sendIdempotent(_ request: URLRequest, retryOnTransportFailure: Bool) async throws {
         do {
             try await send(request)
         } catch let error as APIError {
-            guard case .transport = error else { throw error }
+            guard retryOnTransportFailure, case .transport = error else { throw error }
             try Task.checkCancellation()
             try await send(request)
         }
@@ -1529,7 +1531,8 @@ public struct CompanionClient: Sendable {
         threadId: String,
         idempotencyKey: String,
         recording: IncomingRecording? = nil,
-        busyDelivery: String? = nil
+        busyDelivery: String? = nil,
+        retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
         if let busyDelivery { body["busyDelivery"] = busyDelivery }
@@ -1539,7 +1542,8 @@ public struct CompanionClient: Sendable {
         }
         return try await sendIdempotent(
             try makeRequest("POST", "/api/bots/\(botId)/messages", body: body),
-            as: SendMessageResult.self
+            as: SendMessageResult.self,
+            retryOnTransportFailure: retryOnTransportFailure
         )
     }
 
@@ -1553,12 +1557,14 @@ public struct CompanionClient: Sendable {
         text: String,
         toBot botId: String,
         otherThread threadId: String,
-        idempotencyKey: String
+        idempotencyKey: String,
+        retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         let body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
         return try await sendIdempotent(
             try makeRequest("POST", "/api/bots/\(botId)/threads/\(threadId)/messages", body: body),
-            as: SendMessageResult.self
+            as: SendMessageResult.self,
+            retryOnTransportFailure: retryOnTransportFailure
         )
     }
 
@@ -1601,14 +1607,18 @@ public struct CompanionClient: Sendable {
         toRoom groupId: String,
         threadId: String,
         idempotencyKey: String,
-        recording: IncomingRecording? = nil
+        recording: IncomingRecording? = nil,
+        retryOnTransportFailure: Bool = true
     ) async throws {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
                                  "transcript": recording.transcript, "engine": recording.engine]
         }
-        try await sendIdempotent(try makeRequest("POST", "/api/groups/\(groupId)/messages", body: body))
+        try await sendIdempotent(
+            try makeRequest("POST", "/api/groups/\(groupId)/messages", body: body),
+            retryOnTransportFailure: retryOnTransportFailure
+        )
     }
 
     /// Answer an approval or a question.
