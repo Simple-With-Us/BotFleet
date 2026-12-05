@@ -45,13 +45,32 @@ final class PushTokenRegistrationTests: XCTestCase {
         XCTAssertTrue(receipts.shouldPost(rotatedToken, pairingID: "mac"))
     }
 
-    func testForgettingServerLeavesMacRegistrationIntact() {
-        var receipts = PushTokenRegistration()
-        receipts.recordSuccess(deviceToken, pairingID: "mac")
-        receipts.recordSuccess(deviceToken, pairingID: "bridge")
-        receipts.forget(pairingID: "bridge")
+    func testForgettingServerClearsItsDialedRoutesAndLeavesMacRegistrationIntact() throws {
+        let token = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
+        let first = try XCTUnwrap(CompanionEndpoint.direct(host: "bridge.example", port: 8810, priority: 0))
+        let second = try XCTUnwrap(CompanionEndpoint.direct(host: "bridge-backup.example", port: 8810, priority: 1))
+        let server = Connection(
+            name: "Fixture Server", host: first.host, port: first.port, activeEndpoint: first, endpoints: [first, second]
+        )
+        let mac = Connection(name: "Fixture Mac", host: "mac.example", port: 8810, bridge: server)
+        let macID = CompanionClient(connection: mac, token: nil).connection.id
+        let firstDial = CompanionClient(connection: mac.dialing(first), token: nil).connection
+        let secondDial = CompanionClient(connection: mac.dialing(second), token: nil).connection
+        let savedBridgeID = try XCTUnwrap(mac.bridgeConnection?.id)
+        XCTAssertEqual(firstDial.baseURL, first.baseURL)
+        XCTAssertEqual(secondDial.baseURL, second.baseURL)
+        XCTAssertEqual(firstDial.id, savedBridgeID)
+        XCTAssertEqual(secondDial.id, savedBridgeID)
+        XCTAssertNotEqual(macID, savedBridgeID)
 
-        XCTAssertFalse(receipts.shouldPost(deviceToken, pairingID: "mac"))
-        XCTAssertTrue(receipts.shouldPost(deviceToken, pairingID: "bridge"))
+        var receipts = PushTokenRegistration()
+        receipts.recordSuccess(token, pairingID: macID)
+        receipts.recordSuccess(token, pairingID: firstDial.id)
+        XCTAssertFalse(receipts.shouldPost(token, pairingID: secondDial.id))
+        receipts.forget(pairingID: savedBridgeID)
+
+        XCTAssertFalse(receipts.shouldPost(token, pairingID: macID))
+        XCTAssertTrue(receipts.shouldPost(token, pairingID: firstDial.id))
+        XCTAssertTrue(receipts.shouldPost(token, pairingID: secondDial.id))
     }
 }

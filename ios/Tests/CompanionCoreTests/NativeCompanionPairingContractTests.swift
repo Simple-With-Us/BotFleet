@@ -295,6 +295,31 @@ struct NativeCompanionPairingContractTests {
         #expect(metadata.serverName == PairingFixture.serverName)
     }
 
+    @Test("Indexed room lookup preserves stored room and conversation identity")
+    func indexedRoomLookupPreservesIdentity() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        func rawRoom(id: String, threadID: String) -> String {
+            """
+            {"id":"\(id)","threadId":"\(threadID)","name":"Room","memberIds":[],
+            "defaultResponder":{"kind":"mentions"},"bulletin":"","unread":false,"createdAt":1}
+            """
+        }
+        for (id, decodedID, decodedThread) in [
+            ("room-a", "room-a", "thread-room"),
+            ("wrong-id", "another-room", "thread-room"),
+            ("wrong-thread", "wrong-thread", "another-thread"),
+        ] {
+            try await db.upsertRoom(StoredRoomRecord(
+                id: id, name: "Room", threadId: "thread-room", createdAt: 1,
+                rawJSON: rawRoom(id: decodedID, threadID: decodedThread)
+            ))
+        }
+        #expect(try await db.loadRoom(id: "room-a")?.threadId == "thread-room")
+        for id in ["missing", "wrong-id", "wrong-thread", "room-a\0suffix"] {
+            #expect(try await db.loadRoom(id: id) == nil)
+        }
+    }
+
     @Test("The paired phone hydrates the native fleet and pages exact in-thread message IDs")
     func pairedPhoneReadsNativeFleetAndHistory() async throws {
         let db = try DatabaseService(path: ":memory:")
@@ -363,6 +388,12 @@ struct NativeCompanionPairingContractTests {
         let around = try await client.messages(threadId: "thread-a", around: "msg-d", limit: 3)
         #expect(around.messages.map(\.id) == ["msg-b", "msg-c", "msg-d"])
         #expect(around.hasMore == true)
+        let firstWindow = try await client.messages(threadId: "thread-a", around: "msg-a", limit: 2)
+        #expect(firstWindow.messages.map(\.id) == ["msg-a", "msg-b"])
+        #expect(firstWindow.hasMore == false) // Newer rows do not affect the backwards cursor.
+        let middleWindow = try await client.messages(threadId: "thread-a", around: "msg-b", limit: 2)
+        #expect(middleWindow.messages.map(\.id) == ["msg-b", "msg-c"])
+        #expect(middleWindow.hasMore == true)
         let roomPage = try await client.messages(threadId: "thread-room")
         #expect(roomPage.messages.map(\.id) == ["room-msg"])
         let taskPage = try await client.messages(threadId: "thread-task")

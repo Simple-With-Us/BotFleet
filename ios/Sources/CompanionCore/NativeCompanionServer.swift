@@ -2332,9 +2332,7 @@ public actor NativeCompanionServer {
     }
 
     private func nativeChatRoom(_ id: String) async throws -> Room {
-        guard let record = try await database.loadRooms().first(where: { $0.id == id }),
-              let room = try? JSONDecoder().decode(Room.self, from: Data(record.rawJSON.utf8)),
-              room.id == id, room.threadId == record.threadId else {
+        guard let room = try await database.loadRoom(id: id) else {
             throw ChatRouteFailure.missingConversation
         }
         return room

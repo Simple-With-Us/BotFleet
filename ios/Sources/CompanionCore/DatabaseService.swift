@@ -1083,6 +1083,7 @@ public actor DatabaseService {
             let centered = (windowSize - 1) / 2
             let olderCount = min(older.count, max(centered, windowSize - 1 - newer.count))
             let newerCount = windowSize - 1 - olderCount
+            // Match the Node transcript contract: hasMore tracks older rows, including in an around page.
             return (
                 Array(older.prefix(olderCount).reversed()) + [anchor] + Array(newer.prefix(newerCount)),
                 older.count > olderCount
@@ -1798,6 +1799,31 @@ public actor DatabaseService {
             ))
         }
         return results
+    }
+
+    /// Reads a room by primary key and rejects inconsistent stored metadata.
+    public func loadRoom(id: String) throws -> Room? {
+        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = "SELECT thread_id, raw_json FROM rooms WHERE id = ?1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            guard let threadID = sqlite3_column_text(stmt, 0), let rawJSON = sqlite3_column_text(stmt, 1),
+                  let room = try? JSONDecoder().decode(Room.self, from: Data(String(cString: rawJSON).utf8)),
+                  room.id == id, room.threadId == String(cString: threadID) else { return nil }
+            return room
+        case SQLITE_DONE:
+            return nil
+        default:
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
     }
 
     public func loadBots() throws -> [StoredBotRecord] {

@@ -314,6 +314,14 @@ struct NativeDesktopChatServiceTests {
         #expect(await engine.cancelledThreads == ["thread-a", "thread-a"])
         await dispatch.cancelTurn(threadId: "thread-a")
         for await _ in background {}
+
+        let persistedTurn = try await dispatch.sendTurn(
+            input: TurnInput(threadId: "thread-a", botId: "bot-a", prompt: "Admitted desktop turn"),
+            userMessageId: UUID().uuidString, desktopDestination: destination
+        )
+        let admitted = try #require(await dispatch.desktopTurnGeneration(for: destination))
+        #expect(await dispatch.stopDesktopTurn(destination, generation: admitted))
+        for await _ in persistedTurn {}
     }
 
     private func settledCompanionEvents(

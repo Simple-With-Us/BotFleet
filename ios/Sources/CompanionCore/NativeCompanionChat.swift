@@ -222,9 +222,8 @@ public actor NativeCompanionChat {
             guard thread.botId == botId else { throw Failure.missingConversation }
             return (botId, nil)
         case .room(let roomId, let threadId):
-            guard let record = try await database.loadRooms().first(where: { $0.id == roomId && $0.threadId == threadId }),
-                  let room = try? JSONDecoder().decode(Room.self, from: Data(record.rawJSON.utf8)),
-                  room.id == roomId, room.threadId == threadId else { throw Failure.missingConversation }
+            guard let room = try await database.loadRoom(id: roomId),
+                  room.threadId == threadId else { throw Failure.missingConversation }
             // The standalone paired route runs one engine turn. The hosted
             // mentions/everyone policies cannot be represented by a fallback
             // to an arbitrary member.

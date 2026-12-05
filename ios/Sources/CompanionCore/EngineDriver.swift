@@ -612,7 +612,7 @@ public actor TurnDispatcherActor {
             do {
                 _ = try dispatchTurn(
                     input: input, fallbackChain: fallbackChain, userMessageId: userMessageId,
-                    admission: admission, turnTools: turnTools
+                    desktopDestination: desktopDestination, admission: admission, turnTools: turnTools
                 )
             } catch {
                 admission.resume(throwing: error)

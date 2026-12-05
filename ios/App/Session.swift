@@ -140,6 +140,7 @@ final class Session: ObservableObject {
 
     @Published private(set) var nativeChatTextOnly: Bool?
     @Published private(set) var chatRouteGeneration = 0
+    private var chatCapabilityWaitDeadline: ContinuousClock.Instant?
     @Published private var dialedHostName: String?
     private var client: CompanionClient? {
         didSet {
@@ -226,6 +227,7 @@ final class Session: ObservableObject {
 
     private func resetChatCapabilities() {
         chatRouteGeneration &+= 1
+        chatCapabilityWaitDeadline = nil
         nativeChatTextOnly = nil
     }
     private var reconnectBackoff = ReconnectBackoff()
@@ -1321,6 +1323,7 @@ final class Session: ObservableObject {
         guard var mac = connection, let server = mac.bridgeConnection else { return }
         Keychain.remove(server.id)
         var receipts = pushTokenReceipts
+        // Dialing a bridge address preserves this pairing ID.
         receipts.forget(pairingID: server.id)
         savePushTokenReceipts(receipts)
         bridgeToken = nil
@@ -1667,20 +1670,7 @@ final class Session: ObservableObject {
             return false
         }
         guard checkChatRoute(generation) else { return false }
-        if nativeChatTextOnly == nil {
-            let (updates, continuation) = AsyncStream<Bool?>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            let subscription = $nativeChatTextOnly.dropFirst().sink { continuation.yield($0) }
-            defer {
-                subscription.cancel()
-                continuation.finish()
-            }
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { for await _ in updates { return } }
-                group.addTask { try? await Task.sleep(for: .seconds(5)) }
-                await group.next()
-                group.cancelAll()
-            }
-        }
+        if nativeChatTextOnly == nil { await waitBrieflyForChatCapabilities(on: generation) }
         guard checkChatRoute(generation) else { return false }
         switch nativeChatTextOnly {
         case .some(true):
@@ -1691,6 +1681,28 @@ final class Session: ObservableObject {
             return true
         }
         return false
+    }
+
+    private func waitBrieflyForChatCapabilities(on generation: Int) async {
+        guard generation == chatRouteGeneration, nativeChatTextOnly == nil, !Task.isCancelled else { return }
+        let clock = ContinuousClock()
+        // Every action on this route shares one wait budget. Hydration can
+        // still enable the actions later, even after this deadline expires.
+        let deadline = chatCapabilityWaitDeadline ?? clock.now.advanced(by: .seconds(1))
+        chatCapabilityWaitDeadline = deadline
+        guard clock.now < deadline else { return }
+        let (updates, continuation) = AsyncStream<Bool?>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let subscription = $nativeChatTextOnly.dropFirst().sink { continuation.yield($0) }
+        defer {
+            subscription.cancel()
+            continuation.finish()
+        }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { for await _ in updates { return } }
+            group.addTask { try? await clock.sleep(until: deadline) }
+            await group.next()
+            group.cancelAll()
+        }
     }
 
     func allowsRecordingStart(on generation: Int) async -> Bool {
