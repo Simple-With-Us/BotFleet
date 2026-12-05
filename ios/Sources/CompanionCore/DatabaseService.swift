@@ -934,6 +934,53 @@ public actor DatabaseService {
         }
     }
 
+    /// The persisted Room, its ownerless conversation and the responder must agree in one SQLite read.
+    func permitsRoomLaunch(roomId: String, threadId: String, botId: String, invocationId: String) throws -> Bool {
+        guard [roomId, threadId, botId, invocationId].allSatisfy({ !$0.isEmpty && !$0.utf8.contains(0) }) else { return false }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        WITH stored_room(thread_id, payload, is_native) AS (
+            SELECT thread_id, settings_json, 1 FROM native_rooms WHERE id = ?1
+            UNION ALL
+            SELECT thread_id, raw_json, 0 FROM rooms
+            WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM native_rooms WHERE id = ?1)
+        )
+        SELECT stored_room.payload, stored_room.is_native FROM stored_room
+        JOIN threads ON threads.id = stored_room.thread_id AND threads.bot_id IS NULL
+        WHERE stored_room.thread_id = ?2
+          AND EXISTS (SELECT 1 FROM bots WHERE id = ?3)
+          AND NOT EXISTS (SELECT 1 FROM bots WHERE thread_id = ?2)
+          AND NOT EXISTS (SELECT 1 FROM threads WHERE id = ?4);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (roomId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (botId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 4, (invocationId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            let data = Data(String(cString: sqlite3_column_text(stmt, 0)).utf8)
+            let decoder = JSONDecoder()
+            if sqlite3_column_int(stmt, 1) == 1 {
+                let settings = try decoder.decode(NativeRoomSettings.self, from: data)
+                return settings.memberIds.contains { $0.utf8.elementsEqual(botId.utf8) }
+            }
+            let room = try decoder.decode(Room.self, from: data)
+            return room.id.utf8.elementsEqual(roomId.utf8)
+                && room.threadId.utf8.elementsEqual(threadId.utf8)
+                && room.memberIds.contains { $0.utf8.elementsEqual(botId.utf8) }
+        case SQLITE_DONE:
+            return false
+        default:
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     /// Admit a message using the room's stored ownership.  Keep the check
     /// and the insert together even when a second SQLite connection writes.
     /// Return the committed record with its resolved parent link.

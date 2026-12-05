@@ -46,4 +46,163 @@ struct RoomTurnLaunchTests {
         )
         _ = await ownSession.waitForExit()
     }
+
+    @Test("A scoped Room launch uses the private invocation as its cancellable process key")
+    func roomAuthorityPreservesPrivateProcessIdentity() async throws {
+        let fixture = try await RoomLaunchFixture()
+        defer { fixture.cleanup() }
+        let authority = NativeRoomLaunchAuthority(
+            roomId: fixture.room.id, roomThreadId: fixture.room.threadId,
+            invocationId: "fixture-private-invocation", responderBotId: fixture.member
+        )
+        let session = try await NativeRoomLaunchAuthority.$current.withValue(authority) {
+            try await fixture.ledger.launch(
+                spec: EngineSpawnSpec(executable: "/bin/cat", arguments: []),
+                threadId: authority.invocationId, engineId: "fixture", botId: fixture.member
+            )
+        }
+
+        #expect(await fixture.supervisor.activePID(forThread: authority.invocationId) == session.pid)
+        #expect(await fixture.supervisor.activePID(forThread: fixture.room.threadId) == nil)
+        #expect(try await fixture.database.loadThread(id: authority.invocationId) == nil)
+        await session.cancel()
+        _ = await session.waitForExit()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await fixture.supervisor.activePID(forThread: authority.invocationId) != nil, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        #expect(await fixture.supervisor.activePID(forThread: authority.invocationId) == nil)
+    }
+
+    @Test("Only the exact stored Room member and private invocation can use Room launch authority")
+    func mismatchedOrAbsentAuthorityRefusesLaunch() async throws {
+        let fixture = try await RoomLaunchFixture()
+        defer { fixture.cleanup() }
+        let authority = NativeRoomLaunchAuthority(
+            roomId: fixture.room.id, roomThreadId: fixture.room.threadId,
+            invocationId: "room-turn-fixture", responderBotId: fixture.member
+        )
+        let outsider = NativeRoomLaunchAuthority(
+            roomId: fixture.room.id, roomThreadId: fixture.room.threadId,
+            invocationId: authority.invocationId, responderBotId: fixture.nonmember
+        )
+        let missingRoom = NativeRoomLaunchAuthority(
+            roomId: "missing-room", roomThreadId: fixture.room.threadId,
+            invocationId: authority.invocationId, responderBotId: fixture.member
+        )
+        let foreignThread = NativeRoomLaunchAuthority(
+            roomId: fixture.room.id, roomThreadId: fixture.foreignRoomThread,
+            invocationId: authority.invocationId, responderBotId: fixture.member
+        )
+        let storedInvocation = NativeRoomLaunchAuthority(
+            roomId: fixture.room.id, roomThreadId: fixture.room.threadId,
+            invocationId: fixture.nonmemberThread, responderBotId: fixture.member
+        )
+        let attempts: [(NativeRoomLaunchAuthority?, String, String)] = [
+            (storedInvocation, storedInvocation.invocationId, fixture.member),
+            (authority, "different-invocation", fixture.member),
+            (authority, authority.invocationId, fixture.nonmember),
+            (outsider, outsider.invocationId, fixture.nonmember),
+            (missingRoom, missingRoom.invocationId, fixture.member),
+            (foreignThread, foreignThread.invocationId, fixture.member),
+            (nil, authority.invocationId, fixture.member),
+        ]
+        for (scope, invocationId, botId) in attempts {
+            await #expect(throws: NativeRuntimeServicesError.stopped) {
+                try await fixture.attemptLaunch(scope, threadId: invocationId, botId: botId)
+            }
+        }
+        await #expect(throws: NativeRuntimeServicesError.stopped) {
+            let session = try await NativeRoomLaunchAuthority.$current.withValue(authority) {
+                try await fixture.ledger.launch(
+                    spec: EngineSpawnSpec(executable: "/bin/echo", arguments: ["fixture"]),
+                    threadId: fixture.nonmemberThread, engineId: "fixture"
+                )
+            }
+            _ = await session.waitForExit()
+        }
+        #expect(try await fixture.database.loadThread(id: authority.invocationId) == nil)
+    }
+
+    @Test("A removed legacy Room member loses launch authority before its invocation starts")
+    func roomMembershipIsRecheckedAtLaunch() async throws {
+        let fixture = try await RoomLaunchFixture()
+        defer { fixture.cleanup() }
+        var room = Room(
+            id: "legacy-room", threadId: "legacy-room-thread", name: "Legacy Fixture Room",
+            memberIds: [fixture.member], defaultResponder: GroupResponder(kind: "member", botId: fixture.member),
+            bulletin: "", unread: false, createdAt: 1000
+        )
+        let authority = NativeRoomLaunchAuthority(
+            roomId: room.id, roomThreadId: room.threadId,
+            invocationId: "private-legacy-invocation", responderBotId: fixture.member
+        )
+        try await fixture.database.upsertThread(ThreadRecord(id: room.threadId, title: room.name))
+        try await fixture.storeLegacyRoom(room)
+        try await fixture.attemptLaunch(authority, threadId: authority.invocationId, botId: fixture.member)
+
+        room.memberIds = [fixture.nonmember]
+        try await fixture.storeLegacyRoom(room)
+        await #expect(throws: NativeRuntimeServicesError.stopped) {
+            try await fixture.attemptLaunch(authority, threadId: authority.invocationId, botId: fixture.member)
+        }
+    }
+}
+
+private struct RoomLaunchFixture {
+    let directory: URL
+    let database: DatabaseService
+    let supervisor: ProcessSupervisorActor
+    let ledger: NativeHostProcessLedger
+    let room: Room
+    let member = "fixture-member"
+    let nonmember = "fixture-nonmember"
+    let nonmemberThread = "fixture-nonmember-thread"
+    let foreignRoomThread = "fixture-foreign-room-thread"
+
+    init() async throws {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("room-authority-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        database = try DatabaseService(path: directory.appendingPathComponent("fixture.sqlite").path)
+        supervisor = ProcessSupervisorActor(baseEnvironment: [
+            "HOME": directory.path, "TMPDIR": directory.path, "PATH": "/usr/bin:/bin"
+        ])
+        ledger = NativeHostProcessLedger(supervisor: supervisor, database: database)
+        for id in [member, nonmember] {
+            try await database.upsertBot(StoredBotRecord(id: id, name: id, createdAt: 1, rawJSON: "{}"))
+        }
+        try await database.upsertThread(ThreadRecord(id: nonmemberThread, title: "Other Bot", botId: nonmember))
+        room = Room(
+            id: "fixture-room", threadId: "fixture-room-thread", name: "Fixture Room",
+            memberIds: [member], defaultResponder: GroupResponder(kind: "member", botId: member),
+            bulletin: "", unread: false, createdAt: 1000
+        )
+        try await database.insertNativeRoom(room)
+        try await database.insertNativeRoom(Room(
+            id: "fixture-foreign-room", threadId: foreignRoomThread, name: "Other Room",
+            memberIds: [member], defaultResponder: GroupResponder(kind: "member", botId: member),
+            bulletin: "", unread: false, createdAt: 1000
+        ))
+    }
+
+    func attemptLaunch(_ authority: NativeRoomLaunchAuthority?, threadId: String, botId: String) async throws {
+        let session = try await NativeRoomLaunchAuthority.$current.withValue(authority) {
+            try await ledger.launch(
+                spec: EngineSpawnSpec(executable: "/bin/echo", arguments: ["fixture"]),
+                threadId: threadId, engineId: "fixture", botId: botId
+            )
+        }
+        _ = await session.waitForExit()
+    }
+
+    func storeLegacyRoom(_ room: Room) async throws {
+        let raw = String(decoding: try JSONEncoder().encode(room), as: UTF8.self)
+        try await database.upsertRoom(StoredRoomRecord(
+            id: room.id, name: room.name, threadId: room.threadId, createdAt: room.createdAt, rawJSON: raw
+        ))
+    }
+
+    func cleanup() { try? FileManager.default.removeItem(at: directory) }
+
 }
