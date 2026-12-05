@@ -19,7 +19,7 @@ BotFleet turns agent CLIs into a messaging-style workspace. The harness normaliz
 
 ## Computers and tools
 
-- Local computer control with explicit opt-in and approval boundaries on supported hosts; Ubuntu currently fails closed under an input-safety hold
+- Local computer control on supported hosts, with explicit opt-in and approvals
 - Isolated Local VM desktops through Docker or Podman
 - Hosted Box cloud computers
 - A self-hosted Linux VPS backend over Docker's SSH transport
@@ -38,15 +38,15 @@ BotFleet turns agent CLIs into a messaging-style workspace. The harness normaliz
 
 - Spoken replies and per-bot voices (xAI, Azure, MiniMax, or on-device)
 - Native macOS dictation and half-duplex call mode
-- Paired iOS companion with chat, approvals, search, transcript controls, and opt-in computer viewing
+- Paired iPhone companion with conversations, approvals, search, and opt-in computer viewing where the connected host supports them
 
-## Desktop experience
+## Platform Support
 
-- macOS, Windows, and Ubuntu packages
-- Theme switching and accessible contrast
-- Sidebar sections, compact headers, pinned messages, spoilers, and image attachments
-- Automatic updates on macOS and Windows
+| Platform | How You Use BotFleet |
+|---|---|
+| Apple Silicon Mac | The native desktop app runs locally or connects to a configured server.  It uses Sparkle for signed app updates. [Mac installation](/docs/getting-started/installation#native-mac) |
+| Linux server | The headless harness runs the bots.  Connect from a Mac or a private browser session. [Self-hosting](/docs/self-hosting) |
+| iPhone | The app pairs with a compatible host and updates through TestFlight. [iPhone companion](/docs/mobile/ios-companion) |
+| Source checkout | Run the harness and browser UI from source on the supported Node.js platforms. [Source installation](/docs/getting-started/installation#run-from-source) |
 
-<Callout type="info" title="Platform differences are intentional">
-  macOS has the broadest native integration. Ubuntu chat, preview, Cloud, and Local VM are available, while host control is temporarily disabled under an input-safety hold. Windows installers are not yet signed, and the iOS companion keeps sensitive workspace configuration on the computer.
-</Callout>
+The older Electron desktop installers for Mac, Windows, and Ubuntu are archived. [Release archive](https://github.com/Simple-With-Us/BotFleet/releases)

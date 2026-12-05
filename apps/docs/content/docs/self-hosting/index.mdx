@@ -1,35 +1,33 @@
 ---
-title: Self-hosting BotFleet
-description: Run the harness and desktop app on infrastructure you control.
+title: Self-Hosting BotFleet
+description: Run bots on your Mac or Linux server and connect from a supported client.
 icon: Server
 ---
 
-BotFleet is local-first by default: the harness listens on loopback, agent CLIs run on your machine, and application state lives under `~/.botfleet`.
+The host runs your bots and keeps their conversations, workspaces, and CLI logins.  Install and sign in to each engine CLI on the host where it will run.
 
-## Typical self-hosted setup
+## Native Mac
 
-1. Run BotFleet on your personal macOS, Windows, or Ubuntu computer.
-2. Install and authenticate the agent CLIs you want to use.
-3. Add optional third-party keys only for the services you need.
-4. Keep the harness on loopback.
-5. Use the paired companion sidecar or Tailscale when another device needs access.
+Use BotFleet on an Apple Silicon Mac to run supported engines locally or open a configured server from **Settings › Servers**.  Follow the Mac steps in [Installation](/docs/getting-started/installation).
 
-## What is still third party
+## Linux Server
 
-Self-hosting BotFleet does not self-host every optional provider:
+The headless Linux deployment runs the harness as a systemd service.  Keep its API on loopback and use the authenticated Tailscale address for private browser access or a Mac connection.  The server also supports an optional companion bridge for a paired iPhone. [Linux deployment guide](https://github.com/Simple-With-Us/BotFleet/blob/main/deploy/linux-server/README.md)
+
+## Optional Providers
 
 - Agent providers authenticate and bill through their own CLI or API.
 - Composio owns connected-app OAuth grants unless you replace that integration.
 - Box owns managed cloud computers.
 - Hosted TTS (xAI, Azure, or MiniMax) synthesizes speech when voice is enabled.
 
-These services are optional. Local chat through a locally installed agent CLI does not require them.
+Local chat works with a CLI you have installed and signed in to.
 
-## Run headless during development
+## Run Headless During Development
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm dev:server
 ```
 
-The main harness listens on `127.0.0.1:8799` by default. Keep it private; it owns agent processes, approvals, computers, and workspace configuration.
+The source harness listens on `127.0.0.1:8799` and uses `~/.botfleet` by default.  Keep the API private because it manages bot processes, approvals, computers, and workspace configuration. [Networking](/docs/self-hosting/networking)
