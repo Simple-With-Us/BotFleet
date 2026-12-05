@@ -80,8 +80,9 @@ actor NativeDesktopRoomService {
         let generation = UUID()
         rounds[roomId] = Round(generation: generation)
         let human = MessageRecord(id: "user-\(UUID().uuidString)", threadId: threadId, role: "user", content: text)
+        let storedHuman: MessageRecord
         do {
-            try await database.saveNativeRoomMessage(human, roomId: roomId)
+            storedHuman = try await database.saveNativeRoomMessage(human, roomId: roomId)
             try Task.checkCancellation()
             guard !stopped else { throw NativeRuntimeServicesError.stopped }
         } catch {
@@ -90,7 +91,7 @@ actor NativeDesktopRoomService {
         }
 
         let (stream, output) = AsyncStream<Frame>.makeStream()
-        emit(human, to: output)
+        emit(storedHuman, to: output)
         let task = Task {
             defer {
                 if rounds[roomId]?.generation == generation { rounds.removeValue(forKey: roomId) }
@@ -125,8 +126,8 @@ actor NativeDesktopRoomService {
                     let notice = MessageRecord(id: "notice-\(UUID().uuidString)", threadId: threadId, role: "system",
                                                content: "\(speaker.name): \(reason)")
                     do {
-                        try await database.saveNativeRoomMessage(notice, roomId: roomId)
-                        emit(notice, to: output)
+                        let storedNotice = try await database.saveNativeRoomMessage(notice, roomId: roomId)
+                        emit(storedNotice, to: output)
                     } catch {
                         // Still surface a write failure to this window.
                         emit(notice, to: output)
@@ -231,8 +232,8 @@ actor NativeDesktopRoomService {
             let row = MessageRecord(id: "assistant-\(UUID().uuidString)", threadId: state.threadId,
                                     role: "assistant", content: answer, model: input.modelId,
                                     metadataJSON: String(decoding: data, as: UTF8.self))
-            try await database.saveNativeRoomMessage(row, roomId: state.id)
-            emit(row, to: output)
+            let storedReply = try await database.saveNativeRoomMessage(row, roomId: state.id)
+            emit(storedReply, to: output)
         }
         end("turn.completed", threadId: state.threadId, output: output)
         return answer

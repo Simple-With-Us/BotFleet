@@ -933,7 +933,9 @@ public actor DatabaseService {
 
     /// Admit a message using the room's stored ownership.  Keep the check
     /// and the insert together even when a second SQLite connection writes.
-    func saveNativeRoomMessage(_ message: MessageRecord, roomId: String) throws {
+    /// Return the committed record with its resolved parent link.
+    @discardableResult
+    func saveNativeRoomMessage(_ message: MessageRecord, roomId: String) throws -> MessageRecord {
         guard !message.id.isEmpty, !message.id.utf8.contains(0), message.createdAt.isFinite else {
             throw DatabaseError.executionFailed("Invalid native room message record")
         }
@@ -960,6 +962,7 @@ public actor DatabaseService {
             )
             try insertMessage(stored)
             try execute(sql: "COMMIT;")
+            return stored
         } catch {
             try? execute(sql: "ROLLBACK;")
             throw error
