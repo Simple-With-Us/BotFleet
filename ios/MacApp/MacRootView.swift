@@ -562,6 +562,15 @@ struct MacViewingThreadBanner: View {
 struct MacDetailChatView: View {
     @EnvironmentObject private var session: MacSession
     @Binding var inputText: String
+    @State private var findTarget: MacSession.ComposerTarget?
+    @State private var findRequest: UUID?
+    @State private var previousFocus: MacConversationInput?
+    @FocusState private var inputFocus: MacConversationInput?
+
+    private var visibleFindTarget: MacSession.ComposerTarget? {
+        guard session.canFindConversation, findTarget == session.composerTarget else { return nil }
+        return findTarget
+    }
 
     private var conversationTitle: String {
         if let room = session.activeRoom { return room.name }
@@ -574,8 +583,18 @@ struct MacDetailChatView: View {
             if let threadId = session.activeThreadId {
                 conversationHeader
                 Divider()
-                MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
-                    .id(session.composerTarget)
+                ZStack {
+                    MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
+                        .opacity(visibleFindTarget == nil ? 1 : 0)
+                        .allowsHitTesting(visibleFindTarget == nil)
+                        .accessibilityHidden(visibleFindTarget != nil)
+                    if let target = visibleFindTarget {
+                        MacConversationFindView(target: target, focusRequest: findRequest, inputFocus: $inputFocus) {
+                            closeFind(restoreFocus: true)
+                        }
+                    }
+                }
+                .id(session.composerTarget)
 
                 Divider()
 
@@ -615,14 +634,14 @@ struct MacDetailChatView: View {
                     if session.isViewingNativeThread
                         || session.viewedThreadSendRoute == .perContext
                         || session.viewedThreadSendRoute == .switchThenSend {
-                        MacComposerBar(inputText: $inputText)
+                        MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
                     }
                 } else {
                     if let bot = session.activeBot, session.activeRoom == nil {
                         MacContextMeterStrip(bot: bot, threadId: bot.threadId)
                     }
 
-                    MacComposerBar(inputText: $inputText)
+                    MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
                 }
             } else {
                 ContentUnavailableView(
@@ -633,6 +652,25 @@ struct MacDetailChatView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .focusedSceneValue(\.findConversation, session.canFindConversation ? requestFind : nil)
+        .onChange(of: session.composerTarget) { _, _ in closeFind(restoreFocus: false) }
+        .onChange(of: session.status.isConnected) { _, connected in
+            if !connected { closeFind(restoreFocus: false) }
+        }
+    }
+
+    private func requestFind() {
+        guard session.canFindConversation, let target = session.composerTarget else { return }
+        if findTarget != target { previousFocus = inputFocus }
+        findTarget = target
+        findRequest = UUID()
+    }
+
+    private func closeFind(restoreFocus: Bool) {
+        guard findTarget != nil else { return }
+        if inputFocus == .find { inputFocus = restoreFocus ? previousFocus : nil }
+        findTarget = nil
+        previousFocus = nil
     }
 
     private var conversationHeader: some View {
@@ -654,6 +692,12 @@ struct MacDetailChatView: View {
                         .lineLimit(1)
                 }
             }
+            Spacer()
+            Button("Find In Conversation", systemImage: "magnifyingglass", action: requestFind)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .disabled(!session.canFindConversation)
+                .help("Find In Conversation (⌘F)")
         }
         .frame(maxWidth: 760, alignment: .leading)
         .padding(.horizontal, 22)
@@ -897,7 +941,7 @@ struct MacReasoningChamberView: View {
 struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
     @Binding var inputText: String
-    @FocusState private var isComposerFocused: Bool
+    let inputFocus: FocusState<MacConversationInput?>.Binding
 
     private var canSend: Bool {
         session.canSubmitMessage && !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1024,9 +1068,9 @@ struct MacComposerBar: View {
                         .font(.body)
                         .scrollContentBackground(.hidden)
                         .accessibilityLabel("Message")
-                        .focused($isComposerFocused)
+                        .focused(inputFocus, equals: .composer)
                         .onChange(of: session.composerFocusToken) { _, _ in
-                            isComposerFocused = true
+                            inputFocus.wrappedValue = .composer
                         }
                     if inputText.isEmpty {
                         Text("Message \(session.activeTitle)…")
@@ -1044,7 +1088,7 @@ struct MacComposerBar: View {
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
             .overlay {
                 RoundedRectangle(cornerRadius: 9)
-                    .strokeBorder(isComposerFocused ? Color.accentColor : Color.secondary.opacity(0.25))
+                    .strokeBorder(inputFocus.wrappedValue == .composer ? Color.accentColor : Color.secondary.opacity(0.25))
                     .allowsHitTesting(false)
             }
     }

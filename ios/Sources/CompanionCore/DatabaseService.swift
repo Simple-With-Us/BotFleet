@@ -274,6 +274,7 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 /// transactional reads, concurrent background writes, and instant snippet search.
 public actor DatabaseService {
     private var db: OpaquePointer?
+    private var visibleTranscriptIndex: OpaquePointer?
     private let databasePath: String
 
     /// Opens the native store.
@@ -321,6 +322,7 @@ public actor DatabaseService {
     }
 
     deinit {
+        if let visibleTranscriptIndex { sqlite3_close(visibleTranscriptIndex) }
         if let db = db {
             sqlite3_close(db)
         }
@@ -378,12 +380,13 @@ public actor DatabaseService {
         );
 
         CREATE INDEX IF NOT EXISTS idx_messages_thread_created ON messages(thread_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_messages_thread_created_id ON messages(thread_id, created_at, id);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
             content,
             thread_id UNINDEXED,
             message_id UNINDEXED,
-            tokenize = 'porter unicode61'
+            tokenize = '\(Self.transcriptTokenizer)'
         );
 
         CREATE TABLE IF NOT EXISTS routine_runs (
@@ -1149,6 +1152,64 @@ public actor DatabaseService {
         return try loadMessagePage(forThread: threadId, limit: limit, before: messageId)
     }
 
+    /// An oldest-first page centred on a message in this thread.  At either
+    /// edge, fill spare room from the other side.  The anchor, neighbours and
+    /// older-page flag are read from the same SQLite snapshot.
+    func loadMessages(
+        forThread threadId: String,
+        around messageId: String,
+        limit: Int
+    ) throws -> (messages: [MessageRecord], hasMore: Bool) {
+        guard !threadId.utf8.contains(0), !messageId.utf8.contains(0) else { return ([], false) }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let pageSize = min(max(limit, 1), 100)
+        let sql = """
+        WITH anchor AS (
+            SELECT id, created_at FROM messages WHERE thread_id = ?1 AND id = ?2
+        ), older AS (
+            SELECT id, created_at FROM messages
+            WHERE thread_id = ?1 AND (created_at, id) < (SELECT created_at, id FROM anchor)
+            ORDER BY created_at DESC, id DESC LIMIT ?3
+        ), newer AS (
+            SELECT id, created_at FROM messages
+            WHERE thread_id = ?1 AND (created_at, id) > (SELECT created_at, id FROM anchor)
+            ORDER BY created_at, id LIMIT (?3 - 1)
+        ), bounds AS (
+            SELECT count(*) AS availableOlder,
+                   min(count(*), max((?3 - 1) / 2, ?3 - 1 - (SELECT count(*) FROM newer))) AS takeOlder
+            FROM older
+        ), page AS (
+            SELECT id FROM anchor
+            UNION ALL
+            SELECT id FROM (
+                SELECT id FROM older ORDER BY created_at DESC, id DESC LIMIT (SELECT takeOlder FROM bounds)
+            )
+            UNION ALL
+            SELECT id FROM (
+                SELECT id FROM newer ORDER BY created_at, id LIMIT (?3 - 1 - (SELECT takeOlder FROM bounds))
+            )
+        )
+        SELECT m.id, m.thread_id, m.role, m.kind, m.content, m.created_at, m.model, m.active_leaf_id, m.metadata_json,
+               bounds.availableOlder > bounds.takeOlder
+        FROM page JOIN messages m ON m.id = page.id CROSS JOIN bounds
+        ORDER BY m.created_at, m.id;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (messageId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 3, Int32(pageSize))
+
+        var hasMore = false
+        let messages = try readMessageRows(stmt) {
+            hasMore = sqlite3_column_int(stmt, 9) != 0
+        }
+        return (messages, hasMore)
+    }
+
     private func loadMessagePage(
         forThread threadId: String,
         limit: Int,
@@ -1194,11 +1255,12 @@ public actor DatabaseService {
     /// Every row of a prepared `messages` SELECT whose columns are, in order,
     /// id, thread_id, role, kind, content, created_at, model, active_leaf_id
     /// and metadata_json.
-    private func readMessageRows(_ stmt: OpaquePointer?) throws -> [MessageRecord] {
+    private func readMessageRows(_ stmt: OpaquePointer?, readExtraColumns: () -> Void = {}) throws -> [MessageRecord] {
         var results: [MessageRecord] = []
         var step = sqlite3_step(stmt)
         while step == SQLITE_ROW {
             results.append(messageRecord(from: stmt))
+            readExtraColumns()
             step = sqlite3_step(stmt)
         }
         guard step == SQLITE_DONE else {
@@ -1240,7 +1302,39 @@ public actor DatabaseService {
 
     /// Full-text search across transcripts using SQLite3 FTS5 with BM25 ranking and highlighted snippets.
     public func search(query: String, inThread threadId: String? = nil, limit: Int = 50) throws -> [DatabaseSearchResult] {
-        try performSearch(query: query, inThread: threadId, limit: limit).results
+        try searchMeasuringLatency(query: query, inThread: threadId, limit: limit).results
+    }
+
+    struct TranscriptSearchCursor: Sendable {
+        fileprivate let rank: Double
+        fileprivate let rowID: Int64
+    }
+
+    func searchTranscript(
+        query: String,
+        inThread threadId: String,
+        limit: Int,
+        after cursor: TranscriptSearchCursor?,
+        snippetStart: String,
+        snippetEnd: String
+    ) throws -> (matches: [(record: MessageRecord, snippet: String)], next: TranscriptSearchCursor?) {
+        try Task.checkCancellation()
+        guard !threadId.isEmpty, limit > 0 else { return ([], nil) }
+        let batchLimit = min(limit, 100)
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        sqlite3_progress_handler(db, 1_000, { _ in Task<Never, Never>.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
+        do {
+            let result = try performSearch(
+                query: query, inThread: threadId, limit: batchLimit,
+                snippetStart: snippetStart, snippetEnd: snippetEnd, after: cursor
+            )
+            try Task.checkCancellation()
+            return (result.matches, result.matches.count == batchLimit ? result.last : nil)
+        } catch {
+            try Task.checkCancellation()
+            throw error
+        }
     }
 
     /// Runs the same FTS5 search as `search(query:inThread:limit:)` and reports
@@ -1255,50 +1349,141 @@ public actor DatabaseService {
         inThread threadId: String? = nil,
         limit: Int = 50
     ) throws -> (results: [DatabaseSearchResult], durationMs: Double) {
-        try performSearch(query: query, inThread: threadId, limit: limit)
+        let search = try performSearch(query: query, inThread: threadId, limit: limit, snippetStart: "<b>", snippetEnd: "</b>")
+        let results = search.matches.map { record, snippet in
+            DatabaseSearchResult(
+                id: record.id, threadId: record.threadId, snippet: snippet,
+                content: record.content, createdAt: record.createdAt
+            )
+        }
+        return (results, search.durationMs)
+    }
+
+    private static let transcriptTokenizer = "porter unicode61"
+    private static let transcriptSnippetTokens = 32
+
+    private static func transcriptMatchQuery(_ query: String) -> String? {
+        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQuery.isEmpty, !cleanQuery.utf8.contains(0) else { return nil }
+        return cleanQuery
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+            .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }
+            .joined(separator: " ")
+    }
+
+    private func loadVisibleTranscriptIndex() throws -> OpaquePointer {
+        if let visibleTranscriptIndex { return visibleTranscriptIndex }
+        var handle: OpaquePointer?
+        guard sqlite3_open(":memory:", &handle) == SQLITE_OK, let handle else {
+            sqlite3_close(handle)
+            throw DatabaseError.openFailed("Could not open the temporary transcript index")
+        }
+        let create = "CREATE VIRTUAL TABLE visible_text USING fts5(content, tokenize = '\(Self.transcriptTokenizer)')"
+        guard sqlite3_exec(handle, create, nil, nil, nil) == SQLITE_OK else {
+            let error = DatabaseError.executionFailed(String(cString: sqlite3_errmsg(handle)))
+            sqlite3_close(handle)
+            throw error
+        }
+        self.visibleTranscriptIndex = handle
+        return handle
+    }
+
+    /// Validates a bounded page of legacy candidates against visible text.
+    /// Actor isolation and rollback keep the memory index empty between pages.
+    func visibleTranscriptSnippets(
+        query: String, candidates: [(index: Int, text: String)], snippetStart: String, snippetEnd: String
+    ) throws -> [Int: String] {
+        guard !candidates.isEmpty, let match = Self.transcriptMatchQuery(query) else { return [:] }
+        try Task.checkCancellation()
+        let memory = try loadVisibleTranscriptIndex()
+        guard sqlite3_exec(memory, "BEGIN", nil, nil, nil) == SQLITE_OK else {
+            throw DatabaseError.executionFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+        defer {
+            // Statements finalize before rollback, including on cancellation.
+            if sqlite3_exec(memory, "ROLLBACK", nil, nil, nil) != SQLITE_OK {
+                sqlite3_close(memory)
+                self.visibleTranscriptIndex = nil
+            }
+        }
+
+        var insert: OpaquePointer?
+        defer { sqlite3_finalize(insert) }
+        guard sqlite3_prepare_v2(memory, "INSERT INTO visible_text(rowid, content) VALUES (?1, ?2)", -1, &insert, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+        for (index, text) in candidates {
+            try Task.checkCancellation()
+            guard let byteCount = Int32(exactly: text.utf8.count),
+                  sqlite3_bind_int64(insert, 1, Int64(index)) == SQLITE_OK,
+                  text.withCString({ sqlite3_bind_text(insert, 2, $0, byteCount, SQLITE_TRANSIENT) }) == SQLITE_OK,
+                  sqlite3_step(insert) == SQLITE_DONE else {
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(memory)))
+            }
+            sqlite3_reset(insert)
+        }
+
+        var select: OpaquePointer?
+        defer { sqlite3_finalize(select) }
+        let sql = """
+        SELECT rowid, snippet(visible_text, 0, ?2, ?3, '…', \(Self.transcriptSnippetTokens))
+        FROM visible_text WHERE visible_text MATCH ?1
+        """
+        guard sqlite3_prepare_v2(memory, sql, -1, &select, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+        sqlite3_bind_text(select, 1, (match as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(select, 2, (snippetStart as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(select, 3, (snippetEnd as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        var snippets: [Int: String] = [:]
+        while true {
+            try Task.checkCancellation()
+            switch sqlite3_step(select) {
+            case SQLITE_ROW:
+                if let snippet = sqlite3_column_text(select, 1) {
+                    let bytes = UnsafeBufferPointer(start: snippet, count: Int(sqlite3_column_bytes(select, 1)))
+                    snippets[Int(sqlite3_column_int64(select, 0))] = String(decoding: bytes, as: UTF8.self)
+                }
+            case SQLITE_DONE:
+                return snippets
+            default:
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(memory)))
+            }
+        }
     }
 
     private func performSearch(
         query: String,
         inThread threadId: String?,
-        limit: Int
-    ) throws -> (results: [DatabaseSearchResult], durationMs: Double) {
+        limit: Int,
+        snippetStart: String,
+        snippetEnd: String,
+        after cursor: TranscriptSearchCursor? = nil
+    ) throws -> (matches: [(record: MessageRecord, snippet: String)], durationMs: Double, last: TranscriptSearchCursor?) {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanQuery.isEmpty else { return ([], 0) }
+        guard let formattedQuery = Self.transcriptMatchQuery(query),
+              threadId?.utf8.contains(0) != true else { return ([], 0, nil) }
 
-        // Sanitize query tokens for FTS5 syntax
-        let formattedQuery = cleanQuery
-            .components(separatedBy: .whitespaces)
-            .filter { !$0.isEmpty }
-            .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }
-            .joined(separator: " ")
-
-        let sql = threadId == nil
-            ? """
-            SELECT m.id, m.thread_id, fts.snip, m.content, m.created_at
-            FROM (
-                SELECT rowid, snippet(messages_fts, 0, '<b>', '</b>', '…', 32) AS snip, rank
-                FROM messages_fts
-                WHERE messages_fts MATCH ?1
-                ORDER BY rank
-                LIMIT ?2
-            ) fts
-            JOIN messages m ON m.rowid = fts.rowid
-            ORDER BY fts.rank;
-            """
-            : """
-            SELECT m.id, m.thread_id, fts.snip, m.content, m.created_at
-            FROM (
-                SELECT rowid, snippet(messages_fts, 0, '<b>', '</b>', '…', 32) AS snip, rank
-                FROM messages_fts
-                WHERE messages_fts MATCH ?1 AND thread_id = ?3
-                ORDER BY rank
-                LIMIT ?2
-            ) fts
-            JOIN messages m ON m.rowid = fts.rowid
-            ORDER BY fts.rank;
-            """
+        // Build membership with the ordinary thread index before ranking.
+        // Unary plus keeps the rowid list out of the FTS virtual-table
+        // constraints, so SQLite can walk the MATCH postings once instead
+        // of seeking and evaluating the FTS query for every scoped rowid.
+        let scope = threadId.map { _ in "AND (+rowid) IN (SELECT rowid FROM messages WHERE thread_id = ?5)" } ?? ""
+        let after = cursor.map { _ in "AND (rank, rowid) > (?6, ?7)" } ?? ""
+        let tieBreak = threadId == nil ? "" : ", rowid"
+        let sql = """
+        SELECT m.id, m.thread_id, m.role, m.kind, m.content, m.created_at, m.model, m.active_leaf_id, m.metadata_json, fts.snip, fts.rank, fts.rowid
+        FROM (
+            SELECT rowid, snippet(messages_fts, 0, ?3, ?4, '…', \(Self.transcriptSnippetTokens)) AS snip, rank
+            FROM messages_fts
+            WHERE messages_fts MATCH ?1 \(scope) \(after)
+            ORDER BY rank\(tieBreak)
+            LIMIT ?2
+        ) fts
+        JOIN messages m ON m.rowid = fts.rowid \(threadId == nil ? "" : "AND m.thread_id = ?5")
+        ORDER BY fts.rank\(threadId == nil ? "" : ", fts.rowid");
+        """
 
         let queryBegin = DispatchTime.now().uptimeNanoseconds
 
@@ -1309,31 +1494,30 @@ public actor DatabaseService {
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, (formattedQuery as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 2, Int32(limit))
-        if let threadId = threadId {
-            sqlite3_bind_text(stmt, 3, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 2, Int32(clamping: limit))
+        sqlite3_bind_text(stmt, 3, (snippetStart as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 4, (snippetEnd as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if let threadId {
+            sqlite3_bind_text(stmt, 5, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
         }
 
-        var results: [DatabaseSearchResult] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = String(cString: sqlite3_column_text(stmt, 0))
-            let threadId = String(cString: sqlite3_column_text(stmt, 1))
-            let snippet = String(cString: sqlite3_column_text(stmt, 2))
-            let content = String(cString: sqlite3_column_text(stmt, 3))
-            let createdAt = sqlite3_column_double(stmt, 4)
+        if let cursor {
+            sqlite3_bind_double(stmt, 6, cursor.rank)
+            sqlite3_bind_int64(stmt, 7, cursor.rowID)
+        }
 
-            results.append(DatabaseSearchResult(
-                id: id,
-                threadId: threadId,
-                snippet: snippet,
-                content: content,
-                createdAt: createdAt
-            ))
+        var snippets: [String] = []
+        var last: TranscriptSearchCursor?
+        let records = try readMessageRows(stmt) {
+            snippets.append(String(cString: sqlite3_column_text(stmt, 9)))
+            if threadId != nil {
+                last = TranscriptSearchCursor(rank: sqlite3_column_double(stmt, 10), rowID: sqlite3_column_int64(stmt, 11))
+            }
         }
 
         let queryEnd = DispatchTime.now().uptimeNanoseconds
         let durationMs = Double(queryEnd - queryBegin) / 1_000_000.0
-        return (results, durationMs)
+        return (zip(records, snippets).map { (record: $0.0, snippet: $0.1) }, durationMs, last)
     }
 
     // MARK: - Routine Runs
