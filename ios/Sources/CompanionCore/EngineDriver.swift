@@ -1009,7 +1009,7 @@ public actor TurnDispatcherActor {
                                     threadId: input.threadId,
                                     role: "assistant",
                                     kind: "text",
-                                    content: accumulatedText,
+                                    content: userMessageId == nil ? accumulatedText : Redact.redactSecretsInText(accumulatedText),
                                     createdAt: Date().timeIntervalSince1970,
                                     model: input.modelId
                                 )

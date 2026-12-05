@@ -36,6 +36,27 @@ struct NativeDesktopRoomServiceTests {
         }
     }
 
+    @Test func pairedRoomHistoryMasksOnlyAssistantTextAndKeepsAttribution() async throws {
+        let sample = "npm_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let suffix = " and the ordinary reply stays visible."
+        let plain = "The Room reply reported " + sample + suffix
+        let masked = "The Room reply reported «redacted \(sample.utf16.count) chars»" + suffix
+        let fixture = try await Fixture.make(replies: ["a": plain])
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "member", botId: "a"))
+        let paired = try await fixture.service.send(
+            roomId: room.id, threadId: room.threadId, text: "Paired question", userMessageId: "paired-room-redaction-fixture"
+        )
+        for await _ in paired.frames {}
+        _ = try await fixture.send("Desktop question", room: room)
+
+        let rows = try await fixture.database.loadAllMessages(forThread: room.threadId)
+        let replies = rows.filter { $0.role == "assistant" }
+        #expect(replies.map(\.content) == [masked, plain])
+        #expect(replies.compactMap(NativeDesktopFleetSource.message).compactMap(\.from?.botId) == ["a", "a"])
+        #expect(rows.filter { $0.role == "user" }.map(\.content) == ["Paired question", "Desktop question"])
+    }
+
     @Test func pairedRoomReplaysOnceWithOrderedNativeAttribution() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.clean() }
