@@ -93,7 +93,7 @@ capture_composer_regression() {
   rm -f "$report" "$container/Documents/composer-regression.png"
   xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
   xcrun simctl launch "$UDID" "$BUNDLE_ID" -composer-regression-preview
-  for attempt in $(seq 1 30); do
+  for (( attempt = 0; attempt < 30; attempt++ )); do
     [[ -s "$report" ]] && break
     sleep 1
   done
@@ -119,10 +119,62 @@ if set(checks) != expected or any(value is not True for value in checks.values()
 COMPOSER_REPORT
 }
 
+capture_chat_keyboard_regression() {
+  [[ "${BOTFLEET_VERIFY_CHAT_KEYBOARD:-0}" == "1" ]] || return 0
+
+  local artifacts container report test_status=0
+  mkdir -p "$ROOT/artifacts/ios-chat-keyboard"
+  artifacts="$(mktemp -d "$ROOT/artifacts/ios-chat-keyboard/run.XXXXXXXX")"
+  container="$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)"
+  report="$container/Documents/chat-first-keystroke.json"
+  rm -f "$report"
+
+  xcodebuild \
+    -project BotFleet.xcodeproj \
+    -scheme BotFleetChatTyping \
+    -configuration Debug \
+    -destination "platform=iOS Simulator,id=${UDID}" \
+    -derivedDataPath "$DERIVED" \
+    -resultBundlePath "$artifacts/ChatTyping.xcresult" \
+    -parallel-testing-enabled NO \
+    -test-timeouts-enabled YES \
+    -default-test-execution-time-allowance 60 \
+    -maximum-test-execution-time-allowance 90 \
+    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+    test || test_status=$?
+
+  # XCTest can reinstall the app. Read its current container even when
+  # the driver timed out, so delivery and app responsiveness are distinct.
+  if container="$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data 2>/dev/null)"; then
+    report="$container/Documents/chat-first-keystroke.json"
+    if [[ -s "$report" ]]; then
+      cp "$report" "$artifacts/stages.json"
+    fi
+  fi
+  python3 - "$artifacts/stages.json" "$test_status" <<'CHAT_REPORT'
+import json, pathlib, sys
+
+path = pathlib.Path(sys.argv[1])
+status = int(sys.argv[2])
+if not path.is_file():
+    sys.exit(f"Full-chat fixture emitted no app-side stages (XCTest exit {status})")
+
+stages = json.loads(path.read_text())
+print(json.dumps(stages, sort_keys=True))
+if status:
+    sys.exit(status)
+
+expected = ("keyboardReady", "inputReceived", "draftObserved", "mainQueueResponsive")
+if any(stages.get(stage) is not True for stage in expected):
+    sys.exit("Full-chat fixture did not observe every app-side keyboard stage")
+CHAT_REPORT
+}
+
 if [[ ! -f "$BASELINE" ]]; then
   echo "TV-Face iOS baseline missing at $BASELINE — captured fresh screenshot at $OUT for review."
   test -s "$OUT"
   capture_composer_regression
+  capture_chat_keyboard_regression
   exit 0
 fi
 
@@ -256,3 +308,4 @@ print(f"TV-Face screenshot matches baseline {baseline_path}")
 PNG_COMPARE
 
 capture_composer_regression
+capture_chat_keyboard_regression

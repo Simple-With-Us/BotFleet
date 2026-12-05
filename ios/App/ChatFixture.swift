@@ -41,6 +41,9 @@ enum ChatFixture {
         }
 
         let threadId = bot.threadId
+        let firstKeystrokeProbe = ChatFirstKeystrokeProbe.startIfRequested(
+            session: session, threadID: threadId, arguments: arguments
+        )
         // Start from the thread's existing leaf.  Seeding from `nil` would
         // give this fixture a second root, and `versions(of:)` groups user
         // text by parent id — two roots read as two versions of one message
@@ -175,12 +178,17 @@ enum ChatFixture {
             "answered": "Not yet",
         ])
 
-        // A run still in flight.
-        add(role: "bot", kind: "activity", tool: [
-            "name": "view_file", "ok": nil, "target": "ios/App/Cards/SkillExecutionReceiptView.swift",
-        ])
+        // Keep the keyboard fixture settled so XCTest can wait for the app to idle.
+        if !firstKeystrokeProbe {
+            add(role: "bot", kind: "activity", tool: [
+                "name": "view_file", "ok": nil, "target": "ios/App/Cards/SkillExecutionReceiptView.swift",
+            ])
+        }
 
-        if ProcessInfo.processInfo.arguments.contains("-chat-fixture-settled") {
+        if arguments.contains("-chat-fixture-settled") {
+            if firstKeystrokeProbe {
+                add(role: "bot", kind: "text", text: "Transcript Ready")
+            }
             setBusy(session, threadId: threadId, busy: false)
             return
         }

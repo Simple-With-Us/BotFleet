@@ -316,6 +316,15 @@ struct ChatView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+#if DEBUG
+        .background {
+            if let probe = ChatFirstKeystrokeProbe.matching(session: session, threadID: displayedThreadId) {
+                ChatFirstKeystrokeProbe.WindowMarker(probe: probe)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+#endif
         .overlay(alignment: .bottom) { plusSheet }
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)
@@ -1714,6 +1723,10 @@ struct ChatView: View {
                         )
                         .frame(minHeight: 44)
                         .onChange(of: draft) { _, value in
+#if DEBUG
+                            ChatFirstKeystrokeProbe.matching(session: session, threadID: displayedThreadId)?
+                                .draftChanged(length: value.utf16.count)
+#endif
                             let showsCommands = ComposerInputChrome.showsSlashCommandBar(draft: value)
                             guard showCommandHUD != showsCommands else { return }
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
