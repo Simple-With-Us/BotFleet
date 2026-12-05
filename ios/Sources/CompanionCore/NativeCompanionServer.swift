@@ -3044,7 +3044,9 @@ public actor NativeCompanionServer {
 
     public static func serializeHTTPResponse(_ response: CompanionHTTPResponse) -> Data {
         var head = "HTTP/1.1 \(response.statusCode) \(reasonPhrase(for: response.statusCode))\r\n"
-        var headers = response.headers
+        // This serializer writes one response per socket. Live SSE writes its own headers.
+        var headers = response.headers.filter { $0.key.lowercased() != "connection" }
+        headers["Connection"] = "close"
         for (key, value) in privateResponseHeaders
         where !headers.keys.contains(where: { $0.lowercased() == key.lowercased() }) {
             headers[key] = value
