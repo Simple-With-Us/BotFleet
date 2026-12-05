@@ -545,16 +545,6 @@ public struct CompanionClient: Sendable {
         }
     }
 
-    private func sendIdempotent(_ request: URLRequest, retryOnTransportFailure: Bool) async throws {
-        do {
-            try await send(request)
-        } catch let error as APIError {
-            guard retryOnTransportFailure, case .transport = error else { throw error }
-            try Task.checkCancellation()
-            try await send(request)
-        }
-    }
-
     private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
         do {
             if let hostOrigin, request.url.map(hostOrigin.contains) != true { throw SavedHostError.differentOrigin }
@@ -1599,9 +1589,17 @@ public struct CompanionClient: Sendable {
     }
 
     public func cancelQueued(botId: String, queueId: String) async throws {
-        try await send(try makeRequest("DELETE", "/api/bots/\(botId)/queue/\(queueId)"))
+        struct CancellationReceipt: Decodable {
+            let ok: Bool
+        }
+        let receipt = try await send(
+            try makeRequest("DELETE", "/api/bots/\(botId)/queue/\(queueId)"),
+            as: CancellationReceipt.self
+        )
+        guard receipt.ok else { throw APIError.transport("The computer did not confirm the cancellation.") }
     }
 
+    @discardableResult
     public func send(
         text: String,
         toRoom groupId: String,
@@ -1609,14 +1607,15 @@ public struct CompanionClient: Sendable {
         idempotencyKey: String,
         recording: IncomingRecording? = nil,
         retryOnTransportFailure: Bool = true
-    ) async throws {
+    ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
                                  "transcript": recording.transcript, "engine": recording.engine]
         }
-        try await sendIdempotent(
+        return try await sendIdempotent(
             try makeRequest("POST", "/api/groups/\(groupId)/messages", body: body),
+            as: SendMessageResult.self,
             retryOnTransportFailure: retryOnTransportFailure
         )
     }

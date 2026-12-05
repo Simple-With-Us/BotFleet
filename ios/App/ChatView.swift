@@ -1389,7 +1389,7 @@ struct ChatView: View {
             && !dictation.isListening && !dictation.isStarting && dictation.recordedWAV == nil
     }
 
-    private func restoreRejectedDraft(_ id: String) {
+    private func restoreRejectedDraft(_ id: String, focus: Bool = false) {
         guard canRestoreRejectedDraft,
               let unsent = session.takeRejectedSendDraft(id, for: current, threadID: displayedThreadId) else { return }
         draft = unsent.text
@@ -1397,6 +1397,7 @@ struct ChatView: View {
         if let recording = unsent.recording {
             dictation.restoreRecording(recording.data, transcript: recording.transcript)
         }
+        if focus { composerFocused = true }
     }
 
     private func steerSend() {
@@ -1430,46 +1431,15 @@ struct ChatView: View {
         }
     }
 
-    private func cancelQueuedMessage(_ queueId: String) {
-        switch current {
-        case let .bot(bot):
-            // A bot's queued send lives on the harness, so the chip comes down
-            // only once the server has taken it: Session.cancelQueued drops it
-            // on success and leaves it up, with the reason, when the call
-            // fails.  Dropping here first would strand a message that still
-            // sends behind a row the person already believes is gone.
-            Task { await session.cancelQueued(botId: bot.id, queueId: queueId) }
-        case let .room(room):
-            // A room's queued send is held client-side only, so there is no
-            // server call to wait for and the chip is ours to remove.
-            session.dropPendingQueued(threadId: room.threadId, queueId: queueId)
-        }
-    }
-
-    private func editQueuedMessage(_ item: QueuedSend) {
-        switch current {
-        case let .bot(bot):
-            Task {
-                guard await session.cancelQueued(botId: bot.id, queueId: item.queueId) else { return }
-                restoreQueuedDraft(from: item)
+    private func cancelQueuedMessage(_ item: QueuedSend, restoringDraft: Bool = false) {
+        guard let target = session.transcriptTarget(for: current, threadID: displayedThreadId) else { return }
+        Task {
+            let cancelled = await session.cancelQueued(item, in: target, restoringDraft: restoringDraft)
+            if cancelled, restoringDraft,
+               session.isCurrentSendDestination(target, for: current, threadID: displayedThreadId) {
+                restoreRejectedDraft(item.queueId, focus: true)
             }
-        case let .room(room):
-            session.dropPendingQueued(threadId: room.threadId, queueId: item.queueId)
-            restoreQueuedDraft(from: item)
         }
-    }
-
-    private func restoreQueuedDraft(from item: QueuedSend) {
-        if let rawText = item.rawText {
-            draft = rawText
-            replacePendingAttachments(item.attachments)
-        } else {
-            // Legacy rows only stored composed wire text; re-applying chips would
-            // duplicate markers already embedded in `text`.
-            draft = item.text
-            clearPendingAttachments()
-        }
-        composerFocused = true
     }
 
     // MARK: - Composer
@@ -1629,7 +1599,7 @@ struct ChatView: View {
                             .accessibilityLabel("Steer Now")
 
                             Button {
-                                editQueuedMessage(item)
+                                cancelQueuedMessage(item, restoringDraft: true)
                             } label: {
                                 Text("Edit")
                                     .font(.scaled(12, weight: .semibold, relativeTo: .caption))
@@ -1644,7 +1614,7 @@ struct ChatView: View {
                             .accessibilityLabel("Edit Queued Message")
 
                             Button {
-                                cancelQueuedMessage(item.queueId)
+                                cancelQueuedMessage(item)
                             } label: {
                                 Text("Cancel")
                                     .font(.scaled(12, weight: .semibold, relativeTo: .caption))

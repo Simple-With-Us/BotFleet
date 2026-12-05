@@ -289,14 +289,14 @@ public struct QueuedSend: Hashable, Sendable {
     }
 }
 
-/// Body of `POST /api/bots/:id/messages`. A live send is `{ok:true}`; a
-/// busy bot is `{ok:true, queued:true, queueId, threadId}`.
+/// Message send receipt for bot and room routes.
 public struct SendMessageResult: Codable, Hashable, Sendable {
     public var ok: Bool?
     public var queued: Bool?
     public var steered: Bool?
     public var queueId: String?
     public var threadId: String?
+    public var ignored: String?
 }
 
 // MARK: - Bots and rooms

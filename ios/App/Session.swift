@@ -79,7 +79,7 @@ final class Session: ObservableObject {
     /// The newest server code offered. Unlike the offer itself it outlives
     /// the alert's closing, so a tap on an offer a newer one replaced can be
     /// told apart, and ignored.
-    private var newestServerOffer: PairingInvite?
+    private var newestServerOffer: OfferedServerPairing?
     @Published var config: ConfigStatus?
     /// Cached APNs sender health from the sidecar, surfaced as a Settings
     /// row so a closed-app wake problem is visible without opening a
@@ -242,9 +242,11 @@ final class Session: ObservableObject {
     /// Bumped on pair / restore / sign-out so an in-flight instances warm
     /// cannot write the previous computer's provider map onto a new pairing.
     private var pairingGeneration = 0
+    private var pairingAttemptGeneration = 0
     private var hostStateCache = CompanionHostStateCache()
     private var bridgeSendGeneration = 0
     @Published private var rejectedSendDrafts: [SendDestination: [RejectedSendDraft]] = [:]
+    private var queueCancellations: Set<QueueCancellation> = []
     private var reconnectBackoff = ReconnectBackoff()
     /// Open computer panels per bot.  A view can be pushed twice in a
     /// navigation stack; its last close releases that bot's subscription.
@@ -762,6 +764,20 @@ final class Session: ObservableObject {
         launchRestoreSettled = true
     }
 
+    private struct PairingOrigin: Equatable {
+        let id: String?
+        let generation: Int
+    }
+
+    private struct OfferedServerPairing: Equatable {
+        let invite: PairingInvite
+        let origin: PairingOrigin
+    }
+
+    private var pairingOrigin: PairingOrigin {
+        PairingOrigin(id: connection?.id, generation: pairingGeneration)
+    }
+
     /// Redeem a one-time pairing credential. On success the device token goes
     /// to the keychain and the connection to defaults — deliberately apart,
     /// so the thing that gets backed up is never the credential.
@@ -769,10 +785,37 @@ final class Session: ObservableObject {
         with connection: Connection,
         credential: String,
         deviceName: String,
-        pairRequestId: String,
-        role: PairingInvite.Role = .computer
+        pairRequestId: String
     ) async throws {
+        try await redeemPairing(
+            with: connection, credential: credential, deviceName: deviceName, pairRequestId: pairRequestId
+        )
+    }
+
+    private func redeemPairing(
+        with connection: Connection,
+        credential: String,
+        deviceName: String,
+        pairRequestId: String,
+        attaching offer: OfferedServerPairing? = nil
+    ) async throws {
+        try Task.checkCancellation()
+        let origin = pairingOrigin
+        if let offer {
+            guard origin.id != nil, offer.origin == origin, offer == newestServerOffer else {
+                throw CancellationError()
+            }
+        } else {
+            serverPairingOffer = nil
+            newestServerOffer = nil
+        }
         cancelLaunchRestore()
+        pairingAttemptGeneration &+= 1
+        let attempt = pairingAttemptGeneration
+        func isCurrentAttempt() -> Bool {
+            !Task.isCancelled && attempt == pairingAttemptGeneration && origin == pairingOrigin
+                && (offer == nil || offer == newestServerOffer)
+        }
         var invited = connection
         // QR invites already carry this policy. Manual entry reaches the
         // session as a parsed Connection, so establish the same consent
@@ -780,12 +823,20 @@ final class Session: ObservableObject {
         if invited.allowedRouteKinds == nil {
             invited.establishRoutePolicyFromInvite()
         }
-        let outcome = try await CompanionClient.pairFirstReachable(
-            connection: invited,
-            credential: credential,
-            deviceName: deviceName,
-            pairRequestId: pairRequestId
-        )
+        let outcome: PairingOutcome
+        do {
+            outcome = try await CompanionClient.pairFirstReachable(
+                connection: invited,
+                credential: credential,
+                deviceName: deviceName,
+                pairRequestId: pairRequestId
+            )
+        } catch {
+            guard isCurrentAttempt() else { throw CancellationError() }
+            throw error
+        }
+        // The remaining preparation and commit are synchronous on the main actor.
+        guard isCurrentAttempt() else { throw CancellationError() }
         let paired = outcome.response
         // prefer the name the computer calls itself over the Bonjour label
         var stored = outcome.connection
@@ -805,7 +856,7 @@ final class Session: ObservableObject {
 
         // A code the server opened pairs this phone with the server beside
         // the Mac it is already paired with. The Mac's pairing stays.
-        if role == .bridge, self.connection != nil {
+        if offer != nil {
             stored.bridge = nil
             try adoptServerPairing(stored, token: paired.token)
             return
@@ -887,7 +938,7 @@ final class Session: ObservableObject {
         // pairing the Mac has revoked, it is simply the first pairing.
         if invite.role == .bridge, connection != nil, status != .unauthorized {
             serverPairingOffer = invite
-            newestServerOffer = invite
+            newestServerOffer = OfferedServerPairing(invite: invite, origin: pairingOrigin)
             return
         }
         pairingInvite = CompanionPairingInvitePolicy.nextInvite(
@@ -904,6 +955,7 @@ final class Session: ObservableObject {
     }
 
     func signOut() {
+        pairingAttemptGeneration &+= 1
         cancelLaunchRestore()
         connectRequested = false
         stopVoice()
@@ -1475,17 +1527,21 @@ final class Session: ObservableObject {
     func pairWithOfferedServer(_ offer: PairingInvite) async {
         // A tap on an offer a newer one replaced is ignored; the newer one is
         // still offered.
-        guard offer == newestServerOffer else { return }
+        guard let offeredPairing = newestServerOffer, offer == offeredPairing.invite,
+              offeredPairing.origin == pairingOrigin else { return }
         if serverPairingOffer == offer { serverPairingOffer = nil }
         do {
-            try await pair(
+            try await redeemPairing(
                 with: offer.connection,
                 credential: offer.credential,
                 deviceName: PairingView.deviceName(),
                 pairRequestId: UUID().uuidString,
-                role: .bridge
+                attaching: offeredPairing
             )
+        } catch is CancellationError {
+            return
         } catch {
+            guard offeredPairing == newestServerOffer, offeredPairing.origin == pairingOrigin else { return }
             actionError = "\(error.localizedDescription)\u{00A0} Open BotFleet → Settings → Phone on your Mac and scan the server's code again."
         }
     }
@@ -1576,6 +1632,8 @@ final class Session: ObservableObject {
     /// Forgets the pairing with the server, and its token. The Mac's pairing
     /// is untouched, and the walk goes back to the Mac's routes.
     func forgetServerPairing() {
+        serverPairingOffer = nil
+        newestServerOffer = nil
         dropServerPairing()
         adoptWalk()
         restartStream()
@@ -1784,17 +1842,25 @@ final class Session: ObservableObject {
         }
     }
 
+    private struct QueueCancellation: Hashable {
+        let origin: SendDestination
+        let queueID: String
+    }
+
     private enum SendDelivery {
         case accepted(queueID: String?)
         case rejected
         case unconfirmed
+        case ignored(String)
 
         init(receipt: SendMessageResult, threadID: String) {
             guard receipt.ok != false, receipt.threadId == nil || receipt.threadId == threadID else {
                 self = .unconfirmed
                 return
             }
-            if receipt.queued == true {
+            if let ignored = receipt.ignored, !ignored.isEmpty {
+                self = .ignored(ignored)
+            } else if receipt.queued == true {
                 if let id = receipt.queueId, !id.isEmpty {
                     self = .accepted(queueID: id)
                 } else {
@@ -1932,11 +1998,11 @@ final class Session: ObservableObject {
                     )
                     delivery = .init(receipt: result, threadID: threadID)
                 case let .room(room):
-                    try await client.send(
+                    let result = try await client.send(
                         text: prompt, toRoom: room.id, threadId: threadID,
                         idempotencyKey: localID, recording: savedRecording, retryOnTransportFailure: false
                     )
-                    delivery = .accepted(queueID: nil)
+                    delivery = .init(receipt: result, threadID: threadID)
                 }
             } catch {
                 let failure = SendDelivery(failure: error)
@@ -1954,6 +2020,11 @@ final class Session: ObservableObject {
                 return unsent
             }
             settleSend(delivery, pending: pending, in: origin, existingUserIDs: existingUserIDs, recovery: recovery)
+            if case let .ignored(reason) = delivery, isCurrentTranscriptRoute(route) {
+                actionError = reason == "self_echo"
+                    ? "The computer ignored this message because it matched a recent reply."
+                    : "The computer ignored this message."
+            }
             return MessageSendOutcome(ok: delivery.accepted, clientNonce: localID)
         } catch let error as APIError where error.isUnauthorized {
             if isCurrentTranscriptRoute(route) { status = .unauthorized }
@@ -1973,10 +2044,9 @@ final class Session: ObservableObject {
         _ delivery: SendDelivery, pending: QueuedSend, in origin: SendDestination,
         existingUserIDs: Set<String>, recovery: RejectedSendDraft?
     ) {
-        guard holdsSendPairing(origin.pairing) else { return }
         let threadID = origin.threadID
         var rejected = false
-        func settle(in state: inout CompanionState) {
+        withOriginSendState(origin.pairing) { state in
             guard let index = state.pendingQueued[threadID]?.firstIndex(of: pending) else { return }
             switch delivery {
             case .accepted(let queueID?):
@@ -1998,18 +2068,24 @@ final class Session: ObservableObject {
                 }
             case .unconfirmed:
                 state.pendingQueued[threadID]?[index].delivery = .unconfirmed
+            case .ignored:
+                state.cancelPendingQueued(threadId: threadID, queueId: pending.queueId)
             case .rejected:
                 state.cancelPendingQueued(threadId: threadID, queueId: pending.queueId)
                 rejected = true
             }
         }
 
-        if client?.connection.id == origin.pairing.id {
-            settle(in: &state)
-        } else {
-            hostStateCache.updateParkedState(pairingID: origin.pairing.id, settle)
-        }
         if rejected { rememberRejectedDraft(recovery, in: origin) }
+    }
+
+    private func withOriginSendState(_ pairing: SendPairing, _ update: (inout CompanionState) -> Void) {
+        guard holdsSendPairing(pairing) else { return }
+        if client?.connection.id == pairing.id {
+            update(&state)
+        } else {
+            hostStateCache.updateParkedState(pairingID: pairing.id, update)
+        }
     }
 
     /// Keep the APNs token for whichever pairing the connection dials next.
@@ -2094,45 +2170,57 @@ final class Session: ObservableObject {
         await perform(quietly: true) { try await $0.registerLiveActivityToken(hex, kind: kind) }
     }
 
-    func dropPendingQueued(threadId: String, queueId: String) {
-        state.cancelPendingQueued(threadId: threadId, queueId: queueId)
-    }
-
-    /// Returns whether the harness took the queued entry (local chip removed).
+    /// Returns an affirmative cancellation of the exact observed row.
     @discardableResult
-    func cancelQueued(botId: String, queueId: String) async -> Bool {
-        guard let client else { return false }
-        func dropLocalChip() {
-            if let threadId = state.bot(botId)?.threadId {
-                state.cancelPendingQueued(threadId: threadId, queueId: queueId)
-            } else {
-                for (threadId, entries) in state.pendingQueued where entries.contains(where: { $0.queueId == queueId }) {
-                    state.cancelPendingQueued(threadId: threadId, queueId: queueId)
-                    break
-                }
+    func cancelQueued(_ item: QueuedSend, in target: TranscriptTarget, restoringDraft: Bool = false) async -> Bool {
+        guard let client, isCurrentTranscript(target), item.queued,
+              state.pendingQueued[target.threadID]?.contains(item) == true else { return false }
+        let origin = SendDestination(target)
+        let cancellation = QueueCancellation(origin: origin, queueID: item.queueId)
+        guard queueCancellations.insert(cancellation).inserted else { return false }
+        defer { queueCancellations.remove(cancellation) }
+
+        func removeOwnedRow(restore: Bool) -> Bool {
+            var removed = false
+            withOriginSendState(origin.pairing) { state in
+                guard state.pendingQueued[origin.threadID]?.contains(item) == true else { return }
+                state.cancelPendingQueued(threadId: origin.threadID, queueId: item.queueId)
+                removed = true
             }
+            if removed, restore {
+                let draft = RejectedSendDraft(
+                    id: item.queueId,
+                    text: item.rawText ?? item.text,
+                    attachments: item.rawText == nil ? [] : item.attachments,
+                    recording: nil
+                )
+                rememberRejectedDraft(draft, in: origin)
+            }
+            return removed
         }
+
+        // Room queue rows are local, while bot queue rows need a host receipt.
+        guard case let .bot(botID) = target.owner else { return removeOwnedRow(restore: restoringDraft) }
         do {
-            try await client.cancelQueued(botId: botId, queueId: queueId)
-            dropLocalChip()
-            return true
+            try await client.cancelQueued(botId: botID, queueId: item.queueId)
+            return removeOwnedRow(restore: restoringDraft)
         } catch let error as APIError where error.isUnauthorized {
-            status = .unauthorized
-            return false
+            if isCurrentTranscriptRoute(target.route) { status = .unauthorized }
         } catch let error as APIError where error.isNotFound {
             let message = error.errorDescription ?? ""
-            if message.contains("no route") {
+            if message == "no such queued message" || message == "no such bot" {
+                _ = removeOwnedRow(restore: false)
+            } else if isCurrentTranscriptRoute(target.route), message.contains("no route") {
                 // Packaged companion older than #224 deny-lists DELETE /queue/.
                 // Dropping the chip locally would hide a message that still sends.
                 actionError = "This Mac is running an older BotFleet.\u{00A0} Update BotFleet on your computer, then you can cancel a queued message."
-                return false
+            } else if isCurrentTranscriptRoute(target.route) {
+                recordActionError(error)
             }
-            dropLocalChip()
-            return true
         } catch {
-            recordActionError(error)
-            return false
+            if isCurrentTranscriptRoute(target.route) { recordActionError(error) }
         }
+        return false
     }
 
     func answer(chat: Chat, card: OptionCard, choice: String) async {
