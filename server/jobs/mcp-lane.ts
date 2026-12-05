@@ -36,7 +36,7 @@ import {
   isJobActive,
 } from "../../shared/jobs.ts";
 import { JOB_SUMMARY_MAX_CHARS, jobCommandForCard } from "../tools/registry.ts";
-import { jobCommandRefusal } from "../tools/jobs.ts";
+import { formatJobStartReceipt, formatJobStopReceipt, jobCommandRefusal } from "../tools/jobs.ts";
 
 /** What one mounted CLI turn holds while it runs.  The token's own binding is
  *  the bot and thread; everything else here is what that turn's tool calls
@@ -188,16 +188,7 @@ export async function executeMcpJobStart(deps: McpLaneJobDeps, args: Record<stri
     onComplete: deps.onComplete,
   });
   if (!started.ok) return refused(started.error);
-  const job = started.job;
-  const limit = Math.round(job.timeoutMs / 60_000);
-  const lines = [
-    `Started ${job.id} \`${job.label}\` in ${job.cwd}.  It runs in the background with a ${limit}-minute limit.`,
-    deps.onComplete === "wake" && deps.wakes
-      ? "You will be told when it ends, and woken if you are idle.  Do not poll it: call job_output only when you need its output now."
-      : "You will be told when it ends, on your next turn here.  Do not poll it: call job_output only when you need its output now.",
-  ];
-  if (started.note) lines.push(started.note);
-  return ok(lines.join("\n"));
+  return ok(formatJobStartReceipt(started.job, deps.wakes, started.note));
 }
 
 /** `POST /api/internal/jobs/output` — the model-facing read, fenced exactly
@@ -263,7 +254,11 @@ export async function executeMcpJobKill(deps: McpLaneJobDeps, args: Record<strin
   }
   const killed = await deps.registry.kill(found.id, "model");
   const job = killed.job ?? found;
-  return ok(`Stopped ${job.id} \`${job.label}\` and every process it started.\n${jobStatusLine(job, now)}`);
+  if (!killed.ok) {
+    if (!isJobActive(job)) return ok(`${job.id} had already ended.\n${jobStatusLine(job, now)}`);
+    return refused(killed.error ?? "Could not request a stop for this job.");
+  }
+  return ok(formatJobStopReceipt(job, now));
 }
 
 /** The untrusted-output fence, byte-identical to the HTTP lane's

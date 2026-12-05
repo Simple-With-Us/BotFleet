@@ -688,7 +688,8 @@ describe("the registry under the bridge", () => {
     expect(job.status).toBe("queued");
     expect(job.queuedReason).toBe("waiting for an eligible host");
     expect(job.controllerHostId).toBe(controllerId);
-    expect(result.note).toContain("use bash instead if the command is short");
+    expect(job.onComplete).toBe("none");
+    expect(result.note).toContain("Waiting for a worker");
     expect(enqueued).toHaveLength(1);
     // The controller owns the record:  this registry keeps no copy, so no
     // process runs here and the local job file never names the job.

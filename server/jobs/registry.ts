@@ -681,7 +681,13 @@ export class JobRegistry {
 
   /** Publish controller state through the same thread frames as local jobs. */
   placementJobsChanged(threadIds: readonly string[]): void {
-    for (const threadId of threadIds) this.changed(threadId);
+    const changedThreads = new Set(threadIds);
+    for (const threadId of changedThreads) this.changed(threadId);
+    for (const id of this.endWaiters.keys()) {
+      if (this.records.has(id)) continue;
+      const placed = this.deps.placementBridge?.getJob(id);
+      if (placed && changedThreads.has(placed.threadId) && !isJobActive(placed)) this.resolveEndWaiters(id);
+    }
   }
 
   // ── start ─────────────────────────────────────────────────────────────
@@ -834,14 +840,14 @@ export class JobRegistry {
     });
     if (admission?.kind === "refused") return { ok: false, error: admission.reason };
     if (admission?.kind === "queued") {
-      const queuedNote = `Queued: ${admission.queuedReason}.  It will start when a host takes it; use bash instead if the command is short.`;
+      const queuedNote = `Waiting for a worker (${admission.queuedReason}).`;
       const owned = this.deps.placementBridge?.getJob(admission.jobId);
       const visible = owned?.botId === request.botId && owned.threadId === request.threadId ? owned : undefined;
       if (visible) this.changed(request.threadId);
       return {
         ok: true,
         job: visible ?? this.snapshot(this.queuedView(admission, request, command, minutes, now)),
-        note: note ? `${note}  ${queuedNote}` : queuedNote,
+        note: note ? `${note}\u00A0 ${queuedNote}` : queuedNote,
       };
     }
 
@@ -1073,13 +1079,14 @@ export class JobRegistry {
   /** Resolves when the job is no longer running, `ms` passes, or `signal`
    *  aborts — whichever is first. */
   waitForEnd(id: string, ms: number, signal?: AbortSignal): Promise<void> {
-    const record = this.records.get(id);
-    if (!record || !isJobActive(record) || ms <= 0 || signal?.aborted) return Promise.resolve();
+    const job = this.records.get(id) ?? this.deps.placementBridge?.getJob(id);
+    if (!job || !isJobActive(job) || ms <= 0 || signal?.aborted) return Promise.resolve();
     return new Promise((resolve) => {
       const waiters = this.endWaiters.get(id) ?? new Set<() => void>();
       const done = () => {
         clearTimeout(timer);
         waiters.delete(done);
+        if (waiters.size === 0) this.endWaiters.delete(id);
         signal?.removeEventListener("abort", done);
         resolve();
       };
@@ -1088,6 +1095,10 @@ export class JobRegistry {
       this.endWaiters.set(id, waiters);
       signal?.addEventListener("abort", done, { once: true });
     });
+  }
+
+  private resolveEndWaiters(id: string): void {
+    for (const waiter of this.endWaiters.get(id) ?? []) waiter();
   }
 
   private logicalEnd(record: JobRecord): number {
@@ -1275,8 +1286,7 @@ export class JobRegistry {
     record.notice = record.onComplete === "none" ? "none" : "pending";
     this.prune();
     this.changed(record.threadId);
-    for (const waiter of this.endWaiters.get(record.id) ?? []) waiter();
-    this.endWaiters.delete(record.id);
+    this.resolveEndWaiters(record.id);
     this.announce(record, boot);
     // A slot just freed: the oldest waiting job takes it.
     if (!boot) this.drainQueue();
@@ -1517,6 +1527,7 @@ export class JobRegistry {
     this.exitHook = null;
     for (const timer of this.frameTimers.values()) clearTimeout(timer);
     this.frameTimers.clear();
+    for (const id of this.endWaiters.keys()) this.resolveEndWaiters(id);
   }
 
   // ── restart ───────────────────────────────────────────────────────────
@@ -1666,7 +1677,7 @@ export class JobRegistry {
       startedAt: now,
       endedAt: null,
       timeoutMs: minutes * 60_000,
-      onComplete: request.onComplete,
+      onComplete: "none",
       notice: "none",
       pid: null,
       spawnedAt: now,

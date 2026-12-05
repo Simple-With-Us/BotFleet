@@ -16,6 +16,7 @@ import { openPlacementStore } from "./placement-store.ts";
 import { createWorkerRequestBoundary, type WorkerAuthorization } from "./placement-worker-auth.ts";
 import { nodeHttpWorkerLink, PlacementWorkerClient } from "./placement-worker-client.ts";
 import { createWorkerTransport } from "./placement-worker-routes.ts";
+import { createJobTools } from "./tools/jobs.ts";
 
 const serverId: HostId = "server:11111111-1111-4111-8111-111111111111";
 const macId: HostId = "mac:22222222-2222-4222-8222-222222222222";
@@ -160,6 +161,10 @@ describe("Server First with registry and authenticated worker intents", () => {
 
     const job = f.start("xcodebuild -version", "mac-only");
     await f.waitForFrame(job, "queued");
+    const finished = vi.fn();
+    const settle = f.registry.waitForEnd(job.id, 10_000).then(finished);
+    await Promise.resolve();
+    expect(finished).not.toHaveBeenCalled();
     expect(await f.server.worker.assignment()).toMatchObject({ outcome: "refused", status: 200, reason: expect.stringContaining("needs xcodebuild") });
     const lease = await f.mac.claim(job.id);
     await f.waitForFrame(job, "dispatching");
@@ -175,16 +180,46 @@ describe("Server First with registry and authenticated worker intents", () => {
     })).toMatchObject({ reply: { accepted: false, epoch: initial.epoch } });
     expect(f.onOwnerJobsChanged).toHaveBeenCalledTimes(runningUpdates);
     expect(f.registry.get(job.id)).toMatchObject({ status: "running" });
+    expect(finished).not.toHaveBeenCalled();
 
     const terminal = { jobId: job.id, leaseId: lease.leaseId, status: "completed", exitCode: 0, signal: null, endedAt: 1_700_000_000_001 } as const;
     expect(await f.mac.worker.report(terminal)).toMatchObject({ outcome: "accepted", reply: { accepted: true } });
     await f.waitForFrame(job, "completed");
+    await vi.waitFor(() => expect(finished).toHaveBeenCalledOnce());
+    await settle;
     const frameCount = f.frames.length;
     const updateCount = f.onOwnerJobsChanged.mock.calls.length;
     expect(await f.mac.worker.report(terminal)).toMatchObject({ outcome: "accepted", reply: { accepted: true } });
     expect(f.onOwnerJobsChanged).toHaveBeenCalledTimes(updateCount);
     expect(f.frames).toHaveLength(frameCount);
     expect(f.spawn).not.toHaveBeenCalled();
+  });
+
+  it("keeps a tool-requested stop pending until the paired worker reports", async () => {
+    const f = await fixture();
+    await f.mac.ready();
+    const job = f.start("xcodebuild -version", "stop-proof");
+    const lease = await f.mac.claim(job.id);
+    expect(await f.mac.heartbeat([lease.leaseId])).toMatchObject({ outcome: "accepted" });
+
+    const commands = createJobTools({
+      registry: f.registry, botId: job.botId, threadId: job.threadId,
+      cwd: job.cwd, onComplete: "notice", maxWaitSeconds: 1,
+    });
+    const stop = await commands.job_kill(
+      { id: "stop-fixture", name: "job_kill", arguments: { job_id: job.id } },
+      { botId: job.botId, threadId: job.threadId, commsDepth: 0 },
+      { signal: new AbortController().signal, requestApproval: async () => "unavailable" },
+    );
+    expect(stop).toMatchObject({ kind: "result", content: expect.stringContaining(`Stop requested for ${job.id}`) });
+    await f.waitForFrame(job, "stopping");
+    const held = { jobId: job.id, leaseId: lease.leaseId };
+    expect(await f.mac.heartbeat([lease.leaseId])).toMatchObject({ outcome: "accepted", reply: { pendingStops: [lease.leaseId] } });
+    expect(await f.mac.worker.stopReceipt(held)).toMatchObject({ outcome: "accepted" });
+    expect(f.registry.get(job.id)).toMatchObject({ status: "stopping" });
+    expect(await f.mac.worker.report({ ...held, status: "killed", exitCode: null, signal: null, endedAt: 1_700_000_000_001 }))
+      .toMatchObject({ outcome: "accepted", reply: { accepted: true } });
+    await f.waitForFrame(job, "killed");
   });
 
   it("routes portable work to the admitting server until it explicitly holds and overflow is on", async () => {

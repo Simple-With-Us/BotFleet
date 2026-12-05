@@ -187,20 +187,31 @@ final class PlacementWorkerClientTests: XCTestCase {
         let credentialId = try XCTUnwrap(environment["BOTFLEET_SWIFT_WORKER_FIXTURE_CREDENTIAL"])
         let secret = try RedactedSecret(XCTUnwrap(environment["BOTFLEET_SWIFT_WORKER_FIXTURE_SECRET"]))
         let client = try makeWorker(origin: origin, credentialId: credentialId, secret: secret)
+        let jobId = try XCTUnwrap(environment["BOTFLEET_SWIFT_WORKER_FIXTURE_JOB_ID"])
+        let cwd = try XCTUnwrap(environment["BOTFLEET_SWIFT_WORKER_FIXTURE_CWD"])
+        let kind = try XCTUnwrap(MacFixtureWork(rawValue: environment["BOTFLEET_SWIFT_WORKER_FIXTURE_WORK_KIND"] ?? ""))
+        guard !jobId.isEmpty, cwd.hasPrefix("/") else { throw Worker.Failure.invalidConfiguration }
+        let workerDirectory = URL(fileURLWithPath: cwd, isDirectory: true)
+        let expectedHost = workerId
+        let expectedFence = Worker.Fence(controllerId: controllerId, epoch: 0)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("bf-mac-worker-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
         let journal = try PlacementWorkerFileJournal(directory: directory, workerHostId: workerId)
-        let output = directory.appendingPathComponent("xcode-version.log")
+        let output = directory.appendingPathComponent("fixture-output.log")
         let sample = sample
         let coordinator = PlacementWorkerCoordinator(
             transport: client, journal: journal,
             observe: { .init(sample: sample, admission: .init(admit: true)) },
             now: { Date().timeIntervalSince1970 * 1_000 },
             start: { lease, payload in
-                guard lease.jobId == "swift-fixture-job", payload.command == "xcodebuild -version",
-                      payload.cwd == "/fixture", payload.timeoutMs == 60_000 else { throw Worker.Failure.invalidConfiguration }
-                return try MacVersionFixtureExecution(directory: directory, output: output)
+                guard lease.jobId == jobId, lease.host == expectedHost, lease.controller == expectedFence,
+                      !lease.leaseId.isEmpty, payload.command == kind.command, payload.cwd == cwd,
+                      payload.timeoutMs == 60_000,
+                      try workerDirectory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+                    throw Worker.Failure.invalidConfiguration
+                }
+                return try MacFixtureExecution(kind: kind, cwd: workerDirectory, privateDirectory: directory, output: output)
             }
         )
         try await coordinator.tick()
@@ -212,9 +223,16 @@ final class PlacementWorkerClientTests: XCTestCase {
         while clock.now < deadline {
             try await coordinator.tick()
             if try journal.load() == nil {
-                let versionOutput = try String(contentsOf: output, encoding: .utf8)
-                XCTAssertTrue(versionOutput.contains("Xcode "))
-                XCTAssertTrue(versionOutput.contains("Build version "))
+                let result = try String(contentsOf: output, encoding: .utf8)
+                switch kind {
+                case .xcode:
+                    let lines = result.split(whereSeparator: \.isNewline)
+                    XCTAssertEqual(lines.count, 2)
+                    XCTAssertTrue(lines.first?.hasPrefix("Xcode ") == true)
+                    XCTAssertTrue(lines.last?.hasPrefix("Build version ") == true)
+                case .portable:
+                    XCTAssertEqual(result, "placement-overflow")
+                }
                 return
             }
             try await Task.sleep(for: .milliseconds(100))
@@ -274,18 +292,41 @@ final class PlacementWorkerClientTests: XCTestCase {
 }
 
 #if os(macOS)
-private final class MacVersionFixtureExecution: PlacementWorkerCoordinator.Execution, @unchecked Sendable {
+private enum MacFixtureWork: String {
+    case xcode
+    case portable
+
+    var command: String {
+        switch self {
+        case .xcode: "xcodebuild -version"
+        case .portable: "printf placement-overflow"
+        }
+    }
+}
+
+private final class MacFixtureExecution: PlacementWorkerCoordinator.Execution, @unchecked Sendable {
     private let process = Process()
 
-    init(directory: URL, output: URL) throws {
+    init(kind: MacFixtureWork, cwd: URL, privateDirectory: URL, output: URL) throws {
         // An existing output file detects any second launch in this fixture.
         try Data().write(to: output, options: .withoutOverwriting)
         let handle = try FileHandle(forWritingTo: output)
         defer { try? handle.close() }
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
-        process.arguments = ["-version"]
-        process.currentDirectoryURL = directory
-        process.environment = ["PATH": "/usr/bin:/bin", "TMPDIR": directory.path, "CFFIXED_USER_HOME": directory.path]
+        switch kind {
+        case .xcode:
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
+            process.arguments = ["-version"]
+        case .portable:
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/printf")
+            process.arguments = ["placement-overflow"]
+        }
+        process.currentDirectoryURL = cwd
+        process.environment = [
+            "PATH": "/usr/bin:/bin",
+            "HOME": privateDirectory.path,
+            "TMPDIR": privateDirectory.path,
+            "CFFIXED_USER_HOME": privateDirectory.path,
+        ]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = handle
         process.standardError = handle

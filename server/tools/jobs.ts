@@ -104,6 +104,31 @@ const text = (argument: TurnToolCall["arguments"][string]): string => TextArgume
 const count = (argument: TurnToolCall["arguments"][string]): number | undefined =>
   argument === undefined || argument === null || argument === "" ? undefined : CountArgument.parse(argument);
 
+export function formatJobStartReceipt(job: JobSnapshot, wakes: boolean, note?: string): string {
+  const limit = Math.round(job.timeoutMs / 60_000);
+  const scope = `${job.id} \`${job.label}\` in ${job.cwd}.`;
+  const lines = [job.status === "queued"
+    ? `Queued ${scope}\u00A0 It has a ${limit}-minute run limit once a worker starts it.`
+    : `Started ${scope}\u00A0 It runs in the background with a ${limit}-minute limit.`];
+  if (job.onComplete === "none") {
+    lines.push("Use job_list to check its status or job_output when you need to wait for it to finish.");
+  } else if (job.onComplete === "wake" && wakes) {
+    lines.push("You will be told when it ends, and woken if you are idle.\u00A0 Do not poll it: call job_output only when you need its output now.");
+  } else {
+    lines.push("You will be told when it ends, on your next turn here.\u00A0 Do not poll it: call job_output only when you need its output now.");
+  }
+  if (note) lines.push(note);
+  return lines.join("\n");
+}
+
+export function formatJobStopReceipt(job: JobSnapshot, now: number): string {
+  const status = jobStatusLine(job, now);
+  if (isJobActive(job)) {
+    return `Stop requested for ${job.id} \`${job.label}\`.\u00A0 Waiting for the worker to confirm.\n${status}`;
+  }
+  return `Stopped ${job.id} \`${job.label}\`.\n${status}`;
+}
+
 export function createJobTools(options: JobToolsOptions) {
   const now = options.now ?? Date.now;
 
@@ -135,16 +160,7 @@ export function createJobTools(options: JobToolsOptions) {
       onComplete: options.onComplete,
     });
     if (!started.ok) return fail(started.error, "refused");
-    const job = started.job;
-    const limit = Math.round(job.timeoutMs / 60_000);
-    const lines = [
-      `Started ${job.id} \`${job.label}\` in ${job.cwd}.  It runs in the background with a ${limit}-minute limit.`,
-      options.onComplete === "wake" && options.wakes !== false
-        ? "You will be told when it ends, and woken if you are idle.  Do not poll it: call job_output only when you need its output now."
-        : "You will be told when it ends, on your next turn here.  Do not poll it: call job_output only when you need its output now.",
-    ];
-    if (started.note) lines.push(started.note);
-    return { kind: "result", content: lines.join("\n") };
+    return { kind: "result", content: formatJobStartReceipt(started.job, options.wakes !== false, started.note) };
   };
 
   const jobOutput: JobToolExecutor = async (call, _ctx, runtime) => {
@@ -201,7 +217,11 @@ export function createJobTools(options: JobToolsOptions) {
     }
     const killed = await options.registry.kill(found.id, "model");
     const job = killed.job ?? found;
-    return { kind: "result", content: `Stopped ${job.id} \`${job.label}\` and every process it started.\n${jobStatusLine(job, now())}` };
+    if (!killed.ok) {
+      if (!isJobActive(job)) return { kind: "result", content: `${job.id} had already ended.\n${jobStatusLine(job, now())}` };
+      return fail(killed.error ?? "Could not request a stop for this job.", "refused");
+    }
+    return { kind: "result", content: formatJobStopReceipt(job, now()) };
   };
 
   return { job_start: jobStart, job_output: jobOutput, job_list: jobList, job_kill: jobKill } satisfies Record<string, JobToolExecutor>;
