@@ -237,6 +237,11 @@ public struct EngineProcessSession: Sendable {
         self.cancel = cancel
         self.waitForExit = waitForExit
     }
+
+    func cancelAndWaitForExit() async {
+        await cancel()
+        _ = await waitForExit()
+    }
 }
 
 /// Protocol abstracting child process spawning so engine runners work identically over
@@ -539,7 +544,10 @@ public actor TurnDispatcherActor {
 
     private func cancelTurn(threadId: String, generation: UUID) async {
         guard let task = beginCancellation(threadId: threadId, generation: generation) else { return }
+        let roomPipeline = cancellations[generation]?.transcriptOwner == .room ? unsettledTasks[generation] : nil
         await task.value
+        // A Room cannot release its speaker while the launcher still owns the process handoff.
+        await roomPipeline?.value
         finishCancellation(threadId: threadId, generation: generation)
     }
 

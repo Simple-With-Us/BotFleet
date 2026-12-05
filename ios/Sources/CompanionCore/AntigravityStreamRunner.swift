@@ -63,7 +63,13 @@ public actor AntigravityStreamRunner: EngineDriver {
         input: TurnInput,
         isAutoApproved: Bool = false
     ) -> EngineSpawnSpec {
-        let useStdin = input.prompt.utf8.count > maxArgvPromptUTF8Bytes
+        buildSpawnSpec(executable: executable, input: input, isAutoApproved: isAutoApproved,
+                       useStdin: input.prompt.utf8.count > maxArgvPromptUTF8Bytes)
+    }
+
+    private static func buildSpawnSpec(
+        executable: String, input: TurnInput, isAutoApproved: Bool, useStdin: Bool
+    ) -> EngineSpawnSpec {
         var args: [String] = useStdin ? ["--print", "-"] : ["--print", input.prompt]
 
         let printTimeoutSeconds = Int(input.configOptions["printTimeoutSeconds"] ?? "") ?? 600
@@ -122,17 +128,28 @@ public actor AntigravityStreamRunner: EngineDriver {
         let controlsHostMac = (input.configOptions["controlsHostMac"] == "true")
         let unattended = (input.configOptions["unattended"] == "true")
         let isAutoApproved = (input.configOptions["isAutoApproved"] == "true") && !unattended
+        var useStdin = input.prompt.utf8.count > Self.maxArgvPromptUTF8Bytes
+        #if os(macOS)
+        // Keep a Room's prompt out of argv until the process can be stopped.
+        if NativeRoomLaunchAuthority.current != nil { useStdin = true }
+        #endif
         let spec = Self.buildSpawnSpec(
             executable: executable,
             input: input,
-            isAutoApproved: isAutoApproved
+            isAutoApproved: isAutoApproved,
+            useStdin: useStdin
         )
+        try Task.checkCancellation()
         let session = try await launcher.launch(
             spec: spec,
             threadId: input.threadId,
             engineId: engineId,
             botId: input.botId
         )
+        if Task.isCancelled {
+            await session.cancelAndWaitForExit()
+            throw CancellationError()
+        }
         guard activeSessions[input.threadId] == nil else {
             await session.cancel()
             throw EngineDriverError.turnAlreadyActive(threadId: input.threadId)
@@ -141,7 +158,6 @@ public actor AntigravityStreamRunner: EngineDriver {
         activeSessions[input.threadId] = session
         activeSessionTokens[input.threadId] = sessionToken
 
-        let useStdin = input.prompt.utf8.count > Self.maxArgvPromptUTF8Bytes
         if useStdin {
             do {
                 try await session.writeStdinLine(input.prompt)

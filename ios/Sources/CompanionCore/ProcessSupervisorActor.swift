@@ -387,6 +387,10 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
             for ptr in cEnv where ptr != nil { free(ptr) }
         }
 
+        if Task.isCancelled {
+            for fd in stdinPipe + stdoutPipe + stderrPipe { Darwin.close(fd) }
+            throw CancellationError()
+        }
         var childPid: pid_t = 0
         let spawnStatus = cArgs.withUnsafeBufferPointer { argsBuf in
             cEnv.withUnsafeBufferPointer { envBuf in

@@ -147,9 +147,180 @@ struct RoomTurnLaunchTests {
             try await fixture.attemptLaunch(authority, threadId: authority.invocationId, botId: fixture.member)
         }
     }
+
+    @Test("Stop joins an in-flight launch before a Room prompt can reach the process", arguments: RoomStopRunner.allCases)
+    func stopDrainsLateProcess(_ family: RoomStopRunner) async throws {
+        let fixture = try await RoomLaunchFixture()
+        defer { fixture.cleanup() }
+        let launcher = HeldRoomProcessLauncher()
+        let engine = ObservedRoomStopRunner(family.make(launcher: launcher))
+        let coordinator = EngineCoordinatorActor(drivers: [engine], dispatcher: TurnDispatcherActor(database: fixture.database))
+        await coordinator.setFallbackChain(forBot: fixture.member, engineIds: [engine.engineId])
+        let context = MacExecutionContext(workspaceSource: fixture, credentials: fixture)
+        let engineSwitch = BotNativeEngineSwitchActor(database: fixture.database)
+        let main = ThreadRecord(id: "fixture-main", title: "Member", botId: fixture.member)
+        let bot = Bot(id: fixture.member, threadId: main.id, name: "Member", title: "", description: "",
+                      notifications: false, color: "blue", unread: false,
+                      modelSelection: .init(instanceId: engine.engineId, model: "fixture"), createdAt: 1)
+        try await fixture.database.upsertBot(StoredBotRecord(
+            id: bot.id, name: bot.name, threadId: main.id, createdAt: 1,
+            rawJSON: String(decoding: try JSONEncoder().encode(bot), as: UTF8.self)
+        ))
+        try await context.register(.init(id: bot.id, threadId: main.id, engineId: engine.engineId))
+        try await engineSwitch.switchToNativeSwift(
+            botId: bot.id, historySnapshot: .init(botId: bot.id, threads: [main], messagesByThread: [:])
+        )
+        let service = NativeDesktopRoomService(database: fixture.database, engineCoordinator: coordinator,
+                                               executionContext: context, engineSwitch: engineSwitch)
+        let prompt = "fixture prompt must not be sent after Stop"
+        let round = try await service.send(roomId: fixture.room.id, threadId: fixture.room.threadId, text: prompt)
+
+        do {
+            try await waitForRoomStopFixture { await launcher.attempt != nil }
+            let attempt = try #require(await launcher.attempt)
+            #expect(attempt.authority?.roomId == fixture.room.id)
+            #expect(attempt.authority?.roomThreadId == fixture.room.threadId)
+            #expect(attempt.authority?.responderBotId == bot.id)
+            #expect(attempt.authority?.invocationId == attempt.threadId)
+            #expect(attempt.threadId != fixture.room.threadId)
+            #expect(!attempt.arguments.contains { $0.contains(prompt) })
+
+            let stop = Task {
+                await round.cancelAndDrain()
+                await engine.recordStopReturned()
+            }
+            try await waitForRoomStopFixture { await engine.cancelledThreads == [attempt.threadId] }
+            #expect(await coordinator.isTurnActive(threadId: attempt.threadId))
+            await launcher.releaseLaunch()
+            try await waitForRoomStopFixture { await launcher.exitRequests > 0 }
+            #expect(await launcher.cancellations == 1)
+            #expect(await launcher.inputWrites == 0)
+            #expect(await engine.stopReturned == false)
+            #expect(await coordinator.isBotActive(botId: bot.id))
+
+            await launcher.releaseExit()
+            await stop.value
+            #expect(await launcher.exitRequests == 1)
+            #expect(await launcher.inputWrites == 0)
+            #expect(await coordinator.activeTurnCount() == 0)
+            #expect(try await fixture.database.loadThread(id: attempt.threadId) == nil)
+            #expect(try await fixture.database.loadMessages(forThread: fixture.room.threadId).map(\.content) == [prompt])
+        } catch {
+            await launcher.releaseLaunch()
+            await launcher.releaseExit()
+            await round.cancelAndDrain()
+            throw error
+        }
+    }
 }
 
-private struct RoomLaunchFixture {
+private func waitForRoomStopFixture(_ ready: () async -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    while !(await ready()) {
+        guard ContinuousClock.now < deadline else { throw RoomStopFixtureError.timedOut }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+private enum RoomStopFixtureError: Error {
+    case timedOut, unscopedLaunch, unexpectedInput
+}
+
+enum RoomStopRunner: CaseIterable, Sendable {
+    case acp, antigravity, claude, codex
+
+    func make(launcher: any EngineProcessLauncher) -> any EngineDriver {
+        switch self {
+        case .acp: AcpProcessRunner(harnessKind: .muse, launcher: launcher)
+        case .antigravity: AntigravityStreamRunner(launcher: launcher)
+        case .claude: ClaudeStreamRunner(launcher: launcher)
+        case .codex: CodexAppServerRunner(launcher: launcher)
+        }
+    }
+}
+
+private actor ObservedRoomStopRunner: EngineDriver {
+    nonisolated let engineId: String
+    private let runner: any EngineDriver
+    private(set) var cancelledThreads: [String] = []
+    private(set) var stopReturned = false
+
+    init(_ runner: any EngineDriver) {
+        self.runner = runner
+        engineId = runner.engineId
+    }
+
+    func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        try await runner.sendTurn(input: input)
+    }
+
+    func cancelTurn(threadId: String) async {
+        await runner.cancelTurn(threadId: threadId)
+        cancelledThreads.append(threadId)
+    }
+
+    func recordStopReturned() { stopReturned = true }
+}
+
+private actor HeldRoomProcessLauncher: EngineProcessLauncher {
+    struct Attempt {
+        let threadId: String
+        let arguments: [String]
+        let authority: NativeRoomLaunchAuthority?
+    }
+
+    private(set) var attempt: Attempt?
+    private(set) var inputWrites = 0
+    private(set) var cancellations = 0
+    private(set) var exitRequests = 0
+    private var launchGate: CheckedContinuation<Void, Never>?
+    private var exitGate: CheckedContinuation<Void, Never>?
+    private var launchReleased = false
+    private var exitReleased = false
+
+    func launch(spec: EngineSpawnSpec, threadId: String, engineId: String) throws -> EngineProcessSession {
+        throw RoomStopFixtureError.unscopedLaunch
+    }
+
+    func launch(spec: EngineSpawnSpec, threadId: String, engineId: String, botId: String) async throws -> EngineProcessSession {
+        let (stdout, output) = AsyncStream<String>.makeStream()
+        let session = EngineProcessSession(
+            pid: -1, stdoutLines: stdout, stderrChunks: AsyncStream { $0.finish() },
+            writeStdinLine: { _ in
+                await self.recordWrite()
+                throw RoomStopFixtureError.unexpectedInput
+            },
+            closeStdin: { output.finish() },
+            cancel: { await self.recordCancellation(); output.finish() },
+            waitForExit: { await self.waitForExit(); return .cancelled }
+        )
+        attempt = Attempt(threadId: threadId, arguments: spec.arguments, authority: NativeRoomLaunchAuthority.current)
+        if !launchReleased { await withCheckedContinuation { launchGate = $0 } }
+        return session
+    }
+
+    private func recordWrite() { inputWrites += 1 }
+    private func recordCancellation() { cancellations += 1 }
+
+    private func waitForExit() async {
+        exitRequests += 1
+        if !exitReleased { await withCheckedContinuation { exitGate = $0 } }
+    }
+
+    func releaseLaunch() {
+        launchReleased = true
+        launchGate?.resume()
+        launchGate = nil
+    }
+
+    func releaseExit() {
+        exitReleased = true
+        exitGate?.resume()
+        exitGate = nil
+    }
+}
+
+private struct RoomLaunchFixture: NativeEventWaitWorkspaceSource, NativeServiceCredentialSource {
     let directory: URL
     let database: DatabaseService
     let supervisor: ProcessSupervisorActor
@@ -203,6 +374,8 @@ private struct RoomLaunchFixture {
         ))
     }
 
+    func workspaceRoot(forRegisteredBotId botId: String) -> URL? { directory }
+    func credentials(forBotId botId: String) -> NativeServiceCredentialResult { .available(environment: [:]) }
     func cleanup() { try? FileManager.default.removeItem(at: directory) }
 
 }

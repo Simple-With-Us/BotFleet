@@ -305,6 +305,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         )
         let session: EngineProcessSession
         do {
+            try Task.checkCancellation()
             session = try await launcher.launch(
                 spec: spec,
                 threadId: input.threadId,
@@ -314,6 +315,11 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         } catch {
             reservedThreads.remove(input.threadId)
             throw error
+        }
+        if Task.isCancelled {
+            await session.cancelAndWaitForExit()
+            reservedThreads.remove(input.threadId)
+            throw CancellationError()
         }
         let sessionToken = UUID()
         activeSessions[input.threadId] = session
