@@ -76,8 +76,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "26"
-      - name: Enable pnpm
-        run: corepack enable && corepack prepare pnpm@10.33.0 --activate
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec vite build
       - name: Usage grid visual fixture stays out of the production bundle

@@ -637,6 +637,21 @@ export function resolveKnobFields(
           `[infisical] ignoring unparsable value for knob ${spec.infisicalName} (field ${spec.id}); keeping configured value`,
         );
       } else {
+        if (typeof parsed === "number") {
+          const rawNumber = Number(vaultRaw.trim());
+          const unclamped = spec.kind === "int" ? Math.trunc(rawNumber) : rawNumber;
+          if (Number.isFinite(rawNumber) && parsed !== unclamped) {
+            const bound =
+              spec.min !== undefined && unclamped < spec.min
+                ? `min ${spec.min}`
+                : spec.max !== undefined && unclamped > spec.max
+                  ? `max ${spec.max}`
+                  : "its bounds";
+            console.warn(
+              `[infisical] clamped out-of-range value for knob ${spec.infisicalName} (field ${spec.id}) to ${bound}`,
+            );
+          }
+        }
         writeKnobField(cfg, spec, parsed);
         hasLocalCopy = local !== undefined;
         source = "infisical";
