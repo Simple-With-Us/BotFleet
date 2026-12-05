@@ -1862,8 +1862,24 @@ public actor DatabaseService {
     /// One room from the new `rooms` store by id, decoded from its stored
     /// JSON, or nil when no such room is stored there.
     public func loadRoom(id: String) throws -> Room? {
-        guard let record = try loadRooms().first(where: { $0.id == id }) else { return nil }
-        return try? JSONDecoder().decode(Room.self, from: Data(record.rawJSON.utf8))
+        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = "SELECT raw_json FROM rooms WHERE id = ?1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            guard let rawJSON = sqlite3_column_text(stmt, 0) else { return nil }
+            return try? JSONDecoder().decode(Room.self, from: Data(String(cString: rawJSON).utf8))
+        case SQLITE_DONE:
+            return nil
+        default:
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
     }
 
     public func loadBots() throws -> [StoredBotRecord] {
