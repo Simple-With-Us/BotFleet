@@ -182,6 +182,20 @@ public actor NativeDesktopChatService {
         text: String,
         roomId: String? = nil
     ) async throws -> AsyncStream<TurnEvent> {
+        try await send(botId: botId, threadId: threadId, text: text, roomId: roomId, origin: .unscoped)
+    }
+
+    /// Lets the paired broker supply a validated, durable prompt identity.
+    func send(
+        botId: String, threadId: String, text: String, roomId: String? = nil, userMessageId: String
+    ) async throws -> AsyncStream<TurnEvent> {
+        try await send(botId: botId, threadId: threadId, text: text, roomId: roomId,
+                       origin: .companion(userMessageId: userMessageId, roomId: roomId))
+    }
+
+    private func send(
+        botId: String, threadId: String, text: String, roomId: String?, origin: NativeTurnOrigin
+    ) async throws -> AsyncStream<TurnEvent> {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
@@ -222,12 +236,17 @@ public actor NativeDesktopChatService {
 
         let upstream: AsyncStream<TurnEvent>
         do {
-            upstream = try await engineCoordinator.sendTurn(input: input)
+            upstream = try await engineCoordinator.sendTurn(input: input, origin: origin)
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
             try await refuse(.turnAlreadyActive(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
         } catch {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
+            // A refused receipt cannot add a notice to a conversation that changed owners.
+            if case .threadNotOwned? = error as? NativeDesktopChatError { throw error }
+            if case .protocolError(code: "duplicate_user_message_id", message: _)? = error as? EngineDriverError {
+                throw error
+            }
             let (code, detail) = Self.failureParts(error)
             let text = NativeTurnFailureCopy.sentence(code: code, detail: detail)
             if !text.isEmpty {
