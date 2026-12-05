@@ -16,6 +16,8 @@ const localScript = readFileSync(join(ROOT, "scripts/mac-package.sh"), "utf8");
 const releaseStepSchema = z.object({
   id: z.string().optional(),
   name: z.string().optional(),
+  uses: z.string().optional(),
+  with: z.object({ ref: z.string().optional() }).optional(),
   env: z.record(z.string(), z.string()).optional(),
   run: z.string().optional(),
 });
@@ -32,7 +34,7 @@ const releaseWorkflowSchema = z.object({
   }),
   env: z.object({ NATIVE_TAG_SUFFIX: z.string().min(1) }),
   jobs: z.object({
-    prepare: z.object({ if: z.string() }),
+    prepare: z.object({ if: z.string(), steps: z.array(releaseStepSchema) }),
     publish: releaseJobSchema,
     promote: releaseJobSchema.extend({
       concurrency: z.object({ "cancel-in-progress": z.boolean() }),
@@ -190,6 +192,8 @@ test("only the guarded promotion job advances Latest", () => {
   assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false --latest=false/);
   assert.equal(validatedWorkflow.on.workflow_dispatch.inputs["promote-tag"].type, "string");
   assert.equal(prepare.if, "${{ !inputs.promote-tag }}");
+  const prepareCheckout = prepare.steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
+  assert.equal(prepareCheckout.with.ref, "${{ inputs.ref || github.sha }}");
   assert.deepEqual(promote.needs, ["prepare", "publish"]);
   assert.match(promote.if, /!cancelled\(\) && \(inputs\.promote-tag != '' \|\|/);
   assert.match(promote.if, /github\.ref == 'refs\/heads\/main' && github\.ref_protected == true && needs\.publish\.result == 'success' && needs\.prepare\.outputs\.sha == github\.sha/);
@@ -207,6 +211,7 @@ function runPromotion({ tag = stableTag, latest = priorTag, ref = "refs/heads/ma
   prerelease = false, missing = false, corrupt = false, foreignEnclosure = false,
   stuckLatest = false, inputRef = "", automatic = false, corruptMetadata = false, legacyAsset = false,
   suffix = validatedWorkflow.env.NATIVE_TAG_SUFFIX, candidate = stableTag,
+  otherNativeTags = [priorTag],
   preparedSHA = automatic ? "a".repeat(40) : "" } = {}) {
   const step = validatedWorkflow.jobs.promote.steps.find((entry) => entry.run);
   const directory = mkdtempSync(join(tmpdir(), "botfleet-stable-release-"));
@@ -235,10 +240,17 @@ function runPromotion({ tag = stableTag, latest = priorTag, ref = "refs/heads/ma
         return { id, name, state: "uploaded", size, digest: `sha256:${createHash("sha256").update(data).digest("hex")}` };
       }),
     }));
+    const published = (tagName) => ({ tag_name: tagName, draft: false, prerelease: false,
+      published_at: "2026-12-03T18:01:00Z" });
+    writeFileSync(join(fixture, "inventory.json"), JSON.stringify([
+      [published(candidate), { ...published("v0.1.0-302612031201-native"), prerelease: true }],
+      otherNativeTags.map(published),
+    ]));
     writeFileSync(join(bin, "gh"), `#!/bin/bash
 set -eu
 case "$1 $2" in
   "api repos/Simple-With-Us/BotFleet/releases/tags/$CANDIDATE") cat "$FIXTURE/release.json" ;;
+  "api repos/Simple-With-Us/BotFleet/releases?per_page=100") cat "$FIXTURE/inventory.json" ;;
   "api repos/Simple-With-Us/BotFleet/releases/latest")
     if [[ -f "$FIXTURE/patch" && "$STUCK_LATEST" == false ]]; then
       printf '%s\\n' "$CANDIDATE"
@@ -299,6 +311,12 @@ test("stable promotion uses the configured suffix and orders different build len
   assert.match(result.patch, /make_latest=true/);
 });
 
+test("a historical Electron Latest can be replaced with the newest published stable native tag", () => {
+  const result = runPromotion({ latest: "v1.0.2040" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.patch, /make_latest=true/);
+});
+
 test("stable promotion refuses bad inputs, release state, artifacts and backward builds before writing", () => {
   for (const [fixture, error] of [
     [{ ref: "refs/heads/feature" }, /from main/],
@@ -312,8 +330,8 @@ test("stable promotion refuses bad inputs, release state, artifacts and backward
     [{ corrupt: true }, /signature verification failed/],
     [{ corruptMetadata: true }, /does not match its metadata/],
     [{ foreignEnclosure: true }, /this release's verified ZIP/],
-    [{ latest: "v0.1.0-202612040000-native" }, /newer than Latest/],
-    [{ latest: "v1.0.2040" }, /recognized stable native tag/],
+    [{ latest: "v0.1.0-202612040000-native" }, /newer than the current native channel/],
+    [{ latest: "v1.0.2040", otherNativeTags: ["v0.1.0-202612040000-native"] }, /newer than the current native channel/],
   ]) {
     const result = runPromotion(fixture);
     assert.equal(result.status, 1, result.output);

@@ -28,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Commit/tag/branch to release (defaults to the branch this runs from)"
+        description: "Commit, tag or branch to release (defaults to the dispatch commit)"
         required: false
         type: string
       draft:
@@ -81,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           # fetch-depth: 0 is REQUIRED: the merge stamp is the committer
           # date of the commit being released, and a depth-1 clone cannot
           # prove which commit that is.
@@ -844,10 +844,27 @@ jobs:
             echo "Verified $tag is already Latest."
             exit 0
           fi
-          [[ "$latest" == *"$NATIVE_TAG_SUFFIX" && "${latest%"$NATIVE_TAG_SUFFIX"}" =~ $native_tag ]] ||
-            fail "Latest is not a recognized stable native tag."
-          node -e 'if (BigInt(process.argv[1]) <= BigInt(process.argv[2])) process.exit(1)' "$build" "${BASH_REMATCH[2]}" ||
-            fail "The candidate build must be newer than Latest."
+          prior_builds=()
+          if [[ "$latest" == *"$NATIVE_TAG_SUFFIX" && "${latest%"$NATIVE_TAG_SUFFIX"}" =~ $native_tag ]]; then
+            prior_builds+=("${BASH_REMATCH[2]}")
+          else
+            # The public desktop release is native. If a historical Electron
+            # release still holds Latest, use the published native inventory.
+            native_inventory=$(gh api "$endpoint?per_page=100" --paginate --slurp -H 'Cache-Control: no-cache' |
+              jq -er 'if (type == "array" and length > 0 and all(.[]; type == "array")) then
+                .[][] | select(.draft == false and .prerelease == false and .published_at != null) |
+                .tag_name | strings
+              else error("invalid release inventory") end') || fail "Could not read the published release inventory."
+            grep -Fxq -- "$tag" <<< "$native_inventory" || fail "The candidate is missing from the published release inventory."
+            while IFS= read -r previous_tag; do
+              if [[ "$previous_tag" != "$tag" && "$previous_tag" == *"$NATIVE_TAG_SUFFIX" &&
+                    "${previous_tag%"$NATIVE_TAG_SUFFIX"}" =~ $native_tag ]]; then
+                prior_builds+=("${BASH_REMATCH[2]}")
+              fi
+            done <<< "$native_inventory"
+          fi
+          node -e 'const [build, ...prior] = process.argv.slice(1).map(BigInt); if (prior.some(value => value >= build)) process.exit(1)' \
+            "$build" "${prior_builds[@]}" || fail "The candidate build must be newer than the current native channel."
           release_id=$(jq -er .id <<< "$snapshot")
           gh api --method PATCH "$endpoint/$release_id" -f make_latest=true >/dev/null
           verified_latest=$(gh api "$endpoint/latest" -H 'Cache-Control: no-cache' --jq .tag_name)
