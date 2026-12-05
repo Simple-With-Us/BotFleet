@@ -661,8 +661,12 @@ public struct Fleet: Decodable, Sendable {
     public var groups: [Room]
     public var supportsDirectConversationSend: Bool
     public private(set) var nativeChatTextOnly = false
+    /// Live messages are appended by time instead of following an active leaf.
+    public private(set) var usesChronologicalTranscript = false
 
-    private enum CodingKeys: String, CodingKey { case bots, groups, supportsDirectConversationSend, nativeChatTextOnly }
+    private enum CodingKeys: String, CodingKey {
+        case bots, groups, supportsDirectConversationSend, nativeChatTextOnly, usesChronologicalTranscript
+    }
 
     public init(bots: [Bot], groups: [Room], supportsDirectConversationSend: Bool = false) {
         self.bots = bots
@@ -676,6 +680,8 @@ public struct Fleet: Decodable, Sendable {
         groups = try container.decodeIfPresent([Lossy<Room>].self, forKey: .groups)?.compactMap(\.value) ?? []
         supportsDirectConversationSend = (try? container.decode(Bool.self, forKey: .supportsDirectConversationSend)) ?? false
         nativeChatTextOnly = (try? container.decode(Bool.self, forKey: .nativeChatTextOnly)) ?? false
+        usesChronologicalTranscript = (try? container.decode(Bool.self, forKey: .usesChronologicalTranscript))
+            ?? nativeChatTextOnly
     }
 }
 
