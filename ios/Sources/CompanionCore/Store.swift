@@ -525,6 +525,12 @@ public struct CompanionState: Sendable {
         if let more = page.hasMore { hasMore[threadId] = more }
     }
 
+    /// Refresh the newest window without discarding the scrollback boundary.
+    public mutating func mergeLatestPage(_ page: ThreadPage, intoThread threadId: String) {
+        hydrationRevision &+= 1
+        mergeHydratedPage(page.messages, hasMore: page.hasMore ?? hasMore[threadId], threadId: threadId)
+    }
+
     /// Turn-starter alternatives created by edit-and-retry or Regenerate,
     /// oldest first.  A turn starter is a person's "user" message OR an
     /// auto-delivered routine/webhook/resource instruction stored as

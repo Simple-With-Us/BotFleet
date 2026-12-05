@@ -293,6 +293,7 @@ struct ChatView: View {
     }
 
     var body: some View {
+        let initialTranscript = session.transcriptTarget(for: current, threadID: threadId)
         VStack(spacing: 0) {
             transcriptColumn
             ThreadFactsStrip(facts: threadFacts)
@@ -353,13 +354,15 @@ struct ChatView: View {
         .navigationDestination(isPresented: $showingVoiceCall) {
             VoiceCallView(call: VoiceCall(chat: current, botName: current.name, session: session))
         }
-        .task(id: threadId) {
-            if current.unread { await session.markRead(current) }
+        .task(id: initialTranscript) {
             // Hydration now carries only one message per thread to avoid
             // blocking the main thread with bulk text layout at launch.
             // Load the full initial page here, the first time this chat is
             // opened, so the transcript is complete before the user scrolls.
-            await session.loadInitialMessages(threadId: threadId)
+            if let initialTranscript {
+                if current.unread { await session.markRead(in: initialTranscript) }
+                await session.loadInitialMessages(in: initialTranscript)
+            }
 #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-open-plus") { showingPlus = true }
             if ProcessInfo.processInfo.arguments.contains("-open-profile") { showingProfile = true }
@@ -374,7 +377,7 @@ struct ChatView: View {
 #endif
         }
         .onChange(of: current.unread) { _, unread in
-            if unread { Task { await session.markRead(current) } }
+            if unread, let initialTranscript { Task { await session.markRead(in: initialTranscript) } }
         }
         .onAppear { NotificationCoordinator.shared.viewingThreadId = displayedThreadId }
         .onChange(of: threadId) { _, newId in
@@ -503,6 +506,7 @@ struct ChatView: View {
     /// chrome and the transcript independently.  The combined expression
     /// exceeded the type-check budget on CI.
     private var transcriptColumn: some View {
+        let target = session.transcriptTarget(for: current, threadID: displayedThreadId)
         let transcript = messages
         let items = groupMessageRuns(transcript)
         let live = liveRow
@@ -528,7 +532,7 @@ struct ChatView: View {
                     // before swapping, because the anchor cost above is a
                     // correctness loss, not a performance trade.
                     VStack(alignment: .leading, spacing: 6) {
-                        if session.state.hasMore[displayedThreadId] == true {
+                        if let target, session.state.hasMore[target.threadID] == true {
                             Button("Load earlier messages") {
                                 // keep the reader where they were: after older
                                 // messages are prepended, sit back on the row
@@ -537,7 +541,10 @@ struct ChatView: View {
                                 follow.leaveBottom(newestSettledId: newestSettled)
                                 prepending = true
                                 Task {
-                                    await session.loadOlder(threadId: displayedThreadId)
+                                    defer { prepending = false }
+                                    guard await session.loadOlder(in: target),
+                                          session.isCurrentTranscript(target),
+                                          displayedThreadId == target.threadID else { return }
                                     // Found again in the new rows: the old top
                                     // row may have joined a longer tool run
                                     // from the loaded page, under a new id.
@@ -548,9 +555,9 @@ struct ChatView: View {
                                     // Let the prepended rows lay out under the
                                     // bottom anchor before handing it back.
                                     try? await Task.sleep(for: .milliseconds(250))
-                                    prepending = false
                                 }
                             }
+                            .disabled(prepending)
                             .font(.footnote)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
@@ -699,8 +706,10 @@ struct ChatView: View {
                 // A viewed thread's first page may not be held yet; the
                 // store answers whether a fetch is still needed, so a frame
                 // that landed first is never refetched.
+                .task(id: target) {
+                    if viewingOther, let target { await session.ensureViewedThreadLoaded(in: target) }
+                }
                 .task(id: displayedThreadId) {
-                    if viewingOther { await session.ensureViewedThreadLoaded() }
                     if let messageId = session.focusedMessageId,
                        let row = transcriptRowId(containing: messageId, in: items) {
                         follow.leaveBottom(newestSettledId: newestSettled)
@@ -1322,6 +1331,11 @@ struct ChatView: View {
             // recorded in, and refusing this send must not destroy it.
             return nil
         }
+        let destination = current
+        let viewedThread = viewedThreadId
+        let threadId = viewedThread ?? destination.threadId
+        guard let target = session.transcriptTarget(for: destination, threadID: threadId) else { return nil }
+        let pairingID = session.transcriptPairingID
         draft = ""
         clearPendingAttachments()
         dictation.discardRecording()
@@ -1333,7 +1347,6 @@ struct ChatView: View {
         bottomScrollRequest &+= 1
         SoundEffects.playSent()
         Haptics.impact(.medium)
-        let threadId = viewedThreadId ?? current.threadId
         let priorUserMessageIDs = Set(
             session.state.transcript(forThread: threadId)
                 .filter { $0.role == .user }
@@ -1350,13 +1363,15 @@ struct ChatView: View {
         let task = Task {
             let outcome = await session.send(
                 sentText,
-                to: current,
-                intoConversation: viewedThreadId,
+                to: destination,
+                intoConversation: viewedThread,
                 attachments: outgoing,
                 recording: recording,
-                busyDelivery: delivery
+                busyDelivery: delivery,
+                from: target
             )
             sending = false
+            guard session.transcriptPairingID == pairingID, displayedThreadId == threadId else { return }
             let transcript = session.state.transcript(forThread: threadId)
             guard ComposerSendRecovery.shouldRestoreClearedDraft(
                 sendSucceeded: outcome.ok,
@@ -1384,10 +1399,11 @@ struct ChatView: View {
         // it elapsed first, the interrupt landed on the running turn, and the
         // message was interrupted into nothing.  Waiting for the send means
         // the queued message exists before anything cancels it.
-        guard let sent = submit() else { return }
+        guard let target = session.transcriptTarget(for: current, threadID: threadId),
+              let sent = submit() else { return }
         Task {
             await sent.value
-            guard current.busy else { return }
+            guard session.isCurrentTranscript(target), current.threadId == target.threadID, current.busy else { return }
             switch current {
             case let .bot(bot): await session.interrupt(bot: bot)
             case let .room(room): await session.interrupt(room: room)

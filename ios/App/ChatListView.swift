@@ -99,6 +99,11 @@ struct ChatListView: View {
         // chose.  Rows reflow; they do not truncate.
         .dynamicTypeSize(...DynamicTypeSize.accessibility5)
         .onAppear { migrateLegacyCollapsedSections() }
+        .onChange(of: session.transcriptPairingID) { previous, _ in
+            guard previous != nil else { return }
+            path = NavigationPath()
+            selectedChat = nil
+        }
         .onChange(of: session.notificationChat) { _, chat in
             guard let chat else { return }
             open(chat)
@@ -131,9 +136,8 @@ struct ChatListView: View {
         // Hydration carries one message per thread; backfill the stub
         // threads so pending-approval derivation (Approvals, the list's
         // waiting markers) sees cards that are not a thread's newest
-        // message.  Keyed on live so a reconnect re-runs it for threads
-        // stubbed by the reconnect hydrate.
-        .task(id: sessionIsLive) {
+        // message. Reconnects and pairing changes each get their own backfill.
+        .task(id: sessionIsLive ? session.transcriptPairingID : nil) {
             guard sessionIsLive else { return }
             await session.backfillStubThreads()
         }

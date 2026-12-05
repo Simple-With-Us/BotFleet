@@ -709,6 +709,76 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(state.visibleTranscript(forThread: bot.threadId).map(\.id), [initial.id, earlierReply.id])
     }
 
+    func testPairingCacheKeepsOverlappingBotAndRoomHistoryAndQueuesSeparate() throws {
+        var mac = try fleet()
+        var server = mac
+        let botThread = try XCTUnwrap(mac.bots.first?.threadId)
+        let roomThread = try XCTUnwrap(mac.groups.first?.threadId)
+        let macBotMessage = message("mac-bot", at: 1)
+        let macRoomMessage = message("mac-room", at: 2)
+        let serverBotMessage = message("server-bot", at: 3)
+        let serverRoomMessage = message("server-room", at: 4)
+        mac.bots[0].messages = [macBotMessage]
+        mac.bots[0].hasMore = false
+        mac.groups[0].messages = [macRoomMessage]
+        server.bots[0].messages = [serverBotMessage]
+        server.groups[0].messages = [serverRoomMessage]
+
+        var cache = CompanionHostStateCache()
+        var state = CompanionState()
+        state.hydrate(mac)
+        state.rememberPendingQueued(threadId: botThread, queueId: "shared-queue", text: "Mac follow-up")
+        state.cursor = "mac:20"
+        state.streaming[botThread] = "Mac partial reply"
+        state.reasoning[roomThread] = "Mac partial reasoning"
+        state.loadingThread["retained-in-flight"] = true
+        state.loadedThread["retained-loaded"] = true
+
+        state = cache.activate(pairingID: "mac", parking: state, for: "mac")
+        XCTAssertEqual(state.cursor, "mac:20")
+        XCTAssertEqual(state.streaming[botThread], "Mac partial reply")
+        XCTAssertEqual(state.pendingQueued[botThread]?.map(\.text), ["Mac follow-up"])
+
+        state = cache.activate(pairingID: "server", parking: state, for: "mac")
+        XCTAssertNil(state.cursor)
+        XCTAssertTrue(state.transcript(forThread: botThread).isEmpty)
+        XCTAssertTrue(state.transcript(forThread: roomThread).isEmpty)
+        XCTAssertNil(state.pendingQueued[botThread])
+        state.hydrate(server)
+        state.rememberPendingQueued(threadId: botThread, queueId: "shared-queue", text: "Server follow-up")
+        state.cursor = "server:50"
+        XCTAssertEqual(state.transcript(forThread: botThread), [serverBotMessage])
+        XCTAssertEqual(state.transcript(forThread: roomThread), [serverRoomMessage])
+
+        state = cache.activate(pairingID: "mac", parking: state, for: "server")
+        let latest = message("mac-newest", at: 5)
+        mac.bots[0].messages = [latest]
+        state.hydrate(mac)
+        state.mergeLatestPage(ThreadPage(messages: [latest], hasMore: true), intoThread: botThread)
+        XCTAssertEqual(state.transcript(forThread: botThread), [macBotMessage, latest])
+        XCTAssertEqual(state.hasMore[botThread], false)
+        XCTAssertEqual(state.transcript(forThread: roomThread), [macRoomMessage])
+        XCTAssertEqual(state.pendingQueued[botThread]?.map(\.text), ["Mac follow-up"])
+        XCTAssertNil(state.cursor)
+        XCTAssertTrue(state.streaming.isEmpty)
+        XCTAssertTrue(state.reasoning.isEmpty)
+        XCTAssertTrue(state.loadingThread.isEmpty)
+        XCTAssertEqual(state.loadedThread["retained-loaded"], true)
+
+        state = cache.activate(pairingID: "server", parking: state, for: "mac")
+        XCTAssertEqual(state.transcript(forThread: botThread), [serverBotMessage])
+        XCTAssertEqual(state.transcript(forThread: roomThread), [serverRoomMessage])
+        XCTAssertEqual(state.pendingQueued[botThread]?.map(\.text), ["Server follow-up"])
+        XCTAssertNil(state.cursor)
+
+        // An unpaired host's active state is discarded, as is a parked
+        // state when its pairing is removed.
+        state = cache.activate(pairingID: "mac", parking: state, for: nil)
+        XCTAssertTrue(cache.activate(pairingID: "server", parking: state, for: "mac").messages.isEmpty)
+        cache.forget(pairingID: "mac")
+        XCTAssertTrue(cache.activate(pairingID: "mac", parking: CompanionState(), for: nil).messages.isEmpty)
+    }
+
     func testPendingApprovalsOnlyCountTheActiveBranch() throws {
         var state = try hydrated()
         let bot = try XCTUnwrap(state.bots.first)

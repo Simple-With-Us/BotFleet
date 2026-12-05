@@ -140,15 +140,33 @@ final class Session: ObservableObject {
     @Published private var dialedHostName: String?
     private var client: CompanionClient? {
         didSet {
-            let hostChanged = oldValue?.connection.id != client?.connection.id
+            let previousPairing = oldValue?.connection.id
+            let nextPairing = client?.connection.id
+            let hostChanged = previousPairing != nextPairing
             if hostChanged || oldValue?.connection.baseURL != client?.connection.baseURL {
                 notificationRouteGeneration &+= 1
                 clearNotificationFocus()
+                if !hostChanged {
+                    // Another address of this pairing resumes its own reply and cursor.
+                    flushDeltas()
+                    if !state.loadingThread.isEmpty { state.loadingThread.removeAll() }
+                }
             }
             if hostChanged {
                 notificationHostGeneration &+= 1
                 notificationRetry = nil
                 if notificationChat != nil { notificationChat = nil }
+                if let previousPairing, let nextPairing {
+                    discardDeltas()
+                    let stillPaired = connection?.id == previousPairing || connection?.bridgeConnection?.id == previousPairing
+                    state = hostStateCache.activate(
+                        pairingID: nextPairing, parking: state,
+                        for: stillPaired && status != .unauthorized ? previousPairing : nil
+                    )
+                    focusedMessageId = nil
+                    status = .connecting
+                    NotificationCoordinator.shared.setBadge(state.unreadCount)
+                }
             }
             let name = client?.connection.name
             if dialedHostName != name {
@@ -224,6 +242,7 @@ final class Session: ObservableObject {
     /// Bumped on pair / restore / sign-out so an in-flight instances warm
     /// cannot write the previous computer's provider map onto a new pairing.
     private var pairingGeneration = 0
+    private var hostStateCache = CompanionHostStateCache()
     private var reconnectBackoff = ReconnectBackoff()
     /// Open computer panels per bot.  A view can be pushed twice in a
     /// navigation stack; its last close releases that bot's subscription.
@@ -242,10 +261,10 @@ final class Session: ObservableObject {
     /// for the same attachment path.
     private var avatarFetches: [String: (id: UUID, task: Task<Data?, Never>)] = [:]
     private var avatarCacheGeneration = 0
-    /// Viewed-thread first pages in flight, by threadId. The store's
+    /// Viewed-thread first pages in flight, by route and thread. The store's
     /// `loadingThread` flag cannot guard this on its own: these calls run
     /// before the render that would publish the flag.
-    private var threadViewFetches: Set<String> = []
+    private var threadViewFetches: Set<TranscriptTarget> = []
     /// Per-mutation success flags for one settings flush.  `status` may be a
     /// recovery GET applied for display even when a PATCH failed; callers must
     /// require their own OK flag before treating the mutation as saved.
@@ -336,7 +355,7 @@ final class Session: ObservableObject {
     /// paired client can be rebuilt after unlock.
     private var pendingNotification: NotificationTarget?
     private var notificationHostGeneration = 0
-    private var notificationRouteGeneration = 0
+    @Published private var notificationRouteGeneration = 0
     private var notificationOpenGeneration = 0
     private var notificationFocusedMessageID: String?
     private var notificationRetry: (target: NotificationTarget, context: NotificationOpenContext)?
@@ -347,6 +366,22 @@ final class Session: ObservableObject {
         let route: Int
         let request: Int
     }
+
+    fileprivate struct TranscriptRoute: Hashable {
+        let pairing: Int
+        let transport: Int
+    }
+
+    private var transcriptRoute: TranscriptRoute? {
+        guard client != nil else { return nil }
+        return TranscriptRoute(pairing: pairingGeneration, transport: notificationRouteGeneration)
+    }
+
+    private func isCurrentTranscriptRoute(_ route: TranscriptRoute) -> Bool {
+        !Task.isCancelled && transcriptRoute == route
+    }
+
+    var transcriptPairingID: String? { client?.connection.id }
 
     private var notificationOpenContext: NotificationOpenContext {
         NotificationOpenContext(
@@ -779,6 +814,7 @@ final class Session: ObservableObject {
             token: paired.token
         )
         pairingGeneration += 1
+        hostStateCache = CompanionHostStateCache()
         cancelPendingSettingsMutations()
         self.state = CompanionState()
         instanceDriverKinds = [:]
@@ -884,6 +920,7 @@ final class Session: ObservableObject {
         cachedInstances = []
         instanceRoster.reset()
         pairingGeneration += 1
+        hostStateCache = CompanionHostStateCache()
         cancelPendingSettingsMutations()
         resetAvatarCache()
         NotificationCoordinator.shared.setBadge(0)
@@ -1107,26 +1144,22 @@ final class Session: ObservableObject {
     }
 
     private func run() async {
-        while !Task.isCancelled {
-            guard let client else { return }
-            let notificationRoute = notificationRouteGeneration
+        streamAttempts: while !Task.isCancelled {
+            guard let client, let route = transcriptRoute else { return }
             status = .connecting
             log.info("opening stream, cursor=\(self.state.cursor ?? "none", privacy: .public)")
             var isGatewayFailure = false
             var offlineMessage: String?
             do {
-                // The query is fixed when the connection opens, so changing
-                // it means a new connection — `restartStream()` cancels this
-                // task and starts another. Cancellation is the only exit;
-                // breaking out here instead would fall through to the "the
-                // harness went away" path and flash a lost-connection banner
-                // on what is actually a deliberate reconnect.
+                // This connection has a fixed route and query. A deliberate
+                // reconnect leaves the old attempt before it can fold a
+                // frame or report a lost connection for the new route.
                 for try await frame in try client.events(
                     since: state.cursor,
                     screens: !screenWatchers.isEmpty,
                     screenBotIds: Array(screenWatchers.keys).sorted()
                 ) {
-                    if Task.isCancelled { return }
+                    guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                     reconnectBackoff.reset()
 
                     // BF-2608: hold streamed deltas for one publish window.
@@ -1170,7 +1203,9 @@ final class Session: ObservableObject {
                             // mark, so the next fetch is not judged against it.
                             instanceRoster.forgetOrder()
                             coldHydration: while true {
-                                switch try await hydrateSnapshot(using: client) {
+                                let outcome = try await hydrateSnapshot(using: client)
+                                guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
+                                switch outcome {
                                 case .applied:
                                     state.resetCursor(cursor)
                                     break coldHydration
@@ -1185,7 +1220,7 @@ final class Session: ObservableObject {
                             }
                         }
                         status = .live
-                        retryNotificationOnReadyRoute(notificationRoute)
+                        retryNotificationOnReadyRoute(route.transport)
                         Task { await self.registerDevicePushTokenIfNeeded() }
                         // Remember what actually carried the stream for
                         // display and legacy ordering. Typed routes retain
@@ -1235,12 +1270,13 @@ final class Session: ObservableObject {
                 // Publish anything still held: the state survives the
                 // reconnect, and dropping the tail would truncate the reply
                 // the reader is watching (BF-2608).
+                guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                 flushDeltas()
                 // the stream ended without an error — the harness went away
                 log.notice("stream ended without an error")
                 offlineMessage = "Lost the connection."
             } catch let error as APIError where error.isUnauthorized {
-                guard !Task.isCancelled else { return }
+                guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                 // A refusal on a server route is the server's pairing gone,
                 // and says nothing about the Mac's: that pairing is dropped
                 // and the walk goes on. From the Mac it is the whole pairing.
@@ -1261,6 +1297,7 @@ final class Session: ObservableObject {
                     log.info("stream closed by us")
                     return
                 }
+                guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                 log.error("stream failed: \(error.localizedDescription, privacy: .public)")
                 isGatewayFailure = ConnectionAdvice.isGatewayOutage(error)
                 offlineMessage = failureMessage(for: error)
@@ -1285,20 +1322,25 @@ final class Session: ObservableObject {
     /// Fetch and apply one fleet snapshot without crossing either mutable
     /// boundary: a live reducer update or a pairing/client replacement.
     private func hydrateSnapshot(using requestClient: CompanionClient? = nil) async throws -> SnapshotHydrationOutcome {
-        guard let requestClient = requestClient ?? client else { return .pairingChanged }
-        let generation = pairingGeneration
-        let route = notificationRouteGeneration
+        guard let requestClient = requestClient ?? client, let route = transcriptRoute,
+              client?.connection.id == requestClient.connection.id,
+              client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
         let hydrationToken = state.hydrationToken
         let previousBots = state.bots
         let previousRooms = state.rooms
         let previousMessages = state.messages
         let previousHasMore = state.hasMore
         let previousPending = state.pendingQueued
-        let fleet = try await requestClient.fleet(messages: 1)
+        let fleet: Fleet
+        do {
+            fleet = try await requestClient.fleet(messages: 1)
+        } catch {
+            try Task.checkCancellation()
+            guard isCurrentTranscriptRoute(route) else { return .pairingChanged }
+            throw error
+        }
         try Task.checkCancellation()
-        guard pairingGeneration == generation, notificationRouteGeneration == route,
-              client?.connection.id == requestClient.connection.id,
-              client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
+        guard isCurrentTranscriptRoute(route) else { return .pairingChanged }
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
         NotificationCoordinator.shared.setBadge(state.unreadCount)
@@ -1350,6 +1392,7 @@ final class Session: ObservableObject {
     private func dropServerPairing() {
         guard var mac = connection, let server = mac.bridgeConnection else { return }
         Keychain.remove(server.id)
+        hostStateCache.forget(pairingID: server.id)
         forgetPushTokenReceipt(for: server.id)
         bridgeToken = nil
         mac.bridgeConnection = nil
@@ -1363,6 +1406,7 @@ final class Session: ObservableObject {
         guard var mac = connection else { return }
         try Keychain.save(token, for: server.id)
         if let previousID = mac.bridgeConnection?.id, previousID != server.id {
+            hostStateCache.forget(pairingID: previousID)
             forgetPushTokenReceipt(for: previousID)
         }
         bridgeToken = token
@@ -1693,9 +1737,13 @@ final class Session: ObservableObject {
         intoConversation viewedThreadId: String? = nil,
         attachments: [PendingChatAttachment] = [],
         recording: (data: Data, transcript: String)? = nil,
-        busyDelivery: String? = nil
+        busyDelivery: String? = nil,
+        from expectedTarget: TranscriptTarget? = nil
     ) async -> MessageSendOutcome {
-        guard let client else { return MessageSendOutcome(ok: false, clientNonce: "") }
+        guard let client, let sendRoute = transcriptRoute, isCurrentTranscriptRoute(sendRoute),
+              expectedTarget.map(isCurrentTranscript) ?? true else {
+            return MessageSendOutcome(ok: false, clientNonce: "")
+        }
         var clientNonce = ""
         do {
             var prompt = text
@@ -1703,6 +1751,7 @@ final class Session: ObservableObject {
                 var uploaded: [ChatPromptAttachment] = []
                 uploaded.reserveCapacity(attachments.count)
                 for item in attachments {
+                    guard isCurrentTranscriptRoute(sendRoute) else { return MessageSendOutcome(ok: false, clientNonce: "") }
                     let saved = try await client.uploadChatAttachment(
                         data: item.data,
                         mime: item.mime,
@@ -1715,11 +1764,13 @@ final class Session: ObservableObject {
             guard !prompt.isEmpty else { return MessageSendOutcome(ok: false, clientNonce: "") }
             let savedRecording: IncomingRecording?
             if let recording {
+                guard isCurrentTranscriptRoute(sendRoute) else { return MessageSendOutcome(ok: false, clientNonce: "") }
                 let path = try await client.uploadRecording(recording.data)
                 savedRecording = IncomingRecording(path: path, transcript: recording.transcript)
             } else {
                 savedRecording = nil
             }
+            guard isCurrentTranscriptRoute(sendRoute) else { return MessageSendOutcome(ok: false, clientNonce: "") }
             var threadId: String
             switch chat {
             case let .bot(bot): threadId = bot.threadId
@@ -1741,22 +1792,27 @@ final class Session: ObservableObject {
                         threadId: viewed,
                         localId: localId,
                         rawText: text,
-                        attachments: attachments
+                        attachments: attachments,
+                        from: sendRoute
                     )
                 case .switchThenSend:
                     // The bot is idle, so the conversation on screen can
                     // become its active one;  the harness refuses a switch
                     // while it works, which is why the busy case queues.
                     do {
-                        state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: viewed)))
+                        let switched = try await client.switchTask(botId: bot.id, threadId: viewed)
+                        guard isCurrentTranscriptRoute(sendRoute) else {
+                            return MessageSendOutcome(ok: false, clientNonce: localId)
+                        }
+                        state.apply(.bot(switched))
                         // The send below goes to the conversation the bot
                         // has just made active, not the one it left.
                         threadId = viewed
                     } catch let apiError as APIError where apiError.isConflict {
-                        await refreshAfterTaskConflict()
+                        if isCurrentTranscriptRoute(sendRoute) { await refreshAfterTaskConflict() }
                         return MessageSendOutcome(ok: false, clientNonce: localId)
                     } catch {
-                        recordActionError(error)
+                        if isCurrentTranscriptRoute(sendRoute) { recordActionError(error) }
                         return MessageSendOutcome(ok: false, clientNonce: localId)
                     }
                 case .readOnly:
@@ -1785,6 +1841,9 @@ final class Session: ObservableObject {
                         recording: savedRecording,
                         busyDelivery: busyDelivery
                     )
+                    guard transcriptRoute == sendRoute else {
+                        return MessageSendOutcome(ok: true, clientNonce: localId)
+                    }
                     if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
                         let dest = result.threadId ?? bot.threadId
                         if dest != threadId {
@@ -1811,6 +1870,7 @@ final class Session: ObservableObject {
                 }
                 return MessageSendOutcome(ok: true, clientNonce: localId)
             } catch {
+                guard transcriptRoute == sendRoute else { return MessageSendOutcome(ok: false, clientNonce: localId) }
                 state.cancelPendingQueued(threadId: threadId, queueId: localId)
                 if let apiError = error as? APIError, apiError.isConflict {
                     await refreshAfterTaskConflict()
@@ -1818,10 +1878,10 @@ final class Session: ObservableObject {
                 throw error
             }
         } catch let error as APIError where error.isUnauthorized {
-            status = .unauthorized
+            if isCurrentTranscriptRoute(sendRoute) { status = .unauthorized }
             return MessageSendOutcome(ok: false, clientNonce: clientNonce)
         } catch {
-            recordActionError(error)
+            if isCurrentTranscriptRoute(sendRoute) { recordActionError(error) }
             return MessageSendOutcome(ok: false, clientNonce: clientNonce)
         }
     }
@@ -1838,9 +1898,10 @@ final class Session: ObservableObject {
         threadId: String,
         localId: String,
         rawText: String,
-        attachments: [PendingChatAttachment]
+        attachments: [PendingChatAttachment],
+        from route: TranscriptRoute
     ) async -> MessageSendOutcome {
-        guard let client else { return MessageSendOutcome(ok: false, clientNonce: localId) }
+        guard let client, isCurrentTranscriptRoute(route) else { return MessageSendOutcome(ok: false, clientNonce: localId) }
         state.rememberPendingSend(
             threadId: threadId,
             id: localId,
@@ -1856,6 +1917,7 @@ final class Session: ObservableObject {
                 otherThread: threadId,
                 idempotencyKey: localId
             )
+            guard transcriptRoute == route else { return MessageSendOutcome(ok: true, clientNonce: localId) }
             if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
                 let dest = result.threadId ?? threadId
                 if dest != threadId {
@@ -1873,11 +1935,13 @@ final class Session: ObservableObject {
             }
             return MessageSendOutcome(ok: true, clientNonce: localId)
         } catch let error as APIError where error.isUnauthorized {
-            status = .unauthorized
+            if isCurrentTranscriptRoute(route) { status = .unauthorized }
             return MessageSendOutcome(ok: false, clientNonce: localId)
         } catch {
-            state.cancelPendingQueued(threadId: threadId, queueId: localId)
-            recordActionError(error)
+            if transcriptRoute == route {
+                state.cancelPendingQueued(threadId: threadId, queueId: localId)
+                recordActionError(error)
+            }
             return MessageSendOutcome(ok: false, clientNonce: localId)
         }
     }
@@ -2594,23 +2658,52 @@ final class Session: ObservableObject {
         }
     }
 
-    func markRead(_ chat: Chat) async {
-        await perform(quietly: true) {
-            switch chat {
-            case let .bot(bot): try await $0.markRead(botId: bot.id)
-            case let .room(room): try await $0.markRead(roomId: room.id)
+    func markRead(in target: TranscriptTarget) async {
+        guard isCurrentTranscript(target) else { return }
+        await perform(quietly: true, from: target.route) {
+            switch target.owner {
+            case .bot(let id): try await $0.markRead(botId: id)
+            case .room(let id): try await $0.markRead(roomId: id)
             }
         }
     }
 
-    func loadOlder(threadId: String) async {
-        guard let client, let oldest = state.transcript(forThread: threadId).first else { return }
-        do {
-            let page = try await client.messages(threadId: threadId, before: oldest.id, limit: 50)
-            state.prepend(page, toThread: threadId)
-        } catch {
-            recordActionError(error)
+    struct TranscriptTarget: Hashable {
+        fileprivate enum Owner: Hashable {
+            case bot(String)
+            case room(String)
         }
+
+        fileprivate let route: TranscriptRoute
+        fileprivate let owner: Owner
+        let threadID: String
+    }
+
+    func transcriptTarget(for chat: Chat, threadID: String) -> TranscriptTarget? {
+        guard let route = transcriptRoute else { return nil }
+        let owner: TranscriptTarget.Owner
+        switch chat {
+        case .bot(let bot): owner = .bot(bot.id)
+        case .room(let room): owner = .room(room.id)
+        }
+        let target = TranscriptTarget(route: route, owner: owner, threadID: threadID)
+        return isCurrentTranscript(target) ? target : nil
+    }
+
+    func isCurrentTranscript(_ target: TranscriptTarget) -> Bool {
+        guard isCurrentTranscriptRoute(target.route) else { return false }
+        switch target.owner {
+        case .bot(let id):
+            guard let bot = state.bot(id) else { return false }
+            return bot.threadId == target.threadID || bot.tasks?.contains { $0.threadId == target.threadID } == true
+        case .room(let id):
+            return state.rooms.contains { $0.id == id && $0.threadId == target.threadID }
+        }
+    }
+
+    func loadOlder(in target: TranscriptTarget) async -> Bool {
+        guard isCurrentTranscript(target), let oldest = state.transcript(forThread: target.threadID).first else { return false }
+        return await loadTranscriptPage(in: target, before: oldest.id)
     }
 
     /// Fetch the newest page of messages for a thread that was hydrated
@@ -2632,15 +2725,24 @@ final class Session: ObservableObject {
     /// on open is the repair for both, and `merge` deduplicates by message
     /// id, so a thread that was already complete pays one redundant fetch
     /// and changes nothing.
-    func loadInitialMessages(threadId: String) async {
-        guard let client else { return }
+    func loadInitialMessages(in target: TranscriptTarget) async {
+        _ = await loadTranscriptPage(in: target, before: nil)
+    }
+
+    private func loadTranscriptPage(in target: TranscriptTarget, before cursor: String?) async -> Bool {
+        guard let client, isCurrentTranscript(target) else { return false }
         do {
-            // No `before:` — returns the newest 50, which includes the stub
-            // message already in state.  merge() deduplicates by message id.
-            let page = try await client.messages(threadId: threadId)
-            state.merge(page, intoThread: threadId)
+            let page = try await client.messages(threadId: target.threadID, before: cursor)
+            guard isCurrentTranscript(target) else { return false }
+            if cursor == nil {
+                state.mergeLatestPage(page, intoThread: target.threadID)
+            } else {
+                state.prepend(page, toThread: target.threadID)
+            }
+            return true
         } catch {
-            recordActionError(error)
+            if isCurrentTranscript(target) { recordActionError(error) }
+            return false
         }
     }
 
@@ -2656,11 +2758,14 @@ final class Session: ObservableObject {
     /// bulk hydrate: the launch fetch stays at one message per thread, and
     /// this runs when the chat list goes live, off the launch path.
     func backfillStubThreads() async {
-        let threadIds = state.bots.map(\.threadId) + state.rooms.map(\.threadId)
-        for threadId in threadIds {
-            guard (state.messages[threadId]?.count ?? 0) < 50,
-                  state.hasMore[threadId] ?? true else { continue }
-            await loadInitialMessages(threadId: threadId)
+        guard let route = transcriptRoute else { return }
+        let targets = state.bots.map { TranscriptTarget(route: route, owner: .bot($0.id), threadID: $0.threadId) }
+            + state.rooms.map { TranscriptTarget(route: route, owner: .room($0.id), threadID: $0.threadId) }
+        for target in targets {
+            guard isCurrentTranscriptRoute(route) else { return }
+            guard (state.messages[target.threadID]?.count ?? 0) < 50,
+                  state.hasMore[target.threadID] ?? true else { continue }
+            await loadInitialMessages(in: target)
         }
     }
 
@@ -2739,23 +2844,31 @@ final class Session: ObservableObject {
         // Only a retained, non-active thread needs its own page; the active
         // thread already lives on the bot. Reading never consults busy —
         // that guard stays on switching alone.
-        guard state.viewThread(botId: bot.id, threadId: task.threadId) else { return }
-        guard let client else {
-            state.threadTranscriptFailed(threadId: task.threadId)
-            return
+        if let target = transcriptTarget(for: .bot(bot), threadID: task.threadId) {
+            await loadViewedThread(in: target, botID: bot.id)
         }
-        guard threadViewFetches.insert(task.threadId).inserted else { return }
-        defer { threadViewFetches.remove(task.threadId) }
+    }
+
+    private func loadViewedThread(in target: TranscriptTarget, botID: String) async {
+        guard let client, isCurrentTranscript(target),
+              state.viewThread(botId: botID, threadId: target.threadID),
+              threadViewFetches.insert(target).inserted else { return }
+        defer {
+            threadViewFetches.remove(target)
+            if transcriptRoute == target.route, state.loadingThread[target.threadID] == true {
+                state.threadTranscriptFailed(threadId: target.threadID)
+            }
+        }
         do {
-            let page = try await client.messages(threadId: task.threadId)
+            let page = try await client.messages(threadId: target.threadID)
+            guard isCurrentTranscript(target) else { return }
             state.threadTranscriptLoaded(
-                threadId: task.threadId,
+                threadId: target.threadID,
                 messages: page.messages,
                 hasMore: page.hasMore
             )
         } catch {
-            state.threadTranscriptFailed(threadId: task.threadId)
-            recordActionError(error)
+            if isCurrentTranscript(target) { recordActionError(error) }
         }
     }
 
@@ -2768,12 +2881,10 @@ final class Session: ObservableObject {
     /// one — the store answers whether a fetch is still needed, so only a
     /// fetched page suppresses it; frames that landed first are buffered
     /// and merge after the page instead.
-    func ensureViewedThreadLoaded() async {
-        guard let botId = state.viewedBotId, let threadId = state.viewedThreadId,
-              let bot = state.bot(botId),
-              let task = bot.tasks?.first(where: { $0.threadId == threadId })
-        else { return }
-        await viewThread(task, for: bot)
+    func ensureViewedThreadLoaded(in target: TranscriptTarget) async {
+        guard case .bot(let id) = target.owner,
+              state.viewingThreadId(forBotId: id) == target.threadID else { return }
+        await loadViewedThread(in: target, botID: id)
     }
 
     func renameTask(_ task: BotTask, for bot: Bot, title: String) async {
@@ -4821,15 +4932,20 @@ final class Session: ObservableObject {
     /// reading `actionError` to find out would mean clearing a message the
     /// user may be looking at.
     @discardableResult
-    private func perform(quietly: Bool = false, _ body: (CompanionClient) async throws -> Void) async -> Bool {
-        guard let client else { return false }
+    private func perform(
+        quietly: Bool = false, from route: TranscriptRoute? = nil,
+        _ body: (CompanionClient) async throws -> Void
+    ) async -> Bool {
+        guard let client, route.map(isCurrentTranscriptRoute) ?? true else { return false }
         do {
             try await body(client)
             return true
         } catch let error as APIError where error.isUnauthorized {
+            guard route.map(isCurrentTranscriptRoute) ?? true else { return false }
             status = .unauthorized
             return false
         } catch {
+            guard route.map(isCurrentTranscriptRoute) ?? true else { return false }
             if !quietly { recordActionError(error) }
             return false
         }
