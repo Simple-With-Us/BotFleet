@@ -10,6 +10,8 @@ import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { generateAppcast } from "./native-appcast.mjs";
 
+import { assertFreshNativeBuild, nativeBuildPlan } from "./native-mac-build-plan.mjs";
+
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const workflow = readFileSync(join(ROOT, ".github/workflows/native-mac-release.yml"), "utf8");
 const localScript = readFileSync(join(ROOT, "scripts/mac-package.sh"), "utf8");
@@ -26,7 +28,9 @@ const releaseJobSchema = z.object({
   needs: z.array(z.string()),
   steps: z.array(releaseStepSchema),
 });
+const concurrencySchema = z.object({ group: z.string(), "cancel-in-progress": z.boolean(), queue: z.literal("max") });
 const releaseWorkflowSchema = z.object({
+  concurrency: concurrencySchema,
   on: z.object({
     workflow_dispatch: z.object({
       inputs: z.object({ "promote-tag": z.object({ type: z.string() }) }),
@@ -37,7 +41,7 @@ const releaseWorkflowSchema = z.object({
     prepare: z.object({ if: z.string(), steps: z.array(releaseStepSchema) }),
     publish: releaseJobSchema,
     promote: releaseJobSchema.extend({
-      concurrency: z.object({ "cancel-in-progress": z.boolean() }),
+      concurrency: concurrencySchema,
       permissions: z.object({ contents: z.string() }),
     }),
   }),
@@ -201,8 +205,19 @@ test("only the guarded promotion job advances Latest", () => {
   assert.match(promote.if, /github\.ref == 'refs\/heads\/main' && github\.ref_protected == true && needs\.publish\.result == 'success' && needs\.prepare\.outputs\.sha == github\.sha/);
   const step = promote.steps.find((entry) => entry.run);
   assert.equal(step.env.PREPARED_SHA, "${{ needs.prepare.outputs.sha }}");
+  assert.equal(step.env.INPUT_VERSION, "${{ inputs.version }}");
+  assert.equal(step.env.INPUT_BUILD, "${{ inputs.build }}");
   assert.equal(step.env.INFISICAL_NATIVE_RELEASE_READ_TOKEN, "${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}");
-  assert.equal(promote.concurrency["cancel-in-progress"], false);
+  assert.deepEqual(validatedWorkflow.concurrency, {
+    group: "native-mac-release-${{ inputs.draft && 'published' || github.run_id }}",
+    "cancel-in-progress": false,
+    queue: "max",
+  });
+  assert.deepEqual(promote.concurrency, {
+    group: "native-mac-stable-latest",
+    "cancel-in-progress": false,
+    queue: "max",
+  });
   assert.equal(promote.permissions.contents, "write");
 });
 
@@ -211,7 +226,8 @@ const priorTag = "v0.1.0-202612022143-native";
 
 function runPromotion({ tag = stableTag, latest = priorTag, ref = "refs/heads/main", draft = false,
   prerelease = false, missing = false, corrupt = false, foreignEnclosure = false,
-  stuckLatest = false, inputRef = "", automatic = false, corruptMetadata = false, legacyAsset = false,
+  stuckLatest = false, inputRef = "", inputVersion = "", inputBuild = "",
+  automatic = false, corruptMetadata = false, legacyAsset = false,
   suffix = validatedWorkflow.env.NATIVE_TAG_SUFFIX, candidate = stableTag,
   otherNativeTags = [priorTag],
   preparedSHA = automatic ? "a".repeat(40) : "" } = {}) {
@@ -277,7 +293,8 @@ fi
     const result = spawnSync("bash", ["-eo", "pipefail", "-c", step.run], {
       cwd: ROOT, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`,
         FIXTURE: fixture, FIXTURE_KEY: key, REAL_NODE: process.execPath, LATEST_FIXTURE: latest,
-        STUCK_LATEST: String(stuckLatest), GITHUB_REF: ref, INPUT_REF: inputRef, INPUT_DRAFT: "false",
+        STUCK_LATEST: String(stuckLatest), GITHUB_REF: ref, INPUT_REF: inputRef,
+        INPUT_VERSION: inputVersion, INPUT_BUILD: inputBuild, INPUT_DRAFT: "false",
         INPUT_UNSIGNED: "false", INPUT_HOST: "false", CANDIDATE: candidate, NATIVE_TAG_SUFFIX: suffix,
         GITHUB_SHA: "a".repeat(40), PREPARED_SHA: preparedSHA,
         PROMOTE_TAG: automatic ? "" : tag, PUBLISHED_TAG: automatic ? tag : "", RELEASES_REPO: "Simple-With-Us/BotFleet" },
@@ -323,6 +340,8 @@ test("stable promotion refuses bad inputs, release state, artifacts and backward
   for (const [fixture, error] of [
     [{ ref: "refs/heads/feature" }, /from main/],
     [{ inputRef: "feature" }, /on its own/],
+    [{ inputVersion: "0.1.0" }, /on its own/],
+    [{ inputBuild: "202612031201" }, /on its own/],
     [{ automatic: true, inputRef: "feature", preparedSHA: "b".repeat(40) }, /verified source to match/],
     [{ tag: "v1.0.2040" }, /stable .*native tag/],
     [{ draft: true }, /published stable release/],
@@ -347,48 +366,153 @@ test("stable promotion refuses bad inputs, release state, artifacts and backward
   assert.match(stuck.output, /did not resolve to the promoted tag/);
 });
 
-test("the draft is created only when the release lookup says it does not exist (BF-2635)", () => {
-  const draft = parseYaml(workflow).jobs.draft;
-  const create = draft.steps.find((step) => step.name === "Create or update the draft with the native asset set");
-  const run = create.run;
-  // The releases-by-tag API answers 404 for a draft, so the lookup reads the
-  // release with gh release view, which finds the draft this workflow made.
-  assert.match(run, /gh release view "\$tag" --repo "\$RELEASES_REPO" --json isDraft/);
-  assert.doesNotMatch(run, /releases\/tags/);
-  // Every failure is captured, and only a "release not found" answer falls
-  // through to the create;  a network, auth or rate-limit error stops the
-  // step with its own message instead of creating a second draft.
-  assert.match(run, /view_err=\$\(mktemp\)/);
-  assert.match(run, /2>"\$view_err"/);
-  assert.match(run, /elif grep -qi 'release not found' "\$view_err"; then/);
-  assert.match(run, /echo "::error::could not look up \$tag: \$\(cat "\$view_err"\)"/);
-  // A published release is still refused before any asset is replaced.
-  assert.match(run, /if \[ "\$is_draft" != true \]; then/);
-  assert.match(run, /refusing to replace its assets/);
+test("a publish-only retry verifies the same released bytes and never uploads or retimestamps", () => {
+  const publish = parseYaml(workflow).jobs.publish.steps.find((step) => step.id === "publish");
+  const root = mkdtempSync(join(tmpdir(), "botfleet-native-publish-"));
+  try {
+    const sha = "a".repeat(40), tag = "v0.1.0-202612051200-native";
+    const names = ["BotFleetMac-0.1.0.zip", "BotFleetMac-0.1.0.dmg", "appcast.xml"];
+    const expected = Object.fromEntries(names.map((name) => [name, `sha256:${"b".repeat(64)}`]));
+    const fixture = join(root, "release.json"), output = join(root, "output");
+    writeFileSync(join(root, "gh"), `#!/bin/bash
+case "$1 $2" in
+  "api repos/test/repo/releases/42") cat "$FIXTURE" ;;
+  "api repos/test/repo/git/ref/tags/$TAG") echo "$SHA" ;;
+  *) echo "Unexpected release action" >&2; exit 90 ;;
+esac
+`, { mode: 0o755 });
+    for (const sameBytes of [true, false]) {
+      const assets = names.map((name) => ({ name, state: "uploaded", digest: sameBytes ? expected[name] : "wrong" }));
+      writeFileSync(fixture, JSON.stringify({ tag_name: tag, target_commitish: sha, prerelease: false,
+        draft: false, html_url: "https://example.invalid/release", assets }));
+      writeFileSync(output, "");
+      const result = spawnSync("bash", ["-eo", "pipefail", "-c", publish.run], { encoding: "utf8", env: {
+        ...process.env, PATH: `${root}:${process.env.PATH}`, RELEASES_REPO: "test/repo", RELEASE_ID: "42",
+        GITHUB_OUTPUT: output, FIXTURE: fixture, SHA: sha, TAG: tag, NATIVE_TAG_SUFFIX: "-native",
+        VERSION: "0.1.0", BUILD: "202612051200", GUI_ASSETS: JSON.stringify(expected), HOST_ASSETS: "", WITH_HOST: "false",
+      }});
+      assert.equal(result.status, sameBytes ? 0 : 1, result.stdout + result.stderr);
+      assert.equal(readFileSync(output, "utf8"), sameBytes ? `tag=${tag}\n` : "");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
-test("the version is planned once from a full-history checkout", () => {
-  assert.match(workflow, /fetch-depth: 0/);
-  assert.match(workflow, /mac-release-version\.mjs/);
-  // The overwrite guard reads the producing job's own output.  Reading
-  // needs.prepare.outputs.version inside prepare was the release.yml bug
-  // fixed in PR #1315: needs is empty there, so the guard never fired.
-  assert.match(workflow, /steps\.pin\.outputs\.version/);
-  const prepare = workflow.slice(workflow.indexOf("prepare:"), workflow.indexOf("mac-native:"));
-  assert.doesNotMatch(prepare, /needs\.prepare\.outputs/);
+test("native draft attachment fails closed on inventory, source, and same-name asset conflicts", () => {
+  const run = parseYaml(workflow).jobs.draft.steps.find((step) => step.id === "attach").run;
+  assert.match(run, /gh api --paginate --slurp/);
+  assert.match(run, /native-mac-build-plan\.mjs fresh/);
+  assert.match(run, /\.tag_name == \$tag and \.draft == true/);
+  assert.match(run, /\.target_commitish == \$sha/);
+  assert.match(run, /draft does not name the pinned source commit/);
+  assert.match(run, /draft has no valid release ID/);
+  assert.match(run, /refusing to replace/);
+  assert.doesNotMatch(run, /--clobber/);
 });
 
-test("the native release carries the shared build beside the marketing version", () => {
-  // One shared build per commit, planned once: the marketing version is
-  // fixed and the build is the commit's Central merge stamp, so the appcast
-  // and the verifier are told the build instead of deriving it from a
-  // version string (BF-2588).
-  assert.match(workflow, /BUILD: \$\{\{ needs\.prepare\.outputs\.build \}\}/);
-  assert.match(workflow, /CURRENT_PROJECT_VERSION="\$build"/);
-  assert.match(workflow, /--build "\$BUILD"/);
-  // The release tag carries the build, so two releases of the same
-  // marketing version cannot collide on one tag.
-  assert.match(workflow, /tag="v\$\{VERSION\}-\$\{BUILD\}/);
+test("draft attachment reports why a release cannot be reused before uploading", () => {
+  const attach = parseYaml(workflow).jobs.draft.steps.find((step) => step.id === "attach");
+  const checks = attach.run.slice(attach.run.indexOf('if ! jq -e --arg tag'), attach.run.indexOf("expected='{}'"));
+  const tag = "v0.1.0-202612051200-native", sha = "a".repeat(40);
+  const entry = { id: 42, tag_name: tag, target_commitish: sha, draft: true };
+  for (const [record, diagnostic] of [
+    [entry, null],
+    [{ ...entry, draft: false }, /not the intended draft/],
+    [{ ...entry, tag_name: "v0.1.0-202612051201-native" }, /not the intended draft/],
+    [{ ...entry, target_commitish: "main" }, /does not name the pinned source commit/],
+    [{ ...entry, id: "42" }, /no valid release ID/],
+  ]) {
+    const result = spawnSync("bash", ["-e", "-c", checks + 'printf "%s" "$release_id"'], {
+      encoding: "utf8", env: { ...process.env, tag, SHA: sha, existing: JSON.stringify(record) },
+    });
+    if (diagnostic) {
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stdout, diagnostic);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "42");
+    }
+  }
+});
+
+test("the native archive job captures the version and build once and hands its artifact downstream", () => {
+  const jobs = parseYaml(workflow).jobs;
+  assert.deepEqual(Object.keys(jobs.prepare.outputs), ["sha"]);
+  const mac = jobs["mac-native"];
+  const id = mac.steps.findIndex((step) => step.id === "identity");
+  const inventory = mac.steps.findIndex((step) => step.name === "Read the current native release and Sparkle inventory");
+  const archive = mac.steps.findIndex((step) => step.name === "Archive BotFleetMac");
+  assert.ok(inventory >= 0 && inventory < id && id < archive);
+  assert.match(mac.steps[inventory].run, /gh api --paginate --slurp/);
+  assert.match(mac.steps[inventory].run, /curl -fsSL/);
+  assert.doesNotMatch(mac.steps[id].run, /gh api|curl/);
+  assert.match(mac.steps[id].run, /"\$RUNNER_TEMP\/stable-native-appcast\.xml" ""/);
+  assert.match(mac.steps[id].run, /plan=\$\(node \.release-workflow\/scripts\/native-mac-build-plan\.mjs plan/);
+  assert.match(mac.steps[id].run, /\$GITHUB_RUN_ATTEMPT/);
+  assert.equal(mac.steps[archive].env.BUILD, "${{ steps.identity.outputs.build }}");
+  assert.match(mac.steps[archive].run, /CURRENT_PROJECT_VERSION="\$build"/);
+  assert.equal(mac.steps.at(-1).with.name, "${{ steps.identity.outputs.artifact }}");
+  assert.equal(jobs.assemble.steps.find((step) => step.with?.path === "assets").with.name, "${{ needs.mac-native.outputs.artifact }}");
+  assert.equal(jobs.draft.steps.find((step) => step.with?.path === "assets").with.name, "${{ needs.assemble.outputs.artifact }}");
+});
+
+test("only signed public releases require an explicit full source SHA and verify the checkout", () => {
+  const prepare = parseYaml(workflow).jobs.prepare;
+  const guard = prepare.steps[0];
+  assert.equal(guard.if, "${{ inputs.draft && !inputs.unsigned-draft && inputs.ref != '' }}");
+  assert.equal(prepare.steps[1].with.ref, "${{ inputs.ref || github.sha }}");
+  const fullSHA = "a".repeat(40);
+  for (const ref of [fullSHA, "main", "refs/tags/v0.1.0", "aaaaaaa"]) {
+    const result = spawnSync("bash", ["-e", "-c", guard.run], {
+      encoding: "utf8", env: { ...process.env, SOURCE_REF: ref },
+    });
+    assert.equal(result.status, ref === fullSHA ? 0 : 1, result.stdout + result.stderr);
+    if (ref !== fullSHA) assert.match(result.stdout, /full 40-character commit SHA/);
+  }
+  const pin = prepare.steps.find((step) => step.id === "pin");
+  const mockedGit = `git() { echo ${fullSHA}; }\n`;
+  for (const [ref, signed, status] of [[fullSHA, "true", 0], ["b".repeat(40), "true", 1], ["main", "false", 0]]) {
+    const result = spawnSync("bash", ["-e", "-c", mockedGit + pin.run.replace('>> "$GITHUB_OUTPUT"', "")], {
+      encoding: "utf8", env: { ...process.env, SOURCE_REF: ref, PUBLISH_SIGNED: signed },
+    });
+    assert.equal(result.status, status, result.stdout + result.stderr);
+    assert.match(result.stdout, status === 0 ? /sha=a{40}/ : /does not match the pinned source commit/);
+  }
+});
+
+test("native archive timestamps use Chicago run time, while valid overrides are exact", () => {
+  const marketingFloor = "0.1.0";
+  const defaultPlan = (clock) => nativeBuildPlan({ clock: new Date(clock), marketingFloor });
+  assert.equal(defaultPlan("2026-12-05T06:00:00Z").build, "202612050000");
+  assert.equal(defaultPlan("2026-03-08T07:59:00Z").build, "202603080159");
+  assert.equal(defaultPlan("2026-03-08T08:00:00Z").build, "202603080300");
+  assert.equal(defaultPlan("2026-11-01T06:30:00Z").build, defaultPlan("2026-11-01T07:30:00Z").build);
+  assert.deepEqual(nativeBuildPlan({ marketingFloor, version: "0.01.2", build: "202612051200" }),
+    { version: "0.01.2", build: "202612051200" });
+  assert.throws(() => nativeBuildPlan({ marketingFloor, version: "0.0.9" }), /floor/);
+  assert.throws(() => nativeBuildPlan({ marketingFloor, build: "42" }), /12-digit/);
+});
+
+test("native inventory rejects collisions, higher draft and outlier releases, and malformed Sparkle floors", () => {
+  const version = "0.1.0", build = "202612051200";
+  const candidate = { tag_name: `v${version}-${build}-native`, draft: true };
+  const old = { tag_name: "v1.0.2304-native", draft: false };
+  const check = (pages, extra = {}) => assertFreshNativeBuild({ version, build, pages, ...extra });
+  assert.doesNotThrow(() => check([[old, { tag_name: "v1.0.999999999999", draft: false }]]));
+  for (const bad of [null, {}, [], 7, "tag", { tag_name: " ", draft: false },
+    { tag_name: { toString: "native" }, draft: false }, { tag_name: "v1.0.2304-native", draft: "false" }]) {
+    assert.throws(() => check([[candidate], [bad]]), /Malformed release inventory/);
+  }
+  assert.throws(() => check([[old], [candidate]]), /already has a draft.*original artifacts/);
+  assert.doesNotThrow(() => check([[old], [candidate]], { exemptDraftTag: candidate.tag_name }));
+  assert.throws(() => check([[{ ...candidate, draft: false }]], { exemptDraftTag: candidate.tag_name }), /at or below/);
+  assert.throws(() => check([[old], [{ tag_name: "v0.1.0-202612051201-native", draft: false }]]), /at or below/);
+  assert.throws(() => check([[old]], { appcast: "<rss/>" }), /Sparkle/);
+  assert.throws(() => check([[old]], { appcast: "<item><sparkle:version>202612051200</sparkle:version><sparkle:shortVersionString>0.1.0</sparkle:shortVersionString></item>" }), /at or below/);
+  const otherSuffix = { ...candidate, tag_name: `v${version}-${build}-test-channel` };
+  assert.throws(() => check([[otherSuffix]], { tagSuffix: "-test-channel" }), /already has a draft/);
+  assert.doesNotThrow(() => check([[otherSuffix]], { tagSuffix: "-test-channel", exemptDraftTag: otherSuffix.tag_name }));
 });
 
 test("the codesign gate runs before any notarization submission", () => {
@@ -431,20 +555,6 @@ test("the local script refuses beta toolchains and labels dev builds", () => {
   assert.match(localScript, /grep -qi beta/);
   assert.match(localScript, /NOT DISTRIBUTABLE/);
   assert.match(localScript, /spctl --assess/);
-});
-
-// A failed version plan must stop the job where it happens.  `echo
-// "$(...)"` returns echo's status, so the stamp script's failure was
-// swallowed and an empty version was published.
-test("a failed version plan stops the prepare job", () => {
-  assert.match(
-    workflow,
-    /plan="\$\(node scripts\/mac-release-version\.mjs --repo-root \. --sha "\$\(git rev-parse HEAD\)"\)" \|\| exit 1/,
-  );
-  assert.doesNotMatch(
-    workflow,
-    /echo "version=\$\(node scripts\/mac-release-version\.mjs/,
-  );
 });
 
 // The notary's own output is the only place the reason for a rejection is
@@ -540,10 +650,6 @@ test("the native assets live on their own release tag", () => {
   // not carry the bytes.  It carries the build, so two releases of the same
   // fixed marketing version cannot collide on one tag (BF-2588).
   assert.match(workflow, /tag="v\$\{VERSION\}-\$\{BUILD\}\$\{NATIVE_TAG_SUFFIX\}"/);
-  assert.match(
-    workflow,
-    /v="v\$\{\{ steps\.pin\.outputs\.version \}\}-\$\{\{ steps\.pin\.outputs\.build \}\}\$\{NATIVE_TAG_SUFFIX\}"/,
-  );
   assert.match(
     workflow,
     /node scripts\/native-appcast\.mjs native-upload "\$VERSION" "v\$\{VERSION\}-\$\{BUILD\}\$\{NATIVE_TAG_SUFFIX\}"/,
@@ -758,7 +864,7 @@ test("the release path regenerates the Mac plist, so the plist cannot be the onl
 // planned build, one Developer ID certificate.  Its separation from the GUI
 // release is proved in scripts/native-host-independent-path.node-test.mjs;
 // these hold the host job to the release's own pins.
-test("the optional native host is built from the pinned commit with the app's planned build and certificate", () => {
+test("the optional native host is built from the pinned commit with its own captured build and the app certificate", () => {
   const parsed = parseYaml(workflow);
   const host = parsed.jobs["mac-native-host"];
   const checkout = host.steps.find((step) => String(step.uses).startsWith("actions/checkout"));
@@ -768,7 +874,7 @@ test("the optional native host is built from the pinned commit with the app's pl
   assert.equal(host.env.DEVELOPER_DIR, parsed.jobs["mac-native"].env.DEVELOPER_DIR);
   assert.ok(host.steps.some((step) => step.run === "bash scripts/ios-assert-xcode.sh 27.0"));
   const packager = host.steps.find((step) => step.name === "Package, sign and notarize the native host");
-  assert.equal(packager.env.BUILD, "${{ needs.prepare.outputs.build }}");
+  assert.equal(packager.env.BUILD, "${{ steps.host_identity.outputs.build }}");
   assert.match(packager.run, /--build "\$BUILD"/);
   // The packager reads the notarization credentials itself, with the lane's
   // own read token and from the folder that token covers.  The APPLE trio is
@@ -803,18 +909,18 @@ test("the native host artifact is verified against the pins before anything is u
   // The upload is the last step of the job, and its artifact is its own.
   const upload = host.steps.at(-1);
   assert.ok(String(upload.uses).startsWith("actions/upload-artifact"));
-  assert.equal(upload.with.name, "native-mac-host-release");
+  assert.equal(upload.with.name, "${{ steps.host_identity.outputs.artifact }}");
   assert.notEqual(upload.with.name, parsed.jobs["mac-native"].steps.at(-1).with.name);
   const verify = host.steps.find((step) => step.id === "verify");
   assert.equal(verify.env.SOURCE_COMMIT, "${{ needs.prepare.outputs.sha }}");
-  assert.equal(verify.env.BUILD, "${{ needs.prepare.outputs.build }}");
+  assert.equal(verify.env.BUILD, "${{ steps.host_identity.outputs.build }}");
   assert.match(verify.run, /verify-native-host-artifact\.mjs release "\$RUNNER_TEMP\/native-host" \\\n\s+--source "\$SOURCE_COMMIT" --build "\$BUILD"\)" \|\| \{/);
   const staged = host.steps.find((step) => step.name === "Stage the native host artifact and its receipt");
   assert.equal(staged.env.ARTIFACT, "${{ steps.verify.outputs.artifact }}");
   assert.match(staged.run, /cp "\$RUNNER_TEMP\/native-host\/\$ARTIFACT" "\$RUNNER_TEMP\/native-host-upload\/"/);
 
   const attach = parsed.jobs["native-host-draft"];
-  assert.equal(attach.steps.find((step) => String(step.uses).startsWith("actions/download-artifact")).with.name, "native-mac-host-release");
+  assert.equal(attach.steps.find((step) => String(step.uses).startsWith("actions/download-artifact")).with.name, "${{ needs.mac-native-host.outputs.upload_artifact }}");
   const recheck = attach.steps.find((step) => step.name === "Verify the downloaded bytes are the ones the macOS job verified");
   assert.equal(recheck.env.ARTIFACT_SHA256, "${{ needs.mac-native-host.outputs.artifact_sha256 }}");
   assert.match(recheck.run, /release host-assets \\\n\s+--source "\$SOURCE_COMMIT" --build "\$BUILD" \\\n\s+--expect-artifact-sha256 "\$ARTIFACT_SHA256" --no-mount/);
@@ -824,12 +930,10 @@ test("the native host artifact is verified against the pins before anything is u
   assert.equal(attachStep.env.ARTIFACT, "${{ needs.mac-native-host.outputs.artifact }}");
   // The same tag the app's draft job uploads to, the same draft guard, and
   // only the verified artifact:  the receipt stays an Actions artifact.
-  assert.match(attachStep.run, /tag="v\$\{VERSION\}-\$\{BUILD\}\$\{NATIVE_TAG_SUFFIX\}"/);
-  // The draft state comes from gh release view, which resolves drafts;
-  // the releases-by-tag API 404s on them (run 46772489697).
-  assert.match(attachStep.run, /gh release view "\$tag" --repo "\$RELEASES_REPO" --json isDraft/);
-  assert.doesNotMatch(attachStep.run, /releases\/tags/);
-  assert.match(attachStep.run, /gh release upload "\$tag" "\$ARTIFACT" --repo "\$RELEASES_REPO" --clobber/);
+  assert.equal(attachStep.env.GUI_TAG, "${{ needs.draft.outputs.tag }}");
+  assert.match(attachStep.run, /gh api "repos\/\$RELEASES_REPO\/releases\/\$RELEASE_ID"/);
+  assert.match(attachStep.run, /gh release upload "\$tag" "\$ARTIFACT" --repo "\$RELEASES_REPO"/);
+  assert.doesNotMatch(attachStep.run, /--clobber/);
 });
 
 /** Run the host job's verify step in real bash against a stand-in for the verifier, so the shipped step text is what is exercised. */

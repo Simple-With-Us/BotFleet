@@ -13,7 +13,6 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 /** Step name -> consumer name in scripts/infisical-binding-preflight.mjs. */
 const STEP_CONSUMERS = {
   "native-mac-release.yml": {
-    "Load the App Store Connect credentials": "native-mac-build-plan",
     "Load the Developer ID certificate": "native-mac-developer-id-certificate",
     "Load the Sentry DSN (optional)": "native-mac-sentry",
     "Load the notarization credentials": "native-mac-notarization",

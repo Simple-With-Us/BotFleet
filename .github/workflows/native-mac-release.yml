@@ -14,7 +14,7 @@
 # Every gate below mirrors scripts/mac-package.sh, which see for the local
 # path: codesign BEFORE notarization (notarization accepts invalid
 # signatures), hashes and lengths AFTER stapling (stapling rewrites bytes),
-# and the version stamped once in `prepare` from a full-history checkout.
+# and the build timestamp captured once by the archive job.
 #
 # When this workflow gains push triggers, their paths must cover
 # ios/MacApp/**, ios/Sources/**, ios/project.yml and this file, or a
@@ -24,8 +24,16 @@ name: Native Mac Release
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: "Exact marketing version override (defaults to the configured native version)"
+        required: false
+        type: string
+      build:
+        description: "Exact 12-digit build override (defaults to this Mac archive's Chicago start time)"
+        required: false
+        type: string
       ref:
-        description: "Commit, tag or branch to release (defaults to the dispatch commit)"
+        description: "Source ref (full commit SHA required for signed publication, defaults to the dispatch commit)"
         required: false
         type: string
       draft:
@@ -48,6 +56,11 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: native-mac-release-${{ inputs.draft && 'published' || github.run_id }}
+  cancel-in-progress: false
+  queue: max
+
 permissions:
   contents: read
 
@@ -68,84 +81,36 @@ jobs:
     name: Pin the release commit
     if: ${{ !inputs.promote-tag }}
     runs-on: ubuntu-26.04
-    # The shared planner reads the App Store Connect inventory, so this job
-    # waits on a network read, not on the clock it used to need.
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
-      version: ${{ steps.pin.outputs.version }}
-      build: ${{ steps.pin.outputs.build }}
     steps:
+      - name: Require an immutable source for signed publication
+        if: ${{ inputs.draft && !inputs.unsigned-draft && inputs.ref != '' }}
+        env:
+          SOURCE_REF: ${{ inputs.ref }}
+        shell: bash
+        run: |
+          [[ "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::For a signed public release, use the full 40-character commit SHA for ref, or leave ref empty to use the dispatch commit."
+            exit 1
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.sha }}
-          # fetch-depth: 0 is REQUIRED: the merge stamp is the committer
-          # date of the commit being released, and a depth-1 clone cannot
-          # prove which commit that is.
-          fetch-depth: 0
           persist-credentials: false
-      # The shared planner consults App Store Connect, so this job loads
-      # the ASC key with the Infisical read token (BF-2588).
-      - name: Load the App Store Connect credentials
-        uses: ./.github/actions/infisical-secrets
-        with:
-          names: APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8_BASE64
-          required: APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8_BASE64
-          project-id: ${{ secrets.INFISICAL_PROJECT_ID }}
-          token: ${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}
-          # The read token is scoped to prod /botfleet-server, and the ASC trio now lives in that
-          # same folder (synced from prod root, which is the copy ios-ship reads with its own
-          # token), so the fetch names the folder.  Infisical stays the authoritative source:  no
-          # GitHub fallback for signing material, because a fallback would silently prefer a
-          # possibly-stale value over the vault for exactly the credentials that sign releases.
-          secret-path: /botfleet-server
       - id: pin
         env:
-          # The shared planner reads the credential from the store through its
-          # own bootstrap binding, never from the environment (INFISICAL.md
-          # section 12).  These two names ARE that binding:  a read-only service
-          # token that reaches Infisical, not a copy of the credential.  The
-          # token and the project id are the same pair the adjacent
-          # infisical-secrets action consumes, so the grant the action uses
-          # is the grant the planner uses.
-          INFISICAL_TOKEN: ${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}
-          INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
-          # The planner walks its own folder first and then this one, so the
-          # token's grant and the folder the adjacent action reads are the
-          # same pair.  Without it the planner's store read misses and the
-          # step fails before it can pin anything.
-          INFISICAL_SECRET_PATH: /botfleet-server
+          SOURCE_REF: ${{ inputs.ref || github.sha }}
+          PUBLISH_SIGNED: ${{ inputs.draft && !inputs.unsigned-draft }}
+        shell: bash
         run: |
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          # The shared planner answers the fixed marketing version 0.1.0
-          # and the commit's Central merge stamp as the build, which is the
-          # same number the iOS ship plans for this commit.  It exits 1
-          # when it cannot plan, and `echo "$(...)"` would return echo's
-          # status and publish an EMPTY version, which then fails much
-          # later with an unrelated error.
-          plan="$(node scripts/mac-release-version.mjs --repo-root . --sha "$(git rev-parse HEAD)")" || exit 1
-          version="$(printf '%s\n' "$plan" | sed -n 's/^version=//p')"
-          build="$(printf '%s\n' "$plan" | sed -n 's/^build=//p')"
-          if [ -z "$version" ] || [ -z "$build" ]; then
-            echo "::error::the shared planner returned no version and build"
+          sha=$(git rev-parse HEAD)
+          if [[ "$PUBLISH_SIGNED" == true && "$sha" != "$SOURCE_REF" ]]; then
+            echo "::error::The public release checkout does not match the pinned source commit."
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
-      - name: Refuse to overwrite a published release
-        if: ${{ inputs.draft }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Read this job's own pin output here, never the needs context:
-          # inside the job that produces an output, needs is still empty,
-          # which is how the release.yml guard silently never fired before
-          # PR #1315 fixed it there.
-          v="v${{ steps.pin.outputs.version }}-${{ steps.pin.outputs.build }}${NATIVE_TAG_SUFFIX}"
-          if gh release view "$v" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft 2>/dev/null | grep -q false; then
-            echo "::error::$v is already published on $RELEASES_REPO; refusing to add native assets to it"
-            exit 1
-          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   mac-native:
     name: BotFleetMac (sign, notarize, staple)
@@ -157,6 +122,10 @@ jobs:
     # way ci.yml and ios-ship.yml do.
     runs-on: xcode-27
     timeout-minutes: 90
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      build: ${{ steps.identity.outputs.build }}
+      artifact: ${{ steps.identity.outputs.artifact }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
     steps:
@@ -164,6 +133,12 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
+          persist-credentials: false
+      - name: Check out release policy from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-workflow
           persist-credentials: false
       - name: Assert the pinned Xcode
         run: bash scripts/ios-assert-xcode.sh 27.0
@@ -223,10 +198,35 @@ jobs:
         run: |
           node scripts/native-update-release-config.mjs --output "$RUNNER_TEMP/native-update.env"
           cat "$RUNNER_TEMP/native-update.env" >> "$GITHUB_ENV"
+      - name: Read the current native release and Sparkle inventory
+        if: ${{ inputs.draft && !inputs.unsigned-draft }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate --slurp "repos/$RELEASES_REPO/releases?per_page=100" > "$RUNNER_TEMP/native-release-inventory.json"
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 30 --max-filesize 5000000 \
+            "$BOTFLEET_NATIVE_UPDATE_FEED_URL" -o "$RUNNER_TEMP/stable-native-appcast.xml"
+      - name: Capture the native archive identity
+        id: identity
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version }}
+          BUILD_OVERRIDE: ${{ inputs.build }}
+          CHECK_RELEASE_FLOOR: ${{ inputs.draft && !inputs.unsigned-draft }}
+        shell: bash
+        run: |
+          plan=$(node .release-workflow/scripts/native-mac-build-plan.mjs plan "$VERSION_OVERRIDE" "$BUILD_OVERRIDE")
+          version=$(sed -n 's/^version=//p' <<< "$plan")
+          build=$(sed -n 's/^build=//p' <<< "$plan")
+          if [[ "$CHECK_RELEASE_FLOOR" == true ]]; then
+            node .release-workflow/scripts/native-mac-build-plan.mjs fresh "$version" "$build" \
+              "$RUNNER_TEMP/native-release-inventory.json" "$RUNNER_TEMP/stable-native-appcast.xml" ""
+          fi
+          printf '%s\nartifact=native-mac-release-%s-attempt-%s\n' "$plan" "$build" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Archive BotFleetMac
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          VERSION: ${{ steps.identity.outputs.version }}
+          BUILD: ${{ steps.identity.outputs.build }}
           SENTRY_DSN: ${{ env.SENTRY_DSN }}
           SOURCE_COMMIT: ${{ needs.prepare.outputs.sha }}
           BOTFLEET_NATIVE_UPDATE_FEED_URL: ${{ env.BOTFLEET_NATIVE_UPDATE_FEED_URL }}
@@ -311,8 +311,8 @@ jobs:
           echo "ok: notarized, stapled, Gatekeeper-clean"
       - name: Package the final ZIP and DMG from the stapled app
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          VERSION: ${{ steps.identity.outputs.version }}
+          BUILD: ${{ steps.identity.outputs.build }}
           APPLE_API_KEY_P8_BASE64: ${{ env.APPLE_API_KEY_P8_BASE64 }}
           APPLE_API_KEY_ID: ${{ env.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ env.APPLE_API_ISSUER_ID }}
@@ -364,8 +364,8 @@ jobs:
           secret-path: /botfleet-server
       - name: Generate and verify the appcast over the final bytes
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          VERSION: ${{ steps.identity.outputs.version }}
+          BUILD: ${{ steps.identity.outputs.build }}
           SPARKLE_EDDSA_PRIVATE_KEY_B64: ${{ env.SPARKLE_EDDSA_PRIVATE_KEY_B64 }}
           BOTFLEET_NATIVE_UPDATE_PUBLIC_KEY: ${{ env.BOTFLEET_NATIVE_UPDATE_PUBLIC_KEY }}
           UNSIGNED_DRAFT: ${{ inputs.unsigned-draft }}
@@ -448,7 +448,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-mac-release
+          name: ${{ steps.identity.outputs.artifact }}
           path: native-upload/
           if-no-files-found: error
           retention-days: 14
@@ -458,6 +458,10 @@ jobs:
     needs: [prepare, mac-native]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    outputs:
+      version: ${{ needs.mac-native.outputs.version }}
+      build: ${{ needs.mac-native.outputs.build }}
+      artifact: ${{ steps.verified.outputs.artifact }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -465,13 +469,13 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: native-mac-release
+          name: ${{ needs.mac-native.outputs.artifact }}
           path: assets
       - name: Verify the appcast against the actual bytes
         env:
           INFISICAL_NATIVE_RELEASE_READ_TOKEN: ${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          VERSION: ${{ needs.mac-native.outputs.version }}
+          BUILD: ${{ needs.mac-native.outputs.build }}
           UNSIGNED_DRAFT: ${{ inputs.unsigned-draft }}
         run: |
           if [ "$UNSIGNED_DRAFT" = true ]; then
@@ -487,9 +491,14 @@ jobs:
             done < "$RUNNER_TEMP/assembled-native-update.env"
             node scripts/verify-native-release.mjs assets "$VERSION" --build "$BUILD" --require-signature --public-key "$BOTFLEET_NATIVE_UPDATE_PUBLIC_KEY"
           fi
+      - id: verified
+        env:
+          BUILD: ${{ needs.mac-native.outputs.build }}
+          SOURCE_COMMIT: ${{ needs.prepare.outputs.sha }}
+        run: echo "artifact=botfleet-native-${BUILD}-${SOURCE_COMMIT}-attempt-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: botfleet-native-${{ needs.prepare.outputs.version }}-${{ needs.prepare.outputs.sha }}
+          name: ${{ steps.verified.outputs.artifact }}
           path: assets
           if-no-files-found: error
           retention-days: 14
@@ -502,54 +511,91 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.attach.outputs.tag }}
+      release_id: ${{ steps.attach.outputs.release_id }}
+      assets: ${{ steps.attach.outputs.assets }}
+      version: ${{ needs.assemble.outputs.version }}
+      build: ${{ needs.assemble.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
+      - name: Check out release policy from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-workflow
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: botfleet-native-${{ needs.prepare.outputs.version }}-${{ needs.prepare.outputs.sha }}
+          name: ${{ needs.assemble.outputs.artifact }}
           path: assets
-      - name: Create or update the draft with the native asset set
+      - name: Attach the verified native asset set
+        id: attach
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          INFISICAL_NATIVE_RELEASE_READ_TOKEN: ${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}
+          VERSION: ${{ needs.assemble.outputs.version }}
+          BUILD: ${{ needs.assemble.outputs.build }}
           SHA: ${{ needs.prepare.outputs.sha }}
         run: |
-          cd assets
           tag="v${VERSION}-${BUILD}${NATIVE_TAG_SUFFIX}"
-          # The REST endpoint that reads a release by tag name answers 404
-          # for a draft, so `gh release view` is the one that finds the
-          # draft this workflow made.
-          view_err=$(mktemp)
-          if existing=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft 2>"$view_err"); then
-            is_draft=$(jq -r .isDraft <<< "$existing")
-            if [ "$is_draft" != true ]; then
-              echo "::error::$tag is already published; refusing to replace its assets"
-              exit 1
-            fi
-          elif grep -qi 'release not found' "$view_err"; then
+          endpoint="repos/$RELEASES_REPO/releases"
+          inventory="$RUNNER_TEMP/native-draft-inventory.json"
+          feed="$RUNNER_TEMP/native-draft-appcast.xml"
+          config="$RUNNER_TEMP/native-draft-config.env"
+          node scripts/native-update-release-config.mjs --output "$config"
+          feed_url=$(sed -n 's/^BOTFLEET_NATIVE_UPDATE_FEED_URL=//p' "$config")
+          curl -fsSL --proto '=https' --proto-redir '=https' --max-time 30 --max-filesize 5000000 "$feed_url" -o "$feed"
+          gh api --paginate --slurp "$endpoint?per_page=100" > "$inventory"
+          node .release-workflow/scripts/native-mac-build-plan.mjs fresh "$VERSION" "$BUILD" "$inventory" "$feed" "$tag"
+
+          existing=$(jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
+            if length <= 1 then .[0] else error("duplicate native release tag") end' "$inventory")
+          if [[ "$existing" == null ]]; then
             gh release create "$tag" --repo "$RELEASES_REPO" \
               --draft --target "$SHA" --title "BotFleet $VERSION ($BUILD, native)" \
               --notes "Assembled by the native release workflow and published automatically in the same run."
-          else
-            echo "::error::could not look up $tag: $(cat "$view_err")"
+            gh api --paginate --slurp "$endpoint?per_page=100" > "$inventory"
+            existing=$(jq -ce --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
+              if length == 1 then .[0] else error("native draft identity unavailable") end' "$inventory")
+          fi
+          if ! jq -e --arg tag "$tag" '.tag_name == $tag and .draft == true' <<< "$existing" >/dev/null; then
+            echo "::error::$tag is not the intended draft; refusing to attach native assets."
             exit 1
           fi
-          rm -f "$view_err"
-          # Native names never collide with the Electron set, so --clobber
-          # here can only replace this workflow's own earlier uploads.
-          for f in BotFleetMac-*.zip BotFleetMac-*.dmg appcast.xml; do
-            gh release upload "$tag" "$f" --repo "$RELEASES_REPO" --clobber
+          if ! jq -e --arg sha "$SHA" '.target_commitish == $sha' <<< "$existing" >/dev/null; then
+            echo "::error::$tag draft does not name the pinned source commit; refusing to attach native assets."
+            exit 1
+          fi
+          if ! release_id=$(jq -er '.id | select(type == "number" and . > 0 and . == floor)' <<< "$existing"); then
+            echo "::error::$tag draft has no valid release ID; refusing to attach native assets."
+            exit 1
+          fi
+          expected='{}'
+          for name in "BotFleetMac-$VERSION.zip" "BotFleetMac-$VERSION.dmg" appcast.xml; do
+            digest="sha256:$(sha256sum "assets/$name" | cut -d ' ' -f 1)"
+            expected=$(jq -c --arg name "$name" --arg digest "$digest" '.[$name] = $digest' <<< "$expected")
+            asset=$(jq -ce --arg name "$name" '[.assets[] | select(.name == $name)] |
+              if length <= 1 then . else error("duplicate native asset name") end' <<< "$existing")
+            if [[ "$asset" == '[]' ]]; then
+              gh release upload "$tag" "assets/$name" --repo "$RELEASES_REPO"
+            else
+              jq -e --arg digest "$digest" '.[0] | .state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null || {
+                echo "::error::Existing asset $name differs from the verified archive; refusing to replace it."
+                exit 1
+              }
+            fi
           done
-          echo "native assets on $tag: $(gh release view "$tag" --repo "$RELEASES_REPO" --json assets --jq '[.assets[].name | select(startswith("BotFleetMac") or . == "appcast.xml")] | join(", ")')"
+          printf 'tag=%s\nrelease_id=%s\nassets=%s\n' "$tag" "$release_id" "$expected" >> "$GITHUB_OUTPUT"
 
   # The optional native headless host (BF-2635).  Opt-in, and nothing in the
   # GUI release chain (mac-native, assemble, draft) needs it, so a skipped or
   # failed host job cannot skip or fail the app's release.  It builds the same
-  # pinned commit and planned build, signs with the app's Developer ID
+  # pinned commit with its own build start, signs with the app's Developer ID
   # certificate, and produces the artifact only: the packaged host is never
   # installed, registered or run.
   mac-native-host:
@@ -561,6 +607,8 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
     outputs:
+      build: ${{ steps.host_identity.outputs.build }}
+      upload_artifact: ${{ steps.host_identity.outputs.artifact }}
       artifact: ${{ steps.verify.outputs.artifact }}
       artifact_sha256: ${{ steps.verify.outputs.artifact_sha256 }}
     steps:
@@ -601,9 +649,17 @@ jobs:
           rm -f "$RUNNER_TEMP/native-host-cert.p12"
       # The packager reads its notarization credentials itself, with this
       # lane's read token, and writes outside the checkout.
+      - id: host_identity
+        name: Capture the native host build start
+        env:
+          BUILD_OVERRIDE: ${{ inputs.build }}
+        run: |
+          build=${BUILD_OVERRIDE:-$(TZ=America/Chicago date +%Y%m%d%H%M)}
+          [[ "$build" =~ ^[1-9][0-9]{11}$ ]]
+          printf 'build=%s\nartifact=native-mac-host-release-%s-attempt-%s\n' "$build" "$build" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Package, sign and notarize the native host
         env:
-          BUILD: ${{ needs.prepare.outputs.build }}
+          BUILD: ${{ steps.host_identity.outputs.build }}
           INFISICAL_NATIVE_RELEASE_READ_TOKEN: ${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}
         run: |
           node scripts/package-native-host.mjs --repo-root . --output "$RUNNER_TEMP/native-host" \
@@ -616,7 +672,7 @@ jobs:
         id: verify
         env:
           SOURCE_COMMIT: ${{ needs.prepare.outputs.sha }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          BUILD: ${{ steps.host_identity.outputs.build }}
         run: |
           out="$(node scripts/verify-native-host-artifact.mjs release "$RUNNER_TEMP/native-host" \
             --source "$SOURCE_COMMIT" --build "$BUILD")" || {
@@ -645,7 +701,7 @@ jobs:
           rm -f "$RUNNER_TEMP/native-host-cert.p12"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-mac-host-release
+          name: ${{ steps.host_identity.outputs.artifact }}
           path: ${{ runner.temp }}/native-host-upload
           if-no-files-found: error
           retention-days: 14
@@ -661,6 +717,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      assets: ${{ steps.host_attach.outputs.assets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -668,37 +726,44 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: native-mac-host-release
+          name: ${{ needs.mac-native-host.outputs.upload_artifact }}
           path: host-assets
       - name: Verify the downloaded bytes are the ones the macOS job verified
         env:
           SOURCE_COMMIT: ${{ needs.prepare.outputs.sha }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          BUILD: ${{ needs.mac-native-host.outputs.build }}
           ARTIFACT_SHA256: ${{ needs.mac-native-host.outputs.artifact_sha256 }}
         run: |
           node scripts/verify-native-host-artifact.mjs release host-assets \
             --source "$SOURCE_COMMIT" --build "$BUILD" \
             --expect-artifact-sha256 "$ARTIFACT_SHA256" --no-mount
       - name: Attach the native host artifact to the draft
+        id: host_attach
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+          GUI_TAG: ${{ needs.draft.outputs.tag }}
+          ARTIFACT_SHA256: ${{ needs.mac-native-host.outputs.artifact_sha256 }}
           ARTIFACT: ${{ needs.mac-native-host.outputs.artifact }}
+        shell: bash
         run: |
           cd host-assets
-          tag="v${VERSION}-${BUILD}${NATIVE_TAG_SUFFIX}"
-          # gh release view resolves drafts; the releases-by-tag API does
-          # not (it 404s on a draft, which failed this job in run
-          # 46772489697 sixteen seconds after the draft job attached the
-          # app assets to this very release).
-          is_draft=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft) || {
-            echo "::error::$tag has no release to attach the native host to"; exit 1; }
-          if [ "$is_draft" != true ]; then
-            echo "::error::$tag is already published; refusing to add an asset to it"
-            exit 1
+          tag="$GUI_TAG"
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || exit 1
+          release=$(gh api "repos/$RELEASES_REPO/releases/$RELEASE_ID")
+          jq -e --arg tag "$tag" '.draft and .tag_name == $tag' <<< "$release" >/dev/null
+          asset=$(jq -ce --arg name "$ARTIFACT" '[.assets[] | select(.name == $name)] |
+            if length <= 1 then . else error("duplicate host asset name") end' <<< "$release")
+          if [[ "$asset" == '[]' ]]; then
+            gh release upload "$tag" "$ARTIFACT" --repo "$RELEASES_REPO"
+          else
+            jq -e --arg digest "sha256:$ARTIFACT_SHA256" '.[0] | .state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null || {
+              echo "::error::Existing host asset differs from the verified artifact; refusing to replace it."
+              exit 1
+            }
           fi
-          gh release upload "$tag" "$ARTIFACT" --repo "$RELEASES_REPO" --clobber
+          assets=$(jq -cn --arg name "$ARTIFACT" --arg digest "sha256:$ARTIFACT_SHA256" '{($name): $digest}')
+          echo "assets=$assets" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish the native release
@@ -719,34 +784,74 @@ jobs:
     outputs:
       tag: ${{ steps.publish.outputs.tag }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Check out release policy from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-workflow
+          persist-credentials: false
       - id: publish
         name: Publish the assembled draft and verify it is live
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          BUILD: ${{ needs.prepare.outputs.build }}
+          INFISICAL_NATIVE_RELEASE_READ_TOKEN: ${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}
+          VERSION: ${{ needs.draft.outputs.version }}
+          BUILD: ${{ needs.draft.outputs.build }}
+          TAG: ${{ needs.draft.outputs.tag }}
+          RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          GUI_ASSETS: ${{ needs.draft.outputs.assets }}
+          HOST_ASSETS: ${{ needs.native-host-draft.outputs.assets }}
+          WITH_HOST: ${{ inputs.native-host }}
         run: |
-          tag="v${VERSION}-${BUILD}${NATIVE_TAG_SUFFIX}"
-          is_draft=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft) || {
-            echo "::error::$tag has no release to publish"; exit 1; }
-          if [ "$is_draft" != true ]; then
-            echo "::error::$tag is already published; nothing to do, and no asset may change"
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] && [[ "$TAG" == "v${VERSION}-${BUILD}${NATIVE_TAG_SUFFIX}" ]] || exit 1
+          tag="$TAG"
+          endpoint="repos/$RELEASES_REPO/releases"
+          if [[ "$WITH_HOST" == true && -z "$HOST_ASSETS" ]]; then
+            echo "::error::The requested host artifact has no receipt."
             exit 1
           fi
-          assets=$(gh release view "$tag" --repo "$RELEASES_REPO" --json assets --jq '[.assets[].name | select(startswith("BotFleetMac") or . == "appcast.xml")] | length')
-          if [ "$assets" -lt 3 ]; then
-            echo "::error::$tag carries $assets native assets; refusing to publish an incomplete set"
-            exit 1
+          expected=$(jq -cn --argjson gui "$GUI_ASSETS" --arg host "$HOST_ASSETS" \
+            '$gui + (if $host == "" then {} else ($host | fromjson) end)')
+          verify_release() {
+            gh api "$endpoint/$RELEASE_ID" -H 'Cache-Control: no-cache' |
+              jq -ce --arg tag "$tag" --arg sha "$SHA" --argjson expected "$expected" '
+                select(.tag_name == $tag and .target_commitish == $sha and .prerelease == false) |
+                select(([.assets[].name] | sort) == ($expected | keys)) |
+                select(all(.assets[]; .state == "uploaded" and .digest == $expected[.name])) |
+                {draft, html_url}'
+          }
+          release=$(verify_release) || {
+            echo "::error::$tag does not contain the verified asset set for the pinned source"; exit 1; }
+          if [[ $(jq -er 'if .draft == true then "draft" else "published" end' <<< "$release") == draft ]]; then
+            # GitHub ignores target_commitish when the tag already exists.
+            gh api "repos/$RELEASES_REPO/git/matching-refs/tags/$tag" |
+              jq -e --arg ref "refs/tags/$tag" --arg sha "$SHA" '
+                all(.[] | select(.ref == $ref); .object.type == "commit" and .object.sha == $sha)' >/dev/null
+            inventory="$RUNNER_TEMP/native-publish-inventory.json"
+            feed="$RUNNER_TEMP/native-publish-appcast.xml"
+            config="$RUNNER_TEMP/native-publish-config.env"
+            node scripts/native-update-release-config.mjs --output "$config"
+            feed_url=$(sed -n 's/^BOTFLEET_NATIVE_UPDATE_FEED_URL=//p' "$config")
+            curl -fsSL --proto '=https' --proto-redir '=https' --max-time 30 --max-filesize 5000000 "$feed_url" -o "$feed"
+            gh api --paginate --slurp "$endpoint?per_page=100" > "$inventory"
+            node .release-workflow/scripts/native-mac-build-plan.mjs fresh "$VERSION" "$BUILD" "$inventory" "$feed" "$tag"
+
+            # Keep the stable-feed decision separate from publishing the verified bytes.
+            gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest=false
+            release=$(verify_release)
           fi
-          # Advancing the stable Sparkle feed is a separate step. Verify the
-          # published bytes and compare builds before changing Latest.
-          gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest=false
-          is_draft=$(gh release view "$tag" --repo "$RELEASES_REPO" --json isDraft --jq .isDraft)
-          if [ "$is_draft" != false ]; then
-            echo "::error::$tag is still a draft after the publish call"
-            exit 1
-          fi
-          echo "published $tag: $(gh release view "$tag" --repo "$RELEASES_REPO" --json url --jq .url)"
+          [[ $(jq -r .draft <<< "$release") == false ]] || {
+            echo "::error::$tag is still a draft after the publish call"; exit 1; }
+          target=$(gh api "repos/$RELEASES_REPO/git/ref/tags/$tag" --jq '.object | select(.type == "commit") | .sha')
+          [[ "$target" == "$SHA" ]] || {
+            echo "::error::$tag does not resolve to the pinned source"; exit 1; }
+          echo "published $tag: $(jq -r .html_url <<< "$release")"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   promote:
@@ -760,6 +865,7 @@ jobs:
     concurrency:
       group: native-mac-stable-latest
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -775,13 +881,16 @@ jobs:
           PUBLISHED_TAG: ${{ needs.publish.outputs.tag }}
           PREPARED_SHA: ${{ needs.prepare.outputs.sha }}
           INPUT_REF: ${{ inputs.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build }}
           INPUT_DRAFT: ${{ inputs.draft }}
           INPUT_UNSIGNED: ${{ inputs.unsigned-draft }}
           INPUT_HOST: ${{ inputs.native-host }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           [[ "$GITHUB_REF" == refs/heads/main ]] || fail "Run stable promotion from main."
-          if [[ -n "$PROMOTE_TAG" && ( -n "$INPUT_REF" || "$INPUT_DRAFT" == true || "$INPUT_UNSIGNED" == true || "$INPUT_HOST" == true ) ]]; then
+          if [[ -n "$PROMOTE_TAG" && ( -n "$INPUT_REF" || -n "$INPUT_VERSION" || -n "$INPUT_BUILD" ||
+                                       "$INPUT_DRAFT" == true || "$INPUT_UNSIGNED" == true || "$INPUT_HOST" == true ) ]]; then
             fail "Use promote-tag on its own."
           fi
           if [[ -z "$PROMOTE_TAG" && ( -z "$PREPARED_SHA" || "$PREPARED_SHA" != "$GITHUB_SHA" ) ]]; then
