@@ -878,6 +878,16 @@ test("the sheet sync runs after the publish, a failure fails the run, a missing 
   rmSync(bad.dir, { recursive: true, force: true });
 });
 
+test("publish skips the optional sheet sync when no home or shim is available", (t) => {
+  const stub = stubDir();
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const published = publish(stub, [], { HOME: undefined, FLEET_SHEET_SYNC: "" });
+  assert.equal(published.status, 0, published.stderr);
+  assert.equal(stateOf(stub).prOpen, true);
+  assert.match(published.stdout, /sheet-sync: shim unset not present, skipped/);
+});
+
 test("the local cache is written only after the publish, never before a failed one", () => {
   const copy = mkdtempSync(join(tmpdir(), "afc-ios-copy-"));
   const script = join(copy, "publish-ios-versions.sh");

@@ -606,8 +606,11 @@ echo "version-manifest-pr ${PR_URL}"
 # Sheet sync: the Fleet Reference Sheet follows the manifest.  The shim runs
 # the registry sync only from a clean checkout at origin/main; a host without
 # the shim skips it, a failing shim fails the run.
-SHEET_SYNC="${FLEET_SHEET_SYNC:-$HOME/apps/fleet-apps-sheet-sync.mjs}"
-if [[ -f "$SHEET_SYNC" ]]; then
+SHEET_SYNC="${FLEET_SHEET_SYNC:-}"
+if [[ -z "$SHEET_SYNC" && -n "${HOME:-}" ]]; then
+  SHEET_SYNC="${HOME}/apps/fleet-apps-sheet-sync.mjs"
+fi
+if [[ -n "$SHEET_SYNC" && -f "$SHEET_SYNC" ]]; then
   if node "$SHEET_SYNC" >&2; then
     echo "sheet-sync: done"
   else
@@ -615,6 +618,6 @@ if [[ -f "$SHEET_SYNC" ]]; then
     RC=1
   fi
 else
-  echo "sheet-sync: shim ${SHEET_SYNC} not present, skipped"
+  echo "sheet-sync: shim ${SHEET_SYNC:-unset} not present, skipped"
 fi
 exit "$RC"
