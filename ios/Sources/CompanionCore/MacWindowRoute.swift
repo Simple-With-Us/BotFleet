@@ -45,15 +45,25 @@ public enum MacWindowRoute: Equatable, Sendable {
     }
 
     /// The record the window opens on at launch; nil means This Mac.
-    ///
-    /// Under an applied `serverFirst` placement that names a tested server,
-    /// that server.  The saved selection alone is not followed: it is what was
-    /// asked for, and `applied` is what the controller confirmed.  An untested
-    /// server has no saved credential to connect with, so it is not chosen.
-    public static func launchRecord(hosts: [HostRecord], placement: PlacementSettings) -> HostRecord? {
-        let applied = placement.applied
-        guard applied.mode == .serverFirst, let serverID = applied.serverID else { return nil }
-        return hosts.first { $0.id == serverID && !$0.isLocal && $0.hostId != nil }
+    /// Follow the controller's applied placement only when using the default.
+    public static func launchRecord(
+        hosts: [HostRecord], placement: PlacementSettings, startup: MacWindowStartupChoice = .currentPlacement
+    ) -> HostRecord? {
+        let serverID: String
+        switch startup {
+        case .thisMac:
+            return nil
+        case .server(let id):
+            serverID = id
+        case .currentPlacement:
+            guard placement.applied.mode == .serverFirst, let id = placement.applied.serverID else { return nil }
+            serverID = id
+        }
+        return startupServers(in: hosts).first { $0.id == serverID }
+    }
+
+    public static func startupServers(in hosts: [HostRecord]) -> [HostRecord] {
+        switchableServers(in: hosts).filter { (try? $0.companionConnection()) != nil }
     }
 
     /// The servers a menu can switch the window to:  the tested ones, in name
@@ -77,6 +87,36 @@ public enum MacWindowRoute: Equatable, Sendable {
             $0.id != host.id && $0.name.lowercased() == host.name.lowercased()
         }
         return sharesName ? "\(host.name) (\(host.origin.url.absoluteString))" : host.name
+    }
+}
+
+/// A desktop preference for which chats to open, independent of job placement.
+public enum MacWindowStartupChoice: Hashable, Sendable {
+    case currentPlacement
+    case thisMac
+    case server(id: String)
+
+    public static let defaultsKey = "macChatsStartupHost"
+
+    public init(storedValue: String) {
+        switch storedValue {
+        case "": self = .currentPlacement
+        case HostRecord.localID: self = .thisMac
+        default: self = .server(id: storedValue)
+        }
+    }
+
+    public var storedValue: String {
+        switch self {
+        case .currentPlacement: return ""
+        case .thisMac: return HostRecord.localID
+        case .server(let id): return id
+        }
+    }
+
+    public func effective(in hosts: [HostRecord]) -> Self {
+        guard case .server(let id) = self else { return self }
+        return MacWindowRoute.startupServers(in: hosts).contains { $0.id == id } ? self : .thisMac
     }
 }
 

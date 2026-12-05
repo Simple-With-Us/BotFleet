@@ -19,12 +19,16 @@ struct MacServersSettings: View {
     let shown: MacWindowRoute
     let onLocalSaved: (HostRecord) -> Void
     let onShow: (HostRecord) -> Void
+    @AppStorage(MacWindowStartupChoice.defaultsKey) private var startupHost =
+        MacWindowStartupChoice.currentPlacement.storedValue
     @State private var editor: ServerEditor?
     @State private var removing: HostRecord?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("This Mac runs your bots, or a saved server does.\u{00A0} Show a server in the window to chat with its bots.")
+            startupPicker
+            Divider()
+            Text("Choose which host’s chats to open in this window.")
                 .font(.callout).foregroundStyle(.secondary)
             //  This Mac IS a host, so the empty state belongs to an empty
             //  list.  The old check asked whether every host is local and
@@ -39,7 +43,13 @@ struct MacServersSettings: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Label(host.name, systemImage: host.isLocal ? "desktopcomputer" : "server.rack")
                                 .font(.headline)
-                            Text(host.origin.url.absoluteString).font(.caption).foregroundStyle(.secondary)
+                            Text(host.origin.url.absoluteString)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .accessibilityLabel("Desktop address for \(host.name)")
+                                .accessibilityValue(host.origin.url.absoluteString)
+                                .help("Use this address to open chats from the Mac app.\u{00A0} Get phone pairing addresses in Phone settings.")
                             Text(coordinator.statuses[host.id] ?? (host.isLocal ? "Used by this app" : "Not tested in this session"))
                                 .font(.callout).textSelection(.enabled)
                             HStack {
@@ -68,11 +78,16 @@ struct MacServersSettings: View {
                             // The window shows one host at a time (BF-2721).  A
                             // server connects with the token saved when it was
                             // tested, so one never tested cannot be shown yet.
-                            HStack {
-                                let isShown = shown.shows(host)
+                            if shown.shows(host) {
+                                Text("Chats Open")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel("Chats from \(host.name) are open")
+                            } else {
                                 let untested = !host.isLocal && host.hostId == nil
-                                Button(isShown ? "Shown In The Window" : "Show In The Window") { onShow(host) }
-                                    .disabled(isShown || untested)
+                                Button(host.isLocal ? "Open This Mac’s Chats" : "Open Server Chats") { onShow(host) }
+                                    .disabled(untested)
+                                    .accessibilityLabel("Open chats from \(host.name)")
                                     .help(showHelp(host, untested: untested))
                             }
                             if !host.isLocal, let reason = coordinator.removalReason(host) {
@@ -108,11 +123,38 @@ struct MacServersSettings: View {
         }
     }
 
+    private var startupPicker: some View {
+        let choice = MacWindowStartupChoice(storedValue: startupHost)
+        let effective = choice.effective(in: coordinator.hosts)
+        return VStack(alignment: .leading, spacing: 4) {
+            Picker("Open Chats On Startup", selection: Binding(
+                get: { effective },
+                set: { startupHost = $0.storedValue }
+            )) {
+                Text("Use Current Placement").tag(MacWindowStartupChoice.currentPlacement)
+                Text("This Mac").tag(MacWindowStartupChoice.thisMac)
+                ForEach(MacWindowRoute.startupServers(in: coordinator.hosts)) { host in
+                    Text(MacWindowRoute.menuLabel(host, in: coordinator.hosts))
+                        .tag(MacWindowStartupChoice.server(id: host.id))
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(!coordinator.isLoaded)
+            .help("Choose the host for the chat window when BotFleet launches.")
+            Text("Applies the next time you launch BotFleet.")
+                .font(.caption).foregroundStyle(.secondary)
+            if coordinator.isLoaded && choice != effective {
+                Text("The saved startup server is unavailable.\u{00A0} BotFleet will open This Mac’s chats.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private func showHelp(_ host: HostRecord, untested: Bool) -> String {
-        if untested { return "Test this server first: the window connects with the token saved for it." }
+        if untested { return "Test this server first to open its chats." }
         return host.isLocal
-            ? "Chat with the bots on this Mac."
-            : "Chat with this server's bots.\u{00A0} Nothing of it runs on this Mac."
+            ? "Open chats from This Mac in the current window."
+            : "Open chats from \(host.name) in the current window."
     }
 }
 
@@ -132,13 +174,15 @@ private struct ServerEditorSheet: View {
             case .add:
                 Text("Add A Server").font(.headline)
                 TextField("Name", text: $name)
-                TextField("Server URL", text: $address)
-                Text("Use an HTTPS address.\u{00A0} You can enter a token when you test the server.").font(.caption)
+                TextField("Desktop Server URL", text: $address)
+                Text("Enter the server’s desktop HTTPS URL, including its port if required.\u{00A0} The phone pairing address is in Settings → Phone.\u{00A0} You can enter a token when you test the server.")
+                    .font(.caption)
             case .local:
                 Text("This Mac Address").font(.headline)
                 TextField("Host", text: $address)
                 TextField("Port", value: $port, format: .number.grouping(.never))
-                Text("Use a loopback address for the server running on this Mac.").font(.caption)
+                Text("Use the loopback address and port for this Mac’s desktop server.\u{00A0} The phone pairing address is in Settings → Phone.")
+                    .font(.caption)
             case .rename:
                 Text("Rename Server").font(.headline)
                 TextField("Name", text: $name)

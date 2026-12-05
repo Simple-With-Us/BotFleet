@@ -1547,7 +1547,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// as it does on This Mac.  `host` and `port` are left on This Mac: the
     /// clients built from them ask the lifecycle and control routes, which
     /// only the harness on This Mac answers.
-    private func connectServer(_ record: HostRecord) {
+    private func connectServer(_ record: HostRecord, onStartupFailure: (() -> Void)? = nil) {
         let route = MacWindowRoute.route(for: record)
         show(route)
         disconnect()
@@ -1555,23 +1555,34 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         servers.connectedRecordID = record.id
         let generation = connectionGeneration
         streamTask = Task { [weak self] in
-            await self?.runServerConnection(record: record, route: route, generation: generation)
+            await self?.runServerConnection(record: record, route: route, generation: generation,
+                                            onStartupFailure: onStartupFailure)
         }
     }
 
-    private func runServerConnection(record: HostRecord, route: MacWindowRoute, generation: UUID) async {
+    private func runServerConnection(
+        record: HostRecord, route: MacWindowRoute, generation: UUID, onStartupFailure: (() -> Void)?
+    ) async {
         // The keychain can wait for the system, so the credential is read off
         // the synchronous path; a disconnect or a switch to another host
         // while it loads wins.
         let credential = await servers.credential(for: record)
         guard connectionGeneration == generation, !Task.isCancelled else { return }
         guard let credential else {
+            if let onStartupFailure {
+                onStartupFailure()
+                return
+            }
             servers.connectedRecordID = nil
             status = .failed(MacServerWindowPolicy.credentialMissing)
             syncSystemSurfaces(force: true)
             return
         }
         guard let connection = try? record.companionConnection() else {
+            if let onStartupFailure {
+                onStartupFailure()
+                return
+            }
             servers.connectedRecordID = nil
             status = .failed(MacServerWindowPolicy.addressInvalid)
             syncSystemSurfaces(force: true)
@@ -1580,7 +1591,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let client = CompanionClient(connection: connection, token: nil, gateCredential: credential)
         self.client = client
         await runConnectionLoop(client: client, endpoint: route.endpointLabel(thisMacLabel: record.origin.url.absoluteString),
-                                generation: generation, route: route)
+                                generation: generation, route: route, onStartupFailure: onStartupFailure)
     }
 
     /// Called once when the desktop app is deliberately launched.
@@ -1614,16 +1625,24 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation = connectionGeneration
         Task { [weak self] in
             guard let self else { return }
-            // The window opens on the server the applied placement names under
-            // serverFirst, and on This Mac otherwise (BF-2721).
+            let startup = MacWindowStartupChoice(
+                storedValue: UserDefaults.standard.string(forKey: MacWindowStartupChoice.defaultsKey)
+                    ?? MacWindowStartupChoice.currentPlacement.storedValue
+            )
             await MacLocalConnectionBootstrap.run(
                 loadHosts: {
                     await self.servers.load()
                     return self.servers.isLoaded ? self.servers.hosts : nil
                 },
                 isCurrent: { self.connectionGeneration == generation && !self.didDeliberatelyStopServer },
-                prefer: { MacWindowRoute.launchRecord(hosts: $0, placement: self.servers.placement) },
-                connect: { self.connect(host: $0) }
+                prefer: { MacWindowRoute.launchRecord(hosts: $0, placement: self.servers.placement, startup: startup) },
+                connect: { record in
+                    if case .server = startup, !record.isLocal {
+                        self.connectServer(record, onStartupFailure: { [weak self] in self?.connect() })
+                    } else {
+                        self.connect(host: record)
+                    }
+                }
             )
             self.launchRoutePending = false
         }
@@ -1854,8 +1873,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// `route` is the host being shown; `MacWindowConnectionPlan` says what
     /// that changes (BF-2721).
-    private func runConnectionLoop(client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac) async {
+    private func runConnectionLoop(
+        client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac,
+        onStartupFailure: (() -> Void)? = nil
+    ) async {
         let plan = MacWindowConnectionPlan(route: route)
+        var startupFallback = onStartupFailure
         while !Task.isCancelled && connectionGeneration == generation {
             do {
                 // The roster snapshot and the lifecycle settings are fetched once
@@ -1889,6 +1912,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     }
                 )
                 guard connectionGeneration == generation, !Task.isCancelled else { return }
+                startupFallback = nil
                 self.status = .connected(endpoint: endpoint)
                 self.reconnectAttempt = 0
                 self.syncViewedThreadPin()
@@ -1915,6 +1939,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 }
             } catch {
                 if Task.isCancelled || connectionGeneration != generation { break }
+                if let startupFallback {
+                    startupFallback()
+                    return
+                }
                 if let terminal = plan.terminalFailure(after: error) {
                     // Asking again changes nothing for this failure, so the
                     // window says what happened and stops.
