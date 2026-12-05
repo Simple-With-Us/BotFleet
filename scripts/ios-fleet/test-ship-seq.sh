@@ -59,6 +59,7 @@ python3 - "$LEGACY_DIR/apps.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
+d["apps"]["legacy-fixture"] = d["apps"].pop("botfleet")
 for a in d["apps"].values():
     a.pop("fixedMarketingVersion", None)
     a.pop("buildCountSeed", None)
@@ -80,7 +81,7 @@ REPO="${WORK}/repo"
 mkdir -p "$FAKE_HOME" "$FAKE_BIN" "$STATE" "$REPO" "${WORK}/tmp"
 
 # The app keys this repo's scripts/ios-fleet/apps.json defines.
-APP_KEYS="botfleet"
+APP_KEYS="legacy-fixture"
 
 # A fake xcodebuild: answers -version, and hard-fails on anything else so a test
 # can never start a real archive.
@@ -244,8 +245,8 @@ HEAD_SHA="$(git -C "$REPO" rev-parse HEAD)"
 # a seed commit to the harness cannot silently stale the assertions.
 COMMIT_COUNT="$(git -C "$REPO" rev-list --count HEAD)"
 
-SEQ_FILE="${STATE}/build-seq-botfleet.txt"
-SHIP_FILE="${STATE}/last-ship-botfleet.txt"
+SEQ_FILE="${STATE}/build-seq-legacy-fixture.txt"
+SHIP_FILE="${STATE}/last-ship-legacy-fixture.txt"
 
 # The App Store Connect answers the stub gives.  Unset = unreachable.
 FAKE_ASC_PATCH=""
@@ -289,6 +290,10 @@ run_ship() {
     FAKE_CURL_ERR="${FAKE_CURL_ERR:-}" \
     FAKE_CURL_LOG="${FAKE_CURL_LOG:-}" \
     FAKE_ARGV_LOG="${FAKE_ARGV_LOG:-}" \
+    FAKE_CHICAGO_STAMP="${FAKE_CHICAGO_STAMP:-}" \
+    FAKE_CLOCK_LOG="${FAKE_CLOCK_LOG:-}" \
+    FAKE_TOOL_BIN="$FAKE_BIN" \
+    BASH_ENV="${FAKE_TOOL_ENV:-}" \
     bash -c 'exec bash "$1" "${@:2}"' _ "$SHIP" "$@" 2>&1
   )"
   RC=$?
@@ -338,7 +343,7 @@ reset_state() {
 # found" check and reaches the version resolution.
 project_rel() { # <app key>
   case "$1" in
-    botfleet) printf '%s' 'ios/BotFleet.xcodeproj' ;;
+    botfleet|legacy-fixture) printf '%s' 'ios/BotFleet.xcodeproj' ;;
     *)        return 1 ;;
   esac
 }
@@ -370,7 +375,7 @@ echo
 echo "1. ship gate: rate-limited run does not resolve a version"
 reset_state
 printf '%s %s\n' "$(date +%s)" "0000000000000000000000000000000000000000" >"$SHIP_FILE"
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq
 check "exits 0 (nothing to do)" "$([[ $RC -eq 0 ]] && echo 0 || echo 1)"
 check "reports the rate-limit skip" "$(contains 'ship-gate: skip' && echo 0 || echo 1)"
 check "sequence still 5 (was 5 -> 6 before the fix)" "$([[ "$(seq_now)" == "5" ]] && echo 0 || echo 1)"
@@ -386,7 +391,7 @@ echo
 echo "2. ship gate: already-shipped HEAD does not resolve a version"
 reset_state
 printf '%s %s\n' "1" "$HEAD_SHA" >"$SHIP_FILE"
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq
 check "exits 0" "$([[ $RC -eq 0 ]] && echo 0 || echo 1)"
 check "reports the same-HEAD skip" "$(contains 'already shipped' && echo 0 || echo 1)"
 check "sequence still 5" "$([[ "$(seq_now)" == "5" ]] && echo 0 || echo 1)"
@@ -395,7 +400,7 @@ echo
 # --- 3. A run the gate allows does not advance the counter -----------------
 echo "3. ship gate: an allowed run proceeds without advancing the counter"
 reset_state
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq --skip-xcodegen
 check "proceeds past the gate" "$(contains 'no prior ship' && echo 0 || echo 1)"
 check "stops at the missing project (never archives)" \
   "$(contains 'project not found' && echo 0 || echo 1)"
@@ -412,7 +417,7 @@ echo
 # --- 4. --dry-run must not consume -----------------------------------------
 echo "4. --dry-run does not ship anything"
 reset_state
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq --dry-run
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq --dry-run
 check "exits 0" "$([[ $RC -eq 0 ]] && echo 0 || echo 1)"
 check "sequence still 5" "$([[ "$(seq_now)" == "5" ]] && echo 0 || echo 1)"
 check "plans the build number without shipping it" \
@@ -423,7 +428,7 @@ echo
 echo "5. --dry-run still reports the gate outcome"
 reset_state
 printf '%s %s\n' "$(date +%s)" "0000000000000000000000000000000000000000" >"$SHIP_FILE"
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq --dry-run
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq --dry-run
 check "exits 0" "$([[ $RC -eq 0 ]] && echo 0 || echo 1)"
 check "says the gate would skip" "$(contains 'would SKIP' && echo 0 || echo 1)"
 check "sequence still 5" "$([[ "$(seq_now)" == "5" ]] && echo 0 || echo 1)"
@@ -433,7 +438,7 @@ echo
 echo "6. --upload-only does not resolve a version"
 reset_state
 : >"${WORK}/fake.ipa"
-run_ship botfleet --repo-root "$REPO" --upload-only "${WORK}/fake.ipa"
+run_ship legacy-fixture --repo-root "$REPO" --upload-only "${WORK}/fake.ipa"
 check "sequence still 5" "$([[ "$(seq_now)" == "5" ]] && echo 0 || echo 1)"
 check "says the version comes from the IPA" \
   "$(contains 'from the existing IPA' && echo 0 || echo 1)"
@@ -443,7 +448,7 @@ echo
 echo "7. --force-ship bypasses the gate"
 reset_state
 printf '%s %s\n' "$(date +%s)" "0000000000000000000000000000000000000000" >"$SHIP_FILE"
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq --force-ship
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq --force-ship
 check "bypasses the gate" "$(contains 'bypassing min-interval' && echo 0 || echo 1)"
 check "the local counter is still not advanced" \
   "$([[ "$(seq_now)" == "5" ]] && echo 0 || echo 1)"
@@ -581,7 +586,7 @@ rm -f "$SEQ_FILE" "$SHIP_FILE"
 printf '5' >"$SEQ_FILE"
 seen=""
 for i in 1 2 3; do
-  run_ship botfleet --repo-root "$REPO" --dry-run
+  run_ship legacy-fixture --repo-root "$REPO" --dry-run
   seen="${seen} $(seq_now)"
 done
 check "three allowed runs leave the counter at 5 (got:${seen})" \
@@ -600,12 +605,12 @@ echo
 echo "10. 1-hour standing gate: 3000s still skips; 3700s proceeds"
 reset_state
 printf '%s %s\n' "$(( $(date +%s) - 3000 ))" "0000000000000000000000000000000000000000" >"$SHIP_FILE"
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq
 check "3000s ago is still gated" "$(contains 'ship-gate: skip' && echo 0 || echo 1)"
 check "3000s ago does not consume a number" "$([[ "$(seq_now)" == "5" ]] && echo 0 || echo 1)"
 reset_state
 printf '%s %s\n' "$(( $(date +%s) - 3700 ))" "0000000000000000000000000000000000000000" >"$SHIP_FILE"
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq
 check "3700s ago proceeds past the gate" "$(contains 'ship-gate: skip' && echo 1 || echo 0)"
 check "3700s ago does not advance the counter" "$([[ "$(seq_now)" == "5" ]] && echo 0 || echo 1)"
 echo
@@ -619,7 +624,7 @@ reset_state
 # An empty stubbed patch is exactly what an unreachable App Store Connect
 # looks like to the ship script.
 FAKE_ASC_PATCH=""
-run_ship botfleet --repo-root "$REPO"
+run_ship legacy-fixture --repo-root "$REPO"
 check "exits 1 without --allow-unverified-seq" "$([[ $RC -eq 1 ]] && echo 0 || echo 1)"
 check "does not claim there is no local sequence" \
   "$(contains 'there is no local sequence' && echo 1 || echo 0)"
@@ -638,7 +643,7 @@ echo
 echo "rejected API key: fatal even with --allow-unverified-seq"
 reset_state 2>/dev/null || true
 FAKE_ASC_PATCH=auth
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq --dry-run
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq --dry-run
 check "a rejected key fails the run (rc=${RC})" "$([[ $RC -ne 0 ]] && echo 0 || echo 1)"
 check "says the key was rejected" "$(contains 'rejected the API key' && echo 0 || echo 1)"
 check "plans no version around it" "$(contains 'UNVERIFIED patch' && echo 1 || echo 0)"
@@ -658,7 +663,7 @@ chmod 600 "${WORK}/store-key.p8"
 FAKE_STORE_KEY_ID="ABCDE12345"
 FAKE_STORE_ISSUER_ID="issuer-synthetic"
 FAKE_STORE_PEM_FILE="${WORK}/store-key.p8"
-run_ship botfleet --repo-root "$REPO" --allow-unverified-seq --dry-run
+run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq --dry-run
 check "names the rejected key by its key id" \
   "$(contains 'key id ABCDE12345' && echo 0 || echo 1)"
 check "names the rejected key by its issuer id" \
@@ -684,7 +689,7 @@ echo
 echo "12. a root TMPDIR is classified as a path failure before the version plan"
 reset_state
 FAKE_ASC_PATCH=""
-SHIP_TMPDIR="/" run_ship botfleet --repo-root "$REPO" --allow-unverified-seq
+SHIP_TMPDIR="/" run_ship legacy-fixture --repo-root "$REPO" --allow-unverified-seq
 check "exits 3 (the path-failure status)" "$([[ $RC -eq 3 ]] && echo 0 || echo 1)"
 check "says the staging path was refused" \
   "$(contains 'staging path was refused' && echo 0 || echo 1)"
@@ -709,6 +714,7 @@ import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
 a = d["apps"]
+a["legacy-fixture"] = a.pop("botfleet")
 for k in list(a)[:1]:
     a[k]["fixedMarketingVersion"] = "1.1.2"
     a[k].pop("buildCountSeed", None)
@@ -1087,10 +1093,100 @@ check "plan: says the shared release build cannot be worked out" \
   "$(contains 'cannot work out the shared release build' && echo 0 || echo 1)"
 FAKE_SHARED="202610290007"
 SHIP="${LEGACY_DIR}/ship-testflight.sh"
-run_ship "botfleet" --repo-root "$REPO" --plan-build-only
+run_ship legacy-fixture --repo-root "$REPO" --plan-build-only
 check "plan: without fixedMarketingVersion it refuses instead of guessing" \
   "$(contains 'no fixedMarketingVersion' && echo 0 || echo 1)"
 SHIP="$SHIP_REAL"; FAKE_SHARED=""; FAKE_MAXTHIS=""
+echo
+
+echo "16. BotFleet uses a new Chicago build stamp and refuses collisions"
+SHIP="${SCRIPT_DIR}/ship-testflight.sh"
+FAKE_TOOL_ENV="${WORK}/botfleet-tools.sh"
+# The ship script puts system binaries ahead of fixture PATH entries. Set
+# shell functions in this test only, so date and altool cannot go live.
+cat >"$FAKE_TOOL_ENV" <<'FAKE'
+date() { "$FAKE_TOOL_BIN/date" "$@"; }
+xcrun() { "$FAKE_TOOL_BIN/xcrun" "$@"; }
+FAKE
+cat >"${FAKE_BIN}/date" <<'FAKE'
+#!/usr/bin/env bash
+if [[ "${1:-}" == +%Y%m%d%H%M ]]; then
+  [[ "${TZ:-}" == America/Chicago && -n "${FAKE_CHICAGO_STAMP:-}" ]] || exit 51
+  printf '%s\n' "$FAKE_CHICAGO_STAMP"
+  printf '%s\n' "$TZ" >> "$FAKE_CLOCK_LOG"
+else
+  exec /bin/date "$@"
+fi
+FAKE
+chmod +x "${FAKE_BIN}/date"
+FAKE_CLOCK_LOG="${WORK}/clock.log"
+FAKE_ARGV_LOG="${WORK}/botfleet-asc.log"
+: > "$FAKE_CLOCK_LOG"
+: > "$FAKE_ARGV_LOG"
+FAKE_CHICAGO_STAMP="202611010130"
+FAKE_MAXTHIS="202611010129"
+FAKE_RELEASED=""
+run_ship botfleet --repo-root "$REPO" --dry-run
+planned_pair
+check "BotFleet: captures and preserves the Chicago run stamp" \
+  "$([[ $RC -eq 0 && "$PLANNED_MARKETING" == "0.1.0" && "$PLANNED_BUILD" == "$FAKE_CHICAGO_STAMP" ]] && echo 0 || echo 1)"
+check "BotFleet: reads the clock once and queries the iOS inventory only" \
+  "$([[ "$(cat "$FAKE_CLOCK_LOG")" == "America/Chicago" ]] && grep -q 'max-build app.botfleet.ios IOS' "$FAKE_ARGV_LOG" && ! grep -q 'plan-release-build' "$FAKE_ARGV_LOG" && echo 0 || echo 1)"
+FAKE_MAXTHIS="$FAKE_CHICAGO_STAMP"
+run_ship botfleet --repo-root "$REPO" --dry-run
+check "BotFleet: refuses a same-minute collision rather than incrementing" \
+  "$([[ $RC -ne 0 ]] && contains 'at or below the highest iOS build' && echo 0 || echo 1)"
+FAKE_MAXTHIS="202611010200"
+run_ship botfleet --repo-root "$REPO" --dry-run
+check "BotFleet: refuses an older clock during the repeated hour" \
+  "$([[ $RC -ne 0 ]] && contains 'at or below the highest iOS build' && echo 0 || echo 1)"
+FAKE_MAXTHIS="fail"
+run_ship botfleet --repo-root "$REPO" --dry-run --allow-unverified-seq
+check "BotFleet: refuses missing inventory even with the legacy unverified flag" \
+  "$([[ $RC -ne 0 ]] && contains "cannot verify BotFleet's highest iOS build" && echo 0 || echo 1)"
+FAKE_MAXTHIS="202611010200"
+FAKE_RELEASED="0.1.3"
+: > "$FAKE_CLOCK_LOG"
+run_ship botfleet --repo-root "$REPO" --dry-run --version 0.1.4 --build 202611010201
+planned_pair
+check "BotFleet: safe overrides are exact and do not read the clock" \
+  "$([[ $RC -eq 0 && "$PLANNED_MARKETING" == "0.1.4" && "$PLANNED_BUILD" == "202611010201" && ! -s "$FAKE_CLOCK_LOG" ]] && echo 0 || echo 1)"
+run_ship botfleet --repo-root "$REPO" --dry-run --version 0.1.3 --build 202611010201
+check "BotFleet: refuses an explicit version on the released train" \
+  "$([[ $RC -ne 0 ]] && contains 'exceed the released App Store version 0.1.3' && echo 0 || echo 1)"
+printf '%s %s\n' "1" "$HEAD_SHA" > "${STATE}/last-ship-botfleet.txt"
+: > "$FAKE_ARGV_LOG"
+run_ship botfleet --repo-root "$REPO" --allow-dirty
+check "BotFleet: a real same-HEAD skip neither stamps nor looks up a build" \
+  "$([[ $RC -eq 0 && ! -s "$FAKE_CLOCK_LOG" && ! -s "$FAKE_ARGV_LOG" ]] && contains 'already shipped' && echo 0 || echo 1)"
+rm -f "${STATE}/last-ship-botfleet.txt"
+cat >"${FAKE_BIN}/xcrun" <<'FAKE'
+#!/usr/bin/env bash
+[[ "$1" == altool && "$2" == --upload-package ]] || exit 91
+echo "Fixture accepted IPA: $3"
+FAKE
+chmod +x "${FAKE_BIN}/xcrun"
+node -e 'process.stdout.write(require("crypto").generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }))' > "${WORK}/existing-ipa-key.p8"
+chmod 600 "${WORK}/existing-ipa-key.p8"
+FAKE_STORE_KEY_ID="ABCDE12345"
+FAKE_STORE_ISSUER_ID="issuer-synthetic"
+FAKE_STORE_PEM_FILE="${WORK}/existing-ipa-key.p8"
+python3 - "${WORK}/existing.ipa" <<'PY'
+import plistlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as ipa:
+    ipa.writestr("Payload/BotFleet.app/Info.plist", plistlib.dumps({
+        "CFBundleIdentifier": "app.botfleet.ios",
+        "CFBundleShortVersionString": "0.1.4",
+        "CFBundleVersion": "202611010201",
+    }))
+PY
+run_ship botfleet --repo-root "$REPO" --upload-only "${WORK}/existing.ipa"
+check "BotFleet: upload-only submits the existing IPA without stamping it" \
+  "$([[ $RC -eq 0 && ! -s "$FAKE_CLOCK_LOG" ]] && contains 'Fixture accepted IPA:' && echo 0 || echo 1)"
+FAKE_MAXTHIS="202611010201"
+run_ship botfleet --repo-root "$REPO" --force-ship --upload-only "${WORK}/existing.ipa"
+check "BotFleet: upload-only refuses an existing build before calling altool" \
+  "$([[ $RC -ne 0 && ! -s "$FAKE_CLOCK_LOG" ]] && contains 'at or below the highest iOS build' && ! contains 'Fixture accepted IPA:' && echo 0 || echo 1)"
 echo
 
 echo "----------------------------------------"

@@ -32,15 +32,9 @@ name: iOS TestFlight ship (GitHub-hosted macOS)
 #
 # The in-repo wrapper prefers scripts/ios-fleet/, then
 # /Users/jay/apps/ios-fleet. App key `botfleet`, bundle `app.botfleet.ios`,
-# team `CC8UTF7ATG`. Versioning is 1.0.<commit count>, and CFBundleVersion is
-# that same integer (owner 2026-10-18); UTC timestamps are retired.
-#
-# The build number is planned ONCE per release, by the plan-build job below
-# (owner 2026-10-29): one shared merge-timestamp build, max(S, M + 1), where
-# S is the committer date of HEAD in America/Chicago as YYYYMMDDHHMM and M
-# is the highest build already in App Store Connect. The ship job receives
-# that single value as its --build and never plans its own, so a release
-# cannot upload two different builds.
+# team `CC8UTF7ATG`. The ship script captures the build start once in
+# America/Chicago as YYYYMMDDHHMM and preserves it through upload. App Store
+# Connect checks reject a stale build instead of choosing another number.
 
 on:
   push:
@@ -86,62 +80,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  plan-build:
-    name: Plan the shared release build (once)
-    if: github.event.repository.fork == false
-    # No Xcode here: --plan-build-only exits before the toolchain
-    # requirements, so this runs on a plain Ubuntu runner.
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      build: ${{ steps.plan.outputs.build }}
-    steps:
-      # Default depth is enough: the plan reads only HEAD (its committer
-      # date is the merge stamp S), never the history behind it.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # Same names the ship job loads: the plan consults App Store Connect,
-      # so it authenticates the same way. Values are masked, never printed.
-      - name: Load Infisical signing secrets
-        uses: ./.github/actions/infisical-secrets
-        with:
-          names: >-
-            APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8_BASE64
-            IOS_CERT_P12_BASE64 IOS_CERT_PASSWORD SENTRY_DSN SENTRY_AUTH_TOKEN
-          required: >-
-            APPLE_API_KEY_ID APPLE_API_ISSUER_ID APPLE_API_KEY_P8_BASE64
-            IOS_CERT_P12_BASE64 IOS_CERT_PASSWORD
-          project-id: ${{ secrets.INFISICAL_PROJECT_ID }}
-          token: ${{ secrets.INFISICAL_IOS_SHIP_READ_TOKEN }}
-        env:
-          GH_FALLBACK_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-          GH_FALLBACK_SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-
-      - name: Plan the shared release build
-        id: plan
-        env:
-          # The shared planner reads the credential from the store through its
-          # own bootstrap binding, never from the environment (INFISICAL.md
-          # section 12).  These two names ARE that binding:  a read-only service
-          # token that reaches Infisical, not a copy of the credential.  The
-          # token and the project id are the same pair the adjacent
-          # infisical-secrets action consumes, so the grant the action uses
-          # is the grant the planner uses.
-          INFISICAL_TOKEN: ${{ secrets.INFISICAL_IOS_SHIP_READ_TOKEN }}
-          INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
-        run: |
-          build="$(bash scripts/ios-ship-testflight.sh --plan-build-only)"
-          if [[ ! "$build" =~ ^[1-9][0-9]{11}$ ]]; then
-            echo "::error::plan-build produced no 12-digit merge-timestamp build"
-            exit 1
-          fi
-          echo "build=${build}" >> "$GITHUB_OUTPUT"
-
   ship:
     name: TestFlight archive + upload
-    needs: plan-build
     if: github.event.repository.fork == false
     # GitHub-hosted `xcode-27` image (actions/runner-images#14404): the iOS 27
     # deployment floor needs the iOS 27 SDK, which macos-latest (Xcode 26.x)
@@ -157,7 +97,7 @@ jobs:
       # BF-2707: the ASC query consumers in this job resolve their credential
       # from the store, not from the exported APPLE_API_* names (asc-api.mjs
       # ignores env copies per the owner ruling of Nov 22, 2026).  Bind the
-      # same read-only service token the plan job and the infisical-secrets
+      # same read-only service token the infisical-secrets
       # action use, at job level so every step here inherits it.  Without
       # this, asc_credential_available fails silently and the version plan
       # dies with "cannot read the released App Store version" (run
@@ -290,15 +230,8 @@ jobs:
           fi
           bash "$GITHUB_WORKSPACE/scripts/ios-appstore-gm-prepare.sh"
 
-      # Route through the in-repo wrapper. scripts/ios-ship-testflight.sh
-      # execs scripts/ios-fleet/ship-testflight.sh (BotFleet apps.json is
-      # app.botfleet.ios, 1.0.N).
-      #
-      # The build comes from the plan-build job: one shared value per
-      # release, passed as --build and never re-planned here. Standing gate
-      # is DEFAULT_MIN_INTERVAL_SEC=3600 (1 hour) in the fleet script. The
-      # 30-minute cron picks up an unbuilt merge on the next eligible hour;
-      # same-HEAD ticks still exit 0 without shipping.
+      # The ship script captures the build after its rate and same-HEAD
+      # gates. The scheduled backstop keeps the existing ship cadence.
       # BF-2707: the ASC query consumers resolve their credential from the
       # store through the job-level binding.  When that binding is missing
       # the pre-check (asc_credential_available) fails silently and the ship
@@ -337,7 +270,7 @@ jobs:
           # passed for that one step.  The publisher refuses GITHUB_TOKEN
           # outright, and it never arms auto-merge with one.
           GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: node scripts/ios-observe-ship.mjs bash scripts/ios-ship-testflight.sh --build "${{ needs.plan-build.outputs.build }}"
+        run: node scripts/ios-observe-ship.mjs bash scripts/ios-ship-testflight.sh
 
       # Standing TestFlight testers (asc-standing-testers skill): make sure the
       # three standing emails are in BotFleet's external beta group and the new
@@ -384,10 +317,10 @@ jobs:
           IOS_TF_READY_TIMEOUT_SEC: "300"
           IOS_SHIP_ARCHIVE_PATH: ${{ steps.ship.outputs.ios_ship_archive_path }}
           IOS_SHIP_ARCHIVE_COMMIT: ${{ steps.ship.outputs.ios_ship_commit }}
+          BUILD: ${{ steps.ship.outputs.ios_ship_build }}
         run: |
-          build="${{ needs.plan-build.outputs.build }}"
-          [[ "$build" =~ ^[1-9][0-9]{11}$ ]] || { echo "::error::missing planned build for post-sync tf-ready recheck"; exit 1; }
-          bash "$GITHUB_WORKSPACE/scripts/ios-post-sync-tf-ready.sh" "$build"
+          [[ "$BUILD" =~ ^[1-9][0-9]{11}$ ]] || { echo "::error::missing uploaded build for post-sync tf-ready recheck"; exit 1; }
+          bash "$GITHUB_WORKSPACE/scripts/ios-post-sync-tf-ready.sh" "$BUILD"
 
       - name: iOS ship summary (TestFlight readiness after sync)
         if: always() && steps.gate.outputs.should_ship == '1'

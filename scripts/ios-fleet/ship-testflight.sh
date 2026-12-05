@@ -17,9 +17,8 @@
 #   --allow-dirty      Allow shipping from a dirty git worktree
 #   --force-ship       Bypass min-interval + same-HEAD skip (emergency / owner)
 #   --sync-project-version  Write the resolved version into project.pbxproj
-#   --plan-build-only  Print the shared release build for a fixed marketing
-#                      version and exit before any Xcode requirement (the
-#                      release workflow's plan-build job; read-only)
+#   --plan-build-only  Print the legacy shared release plan for a fixed
+#                      marketing version and exit before Xcode (read-only)
 #   --allow-unverified-seq  Ship even if App Store Connect cannot be consulted
 #                           (dangerous: the marketing version and the build
 #                           number are then planned from unverified state)
@@ -50,6 +49,9 @@
 #       count, floored against that train);  with --build only the marketing
 #       version is still the automatic next patch.
 #   App Store Connect renders "<marketing> (<build>)", e.g. "1.0.237 (2360)".
+#   BotFleet ships use their own build start in America/Chicago (YYYYMMDDHHMM)
+#       and `fixedMarketingVersion`.  App Store Connect floors reject stale
+#       identities without changing the stamp or an explicit override.
 #
 # ---------------------------------------------------------------------------
 # WHAT IS HOLDING BACK AUTOMATIC SHIPPING: THE MIN-INTERVAL RATE LIMIT
@@ -943,6 +945,38 @@ asc_released_store_version() {
   printf '%s' "$out"
 }
 
+botfleet_require_fresh_build() {
+  local max_build
+  [[ "$BUILD_NUM" =~ ^[1-9][0-9]{11}$ ]] || die "BotFleet requires a 12-digit build number (YYYYMMDDHHMM); nothing shipped"
+  max_build="$(asc_max_build_this_platform)" || die "cannot verify BotFleet's highest iOS build; nothing shipped"
+  if [[ -n "$max_build" ]] && ! digits_gt "$BUILD_NUM" "$max_build"; then
+    die "BotFleet build ${BUILD_NUM} is at or below the highest iOS build ${max_build}; nothing shipped"
+  fi
+}
+
+botfleet_verify_release_identity() {
+  local released
+  local marketing_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+  [[ "$FIXED_MARKETING" =~ $marketing_pattern ]] || die "BotFleet requires fixedMarketingVersion in apps.json"
+  [[ "$MARKETING" =~ $marketing_pattern ]] || die "BotFleet marketing version must be X.Y.Z; nothing shipped"
+  released="$(asc_released_store_version "$ASC_PLATFORM")" || die "cannot read the released App Store version for ${BUNDLE_ID}; nothing shipped"
+  if ! python3 - "$MARKETING" "$FIXED_MARKETING" "$released" <<'PY'
+import sys
+
+def version(text):
+    parts = [int(part) for part in text.split(".")]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+candidate, floor = map(version, sys.argv[1:3])
+released = sys.argv[3]
+sys.exit(0 if candidate >= floor and (not released or candidate > version(released)) else 1)
+PY
+  then
+    die "BotFleet marketing version ${MARKETING} must meet the configured floor ${FIXED_MARKETING} and exceed the released App Store version ${released:-none}; nothing shipped"
+  fi
+  botfleet_require_fresh_build
+}
+
 asc_latest_marketing_patch() {
   local prefix="$1" plat="${2:-}" out rc errf
   if ! command -v "$ASC_NODE" >/dev/null 2>&1; then
@@ -1278,8 +1312,8 @@ _EARLY_SCHEME="$(json_get "$APP_KEY" scheme)"
 _EARLY_PROJECT="$(json_get "$APP_KEY" projectRel)"
 [[ -n "$_EARLY_BUNDLE" && -n "$_EARLY_SCHEME" && -n "$_EARLY_PROJECT" ]] || die "unknown app key or incomplete registry: $APP_KEY"
 
-# Read-only planner for the release workflow's plan-build job: print the one
-# shared release build and exit BEFORE the Xcode/toolchain requirements below,
+# Read-only legacy planner: print the shared release build and exit BEFORE
+# the Xcode/toolchain requirements below,
 # so the plan job runs on any runner (it needs only bash, git, python3, node
 # and curl).  Only stdout carries the build; every diagnostic is on stderr.
 # asc-api.mjs resolves its own credential; nothing is staged here.
@@ -1498,6 +1532,14 @@ if [[ -n "$UPLOAD_ONLY_IPA" ]]; then
   MARKETING="(from IPA)"
   BUILD_NUM="(from IPA)"
   log "version: taken from the existing IPA (--upload-only); sequence neither consulted nor consumed"
+elif [[ "$APP_KEY" == "botfleet" ]]; then
+  MARKETING="${FORCE_VERSION:-$FIXED_MARKETING}"
+  if [[ -n "$FORCE_BUILD" ]]; then
+    BUILD_NUM="$FORCE_BUILD"
+  else
+    BUILD_NUM="$(TZ=America/Chicago date +%Y%m%d%H%M)" || die "cannot read the BotFleet build start time"
+  fi
+  botfleet_verify_release_identity
 else
   PLAN_READY=1
 
@@ -1790,6 +1832,12 @@ if [[ -n "$UPLOAD_ONLY_IPA" ]]; then
     die "upload-only requires the App Store Connect credential in the store:  Infisical /asc for account ${ASC_SECRET_ACCOUNT} (ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8), or the read-only service token a hosted job binds"
   fi
   link_private_key "$ASC_KEY_PATH" "$ASC_KEY_ID"
+  if [[ "$APP_KEY" == "botfleet" ]]; then
+    ipa_version="$(ipa_manifest_versions "$UPLOAD_ONLY_IPA" "$BUNDLE_ID")" || die "cannot verify the BotFleet IPA bundle and version; nothing shipped"
+    MARKETING="${ipa_version%% *}"
+    BUILD_NUM="${ipa_version#* }"
+    botfleet_verify_release_identity
+  fi
   log "uploading existing package via altool (api key)"
   set +e
   xcrun altool --upload-package "$UPLOAD_ONLY_IPA" \
@@ -2087,6 +2135,7 @@ else
 # Prefer: export with destination=upload (uses Xcode session OR ASC if configured in Xcode)
 log "exporting + uploading to App Store Connect..."
 mkdir -p "$EXPORT_DIR"
+if [[ "$APP_KEY" == "botfleet" ]]; then botfleet_require_fresh_build; fi
 set +e
 xcodebuild -exportArchive \
   -archivePath "$ARCHIVE_PATH" \
@@ -2165,6 +2214,7 @@ if [[ "$AUTH_MODE" != "api_key" ]]; then
 fi
 
 link_private_key "${ASC_KEY_PATH}" "${ASC_KEY_ID}"
+if [[ "$APP_KEY" == "botfleet" ]]; then botfleet_require_fresh_build; fi
 log "uploading package via altool (api key)"
 set +e
 xcrun altool --upload-package "$PACKAGE" \
