@@ -1,7 +1,8 @@
 // Run with:  node --test deploy/linux-server/start.node-test.mjs
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +10,7 @@ import test from "node:test";
 
 const directory = dirname(fileURLToPath(import.meta.url));
 const startSh = join(directory, "start.sh");
+const commonSh = join(directory, "common.sh");
 
 // A fake node that records every invocation's argv and no-ops, so the
 // check-storage preflight passes and the server exec is observable.
@@ -101,3 +103,67 @@ test("start.sh rejects a bad heap with exit 2 before reaching the server", { ski
     }
   }
 }));
+
+async function probeHealth(t, responses) {
+  const root = mkdtempSync(join(tmpdir(), "botfleet-health-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "node", "bin"), { recursive: true });
+  symlinkSync(process.execPath, join(root, "node", "bin", "node"));
+
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    const { status = 200, body } = responses[Math.min(requests.length - 1, responses.length - 1)];
+    res.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
+    res.end(body);
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+
+  // Each sleep advances Bash's clock halfway through the wait budget.
+  // The real request and parser run twice at most, without wall-clock sleeps.
+  const script = `
+    set -euo pipefail
+    BF_ROOT="$2"
+    . "$1"
+    as_user() { "$@"; }
+    sleep() { SECONDS=$((SECONDS + 31)); }
+    wait_for_health "$3"
+  `;
+  const result = await new Promise((resolve, reject) => {
+    execFile("bash", ["-c", script, "health-fixture", commonSh, root, String(server.address().port)],
+      { timeout: 10_000 }, (error, stdout, stderr) => {
+        if (error && typeof error.code !== "number") return reject(error);
+        resolve({ status: error?.code ?? 0, stdout, stderr });
+      });
+  });
+  assert.deepEqual(requests, [["GET", "/api/health"], ["GET", "/api/health"]]);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, "");
+  return result.status;
+}
+
+test("Linux health wait polls past HTTP 200 while BotFleet boots", { skip: process.platform === "win32" }, async (t) => {
+  const status = await probeHealth(t, [
+    { body: '{"app":"botfleet","ready":false,"booting":true}' },
+    { body: '{"app":"botfleet","ready":true,"degraded":true}' },
+  ]);
+  assert.equal(status, 0);
+});
+
+test("Linux health wait times out on unsuitable responses", { skip: process.platform === "win32" }, async (t) => {
+  for (const [name, response] of Object.entries({
+    malformed: { body: '{"app":"botfleet",' },
+    "wrong app": { body: '{"app":"another-app","ready":true}' },
+    "still booting": { body: '{"app":"botfleet","ready":false}' },
+    "non-boolean readiness": { body: '{"app":"botfleet","ready":"true"}' },
+    "HTTP failure": { status: 503, body: '{"app":"botfleet","ready":true}' },
+  })) {
+    await t.test(name, async (subtest) => {
+      assert.equal(await probeHealth(subtest, [response]), 1);
+    });
+  }
+});

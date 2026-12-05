@@ -219,12 +219,24 @@ tailscale_dns_name() {
   printf '%s' "$name"
 }
 
-# Wait for the harness to answer its health route.
+# Wait for the BotFleet harness to finish booting. HTTP 200 alone means it is listening.
 wait_for_health() {
   local port="${1:-$HARNESS_PORT}"
   local deadline=$((SECONDS + 60))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if curl -fsS "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+    if (
+      set -o pipefail
+      curl -q --noproxy '*' --max-time 2 -fs "http://127.0.0.1:${port}/api/health" |
+        as_user "$BF_ROOT/node/bin/node" -e '
+          const { readFileSync } = require("node:fs");
+          try {
+            const health = JSON.parse(readFileSync(0, "utf8"));
+            process.exitCode = health?.app === "botfleet" && health.ready === true ? 0 : 1;
+          } catch {
+            process.exitCode = 1;
+          }
+        '
+    ) >/dev/null 2>&1; then
       return 0
     fi
     sleep 2

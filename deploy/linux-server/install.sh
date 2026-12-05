@@ -280,7 +280,7 @@ fi
 if wait_for_health "$HARNESS_PORT"; then
   note "the harness is healthy on 127.0.0.1:${HARNESS_PORT}"
 else
-  die "the harness did not answer http://127.0.0.1:${HARNESS_PORT}/api/health within 60s; check $BF_ROOT/logs/server.log"
+  die "the harness did not become ready at http://127.0.0.1:${HARNESS_PORT}/api/health within 60s; check $BF_ROOT/logs/server.log"
 fi
 
 dns_name="$(tailscale_dns_name || true)"
