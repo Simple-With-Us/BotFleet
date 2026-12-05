@@ -140,7 +140,7 @@ struct PhoneSettingsModelTests {
             "https://fixture.test", "http://fixture.local:8877", "http://192.0.2.8:8810", "http://192.0.2.8:8811",
         ])
         #expect(rows.map { $0.endpoint?.port } == [443, 8877, 8810, 8811])
-        #expect(rows.first { $0.endpoint?.port == 8810 }?.url == "192.0.2.8")
+        #expect(rows.map(\.url) == rows.map { $0.endpoint?.url ?? "" })
         #expect(Set(rows.map(\.id)).count == rows.count)
         #expect(rows.allSatisfy { $0.endpoint?.baseURL?.query == nil })
     }

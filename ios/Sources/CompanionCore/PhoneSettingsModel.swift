@@ -131,7 +131,7 @@ public enum PhoneSettingsDisplay {
     public static func routeRows(advertisement: CompanionEndpointAdvertisement) -> [PhoneRouteRow] {
         advertisement.endpoints.map { endpoint in
             PhoneRouteRow(
-                url: endpoint.displayAddress,
+                url: endpoint.url,
                 kindLabel: kindLabel(for: endpoint.kind),
                 protected: endpoint.protectsCredentials,
                 endpoint: endpoint
