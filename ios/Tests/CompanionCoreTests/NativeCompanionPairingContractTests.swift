@@ -295,6 +295,246 @@ struct NativeCompanionPairingContractTests {
         #expect(metadata.serverName == PairingFixture.serverName)
     }
 
+    private static func insertMainBot(into db: DatabaseService) async throws {
+        let rawBot = #"""
+        {"id":"bot-a","threadId":"thread-a","name":"Ava","title":"Assistant","description":"",
+        "notifications":false,"color":"#3366ff","unread":false,
+        "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
+        """#
+        try await db.upsertBot(StoredBotRecord(
+            id: "bot-a", name: "Ava", threadId: "thread-a", createdAt: 1, rawJSON: rawBot
+        ))
+    }
+
+    @Test("The paired phone hydrates the native fleet and pages exact in-thread message IDs")
+    func pairedPhoneReadsNativeFleetAndHistory() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertBot(StoredBotRecord(id: "invalid", name: "Invalid", createdAt: 2, rawJSON: "{}"))
+        let typed = Room(
+            id: "typed-room", threadId: "thread-typed", name: "Native Room", memberIds: ["bot-a"],
+            defaultResponder: .init(kind: "mentions"), bulletin: "", unread: false, createdAt: 2_000
+        )
+        try await db.insertNativeRoom(typed)
+        var duplicate = typed
+        duplicate.threadId = "thread-shadow"
+        duplicate.name = "Shadow"
+        try await db.upsertRoom(.init(
+            id: duplicate.id, name: duplicate.name, threadId: duplicate.threadId, createdAt: 1,
+            rawJSON: String(decoding: try JSONEncoder().encode(duplicate), as: UTF8.self)
+        ))
+        let rawRoom = #"""
+        {"id":"room-a","threadId":"thread-room","name":"Room","memberIds":["bot-a"],
+        "defaultResponder":{"kind":"mentions"},"bulletin":"","unread":false,"createdAt":1}
+        """#
+        try await db.upsertRoom(StoredRoomRecord(
+            id: "room-a", name: "Room", threadId: "thread-room", createdAt: 1, rawJSON: rawRoom
+        ))
+        for thread in [
+            ThreadRecord(id: "thread-a", title: "Main", botId: "bot-a"),
+            ThreadRecord(id: "thread-task", title: "Task", botId: "bot-a"),
+            ThreadRecord(id: "thread-room", title: "Room"),
+            ThreadRecord(id: "thread-orphan", title: "Orphan")
+        ] {
+            try await db.upsertThread(thread)
+        }
+
+        let rows: [(id: String, thread: String, role: String, time: Double)] = [
+            ("msg-c", "thread-a", "assistant", 10),
+            ("msg-a", "thread-a", "user", 10),
+            ("msg-b", "thread-a", "assistant", 10),
+            ("msg-d", "thread-a", "user", 11),
+            ("room-msg", "thread-room", "user", 11),
+            ("typed-msg", "thread-typed", "assistant", 11),
+            ("orphan-msg", "thread-orphan", "user", 11)
+        ]
+        for row in rows {
+            try await db.insertMessage(MessageRecord(
+                id: row.id, threadId: row.thread, role: row.role, content: row.id, createdAt: row.time
+            ))
+        }
+        let legacyBot = CompanionBotRecord(id: "legacy", name: "Legacy", title: "Fixture")
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code, bots: [legacyBot])
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let paired = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let client = harness.client(token: paired.token)
+        let fleet = try await client.fleet(messages: 1)
+        let bot = try #require(fleet.bots.first)
+        #expect(fleet.bots.map(\.id) == ["bot-a"])
+        #expect(bot.tasks?.map(\.threadId) == ["thread-task"])
+        #expect(bot.messages?.map(\.id) == ["msg-d"])
+        #expect(bot.messages?.first?.at == 11_000)
+        #expect(bot.hasMore == true)
+        #expect(fleet.usesChronologicalTranscript)
+        #expect(fleet.groups.map(\.id) == ["room-a", "typed-room"])
+        #expect(fleet.groups.last?.name == "Native Room")
+        #expect(fleet.groups.last?.messages?.map(\.id) == ["typed-msg"])
+        #expect(fleet.groups.first?.messages?.map(\.id) == ["room-msg"])
+        #expect(fleet.groups.first?.hasMore == false)
+        let zero = try await client.fleet(messages: 0)
+        #expect(zero.bots.first?.messages == [])
+        #expect(zero.bots.first?.hasMore == true)
+
+        let latest = try await client.messages(threadId: "thread-a", limit: 2)
+        #expect(latest.messages.map(\.id) == ["msg-c", "msg-d"])
+        #expect(latest.messages.map(\.at) == [10_000, 11_000])
+        #expect(latest.messages.map(\.role) == [.bot, .user])
+        #expect(latest.hasMore == true)
+        let before = try await client.messages(threadId: "thread-a", before: "msg-c", limit: 2)
+        #expect(before.messages.map(\.id) == ["msg-a", "msg-b"])
+        #expect(before.hasMore == false)
+        let around = try await client.messages(threadId: "thread-a", around: "msg-d", limit: 3)
+        #expect(around.messages.map(\.id) == ["msg-b", "msg-c", "msg-d"])
+        #expect(around.hasMore == true)
+        let firstWindow = try await client.messages(threadId: "thread-a", around: "msg-a", limit: 2)
+        #expect(firstWindow.messages.map(\.id) == ["msg-a", "msg-b"])
+        #expect(firstWindow.hasMore == false) // Newer rows do not affect the backwards cursor.
+        let middleWindow = try await client.messages(threadId: "thread-a", around: "msg-b", limit: 2)
+        #expect(middleWindow.messages.map(\.id) == ["msg-b", "msg-c"])
+        #expect(middleWindow.hasMore == true)
+        let roomPage = try await client.messages(threadId: "thread-room")
+        #expect(roomPage.messages.map(\.id) == ["room-msg"])
+        let typedPage = try await client.messages(threadId: "thread-typed", around: "typed-msg")
+        #expect(typedPage.messages.map(\.id) == ["typed-msg"])
+        #expect(typedPage.messages.first?.role == .bot)
+        let taskPage = try await client.messages(threadId: "thread-task")
+        #expect(taskPage.messages.isEmpty)
+        #expect(taskPage.hasMore == false)
+
+        let headers = ["Authorization": "Bearer \(paired.token)"]
+        let legacy = await server.handleRequest(.init(method: "GET", path: "/api/bots", headers: headers))
+        #expect(try JSONDecoder().decode([CompanionBotRecord].self, from: legacy.body) == [legacyBot])
+        for route in ["/api/threads/thread-a", "/api/threads/thread-a/messages"] {
+            let thread = await server.handleRequest(.init(method: "GET", path: route, headers: headers))
+            let body = try #require(JSONSerialization.jsonObject(with: thread.body) as? [String: Any])
+            #expect(body["id"] as? String == "thread-a")
+            #expect(body["hasMore"] == nil)
+            let messages = try #require(body["messages"] as? [[String: Any]])
+            #expect(messages.count == 4)
+            #expect(messages.contains { $0["content"] as? String == "msg-a" && $0["createdAt"] as? Double == 10 })
+        }
+        for query in [
+            "/api/threads/thread-a/messages?before=room-msg",
+            "/api/threads/thread-a/messages?around=missing",
+            "/api/threads/thread-missing/messages?limit=1",
+            "/api/threads/thread-orphan/messages?limit=1"
+        ] {
+            let response = await server.handleRequest(.init(method: "GET", path: query, headers: headers))
+            #expect(response.statusCode == 404)
+        }
+        // The old write/read DTO still works for a standalone thread. Only
+        // the phone's paged route requires a persisted bot or room owner.
+        let legacyPath = "/api/threads/legacy-standalone"
+        let legacyPost = await server.handleRequest(.init(
+            method: "POST", path: legacyPath + "/messages", headers: headers,
+            jsonString: #"{"id":"legacy-message","content":"Standalone fixture"}"#
+        ))
+        #expect(legacyPost.statusCode == 201)
+        for route in [legacyPath, legacyPath + "/messages"] {
+            let response = await server.handleRequest(.init(method: "GET", path: route, headers: headers))
+            #expect(response.statusCode == 200)
+            let body = try #require(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+            let messages = try #require(body["messages"] as? [[String: Any]])
+            #expect(messages.first?["id"] as? String == "legacy-message")
+            #expect(messages.first?["content"] as? String == "Standalone fixture")
+        }
+        let standalonePage = await #expect(throws: APIError.self) {
+            _ = try await client.messages(threadId: "legacy-standalone", limit: 1)
+        }
+        #expect(standalonePage?.statusCode == 404)
+
+        let zeroPage = try await client.messages(threadId: "thread-a", limit: 0)
+        #expect(zeroPage.messages.isEmpty)
+        #expect(zeroPage.hasMore == true)
+        let zeroBefore = try await client.messages(threadId: "thread-a", before: "msg-c", limit: 0)
+        #expect(zeroBefore.messages.isEmpty && zeroBefore.hasMore == true)
+        let zeroAround = try await client.messages(threadId: "thread-a", around: "msg-c", limit: 0)
+        #expect(zeroAround.messages.map(\.id) == ["msg-c"])
+        #expect(zeroAround.hasMore == true)
+        let maxPage = try await client.messages(threadId: "thread-a", limit: 200)
+        #expect(maxPage.messages.map(\.id) == ["msg-a", "msg-b", "msg-c", "msg-d"])
+        #expect(maxPage.hasMore == false)
+
+        let path = "/api/threads/thread-a/messages"
+        let emptyCursor = await server.handleRequest(.init(
+            method: "GET", path: path, queryItems: ["before": ""], headers: headers
+        ))
+        #expect(emptyCursor.statusCode == 200)
+        #expect(try JSONDecoder().decode(ThreadPage.self, from: emptyCursor.body).messages.map(\.id) ==
+                ["msg-a", "msg-b", "msg-c", "msg-d"])
+
+        let largestCursor = String(repeating: "a", count: CompanionFieldLimits.messageId)
+        let unknownCursor = await server.handleRequest(.init(
+            method: "GET", path: path, queryItems: ["before": largestCursor], headers: headers
+        ))
+        #expect(unknownCursor.statusCode == 404)
+
+        for badQuery in [
+            ["limit": "201"], ["limit": "0000"], ["limit": "-1"],
+            ["before": largestCursor + "a"], ["around": String(repeating: "é", count: 65)],
+            ["before": "msg-c\u{0000}extra"], ["before": "msg-a", "around": "msg-c"],
+        ] {
+            let response = await server.handleRequest(.init(
+                method: "GET", path: path, queryItems: badQuery, headers: headers
+            ))
+            #expect(response.statusCode == 400)
+        }
+
+        let forged = await #expect(throws: APIError.self) {
+            _ = try await harness.client(token: UUID().uuidString).fleet(messages: 1)
+        }
+        #expect(forged?.isUnauthorized == true)
+        let revoked = await server.revokeDevice(id: paired.device.id)
+        #expect(revoked)
+        let afterRevoke = await #expect(throws: APIError.self) {
+            _ = try await client.messages(threadId: "thread-a")
+        }
+        #expect(afterRevoke?.isUnauthorized == true)
+    }
+
+    @Test("A phone reads bounded native history through an ephemeral loopback listener")
+    func pairedPhoneReadsHistoryOverLoopback() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(ThreadRecord(id: "thread-a", title: "Main", botId: "bot-a"))
+        for index in 0..<204 {
+            try await db.insertMessage(MessageRecord(
+                id: "message-\(index)", threadId: "thread-a", role: "assistant",
+                content: "Fixture response", createdAt: Double(index)
+            ))
+        }
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let port = try #require(try await server.startListening(port: 0))
+        do {
+            let connection = Connection(name: "Loopback Fixture", host: "127.0.0.1", port: Int(port))
+            let paired = try await CompanionClient.pair(
+                connection: connection, credential: PairingFixture.code,
+                deviceName: PairingFixture.deviceName, session: session
+            )
+            let client = CompanionClient(connection: connection, token: paired.token, session: session)
+            let fleet = try await client.fleet(messages: 201)
+            #expect(fleet.bots.first?.messages?.count == 200)
+            #expect(fleet.bots.first?.messages?.last?.id == "message-203")
+            #expect(fleet.bots.first?.hasMore == true)
+            let page = try await client.messages(threadId: "thread-a", around: "message-102", limit: 200)
+            #expect(page.messages.count == 200)
+            #expect(page.messages.contains { $0.id == "message-102" })
+            #expect(page.messages.first?.at == 3_000)
+            #expect(page.hasMore == true)
+        } catch {
+            await server.stopListening()
+            throw error
+        }
+        await server.stopListening()
+        #expect(await server.listeningPort == nil)
+    }
+
     @Test("The QR credential pairs the real client and spends the manual code with it")
     func qrCredentialPairsThroughTheRealClient() async throws {
         let db = try DatabaseService(path: ":memory:")
@@ -551,7 +791,7 @@ struct NativeCompanionPairingContractTests {
         }
         #expect(unauthenticated?.isUnauthorized == true)
         let unpaired = await #expect(throws: APIError.self) {
-            _ = try await harness.client(token: "bf_tok_not_paired").connectionMetadata()
+            _ = try await harness.client(token: UUID().uuidString).connectionMetadata()
         }
         #expect(unpaired?.isUnauthorized == true)
 
