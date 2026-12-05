@@ -331,6 +331,7 @@ test("stable promotion refuses bad inputs, release state, artifacts and backward
     [{ corruptMetadata: true }, /does not match its metadata/],
     [{ foreignEnclosure: true }, /this release's verified ZIP/],
     [{ latest: "v0.1.0-202612040000-native" }, /newer than the current native channel/],
+    [{ otherNativeTags: ["v0.1.0-202612040000-native"] }, /newer than the current native channel/],
     [{ latest: "v1.0.2040", otherNativeTags: ["v0.1.0-202612040000-native"] }, /newer than the current native channel/],
   ]) {
     const result = runPromotion(fixture);
