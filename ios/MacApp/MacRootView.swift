@@ -1005,6 +1005,8 @@ struct MacComposerBar: View {
             HStack(alignment: .bottom, spacing: 9) {
                 composerInput
 
+                let voiceState = session.voiceState
+                let dictationAction = Self.microphoneActionLabel(for: voiceState)
                 Button(action: {
                     inputText = session.toggleComposerDictation(currentDraft: inputText)
                 }) {
@@ -1016,8 +1018,9 @@ struct MacComposerBar: View {
                         .foregroundColor(microphoneTintColor)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(session.voiceState.accessibilityLabel)
-                .help(session.voiceState.accessibilityLabel)
+                .accessibilityLabel(dictationAction)
+                .accessibilityValue(voiceState == .idle ? "" : voiceState.accessibilityLabel)
+                .help(dictationAction)
 
                 if session.hasActiveTurnOnScreen {
                     Button(action: {
@@ -1102,6 +1105,16 @@ struct MacComposerBar: View {
                     .strokeBorder(inputFocus.wrappedValue == .composer ? Color.accentColor : Color.secondary.opacity(0.25))
                     .allowsHitTesting(false)
             }
+    }
+
+    private static func microphoneActionLabel(for state: MacVoiceCaptureState) -> String {
+        switch state {
+        case .idle: return "Dictate Message"
+        case .starting: return "Cancel Dictation"
+        case .recording: return "Stop Dictation"
+        case .paused: return "Restart Dictation"
+        case .failed: return "Retry Dictation"
+        }
     }
 
     private var microphoneSymbolName: String {

@@ -1002,10 +1002,58 @@ public actor DatabaseService {
     // MARK: - Message Operations
 
     public func insertMessage(_ message: MessageRecord) throws {
+        _ = try writeMessage(message, insertOnly: false)
+    }
+
+    enum CompanionPromptClaim: Sendable {
+        case stored
+        case duplicate
+        case invalidMessageId
+        case conversationUnavailable
+    }
+
+    /// Recheck the paired conversation and claim the prompt in one transaction.
+    /// A deleted conversation cannot be recreated by an in-flight send.
+    func claimCompanionPrompt(_ message: MessageRecord, botId: String, roomId: String?) throws -> CompanionPromptClaim {
+        guard !message.id.isEmpty, !message.id.utf8.contains(0) else { return .invalidMessageId }
+        guard !message.threadId.isEmpty, !message.threadId.utf8.contains(0),
+              !botId.isEmpty, !botId.utf8.contains(0),
+              roomId.map({ !$0.isEmpty && !$0.utf8.contains(0) }) ?? true else { return .conversationUnavailable }
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let claim: CompanionPromptClaim
+            if try canClaimCompanionPrompt(threadId: message.threadId, botId: botId, roomId: roomId) {
+                try Task.checkCancellation()
+                claim = try writeMessage(message, insertOnly: true) ? .stored : .duplicate
+            } else {
+                claim = .conversationUnavailable
+            }
+            try execute(sql: "COMMIT;")
+            return claim
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func canClaimCompanionPrompt(threadId: String, botId: String, roomId: String?) throws -> Bool {
+        guard let thread = try loadThread(id: threadId),
+              thread.id.utf8.elementsEqual(threadId.utf8),
+              try containsBot(id: botId) else { return false }
+        if let roomId {
+            guard thread.botId == nil,
+                  let room = try loadRoom(id: roomId),
+                  room.id.utf8.elementsEqual(roomId.utf8),
+                  room.threadId.utf8.elementsEqual(threadId.utf8) else { return false }
+            return room.memberIds.contains { $0.utf8.elementsEqual(botId.utf8) }
+        }
+        return thread.botId?.utf8.elementsEqual(botId.utf8) == true
+    }
+
+    private func writeMessage(_ message: MessageRecord, insertOnly: Bool) throws -> Bool {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let sql = """
-        INSERT INTO messages (id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        let conflictClause = insertOnly ? "ON CONFLICT(id) DO NOTHING;" : """
         ON CONFLICT(id) DO UPDATE SET
             thread_id = excluded.thread_id,
             role = excluded.role,
@@ -1016,6 +1064,11 @@ public actor DatabaseService {
             active_leaf_id = excluded.active_leaf_id,
             metadata_json = excluded.metadata_json
         WHERE messages.thread_id = excluded.thread_id;
+        """
+        let sql = """
+        INSERT INTO messages (id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        \(conflictClause)
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -1056,6 +1109,7 @@ public actor DatabaseService {
         // owned by another thread.  That is refused rather than allowed to
         // move the message out of the thread that has it.
         if sqlite3_changes(db) == 0 {
+            if insertOnly { return false }
             try throwIfOwnedByAnotherThread(message)
         }
 
@@ -1070,6 +1124,28 @@ public actor DatabaseService {
         sqlite3_bind_text(updateStmt, 2, (message.threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
         guard sqlite3_step(updateStmt) == SQLITE_DONE else {
             throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        return true
+    }
+
+    func loadMessage(id: String) throws -> MessageRecord? {
+        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json
+        FROM messages WHERE id = ?1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return messageRecord(from: stmt)
+        case SQLITE_DONE: return nil
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
     }
 
@@ -1271,6 +1347,21 @@ public actor DatabaseService {
         }
     }
 
+    func companionTranscriptExportSnapshot(
+        threadId: String, includeMessages: Bool
+    ) throws -> NativeConversationTranscriptExport.Snapshot? {
+        // Keep the owner and every page on the same SQLite snapshot, including
+        // when a second connection is updating the fleet.
+        try execute(sql: "BEGIN DEFERRED TRANSACTION;")
+        defer { try? execute(sql: "ROLLBACK;") }
+        let owners = try companionConversationOwners(threadIDs: [threadId], forExport: true)
+        guard let owner = owners[Data(threadId.utf8)] else { return nil }
+        return .init(
+            conversation: .init(name: owner.exportTitle ?? owner.name, botName: owner.botId.map { _ in owner.name }),
+            records: includeMessages ? try loadAllMessages(forThread: threadId) : []
+        )
+    }
+
     private func loadMessagePage(
         forThread threadId: String,
         limit: Int,
@@ -1370,6 +1461,7 @@ public actor DatabaseService {
         let botId: String?
         let groupId: String?
         let name: String
+        var exportTitle: String? = nil
     }
 
     typealias CompanionSearchHit = (message: Message, threadId: String, snippet: String, owner: CompanionSearchOwner)
@@ -1423,7 +1515,7 @@ public actor DatabaseService {
             matches.map { (Data($0.record.threadId.utf8), $0.record.threadId) },
             uniquingKeysWith: { first, _ in first }
         )
-        let owners = try companionSearchOwners(threadIDs: Array(threads.values))
+        let owners = try companionConversationOwners(threadIDs: Array(threads.values))
         let candidates = matches.compactMap { record, snippet
             -> (message: Message, threadId: String, snippet: String?, owner: CompanionSearchOwner)? in
             guard NativeCompanionServer.isValidIdentifier(record.threadId), !record.id.isEmpty,
@@ -1447,9 +1539,17 @@ public actor DatabaseService {
         }
     }
 
-    private func companionSearchOwners(threadIDs: [String]) throws -> [Data: CompanionSearchOwner] {
+    private func companionConversationOwners(
+        threadIDs: [String], forExport: Bool = false
+    ) throws -> [Data: CompanionSearchOwner] {
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
         let slots = threadIDs.indices.map { "?\($0 + 1)" }.joined(separator: ", ")
+        let retainedBots = forExport ? """
+            UNION ALL
+            SELECT threads.id, bots.id, bots.name, bots.raw_json, 'retainedBot', 1
+            FROM threads JOIN bots ON threads.bot_id = bots.id
+            WHERE threads.id IN (\(slots)) AND (bots.thread_id IS NULL OR bots.thread_id <> threads.id)
+            """ : ""
         let sql = """
         WITH owners AS (
             SELECT thread_id, id, name, raw_json AS payload, 'bot' AS kind, 1 AS unique_id
@@ -1462,8 +1562,9 @@ public actor DatabaseService {
             SELECT thread_id, id, '', settings_json, 'nativeRoom',
                 NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.id = native_rooms.id)
             FROM native_rooms WHERE thread_id IN (\(slots))
+            \(retainedBots)
         )
-        SELECT owners.*, threads.id IS NOT NULL, threads.bot_id
+        SELECT owners.*, threads.id IS NOT NULL, threads.bot_id, threads.title
         FROM owners LEFT JOIN threads ON threads.id = owners.thread_id;
         """
         var stmt: OpaquePointer?
@@ -1490,6 +1591,10 @@ public actor DatabaseService {
             let uniqueID = sqlite3_column_int(stmt, 5) != 0
             let hasThread = sqlite3_column_int(stmt, 6) != 0
             let threadBotID = sqlite3_column_text(stmt, 7).map { String(cString: $0) }
+            let storedTitle = forExport ? sqlite3_column_text(stmt, 8).flatMap { column -> String? in
+                let title = String(cString: column)
+                return title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title
+            } : nil
             step = sqlite3_step(stmt)
             guard seen.insert(key).inserted else {
                 owners.removeValue(forKey: key)
@@ -1497,21 +1602,30 @@ public actor DatabaseService {
             }
             guard uniqueID, !id.isEmpty else { continue }
             switch kind {
-            case "bot":
+            case "bot", "retainedBot":
                 guard (!hasThread || threadBotID?.utf8.elementsEqual(id.utf8) == true),
                       let bot = try? decoder.decode(Bot.self, from: payload),
                       bot.id.utf8.elementsEqual(id.utf8),
-                      bot.threadId.utf8.elementsEqual(threadID.utf8) else { continue }
-                owners[key] = CompanionSearchOwner(botId: id, groupId: nil, name: name)
+                      kind == "retainedBot" || bot.threadId.utf8.elementsEqual(threadID.utf8) else { continue }
+                let title = forExport ? Self.exportTaskTitle(threadID, tasks: bot.tasks) : nil
+                let retainedTitle = kind == "retainedBot" && storedTitle != threadID ? storedTitle : nil
+                owners[key] = CompanionSearchOwner(
+                    botId: id, groupId: nil, name: name, exportTitle: title ?? retainedTitle
+                )
             case "room":
                 guard threadBotID == nil, let room = try? decoder.decode(Room.self, from: payload),
                       room.id.utf8.elementsEqual(id.utf8),
                       room.threadId.utf8.elementsEqual(threadID.utf8) else { continue }
-                owners[key] = CompanionSearchOwner(botId: nil, groupId: id, name: name)
+                owners[key] = CompanionSearchOwner(
+                    botId: nil, groupId: id, name: name,
+                    exportTitle: forExport ? Self.exportTaskTitle(threadID, tasks: room.tasks) : nil
+                )
             case "nativeRoom":
                 guard hasThread, threadBotID == nil,
                       let settings = try? decoder.decode(NativeRoomSettings.self, from: payload) else { continue }
-                owners[key] = CompanionSearchOwner(botId: nil, groupId: id, name: settings.name)
+                owners[key] = CompanionSearchOwner(
+                    botId: nil, groupId: id, name: settings.name, exportTitle: storedTitle
+                )
             default:
                 continue
             }
@@ -1520,6 +1634,13 @@ public actor DatabaseService {
             throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
         return owners
+    }
+
+    private static func exportTaskTitle(_ threadID: String, tasks: [BotTask]?) -> String? {
+        tasks?.first {
+            $0.threadId.utf8.elementsEqual(threadID.utf8) &&
+                !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }?.title
     }
 
     struct TranscriptSearchCursor: Sendable {
@@ -2464,7 +2585,11 @@ public actor DatabaseService {
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: break
+        case SQLITE_DONE: return nil
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
 
         let threadId = String(cString: sqlite3_column_text(stmt, 0))
         let title = String(cString: sqlite3_column_text(stmt, 1))
