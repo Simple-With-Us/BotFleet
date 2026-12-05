@@ -61,40 +61,31 @@ internal func isGroupableProse(_ message: Message) -> Bool {
 
 /// Group consecutive same-speaker messages, preserving order and identity.
 public func groupMessageRuns(_ messages: [Message]) -> [TranscriptItem] {
+    guard !messages.isEmpty else { return [] }
     var items: [TranscriptItem] = []
-    var run: [Message] = []
+    var runStart = 0
 
-    func flush() {
-        if run.count > 1 {
-            items.append(.run(id: run[0].id, messages: run))
-        } else {
-            for msg in run { items.append(.message(msg)) }
-        }
-        run.removeAll()
+    func item(from start: Int, to end: Int) -> TranscriptItem {
+        if end - start == 1 { return .message(messages[start]) }
+        return .run(id: messages[start].id, messages: Array(messages[start..<end]))
     }
 
-    for message in messages {
-        guard let previous = run.last else {
-            // The first message always opens a run.  Emitting it straight to
-            // `items` instead is why text messages could never group: the next
-            // one would find `run` empty and start over.
-            run.append(message)
-            continue
-        }
+    // Keep the pending run in the input array. Only a folded row needs to
+    // allocate an array of its own.
+    for index in 1..<messages.count {
+        let previous = messages[index - 1]
+        let message = messages[index]
         // A tool step joins only a run of other tool steps, and prose joins
         // only a run of other prose.  That keeps a text bubble between two
         // tools ending that run rather than being swallowed by it, while
         // still letting a text turn form a group of its own.
         let bothTools = isGroupableTool(previous) && isGroupableTool(message)
         let bothText = isGroupableProse(previous) && isGroupableProse(message)
-        if (bothTools || bothText) && messagesShareGroup(previous, message) {
-            run.append(message)
-        } else {
-            flush()
-            run.append(message)
-        }
+        if (bothTools || bothText) && messagesShareGroup(previous, message) { continue }
+        items.append(item(from: runStart, to: index))
+        runStart = index
     }
-    flush()
+    items.append(item(from: runStart, to: messages.count))
     return items
 }
 
