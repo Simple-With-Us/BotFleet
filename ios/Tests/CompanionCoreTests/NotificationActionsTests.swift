@@ -164,6 +164,66 @@ final class NotificationActionsTests: XCTestCase {
         )
     }
 
+    func testFollowUpPreservesTheOriginalOpenTarget() throws {
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(payload))
+        XCTAssertEqual(
+            NotificationTarget.actionRoute(
+                actionIdentifier: NotificationActionIdentifier.open, userInfo: target.followUpUserInfo
+            ),
+            .open(target)
+        )
+        let legacy = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(payloadWithoutRequestId))
+        XCTAssertNil(legacy.followUpUserInfo["requestId"])
+    }
+
+    func testExactCardWaitsForItsOwnThreadPageAndNeverTargetsAnotherCard() throws {
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(payload))
+        let threadID = target.threadId
+        var state = CompanionState()
+        state.messages["other-thread"] = [requestCard("foreign", requestID: "req-9")]
+        state.messages[threadID] = [requestCard("other", requestID: "req-8")]
+
+        XCTAssertNil(target.pendingCardMessageID(in: state, resolvedThreadID: threadID, activeLeafID: nil))
+        XCTAssertNil(target.pendingCardMessageID(in: state, resolvedThreadID: "other-thread", activeLeafID: nil))
+
+        let exact = requestCard("exact", requestID: "req-9")
+        state.merge(ThreadPage(messages: [exact], hasMore: true), intoThread: threadID)
+        XCTAssertEqual(target.pendingCardMessageID(in: state, resolvedThreadID: threadID, activeLeafID: nil), exact.id)
+        // An exact card on a different branch is not visible in the opened chat.
+        XCTAssertNil(target.pendingCardMessageID(in: state, resolvedThreadID: threadID, activeLeafID: "other"))
+
+        let legacy = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(payloadWithoutRequestId))
+        XCTAssertNil(legacy.pendingCardMessageID(in: state, resolvedThreadID: threadID, activeLeafID: nil))
+    }
+
+    func testExactCardRejectsExpiredAmbiguousOrWrongKindRequests() throws {
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(payload))
+        let question = try XCTUnwrap(NotificationTarget(
+            botId: target.botId, threadId: target.threadId, requestId: "req-9", kind: "question"
+        ))
+        var state = CompanionState()
+        state.messages[target.threadId] = [requestCard("answered", requestID: "req-9", answered: "Allow")]
+        XCTAssertNil(target.pendingCardMessageID(in: state, resolvedThreadID: target.threadId, activeLeafID: nil))
+
+        state.messages[target.threadId] = [
+            requestCard("duplicate-one", requestID: "req-9"), requestCard("duplicate-two", requestID: "req-9"),
+        ]
+        XCTAssertNil(target.pendingCardMessageID(in: state, resolvedThreadID: target.threadId, activeLeafID: nil))
+
+        state.messages[target.threadId] = [requestCard("question", requestID: "req-9", tool: nil)]
+        XCTAssertNil(target.pendingCardMessageID(in: state, resolvedThreadID: target.threadId, activeLeafID: nil))
+        XCTAssertEqual(question.pendingCardMessageID(in: state, resolvedThreadID: target.threadId, activeLeafID: nil), "question")
+    }
+
+    private func requestCard(_ id: String, requestID: String, answered: String? = nil, tool: String? = "Fixture Tool") -> Message {
+        var message = Message(id: id, role: .bot, kind: .options, at: 1)
+        message.card = OptionCard(
+            title: "Fixture Request", subtitle: "", options: ["Allow"], answered: answered, dismissed: nil,
+            requestId: requestID, tool: tool, held: nil, allowKey: nil
+        )
+        return message
+    }
+
     func testDismissActionIsANoOp() {
         XCTAssertEqual(
             NotificationTarget.actionRoute(actionIdentifier: UNNotificationDismissActionIdentifier, userInfo: payload),
