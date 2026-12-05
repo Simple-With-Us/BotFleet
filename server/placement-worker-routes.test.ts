@@ -11,6 +11,7 @@ import { PlacementPayloadSpool } from "./placement-payloads.ts";
 import { openPlacementStore, type PlacementStore } from "./placement-store.ts";
 import { createWorkerRequestBoundary, type WorkerAuthorization } from "./placement-worker-auth.ts";
 import { createWorkerTransport } from "./placement-worker-routes.ts";
+import { redactSecretsInText } from "./redact.ts";
 
 const controllerId: HostId = "server:11111111-1111-4111-8111-111111111111";
 const workerId: HostId = "mac:22222222-2222-4222-8222-222222222222";
@@ -121,7 +122,7 @@ describe("placement worker routes", () => {
     expect(assigned.body).toMatchObject({ accepted: true, lease: { jobId: "job-1", host: workerId } });
     const leaseId = leaseIdOf(assigned.body);
     expect((await send("payload", { ...fence, jobId: "job-1", leaseId })).body)
-      .toMatchObject({ accepted: true, command: "printf 'fixture-payload'", cwd: "/fixture", timeoutMs: 60_000 });
+      .toMatchObject({ accepted: true, command: "printf 'fixture-payload'", cwd: "/fixture", timeoutMs: 60_000, reportOutput: true });
     await send("heartbeat", heartbeat([leaseId]));
     expect(service.job("job-1")?.status).toBe("running");
     expect((await send("report", report(leaseId))).body).toMatchObject({ accepted: true });
@@ -161,6 +162,41 @@ describe("placement worker routes", () => {
     expect((await send("report", report(leaseId))).body).toMatchObject({ accepted: true });
     expect(service.job("job-1")?.report?.endedAt).toBe(2000);
     expect((await send("report", { ...report(leaseId), endedAt: 3000 })).body).toMatchObject({ accepted: false });
+  });
+
+  it("validates the output byte limit and keeps only the redacted output of an accepted report", async () => {
+    const { service, store } = controller();
+    const { send } = await harness(service);
+    service.enqueue(job());
+    await enrolled(send);
+    await enrolled(send, otherId);
+    const leaseId = leaseIdOf((await send("assignment", fence)).body);
+    await send("payload", { ...fence, jobId: "job-1", leaseId });
+    await send("heartbeat", heartbeat([leaseId]));
+    expect(service.ownerJobOutput(initial, "job-1")).toBeNull();
+
+    const oversized = { text: "é".repeat(8193), truncated: false };
+    expect((await send("report", { ...report(leaseId), output: oversized })).status).toBe(400);
+    expect(service.job("job-1")?.status).toBe("running");
+
+    const syntheticSecret = `sk-${"fixture".repeat(4)}`;
+    const output = { text: `shell evidence ${syntheticSecret}\n`, truncated: true };
+    const completed = { ...report(leaseId), output };
+    expect((await send("report", { ...completed, leaseId: "wrong-lease" })).body).toMatchObject({ accepted: false });
+    expect((await send("report", completed, otherId)).body).toMatchObject({ accepted: false });
+    expect(service.ownerJobOutput(initial, "job-1")).toBeNull();
+
+    expect((await send("report", completed)).body).toMatchObject({ accepted: true });
+    expect((await send("report", completed)).body).toMatchObject({ accepted: true });
+    expect((await send("report", { ...completed, output: { ...output, text: "changed" } })).body).toMatchObject({ accepted: false });
+    expect((await send("report", { ...completed, output: { ...output, truncated: false } })).body).toMatchObject({ accepted: false });
+
+    const redacted = redactSecretsInText(output.text);
+    expect(redacted).not.toContain(syntheticSecret);
+    expect(service.ownerJobOutput(initial, "job-1")).toEqual({ text: redacted, truncated: true });
+    expect(service.ownerJobOutput({ ...initial, epoch: 1 }, "job-1")).toBeNull();
+    expect(store.readScope({ reportOutputJobId: "job-1" }).reportOutput?.output).toEqual({ text: redacted, truncated: true });
+    expect(JSON.stringify(store.readScope({ reportOutputJobId: "job-1" }))).not.toContain(syntheticSecret);
   });
 
   it("gives the oldest eligible job first, and a second host cannot take a held one", async () => {

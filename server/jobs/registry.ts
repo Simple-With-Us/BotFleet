@@ -58,6 +58,7 @@ import {
   JOB_CAP_PER_HOST,
   JOB_CAP_PER_THREAD,
   JOB_DEFAULT_MINUTES,
+  JOB_FINISHED_MAX_AGE_MS,
   JOB_LOG_MAX_BYTES,
   JOB_MODEL_MAX_MINUTES,
   JOB_OWNER_MAX_MINUTES,
@@ -74,7 +75,7 @@ import {
 } from "../../shared/jobs.ts";
 import { writeFileAtomic } from "../atomic.ts";
 import { loadHostId } from "../host-id.ts";
-import { HOST_ID_PATTERN, type HostId, type PlacementMode } from "../../shared/placement.ts";
+import { HOST_ID_PATTERN, type HostId, type PlacementJobOutput, type PlacementMode } from "../../shared/placement.ts";
 import type { PlacementControllerBridge } from "../placement-controller-bridge.ts";
 import type { PlacementWorkerRuntime } from "../placement-worker-runtime.ts";
 import { redactSecretsInText } from "../redact.ts";
@@ -262,6 +263,8 @@ export interface JobOutputChunk {
   dropped: number;
   /** Bytes of a line the job is still printing, held back until it ends. */
   held: number;
+  /** The worker omitted subsequent output at its capture limit. */
+  captureTruncated?: true;
 }
 
 export interface OwnerOutput {
@@ -273,6 +276,8 @@ export interface OwnerOutput {
   end: number;
   /** Logical bytes no longer on disk (the 8 MiB cap). */
   dropped: number;
+  /** The worker omitted subsequent output at its capture limit. */
+  captureTruncated?: true;
 }
 
 export interface JobRegistryDeps {
@@ -373,7 +378,7 @@ const FORGET_CHECK_MS = 60_000;
 /** The logs of finished jobs are kept for a week, and no more than this much
  *  of them: the oldest go first.  (500 records of 8 MiB each would be 4 GiB on
  *  a Mac whose disk gates sit at 2 GB free.) */
-export const JOB_FINISHED_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+export { JOB_FINISHED_MAX_AGE_MS } from "../../shared/jobs.ts";
 export const JOB_FINISHED_LOG_BUDGET_BYTES = 256 * 1024 * 1024;
 
 /** A waiting deadline independent of the execution timeout. */
@@ -529,9 +534,26 @@ function utf8Boundary(buffer: Buffer, length: number): number {
   return end;
 }
 
+/** The capture was redacted before storage. Byte paging only needs to
+ *  preserve complete UTF-8 characters. */
+function readWorkerCapture(capture: PlacementJobOutput, since: number | undefined, limit: number): OwnerOutput {
+  const bytes = Buffer.from(capture.text);
+  const end = bytes.length;
+  let from = Math.max(0, Math.min(since ?? end - limit, end));
+  while (from < end && (bytes[from]! & 0xc0) === 0x80) from += 1;
+  const available = bytes.subarray(from);
+  const to = from + utf8Boundary(available, Math.min(available.length, limit));
+  const output: OwnerOutput = {
+    text: bytes.subarray(from, to).toString("utf8"), from, to, end, dropped: 0,
+  };
+  if (capture.truncated) output.captureTruncated = true;
+  return output;
+}
+
 export class JobRegistry {
   private readonly passive: boolean;
   private readonly records = new Map<string, JobRecord>();
+  private readonly placementOutputCursors = new Map<string, number>();
   private readonly deps: JobRegistryDeps;
   private readonly now: () => number;
   private readonly probe: HostProbe;
@@ -644,18 +666,17 @@ export class JobRegistry {
 
   get(id: string): JobSnapshot | null {
     const record = this.records.get(id);
-    return record ? this.snapshot(record) : null;
+    return record ? this.snapshot(record) : this.deps.placementBridge?.getJob(id) ?? null;
   }
 
   /** Every job, or one bot's or one thread's, in display order. */
   list(filter: { botId?: string; threadId?: string } = {}): JobSnapshot[] {
-    return sortJobsForDisplay(
-      [...this.records.values()].filter(
-        (record) =>
-          (filter.botId === undefined || record.botId === filter.botId) &&
-          (filter.threadId === undefined || record.threadId === filter.threadId),
-      ),
-    ).map((record) => this.snapshot(record));
+    const matches = (job: Pick<JobSnapshot, "botId" | "threadId">): boolean =>
+      (filter.botId === undefined || job.botId === filter.botId) &&
+      (filter.threadId === undefined || job.threadId === filter.threadId);
+    const local = [...this.records.values()].filter(matches).map((record) => this.snapshot(record));
+    const placed = this.deps.placementBridge?.listJobs().filter((job) => !this.records.has(job.id) && matches(job)) ?? [];
+    return sortJobsForDisplay([...local, ...placed]);
   }
 
   /** What one thread's frame carries: every running job, and its newest
@@ -669,11 +690,26 @@ export class JobRegistry {
 
   /** Threads that hold any job, for a client that just connected. */
   threads(): string[] {
-    return [...new Set([...this.records.values()].map((record) => record.threadId))];
+    const threads = new Set([...this.records.values()].map((record) => record.threadId));
+    for (const job of this.deps.placementBridge?.listJobs() ?? []) {
+      if (!this.records.has(job.id)) threads.add(job.threadId);
+    }
+    return [...threads];
   }
 
   running(filter: { botId?: string; threadId?: string } = {}): JobSnapshot[] {
     return this.list(filter).filter(isJobActive);
+  }
+
+  /** Publish controller state through the same thread frames as local jobs. */
+  placementJobsChanged(threadIds: readonly string[]): void {
+    const changedThreads = new Set(threadIds);
+    for (const threadId of changedThreads) this.changed(threadId);
+    for (const id of this.endWaiters.keys()) {
+      if (this.records.has(id)) continue;
+      const placed = this.deps.placementBridge?.getJob(id);
+      if (placed && changedThreads.has(placed.threadId) && !isJobActive(placed)) this.resolveEndWaiters(id);
+    }
   }
 
   // ── start ─────────────────────────────────────────────────────────────
@@ -826,8 +862,15 @@ export class JobRegistry {
     });
     if (admission?.kind === "refused") return { ok: false, error: admission.reason };
     if (admission?.kind === "queued") {
-      const queuedNote = `Queued: ${admission.queuedReason}.  It will start when a host takes it; use bash instead if the command is short.`;
-      return { ok: true, job: this.snapshot(this.queuedView(admission, request, command, minutes, now)), note: note ? `${note}  ${queuedNote}` : queuedNote };
+      const queuedNote = `Waiting for a worker (${admission.queuedReason}).`;
+      const owned = this.deps.placementBridge?.getJob(admission.jobId);
+      const visible = owned?.botId === request.botId && owned.threadId === request.threadId ? owned : undefined;
+      if (visible) this.changed(request.threadId);
+      return {
+        ok: true,
+        job: visible ?? this.snapshot(this.queuedView(admission, request, command, minutes, now)),
+        note: note ? `${note}\u00A0 ${queuedNote}` : queuedNote,
+      };
     }
 
     const queuedReason = this.queueReasonFor(settings) ?? undefined;
@@ -1030,7 +1073,26 @@ export class JobRegistry {
    *  advancing the model's own cursor. */
   readForModel(id: string, maxBytes: number): JobOutputChunk | null {
     const record = this.records.get(id);
-    if (!record) return null;
+    if (!record) {
+      const capture = this.readPlacedOutput(id);
+      if (!capture) {
+        this.placementOutputCursors.delete(id);
+        return null;
+      }
+      const cursor = this.placementOutputCursors.get(id);
+      const chunk = readWorkerCapture(capture, cursor ?? 0, maxBytes);
+      this.placementOutputCursors.delete(id);
+      this.placementOutputCursors.set(id, chunk.to);
+      if (this.placementOutputCursors.size > JOB_RECORD_MAX) {
+        const oldest = this.placementOutputCursors.keys().next().value;
+        if (oldest !== undefined) this.placementOutputCursors.delete(oldest);
+      }
+      const output: JobOutputChunk = {
+        text: chunk.text, remaining: chunk.end - chunk.to, dropped: 0, held: 0,
+      };
+      if (cursor === undefined && chunk.captureTruncated) output.captureTruncated = true;
+      return output;
+    }
     const chunk = this.readLog(record, record.modelCursor, maxBytes);
     record.modelCursor = chunk.to;
     return {
@@ -1045,7 +1107,10 @@ export class JobRegistry {
    *  bytes when no offset is given.  Read-only apart from the owner cursor. */
   readForOwner(id: string, options: { since?: number; limit: number }): OwnerOutput | null {
     const record = this.records.get(id);
-    if (!record) return null;
+    if (!record) {
+      const capture = this.readPlacedOutput(id);
+      return capture ? readWorkerCapture(capture, options.since, options.limit) : null;
+    }
     const end = this.logicalEnd(record);
     const from = options.since === undefined ? Math.max(record.droppedBytes, end - options.limit) : options.since;
     // "The newest N bytes" starts wherever N lands, which can be inside a
@@ -1055,16 +1120,27 @@ export class JobRegistry {
     return { text: chunk.text, from: chunk.from, to: chunk.to, end: chunk.end, dropped: record.droppedBytes };
   }
 
+  private readPlacedOutput(id: string): PlacementJobOutput | null {
+    const bridge = this.deps.placementBridge;
+    if (!bridge) return null;
+    if (this.deps.stopReason) {
+      const job = bridge.getJob(id);
+      if (!job || this.deps.stopReason(job)?.forget) return null;
+    }
+    return bridge.getJobOutput(id);
+  }
+
   /** Resolves when the job is no longer running, `ms` passes, or `signal`
    *  aborts — whichever is first. */
   waitForEnd(id: string, ms: number, signal?: AbortSignal): Promise<void> {
-    const record = this.records.get(id);
-    if (!record || !isJobActive(record) || ms <= 0 || signal?.aborted) return Promise.resolve();
+    const job = this.records.get(id) ?? this.deps.placementBridge?.getJob(id);
+    if (!job || !isJobActive(job) || ms <= 0 || signal?.aborted) return Promise.resolve();
     return new Promise((resolve) => {
       const waiters = this.endWaiters.get(id) ?? new Set<() => void>();
       const done = () => {
         clearTimeout(timer);
         waiters.delete(done);
+        if (waiters.size === 0) this.endWaiters.delete(id);
         signal?.removeEventListener("abort", done);
         resolve();
       };
@@ -1073,6 +1149,10 @@ export class JobRegistry {
       this.endWaiters.set(id, waiters);
       signal?.addEventListener("abort", done, { once: true });
     });
+  }
+
+  private resolveEndWaiters(id: string): void {
+    for (const waiter of this.endWaiters.get(id) ?? []) waiter();
   }
 
   private logicalEnd(record: JobRecord): number {
@@ -1124,13 +1204,18 @@ export class JobRegistry {
 
   // ── stop ──────────────────────────────────────────────────────────────
 
-  /** Stop a running job: SIGTERM to its group, SIGKILL after the grace.
-   *  Resolves once it is settled.  `model` suppresses the notice; `owner`
+  /** Stop a local job or request a stop from its controller.
+   *  Local stops resolve once settled, while leased stops await a worker report.
+   *  For local jobs `model` suppresses the notice; `owner`
    *  and `system` tell the bot without waking it; `timeout` wakes it. */
   async kill(id: string, by: JobKilledBy, reason?: string): Promise<{ ok: boolean; job: JobSnapshot | null; error?: string }> {
     if (this.passive) return { ok: false, job: this.get(id), error: "This read-only rollback build cannot change or stop placement-owned jobs." };
     const record = this.records.get(id);
-    if (!record) return { ok: false, job: null, error: "no such job" };
+    if (!record) {
+      const stop = this.deps.placementBridge?.stopJob(id, reason ?? (by === "owner" ? "Stopped by the owner" : "Stop requested"));
+      if (stop?.ok && stop.job) this.changed(stop.job.threadId);
+      return stop ?? { ok: false, job: null, error: "no such job" };
+    }
     const inFlight = this.stopping.get(id);
     if (inFlight) {
       await inFlight;
@@ -1255,8 +1340,7 @@ export class JobRegistry {
     record.notice = record.onComplete === "none" ? "none" : "pending";
     this.prune();
     this.changed(record.threadId);
-    for (const waiter of this.endWaiters.get(record.id) ?? []) waiter();
-    this.endWaiters.delete(record.id);
+    this.resolveEndWaiters(record.id);
     this.announce(record, boot);
     // A slot just freed: the oldest waiting job takes it.
     if (!boot) this.drainQueue();
@@ -1497,6 +1581,7 @@ export class JobRegistry {
     this.exitHook = null;
     for (const timer of this.frameTimers.values()) clearTimeout(timer);
     this.frameTimers.clear();
+    for (const id of this.endWaiters.keys()) this.resolveEndWaiters(id);
   }
 
   // ── restart ───────────────────────────────────────────────────────────
@@ -1646,7 +1731,7 @@ export class JobRegistry {
       startedAt: now,
       endedAt: null,
       timeoutMs: minutes * 60_000,
-      onComplete: request.onComplete,
+      onComplete: "none",
       notice: "none",
       pid: null,
       spawnedAt: now,

@@ -128,6 +128,7 @@ export interface PayloadReply extends ControllerEpoch {
   command?: string;
   cwd?: string;
   timeoutMs?: number;
+  reportOutput?: true;
   reason?: string;
 }
 /** The plan's stop receipt records delivery only; the report still settles
@@ -192,6 +193,7 @@ const payloadReply = z.object({
   command: z.string().optional(),
   cwd: z.string().optional(),
   timeoutMs: z.number().optional(),
+  reportOutput: z.literal(true).optional(),
   reason: z.string().optional(),
 }).strip();
 const stopReceiptReply = z.object({
