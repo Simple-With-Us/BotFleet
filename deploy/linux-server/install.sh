@@ -28,7 +28,9 @@ Usage: $(basename "$0") [--dry-run]
   --dry-run  Print every action instead of running it.
 
 Environment overrides: BF_USER, BF, BF_GROUP, BF_ROOT, BF_CODE, BF_REPO, BF_REF,
-NODE_VERSION, TS_HTTPS_PORT, BF_COMPANION_BRIDGE.
+NODE_VERSION, TS_HTTPS_PORT, BF_COMPANION_BRIDGE, HARNESS_READY_TIMEOUT_SECONDS.
+
+HARNESS_READY_TIMEOUT_SECONDS accepts 1 to 3600 seconds and defaults to 180.
 EOF
 }
 

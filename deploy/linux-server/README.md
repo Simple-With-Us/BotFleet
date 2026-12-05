@@ -142,9 +142,13 @@ sudo deploy/linux-server/update.sh
 sudo deploy/linux-server/uninstall.sh
 ```
 
-Every value is overridable from the environment: `BF_USER`, `BF_GROUP`, `BF_ROOT`, `BF_CODE`, `BF_REPO`, `BF_REF`, `NODE_VERSION`, `TS_HTTPS_PORT`.  The owner gate's own port is fixed at `8798` in code, because the gate is a loopback listener in front of a loopback harness and there is nothing about it to configure.  The installer refuses any root that is not under `/mnt/fleet-extra`, verifies the Node tarball against the published `SHASUMS256.txt`, refuses a dirty checkout, and installs Node 24.18.0 into `BF_ROOT/node`.
+Every value is overridable from the environment: `BF_USER`, `BF_GROUP`, `BF_ROOT`, `BF_CODE`, `BF_REPO`, `BF_REF`, `NODE_VERSION`, `TS_HTTPS_PORT`, `HARNESS_READY_TIMEOUT_SECONDS`.  The owner gate's own port is fixed at `8798` in code, because the gate is a loopback listener in front of a loopback harness and there is nothing about it to configure.  The installer refuses any root that is not under `/mnt/fleet-extra`, verifies the Node tarball against the published `SHASUMS256.txt`, refuses a dirty checkout, and installs Node 24.18.0 into `BF_ROOT/node`.
 
-The installer and updater wait up to 180 seconds for a healthy harness.  Set `HARNESS_READY_TIMEOUT_SECONDS` for that invocation if the host requires a different timeout, from 1 to 3600 seconds.
+The installer and updater wait up to 180 seconds for a healthy harness.  Set `HARNESS_READY_TIMEOUT_SECONDS` from 1 to 3600 seconds in the invocation.  Pass the assignment to `sudo` so the elevated script receives the override.
+
+```sh
+sudo HARNESS_READY_TIMEOUT_SECONDS=240 deploy/linux-server/update.sh
+```
 
 An install from before the move to Infisical still has `config/gate.env` and `config/desktop-token` on disk.  The gate does not read them any more.  Once `BOTFLEET_SERVER_GATE_TOKEN`, `BOTFLEET_OWNER_LOGINS` and `BOTFLEET_PUBLIC_ORIGIN` are in Infisical, delete both files by hand; the installer prints that note and never deletes them for you.
 
