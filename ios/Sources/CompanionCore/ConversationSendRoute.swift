@@ -7,11 +7,11 @@ import Foundation
 /// web and on the phone:  while the bot works, the message is queued on the
 /// conversation on screen and the bot's active conversation keeps its turn;
 /// when the bot is idle, the conversation on screen becomes the active one
-/// first and the message goes as an ordinary send.  The native engine, which
-/// answers one conversation per bot, can send nothing from another
-/// conversation at all.
+/// first and the message goes as an ordinary send. A companion that
+/// advertises direct conversation sends accepts the on-screen thread without
+/// an active-task switch.
 public enum ConversationSendRoute: Equatable, Sendable {
-    /// The harness queues the message on the conversation on screen.
+    /// Send directly to the conversation on screen.
     case perContext
     /// The conversation on screen becomes the active one first.
     case switchThenSend
@@ -20,10 +20,10 @@ public enum ConversationSendRoute: Equatable, Sendable {
 
     /// The route for a message typed into another conversation of a bot.
     ///
-    /// `hasHarness` is false on the native engine, which has no per-context
-    /// route and no second conversation to move.
-    public static func route(hasHarness: Bool, busy: Bool) -> ConversationSendRoute {
+    public static func route(
+        hasHarness: Bool, busy: Bool, supportsDirectConversationSend: Bool = false
+    ) -> ConversationSendRoute {
         guard hasHarness else { return .readOnly }
-        return busy ? .perContext : .switchThenSend
+        return busy || supportsDirectConversationSend ? .perContext : .switchThenSend
     }
 }
