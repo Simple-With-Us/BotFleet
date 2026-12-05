@@ -90,7 +90,7 @@ describe("deriveSessionStats", () => {
     expect(view?.rows).toEqual([
       { label: "Model time", value: "4m40s" },
       { label: "Tool time", value: "22m16s" },
-      { label: "Avg time to first token", value: "1.5s" },
+      { label: "Average time to first model output", value: "1.5s" },
       { label: "Tokens per second", value: "92" },
     ]);
     expect(view?.note).toBeUndefined();
@@ -129,10 +129,30 @@ describe("deriveSessionStats", () => {
   });
 
   it("does not claim a step total for a thread whose earlier turns predate timing", () => {
-    const view = deriveSessionStats(stats({ turns: 2, steps: 5, modelMs: 8_000 }), usage({ turns: 7 }));
+    const view = deriveSessionStats(
+      stats({ turns: 2, steps: 5, modelMs: 8_000, ttftMsSum: 3_000, ttftSamples: 2 }),
+      usage({ turns: 7 }),
+    );
     expect(view?.turns).toBe("7 turns");
     expect(view?.steps).toBeUndefined();
     expect(view?.note).toBe("Timing covers 2 of 7 turns");
+    expect(view?.rows).toContainEqual({ label: "Average time to first model output", value: "1.5s" });
+  });
+
+  it.each([
+    { samples: 1, value: "750ms · 1 sample" },
+    { samples: 2, value: "750ms · 2 samples" },
+  ])("shows partial first-output coverage with $samples", ({ samples, value }) => {
+    const view = deriveSessionStats(stats({ turns: 3, ttftMsSum: 750 * samples, ttftSamples: samples }), usage({ turns: 7 }));
+    expect(view?.rows).toEqual([{ label: "Average time to first model output", value }]);
+    expect(view?.note).toBe("Timing covers 3 of 7 turns");
+  });
+
+  it("omits first-output timing for an invalid duration or sample count", () => {
+    for (const ttftMsSum of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(deriveSessionStats(stats({ turns: 3, ttftMsSum, ttftSamples: 1 }), undefined)?.rows).toEqual([]);
+    }
+    expect(deriveSessionStats(stats({ turns: 3, ttftMsSum: 750, ttftSamples: 1.5 }), undefined)?.rows).toEqual([]);
   });
 });
 
