@@ -39,10 +39,11 @@ struct MacImportBotsSheet: View {
     }
 
     var body: some View {
+        let canUndo = receipt != nil && session.teamImportUndoTarget(for: target) != nil
         VStack(alignment: .leading, spacing: 14) {
             Text("Import Bots").font(.title2.bold())
             Text("Destination: \(hostName)").foregroundStyle(.secondary)
-            if receipt == nil ? !canUseTarget : session.teamImportUndoTarget(for: target) == nil {
+            if receipt == nil ? !canUseTarget : !canUndo {
                 Text("Return To The Original Host To Continue.").foregroundStyle(.secondary)
             }
             if let receipt {
@@ -73,8 +74,8 @@ struct MacImportBotsSheet: View {
                 if receipt != nil {
                     if !remainingUndo.isEmpty {
                         Button("Undo Import", role: .destructive) { confirmUndo = true }
-                            .disabled(working || session.teamImportUndoTarget(for: target) == nil)
-                            .help("Review what will be restored or removed before undoing this import.")
+                            .disabled(working || !canUndo)
+                            .help(undoHelp(canUndo: canUndo))
                     }
                 } else {
                     Button(replace && source == .playbook ? "Import And Archive Existing Bots" : "Import") {
@@ -186,6 +187,12 @@ struct MacImportBotsSheet: View {
             return "Import the reviewed playbook and archive the current bots on \(hostName)."
         }
         return "Import the reviewed team into \(hostName)."
+    }
+
+    private func undoHelp(canUndo: Bool) -> String {
+        if !canUndo { return "Return to \(hostName) to undo this import." }
+        if working { return "Wait for the current import action to finish." }
+        return "Review what will be restored or removed before undoing this import."
     }
 
     private func member(_ name: String, title: String) -> some View {
