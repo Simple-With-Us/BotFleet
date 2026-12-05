@@ -396,10 +396,9 @@ export class PlacementLeaseService {
 
   private refused<T>(reason: string, registrationRequired = false): LeaseResult<T> {
     // Last verified context is never authorization to mutate after a failed read.
-    return {
-      ok: false, reason, controller: { ...this.current },
-      ...(registrationRequired ? { registrationRequired: true } : {}),
-    };
+    const result: LeaseResult<T> = { ok: false, reason, controller: { ...this.current } };
+    if (registrationRequired) result.registrationRequired = true;
+    return result;
   }
 
   private clearPendingStop(hostId: HostId | undefined, leaseId: string | undefined): void {
@@ -429,10 +428,14 @@ export class PlacementLeaseService {
       capabilities: message.capabilities,
       lastSeen: this.now(),
       admission: this.store ? { admit: false, reason: "Waiting for a fresh worker heartbeat" } : { admit: true },
-      ...(registrationId ? { heartbeatOrder: { epoch: this.current.epoch, registrationId, sequence: 0 } } : {}),
     };
+    const reply: RegisterReply = { accepted: true, ...this.current };
+    if (registrationId) {
+      worker.heartbeatOrder = { epoch: this.current.epoch, registrationId, sequence: 0 };
+      reply.registrationId = registrationId;
+    }
     this.workers.set(message.hostId, worker);
-    return { ok: true, reply: { accepted: true, ...this.current, ...(registrationId ? { registrationId } : {}) } };
+    return { ok: true, reply };
   }
 
   heartbeat(message: HeartbeatMessage): LeaseResult<HeartbeatReply> {

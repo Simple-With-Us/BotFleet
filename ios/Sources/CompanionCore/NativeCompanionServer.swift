@@ -296,6 +296,7 @@ public struct CompanionSearchItem: Codable, Sendable, Equatable, Identifiable {
 /// Search response envelope for `GET /api/search`.
 public struct CompanionSearchResponse: Codable, Sendable, Equatable {
     public let results: [CompanionSearchItem]
+    public let hits: [SearchHit]?
 }
 
 // MARK: - Native APNs ES256 Provider
@@ -1418,7 +1419,24 @@ public actor NativeCompanionServer {
             return handleGetFleet()
 
         case ("GET", "/api/bots"):
-            return .json(200, bots)
+            guard let rawLimit = request.queryItems["messages"] else { return .json(200, bots) }
+            guard let limit = Int(rawLimit), limit >= 0 else {
+                return .error(400, "messages must be a non-negative whole number")
+            }
+            do {
+                struct FleetEnvelope: Encodable {
+                    let bots: [Bot]
+                    let groups: [Room]
+                    let usesChronologicalTranscript: Bool
+                }
+                let fleet = try await NativeDesktopFleetSource(database: database)
+                    .snapshot(messageLimit: min(limit, 200)).fleet
+                return .json(200, FleetEnvelope(
+                    bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true
+                ))
+            } catch {
+                return .error(500, "failed_to_load_fleet")
+            }
 
         case ("GET", "/api/search"):
             return await handleSearch(request)
@@ -1695,9 +1713,30 @@ public actor NativeCompanionServer {
         let limit = min(max(requestedLimit, 1), Self.maxSearchLimit)
 
         do {
-            let hits = try await database.search(query: query, inThread: threadId, limit: limit)
-            let items = hits.map(CompanionSearchItem.init(from:))
-            return .json(200, CompanionSearchResponse(results: items))
+            let marker = UUID().uuidString
+            let startMarker = "\u{E000}\(marker)"
+            let endMarker = "\u{E001}\(marker)"
+            let page = try await database.companionSearch(
+                query: query, inThread: threadId, limit: limit, snippetStart: startMarker, snippetEnd: endMarker
+            )
+            let hits = page.hits.map { message, threadID, highlighted, owner in
+                var match = NSRange(location: 0, length: 0)
+                if let start = highlighted.range(of: startMarker),
+                   let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {
+                    match = NSRange(
+                        location: highlighted[..<start.lowerBound].utf16.count,
+                        length: highlighted[start.upperBound..<end.lowerBound].utf16.count
+                    )
+                }
+                let snippet = highlighted.replacingOccurrences(of: startMarker, with: "")
+                    .replacingOccurrences(of: endMarker, with: "")
+                return SearchHit(
+                    threadId: threadID, messageId: message.id, at: message.at, role: message.role, kind: message.kind,
+                    snippet: snippet, matchStart: match.location, matchLength: match.length,
+                    botId: owner.botId, groupId: owner.groupId, name: owner.name, from: message.from?.name, onActivePath: true
+                )
+            }
+            return .json(200, CompanionSearchResponse(results: page.results.map(CompanionSearchItem.init(from:)), hits: hits))
         } catch {
             return .error(500, "search_failed")
         }
@@ -2082,6 +2121,8 @@ public actor NativeCompanionServer {
 
     private enum ThreadRoute {
         case getThread(String)
+        case getThreadMessages(String)
+        case exportThread(String)
         case postMessage(String)
         case interruptThread(String)
     }
@@ -2099,8 +2140,11 @@ public actor NativeCompanionServer {
             return .getThread(threadId)
         }
         if segments.count == 2 && segments[1] == "messages" {
-            if method == "GET" { return .getThread(threadId) }
+            if method == "GET" { return .getThreadMessages(threadId) }
             if method == "POST" { return .postMessage(threadId) }
+        }
+        if segments.count == 2 && segments[1] == "export" && method == "GET" {
+            return .exportThread(threadId)
         }
         if segments.count == 2 && segments[1] == "interrupt" && method == "POST" {
             return .interruptThread(threadId)
@@ -2108,16 +2152,87 @@ public actor NativeCompanionServer {
         return nil
     }
 
-    private static func isValidIdentifier(_ value: String) -> Bool {
+    static func isValidIdentifier(_ value: String) -> Bool {
         guard !value.isEmpty else { return false }
         return value.unicodeScalars.allSatisfy { scalar in
             CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_"
         }
     }
 
+    private func handleThreadMessagePage(
+        threadId: String, request: CompanionHTTPRequest
+    ) async -> CompanionHTTPResponse {
+        let rawLimit = request.queryItems["limit"] ?? "50"
+        guard rawLimit.utf8.count <= 3, rawLimit.utf8.allSatisfy({ (48...57).contains($0) }),
+              let limit = Int(rawLimit), limit <= 200 else {
+            return .error(400, "limit must be a whole number from 0 to 200")
+        }
+        let before = request.queryItems["before"].flatMap { $0.isEmpty ? nil : $0 }
+        let around = request.queryItems["around"].flatMap { $0.isEmpty ? nil : $0 }
+        guard [before, around].compactMap({ $0 }).allSatisfy({
+            $0.utf8.count <= CompanionFieldLimits.messageId && !$0.utf8.contains(0)
+        }) else {
+            return .error(400, "Invalid message cursor")
+        }
+        guard before == nil || around == nil else {
+            return .error(400, "before and around cannot be combined")
+        }
+        let position = before.map(DatabaseService.MessagePagePosition.before)
+            ?? around.map(DatabaseService.MessagePagePosition.around)
+            ?? .latest
+        do {
+            switch try await database.loadCompanionMessagePage(forThread: threadId, limit: limit, position: position) {
+            case .noConversation:
+                return .error(404, "no such conversation")
+            case .noMessage:
+                return .error(404, "no such message")
+            case .page(let page):
+                let messages = page.messages.compactMap(NativeDesktopFleetSource.message(from:))
+                return .json(200, ThreadPage(messages: messages, hasMore: page.hasMore))
+            }
+        } catch {
+            return .error(500, "failed_to_load_thread")
+        }
+    }
+
+    private func handleThreadExport(threadId: String, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
+        do {
+            let format = NativeConversationTranscriptExport.Format(rawValue: request.queryItems["format"] ?? "markdown")
+            let snapshot = try await database.companionTranscriptExportSnapshot(
+                threadId: threadId, includeMessages: format != nil
+            )
+            guard isAuthenticated(request) else {
+                return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+            }
+            guard let snapshot else { return .error(404, "no such conversation") }
+            guard let format else { return .error(400, "format must be markdown or json") }
+
+            let file = try await NativeConversationTranscriptExport.render(
+                snapshot: snapshot, threadId: threadId, format: format
+            )
+            guard isAuthenticated(request) else {
+                return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+            }
+            var headers = Self.privateResponseHeaders
+            headers["Content-Type"] = file.contentType
+            headers["Content-Disposition"] = "attachment; filename=\"\(file.filename)\""
+            return CompanionHTTPResponse(statusCode: 200, headers: headers, body: file.data)
+        } catch {
+            return .error(500, "failed_to_export_thread")
+        }
+    }
+
     private func handleThreadRoute(_ route: ThreadRoute, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
         switch route {
-        case .getThread(let threadId):
+        case .exportThread(let threadId):
+            return await handleThreadExport(threadId: threadId, request: request)
+
+        case .getThreadMessages(let threadId) where
+            request.queryItems["limit"] != nil || request.queryItems["before"] != nil || request.queryItems["around"] != nil:
+            return await handleThreadMessagePage(threadId: threadId, request: request)
+
+        case .getThread(let threadId), .getThreadMessages(let threadId):
+            // The unqueried legacy DTO also reads standalone legacy threads.
             do {
                 let messages = try await database.loadMessages(forThread: threadId)
                 struct ThreadMessageDTO: Encodable {

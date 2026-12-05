@@ -33,13 +33,12 @@ const fieldsSchema = z.object({}).loose();
 
 function answer<T extends WorkerReply>(result: LeaseResult<T>): WorkerTransportResponse {
   if (!result.ok) {
-    return {
+    const response: WorkerTransportResponse = {
       status: 409,
-      body: {
-        error: result.reason, ...result.controller,
-        ...(result.registrationRequired ? { registrationRequired: true } : {}),
-      },
+      body: { error: result.reason, ...result.controller },
     };
+    if (result.registrationRequired) response.body.registrationRequired = true;
+    return response;
   }
   return { status: 200, body: result.reply };
 }

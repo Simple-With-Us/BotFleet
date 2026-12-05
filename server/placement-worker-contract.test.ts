@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { z } from "zod";
 import { PLACEMENT_WIRE_VERSION, type Capability, type CapacitySample, type HostId } from "../shared/placement.ts";
-import { PlacementLeaseService } from "./placement-leases.ts";
+import { PlacementLeaseService, type PlacementLeaseDeps } from "./placement-leases.ts";
 import { PlacementPayloadSpool } from "./placement-payloads.ts";
 import { openPlacementStore, type PlacementStore } from "./placement-store.ts";
 import { createWorkerRequestBoundary, type WorkerAuthorization } from "./placement-worker-auth.ts";
@@ -31,16 +31,19 @@ async function setup(link: typeof fetch, serverFirst = false) {
   dir = mkdtempSync(join(tmpdir(), "bf-contract-"));
   store = openPlacementStore(dir, controllerId);
   const controller = { controllerId, epoch: 0 };
-  const service = new PlacementLeaseService({
+  const deps: PlacementLeaseDeps = {
     hostId: controllerId, controller, store, payloads: new PlacementPayloadSpool(dir),
-    ...(serverFirst ? { serverFirst: {
+  };
+  if (serverFirst) {
+    deps.serverFirst = {
       macWorkerId: workerId,
       readMode: () => ({
         controller, acknowledged: true, appliedAt: 1, reason: null,
         record: { ...controller, mode: "serverFirst", serverId: controllerId, allowOverflowToThisMac: false },
       }),
-    } } : {}),
-  });
+    };
+  }
+  const service = new PlacementLeaseService(deps);
   const credentialId = randomUUID();
   const secret = randomBytes(32).toString("hex");
   const record: WorkerAuthorization = { format: "botfleet-placement-worker", version: 1, credentialId, revision: 1, hostId: workerId, audience: controllerId, role: "execution-worker", secretSha256: createHash("sha256").update(secret).digest("hex"), revoked: false, expiresAt: null };

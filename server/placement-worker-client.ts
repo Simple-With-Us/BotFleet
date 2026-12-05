@@ -32,7 +32,6 @@ import {
   type RegisterReply,
   type ReportMessage,
   type ReportReply,
-  type WorkerHeartbeatOrder,
 } from "../shared/placement.ts";
 
 /** The worker route prefix shared with classifyWorkerRequest. */
@@ -335,10 +334,11 @@ export class PlacementWorkerClient {
       if (pair.success) this.adopt(pair.data);
       const registrationRequired = intent === "heartbeat" && response.status === 409 && pair.success
         && pair.data.registrationRequired && pair.data.controllerId === body.controllerId && pair.data.epoch === body.epoch;
-      return {
+      const outcome: WorkerCallOutcome<Reply> = {
         outcome: "refused", status: response.status, reason: errorReason(parsed, `the controller refused ${intent}`),
-        ...(registrationRequired ? { registrationRequired: true } : {}),
       };
+      if (registrationRequired) outcome.registrationRequired = true;
+      return outcome;
     }
     const checked = replySchema.safeParse(parsed);
     if (!checked.success) {
@@ -373,14 +373,14 @@ export class PlacementWorkerClient {
 
   async heartbeat(input: { leases: string[]; admission: AdmissionVerdict; sample: CapacitySample }): Promise<WorkerCallOutcome<HeartbeatReply>> {
     const registration = this.registration;
-    let order: WorkerHeartbeatOrder | undefined;
+    const fields: z.infer<typeof workerBodyFields> = {
+      leases: input.leases, admission: input.admission, sample: input.sample,
+    };
     // A missing receipt or an exhausted sequence asks the opted-in controller for a fresh registration.
     if (registration?.id && registration.sequence < Number.MAX_SAFE_INTEGER) {
-      order = { registrationId: registration.id, sequence: ++registration.sequence };
+      fields.order = { registrationId: registration.id, sequence: ++registration.sequence };
     }
-    const outcome = await this.call("heartbeat", {
-      leases: input.leases, admission: input.admission, sample: input.sample, ...(order ? { order } : {}),
-    }, heartbeatReply);
+    const outcome = await this.call("heartbeat", fields, heartbeatReply);
     if (outcome.outcome === "refused" && outcome.registrationRequired && this.registration !== registration) {
       return { outcome: "refused", status: outcome.status, reason: outcome.reason };
     }

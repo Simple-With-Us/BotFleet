@@ -108,6 +108,130 @@ struct DatabaseServiceTests {
         #expect(afterSearch.isEmpty)
     }
 
+    @Test("Companion search returns safe owner fields and only readable transcript matches")
+    func companionSearchProjectsOwnedVisibleMessages() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        for (botID, threadID) in [
+            ("bot-main", "thread-main"), ("bot-ambiguous", "thread-ambiguous"),
+            ("bot-duplicate", "thread-ambiguous"), ("bot-wrong", "thread-mismatched")
+        ] {
+            let json = """
+            {"id":"\(botID)","threadId":"\(threadID)","name":"Ava","title":"Assistant","description":"",
+             "notifications":false,"color":"#3366ff","unread":false,
+             "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
+            """
+            try await db.upsertBot(.init(id: botID, name: "Ava", threadId: threadID, createdAt: 1, rawJSON: json))
+        }
+        let room = Room(
+            id: "room-typed", threadId: "thread-room", name: "Engineering",
+            memberIds: ["bot-main"], defaultResponder: .init(kind: "mentions"),
+            bulletin: "", unread: false, createdAt: 1
+        )
+        try await db.insertNativeRoom(room)
+        var legacy = room
+        legacy.id = "room-legacy"
+        legacy.threadId = "thread-legacy"
+        legacy.name = "Archive"
+        try await db.upsertRoom(.init(
+            id: legacy.id, name: legacy.name, threadId: legacy.threadId, createdAt: 1,
+            rawJSON: String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self)
+        ))
+        for (threadID, botID) in [
+            ("thread-main", "bot-main"), ("thread-detached", "bot-main"),
+            ("thread-ambiguous", "bot-ambiguous"), ("thread-mismatched", "bot-main"),
+            ("thread-orphan", nil), (legacy.threadId, nil)
+        ] {
+            try await db.upsertThread(.init(id: threadID, title: threadID, botId: botID))
+        }
+        for (id, threadID) in [
+            ("main", "thread-main"), ("typed", room.threadId), ("legacy", legacy.threadId),
+            ("detached", "thread-detached"), ("ambiguous", "thread-ambiguous"),
+            ("different-owner", "thread-mismatched"), ("orphan", "thread-orphan")
+        ] {
+            try await db.insertMessage(.init(
+                id: id, threadId: threadID, role: "assistant", content: "📌 zirconium", createdAt: 12,
+                metadataJSON: ##"{"from":{"botId":"bot-main","name":"Ava","color":"#3366ff"}}"##
+            ))
+        }
+        try await db.insertMessage(.init(
+            id: "visible-envelope", threadId: "thread-main", role: "assistant",
+            content: #"{"id":"visible-envelope","at":12,"role":"bot","kind":"text","text":"Visible zirconium","debug":"zirconium concealed"}"#,
+            createdAt: 12
+        ))
+        try await db.insertMessage(.init(
+            id: "hidden-envelope", threadId: "thread-main", role: "assistant",
+            content: #"{"id":"hidden-envelope","at":12,"role":"bot","kind":"text","text":"Visible only","debug":"zirconium"}"#,
+            createdAt: 12
+        ))
+
+        let start = "\u{E000}"
+        let end = "\u{E001}"
+        let search = try await db.companionSearch(
+            query: "zirconium", inThread: nil, limit: 50, snippetStart: start, snippetEnd: end
+        )
+        let ranked = try await db.search(query: "zirconium")
+        #expect(search.results == ranked)
+        let expected: Set<String> = ["main", "typed", "legacy", "visible-envelope"]
+        #expect(search.hits.map(\.message.id) == ranked.map(\.id).filter(expected.contains))
+        #expect(Set(search.hits.map(\.message.id)) == expected)
+
+        let bot = try #require(search.hits.first { $0.message.id == "main" })
+        #expect(bot.owner.botId == "bot-main" && bot.owner.groupId == nil && bot.owner.name == "Ava")
+        #expect(bot.threadId == "thread-main" && bot.message.role == .bot && bot.message.kind == .text)
+        #expect(bot.message.at == 12_000 && bot.snippet == "📌 \(start)zirconium\(end)")
+        let wrapped = try #require(search.hits.first { $0.message.id == "visible-envelope" })
+        #expect(wrapped.message.text == "Visible zirconium")
+        #expect(wrapped.snippet == "Visible \(start)zirconium\(end)")
+
+        let scoped = try await db.companionSearch(
+            query: "zirconium", inThread: room.threadId, limit: 50, snippetStart: start, snippetEnd: end
+        )
+        #expect(scoped.results == (try await db.search(query: "zirconium", inThread: room.threadId)))
+        #expect(scoped.hits.count == 1)
+        let roomHit = try #require(scoped.hits.first)
+        #expect(roomHit.message.id == "typed" && roomHit.threadId == room.threadId)
+        #expect(roomHit.owner.groupId == room.id && roomHit.owner.botId == nil && roomHit.owner.name == room.name)
+        #expect(roomHit.message.from?.name == "Ava")
+        let legacyHit = try #require(search.hits.first { $0.message.id == "legacy" })
+        #expect(legacyHit.owner.groupId == legacy.id && legacyHit.owner.name == "Archive")
+    }
+
+    @Test("Companion search fills its result limit across tied invisible rows and preserves the legacy ranked page")
+    func companionSearchLooksPastUnopenableRankedRows() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await db.upsertThread(.init(id: "thread-orphan", title: "Unowned"))
+        let room = Room(
+            id: "room-later", threadId: "thread-later", name: "Later",
+            memberIds: ["bot-a"], defaultResponder: .init(kind: "mentions"),
+            bulletin: "", unread: false, createdAt: 1
+        )
+        try await db.insertNativeRoom(room)
+        for index in 0..<34 {
+            try await db.insertMessage(.init(
+                id: "unopenable-\(index)", threadId: "thread-orphan", role: "user",
+                content: "titanite titanite titanite", createdAt: 1
+            ))
+        }
+        try await db.insertMessage(.init(
+            id: "room-match", threadId: room.threadId, role: "user",
+            content: "The range marker is titanite and will appear after other matches.", createdAt: 1
+        ))
+
+        let start = "\u{E000}"
+        let end = "\u{E001}"
+        let search = try await db.companionSearch(
+            query: "titanite", inThread: nil, limit: 1, snippetStart: start, snippetEnd: end
+        )
+        let ranked = try await db.search(query: "titanite", limit: 1)
+        #expect(search.results == ranked && ranked.first?.threadId == "thread-orphan")
+        #expect(search.hits.map(\.message.id) == ["room-match"])
+        #expect(search.hits.first?.owner.groupId == room.id)
+        let unowned = try await db.companionSearch(
+            query: "titanite", inThread: "thread-orphan", limit: 1, snippetStart: start, snippetEnd: end
+        )
+        #expect(unowned.results.count == 1 && unowned.hits.isEmpty)
+    }
+
     @Test("routine run logs and webhook deliveries can be recorded and queried")
     func routineRunAndWebhookLogging() async throws {
         let db = try DatabaseService(path: ":memory:")

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createServer as createNetServer } from "node:net";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { PLACEMENT_WIRE_VERSION, type Capability, type CapacitySample, type HostId } from "../shared/placement.ts";
+import { PLACEMENT_WIRE_VERSION, type CapacitySample, type HostId } from "../shared/placement.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { createWorkerRequestBoundary, privateWorkerAuthorizationSource, type WorkerAuthorization } from "./placement-worker-auth.ts";
 import { nodeHttpWorkerLink, PlacementWorkerClient, workerAuthorizationHeader, type WorkerCredential } from "./placement-worker-client.ts";
@@ -169,7 +169,7 @@ describe("worker client request shape", () => {
 describe("worker client heartbeat ordering", () => {
   const firstReceipt = "00000000-0000-4000-8000-000000000001";
   const secondReceipt = "00000000-0000-4000-8000-000000000002";
-  const register: { capabilities: Capability[]; sample: CapacitySample } = { capabilities: ["shell"], sample };
+  const register = { capabilities: ["shell"], sample } satisfies Parameters<PlacementWorkerClient["register"]>[0];
   const heartbeat = { leases: [], admission: { admit: true }, sample };
   const replyPair = { controllerId: audience, epoch: 0 };
 

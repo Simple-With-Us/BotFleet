@@ -1780,6 +1780,7 @@
     {"path":"src/components/DelegationCard.tsx","category":"ui-build","reason":"Import from src/components/DelegationCardVisualFixture.tsx"},
     {"path":"src/components/DelegationCardVisualFixture.tsx","category":"ui-build","reason":"Import from src/main.tsx"},
     {"path":"src/components/DesktopCapabilities.tsx","category":"ui-build","reason":"Import from src/App.tsx"},
+    {"path":"src/components/DispatchedModelMark.tsx","category":"ui-build","reason":"Import from src/components/ChatView.tsx"},
     {"path":"src/components/EngineCallout.tsx","category":"ui-build","reason":"Import from src/components/EngineCalloutVisualFixture.tsx"},
     {"path":"src/components/EngineCalloutVisualFixture.tsx","category":"ui-build","reason":"Import from src/main.tsx"},
     {"path":"src/components/EngineCapabilitiesMatrix.tsx","category":"ui-build","reason":"Import from src/components/EnginesSettings.tsx"},
