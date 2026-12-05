@@ -49,6 +49,57 @@ struct NativeDesktopChatTests {
     }
 
     #if os(macOS)
+    @Test("The socket advertises paired writes only after its configured host attaches")
+    func listenerAdvertisesOnlyBoundPairedCapabilities() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        let opened = try NativeMacRuntimeHost { (database, Self.runtime(over: database)) }.open()
+        let unrelated = try DatabaseService(path: ":memory:")
+        let failedHost = try NativeMacRuntimeHost { (unrelated, Self.runtime(over: unrelated)) }.open()
+        let config = CompanionServerConfig(allowRemoteDesktopLaunch: true, autoUpdateEnabled: false)
+        for (host, expectWrites) in [
+            (nil, false), (failedHost, false), (opened, true)
+        ] as [(NativeMacRuntimeHost.Opened?, Bool)] {
+            let pairCode = String(format: "%06d", Int.random(in: 0..<1_000_000))
+            let server = NativeCompanionServer(
+                database: database, pairingCode: pairCode, config: config, pairedChatHost: host
+            )
+            let port = try #require(try await server.startListening(port: 0))
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            do {
+                let connection = Connection(name: "Fixture", host: "127.0.0.1", port: Int(port))
+                let unpaired = CompanionClient(connection: connection, token: nil, session: session)
+                let denied = await #expect(throws: APIError.self) { _ = try await unpaired.fleet(messages: 0) }
+                #expect(denied?.isUnauthorized == true)
+                let pair = try await CompanionClient.pair(
+                    connection: connection, credential: pairCode, deviceName: "Fixture phone", session: session
+                )
+                let client = CompanionClient(connection: connection, token: pair.token, session: session)
+                let fleet = try await client.fleet(messages: 0)
+                #expect(fleet.usesChronologicalTranscript)
+                #expect(fleet.supportsDirectConversationSend == expectWrites)
+                #expect(fleet.nativeChatTextOnly == expectWrites)
+                let headers = ["Authorization": "Bearer \(pair.token)"]
+                let wire = await server.handleRequest(.init(method: "GET", path: "/api/bots?messages=0", headers: headers))
+                let fields = try #require(JSONSerialization.jsonObject(with: wire.body) as? [String: Any])
+                #expect((fields["supportsDirectConversationSend"] as? Bool) == (expectWrites ? true : nil))
+                #expect((fields["nativeChatTextOnly"] as? Bool) == (expectWrites ? true : nil))
+                let unqueried = await server.handleRequest(.init(method: "GET", path: "/api/bots", headers: headers))
+                #expect(try unqueried.decodeJSON([CompanionBotRecord].self).isEmpty)
+                #expect(await server.currentConfig() == config)
+                #expect(await server.revokeDevice(id: pair.device.id))
+                let revoked = await #expect(throws: APIError.self) { _ = try await client.fleet(messages: 0) }
+                #expect(revoked?.isUnauthorized == true)
+            } catch {
+                await server.stopListening()
+                throw error
+            }
+            await server.stopListening()
+        }
+    }
+    #endif
+
+    #if os(macOS)
     @Test("Phone-first typed Room observes the Node owner fence and moves only its selected responder")
     func phoneFirstTypedRoom() async throws {
         struct Receipt: Decodable {
@@ -91,6 +142,10 @@ struct NativeDesktopChatTests {
         )
         #expect(await server.handleRequest(request).statusCode == 404)
         #expect(await opened.attachPairedChat(to: server))
+        let fleetResponse = await server.handleRequest(.init(method: "GET", path: "/api/bots?messages=0", headers: headers))
+        let fleet = try fleetResponse.decodeJSON(Fleet.self)
+        #expect(fleet.usesChronologicalTranscript && fleet.supportsDirectConversationSend && fleet.nativeChatTextOnly)
+        #expect(fleet.groups.map(\.id) == [room.id])
         #expect(await server.handleRequest(request).statusCode == 503)
         try #require(await fixture.runtime.macExecutionContext.registeredProfile(forBotId: "bot-a") != nil)
         #expect(await fixture.owner("bot-a") == .nodeHarness)

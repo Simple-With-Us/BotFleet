@@ -669,6 +669,8 @@ public actor NativeCompanionServer {
     private static let nativeChatDeltaTailLength = 256
     /// The injecting app composition owns this shared runtime; listener activation does not transfer lifetime ownership.
     private let nativeRuntime: NativeRuntimeServices?
+    /// Only the native Mac app supplies an opened host for paired turns.
+    private let pairedChatHost: NativeMacRuntimeHost.Opened?
     /// The paired fleet, held only as token digests and per-device push tokens.
     /// When `deviceStoreURL` is set the fleet is durable across restarts, as
     /// `companion/src/devices.ts` keeps it; without one it is memory-only,
@@ -815,6 +817,7 @@ public actor NativeCompanionServer {
         apnsProvider: NativeAPNsProvider? = nil,
         apnsTransport: APNsTransport? = nil,
         nativeRuntime: NativeRuntimeServices? = nil,
+        pairedChatHost: NativeMacRuntimeHost.Opened? = nil,
         endpointAdvertisement: CompanionEndpointAdvertisement = CompanionEndpointAdvertisement(),
         onDesktopOpen: (@Sendable () async throws -> Void)? = nil,
         onShutdown: (@Sendable () async -> Void)? = nil,
@@ -850,6 +853,7 @@ public actor NativeCompanionServer {
             return (status, data)
         }
         self.nativeRuntime = nativeRuntime
+        self.pairedChatHost = pairedChatHost
         self.onDesktopOpen = onDesktopOpen
         self.onShutdown = onShutdown
         self.installedMacBuild = installedMacBuild
@@ -1481,14 +1485,21 @@ public actor NativeCompanionServer {
                     let bots: [Bot]
                     let groups: [Room]
                     let usesChronologicalTranscript: Bool
+                    let supportsDirectConversationSend: Bool?
+                    let nativeChatTextOnly: Bool?
                 }
                 var fleet = try await NativeDesktopFleetSource(database: database)
                     .snapshot(messageLimit: min(limit, 200)).fleet
                 if let nativeChat {
                     Self.projectPairedBusy(await nativeChat.activeDestinations(), into: &fleet)
                 }
+                guard authenticatedDevice(request)?.id == device.id else {
+                    return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+                }
+                let pairedWrites = nativeChat == nil ? nil : true
                 return .json(200, FleetEnvelope(
-                    bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true
+                    bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true,
+                    supportsDirectConversationSend: pairedWrites, nativeChatTextOnly: pairedWrites
                 ))
             } catch {
                 return .error(500, "failed_to_load_fleet")
@@ -2758,6 +2769,10 @@ public actor NativeCompanionServer {
             nwPort = resolved
         }
         try await nativeRuntime?.activate(pollIntervalSeconds: 1)
+        guard generation == listenerGeneration else { throw CancellationError() }
+        if nativeChat == nil, let pairedChatHost {
+            _ = await pairedChatHost.attachPairedChat(to: self)
+        }
         guard generation == listenerGeneration else { throw CancellationError() }
         let listener = try NWListener(using: .tcp, on: nwPort)
         // Loopback by default: the cleartext device port must not be reachable

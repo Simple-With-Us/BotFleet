@@ -437,6 +437,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     allowRemoteDesktopLaunch: desktopLaunch.allowRemoteDesktopLaunch
                 ),
                 nativeRuntime: macRuntime.runtime,
+                pairedChatHost: opened,
                 onDesktopOpen: desktopLaunch.onDesktopOpen,
                 installedMacBuild: installedMacBuild
             )
