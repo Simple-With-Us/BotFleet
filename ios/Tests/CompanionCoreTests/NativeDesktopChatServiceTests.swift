@@ -135,6 +135,231 @@ struct NativeDesktopChatServiceTests {
         }
     }
 
+    @Test("Paired chat acknowledges one prompt and streams the native engine reply")
+    func pairedChatReplaysTheReceiptWithoutRunningAgain() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+        let chat = fixture.companionChat()
+        let destination = NativeCompanionChat.Destination(botId: "bot-a", threadId: "thread-a")
+        let events = await chat.events()
+        async let first = chat.submit(destination, text: " hello ", requestID: "request:one", deviceID: "device-a")
+        async let second = chat.submit(destination, text: "hello", requestID: "request:one", deviceID: "device-a")
+        let (accepted, repeated) = try await (first, second)
+        #expect(accepted.messageId == repeated.messageId)
+        #expect(try await fixture.database.loadMessage(id: accepted.messageId)?.content == "hello")
+
+        let seen = try await settledCompanionEvents(events, destination: destination)
+        let prompt = seen.firstIndex { event in
+            if case .frame(.message(_, let message)) = event { return message.id == accepted.messageId }
+            return false
+        }
+        let delta = seen.firstIndex { event in
+            if case .frame(.runtime(let value)) = event { return value.delta == "hi from the native engine" }
+            return false
+        }
+        let assistant = seen.firstIndex { event in
+            if case .frame(.message(_, let message)) = event { return message.role == .bot }
+            return false
+        }
+        let completion = seen.firstIndex { event in
+            if case .frame(.runtime(let value)) = event { return value.type == "turn.completed" }
+            return false
+        }
+        #expect(try #require(prompt) < #require(delta))
+        #expect(try #require(delta) < #require(assistant))
+        #expect(try #require(assistant) < #require(completion))
+
+        let reopened = fixture.companionChat()
+        let replay = try await reopened.submit(destination, text: "hello", requestID: "request:one", deviceID: "device-a")
+        #expect(replay.messageId == accepted.messageId)
+        await #expect(throws: NativeCompanionChat.Failure.conflict) {
+            _ = try await reopened.submit(destination, text: "changed", requestID: "request:one", deviceID: "device-a")
+        }
+        try await fixture.database.upsertThread(ThreadRecord(id: "thread-other", title: "Other", botId: "bot-a"))
+        let other = NativeCompanionChat.Destination(botId: "bot-a", threadId: "thread-other")
+        await #expect(throws: NativeCompanionChat.Failure.conflict) {
+            _ = try await reopened.submit(other, text: "hello", requestID: "request:one", deviceID: "device-a")
+        }
+        #expect(await fixture.engine.prompts == ["hello"])
+    }
+
+    enum PriorPrompt: CaseIterable, Sendable {
+        case matching, differentText, wrongRole, wrongKind, wrongThread, missing
+    }
+
+    @Test("A shared writer's duplicate ID only replays a matching durable user prompt", arguments: PriorPrompt.allCases)
+    func pairedChatRechecksDurablePromptOnDuplicate(prior: PriorPrompt) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+        let database = fixture.database
+        let service = fixture.service
+        let otherThreadId = UUID().uuidString
+        try await database.upsertThread(ThreadRecord(id: otherThreadId, title: "Other", botId: "bot-a"))
+        let chat = NativeCompanionChat(database: database, stop: { _, _ in }) { botId, threadId, text, messageId in
+            // The paired runtime already checked for an accepted prompt.
+            #expect(try await database.loadMessage(id: messageId) == nil)
+            if prior == .missing {
+                throw EngineDriverError.protocolError(code: "duplicate_user_message_id", message: "Fixture collision")
+            }
+            try await database.insertMessage(MessageRecord(
+                id: messageId, threadId: prior == .wrongThread ? otherThreadId : threadId,
+                role: prior == .wrongRole ? "assistant" : "user", kind: prior == .wrongKind ? "activity" : "text",
+                content: prior == .differentText ? "Unrelated fixture prompt" : text
+            ))
+            let events = try await service.send(
+                botId: botId, threadId: threadId, text: text, userMessageId: messageId
+            )
+            return NativeDesktopChatFrames.frames(from: events, threadId: threadId)
+        }
+
+        let destination = NativeCompanionChat.Destination(botId: "bot-a", threadId: "thread-a")
+        let prompt = "Synthetic prompt \(UUID().uuidString)"
+        let requestId = UUID().uuidString
+        let deviceId = UUID().uuidString
+        if prior == .matching {
+            let receipt = try await chat.submit(destination, text: prompt, requestID: requestId, deviceID: deviceId)
+            let stored = try #require(try await database.loadMessage(id: receipt.messageId))
+            #expect(receipt.threadId == destination.threadId)
+            #expect(stored.content == prompt)
+            let replay = try await chat.submit(destination, text: prompt, requestID: requestId, deviceID: deviceId)
+            #expect(replay.messageId == receipt.messageId)
+        } else {
+            await #expect(throws: NativeCompanionChat.Failure.conflict) {
+                _ = try await chat.submit(destination, text: prompt, requestID: requestId, deviceID: deviceId)
+            }
+        }
+        #expect(await chat.generation(for: destination) == nil)
+        #expect(await fixture.coordinator.activeTurnCount() == 0)
+        #expect(await fixture.engine.prompts.isEmpty)
+    }
+
+    @Test("Only the exact paired conversation can stop its native turn")
+    func pairedChatStopsOnlyItsExactTurn() async throws {
+        let engine = HangingFixtureEngine(holdCancellation: true)
+        let fixture = try await makeFixture(engine: engine)
+        defer { fixture.cleanup() }
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+        let chat = fixture.companionChat()
+        let destination = NativeCompanionChat.Destination(botId: "bot-a", threadId: "thread-a")
+        let events = await chat.events()
+        let receipt = try await chat.submit(destination, text: "start", requestID: "stop-fixture", deviceID: "device-a")
+        for _ in 0..<100 {
+            if await engine.started != 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.started == 1)
+        let current = try #require(await chat.generation(for: destination))
+        let wrongBot = NativeCompanionChat.Destination(botId: "other-bot", threadId: "thread-a")
+        #expect(await chat.interrupt(wrongBot, generation: current) == false)
+        #expect(await chat.interrupt(destination, generation: UUID()) == false)
+        #expect(await engine.cancelledThreads.isEmpty)
+        let stopping = Task { await chat.interrupt(destination, generation: current) }
+        for _ in 0..<100 {
+            if await engine.cancellationHeld { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.cancellationHeld)
+        #expect(await chat.activeDestinations() == [destination])
+        await #expect(throws: NativeCompanionChat.Failure.busy) {
+            _ = try await chat.submit(destination, text: "too soon", requestID: "busy-fixture", deviceID: "device-a")
+        }
+        await engine.releaseCancellation()
+        #expect(await stopping.value)
+        let seen = try await settledCompanionEvents(events, destination: destination)
+        #expect(seen.contains { event in
+            if case .frame(.runtime(let value)) = event { return value.type == "turn.aborted" }
+            return false
+        })
+        for _ in 0..<100 {
+            if await engine.cancelledThreads.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.cancelledThreads == ["thread-a"])
+        #expect(await chat.activeDestinations().isEmpty)
+        #expect(try await fixture.database.loadMessages(forThread: "thread-a").map(\.id) == [receipt.messageId])
+        let next = try await chat.submit(destination, text: "next", requestID: "next-fixture", deviceID: "device-a")
+        #expect(next.messageId != receipt.messageId)
+        #expect(await chat.interrupt(destination, generation: current) == false)
+        let nextGeneration = try #require(await chat.generation(for: destination))
+        #expect(await chat.interrupt(destination, generation: nextGeneration))
+    }
+
+    @Test("A rejected send releases the broker and a failed engine settles after the durable prompt")
+    func pairedBotFailureSettlesAndReleases() async throws {
+        let fixture = try await makeFixture(engine: FailingPairedFixtureEngine())
+        defer { fixture.cleanup() }
+        let destination = NativeCompanionChat.Destination(botId: "bot-a", threadId: "thread-a")
+        let chat = fixture.companionChat()
+        let rejectedEvents = await chat.events()
+        await #expect(throws: NativeCompanionChat.Failure.unavailable) {
+            _ = try await chat.submit(destination, text: "not yet", requestID: "rejected", deviceID: "device-a")
+        }
+        let refused = try await settledCompanionEvents(rejectedEvents, destination: destination)
+        #expect(refused.count == 1)
+        #expect(await chat.generation(for: destination) == nil)
+
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+        let queued = await chat.events()
+        let receipt = try await chat.submit(destination, text: "fail later", requestID: "engine-failed", deviceID: "device-a")
+        #expect(try await fixture.database.loadMessage(id: receipt.messageId)?.content == "fail later")
+        let events = try await settledCompanionEvents(queued, destination: destination)
+        let promptIndex = try #require(events.firstIndex {
+            if case .frame(.message(_, let message)) = $0 { return message.id == receipt.messageId }
+            return false
+        })
+        let failureIndex = try #require(events.firstIndex {
+            if case .frame(.runtime(let event)) = $0 { return event.type == "turn.failed" }
+            return false
+        })
+        #expect(promptIndex < failureIndex)
+        #expect(failureIndex < events.count - 1)
+        #expect(await chat.activeDestinations().isEmpty)
+        #expect(await fixture.coordinator.activeTurnCount() == 0)
+
+        let foreign = NativeCompanionChat.Destination(botId: "wrong-bot", threadId: "thread-a")
+        let alias = NativeCompanionChat.Destination(botId: "bot-a", threadId: "thread-a\0alias")
+        for target in [foreign, alias] {
+            await #expect(throws: NativeCompanionChat.Failure.missingConversation) {
+                _ = try await chat.submit(target, text: "new", requestID: "wrong-owner", deviceID: "device-a")
+            }
+        }
+    }
+
+    private func settledCompanionEvents(
+        _ events: AsyncStream<NativeCompanionChat.Event>, destination: NativeCompanionChat.Destination
+    ) async throws -> [NativeCompanionChat.Event] {
+        try await withThrowingTaskGroup(of: [NativeCompanionChat.Event].self) { group in
+            group.addTask {
+                var recorded: [NativeCompanionChat.Event] = []
+                for await event in events {
+                    recorded.append(event)
+                    if case .busy(let target, false) = event, target == destination { return recorded }
+                }
+                throw NativeCompanionChat.Failure.unavailable
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw NativeCompanionChat.Failure.unavailable
+            }
+            defer { group.cancelAll() }
+            return try #require(try await group.next())
+        }
+    }
+
     @Test("An empty message is refused before any engine runs")
     func emptyMessageRefused() async throws {
         let fixture = try await makeFixture()
@@ -277,6 +502,23 @@ struct NativeDesktopChatServiceTests {
         let context: MacExecutionContext
         let service: NativeDesktopChatService
 
+        func companionChat() -> NativeCompanionChat {
+            let source = NativeDesktopFleetSource(database: database)
+            let service = self.service
+            let coordinator = self.coordinator
+            return NativeCompanionChat(database: database, stop: { threadId, messageId in
+                await coordinator.cancelTurn(threadId: threadId, userMessageId: messageId)
+            }) { botId, threadId, text, userMessageId in
+                let events = try await service.send(
+                    botId: botId, threadId: threadId, text: text, userMessageId: userMessageId
+                )
+                return NativeDesktopChatFrames.frames(
+                    from: events, threadId: threadId,
+                    settled: { await source.settledFrames(threadId: threadId) }
+                )
+            }
+        }
+
         func switchBotToNative() async throws {
             let thread = ThreadRecord(id: "thread-a", title: "Fixture", botId: "bot-a", createdAt: 1, updatedAt: 1)
             _ = try await engineSwitch.switchToNativeSwift(
@@ -385,4 +627,16 @@ private actor HangingFixtureEngine: EngineDriver {
             await withCheckedContinuation { cancellationWaiter = $0 }
         }
     }
+}
+
+private struct FailingPairedFixtureEngine: EngineDriver {
+    let engineId = "desktop-fixture"
+    func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        AsyncStream { continuation in
+            continuation.yield(.error(code: "spawn_error", message: "Fixture engine refused to start"))
+            continuation.finish()
+        }
+    }
+
+    func cancelTurn(threadId: String) async {}
 }
