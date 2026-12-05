@@ -84,11 +84,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var state: CompanionState = CompanionState() {
         didSet { reconcileViewedThreadPick() }
     }
-    @Published public var status: MacConnectionStatus = .disconnected {
-        didSet {
-            if case .failed = status { notificationStartupOpen.cancel() }
-        }
-    }
+    @Published public var status: MacConnectionStatus = .disconnected
     @Published public var selection: SidebarSelection? {
         didSet {
             reconcileWaitingThreadPin()
@@ -226,7 +222,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public let transcriptEngine = MacTranscriptEngine()
     public let hotkeyManager = MacGlobalHotkeyManager()
     public let notificationCoordinator = MacNotificationCoordinator()
-    private var notificationStartupOpen = MacNotificationStartupOpen()
+    private var notificationPendingOpen = MacNotificationPendingOpen()
     private var connectedNotificationSource: MacNotificationSource?
     public let capabilities = MacDesktopCapabilities()
     #if os(macOS)
@@ -1397,16 +1393,21 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func openMacNotification(_ response: MacNotificationResponse) {
         activateMainWindow()
-        guard case .open(let target) = response else { return }
-        if status.isConnected {
-            openNotifiedConversation(target)
-        } else {
-            notificationStartupOpen.receive(target)
+        switch response {
+        case .activate:
+            notificationPendingOpen.receive(nil)
+        case .open(let target):
+            if status.isConnected {
+                notificationPendingOpen.receive(nil)
+                openNotifiedConversation(target)
+            } else {
+                notificationPendingOpen.receive(target)
+            }
         }
     }
 
-    private func completeNotificationStartup() {
-        if let target = notificationStartupOpen.finish(source: notificationSource) {
+    private func completeNotificationOpen(generation: UUID) {
+        if let target = notificationPendingOpen.finish(source: notificationSource, generation: generation) {
             openNotifiedConversation(target)
         }
     }
@@ -1533,6 +1534,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return
         }
         guard let connection = try? record.companionConnection() else {
+            notificationPendingOpen.cancel()
             status = .failed("Choose This Mac to connect.")
             return
         }
@@ -1565,6 +1567,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         servers.connectedRecordID = record.id
         connectedNotificationSource = .localHarness
         let generation = connectionGeneration
+        notificationPendingOpen.begin(source: notificationSource, generation: generation)
 
         streamTask = Task { [weak self] in
             await self?.runConnectionLoop(client: client, endpoint: record.origin.url.absoluteString, generation: generation)
@@ -1611,12 +1614,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             connectedNotificationSource = .server(recordID: id, pinnedHostID: pinned)
         }
         let generation = connectionGeneration
+        notificationPendingOpen.begin(source: notificationSource, generation: generation)
         streamTask = Task { [weak self] in
             await self?.runServerConnection(record: record, route: route, generation: generation)
         }
     }
 
     private func runServerConnection(record: HostRecord, route: MacWindowRoute, generation: UUID) async {
+        defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         // The keychain can wait for the system, so the credential is read off
         // the synchronous path; a disconnect or a switch to another host
         // while it loads wins.
@@ -1683,18 +1688,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 prefer: { MacWindowRoute.launchRecord(hosts: $0, placement: self.servers.placement) },
                 connect: { record in
                     // Starting the baseline connection clears prior connection state.
-                    var startup = self.notificationStartupOpen
+                    var startup = self.notificationPendingOpen
                     self.connect(host: record)
                     if case .connecting = self.status {
-                        startup.begin(source: self.notificationSource)
+                        startup.begin(source: self.notificationSource, generation: self.connectionGeneration)
                     } else {
                         startup.cancel()
                     }
-                    self.notificationStartupOpen = startup
+                    self.notificationPendingOpen = startup
                     started = true
                 }
             )
-            if !started { self.notificationStartupOpen.cancel() }
+            if !started, self.connectionGeneration == generation { self.notificationPendingOpen.cancel() }
             self.launchRoutePending = false
         }
     }
@@ -1896,7 +1901,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
-        notificationStartupOpen.cancel()
+        notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()
         olderTranscriptErrors.removeAll()
@@ -1930,6 +1935,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// `route` is the host being shown; `MacWindowConnectionPlan` says what
     /// that changes (BF-2721).
     private func runConnectionLoop(client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac) async {
+        defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         let plan = MacWindowConnectionPlan(route: route)
         while !Task.isCancelled && connectionGeneration == generation {
             do {
@@ -1965,7 +1971,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 )
                 guard connectionGeneration == generation, !Task.isCancelled else { return }
                 self.status = .connected(endpoint: endpoint)
-                self.completeNotificationStartup()
+                self.completeNotificationOpen(generation: generation)
                 self.reconnectAttempt = 0
                 self.syncViewedThreadPin()
                 self.syncSystemSurfaces(force: true)
@@ -1989,6 +1995,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     }
                     self.syncSystemSurfaces()
                 }
+                guard !Task.isCancelled, connectionGeneration == generation else { break }
+                notificationPendingOpen.begin(source: notificationSource, generation: generation)
+                status = .connecting
             } catch {
                 if Task.isCancelled || connectionGeneration != generation { break }
                 if let terminal = plan.terminalFailure(after: error) {
@@ -2003,6 +2012,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 let baseBackoff = min(Double(reconnectAttempt) * 1.5, 10.0)
                 let jitter = Double.random(in: -0.2...0.2) * baseBackoff
                 let backoff = max(1.0, baseBackoff + jitter)
+                notificationPendingOpen.begin(source: notificationSource, generation: generation)
                 status = .failed("Connection lost.\u{00A0} Retrying in \(Int(backoff))s…")
                 syncSystemSurfaces(force: true)
                 try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
@@ -2037,6 +2047,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         connectedNotificationSource = .nativeMac
         let generation = connectionGeneration
         let host = nativeRuntimeHost
+        notificationPendingOpen.begin(source: notificationSource, generation: generation)
         streamTask = Task { [weak self] in
             await self?.runNativeConnection(host: host, generation: generation)
         }
@@ -2046,6 +2057,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// hydrates the window from the native store.  There is no event stream
     /// to follow: the window's own turns bring their frames with them.
     private func runNativeConnection(host: NativeMacRuntimeHost, generation: UUID) async {
+        defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         let chat: NativeDesktopChat
         let start: NativeDesktopChatStart
         do {
@@ -2080,7 +2092,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             selection = .bot(first.id)
         }
         status = .connected(endpoint: Self.nativeEndpointLabel)
-        completeNotificationStartup()
+        completeNotificationOpen(generation: generation)
         reconnectAttempt = 0
         syncViewedThreadPin()
         syncSystemSurfaces(force: true)

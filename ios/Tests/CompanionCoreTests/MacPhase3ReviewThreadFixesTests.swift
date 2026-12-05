@@ -150,27 +150,89 @@ final class MacPhase3ReviewThreadFixesTests: XCTestCase {
 
     func testStartupClickIsConsumedOnceOnlyOnTheMatchingBaseline() throws {
         let source = MacNotificationSource.nativeMac
-        let target = try openTarget(MacNotificationCenter.userInfo(for: notice(threadID: "detached"), source: source))
-        var matching = MacNotificationStartupOpen()
+        let generation = UUID()
+        let target = try notificationTarget(threadID: "detached", source: source)
+        var matching = MacNotificationPendingOpen()
         matching.receive(target)
-        matching.begin(source: source)
-        XCTAssertEqual(matching.finish(source: source), target)
+        matching.begin(source: source, generation: generation)
+        XCTAssertEqual(matching.finish(source: source, generation: generation), target)
         matching.receive(target)
-        XCTAssertNil(matching.finish(source: source))
+        XCTAssertNil(matching.finish(source: source, generation: generation))
 
-        var other = MacNotificationStartupOpen()
+        var other = MacNotificationPendingOpen()
         other.receive(target)
-        other.begin(source: .localHarness)
-        XCTAssertNil(other.finish(source: .localHarness))
-        var disconnected = MacNotificationStartupOpen()
-        disconnected.begin(source: source)
+        other.begin(source: .localHarness, generation: generation)
+        XCTAssertNil(other.finish(source: .localHarness, generation: generation))
+        var disconnected = MacNotificationPendingOpen()
+        disconnected.begin(source: source, generation: generation)
         disconnected.receive(target)
         disconnected.cancel()
-        XCTAssertNil(disconnected.finish(source: source))
-        var missing = MacNotificationStartupOpen()
+        XCTAssertNil(disconnected.finish(source: source, generation: generation))
+        var missing = MacNotificationPendingOpen()
         missing.receive(target)
-        missing.begin(source: nil)
-        XCTAssertNil(missing.finish(source: source))
+        missing.begin(source: nil, generation: generation)
+        XCTAssertNil(missing.finish(source: source, generation: generation))
+    }
+
+    func testReconnectRetainsLatestClickAcrossRetriesButOnlyWithinTheTimeLimit() throws {
+        let source = MacNotificationSource.localHarness
+        let generation = UUID()
+        let first = try notificationTarget(threadID: "first", source: source)
+        let latest = try notificationTarget(threadID: "latest", source: source)
+        let now = ContinuousClock.now
+        var pending = MacNotificationPendingOpen()
+        pending.begin(source: source, generation: generation, now: now)
+        XCTAssertNil(pending.finish(source: source, generation: generation, now: now))
+
+        pending.begin(source: source, generation: generation, now: now)
+        pending.receive(first, now: now)
+        pending.receive(latest, now: now.advanced(by: .seconds(1)))
+        pending.begin(source: source, generation: generation, now: now.advanced(by: .seconds(45)))
+        XCTAssertEqual(pending.finish(source: source, generation: generation, now: now.advanced(by: .seconds(59))), latest)
+        XCTAssertNil(pending.finish(source: source, generation: generation, now: now.advanced(by: .seconds(59))))
+
+        pending.begin(source: source, generation: generation, now: now)
+        pending.receive(first, now: now)
+        pending.begin(source: source, generation: generation, now: now.advanced(by: .seconds(59)))
+        XCTAssertNil(pending.finish(source: source, generation: generation, now: now.advanced(by: .seconds(60))))
+    }
+
+    func testReconnectDiscardsCrossHostAndActivateOnlyClicksAndFencesAbandonedGenerations() throws {
+        let id = UUID()
+        let source = MacNotificationSource.server(recordID: id, pinnedHostID: "server:\(UUID().uuidString)")
+        let replacedHost = MacNotificationSource.server(recordID: id, pinnedHostID: "server:\(UUID().uuidString)")
+        let target = try notificationTarget(threadID: "detached", source: source)
+        let foreign = try notificationTarget(threadID: "detached", source: replacedHost)
+        let old = UUID()
+        let current = UUID()
+        var pending = MacNotificationPendingOpen()
+        pending.begin(source: source, generation: old)
+        pending.receive(target)
+        pending.begin(source: source, generation: current)
+        XCTAssertNil(pending.finish(source: source, generation: current))
+
+        pending.begin(source: source, generation: current)
+        pending.receive(target)
+        XCTAssertNil(pending.finish(source: source, generation: old))
+        XCTAssertEqual(pending.finish(source: source, generation: current), target)
+
+        pending.begin(source: source, generation: current)
+        pending.receive(target)
+        pending.receive(foreign)
+        XCTAssertNil(pending.finish(source: source, generation: current))
+
+        pending.begin(source: source, generation: current)
+        pending.receive(target)
+        pending.receive(nil)
+        XCTAssertNil(pending.finish(source: source, generation: current))
+
+        pending.begin(source: source, generation: current)
+        pending.receive(target)
+        XCTAssertNil(pending.finish(source: replacedHost, generation: current))
+    }
+
+    private func notificationTarget(threadID: String, source: MacNotificationSource) throws -> MacNotificationOpenTarget {
+        try openTarget(MacNotificationCenter.userInfo(for: notice(threadID: threadID), source: source))
     }
 
     private func notice(threadID: String) -> MacDeliverableNotification {

@@ -1056,45 +1056,60 @@ public enum MacNotificationResponse: Equatable, Sendable {
     }
 }
 
-/// Holds a single click only until the initial connection settles.
-public struct MacNotificationStartupOpen: Sendable {
-    private enum Phase: Sendable {
-        case resolving
-        case connecting(MacNotificationSource)
-        case finished
+/// Holds one click while the launch route resolves or a verified connection is in flight.
+public struct MacNotificationPendingOpen: Sendable {
+    private struct Connection: Equatable, Sendable {
+        let source: MacNotificationSource
+        let generation: UUID
     }
 
-    private var phase = Phase.resolving
+    private var resolvingLaunch = true
+    private var connection: Connection?
     private var pending: MacNotificationOpenTarget?
+    private var expiresAt: ContinuousClock.Instant?
 
     public init() {}
 
-    public mutating func receive(_ target: MacNotificationOpenTarget) {
-        switch phase {
-        case .resolving: pending = target
-        case .connecting(let source): pending = target.source == source ? target : nil
-        case .finished: break
-        }
+    public mutating func receive(_ target: MacNotificationOpenTarget?, now: ContinuousClock.Instant = .now) {
+        pending = nil
+        expiresAt = nil
+        guard let target, resolvingLaunch || connection?.source == target.source else { return }
+        pending = target
+        // A retry loop can last indefinitely. Drop a click that would open much later.
+        if !resolvingLaunch { expiresAt = now.advanced(by: .seconds(60)) }
     }
 
-    public mutating func begin(source: MacNotificationSource?) {
-        guard case .resolving = phase, let source else {
+    public mutating func begin(source: MacNotificationSource?, generation: UUID, now: ContinuousClock.Instant = .now) {
+        guard let source else {
             cancel()
             return
         }
-        phase = .connecting(source)
-        if pending?.source != source { pending = nil }
+        let next = Connection(source: source, generation: generation)
+        if connection == next { return }
+        if resolvingLaunch, pending?.source == source {
+            expiresAt = now.advanced(by: .seconds(60))
+        } else {
+            pending = nil
+            expiresAt = nil
+        }
+        resolvingLaunch = false
+        connection = next
     }
 
-    public mutating func finish(source: MacNotificationSource?) -> MacNotificationOpenTarget? {
+    public mutating func finish(
+        source: MacNotificationSource?, generation: UUID, now: ContinuousClock.Instant = .now
+    ) -> MacNotificationOpenTarget? {
+        guard let connection, connection.generation == generation else { return nil }
         defer { cancel() }
-        guard case .connecting(let expected) = phase, source == expected else { return nil }
+        guard source == connection.source, let expiresAt, now < expiresAt else { return nil }
         return pending
     }
 
     public mutating func cancel() {
-        phase = .finished
+        resolvingLaunch = false
+        connection = nil
         pending = nil
+        expiresAt = nil
     }
 }
 
