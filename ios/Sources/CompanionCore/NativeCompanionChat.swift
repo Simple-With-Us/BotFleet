@@ -49,7 +49,8 @@ public actor NativeCompanionChat {
 
     private enum OwnedDestination {
         case bot(String)
-        case room(Room)
+        case legacyRoom(Room)
+        case nativeRoom(Room)
     }
 
     private struct Admission {
@@ -62,12 +63,14 @@ public actor NativeCompanionChat {
         var id: UUID
         var destination: Destination
         var messageId: String
+        var isNativeRoom: Bool
         var reader: Task<Void, Never>?
         var stopTask: Task<Void, Never>?
         var stopRequested = false
     }
 
     private let database: DatabaseService
+    private let desktopChat: NativeDesktopChat?
     private let send: Send
     private let stop: Stop?
     private var admissions: [String: Admission] = [:]
@@ -75,7 +78,7 @@ public actor NativeCompanionChat {
     private var observers: [UUID: AsyncStream<Event>.Continuation] = [:]
 
     init(database: DatabaseService, chat: NativeDesktopChat) {
-        self.init(database: database, stop: { threadId, messageId in
+        self.init(database: database, desktopChat: chat, stop: { threadId, messageId in
             await chat.cancelCompanionTurn(threadId: threadId, userMessageId: messageId)
         }) { botId, threadId, text, roomId, messageId in
             try await chat.prepareCompanionTurn(botId: botId)
@@ -85,8 +88,9 @@ public actor NativeCompanionChat {
         }
     }
 
-    init(database: DatabaseService, stop: Stop? = nil, send: @escaping Send) {
+    init(database: DatabaseService, desktopChat: NativeDesktopChat? = nil, stop: Stop? = nil, send: @escaping Send) {
         self.database = database
+        self.desktopChat = desktopChat
         self.send = send
         self.stop = stop
     }
@@ -143,6 +147,13 @@ public actor NativeCompanionChat {
 
     private func beginStop(threadId: String) {
         guard let turn = turns[threadId], let reader = turn.reader, turn.stopTask == nil else { return }
+        if turn.isNativeRoom, case .room(let roomId, _) = turn.destination, let desktopChat {
+            let messageId = turn.messageId
+            turns[threadId]?.stopTask = Task {
+                await desktopChat.cancelCompanionRoom(roomId: roomId, threadId: threadId, userMessageId: messageId)
+            }
+            return
+        }
         guard let stop else {
             reader.cancel()
             return
@@ -153,6 +164,18 @@ public actor NativeCompanionChat {
 
     public func activeDestinations() -> [Destination] {
         turns.values.map(\.destination)
+    }
+
+    func foregroundRoomDestinations() async -> [Destination] {
+        await desktopChat?.foregroundRoomDestinations() ?? []
+    }
+
+    func foregroundRoomGeneration(for destination: Destination) async -> UUID? {
+        await desktopChat?.foregroundRoomGeneration(for: destination)
+    }
+
+    func stopForegroundRoom(_ destination: Destination, generation: UUID) async -> Bool {
+        await desktopChat?.stopForegroundRoom(destination, generation: generation) ?? false
     }
 
     public func events() -> AsyncStream<Event> {
@@ -171,27 +194,38 @@ public actor NativeCompanionChat {
         let receipt = Receipt(threadId: threadId, messageId: messageId)
         if let prior = try await acceptedReceipt(receipt, text: text) { return prior }
 
-        let botId: String
-        let roomId: String?
+        let isNativeRoom: Bool
+        let dispatch: () async throws -> AsyncStream<Frame>
+        let send = self.send
         switch owned {
         case .bot(let id):
-            botId = id
-            roomId = nil
-        case .room(let room):
-            botId = try await responder(for: room)
-            roomId = room.id
+            guard try await isAvailable(id, includeHidden: true) else { throw Failure.unavailable }
+            isNativeRoom = false
+            dispatch = { try await send(id, threadId, text, nil, messageId) }
+        case .legacyRoom(let room):
+            let botId = try await responder(for: room)
+            guard try await isAvailable(botId) else { throw Failure.unavailable }
+            isNativeRoom = false
+            dispatch = { try await send(botId, threadId, text, room.id, messageId) }
+        case .nativeRoom(let room):
+            guard let desktopChat else { throw Failure.unavailable }
+            isNativeRoom = true
+            dispatch = {
+                try await desktopChat.sendCompanionRoom(
+                    roomId: room.id, threadId: threadId, text: text, userMessageId: messageId
+                )
+            }
         }
-        guard try await isAvailable(botId, includeHidden: roomId == nil) else { throw Failure.unavailable }
         guard turns[threadId] == nil else { throw Failure.busy }
         let generation = UUID()
-        turns[threadId] = Turn(id: generation, destination: destination, messageId: messageId)
+        turns[threadId] = Turn(id: generation, destination: destination, messageId: messageId, isNativeRoom: isNativeRoom)
 
         let knownMessageIDs: Set<String>
         let frames: AsyncStream<Frame>
         do {
             let page = try await database.loadRecentMessages(forThread: threadId, limit: NativeDesktopFleetSource.pageSize)
             knownMessageIDs = Set(page.messages.map(\.id))
-            frames = try await send(botId, threadId, text, roomId, messageId)
+            frames = try await dispatch()
         } catch {
             if turns[threadId]?.id == generation {
                 turns.removeValue(forKey: threadId)
@@ -224,7 +258,7 @@ public actor NativeCompanionChat {
 
     private func acceptedReceipt(_ receipt: Receipt, text: String) async throws -> Receipt? {
         guard let prior = try await database.loadMessage(id: receipt.messageId) else { return nil }
-        guard prior.threadId == receipt.threadId, prior.role == "user", prior.content == text else {
+        guard prior.threadId.utf8.elementsEqual(receipt.threadId.utf8), prior.role == "user", prior.content == text else {
             throw Failure.conflict
         }
         return receipt
@@ -237,12 +271,17 @@ public actor NativeCompanionChat {
         }
         switch destination {
         case .bot(let botId, _):
-            guard thread.botId == botId else { throw Failure.missingConversation }
+            guard thread.botId?.utf8.elementsEqual(botId.utf8) == true else { throw Failure.missingConversation }
             return .bot(botId)
         case .room(let roomId, let threadId):
-            guard thread.botId == nil, let room = try await database.loadRoom(id: roomId),
-                  room.threadId == threadId else { throw Failure.missingConversation }
-            return .room(room)
+            guard thread.botId == nil else { throw Failure.missingConversation }
+            if let room = try await database.loadNativeRoom(id: roomId) {
+                guard room.threadId.utf8.elementsEqual(threadId.utf8) else { throw Failure.missingConversation }
+                return .nativeRoom(room)
+            }
+            guard let room = try await database.loadLegacyRoom(id: roomId),
+                  room.threadId.utf8.elementsEqual(threadId.utf8) else { throw Failure.missingConversation }
+            return .legacyRoom(room)
         }
     }
 
@@ -298,9 +337,10 @@ public actor NativeCompanionChat {
         // The stream can close before the driver has finished stopping. Keep
         // the turn reserved and busy until the exact cancellation has drained.
         await turns[threadId]?.stopTask?.value
-        guard turns[threadId]?.id == generation else { return }
+        guard let turn = turns[threadId], turn.id == generation else { return }
         turns.removeValue(forKey: threadId)
-        publish(.frame(.runtime(ending ?? RuntimeEvent(type: "turn.aborted", threadId: threadId))))
+        let fallbackType = turn.isNativeRoom && !turn.stopRequested ? "turn.completed" : "turn.aborted"
+        publish(.frame(.runtime(ending ?? RuntimeEvent(type: fallbackType, threadId: threadId))))
         publish(.busy(destination, false))
     }
 

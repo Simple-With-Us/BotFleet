@@ -37,7 +37,9 @@ The sheet never changes its destination.  Switching hosts or replacing the orig
 
 ## New Room
 
-File › New Room… (⇧⌘N) opens the phone's room sheet on the Mac:  a name, a working directory, a bulletin, who responds first and the member bots.  The form goes to the harness as one request, so a refusal leaves no room behind and is shown in the sheet;  the new room is then shown in the window and listed under Rooms.  The Electron app called this item New Channel;  the window lists them as Rooms, so the item says Room.  The rules of the form are `MacNewRoomForm` and are the phone's:  members keep the roster's order, only a lead bot carries a bot, and a bot that joins becomes the lead when there was none.  On the native engine the room is made in this Mac's own store, with its own conversation, and a message in it runs on one of its members and answers there (BF-2732).
+File › New Room… (⇧⌘N) opens the room sheet on the Mac with a name, working directory, bulletin, default responder, and member bots.  On This Mac, the native engine saves the room and its conversation together.  A connected server creates the room through the harness.  The window selects the new room and lists it under Rooms.  The sheet shows any refusal and stays open.
+
+Members keep the roster order.  An explicit bot mention takes precedence over the default responder.  Everyone Responds runs eligible members in room order, and each reply shows its bot.  A room keeps its own transcript through reopen, separate from each member’s conversations.  Stop Active Turn cancels the current round.  The composer accepts another message once the active provider has finished stopping.
 
 ## Isolated Recipe
 
@@ -45,8 +47,8 @@ Run on a Mac with the repository's Swift toolchain:
 
 ```sh
 # Where the Help item leads, which conversation New Thread opened, the export
-# file names and indentation, and the room form's rules.
-swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests|MacTeamImportTests|NativeDesktopChatTests'
+# file names and indentation, the room form's rules, room persistence, routing, and cancellation.
+swift test --package-path ios --filter 'MacMenuDestinationsTests|MacThreadListTests|MacFileExportsTests|MacNativeConversationExportTests|MacNativePlaybookExportTests|MacTeamImportTests|NativeRoomPersistenceTests|NativeDesktopRoomServiceTests|NativeDesktopChatTests'
 
 # Named bot creation, profile changes, legacy transcript readback, and scrollback.
 swift test --package-path ios --filter 'ProfileClientTests|NativeDesktopChatTests|NativeDesktopFleetSourceTests|storeImporterPreservesMessageMetadata|ActivityRunsTests'
@@ -75,15 +77,16 @@ Use a disposable data store with fixture bots for these checks.
 7. File › Export Bots… opens a save panel named after the team.  Save it and the sidebar says how many bots were exported;  cancel it and nothing is saved or said.  Open the file:  it is the playbook, as Markdown.
 8. File › Export All Conversations… opens a save panel named `botfleet-conversations-<today or yesterday>.json`, by the harness's own clock.  Save it, open it, and check that it is indented JSON with every conversation and that its count matches the sidebar's notice.
 9. Confirm both export commands are disabled while disconnected or while an export is in progress.  With the harness absent in the fixture environment and the native store connected, create a secondary conversation and save both files again.  Export Bots… saves a Markdown playbook, in the harness's own shape and byte for byte (BF-2730).  Export All Conversations… includes the main and secondary conversations, with each conversation's own messages.
-10. File › New Room… (⇧⌘N) opens the sheet.  Pick at least one bot and press Create:  the room appears under Rooms and is shown.  With no bot picked, Create is off;  with no harness, the row is off.
-11. Remove the lead bot of a lead-bot room in the sheet:  the lead moves to the first member left.
-12. Open **Bot Settings…** by right-clicking a bot in the sidebar, using **Bot Actions** in the middle column, and choosing **Bot › Bot Settings…** in the menu bar.  Confirm each opens settings for the intended bot with **Name**, **Title**, **Description**, and **Notifications** prefilled.
-13. Change all four settings and choose **Save Settings**.  Check the new name in the sidebar and reopen settings to confirm all four changes survive.  Make another edit and choose **Cancel**, then reopen settings and confirm the last saved values are still present.
-14. Choose **Delete Bot…** for a disposable bot.  Confirm the dialog identifies the bot and explains that deletion permanently removes the bot and its conversations and stops its scheduled work.  Choose **Cancel** and confirm the bot remains.  Reopen the confirmation, choose **Delete Bot**, and verify the bot is gone from the roster.
+10. On This Mac with two fixture bots, press ⇧⌘N, select both bots and Everyone Responds, and create a room.  Confirm it opens and appears under Rooms.  Send one fixture prompt and check for one user message followed by both replies, attributed in room order.  Use Stop Active Turn during a slow fixture reply and confirm the room becomes idle.
+11. Reopen the app in the same fixture and select the room.  Confirm its messages and attributions remain.  Export All Conversations… includes the room transcript and Export Bots… includes its setup.
+12. In the sheet, choose a lead bot and remove it from the selection.  The lead moves to the first selected member.
+13. Open **Bot Settings…** by right-clicking a bot in the sidebar, using **Bot Actions** in the middle column, and choosing **Bot › Bot Settings…** in the menu bar.  Confirm each opens settings for the intended bot with **Name**, **Title**, **Description**, and **Notifications** prefilled.
+14. Change all four settings and choose **Save Settings**.  Check the new name in the sidebar and reopen settings to confirm all four changes survive.  Make another edit and choose **Cancel**, then reopen settings and confirm the last saved values are still present.
+15. Choose **Delete Bot…** for a disposable bot.  Confirm the dialog identifies the bot and explains that deletion permanently removes the bot and its conversations and stops its scheduled work.  Choose **Cancel** and confirm the bot remains.  Reopen the confirmation, choose **Delete Bot**, and verify the bot is gone from the roster.
 
-15. Against a throwaway harness, save a BotFleet playbook, choose it in **Import Bots…**, and check that the preview does not add anything.  Import it, then undo and confirm that the new bots are archived, new rooms and routines are removed, and any replaced bots and chiefs are restored.
-16. Scout a folder whose path contains a space and `+`.  Confirm that the listed bots are not created until Import and that the room opens on the exact folder.  On a server, enter a path on that server instead of picking a local folder.
-17. Disconnect or switch hosts with a preview open.  The sheet must not send an import or undo to the newly shown host.  On This Mac with only the native engine, the menu item is off.
+16. Against a throwaway harness, save a BotFleet playbook, choose it in **Import Bots…**, and check that the preview does not add anything.  Import it, then undo and confirm that the new bots are archived, new rooms and routines are removed, and any replaced bots and chiefs are restored.
+17. Scout a folder whose path contains a space and `+`.  Confirm that the listed bots are not created until Import and that the room opens on the exact folder.  On a server, enter a path on that server instead of picking a local folder.
+18. Disconnect or switch hosts with a preview open.  The sheet must not send an import or undo to the newly shown host.  On This Mac with only the native engine, the menu item is off.
 
 ## Hover Help
 

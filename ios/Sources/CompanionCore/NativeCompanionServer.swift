@@ -1469,7 +1469,7 @@ public actor NativeCompanionServer {
                     .snapshot(messageLimit: min(limit, 200)).fleet
                 if let nativeChat {
                     Self.projectNativeChatActivity(
-                        await nativeChat.activeDestinations(),
+                        await nativeChat.activeDestinations() + nativeChat.foregroundRoomDestinations(),
                         otherTurns: await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:],
                         into: &fleet
                     )
@@ -2236,6 +2236,7 @@ public actor NativeCompanionServer {
     private enum ChatStopGeneration {
         case companion(UUID)
         case desktop(UUID)
+        case foregroundRoom(UUID)
     }
 
     private func chatStopGeneration(
@@ -2243,10 +2244,12 @@ public actor NativeCompanionServer {
     ) async -> ChatStopGeneration? {
         async let companion = nativeChat.generation(for: destination)
         async let desktop = nativeRuntime?.engineCoordinator.desktopTurnGeneration(for: destination)
-        switch await (companion, desktop) {
-        case (let generation?, nil): return .companion(generation)
-        case (nil, let generation?): return .desktop(generation)
-        // Two observations can straddle a turn change. Stop neither.
+        async let foregroundRoom = nativeChat.foregroundRoomGeneration(for: destination)
+        switch await (companion, desktop, foregroundRoom) {
+        case (let generation?, nil, nil): return .companion(generation)
+        case (nil, let generation?, nil): return .desktop(generation)
+        case (nil, nil, let generation?): return .foregroundRoom(generation)
+        // Observations can straddle a turn change. Stop only an unambiguous owner.
         default: return nil
         }
     }
@@ -2326,6 +2329,9 @@ public actor NativeCompanionServer {
                 case .desktop(let generation):
                     stopped = await nativeRuntime?.engineCoordinator.stopDesktopTurn(destination, generation: generation) == true
                     if stopped { await broadcastNativeChatEvent(.busy(destination, false)) }
+                case .foregroundRoom(let generation):
+                    stopped = await nativeChat.stopForegroundRoom(destination, generation: generation)
+                    if stopped { await broadcastNativeChatEvent(.busy(destination, false)) }
                 case nil:
                     stopped = false
                 }
@@ -2360,10 +2366,10 @@ public actor NativeCompanionServer {
         case .sendBot(let id, let task):
             let bot = try await nativeChatBot(id)
             if let task {
-                guard task != bot.threadId, threadID == task else {
+                guard !task.utf8.elementsEqual(bot.threadId.utf8), threadID.utf8.elementsEqual(task.utf8) else {
                     throw ChatRouteFailure.threadMismatch
                 }
-            } else if threadID != bot.threadId {
+            } else if !threadID.utf8.elementsEqual(bot.threadId.utf8) {
                 throw ChatRouteFailure.threadMismatch
             }
             return try await ownedBotChat(id: id, threadID: task ?? bot.threadId)
@@ -2372,7 +2378,7 @@ public actor NativeCompanionServer {
             return try await ownedBotChat(id: bot.id, threadID: threadID)
         case .sendRoom(let id), .stopRoom(let id):
             let room = try await nativeChatRoom(id)
-            guard threadID == room.threadId else { throw ChatRouteFailure.threadMismatch }
+            guard threadID.utf8.elementsEqual(room.threadId.utf8) else { throw ChatRouteFailure.threadMismatch }
             guard let thread = try await database.loadThread(id: room.threadId), thread.botId == nil else {
                 throw ChatRouteFailure.missingConversation
             }
@@ -2381,7 +2387,8 @@ public actor NativeCompanionServer {
     }
 
     private func ownedBotChat(id: String, threadID: String) async throws -> NativeCompanionChat.Destination {
-        guard let thread = try await database.loadThread(id: threadID), thread.botId == id else {
+        guard let thread = try await database.loadThread(id: threadID),
+              thread.botId?.utf8.elementsEqual(id.utf8) == true else {
             throw ChatRouteFailure.missingConversation
         }
         return .bot(id: id, threadId: thread.id)
@@ -2411,11 +2418,11 @@ public actor NativeCompanionServer {
         for (thread, owner) in otherTurns.sorted(by: { $0.key < $1.key }) where !roomThreads.contains(thread) {
             if busyBotThreads[owner] == nil { busyBotThreads[owner] = thread }
         }
-        var workingRooms: Set<String> = []
+        var workingRooms: Set<NativeCompanionChat.Destination> = []
         for destination in active {
             switch destination {
             case .bot(let id, let threadID): busyBotThreads[id] = threadID
-            case .room(let id, _): workingRooms.insert(id)
+            case .room: workingRooms.insert(destination)
             }
         }
         for index in fleet.bots.indices {
@@ -2425,7 +2432,7 @@ public actor NativeCompanionServer {
         }
         for index in fleet.groups.indices {
             let room = fleet.groups[index]
-            if workingRooms.contains(room.id) || otherTurns[room.threadId] != nil {
+            if workingRooms.contains(.room(id: room.id, threadId: room.threadId)) || otherTurns[room.threadId] != nil {
                 fleet.groups[index].working = true
             }
         }
@@ -2482,7 +2489,17 @@ public actor NativeCompanionServer {
             guard var room = try? await nativeChatRoom(id) else { return }
             let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
             let active = await nativeChat?.activeDestinations() ?? []
-            room.working = otherTurns[room.threadId] != nil || active.contains(.room(id: id, threadId: room.threadId))
+            let foreground = await nativeChat?.foregroundRoomDestinations() ?? []
+            let destination = NativeCompanionChat.Destination.room(id: id, threadId: room.threadId)
+            room.working = otherTurns[room.threadId] != nil || active.contains(destination) || foreground.contains(destination)
+            room.messages = nil
+            room.hasMore = nil
+            broadcastNativeChatPayload(room, kind: "group", key: "group")
+        case .frame(.room(let update)):
+            guard var room = try? await nativeChatRoom(update.id),
+                  room.threadId.utf8.elementsEqual(update.threadId.utf8) else { return }
+            room.working = update.isWorking
+            room.busyBotId = update.busyBotId
             room.messages = nil
             room.hasMore = nil
             broadcastNativeChatPayload(room, kind: "group", key: "group")

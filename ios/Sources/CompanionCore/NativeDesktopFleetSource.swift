@@ -1,12 +1,21 @@
 import Foundation
 
-/// A stored bot the window could not show, and why.
+/// A stored record the window could not show, and why.  The subject says
+/// whether the record is a bot or a room, so a room's id is never reported
+/// as a missing bot.
 public struct NativeDesktopFleetSkip: Equatable, Sendable {
+    public enum Subject: Equatable, Sendable {
+        case bot
+        case room
+    }
+
     public let botId: String
+    public let subject: Subject
     public let reason: String
 
-    public init(botId: String, reason: String) {
+    public init(botId: String, subject: Subject = .bot, reason: String) {
         self.botId = botId
+        self.subject = subject
         self.reason = reason
     }
 }
@@ -90,15 +99,47 @@ public struct NativeDesktopFleetSource: Sendable {
         // A room is several bots sharing one conversation, so its
         // transcript is the room thread's, read the same way a bot's is.
         var rooms: [Room] = []
+        var nativeRooms = try await database.loadNativeRooms()
+        let nativeRoomIDs = Set(nativeRooms.map { Data($0.id.utf8) })
+        let nativeThreadIDs = Set(nativeRooms.map { Data($0.threadId.utf8) })
         for record in try await database.loadRooms() {
+            guard !nativeRoomIDs.contains(Data(record.id.utf8)), !nativeThreadIDs.contains(Data(record.threadId.utf8))
+            else { continue }
             guard let data = record.rawJSON.data(using: .utf8),
-                  var room = try? decoder.decode(Room.self, from: data) else { continue }
-            let page = try? await recentTranscript(threadId: record.threadId, limit: messageLimit)
-            room.messages = page?.messages
-            room.hasMore = page?.hasMore
+                  var room = try? decoder.decode(Room.self, from: data) else {
+                skipped.append(NativeDesktopFleetSkip(
+                    botId: record.id, subject: .room, reason: "the stored record does not decode as a room"
+                ))
+                continue
+            }
+            guard Self.matchesStoredRoomIdentity(room, record: record) else {
+                skipped.append(NativeDesktopFleetSkip(
+                    botId: record.id, subject: .room, reason: "the stored room and conversation identifiers do not match"
+                ))
+                continue
+            }
+            do {
+                let page = try await recentTranscript(threadId: room.threadId, limit: messageLimit)
+                room.messages = page.messages
+                room.hasMore = page.hasMore
+            } catch {
+                skipped.append(NativeDesktopFleetSkip(
+                    botId: record.id, subject: .room, reason: "the stored transcript cannot be read"
+                ))
+                continue
+            }
             rooms.append(room)
         }
-        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms), skipped: skipped)
+        for index in nativeRooms.indices {
+            let page = try await recentTranscript(threadId: nativeRooms[index].threadId, limit: messageLimit)
+            nativeRooms[index].messages = page.messages
+            nativeRooms[index].hasMore = page.hasMore
+        }
+        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms + nativeRooms), skipped: skipped)
+    }
+
+    static func matchesStoredRoomIdentity(_ room: Room, record: StoredRoomRecord) -> Bool {
+        room.id.utf8.elementsEqual(record.id.utf8) && room.threadId.utf8.elementsEqual(record.threadId.utf8)
     }
 
     /// One roster row for an event update, without querying any transcript.

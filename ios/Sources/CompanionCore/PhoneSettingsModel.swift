@@ -10,18 +10,20 @@ import Foundation
 // or touches a credential. The tab is read-only except for the listener
 // toggle (owned by `MacSession`), pairing windows, and revocation.
 
-/// One advertised route row, for read-only display. Never a dial target.
+/// An advertised pairing route with a display label and its complete public endpoint.
 public struct PhoneRouteRow: Equatable, Sendable, Identifiable {
     public let url: String
     public let kindLabel: String
     public let protected: Bool
+    public let endpoint: CompanionEndpoint?
 
-    public var id: String { url }
+    public var id: String { endpoint?.url ?? url }
 
-    public init(url: String, kindLabel: String, protected: Bool) {
+    public init(url: String, kindLabel: String, protected: Bool, endpoint: CompanionEndpoint? = nil) {
         self.url = url
         self.kindLabel = kindLabel
         self.protected = protected
+        self.endpoint = endpoint
     }
 }
 
@@ -129,9 +131,10 @@ public enum PhoneSettingsDisplay {
     public static func routeRows(advertisement: CompanionEndpointAdvertisement) -> [PhoneRouteRow] {
         advertisement.endpoints.map { endpoint in
             PhoneRouteRow(
-                url: endpoint.displayAddress,
+                url: endpoint.url,
                 kindLabel: kindLabel(for: endpoint.kind),
-                protected: endpoint.protectsCredentials
+                protected: endpoint.protectsCredentials,
+                endpoint: endpoint
             )
         }
     }

@@ -113,6 +113,9 @@ public struct NativeMacCompanionRuntime: Sendable {
     /// visible to `processFinished` waits.  Nil off macOS.
     public let ownedProcessLauncher: (any EngineProcessLauncher)?
     private let database: DatabaseService
+    #if os(macOS)
+    let desktopRoomService: NativeDesktopRoomService
+    #endif
     /// The supervisor behind the ledger, retained so the Mac app's session
     /// state and graceful-stop drain can read its supervised-process count.
     /// Nil off macOS, where no owned process can run.
@@ -187,6 +190,22 @@ public struct NativeMacCompanionRuntime: Sendable {
             processOwnershipSource: processSource,
             executionContext: resolvedExecutionContext
         )
+        #if os(macOS)
+        self.desktopRoomService = NativeDesktopRoomService(
+            database: database,
+            engineCoordinator: coordinator,
+            executionContext: macExecutionContext,
+            engineSwitch: engineSwitch
+        )
+        #endif
+    }
+
+    /// Completes the terminal drain for the interactive Mac host.
+    public func shutdownAndDrain() async throws {
+        #if os(macOS)
+        await desktopRoomService.shutdownAndDrain()
+        #endif
+        try await runtime.shutdownAndDrain()
     }
 
     /// Registers an interactive Mac bot profile and optional engine driver on

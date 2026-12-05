@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1371,7 +1371,8 @@ function writeRuntimeStub(path, { version = "v22.14.0", record = null, executabl
 // A release in a store, with the configured node the launcher would otherwise
 // start it under.
 function makeRuntimeFixture() {
-  const dir = mkdtempSync(join(tmpdir(), "botfleet-server-start-runtime-"));
+  // The launcher resolves the store path before checking the bound runtime.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "botfleet-server-start-runtime-")));
   const storeRoot = join(dir, "store");
   const serverRoot = join(storeRoot, "releases", RUNTIME_COMMIT);
   mkdirSync(join(serverRoot, "server"), { recursive: true });

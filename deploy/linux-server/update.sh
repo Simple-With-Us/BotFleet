@@ -20,7 +20,9 @@ Usage: $(basename "$0") [--dry-run]
   --dry-run  Print every action instead of running it.
 
 Environment overrides: BF_USER, BF_GROUP, BF_ROOT, BF_CODE, BF_REPO, BF_REF,
-TS_HTTPS_PORT, GATE_PORT.
+TS_HTTPS_PORT, GATE_PORT, HARNESS_READY_TIMEOUT_SECONDS.
+
+HARNESS_READY_TIMEOUT_SECONDS accepts 1 to 3600 seconds and defaults to 180.
 EOF
 }
 
@@ -33,6 +35,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+validate_harness_ready_timeout
 require_root "${ORIGINAL_ARGS[@]}"
 
 require_under_volume "$BF_ROOT" "BF_ROOT"
@@ -61,11 +64,15 @@ run as_user sh -c "cd '$BF_CODE' && pnpm exec vite build"
 say "restarting the harness and the owner gate"
 run systemctl restart "$SERVER_UNIT" "$GATE_UNIT"
 
-say "waiting for the harness to answer"
-if wait_for_health "$HARNESS_PORT"; then
+say "waiting for the harness to become ready"
+if [ "$DRY_RUN" -eq 1 ]; then
+  note "would wait for http://127.0.0.1:${HARNESS_PORT}/api/health to report ready"
+elif wait_for_health "$HARNESS_PORT"; then
   note "the harness is healthy on 127.0.0.1:${HARNESS_PORT}"
+elif [ "$?" -eq 1 ]; then
+  die "the harness did not become ready at http://127.0.0.1:${HARNESS_PORT}/api/health within ${HARNESS_READY_TIMEOUT_SECONDS}s; check $BF_ROOT/logs/server.log"
 else
-  die "the harness did not answer http://127.0.0.1:${HARNESS_PORT}/api/health within 60s; check $BF_ROOT/logs/server.log"
+  exit 1
 fi
 
 note "$SERVER_UNIT: $(systemctl is-active "$SERVER_UNIT" || true)"

@@ -1571,15 +1571,6 @@ function pairPhone(port, credential, options = {}) {
   });
 }
 
-/** A port nothing is listening on, for a bridge whose harness is down. */
-async function closedPort() {
-  const probe = net.createServer();
-  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
-  const { port } = probe.address();
-  await new Promise((resolve) => probe.close(resolve));
-  return port;
-}
-
 /** A concrete path that one forwarded row's pattern accepts. */
 function samplePath(pattern) {
   // One pass over the pattern's source, so a class is filled in where it
@@ -1666,11 +1657,15 @@ test('GET /api/health is forwarded before pairing, behind the owner credential, 
   }
 });
 
-test('a health probe against a harness that is not there answers 502 and nothing else', async () => {
-  const bridge = await startBridge({ bridgeOptions: { upstreamPort: await closedPort() } });
+test('a health probe returns 502 when the harness closes without answering', async () => {
+  const bridge = await startBridge({
+    harnessHandler: (request) => {
+      request.socket.destroy();
+    },
+  });
   try {
     const health = await call(bridge.port, { path: '/api/health' });
-    assert.equal(health.status, 502);
+    assert.equal(health.status, 502, health.text);
     assert.deepEqual(health.json, { error: 'the harness did not answer' });
   } finally {
     await bridge.close();

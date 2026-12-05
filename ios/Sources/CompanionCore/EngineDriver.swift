@@ -471,6 +471,10 @@ enum NativeTurnOrigin: Sendable {
     }
 }
 
+enum NativeTranscriptOwner: Sendable {
+    case dispatcher, room
+}
+
 /// Per-thread turn dispatcher managing active turn state, stall detection, retry/failover across
 /// a fallback chain of `EngineDriver`s, and SQLite transcript persistence via `DatabaseService`.
 public actor TurnDispatcherActor {
@@ -479,6 +483,7 @@ public actor TurnDispatcherActor {
         let threadId: String
         let botId: String
         let origin: NativeTurnOrigin
+        let transcriptOwner: NativeTranscriptOwner
         var currentEngine: any EngineDriver
         var currentModelId: String?
         let task: Task<Void, Never>
@@ -490,6 +495,7 @@ public actor TurnDispatcherActor {
         let threadId: String
         let botId: String
         let origin: NativeTurnOrigin
+        let transcriptOwner: NativeTranscriptOwner
         let task: Task<Void, Never>
     }
     private var cancellations: [UUID: Cancellation] = [:]
@@ -530,6 +536,15 @@ public actor TurnDispatcherActor {
         activeTurns.values.contains { $0.botId == botId } || cancellations.values.contains { $0.botId == botId }
     }
 
+    /// Whether a room turn currently owns this bot, including a room turn
+    /// that is still tearing down.  Room turns are exclusive across
+    /// threads, so a caller that would be refused with `turnAlreadyActive`
+    /// can ask first and wait for a later attempt instead.
+    public func hasRoomTurn(botId: String) -> Bool {
+        activeTurns.values.contains { $0.botId == botId && $0.transcriptOwner == .room }
+            || cancellations.values.contains { $0.botId == botId && $0.transcriptOwner == .room }
+    }
+
     /// How many turns are in flight right now.  Read-only composition glue
     /// for the Mac app's graceful-stop drain counters: the active engine
     /// turn count feeds the drain path's work-in-flight number.
@@ -540,10 +555,10 @@ public actor TurnDispatcherActor {
     /// Turns owned outside the paired-chat broker, including driver teardown.
     func nonCompanionTurns() -> [String: String] {
         var owners: [String: String] = [:]
-        for turn in activeTurns.values where turn.origin.userMessageId == nil {
+        for turn in activeTurns.values where turn.origin.userMessageId == nil && turn.transcriptOwner == .dispatcher {
             owners[turn.threadId] = turn.botId
         }
-        for turn in cancellations.values where turn.origin.userMessageId == nil {
+        for turn in cancellations.values where turn.origin.userMessageId == nil && turn.transcriptOwner == .dispatcher {
             owners[turn.threadId] = turn.botId
         }
         return owners
@@ -589,7 +604,10 @@ public actor TurnDispatcherActor {
         guard let active = activeTurns[threadId], active.generation == generation else { return nil }
         let driver = active.currentEngine
         let task = Task { await driver.cancelTurn(threadId: threadId) }
-        cancellations[generation] = Cancellation(threadId: threadId, botId: active.botId, origin: active.origin, task: task)
+        cancellations[generation] = Cancellation(
+            threadId: threadId, botId: active.botId, origin: active.origin,
+            transcriptOwner: active.transcriptOwner, task: task
+        )
         cancellationByThread[threadId] = generation
         activeTurns.removeValue(forKey: threadId)
         active.task.cancel()
@@ -607,17 +625,24 @@ public actor TurnDispatcherActor {
         input: TurnInput,
         fallbackChain: [any EngineDriver]
     ) throws -> AsyncStream<TurnEvent> {
-        try dispatchTurn(input: input, fallbackChain: fallbackChain, origin: .unscoped, admission: nil, turnTools: nil)
+        try dispatchTurn(
+            input: input, fallbackChain: fallbackChain, origin: .unscoped,
+            transcriptOwner: .dispatcher, admission: nil, turnTools: nil
+        )
     }
 
     func dispatchTurn(
         input: TurnInput,
         fallbackChain: [any EngineDriver],
         origin: NativeTurnOrigin,
+        transcriptOwner: NativeTranscriptOwner = .dispatcher,
         turnTools: NativeTurnToolsActor? = nil
     ) async throws -> AsyncStream<TurnEvent> {
-        guard case .companion = origin else {
-            return try dispatchTurn(input: input, fallbackChain: fallbackChain, origin: origin, admission: nil, turnTools: nil)
+        guard transcriptOwner == .dispatcher, case .companion = origin else {
+            return try dispatchTurn(
+                input: input, fallbackChain: fallbackChain, origin: origin,
+                transcriptOwner: transcriptOwner, admission: nil, turnTools: nil
+            )
         }
         try Task.checkCancellation()
         // The dispatcher reserves the thread before the persistence task can run.
@@ -625,7 +650,7 @@ public actor TurnDispatcherActor {
             do {
                 _ = try dispatchTurn(
                     input: input, fallbackChain: fallbackChain, origin: origin,
-                    admission: admission, turnTools: turnTools
+                    transcriptOwner: transcriptOwner, admission: admission, turnTools: turnTools
                 )
             } catch {
                 admission.resume(throwing: error)
@@ -637,9 +662,19 @@ public actor TurnDispatcherActor {
         input: TurnInput,
         fallbackChain: [any EngineDriver],
         origin: NativeTurnOrigin,
+        transcriptOwner: NativeTranscriptOwner,
         admission: CheckedContinuation<AsyncStream<TurnEvent>, Error>?,
         turnTools: NativeTurnToolsActor?
     ) throws -> AsyncStream<TurnEvent> {
+        try Task.checkCancellation()
+        // Direct conversations retain their existing per-thread concurrency.  A room
+        // speaker needs exclusive use of its bot, including during driver teardown.
+        let conflicts = activeTurns.values.contains {
+            $0.botId == input.botId && (transcriptOwner == .room || $0.transcriptOwner == .room)
+        } || cancellations.values.contains {
+            $0.botId == input.botId && (transcriptOwner == .room || $0.transcriptOwner == .room)
+        }
+        guard !conflicts else { throw EngineDriverError.turnAlreadyActive(threadId: input.threadId) }
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         guard !fallbackChain.isEmpty else {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
@@ -662,6 +697,7 @@ public actor TurnDispatcherActor {
             await self.runTurnPipeline(
                 input: input,
                 fallbackChain: fallbackChain,
+                transcriptOwner: transcriptOwner,
                 generation: generation,
                 continuation: continuation,
                 userMessageId: origin.userMessageId,
@@ -675,6 +711,7 @@ public actor TurnDispatcherActor {
             threadId: input.threadId,
             botId: input.botId,
             origin: origin,
+            transcriptOwner: transcriptOwner,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
             task: task
@@ -767,6 +804,7 @@ public actor TurnDispatcherActor {
     private func runTurnPipeline(
         input originalInput: TurnInput,
         fallbackChain: [any EngineDriver],
+        transcriptOwner: NativeTranscriptOwner,
         generation: UUID,
         continuation: AsyncStream<TurnEvent>.Continuation,
         userMessageId: String?,
@@ -807,7 +845,7 @@ public actor TurnDispatcherActor {
                 admission.resume(throwing: error)
                 return
             }
-        } else if let database {
+        } else if transcriptOwner == .dispatcher, let database {
             do {
                 let now = Date().timeIntervalSince1970
                 // Preserve the existing title and bot ownership when persisting a
@@ -990,7 +1028,7 @@ public actor TurnDispatcherActor {
                 if didComplete {
                     await recovery.markHealthy(route: route)
                     await recovery.clearSuccessfulQuota(route: route)
-                    if let database, !accumulatedText.isEmpty {
+                    if transcriptOwner == .dispatcher, let database, !accumulatedText.isEmpty {
                         do {
                             try await database.insertMessage(
                                 MessageRecord(
@@ -1127,7 +1165,14 @@ public actor EngineCoordinatorActor {
         try await sendTurn(input: input, origin: .unscoped)
     }
 
-    func sendTurn(input: TurnInput, origin: NativeTurnOrigin) async throws -> AsyncStream<TurnEvent> {
+    /// The room owns its shared transcript.  The driver only receives its private
+    /// per-invocation thread and the tools prepared for this particular speaker.
+    func sendRoomTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        try await sendTurn(input: input, origin: .unscoped, transcriptOwner: .room)
+    }
+
+    func sendTurn(input: TurnInput, origin: NativeTurnOrigin, transcriptOwner: NativeTranscriptOwner = .dispatcher)
+        async throws -> AsyncStream<TurnEvent> {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let preparedInput: TurnInput
         if case .companion = origin, turnTools != nil {
@@ -1137,19 +1182,22 @@ public actor EngineCoordinatorActor {
         } else {
             preparedInput = try input.withToolPreparation(input.toolPreparation)
         }
-        let chainIds = botFallbackChains[input.botId] ?? Array(driversById.keys.sorted())
+        // Shared-room prompts may contain other members' messages.  Only a
+        // chain registered for this speaker may receive that room context.
+        let chainIds = botFallbackChains[input.botId] ?? (transcriptOwner == .room ? [] : driversById.keys.sorted())
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let chain = chainIds.compactMap { driversById[$0] }
         guard !chain.isEmpty else {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
         }
         return try await dispatcher.dispatchTurn(
-            input: preparedInput, fallbackChain: chain, origin: origin, turnTools: turnTools
+            input: preparedInput, fallbackChain: chain, origin: origin, transcriptOwner: transcriptOwner, turnTools: turnTools
         )
     }
 
     public func isTurnActive(threadId: String) async -> Bool { await dispatcher.isTurnActive(threadId: threadId) }
     public func isBotActive(botId: String) async -> Bool { await dispatcher.isBotActive(botId: botId) }
+    public func hasActiveRoomTurn(botId: String) async -> Bool { await dispatcher.hasRoomTurn(botId: botId) }
 
     /// How many turns are in flight right now.  Read-only composition glue
     /// for the Mac app's graceful-stop drain counters.

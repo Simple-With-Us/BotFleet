@@ -314,6 +314,65 @@ public struct NativeDesktopChat: Sendable {
         await runtime.runtime.engineCoordinator.cancelTurn(threadId: threadId, userMessageId: userMessageId)
     }
 
+    #if os(macOS)
+    /// Creates a room on the Mac's shared native runtime.
+    public func createRoom(_ request: MacNewRoomForm.Submission) async throws -> Room {
+        try await runtime.desktopRoomService.createRoom(request)
+    }
+
+    /// Starts a room round and streams its messages, speakers and activity.
+    public func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
+        try await runtime.desktopRoomService.send(roomId: roomId, threadId: threadId, text: text)
+    }
+
+    public func sendFromMacWindow(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
+        try await runtime.desktopRoomService.send(
+            roomId: roomId, threadId: threadId, text: text, origin: .macWindow(.room(id: roomId, threadId: threadId))
+        )
+    }
+    #endif
+
+    func sendCompanionRoom(roomId: String, threadId: String, text: String, userMessageId: String) async throws -> AsyncStream<Frame> {
+#if os(macOS)
+        _ = await registration()
+        return try await runtime.desktopRoomService.send(
+            roomId: roomId, threadId: threadId, text: text, origin: .companion(userMessageId: userMessageId)
+        ).frames
+#else
+        throw NativeCompanionChat.Failure.unavailable
+#endif
+    }
+
+    func cancelCompanionRoom(roomId: String, threadId: String, userMessageId: String) async {
+#if os(macOS)
+        await runtime.desktopRoomService.stopCompanion(roomId: roomId, threadId: threadId, userMessageId: userMessageId)
+#endif
+    }
+
+    func foregroundRoomDestinations() async -> [NativeCompanionChat.Destination] {
+#if os(macOS)
+        await runtime.desktopRoomService.foregroundDestinations()
+#else
+        []
+#endif
+    }
+
+    func foregroundRoomGeneration(for destination: NativeCompanionChat.Destination) async -> UUID? {
+#if os(macOS)
+        await runtime.desktopRoomService.foregroundGeneration(for: destination)
+#else
+        nil
+#endif
+    }
+
+    func stopForegroundRoom(_ destination: NativeCompanionChat.Destination, generation: UUID) async -> Bool {
+#if os(macOS)
+        await runtime.desktopRoomService.stopForeground(destination, generation: generation)
+#else
+        false
+#endif
+    }
+
     /// The thread's newest stored messages as frames, for showing the
     /// person's own message as soon as the turn has stored it.
     public func settledFrames(threadId: String) async -> [Frame] {

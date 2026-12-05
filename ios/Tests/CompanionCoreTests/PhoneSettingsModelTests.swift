@@ -127,6 +127,24 @@ struct PhoneSettingsModelTests {
         #expect(rows.allSatisfy { !$0.url.isEmpty })
     }
 
+    @Test("Pairing route rows retain the exact credential-free URL and effective port")
+    func routeRowsRetainEndpoints() throws {
+        let hosted = try #require(CompanionEndpoint(url: "https://fixture.test", kind: .hosted, priority: 0))
+        let custom = try #require(CompanionEndpoint.direct(host: "fixture.local", port: 8877, priority: 1))
+        let standard = try #require(CompanionEndpoint.direct(host: "192.0.2.8", port: 8810, priority: 2))
+        let alternate = try #require(CompanionEndpoint.direct(host: "192.0.2.8", port: 8811, priority: 3))
+        let advertisement = CompanionEndpointAdvertisement(endpoints: [hosted, custom, standard, alternate])
+        let rows = PhoneSettingsDisplay.routeRows(advertisement: advertisement)
+
+        #expect(rows.map { $0.endpoint?.url } == [
+            "https://fixture.test", "http://fixture.local:8877", "http://192.0.2.8:8810", "http://192.0.2.8:8811",
+        ])
+        #expect(rows.map { $0.endpoint?.port } == [443, 8877, 8810, 8811])
+        #expect(rows.map(\.url) == rows.map { $0.endpoint?.url ?? "" })
+        #expect(Set(rows.map(\.id)).count == rows.count)
+        #expect(rows.allSatisfy { $0.endpoint?.baseURL?.query == nil })
+    }
+
     @Test("A closed advertisement carries no local-network row")
     func closedAdvertisementHasNoLANRow() {
         let closed = CompanionEndpointAdvertisement.build(

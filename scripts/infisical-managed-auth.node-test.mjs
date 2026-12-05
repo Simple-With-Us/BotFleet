@@ -14,7 +14,6 @@ const read = (path) => readFileSync(join(ROOT, path), "utf8");
 test("every managed action caller supplies a scoped token and no machine identity input", () => {
   const paths = readdirSync(join(ROOT, ".github/workflows")).filter((name) => /\.ya?ml$/.test(name));
   const expectedCallers = new Map([
-    ["ios-ship.yml:plan-build", 1],
     ["ios-ship.yml:ship", 1],
     ["native-mac-release.yml:prepare", 1],
     ["native-mac-release.yml:mac-native", 4],
