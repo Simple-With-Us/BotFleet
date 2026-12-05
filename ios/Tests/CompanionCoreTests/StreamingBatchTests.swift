@@ -140,16 +140,28 @@ final class StreamingBatchTests: XCTestCase {
     /// stack pays at the default page. Generous bound — this guards against
     /// an accidental quadratic, it is not a device benchmark.
     func testGroupingStaysCheapAtDefaultAndExpandedSizes() {
+        let passesPerBatch = 20
+        let batchCount = 7
         for count in [50, 200, 500] {
             let messages = (0..<count).map { index in
                 Message(id: "m\(index)", role: index.isMultiple(of: 2) ? .user : .bot, kind: .text, at: Double(index), text: "line \(index)")
             }
-            let start = ContinuousClock.now
-            for _ in 0..<20 { _ = groupMessageRuns(messages) }
-            let elapsed = ContinuousClock.now - start
-            let millis = Double(elapsed.components.seconds) * 1_000
-                + Double(elapsed.components.attoseconds) / 1e15
-            XCTAssertLessThan(millis / 20, 5.0, "grouping \(count) messages took \(millis / 20) ms per pass")
+            XCTAssertEqual(groupMessageRuns(messages).count, count)
+            var samples: [Double] = []
+            for _ in 0..<batchCount {
+                let start = ContinuousClock.now
+                var itemCount = 0
+                for _ in 0..<passesPerBatch { itemCount += groupMessageRuns(messages).count }
+                let elapsed = ContinuousClock.now - start
+                XCTAssertEqual(itemCount, count * passesPerBatch)
+                let millis = Double(elapsed.components.seconds) * 1_000
+                    + Double(elapsed.components.attoseconds) / 1e15
+                samples.append(millis / Double(passesPerBatch))
+            }
+            // A hosted runner can deschedule one batch. Keep the budget for
+            // typical work and retain every sample in the failure output.
+            let median = samples.sorted()[batchCount / 2]
+            XCTAssertLessThan(median, 5.0, "grouping \(count) messages took \(median) ms per pass (batch averages: \(samples) ms)")
         }
     }
 }
