@@ -247,24 +247,57 @@ test("Linux readiness stops after a terminal parser error", { skip: process.plat
   assert.match(result.stderr, /readiness parser .* failed with exit status 1/);
 });
 
-test("Linux updater dry run describes readiness without probing", { skip: process.platform === "win32" }, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "botfleet-update-dry-run-"));
+async function runDeployFixture(t, scriptName, args, { readinessTimeout = "", blockAfterPreflight = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "botfleet-deploy-preflight-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const code = join(root, "code");
   mkdirSync(join(code, ".git"), { recursive: true });
-  const script = join(root, "update.sh");
-  copyFileSync(join(directory, "update.sh"), script);
+  const script = join(root, scriptName);
+  copyFileSync(join(directory, scriptName), script);
   writeFileSync(join(root, "common.sh"), `
     . "$COMMON_UNDER_TEST"
-    require_root() { :; }
+    require_root() {
+      if [ "$BLOCK_AFTER_PREFLIGHT" = 1 ]; then
+        echo "unexpected deployment after preflight" >&2
+        exit 97
+      fi
+    }
     require_under_volume() { :; }
     as_user() { :; }
     systemctl() { [ "$1" = is-active ]; }
     wait_for_health() { echo "unexpected health probe" >&2; return 2; }
   `);
-  const result = await runBash([script, "--dry-run"], {
-    env: { PATH: process.env.PATH, COMMON_UNDER_TEST: commonSh, BF_ROOT: root, BF_CODE: code, HARNESS_PORT: "47001" },
+  return runBash([script, ...args], {
+    env: {
+      PATH: process.env.PATH,
+      COMMON_UNDER_TEST: commonSh,
+      BF_ROOT: root,
+      BF_CODE: code,
+      HARNESS_PORT: "47001",
+      HARNESS_READY_TIMEOUT_SECONDS: readinessTimeout,
+      BLOCK_AFTER_PREFLIGHT: blockAfterPreflight ? "1" : "0",
+    },
   });
+}
+
+test("Linux deployment rejects an invalid readiness timeout before host actions", { skip: process.platform === "win32" }, async (t) => {
+  for (const scriptName of ["install.sh", "update.sh"]) {
+    for (const args of [[], ["--dry-run"]]) {
+      await t.test([scriptName, ...args].join(" "), async (subtest) => {
+        const result = await runDeployFixture(subtest, scriptName, args, {
+          readinessTimeout: "180s",
+          blockAfterPreflight: true,
+        });
+        assert.equal(result.status, 2, result.stderr);
+        assert.equal(result.stdout, "");
+        assert.equal(result.stderr, "error: HARNESS_READY_TIMEOUT_SECONDS must be a whole number from 1 to 3600\n");
+      });
+    }
+  }
+});
+
+test("Linux updater dry run describes readiness without probing", { skip: process.platform === "win32" }, async (t) => {
+  const result = await runDeployFixture(t, "update.sh", ["--dry-run"]);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /would wait for http:\/\/127\.0\.0\.1:47001\/api\/health to report ready/);
   assert.equal(result.stderr, "");

@@ -33,6 +33,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+validate_harness_ready_timeout
 require_root "${ORIGINAL_ARGS[@]}"
 
 require_under_volume "$BF_ROOT" "BF_ROOT"

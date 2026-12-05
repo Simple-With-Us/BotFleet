@@ -222,15 +222,19 @@ tailscale_dns_name() {
 # Allow a full boot after the harness binds, including provider and vault initialization.
 HARNESS_READY_TIMEOUT_SECONDS="${HARNESS_READY_TIMEOUT_SECONDS:-180}"
 
-# Return 1 if the harness never becomes healthy, or 2 for invalid setup or a parser failure.
-wait_for_health() {
-  local port="${1:-$HARNESS_PORT}"
-  local parser="$BF_ROOT/node/bin/node"
+validate_harness_ready_timeout() {
   if ! [[ "$HARNESS_READY_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] ||
      [ "$HARNESS_READY_TIMEOUT_SECONDS" -gt 3600 ]; then
     printf 'error: HARNESS_READY_TIMEOUT_SECONDS must be a whole number from 1 to 3600\n' >&2
     return 2
   fi
+}
+
+# Return 1 if the harness never becomes healthy, or 2 for invalid setup or a parser failure.
+wait_for_health() {
+  validate_harness_ready_timeout || return "$?"
+  local port="${1:-$HARNESS_PORT}"
+  local parser="$BF_ROOT/node/bin/node"
   local deadline=$((SECONDS + HARNESS_READY_TIMEOUT_SECONDS))
   local remaining probe_timeout health parser_status
   if [ ! -x "$parser" ] || ! as_user "$parser" -e 'require("node:fs")' </dev/null >/dev/null 2>&1; then
