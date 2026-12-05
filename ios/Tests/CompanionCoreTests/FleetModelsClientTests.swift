@@ -81,6 +81,41 @@ final class FleetModelsClientTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    func testChatCapabilitiesReadOnlyFlagsFromTheExistingRosterRoute() async throws {
+        FleetSettingsRequestStub.responseBody = Data(#"""
+        {"bots":"ignored","groups":"ignored","supportsDirectConversationSend":true,"nativeChatTextOnly":true}
+        """#.utf8)
+
+        let capabilities = try await client.chatCapabilities()
+
+        let request = try XCTUnwrap(FleetSettingsRequestStub.capturedRequest)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.url?.path, "/api/bots")
+        XCTAssertEqual(request.url?.query, "messages=0")
+        XCTAssertTrue(capabilities.supportsDirectConversationSend)
+        XCTAssertTrue(capabilities.nativeChatTextOnly)
+    }
+
+    func testChatCapabilitiesAllowLegacyEnvelopeWithoutFlags() async throws {
+        FleetSettingsRequestStub.responseBody = Data(#"{"bots":[],"groups":[]}"#.utf8)
+
+        let capabilities = try await client.chatCapabilities()
+
+        XCTAssertFalse(capabilities.supportsDirectConversationSend)
+        XCTAssertFalse(capabilities.nativeChatTextOnly)
+    }
+
+    func testChatCapabilitiesDoNotTreatAnUnreadableTextOnlyFlagAsLegacy() async throws {
+        FleetSettingsRequestStub.responseBody = Data(#"{"bots":[],"nativeChatTextOnly":"unknown"}"#.utf8)
+
+        do {
+            _ = try await client.chatCapabilities()
+            XCTFail("An unreadable text-only flag must leave the capability unknown")
+        } catch APIError.transport {
+            // The Session can retry this probe without permitting media.
+        }
+    }
+
     // MARK: - ConfigStatus.autoUpdate
 
     func testConfigDecodesAutoUpdate() throws {
