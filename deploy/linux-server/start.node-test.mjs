@@ -136,7 +136,7 @@ async function probeHealth(t, responses) {
   const result = await new Promise((resolve, reject) => {
     execFile("bash", ["-c", script, "health-fixture", commonSh, root, String(server.address().port)],
       { timeout: 10_000 }, (error, stdout, stderr) => {
-        if (error && typeof error.code !== "number") return reject(error);
+        if (error && !Number.isInteger(error.code)) return reject(error);
         resolve({ status: error?.code ?? 0, stdout, stderr });
       });
   });
