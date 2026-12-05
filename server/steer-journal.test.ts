@@ -1,10 +1,12 @@
 // The steer queue's crash journal: failure, ordering and logging rules.
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  cancelSteeredMessage,
   drainSteeredMessages,
   dropSteeredMessages,
   queueSteeredMessage,
@@ -91,6 +93,47 @@ describe("steer queue crash journal", () => {
     const future = { ...entry("from a newer build"), addedLater: true };
     writeFileSync(join(dir, STEER_JOURNAL_FILE), JSON.stringify({ version: 1, sends: [], queued: [future] }));
     expect(readQueueJournal(dir)).toMatchObject([{ items: [{ text: "from a newer build" }] }]);
+  });
+
+  it("keeps optional correlation through the v1 journal and carrier without losing malformed entries' text", () => {
+    const dir = tmp();
+    const clientNonce = randomUUID().toUpperCase();
+    const original = entry("legacy prompt");
+    const queued = [{
+      ...original,
+      items: [
+        original.items[0]!,
+        { messageId: "q2", text: "known prompt", prompt: "known prompt", relayed: false, clientNonce },
+        { messageId: "q3", text: "still keep this prompt", prompt: "still keep this prompt", relayed: false, clientNonce: `${clientNonce}\n` },
+      ],
+    }];
+    expect(writeQueueJournal(dir, queued)).toBeNull();
+    appendHeldWork(dir, { queued });
+    const written = [readQueueJournal(dir), takeHeldWork(dir).queued];
+    const raw = JSON.stringify({ version: 1, sends: [], queued });
+    writeFileSync(join(dir, STEER_JOURNAL_FILE), raw);
+    writeFileSync(join(dir, HELD_SENDS_FILE), raw);
+    for (const reader of [...written, readQueueJournal(dir), takeHeldWork(dir).queued]) {
+      expect(reader[0]?.items.map((item) => [item.text, item.clientNonce])).toEqual([
+        ["legacy prompt", undefined], ["known prompt", clientNonce], ["still keep this prompt", undefined],
+      ]);
+    }
+  });
+
+  it("keeps a thread in its original FIFO slot if durable removal of its last item fails", () => {
+    const bot = fake<BotRecord>({ id: "cancel-bot", threadId: "cancel-first" });
+    const first = queueSteeredMessage(bot, "first");
+    queueSteeredMessage(bot, "second", { threadId: "cancel-second" });
+    try {
+      const original = snapshotSteerQueue();
+      const persist = vi.fn(() => false);
+      expect(cancelSteeredMessage(bot.id, "cancel-first", first.id, persist)).toBe("journal_failed");
+      expect(persist).toHaveBeenCalledWith(original.filter((thread) => thread.threadId !== "cancel-first"));
+      expect(snapshotSteerQueue()).toEqual(original);
+    } finally {
+      dropSteeredMessages("cancel-first");
+      dropSteeredMessages("cancel-second");
+    }
   });
 
   it("knows a carried committed batch by its queue id and by its transcript line", () => {
