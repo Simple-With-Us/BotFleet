@@ -52,6 +52,9 @@ struct ComposerMultilineField: UIViewRepresentable {
         context.coordinator.onHideKeyboard = onHideKeyboard
         let accessoryChanged = context.coordinator.applyAccessory(to: uiView, enabled: usesKeyboardAccessory)
         if uiView.text != text {
+#if DEBUG
+            ChatFirstKeystrokeProbe.matching(editor: uiView)?.willReplaceEditorText()
+#endif
             let selectedRange = uiView.selectedRange
             let contentOffset = uiView.contentOffset
             uiView.text = text
@@ -79,6 +82,9 @@ struct ComposerMultilineField: UIViewRepresentable {
         if isFocused, isEditable, !uiView.isFirstResponder {
             uiView.becomeFirstResponder()
         } else if !isFocused || !isEditable, uiView.isFirstResponder {
+#if DEBUG
+            ChatFirstKeystrokeProbe.matching(editor: uiView)?.willResignResponder()
+#endif
             uiView.resignFirstResponder()
         }
         if accessoryChanged, uiView.isFirstResponder {
@@ -263,9 +269,19 @@ final class Coordinator: NSObject, UITextViewDelegate {
 
     func textViewDidChange(_ textView: UITextView) {
         let value = textView.text ?? ""
+#if DEBUG
+        let probe = ChatFirstKeystrokeProbe.matching(editor: textView)
+        probe?.delegateChanged(length: value.utf16.count)
+#endif
         if text.wrappedValue != value {
             text.wrappedValue = value
         }
+#if DEBUG
+        if let probe {
+            let boundDraft = text.wrappedValue
+            probe.bindingReadBack(length: boundDraft.utf16.count, matchesEditor: boundDraft == value)
+        }
+#endif
         (textView as? ComposerTextView)?.draftDidChange()
     }
 

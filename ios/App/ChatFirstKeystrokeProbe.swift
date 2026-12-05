@@ -8,10 +8,16 @@ final class ChatFirstKeystrokeProbe {
     private struct Milestones: Encodable, Sendable {
         var keyboardReady = false
         var inputReceived = false
+        var delegateReceived = false
+        var bindingObserved = false
         var draftObserved = false
         var mainQueueResponsive = false
         var inputLength = 0
+        var delegateLength = 0
+        var bindingLength = 0
         var draftLength = 0
+        var modelOverwriteCount = 0
+        var responderResignCount = 0
     }
 
     private static var active: ChatFirstKeystrokeProbe?
@@ -39,6 +45,12 @@ final class ChatFirstKeystrokeProbe {
         return active
     }
 
+    static func matching(editor: UITextView) -> ChatFirstKeystrokeProbe? {
+        guard let active, active.editor === editor, active.isFixtureEditor(editor),
+              editor.isFirstResponder else { return nil }
+        return active
+    }
+
     private init(session: Session, threadID: String) {
         self.session = session
         self.threadID = threadID
@@ -56,7 +68,7 @@ final class ChatFirstKeystrokeProbe {
             probe.persist()
         }
         listen(to: UITextView.textDidChangeNotification) { probe, event in
-            guard let field = event.object as? UITextView, probe.isFixtureEditor(field), field.isFirstResponder else {
+            guard let field = event.object as? UITextView, Self.matching(editor: field) === probe else {
                 return
             }
             let length = field.text.utf16.count
@@ -89,6 +101,30 @@ final class ChatFirstKeystrokeProbe {
         milestones.draftLength = length
         milestones.draftObserved = milestones.draftObserved || length > 0
         recordInputObservation()
+    }
+
+    func delegateChanged(length: Int) {
+        milestones.delegateReceived = milestones.delegateReceived || length > 0
+        milestones.delegateLength = length
+        persist()
+    }
+
+    func bindingReadBack(length: Int, matchesEditor: Bool) {
+        milestones.bindingObserved = milestones.bindingObserved || (matchesEditor && length > 0)
+        milestones.bindingLength = length
+        persist()
+    }
+
+    func willReplaceEditorText() {
+        guard milestones.inputReceived || milestones.delegateReceived else { return }
+        milestones.modelOverwriteCount += 1
+        persist()
+    }
+
+    func willResignResponder() {
+        guard milestones.inputReceived || milestones.delegateReceived else { return }
+        milestones.responderResignCount += 1
+        persist()
     }
 
     private func recordInputObservation() {

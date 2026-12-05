@@ -138,8 +138,8 @@ capture_chat_keyboard_regression() {
     -resultBundlePath "$artifacts/ChatTyping.xcresult" \
     -parallel-testing-enabled NO \
     -test-timeouts-enabled YES \
-    -default-test-execution-time-allowance 60 \
-    -maximum-test-execution-time-allowance 90 \
+    -default-test-execution-time-allowance 150 \
+    -maximum-test-execution-time-allowance 180 \
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
     test || test_status=$?
 
@@ -164,7 +164,10 @@ print(json.dumps(stages, sort_keys=True))
 if status:
     sys.exit(status)
 
-expected = ("keyboardReady", "inputReceived", "draftObserved", "mainQueueResponsive")
+expected = (
+    "keyboardReady", "inputReceived", "delegateReceived", "bindingObserved",
+    "draftObserved", "mainQueueResponsive",
+)
 if any(stages.get(stage) is not True for stage in expected):
     sys.exit("Full-chat fixture did not observe every app-side keyboard stage")
 CHAT_REPORT

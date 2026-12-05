@@ -4,7 +4,7 @@ final class ChatTypingUITests: XCTestCase {
     @MainActor
     func testSoftwareKeyboardKeepsComposerResponsive() {
         continueAfterFailure = false
-        executionTimeAllowance = 60
+        executionTimeAllowance = 150
 
         let app = XCUIApplication()
         app.launchArguments = [

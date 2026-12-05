@@ -41,7 +41,7 @@ struct ChatView: View {
     @State private var sending = false
     @State private var shareFile: ShareFile?
     @State private var composerFocusAfterPlusDismiss = false
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
     @StateObject private var dictation = SpeechDictation()
     /// Whether the transcript follows the newest message.  Off while the
     /// reader is scrolled up, so arriving text never moves what they are
@@ -1712,10 +1712,7 @@ struct ChatView: View {
                         }
                         ComposerMultilineField(
                             text: $draft,
-                            isFocused: Binding(
-                                get: { composerFocused },
-                                set: { composerFocused = $0 }
-                            ),
+                            isFocused: $composerFocused,
                             placeholder: composerPrompt,
                             isEditable: !dictation.isListening && !dictation.isStarting,
                             usesKeyboardAccessory: composerKeyboardAccessoryAvailable,
