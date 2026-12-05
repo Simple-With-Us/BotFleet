@@ -952,10 +952,11 @@ botfleet_require_fresh_build() {
   if [[ -n "$max_build" ]] && ! digits_gt "$BUILD_NUM" "$max_build"; then
     die "BotFleet build ${BUILD_NUM} is at or below the highest iOS build ${max_build}; nothing shipped"
   fi
+  BOTFLEET_ASC_BUILD_FLOOR="$max_build"
 }
 
 botfleet_verify_release_identity() {
-  local released
+  local build_source="$1" released
   local marketing_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
   [[ "$FIXED_MARKETING" =~ $marketing_pattern ]] || die "BotFleet requires fixedMarketingVersion in apps.json"
   [[ "$MARKETING" =~ $marketing_pattern ]] || die "BotFleet marketing version must be X.Y.Z; nothing shipped"
@@ -975,6 +976,9 @@ PY
     die "BotFleet marketing version ${MARKETING} must meet the configured floor ${FIXED_MARKETING} and exceed the released App Store version ${released:-none}; nothing shipped"
   fi
   botfleet_require_fresh_build
+  # BotFleet checks one app/platform-wide maximum, across all trains. It
+  # does not query a separate train floor or use the commit count.
+  log "version plan: build_source=${build_source} configured_marketing_floor=${FIXED_MARKETING} released_store_version=${released:-none}; ASC build floor (${ASC_PLATFORM}, all trains)=${BOTFLEET_ASC_BUILD_FLOOR:-none} -> marketing=${MARKETING} build=${BUILD_NUM}"
 }
 
 asc_latest_marketing_patch() {
@@ -1231,10 +1235,9 @@ record_successful_ship() {
   log "ship-gate: recorded success ts=${now} sha=${head_sha:0:10} -> ${path}"
   # Public version manifest for the in-app update prompt.  Best-effort —
   # a publish miss must never fail a ship that already uploaded.
-  # --upload-only reuses an IPA whose versions this run never read, so
-  # MARKETING and BUILD_NUM hold a placeholder.  The placeholder must never
-  # reach the manifest:  read the real versions out of the IPA's Info.plist,
-  # and skip the publish when that cannot be done or names another app.
+  # Legacy upload-only callers may still hold version placeholders here.
+  # Read the IPA's Info.plist in that case, and skip the publish if the
+  # package cannot be read or names another app.
   if [[ "${MARKETING:-}" == "(from IPA)" || "${BUILD_NUM:-}" == "(from IPA)" ]]; then
     local ipa_ver
     if [[ -n "${UPLOAD_ONLY_IPA:-}" ]] && ipa_ver="$(ipa_manifest_versions "$UPLOAD_ONLY_IPA" "${BUNDLE_ID:-}")" && [[ -n "$ipa_ver" ]]; then
@@ -1536,10 +1539,11 @@ elif [[ "$APP_KEY" == "botfleet" ]]; then
   MARKETING="${FORCE_VERSION:-$FIXED_MARKETING}"
   if [[ -n "$FORCE_BUILD" ]]; then
     BUILD_NUM="$FORCE_BUILD"
+    botfleet_verify_release_identity override
   else
     BUILD_NUM="$(TZ=America/Chicago date +%Y%m%d%H%M)" || die "cannot read the BotFleet build start time"
+    botfleet_verify_release_identity chicago-start-time
   fi
-  botfleet_verify_release_identity
 else
   PLAN_READY=1
 
@@ -1800,8 +1804,10 @@ log "repo=${REPO_ROOT}"
 if [[ "$PLAN_READY" -eq 1 ]]; then
   log "version plan: asc_patch=${PLAN_ASC_PATCH} -> marketing=${MARKETING}; build floors: train=${PLAN_TRAIN_FLOOR} app=${PLAN_APP_FLOOR} commit_count=${PLAN_COMMIT_COUNT} -> build=${BUILD_NUM}"
 fi
-log "marketing=${MARKETING} build=${BUILD_NUM}"
-log "App Store Connect will show this as: ${MARKETING} (${BUILD_NUM})"
+if [[ -z "$UPLOAD_ONLY_IPA" || "$APP_KEY" != "botfleet" ]]; then
+  log "marketing=${MARKETING} build=${BUILD_NUM}"
+  log "App Store Connect will show this as: ${MARKETING} (${BUILD_NUM})"
+fi
 log "auth=${AUTH_MODE} export_only=${EXPORT_ONLY} force_ship=${FORCE_SHIP}"
 log "out=${OUT_ROOT}"
 
@@ -1836,7 +1842,9 @@ if [[ -n "$UPLOAD_ONLY_IPA" ]]; then
     ipa_version="$(ipa_manifest_versions "$UPLOAD_ONLY_IPA" "$BUNDLE_ID")" || die "cannot verify the BotFleet IPA bundle and version; nothing shipped"
     MARKETING="${ipa_version%% *}"
     BUILD_NUM="${ipa_version#* }"
-    botfleet_verify_release_identity
+    botfleet_verify_release_identity ipa-manifest
+    log "marketing=${MARKETING} build=${BUILD_NUM}"
+    log "App Store Connect will show this as: ${MARKETING} (${BUILD_NUM})"
   fi
   log "uploading existing package via altool (api key)"
   set +e

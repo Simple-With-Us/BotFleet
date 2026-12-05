@@ -1132,6 +1132,8 @@ check "BotFleet: captures and preserves the Chicago run stamp" \
   "$([[ $RC -eq 0 && "$PLANNED_MARKETING" == "0.1.0" && "$PLANNED_BUILD" == "$FAKE_CHICAGO_STAMP" ]] && echo 0 || echo 1)"
 check "BotFleet: reads the clock once and queries the iOS inventory only" \
   "$([[ "$(cat "$FAKE_CLOCK_LOG")" == "America/Chicago" ]] && grep -q 'max-build app.botfleet.ios IOS' "$FAKE_ARGV_LOG" && ! grep -q 'plan-release-build' "$FAKE_ARGV_LOG" && echo 0 || echo 1)"
+check "BotFleet: logs the observed all-trains iOS floor and clock-based identity" \
+  "$(contains 'version plan: build_source=chicago-start-time configured_marketing_floor=0.1.0 released_store_version=none; ASC build floor (IOS, all trains)=202611010129 -> marketing=0.1.0 build=202611010130' && echo 0 || echo 1)"
 FAKE_MAXTHIS="$FAKE_CHICAGO_STAMP"
 run_ship botfleet --repo-root "$REPO" --dry-run
 check "BotFleet: refuses a same-minute collision rather than incrementing" \
@@ -1151,6 +1153,8 @@ run_ship botfleet --repo-root "$REPO" --dry-run --version 0.1.4 --build 20261101
 planned_pair
 check "BotFleet: safe overrides are exact and do not read the clock" \
   "$([[ $RC -eq 0 && "$PLANNED_MARKETING" == "0.1.4" && "$PLANNED_BUILD" == "202611010201" && ! -s "$FAKE_CLOCK_LOG" ]] && echo 0 || echo 1)"
+check "BotFleet: audit says when a build is an exact override" \
+  "$(contains 'version plan: build_source=override configured_marketing_floor=0.1.0 released_store_version=0.1.3; ASC build floor (IOS, all trains)=202611010200 -> marketing=0.1.4 build=202611010201' && echo 0 || echo 1)"
 run_ship botfleet --repo-root "$REPO" --dry-run --version 0.1.3 --build 202611010201
 check "BotFleet: refuses an explicit version on the released train" \
   "$([[ $RC -ne 0 ]] && contains 'exceed the released App Store version 0.1.3' && echo 0 || echo 1)"
@@ -1183,6 +1187,10 @@ PY
 run_ship botfleet --repo-root "$REPO" --upload-only "${WORK}/existing.ipa"
 check "BotFleet: upload-only submits the existing IPA without stamping it" \
   "$([[ $RC -eq 0 && ! -s "$FAKE_CLOCK_LOG" ]] && contains 'Fixture accepted IPA:' && echo 0 || echo 1)"
+check "BotFleet: upload-only logs the verified IPA identity without placeholders" \
+  "$(contains 'version plan: build_source=ipa-manifest' &&
+    contains 'App Store Connect will show this as: 0.1.4 (202611010201)' &&
+    ! contains '(from IPA)' && echo 0 || echo 1)"
 FAKE_MAXTHIS="202611010201"
 run_ship botfleet --repo-root "$REPO" --force-ship --upload-only "${WORK}/existing.ipa"
 check "BotFleet: upload-only refuses an existing build before calling altool" \
