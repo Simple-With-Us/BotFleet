@@ -2100,6 +2100,7 @@ public actor NativeCompanionServer {
     private enum ThreadRoute {
         case getThread(String)
         case getThreadMessages(String)
+        case exportThread(String)
         case postMessage(String)
         case interruptThread(String)
     }
@@ -2119,6 +2120,9 @@ public actor NativeCompanionServer {
         if segments.count == 2 && segments[1] == "messages" {
             if method == "GET" { return .getThreadMessages(threadId) }
             if method == "POST" { return .postMessage(threadId) }
+        }
+        if segments.count == 2 && segments[1] == "export" && method == "GET" {
+            return .exportThread(threadId)
         }
         if segments.count == 2 && segments[1] == "interrupt" && method == "POST" {
             return .interruptThread(threadId)
@@ -2169,8 +2173,38 @@ public actor NativeCompanionServer {
         }
     }
 
+    private func handleThreadExport(threadId: String, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
+        do {
+            let format = NativeConversationTranscriptExport.Format(rawValue: request.queryItems["format"] ?? "markdown")
+            let snapshot = try await database.companionTranscriptExportSnapshot(
+                threadId: threadId, includeMessages: format != nil
+            )
+            guard isAuthenticated(request) else {
+                return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+            }
+            guard let snapshot else { return .error(404, "no such conversation") }
+            guard let format else { return .error(400, "format must be markdown or json") }
+
+            let file = try await NativeConversationTranscriptExport.render(
+                snapshot: snapshot, threadId: threadId, format: format
+            )
+            guard isAuthenticated(request) else {
+                return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+            }
+            var headers = Self.privateResponseHeaders
+            headers["Content-Type"] = file.contentType
+            headers["Content-Disposition"] = "attachment; filename=\"\(file.filename)\""
+            return CompanionHTTPResponse(statusCode: 200, headers: headers, body: file.data)
+        } catch {
+            return .error(500, "failed_to_export_thread")
+        }
+    }
+
     private func handleThreadRoute(_ route: ThreadRoute, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
         switch route {
+        case .exportThread(let threadId):
+            return await handleThreadExport(threadId: threadId, request: request)
+
         case .getThreadMessages(let threadId) where
             request.queryItems["limit"] != nil || request.queryItems["before"] != nil || request.queryItems["around"] != nil:
             return await handleThreadMessagePage(threadId: threadId, request: request)

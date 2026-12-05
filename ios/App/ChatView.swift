@@ -40,6 +40,7 @@ struct ChatView: View {
     @State private var pickingFile = false
     @State private var sending = false
     @State private var shareFile: ShareFile?
+    @State private var transcriptShareTask: Task<Void, Never>?
     @State private var composerFocusAfterPlusDismiss = false
     @State private var composerFocused = false
     @StateObject private var dictation = SpeechDictation()
@@ -393,7 +394,14 @@ struct ChatView: View {
             follow = BottomFollow()
             scrollTracker.reset()
         }
+        .onChange(of: displayedThreadId) { _, _ in
+            transcriptShareTask?.cancel()
+        }
+        .onChange(of: session.transcriptExportRoute) { _, _ in
+            transcriptShareTask?.cancel()
+        }
         .onDisappear {
+            transcriptShareTask?.cancel()
             dictation.stop()
             if NotificationCoordinator.shared.viewingThreadId == displayedThreadId {
                 NotificationCoordinator.shared.viewingThreadId = nil
@@ -465,7 +473,9 @@ struct ChatView: View {
             }
         }
         .sheet(item: $shareFile) { file in
-            ActivityShareSheet(items: [file.url])
+            ActivityShareSheet(file: file) {
+                if shareFile?.id == file.id { shareFile = nil }
+            }
         }
         .modifier(CloseWhenGone(isGone: chatIsGone, waiting: showingProfile, close: { closeIfGone() }))
     }
@@ -1182,26 +1192,17 @@ struct ChatView: View {
                 ) { showingTasks = true })
             }
         }
+        let exportTarget = displayedThreadId
+        let exportRoute = session.transcriptExportRoute
+        let exportUnavailable = exportRoute == nil || transcriptShareTask != nil || shareFile != nil
         out.append(PlusAction(
-            id: "share", systemImage: "doc.plaintext", title: "Share transcript",
-            subtitle: "This chat as Markdown"
-        ) {
-            Task {
-                if let url = await session.export(threadId: current.threadId, format: "markdown") {
-                    shareFile = ShareFile(url: url)
-                }
-            }
-        })
+            id: "share", systemImage: "doc.plaintext", title: "Share Transcript",
+            subtitle: "This chat as Markdown", disabled: exportUnavailable
+        ) { shareTranscript(threadID: exportTarget, format: "markdown", route: exportRoute) })
         out.append(PlusAction(
             id: "share-json", systemImage: "curlybraces", title: "Share as JSON",
-            subtitle: "Structured transcript data"
-        ) {
-            Task {
-                if let url = await session.export(threadId: current.threadId, format: "json") {
-                    shareFile = ShareFile(url: url)
-                }
-            }
-        })
+            subtitle: "Structured transcript data", disabled: exportUnavailable
+        ) { shareTranscript(threadID: exportTarget, format: "json", route: exportRoute) })
         if current.busy {
             out.append(PlusAction(
                 id: "stop", systemImage: "stop.fill", title: "Interrupt",
@@ -1229,6 +1230,22 @@ struct ChatView: View {
             return out.filter { !Self.offBotComposingActionIds.contains($0.id) }
         }
         return out
+    }
+
+    private func shareTranscript(threadID: String, format: String, route: Session.TranscriptExportRoute?) {
+        guard let route, transcriptShareTask == nil, shareFile == nil,
+              session.transcriptExportRoute == route, displayedThreadId.utf8.elementsEqual(threadID.utf8) else { return }
+        transcriptShareTask = Task {
+            defer { transcriptShareTask = nil }
+            guard let url = await session.export(threadId: threadID, format: format, route: route) else { return }
+            let file = ShareFile(url: url)
+            guard !Task.isCancelled, session.transcriptExportRoute == route,
+                  displayedThreadId.utf8.elementsEqual(threadID.utf8) else {
+                file.remove()
+                return
+            }
+            shareFile = file
+        }
     }
 
     /// Where a run of bubbles gets its tail; `transcriptRowEndsRun` holds
@@ -2696,13 +2713,23 @@ struct MessageRow: View {
 private struct ShareFile: Identifiable {
     let url: URL
     var id: String { url.path }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
 }
 
 private struct ActivityShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
+    let file: ShareFile
+    let onComplete: @MainActor () -> Void
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            file.remove()
+            Task { @MainActor in onComplete() }
+        }
+        return controller
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
