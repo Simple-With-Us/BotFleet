@@ -283,7 +283,22 @@ posixOnly("explicit per-context send", () => {
       expect(await waitForBotBusy(botId)).not.toBeNull();
       const retried = await post(directPath, { ...first, clientNonce: randomUUID() });
       expect(retried.status).toBe(202);
-      expect(await retried.json()).toEqual({ ok: true, replayed: true });
+      expect(await retried.json()).toEqual({ ok: true, clientNonce: first.clientNonce, replayed: true });
+
+      const relayed = await post(directPath, {
+        text: "relayed fixture held for cancellation", threadId: active, source: "imessage",
+        busyDelivery: "queue", clientNonce: randomUUID(),
+      });
+      expect(relayed.status).toBe(202);
+      const relayBody = z.object({ queueId: z.string().min(1) }).loose().parse(await relayed.json());
+      expect(relayBody).toEqual({ ok: true, queued: true, queueId: relayBody.queueId, threadId: active });
+      const relayQueuePath = `${phone}/api/bots/${botId}/queue/${relayBody.queueId}`;
+      const cancelled = await waitFor(async () => {
+        const response = await fetch(relayQueuePath, { method: "DELETE", headers: authorization });
+        await response.json();
+        return response.status === 503 ? null : response.status;
+      }, 5000);
+      expect(cancelled).toBe(200);
 
       const queued = [0, 1].map((i) => ({ text: "two identical sends", clientNonce: randomUUID(), idempotencyKey: `receipt-queued-${i}` }));
       for (const send of queued) await loseReply(retainedPath, send);
@@ -297,9 +312,12 @@ posixOnly("explicit per-context send", () => {
         expect(row.queueId).toBeTruthy();
         expect(row.queueId).not.toBe(queued[i]!.clientNonce);
         expect(row.id).not.toBe(row.queueId);
-        const retry = await post(retainedPath, queued[i]!);
+        const sent = queued[i]!;
+        const retry = await post(retainedPath, { ...sent, clientNonce: randomUUID() });
         expect(retry.status).toBe(202);
-        expect(await retry.json()).toEqual({ ok: true, queued: true, queueId: row.queueId, threadId: other, replayed: true });
+        expect(await retry.json()).toEqual({
+          ok: true, queued: true, queueId: row.queueId, threadId: other, clientNonce: sent.clientNonce, replayed: true,
+        });
       }
       expect(await waitForBotIdle(botId)).not.toBeNull();
 
@@ -319,9 +337,9 @@ posixOnly("explicit per-context send", () => {
         [directPath, active, first], [retainedPath, other, retained], [roomPath, room.threadId, roomSend],
       ] as const) {
         expect(await waitFor(async () => (await messages(threadId)).find((row) => row.role === "bot" && row.text === send.text), 30_000)).toBeTruthy();
-        const replay = await post(path, send);
+        const replay = await post(path, { ...send, clientNonce: randomUUID() });
         expect(replay.status).toBe(202);
-        expect(await replay.json()).toEqual({ ok: true, replayed: true });
+        expect(await replay.json()).toEqual({ ok: true, clientNonce: send.clientNonce, replayed: true });
         for (const idempotencyKey of [undefined, "unused-echo-key"]) {
           const echo = { text: send.text, clientNonce: randomUUID() };
           const ignored = await post(path, idempotencyKey ? { ...echo, idempotencyKey } : echo);
@@ -338,6 +356,15 @@ posixOnly("explicit per-context send", () => {
         const { messages: rows } = await history.json() as { messages: WireMessage[] };
         expect(rows.filter((row) => row.role === "user").map((row) => row.clientNonce)).toEqual(nonces);
       }
+
+      expect((await api("PATCH", `/api/groups/${room.id}`, { defaultResponder: { kind: "mentions" } })).status).toBe(200);
+      const relayRoomText = "relayed room fixture";
+      const relayRoom = await post(roomPath, { text: relayRoomText, source: "linq", clientNonce: randomUUID() });
+      expect(relayRoom.status).toBe(202);
+      expect(await relayRoom.json()).toEqual({ ok: true });
+      const relayRoomRow = (await messages(room.threadId)).find((row) => row.text === relayRoomText);
+      expect(relayRoomRow).toMatchObject({ role: "user" });
+      expect(relayRoomRow).not.toHaveProperty("clientNonce");
     } finally {
       engine.releaseGate("receipt-active");
       stream?.close();

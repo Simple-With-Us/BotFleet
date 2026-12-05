@@ -3979,6 +3979,16 @@ function requestBehavior(value: unknown): "allow" | "deny" | "answer" | null {
 
 /** One HTTP reply, held so an idempotent retry can answer with the first. */
 type RouteReply = { status: number; body: Record<string, unknown> };
+
+function acceptedMessageReply(
+  clientNonce: string | undefined,
+  details?: { steered: true } | { queued: true; queueId: string; threadId: string },
+): RouteReply {
+  const body: RouteReply["body"] = { ok: true, ...details };
+  if (clientNonce !== undefined) body.clientNonce = clientNonce;
+  return { status: 202, body };
+}
+
 /** Bot and channel sends remember their outcome per client key for ten
  * minutes: an MCP client or phone that times out and retries must not hand
  * the same instruction to a bot twice. */
@@ -15803,9 +15813,11 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
 
       const replyTo = resolveReplyTarget(group.threadId, body.replyToId);
+      const relaySourced = isImessageInboundSource(body.source, userAgent) || body.source === "linq";
+      const clientNonce = relaySourced ? undefined : nonce.data;
       const reply = await replyOnce(scopedIdempotencyKey, async () => {
-        startGroupTurn(group.id, text, { replyTo, recording, clientNonce: nonce.data });
-        return { status: 202, body: { ok: true } };
+        startGroupTurn(group.id, text, { replyTo, recording, clientNonce });
+        return acceptedMessageReply(clientNonce);
       });
       return json(res, reply.status, reply.body);
     }
@@ -17162,7 +17174,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
                 if (clientNonce) message.clientNonce = clientNonce;
                 store.appendMessage(expectedThreadId, message);
               }
-              return { status: 202, body: { ok: true, steered: true } };
+              return acceptedMessageReply(clientNonce, { steered: true });
             }
             if (!ownsThread) {
               return { status: 409, body: { error: "the bot switched tasks before it could receive the message" } };
@@ -17184,9 +17196,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             return { status: 503, body: { error: `could not save the queued message (${failedWith}); send it again` } };
           }
           if (relaySourced) relayQueuedMessageIds.add(queued.id);
-          // The same answer a busy bot's queued send gets: the client's
-          // response schema is strict, and the pending chip is already right.
-          return { status: 202, body: { ok: true, queued: true, queueId: queued.id, threadId: expectedThreadId } };
+          return acceptedMessageReply(clientNonce, { queued: true, queueId: queued.id, threadId: expectedThreadId });
         }
         // `automationSource` is the richer half and is what the transcript
         // and the prompt boundary read: it stores the message as `system`
@@ -17204,7 +17214,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           ...(fromImessage ? { automationSource: "imessage" as const } : {}),
           unattended: relaySourced || undefined,
         });
-        return { status: 202, body: { ok: true } };
+        return acceptedMessageReply(clientNonce);
       };
       // A retried send must not run the instruction twice: the key is scoped
       // to this bot and task, and a replay answers with the first outcome.
@@ -17306,7 +17316,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             return { status: 503, body: { error: `could not save the queued message (${failedWith}); send it again` } };
           }
           if (relaySourced) relayQueuedMessageIds.add(queued.id);
-          return { status: 202, body: { ok: true, queued: true, queueId: queued.id, threadId: targetThreadId } };
+          return acceptedMessageReply(clientNonce, { queued: true, queueId: queued.id, threadId: targetThreadId });
         }
         await startTurn(bot.id, text, {
           threadId: targetThreadId,
@@ -17317,7 +17327,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           automationSource: fromImessage ? "imessage" : undefined,
           unattended: relaySourced || undefined,
         });
-        return { status: 202, body: { ok: true } };
+        return acceptedMessageReply(clientNonce);
       };
       const reply = await replyOnce(scopedIdempotencyKey, deliver);
       return json(res, reply.status, reply.body);

@@ -93,18 +93,21 @@ posixOnly("mid-turn steering e2e", () => {
       const instances = (await api("GET", "/api/instances")).body.instances;
       expect(instances.find((i: any) => i.instanceId === "claude").capabilities.queueing).toBe(true);
 
-      expect((await api("POST", `/api/bots/${created.id}/messages`, { text: "first" })).status).toBe(202);
+      const messagesPath = `/api/bots/${created.id}/messages`;
+      const first = { text: "first", idempotencyKey: "legacy-steer-receipt" };
+      expect(await api("POST", messagesPath, first)).toEqual({ status: 202, body: { ok: true } });
       await waitFor(async () => (await getBot(created.id)).busy === true, "the turn to start");
       // the fake pauses after its tool result; this lands inside that gap
       await waitFor(async () => (await getBot(created.id)).messages.some((m: any) => m.kind === "activity"), "the tool chip");
       const clientNonce = randomUUID();
-      const second = await api("POST", `/api/bots/${created.id}/messages`, {
+      const second = await api("POST", messagesPath, {
         text: "and also this", busyDelivery: "steer", clientNonce,
       });
-      expect(second.status).toBe(202);
-      expect(second.body.steered).toBe(true);
+      expect(second).toEqual({ status: 202, body: { ok: true, steered: true, clientNonce } });
 
       await waitFor(async () => (await getBot(created.id)).busy === false, "the turn to settle");
+      const legacyRetry = await api("POST", messagesPath, { ...first, clientNonce: randomUUID() });
+      expect(legacyRetry).toEqual({ status: 202, body: { ok: true, replayed: true } });
       const bot = await getBot(created.id);
       const steered = bot.messages.find((message: { text?: string }) => message.text === "and also this");
       expect(steered).toMatchObject({ role: "user", steered: true, clientNonce });
