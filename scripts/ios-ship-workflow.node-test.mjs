@@ -165,14 +165,9 @@ test("ios-ship.yml targets botfleet / ios on the GitHub-hosted xcode-27 image", 
   assert.doesNotMatch(yml, /--allow-dirty/);
   assert.doesNotMatch(yml, /--allow-unverified-seq/);
   assert.doesNotMatch(yml, /--version /);
-  // The build is planned ONCE per release (owner 2026-10-29): the
-  // plan-build job computes one shared merge-timestamp build and the ship
-  // job takes it as its --build, never planning its own.
-  assert.match(yml, /needs: plan-build/);
-  assert.match(yml, /--build "\$\{\{ needs\.plan-build\.outputs\.build \}\}"/);
-  assert.match(yml, /--plan-build-only/);
-  assert.match(yml, /build: \$\{\{ steps\.plan\.outputs\.build \}\}/);
-  assert.match(yml, /runs-on: ubuntu-latest/);
+  assert.doesNotMatch(yml, /plan-build|--plan-build-only|--build /);
+  assert.match(yml, /IOS_DEFER_SENTRY_RECEIPT: "1"/);
+  assert.match(yml, /BUILD: \$\{\{ steps\.ship\.outputs\.ios_ship_build \}\}/);
 
   // CI invokes the complete package test chain; ci-change-scope checks that
   // workflow contract.  Keep this ship contract included in the same chain.
@@ -999,6 +994,15 @@ test("standing-tester sync is followed by a post-sync ensure-tf-ready summary st
   assert.doesNotMatch(postSh, /GITHUB_STEP_SUMMARY/);
   assert.match(yml, /IOS_DEFER_SENTRY_RECEIPT/);
   assert.match(yml, /steps\.post_sync_tf\.outputs\.sentry_receipt/);
+});
+
+test("BotFleet rechecks the iOS build floor on both archive upload routes", () => {
+  const ship = read("scripts/ios-fleet/ship-testflight.sh");
+  const beforeUpload = /if \[\[ "\$APP_KEY" == "botfleet" \]\]; then botfleet_require_fresh_build; fi/;
+  const xcodeUpload = ship.slice(ship.indexOf('log "exporting + uploading to App Store Connect..."'));
+  assert.match(xcodeUpload, new RegExp(`${beforeUpload.source}\\s+set \\+e\\s+xcodebuild -exportArchive`));
+  const altoolUpload = ship.slice(ship.indexOf('link_private_key "${ASC_KEY_PATH}" "${ASC_KEY_ID}"'));
+  assert.match(altoolUpload, new RegExp(`${beforeUpload.source}\\s+log "uploading package via altool \\(api key\\)"\\s+set \\+e\\s+xcrun altool --upload-package`));
 });
 
 test("ios-observe-ship marks gate-skip as not uploaded", async () => {
