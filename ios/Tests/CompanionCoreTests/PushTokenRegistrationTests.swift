@@ -1,41 +1,76 @@
-// Whether re-posting the APNs device token is worth doing (IO17).
 import XCTest
 @testable import CompanionCore
 
 final class PushTokenRegistrationTests: XCTestCase {
-    func testFirstEverPostIsAlwaysWorthSending() {
-        let candidate = PostedPushToken(token: "abc", endpointURL: "https://mac.companion.example")
-        XCTAssertTrue(PushTokenRegistration.shouldPost(candidate, lastPosted: nil))
+    private let deviceToken = String(repeating: "ab", count: 32)
+
+    func testMacAndBridgeEachNeedOneSuccessfulRegistrationAcrossLaunches() throws {
+        let mac = Connection(id: "mac", name: "Mac", host: "mac.example", port: 8810)
+        let serverEndpoint = try XCTUnwrap(CompanionEndpoint.direct(host: "server.example", port: 8810, priority: 0))
+        let server = Connection(
+            id: "bridge", name: "Server", host: serverEndpoint.host, port: serverEndpoint.port,
+            activeEndpoint: serverEndpoint, endpoints: [serverEndpoint]
+        )
+        var paired = mac
+        paired.bridgeConnection = server
+        let macClient = CompanionClient(connection: paired, token: nil)
+        let serverClient = CompanionClient(connection: paired.dialing(serverEndpoint), token: nil)
+        let macID = macClient.connection.id
+        let serverID = serverClient.connection.id
+        XCTAssertEqual(serverClient.connection.baseURL, serverEndpoint.baseURL)
+        XCTAssertNotEqual(macID, serverID)
+
+        var receipts = PushTokenRegistration()
+        XCTAssertTrue(receipts.shouldPost(deviceToken, pairingID: macID))
+        receipts.recordSuccess(deviceToken, pairingID: macID)
+        XCTAssertTrue(receipts.shouldPost(deviceToken, pairingID: serverID))
+        receipts.recordSuccess(deviceToken, pairingID: serverID)
+
+        let data = try JSONEncoder().encode(receipts)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(deviceToken))
+        let restored = try JSONDecoder().decode(PushTokenRegistration.self, from: data)
+        XCTAssertFalse(restored.shouldPost(deviceToken, pairingID: macID))
+        XCTAssertFalse(restored.shouldPost(deviceToken, pairingID: serverID))
     }
 
-    func testIdenticalTokenAndEndpointIsNotRepostedOnTheNextLaunch() {
-        let posted = PostedPushToken(token: "abc", endpointURL: "https://mac.companion.example")
-        XCTAssertFalse(PushTokenRegistration.shouldPost(posted, lastPosted: posted))
+    func testRotatedTokenCanRetryUntilItsOwnPairingAcknowledgesIt() {
+        var receipts = PushTokenRegistration()
+        let rotatedToken = String(repeating: "cd", count: 32)
+        receipts.recordSuccess(deviceToken, pairingID: "mac")
+        receipts.recordSuccess(deviceToken, pairingID: "bridge")
+        XCTAssertTrue(receipts.shouldPost(rotatedToken, pairingID: "bridge"))
+        receipts.recordSuccess(rotatedToken, pairingID: "bridge")
+
+        XCTAssertFalse(receipts.shouldPost(rotatedToken, pairingID: "bridge"))
+        XCTAssertTrue(receipts.shouldPost(rotatedToken, pairingID: "mac"))
     }
 
-    func testAChangedTokenIsPostedEvenWithTheSameEndpoint() {
-        let lastPosted = PostedPushToken(token: "abc", endpointURL: "https://mac.companion.example")
-        let candidate = PostedPushToken(token: "def", endpointURL: "https://mac.companion.example")
-        XCTAssertTrue(PushTokenRegistration.shouldPost(candidate, lastPosted: lastPosted))
-    }
+    func testForgettingServerClearsItsDialedRoutesAndLeavesMacRegistrationIntact() throws {
+        let token = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
+        let first = try XCTUnwrap(CompanionEndpoint.direct(host: "bridge.example", port: 8810, priority: 0))
+        let second = try XCTUnwrap(CompanionEndpoint.direct(host: "bridge-backup.example", port: 8810, priority: 1))
+        let server = Connection(
+            name: "Fixture Server", host: first.host, port: first.port, activeEndpoint: first, endpoints: [first, second]
+        )
+        let mac = Connection(name: "Fixture Mac", host: "mac.example", port: 8810, bridge: server)
+        let macID = CompanionClient(connection: mac, token: nil).connection.id
+        let firstDial = CompanionClient(connection: mac.dialing(first), token: nil).connection
+        let secondDial = CompanionClient(connection: mac.dialing(second), token: nil).connection
+        let savedBridgeID = try XCTUnwrap(mac.bridgeConnection?.id)
+        XCTAssertEqual(firstDial.baseURL, first.baseURL)
+        XCTAssertEqual(secondDial.baseURL, second.baseURL)
+        XCTAssertEqual(firstDial.id, savedBridgeID)
+        XCTAssertEqual(secondDial.id, savedBridgeID)
+        XCTAssertNotEqual(macID, savedBridgeID)
 
-    func testTheSameTokenIsRepostedAfterRePairingToADifferentEndpoint() {
-        // The token itself did not change, but it is meaningless to a
-        // different Mac — re-pairing must still re-post it.
-        let lastPosted = PostedPushToken(token: "abc", endpointURL: "https://old-mac.companion.example")
-        let candidate = PostedPushToken(token: "abc", endpointURL: "https://new-mac.companion.example")
-        XCTAssertTrue(PushTokenRegistration.shouldPost(candidate, lastPosted: lastPosted))
-    }
+        var receipts = PushTokenRegistration()
+        receipts.recordSuccess(token, pairingID: macID)
+        receipts.recordSuccess(token, pairingID: firstDial.id)
+        XCTAssertFalse(receipts.shouldPost(token, pairingID: secondDial.id))
+        receipts.forget(pairingID: savedBridgeID)
 
-    func testANilEndpointIsTreatedConsistently() {
-        let lastPosted = PostedPushToken(token: "abc", endpointURL: nil)
-        XCTAssertFalse(PushTokenRegistration.shouldPost(
-            PostedPushToken(token: "abc", endpointURL: nil),
-            lastPosted: lastPosted
-        ))
-        XCTAssertTrue(PushTokenRegistration.shouldPost(
-            PostedPushToken(token: "abc", endpointURL: "https://mac.companion.example"),
-            lastPosted: lastPosted
-        ))
+        XCTAssertFalse(receipts.shouldPost(token, pairingID: macID))
+        XCTAssertTrue(receipts.shouldPost(token, pairingID: firstDial.id))
+        XCTAssertTrue(receipts.shouldPost(token, pairingID: secondDial.id))
     }
 }
