@@ -57,7 +57,7 @@ public struct NativeDesktopFleetSource: Sendable {
     /// thread's newest stored messages and its owned conversation summaries.
     /// Invalid records and records whose conversations cannot be read are
     /// named in `skipped`.
-    public func snapshot() async throws -> NativeDesktopFleetSnapshot {
+    public func snapshot(messageLimit: Int = Self.pageSize) async throws -> NativeDesktopFleetSnapshot {
         let records = try await database.loadBots()
         let decoder = JSONDecoder()
         var bots: [Bot] = []
@@ -83,7 +83,7 @@ public struct NativeDesktopFleetSource: Sendable {
                     ))
                     continue
                 }
-                let page = try await recentTranscript(threadId: bot.threadId)
+                let page = try await recentTranscript(threadId: bot.threadId, limit: messageLimit)
                 bot.messages = page.messages
                 bot.hasMore = page.hasMore
 
@@ -112,7 +112,12 @@ public struct NativeDesktopFleetSource: Sendable {
         // A room is several bots sharing one conversation, so its
         // transcript is the room thread's, read the same way a bot's is.
         var rooms: [Room] = []
+        var nativeRooms = try await database.loadNativeRooms()
+        let nativeRoomIDs = Set(nativeRooms.map { Data($0.id.utf8) })
+        let nativeThreadIDs = Set(nativeRooms.map { Data($0.threadId.utf8) })
         for record in try await database.loadRooms() {
+            guard !nativeRoomIDs.contains(Data(record.id.utf8)), !nativeThreadIDs.contains(Data(record.threadId.utf8))
+            else { continue }
             guard let data = record.rawJSON.data(using: .utf8),
                   var room = try? decoder.decode(Room.self, from: data) else {
                 skipped.append(NativeDesktopFleetSkip(
@@ -127,7 +132,7 @@ public struct NativeDesktopFleetSource: Sendable {
                 continue
             }
             do {
-                let page = try await recentTranscript(threadId: room.threadId)
+                let page = try await recentTranscript(threadId: room.threadId, limit: messageLimit)
                 room.messages = page.messages
                 room.hasMore = page.hasMore
             } catch {
@@ -138,9 +143,8 @@ public struct NativeDesktopFleetSource: Sendable {
             }
             rooms.append(room)
         }
-        var nativeRooms = try await database.loadNativeRooms()
         for index in nativeRooms.indices {
-            let page = try await recentTranscript(threadId: nativeRooms[index].threadId)
+            let page = try await recentTranscript(threadId: nativeRooms[index].threadId, limit: messageLimit)
             nativeRooms[index].messages = page.messages
             nativeRooms[index].hasMore = page.hasMore
         }
@@ -171,8 +175,8 @@ public struct NativeDesktopFleetSource: Sendable {
         return page.messages.map { Frame.message(threadId: threadId, message: $0) }
     }
 
-    func recentTranscript(threadId: String) async throws -> (messages: [Message], hasMore: Bool) {
-        let page = try await database.loadRecentMessages(forThread: threadId, limit: Self.pageSize)
+    func recentTranscript(threadId: String, limit: Int = Self.pageSize) async throws -> (messages: [Message], hasMore: Bool) {
+        let page = try await database.loadRecentMessages(forThread: threadId, limit: limit)
         return (page.messages.compactMap(Self.message(from:)), page.hasMore)
     }
 
