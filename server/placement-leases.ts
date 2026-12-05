@@ -20,8 +20,10 @@ import type { PlacementModeView } from "./placement-mode-store.ts";
 import { commandDigest, issuedLease, placementFingerprint, PLACEMENT_ACTIVE_LIMIT, PLACEMENT_QUEUE_EXPIRED_REASON, PlacementStoreError, type PlacementScope, type PlacementState, type PlacementStore, type StoredPlacementJob, type StoredPlacementLease } from "./placement-store.ts";
 import { PLACEMENT_QUEUE_WINDOW_MS, type PlacementPayloads } from "./placement-payloads.ts";
 import { z } from "zod";
-import { JOB_CAP_PER_BOT, JOB_CAP_PER_THREAD } from "../shared/jobs.ts";
+import { JOB_CAP_PER_BOT, JOB_CAP_PER_THREAD, type JobSnapshot } from "../shared/jobs.ts";
 import { derivedCapability, hostCanRunCommand } from "../shared/mac-only-capabilities.ts";
+import { redactSecretsInText } from "./redact.ts";
+import { commandLabel } from "./tools/process-group.ts";
 import {
   HOST_ID_PATTERN,
   PLACEMENT_WIRE_VERSION,
@@ -116,6 +118,14 @@ export interface PlacementLeaseDeps {
 }
 
 export type LeaseResult<T> = { ok: true; reply: T } | { ok: false; reason: string; controller: ControllerEpoch };
+
+export interface PlacementOwnerStopMessage extends PlacementMessage {
+  jobId: string;
+  botId: string;
+  threadId: string;
+  reason: string;
+}
+export type PlacementOwnerStopReply = ({ accepted: true } | { accepted: false; reason: string }) & ControllerEpoch;
 
 export interface WorkerAssignmentMessage extends PlacementMessage { hostId: HostId }
 export interface WorkerLeaseMessage extends WorkerAssignmentMessage { jobId: string; leaseId: string }
@@ -326,6 +336,45 @@ export class PlacementLeaseService {
     return [...this.jobs.values()].filter((job) => !job.hidden).map((job) => {
       this.loadJobCommand(job);
       return { ...job };
+    });
+  }
+
+  /** Owner-facing job records at one durable controller fence. */
+  ownerJobSnapshots(expected: ControllerEpoch, jobId?: string): JobSnapshot[] {
+    if (!this.store || expected.controllerId !== this.hostId) return [];
+    const state = this.store.readScope(jobId === undefined ? { active: true, recent: true } : { jobIds: [jobId] });
+    if (state.controller.controllerId !== expected.controllerId || state.controller.epoch !== expected.epoch) return [];
+    const leases = new Map(state.leases.map((lease) => [lease.leaseId, lease]));
+    return state.jobs.filter((job) => !job.hidden).map((job) => {
+      const lease = job.leaseId === undefined ? undefined : leases.get(job.leaseId);
+      const report = job.report;
+      const command = TERMINAL.includes(job.status) ? null : this.payloads?.read(job);
+      const reason = report ? report.reason : job.stopReason;
+      const stopping = job.stopReason !== undefined && (job.status === "dispatching" || job.status === "running");
+      return {
+        id: job.jobId,
+        botId: job.botId,
+        threadId: job.threadId,
+        origin: "botfleet",
+        kind: "shell",
+        label: (command && commandLabel(command)) || "Background shell job",
+        cwd: job.cwd,
+        status: stopping ? "stopping" : job.status,
+        controllerHostId: lease?.controllerId ?? state.controller.controllerId,
+        host: job.host,
+        leaseId: lease?.leaseId,
+        epoch: lease?.epoch ?? state.controller.epoch,
+        placedReason: job.placedReason === undefined ? undefined : redactSecretsInText(job.placedReason),
+        queuedReason: job.queuedReason === undefined ? undefined : redactSecretsInText(job.queuedReason),
+        exitCode: report?.exitCode ?? null,
+        signal: report?.signal ?? null,
+        startedAt: job.queuedAt,
+        endedAt: report?.endedAt ?? null,
+        timeoutMs: job.timeoutMs,
+        onComplete: "none",
+        notice: "none",
+        reason: reason === undefined ? undefined : redactSecretsInText(reason),
+      };
     });
   }
 
@@ -810,14 +859,58 @@ export class PlacementLeaseService {
     if (TERMINAL.includes(job.status)) {
       return refuse(`job ${message.jobId} is already ${job.status}`);
     }
-    let stops = this.pendingStops.get(job.host);
-    if (!stops) {
-      stops = new Set<string>();
-      this.pendingStops.set(job.host, stops);
-    }
-    stops.add(message.leaseId);
+    this.requestLeaseStop(job.host, message.leaseId);
     job.stopReason = message.reason;
     return { ok: true, reply: { accepted: true, jobId: message.jobId, leaseId: message.leaseId, ...this.current } };
+  }
+
+  private requestLeaseStop(hostId: HostId, leaseId: string): void {
+    let stops = this.pendingStops.get(hostId);
+    if (!stops) {
+      stops = new Set<string>();
+      this.pendingStops.set(hostId, stops);
+    }
+    stops.add(leaseId);
+  }
+
+  /** Settle an unleased job here or ask its holding worker to stop an active lease. */
+  stopOwnedJob(message: PlacementOwnerStopMessage): LeaseResult<PlacementOwnerStopReply> {
+    return this.mutate(() => this.stopOwnedJobNow(message), { jobIds: [message.jobId] });
+  }
+
+  private stopOwnedJobNow(message: PlacementOwnerStopMessage): LeaseResult<PlacementOwnerStopReply> {
+    const refuse = (reason: string): LeaseResult<PlacementOwnerStopReply> => ({
+      ok: true, reply: { accepted: false, reason, ...this.current },
+    });
+    const stale = this.fence(message, false);
+    if (stale) return refuse(stale);
+    if (!this.store || this.current.controllerId !== this.hostId) {
+      return refuse("This host does not hold the current durable placement authority");
+    }
+    const job = this.jobs.get(message.jobId);
+    if (!job || job.hidden || job.botId !== message.botId || job.threadId !== message.threadId) {
+      return refuse("No placement job with that ID belongs to this conversation");
+    }
+
+    this.expireQueuedNow();
+    if (TERMINAL.includes(job.status)) return refuse(`job ${message.jobId} is already ${job.status}`);
+    if (job.status === "queued" && job.host === undefined && job.leaseId === undefined) {
+      job.status = "killed";
+      job.stopReason = message.reason;
+      job.report = { status: "killed", exitCode: null, signal: null, endedAt: this.now(), reason: message.reason };
+      job.queuedReason = undefined;
+      job.command = "";
+    } else {
+      const lease = job.leaseId ? this.leases.get(job.leaseId) : undefined;
+      if (!lease || lease.state !== "active" || lease.host !== job.host || lease.jobId !== job.jobId) {
+        return refuse("The job has no active placement lease to stop");
+      }
+      if (!this.pendingStops.get(lease.host)?.has(lease.leaseId)) {
+        this.requestLeaseStop(lease.host, lease.leaseId);
+        job.stopReason = message.reason;
+      }
+    }
+    return { ok: true, reply: { accepted: true, ...this.current } };
   }
 
   /** Clean controller handoff (transition 4): requires zero active jobs on
