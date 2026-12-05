@@ -637,6 +637,15 @@ export function resolveKnobFields(
           `[infisical] ignoring unparsable value for knob ${spec.infisicalName} (field ${spec.id}); keeping configured value`,
         );
       } else {
+        if (spec.kind === "int" || spec.kind === "float") {
+          const rawNumber = Number(vaultRaw.trim());
+          const unclamped = spec.kind === "int" ? Math.trunc(rawNumber) : rawNumber;
+          if (parsed !== unclamped) {
+            console.warn(
+              `[infisical] clamped out-of-range value for knob ${spec.infisicalName} (field ${spec.id}) to ${parsed}`,
+            );
+          }
+        }
         writeKnobField(cfg, spec, parsed);
         hasLocalCopy = local !== undefined;
         source = "infisical";
