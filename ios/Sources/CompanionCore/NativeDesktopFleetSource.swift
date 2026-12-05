@@ -120,14 +120,14 @@ public struct NativeDesktopFleetSource: Sendable {
                 ))
                 continue
             }
-            guard room.id == record.id else {
+            guard Self.matchesStoredRoomIdentity(room, record: record) else {
                 skipped.append(NativeDesktopFleetSkip(
-                    botId: record.id, subject: .room, reason: "the stored record names another room id"
+                    botId: record.id, subject: .room, reason: "the stored room and conversation identifiers do not match"
                 ))
                 continue
             }
             do {
-                let page = try await recentTranscript(threadId: record.threadId)
+                let page = try await recentTranscript(threadId: room.threadId)
                 room.messages = page.messages
                 room.hasMore = page.hasMore
             } catch {
@@ -145,6 +145,10 @@ public struct NativeDesktopFleetSource: Sendable {
             nativeRooms[index].hasMore = page.hasMore
         }
         return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms + nativeRooms), skipped: skipped)
+    }
+
+    static func matchesStoredRoomIdentity(_ room: Room, record: StoredRoomRecord) -> Bool {
+        room.id.utf8.elementsEqual(record.id.utf8) && room.threadId.utf8.elementsEqual(record.threadId.utf8)
     }
 
     static func task(from thread: ThreadRecord, metadata: BotTask? = nil) -> BotTask {

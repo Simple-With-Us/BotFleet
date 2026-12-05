@@ -100,7 +100,7 @@ public enum MacNativeConversationExport {
             + (try await database.loadRooms()).compactMap { record -> Room? in
                 guard let data = record.rawJSON.data(using: .utf8),
                       let room = try? JSONDecoder().decode(Room.self, from: data),
-                      room.id == record.id else { return nil }
+                      NativeDesktopFleetSource.matchesStoredRoomIdentity(room, record: record) else { return nil }
                 return room
             }
         let decoder = JSONDecoder()
@@ -116,9 +116,18 @@ public enum MacNativeConversationExport {
 
             let ownedThreads = try await database.loadThreads(forBot: bot.id, limit: -1)
             let tasks = exportTasks(for: bot, ownedThreads: ownedThreads)
+            // A legacy bot can declare its main conversation before any message
+            // creates a thread row. Require both stored identities to agree and
+            // never substitute a row that exists under a different owner.
+            var includesImplicitMain = false
+            if tasks.isEmpty, let storedThreadId = record.threadId,
+               !bot.threadId.isEmpty, !bot.threadId.utf8.contains(0), !isRoutineThread(bot.threadId),
+               storedThreadId.utf8.elementsEqual(bot.threadId.utf8) {
+                includesImplicitMain = try await database.loadThread(id: bot.threadId) == nil
+            }
             bots.append(BotRecord(
                 id: bot.id, name: bot.name, threadId: bot.threadId,
-                createdAtMilliseconds: bot.createdAt, tasks: tasks, includesImplicitMain: false
+                createdAtMilliseconds: bot.createdAt, tasks: tasks, includesImplicitMain: includesImplicitMain
             ))
             for task in tasks {
                 messagesByThread[Data(task.threadId.utf8)] = try await database.loadAllMessages(forThread: task.threadId)
@@ -132,7 +141,9 @@ public enum MacNativeConversationExport {
             }
         }
 
-        let file = Self.file(bots: bots, rooms: rooms, exportedAt: Date()) { threadId in
+        // Existing transcripts require an owned thread row. The implicit main
+        // entries carry metadata only, even if another reader found that ID.
+        let file = Self.file(bots: bots, rooms: rooms, exportedAt: Date(), includeImplicitMainMessages: false) { threadId in
             messagesByThread[Data(threadId.utf8)] ?? []
         }
         guard let data = try? JSONSerialization.data(withJSONObject: file) else {
@@ -179,6 +190,7 @@ public enum MacNativeConversationExport {
         bots: [BotRecord],
         rooms: [Room],
         exportedAt: Date,
+        includeImplicitMainMessages: Bool = true,
         messagesForThread: (String) -> [MessageRecord]
     ) -> [String: Any] {
         var files: [Conversation] = []
@@ -207,7 +219,7 @@ public enum MacNativeConversationExport {
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
-                    messages: messages(messagesForThread(bot.threadId))
+                    messages: includeImplicitMainMessages ? messages(messagesForThread(bot.threadId)) : []
                 ))
                 continue
             }

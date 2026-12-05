@@ -104,6 +104,46 @@ final class MacNativeConversationExportTests: XCTestCase {
         XCTAssertEqual(secondary.map { $0["at"] as? Double }, [200_000, 200_000])
     }
 
+    func testNativeExportIncludesOnlyCorroboratedLegacyMainWithoutThreadRow() async throws {
+        let database = try await store(persistTasks: false)
+        let storedBots = try await database.loadBots()
+        let fixture = try XCTUnwrap(storedBots.first)
+        let template = try JSONDecoder().decode(Bot.self, from: Data(fixture.rawJSON.utf8))
+        for (id, jsonThread, storedThread) in [
+            ("bot-legacy", "legacy-main", "legacy-main"),
+            ("bot-mismatch", "unverified-main", "another-main"),
+            ("bot-foreign", "thread-1", "thread-1"),
+            ("bot-room", "room-owned", "room-owned"),
+        ] {
+            var bot = template
+            bot.id = id
+            bot.name = id
+            bot.threadId = jsonThread
+            try await database.upsertBot(StoredBotRecord(
+                id: id, name: bot.name, threadId: storedThread, createdAt: bot.createdAt,
+                rawJSON: String(decoding: try JSONEncoder().encode(bot), as: UTF8.self)
+            ))
+        }
+        try await database.upsertThread(ThreadRecord(id: "room-owned", title: "Not owned by a bot"))
+        try await database.insertMessage(MessageRecord(
+            id: "room-private", threadId: "room-owned", role: "user", content: "Another transcript", createdAt: 10
+        ))
+
+        let answer = try await file(database)
+        let conversations = try XCTUnwrap(answer["conversations"] as? [[String: Any]])
+        XCTAssertEqual(answer["botCount"] as? Int, 5)
+        XCTAssertEqual(conversations.count, 3)
+        let legacy = try XCTUnwrap(conversations.first { $0["threadId"] as? String == "legacy-main" })
+        XCTAssertEqual(legacy["owner"] as? [String: String], ["kind": "bot", "id": "bot-legacy", "name": "bot-legacy"])
+        XCTAssertEqual(legacy["messageCount"] as? Int, 0)
+        XCTAssertEqual((legacy["messages"] as? [[String: Any]])?.count, 0)
+        let owned = conversations.filter { $0["threadId"] as? String == "thread-1" }
+        XCTAssertEqual(owned.count, 1)
+        XCTAssertEqual((owned.first?["owner"] as? [String: String])?["id"], "bot-1")
+        let stillMissing = try await database.loadThread(id: "legacy-main")
+        XCTAssertNil(stillMissing)
+    }
+
     func testNativeExportExcludesStaleForeignAndSchedulerThreads() async throws {
         let excluded = ["stale", "foreign", "routine:nightly", "webhook:incoming"]
         let database = try await store(additionalTasks: excluded.map {
