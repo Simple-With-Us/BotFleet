@@ -1158,11 +1158,12 @@ public actor DatabaseService {
     func loadMessages(
         forThread threadId: String,
         around messageId: String,
-        limit: Int
+        limit: Int,
+        maximumLimit: Int = 100
     ) throws -> (messages: [MessageRecord], hasMore: Bool) {
         guard !threadId.utf8.contains(0), !messageId.utf8.contains(0) else { return ([], false) }
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
-        let pageSize = min(max(limit, 1), 100)
+        let pageSize = min(max(limit, 1), maximumLimit)
         let sql = """
         WITH anchor AS (
             SELECT id, created_at FROM messages WHERE thread_id = ?1 AND id = ?2
@@ -1208,6 +1209,66 @@ public actor DatabaseService {
             hasMore = sqlite3_column_int(stmt, 9) != 0
         }
         return (messages, hasMore)
+    }
+
+    /// A conversation listed by a persisted bot or room, or owned by a bot
+    /// as a task. An orphaned thread has no paged phone history.
+    private func hasCompanionConversation(_ threadId: String) throws -> Bool {
+        guard !threadId.isEmpty, !threadId.utf8.contains(0) else { return false }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+            SELECT 1 FROM bots WHERE thread_id = ?1
+            UNION ALL SELECT 1 FROM rooms WHERE thread_id = ?1
+            UNION ALL SELECT 1 FROM native_rooms JOIN threads ON threads.id = native_rooms.thread_id
+                WHERE native_rooms.thread_id = ?1 AND threads.bot_id IS NULL
+            UNION ALL SELECT 1 FROM threads JOIN bots ON threads.bot_id = bots.id WHERE threads.id = ?1
+            LIMIT 1;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+
+    enum MessagePagePosition: Sendable {
+        case latest
+        case before(String)
+        case around(String)
+    }
+
+    enum CompanionMessagePage: Sendable {
+        case noConversation
+        case noMessage
+        case page((messages: [MessageRecord], hasMore: Bool))
+    }
+
+    func loadCompanionMessagePage(
+        forThread threadId: String, limit: Int, position: MessagePagePosition
+    ) throws -> CompanionMessagePage {
+        // Check ownership and read the page in the same database actor turn.
+        guard try hasCompanionConversation(threadId) else { return .noConversation }
+        switch position {
+        case .latest:
+            return .page(try loadRecentMessages(forThread: threadId, limit: limit))
+        case .before(let id):
+            // Desktop scrollback treats an absent cursor as empty. The phone
+            // needs to distinguish that from a known cursor with no older rows.
+            let anchor = try loadMessages(forThread: threadId, around: id, limit: 1)
+            guard !anchor.messages.isEmpty else { return .noMessage }
+            return .page(try loadOlderMessages(forThread: threadId, before: id, limit: limit))
+        case .around(let id):
+            // Around always includes its anchor, even when limit is zero.
+            let page = try loadMessages(forThread: threadId, around: id, limit: limit, maximumLimit: 200)
+            return page.messages.isEmpty ? .noMessage : .page(page)
+        }
     }
 
     private func loadMessagePage(

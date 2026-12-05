@@ -1419,7 +1419,24 @@ public actor NativeCompanionServer {
             return handleGetFleet()
 
         case ("GET", "/api/bots"):
-            return .json(200, bots)
+            guard let rawLimit = request.queryItems["messages"] else { return .json(200, bots) }
+            guard let limit = Int(rawLimit), limit >= 0 else {
+                return .error(400, "messages must be a non-negative whole number")
+            }
+            do {
+                struct FleetEnvelope: Encodable {
+                    let bots: [Bot]
+                    let groups: [Room]
+                    let usesChronologicalTranscript: Bool
+                }
+                let fleet = try await NativeDesktopFleetSource(database: database)
+                    .snapshot(messageLimit: min(limit, 200)).fleet
+                return .json(200, FleetEnvelope(
+                    bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true
+                ))
+            } catch {
+                return .error(500, "failed_to_load_fleet")
+            }
 
         case ("GET", "/api/search"):
             return await handleSearch(request)
@@ -2104,6 +2121,7 @@ public actor NativeCompanionServer {
 
     private enum ThreadRoute {
         case getThread(String)
+        case getThreadMessages(String)
         case postMessage(String)
         case interruptThread(String)
     }
@@ -2121,7 +2139,7 @@ public actor NativeCompanionServer {
             return .getThread(threadId)
         }
         if segments.count == 2 && segments[1] == "messages" {
-            if method == "GET" { return .getThread(threadId) }
+            if method == "GET" { return .getThreadMessages(threadId) }
             if method == "POST" { return .postMessage(threadId) }
         }
         if segments.count == 2 && segments[1] == "interrupt" && method == "POST" {
@@ -2137,9 +2155,50 @@ public actor NativeCompanionServer {
         }
     }
 
+    private func handleThreadMessagePage(
+        threadId: String, request: CompanionHTTPRequest
+    ) async -> CompanionHTTPResponse {
+        let rawLimit = request.queryItems["limit"] ?? "50"
+        guard rawLimit.utf8.count <= 3, rawLimit.utf8.allSatisfy({ (48...57).contains($0) }),
+              let limit = Int(rawLimit), limit <= 200 else {
+            return .error(400, "limit must be a whole number from 0 to 200")
+        }
+        let before = request.queryItems["before"].flatMap { $0.isEmpty ? nil : $0 }
+        let around = request.queryItems["around"].flatMap { $0.isEmpty ? nil : $0 }
+        guard [before, around].compactMap({ $0 }).allSatisfy({
+            $0.utf8.count <= CompanionFieldLimits.messageId && !$0.utf8.contains(0)
+        }) else {
+            return .error(400, "Invalid message cursor")
+        }
+        guard before == nil || around == nil else {
+            return .error(400, "before and around cannot be combined")
+        }
+        let position = before.map(DatabaseService.MessagePagePosition.before)
+            ?? around.map(DatabaseService.MessagePagePosition.around)
+            ?? .latest
+        do {
+            switch try await database.loadCompanionMessagePage(forThread: threadId, limit: limit, position: position) {
+            case .noConversation:
+                return .error(404, "no such conversation")
+            case .noMessage:
+                return .error(404, "no such message")
+            case .page(let page):
+                let messages = page.messages.compactMap(NativeDesktopFleetSource.message(from:))
+                return .json(200, ThreadPage(messages: messages, hasMore: page.hasMore))
+            }
+        } catch {
+            return .error(500, "failed_to_load_thread")
+        }
+    }
+
     private func handleThreadRoute(_ route: ThreadRoute, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
         switch route {
-        case .getThread(let threadId):
+        case .getThreadMessages(let threadId) where
+            request.queryItems["limit"] != nil || request.queryItems["before"] != nil || request.queryItems["around"] != nil:
+            return await handleThreadMessagePage(threadId: threadId, request: request)
+
+        case .getThread(let threadId), .getThreadMessages(let threadId):
+            // The unqueried legacy DTO also reads standalone legacy threads.
             do {
                 let messages = try await database.loadMessages(forThread: threadId)
                 struct ThreadMessageDTO: Encodable {

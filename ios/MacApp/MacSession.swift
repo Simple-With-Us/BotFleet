@@ -535,9 +535,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public var activeThreadId: String? {
-        if let selected = selectedThreadId { return selected }
-        if let room = activeRoom { return room.threadId }
-        return activeBot?.threadId
+        if case .room = selection { return activeRoom?.threadId }
+        return selectedThreadId ?? activeBot?.threadId
     }
 
     struct ComposerTarget: Hashable {
@@ -1077,6 +1076,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             syncViewedThreadPin()
             return
         }
+        // A thread picked for a bot cannot be carried into a room.
+        if case .room = selection { selectedThreadId = nil }
         // A thread picked under another bot must not stay active when the
         // sidebar moves to a different bot: `activeThreadId` prefers the
         // picked thread, so without this the transcript keeps showing the
@@ -2351,17 +2352,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// The active bot's main thread: the conversation the sidebar's Main
-    /// Thread row selects.  Nil when no bot is selected.
+    /// The primary conversation for the selected room or active bot.
     public var activeMainThreadId: String? {
-        activeBot?.threadId
+        if case .room = selection { return activeRoom?.threadId }
+        return activeBot?.threadId
     }
 
-    /// Selects the active bot's main thread in the conversation list, and
-    /// leaves any other conversation the window was reading.  Nil when no
-    /// bot is selected.
+    /// Leaves any other bot conversation the window was reading.
     public func selectMainThread() {
-        selectedThreadId = activeMainThreadId
+        selectedThreadId = activeBot?.threadId
         syncViewedThreadPin()
     }
 
