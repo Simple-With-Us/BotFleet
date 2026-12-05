@@ -1335,7 +1335,6 @@ struct ChatView: View {
         let viewedThread = viewedThreadId
         let threadId = viewedThread ?? destination.threadId
         guard let target = session.transcriptTarget(for: destination, threadID: threadId) else { return nil }
-        let pairingID = session.transcriptPairingID
         draft = ""
         clearPendingAttachments()
         dictation.discardRecording()
@@ -1371,7 +1370,7 @@ struct ChatView: View {
                 from: target
             )
             sending = false
-            guard session.transcriptPairingID == pairingID, displayedThreadId == threadId else { return }
+            guard session.isCurrentSendDestination(target, for: current, threadID: displayedThreadId) else { return }
             let transcript = session.state.transcript(forThread: threadId)
             guard ComposerSendRecovery.shouldRestoreClearedDraft(
                 sendSucceeded: outcome.ok,

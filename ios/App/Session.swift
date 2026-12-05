@@ -367,18 +367,31 @@ final class Session: ObservableObject {
         let request: Int
     }
 
-    fileprivate struct TranscriptRoute: Hashable {
+    fileprivate struct TranscriptAuthority: Hashable {
         let pairing: Int
+        let host: Int
+    }
+
+    fileprivate struct TranscriptRoute: Hashable {
+        let authority: TranscriptAuthority
         let transport: Int
     }
 
     private var transcriptRoute: TranscriptRoute? {
         guard client != nil else { return nil }
-        return TranscriptRoute(pairing: pairingGeneration, transport: notificationRouteGeneration)
+        return TranscriptRoute(
+            authority: TranscriptAuthority(pairing: pairingGeneration, host: notificationHostGeneration),
+            transport: notificationRouteGeneration
+        )
     }
 
     private func isCurrentTranscriptRoute(_ route: TranscriptRoute) -> Bool {
         !Task.isCancelled && transcriptRoute == route
+    }
+
+    // A send in flight can settle its pending row after this pairing changes address.
+    private func hasSendAuthority(_ route: TranscriptRoute) -> Bool {
+        transcriptRoute?.authority == route.authority
     }
 
     var transcriptPairingID: String? { client?.connection.id }
@@ -1741,7 +1754,9 @@ final class Session: ObservableObject {
         from expectedTarget: TranscriptTarget? = nil
     ) async -> MessageSendOutcome {
         guard let client, let sendRoute = transcriptRoute, isCurrentTranscriptRoute(sendRoute),
-              expectedTarget.map(isCurrentTranscript) ?? true else {
+              expectedTarget.map({
+                  $0.matches(chat, threadID: viewedThreadId ?? chat.threadId) && isCurrentTranscript($0)
+              }) ?? true else {
             return MessageSendOutcome(ok: false, clientNonce: "")
         }
         var clientNonce = ""
@@ -1841,24 +1856,7 @@ final class Session: ObservableObject {
                         recording: savedRecording,
                         busyDelivery: busyDelivery
                     )
-                    guard transcriptRoute == sendRoute else {
-                        return MessageSendOutcome(ok: true, clientNonce: localId)
-                    }
-                    if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
-                        let dest = result.threadId ?? bot.threadId
-                        if dest != threadId {
-                            state.cancelPendingQueued(threadId: threadId, queueId: localId)
-                            state.rememberPendingQueued(
-                                threadId: dest,
-                                queueId: queueId,
-                                text: prompt,
-                                rawText: text,
-                                attachments: attachments
-                            )
-                        } else {
-                            state.promotePendingSend(threadId: dest, from: localId, to: queueId)
-                        }
-                    }
+                    settleQueuedSend(result, threadId: threadId, localId: localId, from: sendRoute)
                 case let .room(room):
                     try await client.send(
                         text: prompt,
@@ -1870,9 +1868,10 @@ final class Session: ObservableObject {
                 }
                 return MessageSendOutcome(ok: true, clientNonce: localId)
             } catch {
-                guard transcriptRoute == sendRoute else { return MessageSendOutcome(ok: false, clientNonce: localId) }
-                state.cancelPendingQueued(threadId: threadId, queueId: localId)
-                if let apiError = error as? APIError, apiError.isConflict {
+                if hasSendAuthority(sendRoute) {
+                    state.cancelPendingQueued(threadId: threadId, queueId: localId)
+                }
+                if isCurrentTranscriptRoute(sendRoute), let apiError = error as? APIError, apiError.isConflict {
                     await refreshAfterTaskConflict()
                 }
                 throw error
@@ -1917,33 +1916,34 @@ final class Session: ObservableObject {
                 otherThread: threadId,
                 idempotencyKey: localId
             )
-            guard transcriptRoute == route else { return MessageSendOutcome(ok: true, clientNonce: localId) }
-            if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
-                let dest = result.threadId ?? threadId
-                if dest != threadId {
-                    state.cancelPendingQueued(threadId: threadId, queueId: localId)
-                    state.rememberPendingQueued(
-                        threadId: dest,
-                        queueId: queueId,
-                        text: prompt,
-                        rawText: rawText,
-                        attachments: attachments
-                    )
-                } else {
-                    state.promotePendingSend(threadId: dest, from: localId, to: queueId)
-                }
-            }
+            settleQueuedSend(result, threadId: threadId, localId: localId, from: route)
             return MessageSendOutcome(ok: true, clientNonce: localId)
-        } catch let error as APIError where error.isUnauthorized {
-            if isCurrentTranscriptRoute(route) { status = .unauthorized }
-            return MessageSendOutcome(ok: false, clientNonce: localId)
         } catch {
-            if transcriptRoute == route {
+            if hasSendAuthority(route) {
                 state.cancelPendingQueued(threadId: threadId, queueId: localId)
-                recordActionError(error)
+            }
+            if isCurrentTranscriptRoute(route) {
+                if (error as? APIError)?.isUnauthorized == true {
+                    status = .unauthorized
+                } else {
+                    recordActionError(error)
+                }
             }
             return MessageSendOutcome(ok: false, clientNonce: localId)
         }
+    }
+
+    private func settleQueuedSend(
+        _ result: SendMessageResult, threadId: String, localId: String, from route: TranscriptRoute
+    ) {
+        guard hasSendAuthority(route), result.queued == true, let queueId = result.queueId, !queueId.isEmpty else {
+            return
+        }
+        guard result.threadId == nil || result.threadId == threadId else {
+            state.cancelPendingQueued(threadId: threadId, queueId: localId)
+            return
+        }
+        state.promotePendingSend(threadId: threadId, from: localId, to: queueId)
     }
 
     /// Keep the APNs token for whichever pairing the connection dials next.
@@ -2672,26 +2672,40 @@ final class Session: ObservableObject {
         fileprivate enum Owner: Hashable {
             case bot(String)
             case room(String)
+
+            init(_ chat: Chat) {
+                switch chat {
+                case .bot(let bot): self = .bot(bot.id)
+                case .room(let room): self = .room(room.id)
+                }
+            }
         }
 
         fileprivate let route: TranscriptRoute
         fileprivate let owner: Owner
         let threadID: String
+
+        fileprivate func matches(_ chat: Chat, threadID: String) -> Bool {
+            owner == Owner(chat) && self.threadID == threadID
+        }
     }
 
     func transcriptTarget(for chat: Chat, threadID: String) -> TranscriptTarget? {
         guard let route = transcriptRoute else { return nil }
-        let owner: TranscriptTarget.Owner
-        switch chat {
-        case .bot(let bot): owner = .bot(bot.id)
-        case .room(let room): owner = .room(room.id)
-        }
-        let target = TranscriptTarget(route: route, owner: owner, threadID: threadID)
+        let target = TranscriptTarget(route: route, owner: .init(chat), threadID: threadID)
         return isCurrentTranscript(target) ? target : nil
     }
 
     func isCurrentTranscript(_ target: TranscriptTarget) -> Bool {
-        guard isCurrentTranscriptRoute(target.route) else { return false }
+        isCurrentTranscriptRoute(target.route) && ownsTranscript(target)
+    }
+
+    func isCurrentSendDestination(_ target: TranscriptTarget, for chat: Chat, threadID: String) -> Bool {
+        !Task.isCancelled && hasSendAuthority(target.route) && target.matches(chat, threadID: threadID)
+            && ownsTranscript(target)
+    }
+
+    private func ownsTranscript(_ target: TranscriptTarget) -> Bool {
         switch target.owner {
         case .bot(let id):
             guard let bot = state.bot(id) else { return false }
