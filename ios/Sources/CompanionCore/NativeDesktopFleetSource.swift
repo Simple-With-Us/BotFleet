@@ -150,29 +150,49 @@ public struct NativeDesktopFleetSource: Sendable {
     }
 
     func search(_ query: String, inThread threadId: String, limit: Int) async throws -> [SearchHit] {
+        let resultLimit = min(limit, 100)
+        guard resultLimit > 0 else { return [] }
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let marker = UUID().uuidString
         let startMarker = "\u{E000}\(marker)"
         let endMarker = "\u{E001}\(marker)"
-        let results = try await database.searchTranscript(
-            query: needle, inThread: threadId, limit: limit, snippetStart: startMarker, snippetEnd: endMarker
-        )
-        guard !results.isEmpty else { return [] }
-        let candidates = results.compactMap { record, highlighted -> (message: Message, indexedSnippet: String?)? in
-            guard let message = Self.message(from: record) else { return nil }
-            return (message, message.text == record.content ? highlighted : nil)
-        }
-        let legacyText = candidates.enumerated().compactMap { index, candidate -> (index: Int, text: String)? in
-            guard candidate.indexedSnippet == nil, let text = candidate.message.text else { return nil }
-            return (index, text)
-        }
-        let visibleSnippets = try DatabaseService.visibleTranscriptSnippets(
-            query: needle, candidates: legacyText, snippetStart: startMarker, snippetEnd: endMarker
-        )
+        var cursor: DatabaseService.TranscriptSearchCursor?
+        var matches: [(message: Message, highlighted: String)] = []
+        var seen: Set<String> = []
+        repeat {
+            try Task.checkCancellation()
+            let page = try await database.searchTranscript(
+                query: needle, inThread: threadId, limit: max(32, resultLimit), after: cursor,
+                snippetStart: startMarker, snippetEnd: endMarker
+            )
+            try Task.checkCancellation()
+            let candidates = page.matches.compactMap { record, highlighted -> (message: Message, indexedSnippet: String?)? in
+                guard let message = Self.message(from: record) else { return nil }
+                return (message, message.text == record.content ? highlighted : nil)
+            }
+            let legacyText = candidates.enumerated().compactMap { index, candidate -> (index: Int, text: String)? in
+                guard candidate.indexedSnippet == nil, let text = candidate.message.text else { return nil }
+                return (index, text)
+            }
+            let visibleSnippets = legacyText.isEmpty ? [:] : try await database.visibleTranscriptSnippets(
+                query: needle, candidates: legacyText, snippetStart: startMarker, snippetEnd: endMarker
+            )
+            try Task.checkCancellation()
+            for (index, candidate) in candidates.enumerated() {
+                if let highlighted = candidate.indexedSnippet ?? visibleSnippets[index],
+                   seen.insert(candidate.message.id).inserted {
+                    matches.append((candidate.message, highlighted))
+                    if matches.count == resultLimit { break }
+                }
+            }
+            cursor = page.next
+            if cursor != nil && matches.count < resultLimit { await Task.yield() }
+        } while cursor != nil && matches.count < resultLimit
+
+        guard !matches.isEmpty else { return [] }
         let thread = try await database.loadThread(id: threadId)
-        return candidates.enumerated().compactMap { index, candidate in
-            let message = candidate.message
-            guard let highlighted = candidate.indexedSnippet ?? visibleSnippets[index] else { return nil }
+        try Task.checkCancellation()
+        return matches.map { message, highlighted in
             var match = NSRange(location: 0, length: 0)
             if let start = highlighted.range(of: startMarker),
                let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {

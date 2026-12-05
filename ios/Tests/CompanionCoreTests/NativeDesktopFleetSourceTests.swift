@@ -259,6 +259,36 @@ struct NativeDesktopFleetSourceTests {
         #expect(unicode.first?.matchStart == 3)
     }
 
+    @Test("Native search fills the visible limit after a full metadata-only candidate page")
+    func legacyMetadataDoesNotConsumeResultLimit() async throws {
+        let database = try await makeStore()
+        let source = NativeDesktopFleetSource(database: database)
+        for index in 1...45 {
+            let id = "metadata-\(index)"
+            try await database.insertMessage(record(
+                id, role: "assistant",
+                content: #"{"id":"\#(id)","at":\#(index),"role":"bot","kind":"text","text":"Hidden","indexOnly":"needle needle needle needle"}"#,
+                at: Double(index)
+            ))
+        }
+        let body = "needle " + String(repeating: "words ", count: 50)
+        for id in ["visible-first", "visible-second"] {
+            try await database.insertMessage(record(id, role: "assistant", content: body, at: 50))
+        }
+        try await database.upsertThread(ThreadRecord(id: "foreign-thread", title: "Foreign"))
+        try await database.insertMessage(MessageRecord(
+            id: "foreign-first", threadId: "foreign-thread", role: "user", content: "needle needle", createdAt: 1
+        ))
+
+        let raw = try await database.search(query: "needle", inThread: "thread-a", limit: 32)
+        #expect(raw.count == 32)
+        #expect(raw.allSatisfy { $0.id.hasPrefix("metadata-") })
+        let visible = try await source.search("needle", inThread: "thread-a", limit: 2)
+        #expect(visible.map(\.messageId) == ["visible-first", "visible-second"])
+        let repeated = try await source.search("needle", inThread: "thread-a", limit: 3)
+        #expect(repeated.map(\.messageId) == ["visible-first", "visible-second"])
+    }
+
     @Test("A record that does not decode as a bot is named, not shown")
     func undecodableBotSkipped() async throws {
         let database = try await makeStore()
