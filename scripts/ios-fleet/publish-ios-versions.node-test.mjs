@@ -590,6 +590,67 @@ test("a main advance after initial seeding prevents a stale write", (t) => {
   assert.doesNotMatch(callsOf(stub), /--method (PATCH|POST|PUT)/);
 });
 
+for (const [description, behind] of [["divergent", 1], ["already based", 0]]) {
+  test("an already recorded stale build reconciles the " + description + " branch and keeps unrelated pending updates", (t) => {
+    const live = dealDexBuild("12");
+    const pending = dealDexBuild("9");
+    pending.apps["pending.app"] = { marketingVersion: "1.0.1" };
+    const stub = stubDir({ live, branch: { doc: pending, mbDoc: dealDexBuild("8"), behind } });
+    t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+    const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10"]);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const state = stateOf(stub);
+    assert.deepEqual(state.main.doc, live);
+    assert.deepEqual(state.branch.doc.apps["net.dealdex"], live.apps["net.dealdex"]);
+    assert.deepEqual(state.branch.doc.apps["pending.app"], pending.apps["pending.app"]);
+    assert.equal(state.prOpen, true);
+    const calls = callsOf(stub);
+    assert.doesNotMatch(calls, /force=true|--method (?:POST|PATCH) [^\n]*\/pulls(?:\/1)?(?: |$)/m);
+    if (behind) {
+      assert.deepEqual(state.mergeParents, ["b1", "m1"]);
+      assert.match(calls, /--method PATCH [^\n]*\/git\/refs\/heads\/ios-versions-publish\/fleet [^\n]*force=false/);
+      assert.doesNotMatch(calls, /--method PUT/);
+    } else {
+      assert.match(calls, /--method PUT [^\n]*\/contents\/site\/ios-versions\.json/);
+    }
+  });
+}
+
+test("an already recorded stale build creates no pull request after reconciliation clears the pending change", (t) => {
+  const live = dealDexBuild("12");
+  const stub = stubDir({ live, branch: { doc: dealDexBuild("9"), mbDoc: dealDexBuild("8"), behind: 1 }, prOpen: false });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const state = stateOf(stub);
+  assert.deepEqual(state.branch.doc, live);
+  assert.equal(state.prOpen, false);
+  assert.doesNotMatch(callsOf(stub), /--method (?:POST|PATCH) [^\n]*\/pulls(?:\/1)?(?: |$)/m);
+});
+
+test("a stale request refuses incompatible pending metadata and preserves a higher pending build", async (t) => {
+  for (const [build, conflict] of [["9", true], ["13", false]]) {
+    await t.test("pending build " + build, (subtest) => {
+      const pending = dealDexBuild(build);
+      if (conflict) pending.apps["net.dealdex"].displayName = "Pending Name";
+      const stub = stubDir({ live: dealDexBuild("12"), branch: { doc: pending } });
+      subtest.after(() => rmSync(stub, { recursive: true, force: true }));
+
+      const res = publish(stub, ["--bundle-id", "net.dealdex", "--version", "1.0.2", "--build", "10"]);
+      if (conflict) {
+        assert.notEqual(res.status, 0);
+        assert.match(res.stderr, /pending .* metadata differs from main/i);
+      } else {
+        assert.equal(res.status, 0, res.stderr || res.stdout);
+      }
+      assert.deepEqual(stateOf(stub).branch.doc, pending);
+      assert.doesNotMatch(callsOf(stub), /--method (?:PUT|POST|PATCH)/);
+    });
+  }
+});
+
 test("a stale input leaves the newer pending build available for a pull request", (t) => {
   const live = dealDexBuild("9");
   const pending = dealDexBuild("12");
