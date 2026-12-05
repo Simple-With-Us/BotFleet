@@ -961,6 +961,9 @@ botfleet_verify_release_identity() {
   [[ "$FIXED_MARKETING" =~ $marketing_pattern ]] || die "BotFleet requires fixedMarketingVersion in apps.json"
   [[ "$MARKETING" =~ $marketing_pattern ]] || die "BotFleet marketing version must be X.Y.Z; nothing shipped"
   released="$(asc_released_store_version "$ASC_PLATFORM")" || die "cannot read the released App Store version for ${BUNDLE_ID}; nothing shipped"
+  if [[ -n "$released" && ! "$released" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+    die "cannot parse the released App Store version for ${BUNDLE_ID}; nothing shipped"
+  fi
   if ! python3 - "$MARKETING" "$FIXED_MARKETING" "$released" <<'PY'
 import sys
 

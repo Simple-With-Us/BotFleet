@@ -51,6 +51,17 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 LEGACY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ios-fleet-legacy.XXXXXX")"
 mkdir -p "${LEGACY_ROOT}/scripts"
+cp -R "$SCRIPT_DIR" "${LEGACY_ROOT}/scripts/ios-fleet-fixture"
+SCRIPT_DIR="${LEGACY_ROOT}/scripts/ios-fleet-fixture"
+# Shipping calls this sibling by path, not via PATH. Replace it before any
+# fixture copies are made, so a successful mock upload cannot publish.
+cat >"${SCRIPT_DIR}/publish-ios-versions.sh" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == --bundle-id && "$3" == --version && "$5" == --build ]] || exit 83
+printf '%s %s %s\n' "$2" "$4" "$6" > "$FAKE_PUBLISH_LOG"
+echo "fixture manifest publisher"
+FAKE
 cp -R "$SCRIPT_DIR" "${LEGACY_ROOT}/scripts/ios-fleet"
 cp "${REPO_ROOT}/scripts/infisical-fetch.mjs" "${LEGACY_ROOT}/scripts/infisical-fetch.mjs"
 cp -R "${REPO_ROOT}/scripts/lib" "${LEGACY_ROOT}/scripts/lib"
@@ -218,6 +229,7 @@ FAKE_STORE_KEY_ID=""
 FAKE_STORE_ISSUER_ID=""
 FAKE_STORE_PEM_FILE=""
 FAKE_STORE_LOG="${WORK}/store.log"
+FAKE_PUBLISH_LOG="${WORK}/publisher.log"
 : > "$FAKE_STORE_LOG"
 
 # A tiny clean git repo so repo_head_sha() has a real, stable SHA.
@@ -280,6 +292,7 @@ run_ship() {
     FAKE_STORE_ISSUER_ID="$FAKE_STORE_ISSUER_ID" \
     FAKE_STORE_PEM_FILE="$FAKE_STORE_PEM_FILE" \
     FAKE_STORE_LOG="$FAKE_STORE_LOG" \
+    FAKE_PUBLISH_LOG="$FAKE_PUBLISH_LOG" \
     FAKE_ASC_PATCH="$FAKE_ASC_PATCH" \
     FAKE_ASC_FLOOR="$FAKE_ASC_FLOOR" \
     FAKE_RELEASED="${FAKE_RELEASED:-}" \
@@ -1147,6 +1160,13 @@ run_ship botfleet --repo-root "$REPO" --dry-run --allow-unverified-seq
 check "BotFleet: refuses missing inventory even with the legacy unverified flag" \
   "$([[ $RC -ne 0 ]] && contains "cannot verify BotFleet's highest iOS build" && echo 0 || echo 1)"
 FAKE_MAXTHIS="202611010200"
+FAKE_RELEASED="malformed-store-version-fixture"
+: > "$FAKE_ARGV_LOG"
+run_ship botfleet --repo-root "$REPO" --dry-run
+check "BotFleet: malformed released version fails closed with its own error" \
+  "$([[ $RC -ne 0 ]] && contains 'cannot parse the released App Store version' &&
+    ! contains "$FAKE_RELEASED" && ! contains 'must meet the configured floor' &&
+    ! grep -q 'max-build' "$FAKE_ARGV_LOG" && echo 0 || echo 1)"
 FAKE_RELEASED="0.1.3"
 : > "$FAKE_CLOCK_LOG"
 run_ship botfleet --repo-root "$REPO" --dry-run --version 0.1.4 --build 202611010201
@@ -1191,10 +1211,15 @@ check "BotFleet: upload-only logs the verified IPA identity without placeholders
   "$(contains 'version plan: build_source=ipa-manifest' &&
     contains 'App Store Connect will show this as: 0.1.4 (202611010201)' &&
     ! contains '(from IPA)' && echo 0 || echo 1)"
+check "BotFleet: only the fixture publisher receives the IPA identity" \
+  "$([[ -f "$FAKE_PUBLISH_LOG" && "$(cat "$FAKE_PUBLISH_LOG")" == "app.botfleet.ios 0.1.4 202611010201" ]] &&
+    contains 'fixture manifest publisher' && echo 0 || echo 1)"
+rm -f "$FAKE_PUBLISH_LOG"
 FAKE_MAXTHIS="202611010201"
 run_ship botfleet --repo-root "$REPO" --force-ship --upload-only "${WORK}/existing.ipa"
-check "BotFleet: upload-only refuses an existing build before calling altool" \
-  "$([[ $RC -ne 0 && ! -s "$FAKE_CLOCK_LOG" ]] && contains 'at or below the highest iOS build' && ! contains 'Fixture accepted IPA:' && echo 0 || echo 1)"
+check "BotFleet: upload-only refuses an existing build before upload or publish" \
+  "$([[ $RC -ne 0 && ! -s "$FAKE_CLOCK_LOG" && ! -e "$FAKE_PUBLISH_LOG" ]] &&
+    contains 'at or below the highest iOS build' && ! contains 'Fixture accepted IPA:' && echo 0 || echo 1)"
 echo
 
 echo "----------------------------------------"
