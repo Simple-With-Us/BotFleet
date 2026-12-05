@@ -118,7 +118,7 @@ struct NativeDesktopChatServiceTests {
 
     @Test("Only the exact paired conversation can stop its native turn")
     func pairedChatStopsOnlyItsExactTurn() async throws {
-        let engine = HangingFixtureEngine()
+        let engine = HangingFixtureEngine(holdCancellation: true)
         let fixture = try await makeFixture(engine: engine)
         defer { fixture.cleanup() }
         try await fixture.switchBotToNative()
@@ -138,7 +138,18 @@ struct NativeDesktopChatServiceTests {
         let current = try #require(await chat.generation(for: destination))
         #expect(await chat.interrupt(destination, generation: UUID()) == false)
         #expect(await engine.cancelledThreads.isEmpty)
-        #expect(await chat.interrupt(destination, generation: current))
+        let stopping = Task { await chat.interrupt(destination, generation: current) }
+        for _ in 0..<100 {
+            if await engine.cancellationHeld { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.cancellationHeld)
+        #expect(await chat.activeDestinations() == [destination])
+        await #expect(throws: NativeCompanionChat.Failure.busy) {
+            _ = try await chat.submit(destination, text: "too soon", requestID: "busy-fixture", deviceID: "device-a")
+        }
+        await engine.releaseCancellation()
+        #expect(await stopping.value)
         let seen = try await settledCompanionEvents(events, destination: destination)
         #expect(seen.contains { event in
             if case .frame(.runtime(let value)) = event { return value.type == "turn.aborted" }
@@ -151,6 +162,10 @@ struct NativeDesktopChatServiceTests {
         #expect(await engine.cancelledThreads == ["thread-a"])
         #expect(await chat.activeDestinations().isEmpty)
         #expect(try await fixture.database.loadMessages(forThread: "thread-a").map(\.id) == [receipt.messageId])
+        let next = try await chat.submit(destination, text: "next", requestID: "next-fixture", deviceID: "device-a")
+        #expect(next.messageId != receipt.messageId)
+        #expect(await chat.interrupt(destination, generation: current) == false)
+        #expect(await chat.interrupt(destination))
     }
 
     private func settledCompanionEvents(
@@ -317,7 +332,10 @@ struct NativeDesktopChatServiceTests {
         func companionChat() -> NativeCompanionChat {
             let source = NativeDesktopFleetSource(database: database)
             let service = self.service
-            return NativeCompanionChat(database: database) { botId, threadId, text, roomId, userMessageId in
+            let coordinator = self.coordinator
+            return NativeCompanionChat(database: database, stop: { threadId, messageId in
+                await coordinator.cancelTurn(threadId: threadId, userMessageId: messageId)
+            }) { botId, threadId, text, roomId, userMessageId in
                 let events = try await service.send(
                     botId: botId, threadId: threadId, text: text, roomId: roomId, userMessageId: userMessageId
                 )
@@ -405,6 +423,20 @@ private actor HangingFixtureEngine: EngineDriver {
     private(set) var started = 0
     private(set) var cancelledThreads: [String] = []
     private var continuation: AsyncStream<TurnEvent>.Continuation?
+    private var holdCancellation: Bool
+    private var cancellationWaiter: CheckedContinuation<Void, Never>?
+
+    init(holdCancellation: Bool = false) {
+        self.holdCancellation = holdCancellation
+    }
+
+    var cancellationHeld: Bool { cancellationWaiter != nil }
+
+    func releaseCancellation() {
+        holdCancellation = false
+        cancellationWaiter?.resume()
+        cancellationWaiter = nil
+    }
 
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
         started += 1
@@ -418,5 +450,8 @@ private actor HangingFixtureEngine: EngineDriver {
         cancelledThreads.append(threadId)
         continuation?.finish()
         continuation = nil
+        if holdCancellation {
+            await withCheckedContinuation { cancellationWaiter = $0 }
+        }
     }
 }

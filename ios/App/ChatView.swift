@@ -1262,7 +1262,9 @@ struct ChatView: View {
 
     private var canSend: Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (!text.isEmpty || !pendingAttachments.isEmpty) && !sending && !(dictation.recordedWAV != nil && current.busy)
+        let nativeTurnIsBusy = session.nativeChatTextOnly == true && current.busy && displayedThreadId == current.threadId
+        return (!text.isEmpty || !pendingAttachments.isEmpty) && !sending
+            && !nativeTurnIsBusy && !(dictation.recordedWAV != nil && current.busy)
     }
 
     private var hasPendingApproval: Bool {
@@ -1306,6 +1308,7 @@ struct ChatView: View {
         // The server intentionally refuses recorded sends while a bot is
         // steering; keep the capture locally rather than upload an orphan.
         guard recording == nil || !current.busy else { return nil }
+        if recording != nil, !session.allowsRecordedMessage() { return nil }
         // A recording is linked to the conversation it was captured in, and
         // the route into another conversation carries text only.
         if recording != nil, viewedThreadId != nil, viewedThreadId != current.threadId {
@@ -1335,7 +1338,8 @@ struct ChatView: View {
         var delivery = busyDelivery
         // Until the config loads the client cannot know the workspace default, so it
         // sends no override and the server's own setting decides.
-        if delivery == nil, current.busy, case .bot = current, session.config != nil, busySendDefaultMode() == "queue" {
+        if delivery == nil, session.nativeChatTextOnly == false, current.busy,
+           case .bot = current, session.config != nil, busySendDefaultMode() == "queue" {
             delivery = "queue"
         }
         let task = Task {
@@ -1714,8 +1718,10 @@ struct ChatView: View {
                         )
                         .frame(minHeight: 44)
                         .onChange(of: draft) { _, value in
+                            let showsCommands = ComposerInputChrome.showsSlashCommandBar(draft: value)
+                            guard showCommandHUD != showsCommands else { return }
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
-                                showCommandHUD = ComposerInputChrome.showsSlashCommandBar(draft: value)
+                                showCommandHUD = showsCommands
                             }
                         }
                     }
@@ -1823,7 +1829,7 @@ struct ChatView: View {
         } else {
             name = "the conversation on screen"
         }
-        return current.busy == true
+        return session.nativeChatTextOnly == false && current.busy == true
             ? "Queues your message in \u{201C}\(name)\u{201D} while \(current.name) works"
             : "Sends your message in \u{201C}\(name)\u{201D}"
     }
@@ -1853,7 +1859,7 @@ struct ChatView: View {
         .contentShape(Rectangle())
         .animation(.easeOut(duration: 0.15), value: canSend)
         .contextMenu {
-            if canSend {
+            if canSend, session.nativeChatTextOnly == false {
                 Button {
                     steerSend()
                 } label: {

@@ -39,6 +39,8 @@ public actor NativeCompanionChat {
         _ botId: String, _ threadId: String, _ text: String, _ roomId: String?, _ userMessageId: String
     ) async throws -> AsyncStream<Frame>
 
+    typealias Stop = @Sendable (_ threadId: String, _ userMessageId: String) async -> Void
+
     private struct BotAvailability: Decodable {
         var off: Bool?
     }
@@ -52,18 +54,23 @@ public actor NativeCompanionChat {
     private struct Turn {
         var id: UUID
         var destination: Destination
+        var messageId: String
         var reader: Task<Void, Never>?
+        var stopTask: Task<Void, Never>?
         var stopRequested = false
     }
 
     private let database: DatabaseService
     private let send: Send
+    private let stop: Stop?
     private var admissions: [String: Admission] = [:]
     private var turns: [String: Turn] = [:]
     private var observers: [UUID: AsyncStream<Event>.Continuation] = [:]
 
     init(database: DatabaseService, chat: NativeDesktopChat) {
-        self.init(database: database) { botId, threadId, text, roomId, messageId in
+        self.init(database: database, stop: { threadId, messageId in
+            await chat.cancelCompanionTurn(threadId: threadId, userMessageId: messageId)
+        }) { botId, threadId, text, roomId, messageId in
             try await chat.prepareCompanionTurn(botId: botId)
             return try await chat.send(
                 botId: botId, threadId: threadId, text: text, roomId: roomId, userMessageId: messageId
@@ -71,9 +78,10 @@ public actor NativeCompanionChat {
         }
     }
 
-    init(database: DatabaseService, send: @escaping Send) {
+    init(database: DatabaseService, stop: Stop? = nil, send: @escaping Send) {
         self.database = database
         self.send = send
+        self.stop = stop
     }
 
     public func submit(
@@ -106,13 +114,34 @@ public actor NativeCompanionChat {
         return turn.id
     }
 
-    public func interrupt(_ destination: Destination, generation: UUID? = nil) -> Bool {
-        guard var turn = turns[destination.threadId], turn.destination == destination,
+    public func interrupt(_ destination: Destination, generation: UUID? = nil) async -> Bool {
+        let threadId = destination.threadId
+        guard var turn = turns[threadId], turn.destination == destination,
               generation == nil || turn.id == generation else { return false }
         turn.stopRequested = true
-        turns[destination.threadId] = turn
-        turn.reader?.cancel()
+        turns[threadId] = turn
+        if let reader = turn.reader {
+            beginStop(threadId: threadId)
+            await reader.value
+        } else {
+            // Stop may arrive while the prompt is still being committed.
+            // Admission installs the reader and starts the requested stop.
+            _ = try? await admissions[turn.messageId]?.task.value
+            if turns[threadId]?.id == turn.id {
+                await turns[threadId]?.reader?.value
+            }
+        }
         return true
+    }
+
+    private func beginStop(threadId: String) {
+        guard let turn = turns[threadId], let reader = turn.reader, turn.stopTask == nil else { return }
+        guard let stop else {
+            reader.cancel()
+            return
+        }
+        let messageId = turn.messageId
+        turns[threadId]?.stopTask = Task { await stop(threadId, messageId) }
     }
 
     public func activeDestinations() -> [Destination] {
@@ -146,7 +175,7 @@ public actor NativeCompanionChat {
               availability.off != true else { throw Failure.unavailable }
         guard turns[threadId] == nil else { throw Failure.busy }
         let generation = UUID()
-        turns[threadId] = Turn(id: generation, destination: destination)
+        turns[threadId] = Turn(id: generation, destination: destination, messageId: messageId)
 
         let knownMessageIDs: Set<String>
         let frames: AsyncStream<Frame>
@@ -172,7 +201,7 @@ public actor NativeCompanionChat {
             )
         }
         turns[threadId]?.reader = reader
-        if active.stopRequested { reader.cancel() }
+        if active.stopRequested { beginStop(threadId: threadId) }
         return receipt
     }
 
@@ -205,19 +234,23 @@ public actor NativeCompanionChat {
             seenMessages.insert(message.id)
             publish(.frame(.message(threadId: threadId, message: message)))
         }
-        var sawEnding = false
+        var ending: RuntimeEvent?
         for await frame in frames {
             guard turns[threadId]?.id == generation else { return }
             if case .message(_, let message) = frame, !seenMessages.insert(message.id).inserted { continue }
             if case .runtime(let event) = frame,
-               ["turn.completed", "turn.failed", "turn.aborted"].contains(event.type) { sawEnding = true }
-            publish(.frame(frame))
+               ["turn.completed", "turn.failed", "turn.aborted"].contains(event.type) {
+                ending = event
+            } else {
+                publish(.frame(frame))
+            }
         }
+        // The stream can close before the driver has finished stopping. Keep
+        // the turn reserved and busy until the exact cancellation has drained.
+        await turns[threadId]?.stopTask?.value
         guard turns[threadId]?.id == generation else { return }
-        if !sawEnding {
-            publish(.frame(.runtime(RuntimeEvent(type: "turn.aborted", threadId: threadId))))
-        }
         turns.removeValue(forKey: threadId)
+        publish(.frame(.runtime(ending ?? RuntimeEvent(type: "turn.aborted", threadId: threadId))))
         publish(.busy(destination, false))
     }
 

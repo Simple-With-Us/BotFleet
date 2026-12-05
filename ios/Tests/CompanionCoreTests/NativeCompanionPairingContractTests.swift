@@ -558,6 +558,7 @@ struct NativeCompanionPairingContractTests {
             #expect(working.bots.first?.busy == true)
             #expect(working.bots.first?.inflightThreadId == threadID)
             #expect(working.supportsDirectConversationSend)
+            #expect(working.nativeChatTextOnly)
 
             for suffix in ["messages", "interrupt"] {
                 let legacyWrite = await server.handleRequest(.init(
@@ -598,6 +599,14 @@ struct NativeCompanionPairingContractTests {
                 )
             }
             #expect(unsupportedSend?.statusCode == 400)
+            let recordingSend = await #expect(throws: APIError.self) {
+                try await client.send(
+                    text: "Dictated draft", toBot: "bot-a", threadId: "thread-a", idempotencyKey: "audio",
+                    recording: IncomingRecording(path: "synthetic-recording.wav", transcript: "Dictated draft")
+                )
+            }
+            #expect(recordingSend?.statusCode == 400)
+            #expect(await turn.starts.count == 1)
             let forgedClient = CompanionClient(connection: connection, token: "bf_tok_unpaired_fixture", session: session)
             let forged = await #expect(throws: APIError.self) {
                 try await forgedClient.interrupt(botId: "bot-a", threadId: "thread-a")

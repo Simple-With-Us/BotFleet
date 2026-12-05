@@ -19,8 +19,9 @@ final class ConversationSendRouteTests: XCTestCase {
     func testAnIdleNativeCompanionSendsDirectlyWithoutSwitchingTasks() throws {
         var state = CompanionState()
         let advertised = try JSONDecoder().decode(
-            Fleet.self, from: Data(#"{"supportsDirectConversationSend":true}"#.utf8)
+            Fleet.self, from: Data(#"{"supportsDirectConversationSend":true,"nativeChatTextOnly":true}"#.utf8)
         )
+        XCTAssertTrue(advertised.nativeChatTextOnly)
         state.hydrate(advertised)
         XCTAssertEqual(
             ConversationSendRoute.route(
@@ -30,7 +31,9 @@ final class ConversationSendRouteTests: XCTestCase {
             .perContext
         )
 
-        state.hydrate(Fleet(bots: [], groups: []))
+        let retained = try JSONDecoder().decode(Fleet.self, from: Data(#"{"bots":[],"groups":[]}"#.utf8))
+        XCTAssertFalse(retained.nativeChatTextOnly)
+        state.hydrate(retained)
         XCTAssertEqual(
             ConversationSendRoute.route(
                 hasHarness: true, busy: false,

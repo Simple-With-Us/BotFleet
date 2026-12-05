@@ -294,6 +294,10 @@ public struct NativeDesktopChat: Sendable {
         )
     }
 
+    func cancelCompanionTurn(threadId: String, userMessageId: String) async {
+        await runtime.runtime.engineCoordinator.cancelTurn(threadId: threadId, userMessageId: userMessageId)
+    }
+
     /// The thread's newest stored messages as frames, for showing the
     /// person's own message as soon as the turn has stored it.
     public func settledFrames(threadId: String) async -> [Frame] {

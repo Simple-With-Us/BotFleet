@@ -1462,6 +1462,7 @@ public actor NativeCompanionServer {
                     let bots: [Bot]
                     let groups: [Room]
                     let supportsDirectConversationSend: Bool?
+                    let nativeChatTextOnly: Bool?
                 }
                 var fleet = try await NativeDesktopFleetSource(database: database)
                     .snapshot(messageLimit: min(limit, 200)).fleet
@@ -1470,7 +1471,8 @@ public actor NativeCompanionServer {
                 }
                 return .json(200, FleetEnvelope(
                     bots: fleet.bots, groups: fleet.groups,
-                    supportsDirectConversationSend: nativeChat == nil ? nil : true
+                    supportsDirectConversationSend: nativeChat == nil ? nil : true,
+                    nativeChatTextOnly: nativeChat == nil ? nil : true
                 ))
             } catch {
                 return .error(500, "failed_to_load_fleet")

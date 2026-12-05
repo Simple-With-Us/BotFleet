@@ -137,7 +137,20 @@ final class Session: ObservableObject {
     private var previewVoiceOptions: [Voice]?
     @Published private(set) var speakingMessageId: String?
 
-    private var client: CompanionClient?
+    @Published private(set) var nativeChatTextOnly: Bool?
+    @Published private var dialedHostName: String?
+    private var client: CompanionClient? {
+        didSet {
+            if oldValue?.connection.id != client?.connection.id
+                || oldValue?.connection.baseURL != client?.connection.baseURL {
+                nativeChatTextOnly = nil
+            }
+            let name = client?.connection.name
+            if dialedHostName != name {
+                dialedHostName = name
+            }
+        }
+    }
     /// The device token, kept in memory so the client can be rebuilt when the
     /// dial moves to another stored host. The keychain remains the only place
     /// it is persisted.
@@ -1110,21 +1123,20 @@ final class Session: ObservableObject {
 
                     if case let .hello(cursor, resumed) = frame.frame {
                         log.info("stream live, resumed=\(resumed, privacy: .public)")
-                        // false means the server could not replay the gap —
-                        // the one case that costs a full hydrate. Commit the
-                        // hello cursor only after that hydrate succeeds: if
-                        // the request dies halfway through replay/hydration,
-                        // reconnecting must still ask for the missing gap.
-                        if !resumed {
-                            // A stream that cannot resume is usually a restarted
-                            // harness, whose describedAt clock owes nothing to
-                            // the last process's.  Keep the roster, drop the
-                            // mark, so the next fetch is not judged against it.
-                            instanceRoster.forgetOrder()
+                        // Hydrate when replay cannot bridge the gap or the
+                        // dialed endpoint has yet to advertise its capabilities.
+                        // A replay gap keeps its previous cursor until hydration
+                        // succeeds, so a failed request can ask for that gap again.
+                        if !resumed || nativeChatTextOnly == nil {
+                            if !resumed {
+                                // A restarted harness has a new describedAt clock.
+                                // Keep the roster but drop its previous ordering mark.
+                                instanceRoster.forgetOrder()
+                            }
                             coldHydration: while true {
                                 switch try await hydrateSnapshot(using: client) {
                                 case .applied:
-                                    state.resetCursor(cursor)
+                                    if !resumed { state.resetCursor(cursor) }
                                     break coldHydration
                                 case .newerState:
                                     // A local action changed state while the
@@ -1245,8 +1257,10 @@ final class Session: ObservableObject {
         let previousPending = state.pendingQueued
         let fleet = try await requestClient.fleet(messages: 1)
         try Task.checkCancellation()
-        guard pairingGeneration == generation else { return .pairingChanged }
+        guard pairingGeneration == generation, client?.connection.id == requestClient.connection.id,
+              client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
+        nativeChatTextOnly = fleet.nativeChatTextOnly
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
         NotificationCoordinator.shared.setBadge(state.unreadCount)
         return .applied(changed:
@@ -1259,6 +1273,11 @@ final class Session: ObservableObject {
     }
 
     // MARK: - Which address to dial
+
+    /// The host selected for this session, with the saved pairing name during restore.
+    var selectedHostName: String? {
+        dialedHostName ?? connection?.name
+    }
 
     /// The client for one route of the walk: the pairing that owns the route
     /// and the token that belongs to that pairing and to nothing else. Nil
@@ -1620,6 +1639,18 @@ final class Session: ObservableObject {
         let clientNonce: String
     }
 
+    func allowsRecordedMessage() -> Bool {
+        switch nativeChatTextOnly {
+        case .some(true):
+            actionError = "This Mac accepts text messages only.\u{00A0} Your recording is still here."
+        case nil:
+            actionError = "Wait for the connection before sending your recording."
+        case .some(false):
+            return true
+        }
+        return false
+    }
+
     @discardableResult
     /// Sends a message.
     ///
@@ -1637,6 +1668,11 @@ final class Session: ObservableObject {
         busyDelivery: String? = nil
     ) async -> MessageSendOutcome {
         guard let client else { return MessageSendOutcome(ok: false, clientNonce: "") }
+        if recording != nil, !allowsRecordedMessage() { return MessageSendOutcome(ok: false, clientNonce: "") }
+        if busyDelivery != nil, nativeChatTextOnly != false {
+            actionError = nativeChatTextOnly == true ? "This Mac cannot queue messages yet." : "Wait for the connection before queueing a message."
+            return MessageSendOutcome(ok: false, clientNonce: "")
+        }
         var clientNonce = ""
         do {
             var prompt = text

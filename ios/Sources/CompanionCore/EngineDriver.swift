@@ -460,6 +460,7 @@ public actor TurnDispatcherActor {
         let generation: UUID
         let threadId: String
         let botId: String
+        let userMessageId: String?
         var currentEngine: any EngineDriver
         var currentModelId: String?
         let task: Task<Void, Never>
@@ -470,6 +471,7 @@ public actor TurnDispatcherActor {
     private struct Cancellation {
         let threadId: String
         let botId: String
+        let userMessageId: String?
         let task: Task<Void, Never>
     }
     private var cancellations: [UUID: Cancellation] = [:]
@@ -522,6 +524,15 @@ public actor TurnDispatcherActor {
         await cancelTurn(threadId: threadId, generation: generation)
     }
 
+    func cancelTurn(threadId: String, userMessageId: String) async {
+        if let active = activeTurns[threadId], active.userMessageId == userMessageId {
+            await cancelTurn(threadId: threadId, generation: active.generation)
+        } else if let generation = cancellationByThread[threadId],
+                  cancellations[generation]?.userMessageId == userMessageId {
+            await cancelTurn(threadId: threadId, generation: generation)
+        }
+    }
+
     private func cancelTurn(threadId: String, generation: UUID) async {
         guard let task = beginCancellation(threadId: threadId, generation: generation) else { return }
         await task.value
@@ -536,7 +547,7 @@ public actor TurnDispatcherActor {
         guard let active = activeTurns[threadId], active.generation == generation else { return nil }
         let driver = active.currentEngine
         let task = Task { await driver.cancelTurn(threadId: threadId) }
-        cancellations[generation] = Cancellation(threadId: threadId, botId: active.botId, task: task)
+        cancellations[generation] = Cancellation(threadId: threadId, botId: active.botId, userMessageId: active.userMessageId, task: task)
         cancellationByThread[threadId] = generation
         activeTurns.removeValue(forKey: threadId)
         active.task.cancel()
@@ -621,6 +632,7 @@ public actor TurnDispatcherActor {
             generation: generation,
             threadId: input.threadId,
             botId: input.botId,
+            userMessageId: userMessageId,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
             task: task
@@ -1103,6 +1115,10 @@ public actor EngineCoordinatorActor {
 
     public func cancelTurn(threadId: String) async {
         await dispatcher.cancelTurn(threadId: threadId)
+    }
+
+    func cancelTurn(threadId: String, userMessageId: String) async {
+        await dispatcher.cancelTurn(threadId: threadId, userMessageId: userMessageId)
     }
 
     public func shutdownAndDrain() async throws {
