@@ -1,4 +1,5 @@
 import XCTest
+import UserNotifications
 @testable import CompanionCore
 
 /// The Phase 3 review threads that landed on PR #1360.
@@ -67,6 +68,200 @@ final class MacPhase3ReviewThreadFixesTests: XCTestCase {
         XCTAssertEqual(payload.interruptionLevel, .active)
         XCTAssertEqual(payload.actionTitles, ["Open"])
         XCTAssertEqual(payload.threadId, "t1")
+    }
+
+    func testMacNotificationCategoriesOfferOnlyForegroundOpen() throws {
+        let categories = MacNotificationCenter.categories()
+        XCTAssertEqual(Set(categories.map(\.identifier)), [
+            NotificationCategoryIdentifier.approval, NotificationCategoryIdentifier.question,
+            NotificationCategoryIdentifier.update
+        ])
+        for category in categories {
+            XCTAssertEqual(category.actions.map(\.identifier), [NotificationActionIdentifier.open])
+            let action = try XCTUnwrap(category.actions.first)
+            XCTAssertEqual(action.title, "Open")
+            XCTAssertEqual(action.options, [.foreground])
+            XCTAssertFalse(action is UNTextInputNotificationAction)
+        }
+    }
+
+    func testNotificationClickRequiresTheSameSourceAndExactBotThread() throws {
+        let id = UUID()
+        let pinned = "server:\(UUID().uuidString)"
+        let source = MacNotificationSource.server(recordID: id, pinnedHostID: pinned)
+        let payload = notice(threadID: "detached")
+        let info = MacNotificationCenter.userInfo(for: payload, source: source)
+        XCTAssertEqual(Set(info.keys), ["botId", "threadId", "macNotificationSource"])
+        let target = try openTarget(info)
+        XCTAssertEqual(target.source, source)
+        let bot = try notificationBot()
+        XCTAssertEqual(target.conversation(source: source, bots: [bot], rooms: []), .bot(id: "b1", threadID: "detached"))
+        XCTAssertNil(target.conversation(source: .nativeMac, bots: [bot], rooms: []))
+        XCTAssertNil(target.conversation(source: .server(recordID: UUID(), pinnedHostID: pinned), bots: [bot], rooms: []))
+        XCTAssertNil(target.conversation(
+            source: .server(recordID: id, pinnedHostID: "server:\(UUID().uuidString)"), bots: [bot], rooms: []
+        ))
+        XCTAssertNil(target.conversation(source: source, bots: [], rooms: []))
+        var foreign = bot
+        foreign.id = "foreign"
+        XCTAssertNil(target.conversation(source: source, bots: [foreign], rooms: []))
+        XCTAssertNil(target.conversation(source: source, bots: [bot, foreign], rooms: []))
+        var duplicateID = bot
+        duplicateID.tasks = []
+        XCTAssertNil(target.conversation(source: source, bots: [duplicateID, bot], rooms: []))
+        var alternateSpelling = bot
+        alternateSpelling.threadId = "e\u{0301}"
+        let alias = try openTarget(MacNotificationCenter.userInfo(for: notice(threadID: "é"), source: source))
+        XCTAssertNil(alias.conversation(source: source, bots: [alternateSpelling], rooms: []))
+    }
+
+    func testOpenRoutesARoomByThreadAndResponderMembership() throws {
+        let source = MacNotificationSource.localHarness
+        let info = MacNotificationCenter.userInfo(for: notice(threadID: "room-thread"), source: source)
+        let target = try openTarget(info, action: NotificationActionIdentifier.open)
+        let room = try notificationRoom()
+        var bot = try notificationBot()
+        XCTAssertEqual(target.conversation(source: source, bots: [bot], rooms: [room]), .room(id: "room-a"))
+        // An advertised thread cannot be both a bot's and a room's conversation.
+        bot.threadId = room.threadId
+        XCTAssertNil(target.conversation(source: source, bots: [bot], rooms: [room]))
+        var foreign = room
+        foreign.memberIds = ["foreign"]
+        XCTAssertNil(target.conversation(source: source, bots: [], rooms: [foreign]))
+        XCTAssertNil(target.conversation(source: source, bots: [], rooms: [room, room]))
+        XCTAssertNil(target.conversation(source: .nativeMac, bots: [], rooms: [room]))
+    }
+
+    func testLegacyAndMalformedClicksOnlyActivateAndOtherActionsAreIgnored() {
+        let info = MacNotificationCenter.userInfo(for: notice(threadID: "detached"), source: .nativeMac)
+        let defaultClick = UNNotificationDefaultActionIdentifier
+        XCTAssertEqual(MacNotificationResponse(actionIdentifier: defaultClick, userInfo: [:]), .activate)
+        var malformed = info
+        malformed["threadId"] = "detached\0other"
+        XCTAssertEqual(MacNotificationResponse(actionIdentifier: defaultClick, userInfo: malformed), .activate)
+        malformed = info
+        malformed["macNotificationSource"] = "server:missing"
+        XCTAssertEqual(MacNotificationResponse(actionIdentifier: defaultClick, userInfo: malformed), .activate)
+        for action in [NotificationActionIdentifier.approve, NotificationActionIdentifier.deny, NotificationActionIdentifier.reply,
+                       UNNotificationDismissActionIdentifier, "unknown"] {
+            XCTAssertNil(MacNotificationResponse(actionIdentifier: action, userInfo: info))
+        }
+    }
+
+    func testStartupClickIsConsumedOnceOnlyOnTheMatchingBaseline() throws {
+        let source = MacNotificationSource.nativeMac
+        let generation = UUID()
+        let target = try notificationTarget(threadID: "detached", source: source)
+        var matching = MacNotificationPendingOpen()
+        matching.receive(target)
+        matching.begin(source: source, generation: generation)
+        XCTAssertEqual(matching.finish(source: source, generation: generation), target)
+        matching.receive(target)
+        XCTAssertNil(matching.finish(source: source, generation: generation))
+
+        var other = MacNotificationPendingOpen()
+        other.receive(target)
+        other.begin(source: .localHarness, generation: generation)
+        XCTAssertNil(other.finish(source: .localHarness, generation: generation))
+        var disconnected = MacNotificationPendingOpen()
+        disconnected.begin(source: source, generation: generation)
+        disconnected.receive(target)
+        disconnected.cancel()
+        XCTAssertNil(disconnected.finish(source: source, generation: generation))
+        var missing = MacNotificationPendingOpen()
+        missing.receive(target)
+        missing.begin(source: nil, generation: generation)
+        XCTAssertNil(missing.finish(source: source, generation: generation))
+    }
+
+    func testReconnectRetainsLatestClickAcrossRetriesButOnlyWithinTheTimeLimit() throws {
+        let source = MacNotificationSource.localHarness
+        let generation = UUID()
+        let first = try notificationTarget(threadID: "first", source: source)
+        let latest = try notificationTarget(threadID: "latest", source: source)
+        let now = ContinuousClock.now
+        var pending = MacNotificationPendingOpen()
+        pending.begin(source: source, generation: generation, now: now)
+        XCTAssertNil(pending.finish(source: source, generation: generation, now: now))
+
+        pending.begin(source: source, generation: generation, now: now)
+        pending.receive(first, now: now)
+        pending.receive(latest, now: now.advanced(by: .seconds(1)))
+        pending.begin(source: source, generation: generation, now: now.advanced(by: .seconds(45)))
+        XCTAssertEqual(pending.finish(source: source, generation: generation, now: now.advanced(by: .seconds(59))), latest)
+        XCTAssertNil(pending.finish(source: source, generation: generation, now: now.advanced(by: .seconds(59))))
+
+        pending.begin(source: source, generation: generation, now: now)
+        pending.receive(first, now: now)
+        pending.begin(source: source, generation: generation, now: now.advanced(by: .seconds(59)))
+        XCTAssertNil(pending.finish(source: source, generation: generation, now: now.advanced(by: .seconds(60))))
+    }
+
+    func testReconnectDiscardsCrossHostAndActivateOnlyClicksAndFencesAbandonedGenerations() throws {
+        let id = UUID()
+        let source = MacNotificationSource.server(recordID: id, pinnedHostID: "server:\(UUID().uuidString)")
+        let replacedHost = MacNotificationSource.server(recordID: id, pinnedHostID: "server:\(UUID().uuidString)")
+        let target = try notificationTarget(threadID: "detached", source: source)
+        let foreign = try notificationTarget(threadID: "detached", source: replacedHost)
+        let old = UUID()
+        let current = UUID()
+        var pending = MacNotificationPendingOpen()
+        pending.begin(source: source, generation: old)
+        pending.receive(target)
+        pending.begin(source: source, generation: current)
+        XCTAssertNil(pending.finish(source: source, generation: current))
+
+        pending.begin(source: source, generation: current)
+        pending.receive(target)
+        XCTAssertNil(pending.finish(source: source, generation: old))
+        XCTAssertEqual(pending.finish(source: source, generation: current), target)
+
+        pending.begin(source: source, generation: current)
+        pending.receive(target)
+        pending.receive(foreign)
+        XCTAssertNil(pending.finish(source: source, generation: current))
+
+        pending.begin(source: source, generation: current)
+        pending.receive(target)
+        pending.receive(nil)
+        XCTAssertNil(pending.finish(source: source, generation: current))
+
+        pending.begin(source: source, generation: current)
+        pending.receive(target)
+        XCTAssertNil(pending.finish(source: replacedHost, generation: current))
+    }
+
+    private func notificationTarget(threadID: String, source: MacNotificationSource) throws -> MacNotificationOpenTarget {
+        try openTarget(MacNotificationCenter.userInfo(for: notice(threadID: threadID), source: source))
+    }
+
+    private func notice(threadID: String) -> MacDeliverableNotification {
+        MacDeliverableNotification(
+            identifier: "fixture", title: "Fixture", body: "Fixture", categoryIdentifier: "fixture", actionTitles: [],
+            supportsInlineTextReply: false, threadId: threadID, botId: "b1", requestId: "unrouted-request"
+        )
+    }
+
+    private func openTarget(_ info: [String: String], action: String = UNNotificationDefaultActionIdentifier) throws -> MacNotificationOpenTarget {
+        guard case .open(let target) = MacNotificationResponse(actionIdentifier: action, userInfo: info) else {
+            throw NSError(domain: "Fixture did not decode as an open response", code: 1)
+        }
+        return target
+    }
+
+    private func notificationBot() throws -> Bot {
+        try JSONDecoder().decode(Bot.self, from: Data(#"""
+        {"id":"b1","threadId":"main","name":"Fixture","title":"Assistant","description":"","notifications":true,
+         "color":"#3366ff","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1,
+         "tasks":[{"threadId":"detached","title":"Detached","createdAt":2}]}
+        """#.utf8))
+    }
+
+    private func notificationRoom() throws -> Room {
+        try JSONDecoder().decode(Room.self, from: Data(#"""
+        {"id":"room-a","threadId":"room-thread","name":"Room","memberIds":["b1"],
+         "defaultResponder":{"kind":"mentions"},"bulletin":"","unread":false,"createdAt":1}
+        """#.utf8))
     }
 
     // MARK: - Composer dictation
