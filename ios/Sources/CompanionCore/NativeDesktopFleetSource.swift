@@ -48,7 +48,7 @@ public struct NativeDesktopFleetSource: Sendable {
     /// thread's newest stored messages and its owned conversation summaries.
     /// Invalid records and records whose conversations cannot be read are
     /// named in `skipped`.
-    public func snapshot() async throws -> NativeDesktopFleetSnapshot {
+    public func snapshot(messageLimit: Int = Self.pageSize) async throws -> NativeDesktopFleetSnapshot {
         let records = try await database.loadBots()
         let decoder = JSONDecoder()
         var bots: [Bot] = []
@@ -74,7 +74,7 @@ public struct NativeDesktopFleetSource: Sendable {
                     ))
                     continue
                 }
-                let page = try await recentTranscript(threadId: bot.threadId)
+                let page = try await recentTranscript(threadId: bot.threadId, limit: messageLimit)
                 bot.messages = page.messages
                 bot.hasMore = page.hasMore
 
@@ -106,7 +106,7 @@ public struct NativeDesktopFleetSource: Sendable {
         for record in try await database.loadRooms() {
             guard let data = record.rawJSON.data(using: .utf8),
                   var room = try? decoder.decode(Room.self, from: data) else { continue }
-            let page = try? await recentTranscript(threadId: record.threadId)
+            let page = try? await recentTranscript(threadId: record.threadId, limit: messageLimit)
             room.messages = page?.messages
             room.hasMore = page?.hasMore
             rooms.append(room)
@@ -134,8 +134,8 @@ public struct NativeDesktopFleetSource: Sendable {
         return page.messages.map { Frame.message(threadId: threadId, message: $0) }
     }
 
-    func recentTranscript(threadId: String) async throws -> (messages: [Message], hasMore: Bool) {
-        let page = try await database.loadRecentMessages(forThread: threadId, limit: Self.pageSize)
+    func recentTranscript(threadId: String, limit: Int = Self.pageSize) async throws -> (messages: [Message], hasMore: Bool) {
+        let page = try await database.loadRecentMessages(forThread: threadId, limit: limit)
         return (page.messages.compactMap(Self.message(from:)), page.hasMore)
     }
 

@@ -20,6 +20,7 @@ public struct HydrationToken: Equatable, Sendable {
 public struct CompanionState: Sendable {
     public var bots: [Bot] = []
     public var rooms: [Room] = []
+    public private(set) var supportsDirectConversationSend = false
     /// Transcripts by thread, which is the key both bots and rooms share.
     public var messages: [String: [Message]] = [:]
     /// Whether there is more transcript above what we hold, per thread.
@@ -373,6 +374,7 @@ public struct CompanionState: Sendable {
         hydrationRevision &+= 1
         bots = fleet.bots
         rooms = fleet.groups
+        supportsDirectConversationSend = fleet.supportsDirectConversationSend
         let liveThreadIds = Set(fleet.bots.map(\.threadId) + fleet.groups.map(\.threadId))
         // A pin that outlived its task reads as no pin everywhere else
         // (`viewingThreadId(forBotId:)` refuses threads the owner bot no

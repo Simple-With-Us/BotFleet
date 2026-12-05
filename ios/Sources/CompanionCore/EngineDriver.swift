@@ -554,6 +554,39 @@ public actor TurnDispatcherActor {
         input: TurnInput,
         fallbackChain: [any EngineDriver]
     ) throws -> AsyncStream<TurnEvent> {
+        try dispatchTurn(input: input, fallbackChain: fallbackChain, userMessageId: nil, admission: nil, turnTools: nil)
+    }
+
+    func dispatchTurn(
+        input: TurnInput,
+        fallbackChain: [any EngineDriver],
+        userMessageId: String? = nil,
+        turnTools: NativeTurnToolsActor? = nil
+    ) async throws -> AsyncStream<TurnEvent> {
+        guard userMessageId != nil else {
+            return try dispatchTurn(input: input, fallbackChain: fallbackChain, userMessageId: nil, admission: nil, turnTools: nil)
+        }
+        try Task.checkCancellation()
+        // The dispatcher reserves the thread before the persistence task can run.
+        return try await withCheckedThrowingContinuation { admission in
+            do {
+                _ = try dispatchTurn(
+                    input: input, fallbackChain: fallbackChain, userMessageId: userMessageId,
+                    admission: admission, turnTools: turnTools
+                )
+            } catch {
+                admission.resume(throwing: error)
+            }
+        }
+    }
+
+    private func dispatchTurn(
+        input: TurnInput,
+        fallbackChain: [any EngineDriver],
+        userMessageId: String?,
+        admission: CheckedContinuation<AsyncStream<TurnEvent>, Error>?,
+        turnTools: NativeTurnToolsActor?
+    ) throws -> AsyncStream<TurnEvent> {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         guard !fallbackChain.isEmpty else {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
@@ -569,6 +602,7 @@ public actor TurnDispatcherActor {
         let generation = UUID()
         let task = Task { [weak self] in
             guard let self else {
+                admission?.resume(throwing: EngineDriverError.cancelled(threadId: input.threadId))
                 continuation.finish()
                 return
             }
@@ -576,7 +610,10 @@ public actor TurnDispatcherActor {
                 input: input,
                 fallbackChain: fallbackChain,
                 generation: generation,
-                continuation: continuation
+                continuation: continuation,
+                userMessageId: userMessageId,
+                pendingAdmission: admission.map { ($0, stream) },
+                turnTools: turnTools
             )
         }
 
@@ -674,29 +711,61 @@ public actor TurnDispatcherActor {
     }
 
     private func runTurnPipeline(
-        input: TurnInput,
+        input originalInput: TurnInput,
         fallbackChain: [any EngineDriver],
         generation: UUID,
-        continuation: AsyncStream<TurnEvent>.Continuation
+        continuation: AsyncStream<TurnEvent>.Continuation,
+        userMessageId: String?,
+        pendingAdmission: (CheckedContinuation<AsyncStream<TurnEvent>, Error>, AsyncStream<TurnEvent>)?,
+        turnTools: NativeTurnToolsActor?
     ) async {
         defer {
-            finishTurn(threadId: input.threadId, generation: generation)
+            finishTurn(threadId: originalInput.threadId, generation: generation)
             continuation.finish()
         }
 
-        if let database {
+        if let userMessageId, let (admission, stream) = pendingAdmission {
+            do {
+                try Task.checkCancellation()
+                guard let database else {
+                    throw EngineDriverError.protocolError(
+                        code: "persistence_failed", message: "Native turn input could not be persisted"
+                    )
+                }
+                let inserted = try await database.insertMessageIfAbsent(
+                    MessageRecord(
+                        id: userMessageId,
+                        threadId: originalInput.threadId,
+                        role: "user",
+                        kind: "text",
+                        content: originalInput.prompt,
+                        createdAt: Date().timeIntervalSince1970,
+                        model: originalInput.modelId
+                    )
+                )
+                guard inserted else {
+                    throw EngineDriverError.protocolError(
+                        code: "duplicate_user_message_id", message: "The message ID is already in use"
+                    )
+                }
+                admission.resume(returning: stream)
+            } catch {
+                admission.resume(throwing: error)
+                return
+            }
+        } else if let database {
             do {
                 let now = Date().timeIntervalSince1970
                 // Preserve the existing title and bot ownership when persisting a
                 // native turn.  A room's thread belongs to the room and to
                 // no bot, so a turn in it must not hand the thread to the
                 // bot that answered.
-                let existing = try await database.loadThread(id: input.threadId)
+                let existing = try await database.loadThread(id: originalInput.threadId)
                 try await database.upsertThread(
                     ThreadRecord(
-                        id: input.threadId,
-                        title: existing?.title ?? input.threadId,
-                        botId: existing.map { $0.botId } ?? input.botId,
+                        id: originalInput.threadId,
+                        title: existing?.title ?? originalInput.threadId,
+                        botId: existing.map { $0.botId } ?? originalInput.botId,
                         createdAt: existing?.createdAt ?? now,
                         updatedAt: now
                     )
@@ -704,19 +773,19 @@ public actor TurnDispatcherActor {
                 try await database.insertMessage(
                     MessageRecord(
                         id: "user-\(UUID().uuidString)",
-                        threadId: input.threadId,
+                        threadId: originalInput.threadId,
                         role: "user",
                         kind: "text",
-                        content: input.prompt,
+                        content: originalInput.prompt,
                         createdAt: now,
-                        model: input.modelId
+                        model: originalInput.modelId
                     )
                 )
             } catch {
                 if requiresDurablePersistence {
                     persistenceFailed = true
                     await endUnanswered(
-                        threadId: input.threadId,
+                        threadId: originalInput.threadId,
                         code: "persistence_failed",
                         message: "Native turn input could not be persisted",
                         continuation: continuation
@@ -724,6 +793,22 @@ public actor TurnDispatcherActor {
                     return
                 }
             }
+        }
+
+        let input: TurnInput
+        if let turnTools {
+            guard !Task.isCancelled, dispatchIsCurrent(threadId: originalInput.threadId, generation: generation) else { return }
+            do {
+                input = try originalInput.withToolPreparation(await turnTools.prepare(botId: originalInput.botId))
+            } catch {
+                await endUnanswered(
+                    threadId: originalInput.threadId, code: "tool_preparation_failed",
+                    message: "Native turn tools could not be prepared", continuation: continuation
+                )
+                return
+            }
+        } else {
+            input = originalInput
         }
 
         var accumulatedText = ""
@@ -859,7 +944,7 @@ public actor TurnDispatcherActor {
                                     threadId: input.threadId,
                                     role: "assistant",
                                     kind: "text",
-                                    content: accumulatedText,
+                                    content: Redact.redactSecretsInText(accumulatedText),
                                     createdAt: Date().timeIntervalSince1970,
                                     model: input.modelId
                                 )
@@ -985,9 +1070,15 @@ public actor EngineCoordinatorActor {
     }
 
     public func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        try await sendTurn(input: input, userMessageId: nil)
+    }
+
+    func sendTurn(input: TurnInput, userMessageId: String? = nil) async throws -> AsyncStream<TurnEvent> {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let preparedInput: TurnInput
-        if let turnTools {
+        if userMessageId != nil, turnTools != nil {
+            preparedInput = input
+        } else if let turnTools {
             preparedInput = try input.withToolPreparation(await turnTools.prepare(botId: input.botId))
         } else {
             preparedInput = try input.withToolPreparation(input.toolPreparation)
@@ -998,7 +1089,9 @@ public actor EngineCoordinatorActor {
         guard !chain.isEmpty else {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
         }
-        return try await dispatcher.dispatchTurn(input: preparedInput, fallbackChain: chain)
+        return try await dispatcher.dispatchTurn(
+            input: preparedInput, fallbackChain: chain, userMessageId: userMessageId, turnTools: turnTools
+        )
     }
 
     public func isTurnActive(threadId: String) async -> Bool { await dispatcher.isTurnActive(threadId: threadId) }

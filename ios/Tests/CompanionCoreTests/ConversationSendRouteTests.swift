@@ -16,6 +16,30 @@ final class ConversationSendRouteTests: XCTestCase {
         XCTAssertEqual(ConversationSendRoute.route(hasHarness: false, busy: false), .readOnly)
     }
 
+    func testAnIdleNativeCompanionSendsDirectlyWithoutSwitchingTasks() throws {
+        var state = CompanionState()
+        let advertised = try JSONDecoder().decode(
+            Fleet.self, from: Data(#"{"supportsDirectConversationSend":true}"#.utf8)
+        )
+        state.hydrate(advertised)
+        XCTAssertEqual(
+            ConversationSendRoute.route(
+                hasHarness: true, busy: false,
+                supportsDirectConversationSend: state.supportsDirectConversationSend
+            ),
+            .perContext
+        )
+
+        state.hydrate(Fleet(bots: [], groups: []))
+        XCTAssertEqual(
+            ConversationSendRoute.route(
+                hasHarness: true, busy: false,
+                supportsDirectConversationSend: state.supportsDirectConversationSend
+            ),
+            .switchThenSend
+        )
+    }
+
     func testTheMacWindowUsesTheSameRule() {
         XCTAssertEqual(MacThreadList.sendRoute(hasHarness: true, busy: true), .perContext)
         XCTAssertEqual(MacThreadList.sendRoute(hasHarness: true, busy: false), .switchThenSend)

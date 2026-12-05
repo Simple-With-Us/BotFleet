@@ -792,10 +792,25 @@ public actor DatabaseService {
     // MARK: - Message Operations
 
     public func insertMessage(_ message: MessageRecord) throws {
+        _ = try writeMessage(message, insertOnly: false)
+    }
+
+    /// Claims the message ID without overwriting any existing row.
+    func insertMessageIfAbsent(_ message: MessageRecord) throws -> Bool {
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let inserted = try writeMessage(message, insertOnly: true)
+            try execute(sql: "COMMIT;")
+            return inserted
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func writeMessage(_ message: MessageRecord, insertOnly: Bool) throws -> Bool {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let sql = """
-        INSERT INTO messages (id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        let conflictClause = insertOnly ? "ON CONFLICT(id) DO NOTHING;" : """
         ON CONFLICT(id) DO UPDATE SET
             thread_id = excluded.thread_id,
             role = excluded.role,
@@ -806,6 +821,11 @@ public actor DatabaseService {
             active_leaf_id = excluded.active_leaf_id,
             metadata_json = excluded.metadata_json
         WHERE messages.thread_id = excluded.thread_id;
+        """
+        let sql = """
+        INSERT INTO messages (id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        \(conflictClause)
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -846,6 +866,7 @@ public actor DatabaseService {
         // owned by another thread.  That is refused rather than allowed to
         // move the message out of the thread that has it.
         if sqlite3_changes(db) == 0 {
+            if insertOnly { return false }
             try throwIfOwnedByAnotherThread(message)
         }
 
@@ -860,6 +881,27 @@ public actor DatabaseService {
         sqlite3_bind_text(updateStmt, 2, (message.threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
         guard sqlite3_step(updateStmt) == SQLITE_DONE else {
             throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        return true
+    }
+
+    func loadMessage(id: String) throws -> MessageRecord? {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json
+        FROM messages WHERE id = ?1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return messageRecord(from: stmt)
+        case SQLITE_DONE: return nil
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
     }
 
@@ -982,6 +1024,112 @@ public actor DatabaseService {
         let hasMore = newestFirst.count > pageSize
         if hasMore { newestFirst.removeLast() }
         return (Array(newestFirst.reversed()), hasMore)
+    }
+
+    /// A conversation listed by a persisted bot or room, or owned by a bot
+    /// as a task. An orphaned thread cannot be read through the phone API.
+    func hasCompanionConversation(_ threadId: String) throws -> Bool {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+            SELECT 1 FROM bots WHERE thread_id = ?1
+            UNION ALL SELECT 1 FROM rooms WHERE thread_id = ?1
+            UNION ALL SELECT 1 FROM threads JOIN bots ON threads.bot_id = bots.id WHERE threads.id = ?1
+            LIMIT 1;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    enum MessagePagePosition {
+        case latest
+        case before(String)
+        case around(String)
+    }
+
+    func loadMessagePage(
+        forThread threadId: String, limit: Int, position: MessagePagePosition
+    ) throws -> (messages: [MessageRecord], hasMore: Bool)? {
+        let pageSize = min(max(limit, 0), Int(Int32.max) - 1)
+        let anchorId: String
+        switch position {
+        case .latest:
+            return try loadRecentMessages(forThread: threadId, limit: pageSize)
+        case .before(let id), .around(let id):
+            anchorId = id
+        }
+
+        guard let anchor = try loadOrderedMessages(forThread: threadId, limit: 1, exactId: anchorId).first else {
+            return nil
+        }
+        switch position {
+        case .latest:
+            return try loadRecentMessages(forThread: threadId, limit: pageSize)
+        case .before:
+            return try loadOlderMessages(forThread: threadId, before: anchorId, limit: pageSize)
+        case .around:
+            // Retrieve enough on both sides to backfill the window near either end.
+            let windowSize = max(pageSize, 1)
+            let older = try loadOrderedMessages(forThread: threadId, limit: windowSize, anchor: anchor)
+            let newer = try loadOrderedMessages(forThread: threadId, limit: windowSize - 1, anchor: anchor, ascending: true)
+            let centered = (windowSize - 1) / 2
+            let olderCount = min(older.count, max(centered, windowSize - 1 - newer.count))
+            let newerCount = windowSize - 1 - olderCount
+            return (
+                Array(older.prefix(olderCount).reversed()) + [anchor] + Array(newer.prefix(newerCount)),
+                older.count > olderCount
+            )
+        }
+    }
+
+    private func loadOrderedMessages(
+        forThread threadId: String, limit: Int, exactId: String? = nil,
+        anchor: MessageRecord? = nil, ascending: Bool = false
+    ) throws -> [MessageRecord] {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let direction = ascending ? "ASC" : "DESC"
+        let comparison = ascending ? ">" : "<"
+        var filter = ""
+        if exactId != nil {
+            filter = " AND id = ?3"
+        } else if anchor != nil {
+            filter = " AND (created_at, id) \(comparison) (?3, ?4)"
+        }
+        let sql = """
+            SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json
+            FROM messages WHERE thread_id = ?1\(filter)
+            ORDER BY created_at \(direction), id \(direction) LIMIT ?2;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 2, Int32(limit))
+        if let exactId {
+            sqlite3_bind_text(stmt, 3, (exactId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else if let anchor {
+            sqlite3_bind_double(stmt, 3, anchor.createdAt)
+            sqlite3_bind_text(stmt, 4, (anchor.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        }
+        var messages: [MessageRecord] = []
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW: messages.append(messageRecord(from: stmt))
+            case SQLITE_DONE: return messages
+            default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
     }
 
     /// Every row of a prepared `messages` SELECT whose columns are, in order,

@@ -1,0 +1,238 @@
+import CryptoKit
+import Foundation
+
+/// Runs paired-device turns on the Mac's shared engine and keeps those turns
+/// alive across listener and stream reconnects.
+public actor NativeCompanionChat {
+    public enum Destination: Hashable, Sendable {
+        case bot(id: String, threadId: String)
+        case room(id: String, threadId: String)
+
+        public var threadId: String {
+            switch self {
+            case .bot(_, let threadId), .room(_, let threadId): threadId
+            }
+        }
+    }
+
+    public struct Receipt: Encodable, Sendable {
+        public let ok = true
+        public let threadId: String
+        public let messageId: String
+    }
+
+    public enum Failure: Error, Equatable, Sendable {
+        case invalidPrompt
+        case invalidRequestID
+        case missingConversation
+        case unavailable
+        case busy
+        case conflict
+    }
+
+    public enum Event: Sendable {
+        case busy(Destination, Bool)
+        case frame(Frame)
+    }
+
+    typealias Send = @Sendable (
+        _ botId: String, _ threadId: String, _ text: String, _ roomId: String?, _ userMessageId: String
+    ) async throws -> AsyncStream<Frame>
+
+    private struct BotAvailability: Decodable {
+        var off: Bool?
+    }
+
+    private struct Admission {
+        var destination: Destination
+        var text: String
+        var task: Task<Receipt, Error>
+    }
+
+    private struct Turn {
+        var id: UUID
+        var destination: Destination
+        var reader: Task<Void, Never>?
+        var stopRequested = false
+    }
+
+    private let database: DatabaseService
+    private let send: Send
+    private var admissions: [String: Admission] = [:]
+    private var turns: [String: Turn] = [:]
+    private var observers: [UUID: AsyncStream<Event>.Continuation] = [:]
+
+    init(database: DatabaseService, chat: NativeDesktopChat) {
+        self.init(database: database) { botId, threadId, text, roomId, messageId in
+            try await chat.prepareCompanionTurn(botId: botId)
+            return try await chat.send(
+                botId: botId, threadId: threadId, text: text, roomId: roomId, userMessageId: messageId
+            )
+        }
+    }
+
+    init(database: DatabaseService, send: @escaping Send) {
+        self.database = database
+        self.send = send
+    }
+
+    public func submit(
+        _ destination: Destination, text: String, requestID: String, deviceID: String
+    ) async throws -> Receipt {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !prompt.utf8.contains(0) else { throw Failure.invalidPrompt }
+        guard !deviceID.isEmpty, Self.isValidRequestID(requestID) else { throw Failure.invalidRequestID }
+
+        // A request ID is local to a paired device, even when two devices
+        // submit the same nonce or arrive on different addresses.
+        let input = Data("\(deviceID.utf8.count):\(deviceID)\(requestID)".utf8)
+        let digest = SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
+        let messageId = "phone-\(digest)"
+        if let pending = admissions[messageId] {
+            guard pending.destination == destination, pending.text == prompt else { throw Failure.conflict }
+            return try await pending.task.value
+        }
+
+        // Admission belongs to the runtime. Cancelling one HTTP waiter
+        // cannot cancel or create another copy of the accepted turn.
+        let task = Task { try await admit(destination, text: prompt, messageId: messageId) }
+        admissions[messageId] = Admission(destination: destination, text: prompt, task: task)
+        defer { admissions.removeValue(forKey: messageId) }
+        return try await task.value
+    }
+
+    public func generation(for destination: Destination) -> UUID? {
+        guard let turn = turns[destination.threadId], turn.destination == destination else { return nil }
+        return turn.id
+    }
+
+    public func interrupt(_ destination: Destination, generation: UUID? = nil) -> Bool {
+        guard var turn = turns[destination.threadId], turn.destination == destination,
+              generation == nil || turn.id == generation else { return false }
+        turn.stopRequested = true
+        turns[destination.threadId] = turn
+        turn.reader?.cancel()
+        return true
+    }
+
+    public func activeDestinations() -> [Destination] {
+        turns.values.compactMap { $0.reader == nil ? nil : $0.destination }
+    }
+
+    public func events() -> AsyncStream<Event> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Event>.makeStream(bufferingPolicy: .bufferingNewest(4096))
+        observers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeObserver(id) }
+        }
+        return stream
+    }
+
+    private func admit(_ destination: Destination, text: String, messageId: String) async throws -> Receipt {
+        let (botId, roomId) = try await responder(for: destination)
+        let threadId = destination.threadId
+        let receipt = Receipt(threadId: threadId, messageId: messageId)
+        if let prior = try await database.loadMessage(id: messageId) {
+            guard prior.threadId == threadId, prior.role == "user", prior.content == text else {
+                throw Failure.conflict
+            }
+            return receipt
+        }
+
+        guard let botId,
+              let bot = try await database.loadBots().first(where: { $0.id == botId }),
+              let availability = try? JSONDecoder().decode(BotAvailability.self, from: Data(bot.rawJSON.utf8)),
+              availability.off != true else { throw Failure.unavailable }
+        guard turns[threadId] == nil else { throw Failure.busy }
+        let generation = UUID()
+        turns[threadId] = Turn(id: generation, destination: destination)
+
+        let knownMessageIDs: Set<String>
+        let frames: AsyncStream<Frame>
+        do {
+            let page = try await database.loadRecentMessages(forThread: threadId, limit: NativeDesktopFleetSource.pageSize)
+            knownMessageIDs = Set(page.messages.map(\.id))
+            frames = try await send(botId, threadId, text, roomId, messageId)
+        } catch {
+            if turns[threadId]?.id == generation {
+                turns.removeValue(forKey: threadId)
+            }
+            if let error = error as? NativeDesktopChatError,
+               case .turnAlreadyActive = error { throw Failure.busy }
+            throw Failure.unavailable
+        }
+
+        guard let active = turns[threadId], active.id == generation else { throw Failure.unavailable }
+        publish(.busy(destination, true))
+        let reader = Task {
+            await consume(
+                frames, destination: destination, generation: generation,
+                messageId: messageId, knownMessageIDs: knownMessageIDs
+            )
+        }
+        turns[threadId]?.reader = reader
+        if active.stopRequested { reader.cancel() }
+        return receipt
+    }
+
+    private func responder(for destination: Destination) async throws -> (botId: String?, roomId: String?) {
+        guard try await database.hasCompanionConversation(destination.threadId),
+              let thread = try await database.loadThread(id: destination.threadId) else {
+            throw Failure.missingConversation
+        }
+        switch destination {
+        case .bot(let botId, _):
+            guard thread.botId == botId else { throw Failure.missingConversation }
+            return (botId, nil)
+        case .room(let roomId, let threadId):
+            guard let record = try await database.loadRooms().first(where: { $0.id == roomId && $0.threadId == threadId }),
+                  let room = try? JSONDecoder().decode(Room.self, from: Data(record.rawJSON.utf8)),
+                  room.id == roomId, room.threadId == threadId else { throw Failure.missingConversation }
+            let botId = room.defaultResponder.botId.flatMap { room.memberIds.contains($0) ? $0 : nil }
+            return (botId, roomId)
+        }
+    }
+
+    private func consume(
+        _ frames: AsyncStream<Frame>, destination: Destination, generation: UUID,
+        messageId: String, knownMessageIDs: Set<String>
+    ) async {
+        let threadId = destination.threadId
+        var seenMessages = knownMessageIDs
+        if let prompt = try? await database.loadMessage(id: messageId),
+           let message = NativeDesktopFleetSource.message(from: prompt) {
+            seenMessages.insert(message.id)
+            publish(.frame(.message(threadId: threadId, message: message)))
+        }
+        var sawEnding = false
+        for await frame in frames {
+            guard turns[threadId]?.id == generation else { return }
+            if case .message(_, let message) = frame, !seenMessages.insert(message.id).inserted { continue }
+            if case .runtime(let event) = frame,
+               ["turn.completed", "turn.failed", "turn.aborted"].contains(event.type) { sawEnding = true }
+            publish(.frame(frame))
+        }
+        guard turns[threadId]?.id == generation else { return }
+        if !sawEnding {
+            publish(.frame(.runtime(RuntimeEvent(type: "turn.aborted", threadId: threadId))))
+        }
+        turns.removeValue(forKey: threadId)
+        publish(.busy(destination, false))
+    }
+
+    private func publish(_ event: Event) {
+        for observer in observers.values { observer.yield(event) }
+    }
+
+    private func removeObserver(_ id: UUID) {
+        observers.removeValue(forKey: id)
+    }
+
+    static func isValidRequestID(_ id: String) -> Bool {
+        (1...200).contains(id.utf8.count) && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                || $0 == 45 || $0 == 46 || $0 == 58 || $0 == 95
+        }
+    }
+}
