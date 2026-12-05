@@ -32,6 +32,109 @@ struct NativeDesktopChatServiceTests {
         #expect(await fixture.coordinator.activeTurnCount() == 0)
     }
 
+    @Test("A trusted prompt ID is committed before acceptance and a replay cannot rerun or rewrite it")
+    func trustedUserMessageIDIsInsertOnly() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+
+        let messageId = "trusted-phone-message"
+        #expect(try await fixture.database.loadMessage(id: messageId) == nil)
+        let first = try await fixture.service.send(
+            botId: "bot-a", threadId: "thread-a", text: "  original prompt  ", userMessageId: messageId
+        )
+        let original = try #require(try await fixture.database.loadMessage(id: messageId))
+        #expect(original.threadId == "thread-a")
+        #expect(original.role == "user")
+        #expect(original.kind == "text")
+        #expect(original.content == "original prompt")
+        for await _ in first {}
+
+        let duplicate = EngineDriverError.protocolError(
+            code: "duplicate_user_message_id", message: "The message ID is already in use"
+        )
+        for prompt in ["original prompt", "replacement prompt"] {
+            await #expect(throws: duplicate) {
+                _ = try await fixture.service.send(
+                    botId: "bot-a", threadId: "thread-a", text: prompt, userMessageId: messageId
+                )
+            }
+        }
+        #expect(await fixture.engine.prompts == ["original prompt"])
+        #expect(try await fixture.database.loadMessage(id: messageId) == original)
+        #expect(try await fixture.database.loadMessage(id: messageId + "\0suffix") == nil)
+        #expect(try await fixture.database.loadMessages(forThread: "thread-a").count == 2)
+        #expect(await fixture.coordinator.activeTurnCount() == 0)
+        // A refused replay must release the native owner lease as well.
+        try await fixture.engineSwitch.deleteDesktopBot(botId: "bot-a") { owner in
+            #expect(owner == .nativeSwift)
+        }
+    }
+
+    @Test("Only the exact trusted prompt can stop a turn, including during teardown")
+    func exactPromptStopLeavesReplacementRunning() async throws {
+        let engine = HangingFixtureEngine(holdCancellation: true)
+        let fixture = try await makeFixture(engine: engine)
+        defer { fixture.cleanup() }
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+
+        let firstID = "fixture-first-message"
+        let first = try await fixture.service.send(
+            botId: "bot-a", threadId: "thread-a", text: "first", userMessageId: firstID
+        )
+        var firstEvents = first.makeAsyncIterator()
+        #expect(await firstEvents.next() == .textDelta("working"))
+        await fixture.coordinator.cancelTurn(threadId: "thread-a", userMessageId: "wrong-message")
+        await fixture.coordinator.cancelTurn(threadId: "thread-other", userMessageId: firstID)
+        #expect(await engine.cancelledThreads.isEmpty)
+        #expect(await fixture.coordinator.activeTurnCount() == 1)
+
+        let stop = Task { await fixture.coordinator.cancelTurn(threadId: "thread-a", userMessageId: firstID) }
+        for _ in 0..<200 {
+            if await engine.cancellationHeld { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.cancellationHeld)
+        let repeatedStop = Task { await fixture.coordinator.cancelTurn(threadId: "thread-a", userMessageId: firstID) }
+        #expect(await fixture.coordinator.activeTurnCount() == 1)
+        await #expect(throws: NativeDesktopChatError.turnAlreadyActive(threadId: "thread-a")) {
+            _ = try await fixture.service.send(
+                botId: "bot-a", threadId: "thread-a", text: "blocked", userMessageId: "fixture-blocked-message"
+            )
+        }
+        #expect(try await fixture.database.loadMessage(id: "fixture-blocked-message") == nil)
+        await engine.releaseCancellation()
+        await stop.value
+        await repeatedStop.value
+        while await firstEvents.next() != nil {}
+        #expect(await engine.cancelledThreads == ["thread-a"])
+
+        let secondID = "fixture-second-message"
+        let second = try await fixture.service.send(
+            botId: "bot-a", threadId: "thread-a", text: "replacement", userMessageId: secondID
+        )
+        var secondEvents = second.makeAsyncIterator()
+        #expect(await secondEvents.next() == .textDelta("working"))
+        await fixture.coordinator.cancelTurn(threadId: "thread-a", userMessageId: firstID)
+        #expect(await engine.started == 2)
+        #expect(await engine.cancelledThreads == ["thread-a"])
+        #expect(await fixture.coordinator.activeTurnCount() == 1)
+
+        await fixture.coordinator.cancelTurn(threadId: "thread-a", userMessageId: secondID)
+        while await secondEvents.next() != nil {}
+        #expect(await engine.cancelledThreads == ["thread-a", "thread-a"])
+        #expect(await fixture.coordinator.activeTurnCount() == 0)
+        try await fixture.engineSwitch.deleteDesktopBot(botId: "bot-a") { owner in
+            #expect(owner == .nativeSwift)
+        }
+    }
+
     @Test("An empty message is refused before any engine runs")
     func emptyMessageRefused() async throws {
         let fixture = try await makeFixture()
@@ -122,6 +225,8 @@ struct NativeDesktopChatServiceTests {
             waited += 1
         }
         #expect(await engine.started == 1)
+        await fixture.coordinator.cancelTurn(threadId: "thread-a", userMessageId: "fixture-paired-message")
+        #expect(await engine.cancelledThreads.isEmpty)
         consumer.cancel()
         _ = await consumer.value
 
@@ -249,6 +354,20 @@ private actor HangingFixtureEngine: EngineDriver {
     private(set) var started = 0
     private(set) var cancelledThreads: [String] = []
     private var continuation: AsyncStream<TurnEvent>.Continuation?
+    private var holdCancellation: Bool
+    private var cancellationWaiter: CheckedContinuation<Void, Never>?
+
+    init(holdCancellation: Bool = false) {
+        self.holdCancellation = holdCancellation
+    }
+
+    var cancellationHeld: Bool { cancellationWaiter != nil }
+
+    func releaseCancellation() {
+        holdCancellation = false
+        cancellationWaiter?.resume()
+        cancellationWaiter = nil
+    }
 
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
         started += 1
@@ -262,5 +381,8 @@ private actor HangingFixtureEngine: EngineDriver {
         cancelledThreads.append(threadId)
         continuation?.finish()
         continuation = nil
+        if holdCancellation {
+            await withCheckedContinuation { cancellationWaiter = $0 }
+        }
     }
 }
