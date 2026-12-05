@@ -158,31 +158,30 @@ public struct NativeDesktopFleetSource: Sendable {
             query: needle, inThread: threadId, limit: limit, snippetStart: startMarker, snippetEnd: endMarker
         )
         guard !results.isEmpty else { return [] }
-        let thread = try await database.loadThread(id: threadId)
-        return results.compactMap { record, highlighted in
+        let candidates = results.compactMap { record, highlighted -> (message: Message, indexedSnippet: String?)? in
             guard let message = Self.message(from: record) else { return nil }
-            var snippet = highlighted
+            return (message, message.text == record.content ? highlighted : nil)
+        }
+        let legacyText = candidates.enumerated().compactMap { index, candidate -> (index: Int, text: String)? in
+            guard candidate.indexedSnippet == nil, let text = candidate.message.text else { return nil }
+            return (index, text)
+        }
+        let visibleSnippets = try DatabaseService.visibleTranscriptSnippets(
+            query: needle, candidates: legacyText, snippetStart: startMarker, snippetEnd: endMarker
+        )
+        let thread = try await database.loadThread(id: threadId)
+        return candidates.enumerated().compactMap { index, candidate in
+            let message = candidate.message
+            guard let highlighted = candidate.indexedSnippet ?? visibleSnippets[index] else { return nil }
             var match = NSRange(location: 0, length: 0)
-            if message.text == record.content {
-                if let start = highlighted.range(of: startMarker),
-                   let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {
-                    match = NSRange(
-                        location: highlighted[..<start.lowerBound].utf16.count,
-                        length: highlighted[start.upperBound..<end.lowerBound].utf16.count
-                    )
-                }
-                snippet = highlighted.replacingOccurrences(of: startMarker, with: "").replacingOccurrences(of: endMarker, with: "")
-            } else {
-                // Older imports can have a whole JSON message in the FTS
-                // column.  Show a match only in text the transcript displays.
-                guard let text = message.text, let range = text.range(of: needle, options: .caseInsensitive) else { return nil }
-                let lower = text.index(range.lowerBound, offsetBy: -60, limitedBy: text.startIndex) ?? text.startIndex
-                let upper = text.index(range.upperBound, offsetBy: 90, limitedBy: text.endIndex) ?? text.endIndex
-                let prefix = lower == text.startIndex ? "" : "…"
-                snippet = prefix + text[lower..<upper] + (upper == text.endIndex ? "" : "…")
-                match = NSRange(location: prefix.utf16.count + text[lower..<range.lowerBound].utf16.count,
-                                length: text[range].utf16.count)
+            if let start = highlighted.range(of: startMarker),
+               let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {
+                match = NSRange(
+                    location: highlighted[..<start.lowerBound].utf16.count,
+                    length: highlighted[start.upperBound..<end.lowerBound].utf16.count
+                )
             }
+            let snippet = highlighted.replacingOccurrences(of: startMarker, with: "").replacingOccurrences(of: endMarker, with: "")
             return SearchHit(
                 threadId: threadId, messageId: message.id, at: message.at, role: message.role, kind: message.kind,
                 snippet: snippet, matchStart: match.location, matchLength: match.length,

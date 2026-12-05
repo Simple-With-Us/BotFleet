@@ -231,6 +231,34 @@ struct NativeDesktopFleetSourceTests {
         #expect(invalidScope.isEmpty)
     }
 
+    @Test("Legacy search rechecks all FTS prefixes on visible text and retains Unicode highlighting")
+    func legacySearchPrefixAndMetadata() async throws {
+        let database = try await makeStore()
+        let source = NativeDesktopFleetSource(database: database)
+        try await database.insertMessage(record(
+            "all-visible", role: "assistant",
+            content: #"{"id":"all-visible","at":10,"role":"bot","kind":"text","text":"📌 Read the fixture catalog"}"#, at: 10
+        ))
+        try await database.insertMessage(record(
+            "partly-visible", role: "assistant",
+            content: #"{"id":"partly-visible","at":11,"role":"bot","kind":"text","text":"📌 L’été, catalogued under works","from":{"id":"metadata","name":"read"}}"#, at: 11
+        ))
+
+        let rawHits = try await database.search(query: "cata rea", inThread: "thread-a")
+        #expect(Set(rawHits.map(\.id)) == Set(["all-visible", "partly-visible"]))
+        let hits = try await source.search("cata rea", inThread: "thread-a", limit: 10)
+        #expect(hits.map(\.messageId) == ["all-visible"])
+        let hit = try #require(hits.first)
+        #expect(hit.snippet == "📌 Read the fixture catalog")
+        #expect(hit.matchStart == 3)
+        #expect(hit.matchLength == 4)
+
+        let unicode = try await source.search("cata l'ete", inThread: "thread-a", limit: 10)
+        #expect(unicode.map(\.messageId) == ["partly-visible"])
+        #expect(unicode.first?.snippet == "📌 L’été, catalogued under works")
+        #expect(unicode.first?.matchStart == 3)
+    }
+
     @Test("A record that does not decode as a bot is named, not shown")
     func undecodableBotSkipped() async throws {
         let database = try await makeStore()

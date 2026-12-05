@@ -375,7 +375,7 @@ public actor DatabaseService {
             content,
             thread_id UNINDEXED,
             message_id UNINDEXED,
-            tokenize = 'porter unicode61'
+            tokenize = '\(Self.transcriptTokenizer)'
         );
 
         CREATE TABLE IF NOT EXISTS routine_runs (
@@ -1132,6 +1132,85 @@ public actor DatabaseService {
         return (results, search.durationMs)
     }
 
+    private static let transcriptTokenizer = "porter unicode61"
+    private static let transcriptSnippetTokens = 32
+
+    private static func transcriptMatchQuery(_ query: String) -> String? {
+        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQuery.isEmpty, !cleanQuery.utf8.contains(0) else { return nil }
+        return cleanQuery
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+            .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }
+            .joined(separator: " ")
+    }
+
+    /// Confirms that bounded legacy candidates match on visible text alone.
+    /// The throwaway FTS index uses the transcript index's tokenizer and query
+    /// syntax, without changing either the real store or its index.
+    static func visibleTranscriptSnippets(
+        query: String, candidates: [(index: Int, text: String)], snippetStart: String, snippetEnd: String
+    ) throws -> [Int: String] {
+        guard !candidates.isEmpty, let match = transcriptMatchQuery(query) else { return [:] }
+        var memory: OpaquePointer?
+        defer { sqlite3_close(memory) }
+        guard sqlite3_open(":memory:", &memory) == SQLITE_OK, let memory else {
+            throw DatabaseError.openFailed("Could not open the temporary transcript index")
+        }
+        let create = """
+        BEGIN;
+        CREATE VIRTUAL TABLE visible_text USING fts5(content, tokenize = '\(transcriptTokenizer)');
+        """
+        guard sqlite3_exec(memory, create, nil, nil, nil) == SQLITE_OK else {
+            throw DatabaseError.executionFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+
+        var insert: OpaquePointer?
+        defer { sqlite3_finalize(insert) }
+        guard sqlite3_prepare_v2(memory, "INSERT INTO visible_text(rowid, content) VALUES (?1, ?2)", -1, &insert, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+        for (index, text) in candidates {
+            guard let byteCount = Int32(exactly: text.utf8.count),
+                  sqlite3_bind_int64(insert, 1, Int64(index)) == SQLITE_OK,
+                  text.withCString({ sqlite3_bind_text(insert, 2, $0, byteCount, SQLITE_TRANSIENT) }) == SQLITE_OK,
+                  sqlite3_step(insert) == SQLITE_DONE else {
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(memory)))
+            }
+            sqlite3_reset(insert)
+        }
+        guard sqlite3_exec(memory, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            throw DatabaseError.executionFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+
+        var select: OpaquePointer?
+        defer { sqlite3_finalize(select) }
+        let sql = """
+        SELECT rowid, snippet(visible_text, 0, ?2, ?3, '…', \(transcriptSnippetTokens))
+        FROM visible_text WHERE visible_text MATCH ?1
+        """
+        guard sqlite3_prepare_v2(memory, sql, -1, &select, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+        sqlite3_bind_text(select, 1, (match as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(select, 2, (snippetStart as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(select, 3, (snippetEnd as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        var snippets: [Int: String] = [:]
+        while true {
+            switch sqlite3_step(select) {
+            case SQLITE_ROW:
+                if let snippet = sqlite3_column_text(select, 1) {
+                    let bytes = UnsafeBufferPointer(start: snippet, count: Int(sqlite3_column_bytes(select, 1)))
+                    snippets[Int(sqlite3_column_int64(select, 0))] = String(decoding: bytes, as: UTF8.self)
+                }
+            case SQLITE_DONE:
+                return snippets
+            default:
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(memory)))
+            }
+        }
+    }
+
     private func performSearch(
         query: String,
         inThread threadId: String?,
@@ -1140,22 +1219,13 @@ public actor DatabaseService {
         snippetEnd: String
     ) throws -> (matches: [(record: MessageRecord, snippet: String)], durationMs: Double) {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanQuery.isEmpty,
-              !cleanQuery.utf8.contains(0),
+        guard let formattedQuery = Self.transcriptMatchQuery(query),
               threadId?.utf8.contains(0) != true else { return ([], 0) }
-
-        // Sanitize query tokens for FTS5 syntax
-        let formattedQuery = cleanQuery
-            .components(separatedBy: .whitespaces)
-            .filter { !$0.isEmpty }
-            .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }
-            .joined(separator: " ")
 
         let sql = """
         SELECT m.id, m.thread_id, m.role, m.kind, m.content, m.created_at, m.model, m.active_leaf_id, m.metadata_json, fts.snip
         FROM (
-            SELECT rowid, snippet(messages_fts, 0, ?3, ?4, '…', 32) AS snip, rank
+            SELECT rowid, snippet(messages_fts, 0, ?3, ?4, '…', \(Self.transcriptSnippetTokens)) AS snip, rank
             FROM messages_fts
             WHERE messages_fts MATCH ?1 \(threadId == nil ? "" : "AND thread_id = ?5")
             ORDER BY rank
