@@ -4,6 +4,7 @@
 // transcript AND its own provider session. If resume cursors leaked
 // between tasks, a "fresh" task would silently resume the previous
 // conversation, which is the exact thing tasks exist to prevent.
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -185,17 +186,22 @@ describe("tasks", () => {
     const { store } = await freshStore();
     const bot = store.createBot();
     const first = bot.threadId;
-    store.appendMessage(first, { role: "user", kind: "text", text: "hello inbox" });
+    const clientNonce = randomUUID();
+    const inbox = store.appendMessage(first, { role: "user", kind: "text", text: "hello inbox", clientNonce });
     const second = store.createTask(bot.id, "Side work")!;
-    store.appendMessage(second.threadId, { role: "user", kind: "text", text: "side note" });
+    const source = store.appendMessage(second.threadId, { role: "user", kind: "text", text: "side note", clientNonce: randomUUID() });
 
     const merged = store.mergeBotTasks(bot.id, second.threadId, first);
     expect(merged).toBeTruthy();
     expect(store.tasks(bot.id)).toHaveLength(1);
     expect(store.bot(bot.id)!.threadId).toBe(first);
-    const texts = store.messagesFor(first).map((message) => message.text);
-    expect(texts.some((text) => text?.includes("Merged"))).toBe(true);
-    expect(texts).toContain("side note");
+    const history = store.messagesFor(first);
+    expect(history.some((message) => message.text?.includes("Merged"))).toBe(true);
+    expect(history.find((message) => message.id === inbox.id)?.clientNonce).toBe(clientNonce);
+    const copied = history.find((message) => message.text === "side note");
+    expect(copied?.id).toBeTruthy();
+    expect(copied?.id).not.toBe(source.id);
+    expect(copied).not.toHaveProperty("clientNonce");
   });
 
   it("refuses an incompatible App task merge without changing transcripts or automation aliases", async () => {

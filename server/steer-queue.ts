@@ -29,6 +29,11 @@ export interface SteerStore {
   messagesFor(threadId: string): Message[];
 }
 
+/** Steered sends belong to a bot's conversations, including its retained ones. */
+export function botOwnsSteerThread(bot: BotRecord, threadId: string): boolean {
+  return bot.threadId === threadId || bot.tasks?.some((task) => task.threadId === threadId) === true;
+}
+
 /** A batch already in the transcript: an update committed it for a restart
  *  (server/update-drain.ts) and it waits here again, after the restart or
  *  because the restart did not come.  It drains as a turn of its own, in its
@@ -48,6 +53,7 @@ interface QueuedItem {
   messageId: string;
   text: string;
   prompt: string;
+  clientNonce?: string;
   replyToId?: string;
   linqChatId?: string;
   /** Set when the words came from an outside channel (iMessage relay), so
@@ -67,17 +73,17 @@ interface QueueEntry {
   items: Array<QueuedItem>;
 }
 
-/** The queue map, reporting every change so a crash journal can follow it.
- *  Every mutation in this file goes through `set`/`delete`/`clear`. */
+/** The queue map reports each change to the crash journal unless the
+ *  proposed change has already been saved there. */
 class JournaledQueues extends Map<string, QueueEntry> {
-  override set(key: string, value: QueueEntry): this {
+  override set(key: string, value: QueueEntry, notify = true): this {
     super.set(key, value);
-    queueChanged();
+    if (notify) queueChanged();
     return this;
   }
-  override delete(key: string): boolean {
+  override delete(key: string, notify = true): boolean {
     const had = super.delete(key);
-    if (had) queueChanged();
+    if (had && notify) queueChanged();
     return had;
   }
   override clear(): void {
@@ -139,24 +145,36 @@ export function snapshotSteerQueue(): SteerQueueSnapshot[] {
 export function queueSteeredMessage(
   bot: BotRecord,
   text: string,
-  options: { prompt?: string; replyToId?: string; linqChatId?: string; threadId?: string; automationSource?: Message["automationSource"]; relayed?: boolean } = {},
+  options: {
+    prompt?: string;
+    clientNonce?: string;
+    replyToId?: string;
+    linqChatId?: string;
+    threadId?: string;
+    automationSource?: Message["automationSource"];
+    relayed?: boolean;
+  } = {},
 ): { id: string } {
   // A per-context send holds its words against its own thread, not the
   // active one: the drain already runs one batch per thread per pass, so a
   // queued side thread waits its turn without touching bot.threadId.
   const threadId = options.threadId ?? bot.threadId;
   const id = newId();
-  const entry = queues.get(threadId) ?? { botId: bot.id, items: [] };
-  const item: (typeof entry.items)[number] = {
+  const existing = queues.get(threadId);
+  // A new owner queues at the end, with one journal write for the replacement.
+  if (existing && existing.botId !== bot.id) queues.delete(threadId, false);
+  const items = existing?.botId === bot.id ? existing.items : [];
+  const item: QueuedItem = {
     messageId: id,
     text,
     prompt: options.prompt ?? text,
     replyToId: options.replyToId,
     linqChatId: options.linqChatId,
   };
+  if (options.clientNonce) item.clientNonce = options.clientNonce;
   if (options.relayed) item.relayed = true;
-  entry.items.push(item);
-  queues.set(threadId, entry);
+  items.push(item);
+  queues.set(threadId, { botId: bot.id, items });
   return { id };
 }
 
@@ -206,8 +224,8 @@ function drainSteeredMessagesPass(
   // deleting only the entry being visited is safe under Map iteration
   for (const [threadId, entry] of queues) {
     const bot = store.bot(entry.botId);
-    if (!bot) {
-      // the bot was deleted while messages waited — nothing left to steer
+    if (!bot || !botOwnsSteerThread(bot, threadId)) {
+      // Ownership can change while a send waits. Do not create a transcript for it.
       queues.delete(threadId);
       continue;
     }
@@ -257,16 +275,16 @@ function drainSteeredMessagesPass(
     for (const item of batch) {
       // queueId is the pending-chip identity from the 202; append still
       // assigns a fresh transcript id so replay/exclude keep using message.id.
-      appended.push(
-        store.appendMessage(threadId, {
-          role: "user",
-          kind: "text",
-          text: item.text,
-          replyToId: item.replyToId,
-          queueId: item.messageId,
-          automationSource: item.automationSource,
-        }),
-      );
+      const message: Omit<Message, "id" | "at"> = {
+        role: "user",
+        kind: "text",
+        text: item.text,
+        replyToId: item.replyToId,
+        queueId: item.messageId,
+        automationSource: item.automationSource,
+      };
+      if (item.clientNonce) message.clientNonce = item.clientNonce;
+      appended.push(store.appendMessage(threadId, message));
     }
     const last = appended.at(-1);
     if (!last) continue;
@@ -317,12 +335,14 @@ function dropForOffBot(store: SteerStore, threadId: string, entry: QueueEntry): 
  *  `drainSteeredMessages`, which settles it when the running turn ends.
  *  Returns how many messages were dropped. */
 export function dropQueuedForOffBot(store: SteerStore, botId: string): number {
+  const bot = store.bot(botId);
   let dropped = 0;
   // deleting only the entry being visited is safe under Map iteration
   for (const [threadId, entry] of queues) {
     if (entry.botId !== botId) continue;
     dropped += entry.items.length;
-    dropForOffBot(store, threadId, entry);
+    if (bot && botOwnsSteerThread(bot, threadId)) dropForOffBot(store, threadId, entry);
+    else queues.delete(threadId);
   }
   return dropped;
 }
@@ -352,33 +372,34 @@ export function drainEveryReadyBatch(store: SteerStore, run: Parameters<typeof d
   }
 }
 
-/** Drop one waiting send so it never drains. Returns false when that
- * queue id was not in the in-memory queue (already drained, or a restart
- * lost the auto-run intent). */
-export function cancelSteeredMessage(threadId: string, messageId: string): boolean {
+/** Drop one waiting send so it never drains. When a journal writer is supplied,
+ * commit the proposed queue before changing its in-memory items or order. */
+export function cancelSteeredMessage(
+  botId: string,
+  threadId: string,
+  messageId: string,
+  persist?: (proposed: readonly SteerQueueSnapshot[]) => boolean,
+): "removed" | "missing" | "journal_failed" {
   const entry = queues.get(threadId);
-  if (!entry) return false;
+  if (entry?.botId !== botId) return "missing";
   const items = entry.items.filter((item) => item.messageId !== messageId);
-  if (items.length === entry.items.length) return false;
-  if (items.length === 0) queues.delete(threadId);
-  else queues.set(threadId, { botId: entry.botId, items });
-  return true;
+  if (items.length === entry.items.length) return "missing";
+  if (persist) {
+    const proposed = snapshotSteerQueue()
+      .map((queued) => queued.threadId === threadId ? { ...queued, items } : queued)
+      .filter((queued) => queued.items.length > 0);
+    if (!persist(proposed)) return "journal_failed";
+  }
+  if (items.length === 0) queues.delete(threadId, !persist);
+  else queues.set(threadId, { botId: entry.botId, items }, !persist);
+  return "removed";
 }
 
 /** One thread's waiting sends, as an update carries them across a restart. */
 export interface SteerQueueSnapshot {
   threadId: string;
   botId: string;
-  items: Array<{
-    messageId: string;
-    text: string;
-    prompt: string;
-    replyToId?: string;
-    linqChatId?: string;
-    automationSource?: Message["automationSource"];
-    committed?: CommittedBatch;
-    relayed?: boolean;
-  }>;
+  items: QueuedItem[];
 }
 
 /** Take the chosen bots' waiting sends out of the queue, untouched: still off
@@ -395,16 +416,21 @@ export function takeSteeredEntries(pick: (botId: string) => boolean): SteerQueue
   return taken;
 }
 
-/** Put carried sends back, ahead of anything queued on the thread since. */
-export function restoreSteeredEntries(entries: readonly SteerQueueSnapshot[]): void {
-  for (const entry of entries) {
-    if (entry.items.length === 0) continue;
-    const existing = queues.get(entry.threadId);
-    queues.set(entry.threadId, {
-      botId: entry.botId,
-      items: [...entry.items.map((item) => ({ ...item })), ...(existing?.items ?? [])],
-    });
-  }
+/** Put carried sends back, ahead of anything the same bot has since queued
+ *  on the thread. Boot commits a single snapshot after the parked journal
+ *  no longer needs to be included. */
+export function restoreSteeredEntries(entries: readonly SteerQueueSnapshot[], notify = true): void {
+  holdJournal(() => {
+    for (const entry of entries) {
+      if (entry.items.length === 0) continue;
+      const existing = queues.get(entry.threadId);
+      const waiting = existing?.botId === entry.botId ? existing.items : [];
+      queues.set(entry.threadId, {
+        botId: entry.botId,
+        items: [...entry.items.map((item) => ({ ...item })), ...waiting],
+      }, notify);
+    }
+  });
 }
 
 /** Count pending sends without exposing message text to diagnostics.
