@@ -116,6 +116,60 @@ struct NativeDesktopChatServiceTests {
         #expect(await fixture.engine.prompts == ["hello"])
     }
 
+    enum PriorPrompt: CaseIterable, Sendable {
+        case matching, differentText, wrongRole, wrongThread, missing
+    }
+
+    @Test("A shared writer's duplicate ID only replays a matching durable user prompt", arguments: PriorPrompt.allCases)
+    func pairedChatRechecksDurablePromptOnDuplicate(prior: PriorPrompt) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+        let database = fixture.database
+        let service = fixture.service
+        let otherThreadId = UUID().uuidString
+        try await database.upsertThread(ThreadRecord(id: otherThreadId, title: "Other", botId: "bot-a"))
+        let chat = NativeCompanionChat(database: database) { botId, threadId, text, roomId, messageId in
+            // The paired runtime already checked for an accepted prompt.
+            #expect(try await database.loadMessage(id: messageId) == nil)
+            if prior == .missing {
+                throw EngineDriverError.protocolError(code: "duplicate_user_message_id", message: "Fixture collision")
+            }
+            try await database.insertMessage(MessageRecord(
+                id: messageId, threadId: prior == .wrongThread ? otherThreadId : threadId,
+                role: prior == .wrongRole ? "assistant" : "user",
+                content: prior == .differentText ? "Unrelated fixture prompt" : text
+            ))
+            let events = try await service.send(
+                botId: botId, threadId: threadId, text: text, roomId: roomId, userMessageId: messageId
+            )
+            return NativeDesktopChatFrames.frames(from: events, threadId: threadId)
+        }
+
+        let destination = NativeCompanionChat.Destination.bot(id: "bot-a", threadId: "thread-a")
+        let prompt = "Synthetic prompt \(UUID().uuidString)"
+        let requestId = UUID().uuidString
+        let deviceId = UUID().uuidString
+        if prior == .matching {
+            let receipt = try await chat.submit(destination, text: prompt, requestID: requestId, deviceID: deviceId)
+            let stored = try #require(try await database.loadMessage(id: receipt.messageId))
+            #expect(receipt.threadId == destination.threadId)
+            #expect(stored.content == prompt)
+            let replay = try await chat.submit(destination, text: prompt, requestID: requestId, deviceID: deviceId)
+            #expect(replay.messageId == receipt.messageId)
+        } else {
+            await #expect(throws: NativeCompanionChat.Failure.conflict) {
+                _ = try await chat.submit(destination, text: prompt, requestID: requestId, deviceID: deviceId)
+            }
+        }
+        #expect(await chat.generation(for: destination) == nil)
+        #expect(await fixture.coordinator.activeTurnCount() == 0)
+        #expect(await fixture.engine.prompts.isEmpty)
+    }
+
     @Test("Only the exact paired conversation can stop its native turn")
     func pairedChatStopsOnlyItsExactTurn() async throws {
         let engine = HangingFixtureEngine(holdCancellation: true)

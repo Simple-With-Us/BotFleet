@@ -164,12 +164,7 @@ public actor NativeCompanionChat {
         let (botId, roomId) = try await responder(for: destination)
         let threadId = destination.threadId
         let receipt = Receipt(threadId: threadId, messageId: messageId)
-        if let prior = try await database.loadMessage(id: messageId) {
-            guard prior.threadId == threadId, prior.role == "user", prior.content == text else {
-                throw Failure.conflict
-            }
-            return receipt
-        }
+        if let prior = try await acceptedReceipt(receipt, text: text) { return prior }
 
         guard let botId, try await isAvailable(botId, includeHidden: roomId == nil) else { throw Failure.unavailable }
         guard turns[threadId] == nil else { throw Failure.busy }
@@ -188,6 +183,11 @@ public actor NativeCompanionChat {
             }
             if let error = error as? NativeDesktopChatError,
                case .turnAlreadyActive = error { throw Failure.busy }
+            if case .protocolError(code: "duplicate_user_message_id", message: _)? = error as? EngineDriverError {
+                // The shared writer can commit this ID after our initial lookup.
+                if let prior = try await acceptedReceipt(receipt, text: text) { return prior }
+                throw Failure.conflict
+            }
             throw Failure.unavailable
         }
 
@@ -201,6 +201,14 @@ public actor NativeCompanionChat {
         }
         turns[threadId]?.reader = reader
         if active.stopRequested { beginStop(threadId: threadId) }
+        return receipt
+    }
+
+    private func acceptedReceipt(_ receipt: Receipt, text: String) async throws -> Receipt? {
+        guard let prior = try await database.loadMessage(id: receipt.messageId) else { return nil }
+        guard prior.threadId == receipt.threadId, prior.role == "user", prior.content == text else {
+            throw Failure.conflict
+        }
         return receipt
     }
 

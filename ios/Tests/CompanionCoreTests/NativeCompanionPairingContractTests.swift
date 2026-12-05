@@ -385,11 +385,45 @@ struct NativeCompanionPairingContractTests {
             "/api/threads/thread-a/messages?before=room-msg",
             "/api/threads/thread-a/messages?around=missing",
             "/api/threads/thread-missing/messages?limit=1",
-            "/api/threads/thread-orphan/messages?limit=1"
+            "/api/threads/thread-orphan/messages?limit=1",
+            "/api/threads/thread-orphan",
+            "/api/threads/thread-orphan/messages"
         ] {
             let response = await server.handleRequest(.init(method: "GET", path: query, headers: headers))
             #expect(response.statusCode == 404)
         }
+        let zeroPage = try await client.messages(threadId: "thread-a", limit: 0)
+        #expect(zeroPage.messages.isEmpty)
+        #expect(zeroPage.hasMore == true)
+        let maxPage = try await client.messages(threadId: "thread-a", limit: 200)
+        #expect(maxPage.messages.map(\.id) == ["msg-a", "msg-b", "msg-c", "msg-d"])
+        #expect(maxPage.hasMore == false)
+
+        let path = "/api/threads/thread-a/messages"
+        let emptyCursor = await server.handleRequest(.init(
+            method: "GET", path: path, queryItems: ["before": ""], headers: headers
+        ))
+        #expect(emptyCursor.statusCode == 200)
+        #expect(try JSONDecoder().decode(ThreadPage.self, from: emptyCursor.body).messages.map(\.id) ==
+                ["msg-a", "msg-b", "msg-c", "msg-d"])
+
+        let largestCursor = String(repeating: "a", count: CompanionFieldLimits.messageId)
+        let unknownCursor = await server.handleRequest(.init(
+            method: "GET", path: path, queryItems: ["before": largestCursor], headers: headers
+        ))
+        #expect(unknownCursor.statusCode == 404)
+
+        for badQuery in [
+            ["limit": "201"], ["limit": "0000"], ["limit": "-1"],
+            ["before": largestCursor + "a"], ["around": String(repeating: "é", count: 65)],
+            ["before": "msg-c\u{0000}extra"], ["before": "msg-a", "around": "msg-c"],
+        ] {
+            let response = await server.handleRequest(.init(
+                method: "GET", path: path, queryItems: badQuery, headers: headers
+            ))
+            #expect(response.statusCode == 400)
+        }
+
         let forged = await #expect(throws: APIError.self) {
             _ = try await harness.client(token: UUID().uuidString).fleet(messages: 1)
         }

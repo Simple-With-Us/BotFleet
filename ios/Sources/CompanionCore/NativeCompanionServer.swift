@@ -2479,11 +2479,18 @@ public actor NativeCompanionServer {
     private func handleThreadMessagePage(
         threadId: String, request: CompanionHTTPRequest
     ) async -> CompanionHTTPResponse {
-        guard let limit = Int(request.queryItems["limit"] ?? "50"), limit >= 0 else {
-            return .error(400, "limit must be a non-negative whole number")
+        let rawLimit = request.queryItems["limit"] ?? "50"
+        guard rawLimit.utf8.count <= 3, rawLimit.utf8.allSatisfy({ (48...57).contains($0) }),
+              let limit = Int(rawLimit), limit <= 200 else {
+            return .error(400, "limit must be a whole number from 0 to 200")
         }
         let before = request.queryItems["before"].flatMap { $0.isEmpty ? nil : $0 }
         let around = request.queryItems["around"].flatMap { $0.isEmpty ? nil : $0 }
+        guard [before, around].compactMap({ $0 }).allSatisfy({
+            $0.utf8.count <= CompanionFieldLimits.messageId && !$0.utf8.contains(0)
+        }) else {
+            return .error(400, "Invalid message cursor")
+        }
         guard before == nil || around == nil else {
             return .error(400, "before and around cannot be combined")
         }
@@ -2495,7 +2502,7 @@ public actor NativeCompanionServer {
                 return .error(404, "no such conversation")
             }
             guard let page = try await database.loadMessagePage(
-                forThread: threadId, limit: min(limit, 200), position: position
+                forThread: threadId, limit: limit, position: position
             ) else {
                 return .error(404, "no such message")
             }
@@ -2514,6 +2521,9 @@ public actor NativeCompanionServer {
 
         case .getThread(let threadId), .getThreadMessages(let threadId):
             do {
+                guard try await database.hasCompanionConversation(threadId) else {
+                    return .error(404, "no such conversation")
+                }
                 let messages = try await database.loadMessages(forThread: threadId)
                 struct ThreadMessageDTO: Encodable {
                     let id: String
