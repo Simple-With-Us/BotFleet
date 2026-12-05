@@ -164,30 +164,33 @@ public struct CompanionState: Sendable {
 
     /// Show the user's own line immediately.  Idle sends stay until the
     /// matching user `message` frame lands; busy 202s stay until drain.
+    @discardableResult
     public mutating func rememberPendingSend(
         threadId: String,
         id: String,
         text: String,
         queued: Bool,
         rawText: String? = nil,
-        attachments: [PendingChatAttachment] = []
-    ) {
+        attachments: [PendingChatAttachment] = [],
+        delivery: QueuedSend.Delivery? = nil
+    ) -> QueuedSend? {
         if queued, consumedQueueIds.contains(id) {
             consumedQueueIds.remove(id)
-            return
+            return nil
         }
         var list = pendingQueued[threadId] ?? []
-        if list.contains(where: { $0.queueId == id }) { return }
-        list.append(
-            QueuedSend(
-                queueId: id,
-                text: text,
-                rawText: rawText,
-                attachments: attachments,
-                queued: queued
-            )
+        guard !list.contains(where: { $0.queueId == id }) else { return nil }
+        let entry = QueuedSend(
+            queueId: id,
+            text: text,
+            rawText: rawText,
+            attachments: attachments,
+            queued: queued,
+            delivery: delivery
         )
+        list.append(entry)
         pendingQueued[threadId] = list
+        return entry
     }
 
     /// Swap a local pending id for the 202 `queueId` so drain can retire it.
@@ -201,6 +204,7 @@ public struct CompanionState: Sendable {
         if let index = list.firstIndex(where: { $0.queueId == localId }) {
             list[index].queueId = queueId
             list[index].queued = true
+            list[index].delivery = nil
             pendingQueued[threadId] = list
         }
     }
@@ -210,7 +214,7 @@ public struct CompanionState: Sendable {
         // Idle optimistic sends only.  Busy (202) chips must wait for their
         // queueId-tagged drain — same-text matching would steal an older
         // queued line when another client steers an identical prompt.
-        guard let index = prev.firstIndex(where: { $0.text == text && !$0.queued }) else { return }
+        guard let index = prev.firstIndex(where: { $0.text == text && !$0.queued && $0.delivery == nil }) else { return }
         var rest = prev
         rest.remove(at: index)
         if rest.isEmpty { pendingQueued.removeValue(forKey: threadId) }
@@ -416,17 +420,25 @@ public struct CompanionState: Sendable {
         for room in fleet.groups {
             mergeHydratedPage(room.messages, hasMore: room.hasMore, threadId: room.threadId)
         }
-        // Drain or an idle send may have landed while we were disconnected.
-        // Retire chips whose queueId is now a real transcript row; only idle
-        // (non-202) chips may also retire by text, as in
-        // `consumePendingMatchingText` — a busy line waits for its queueId.
-        for (threadId, entries) in pendingQueued {
-            let thread = messages[threadId] ?? []
-            let landedIds = Set(thread.compactMap(\.queueId))
-            let landedTexts = Set(thread.filter { $0.role == .user }.compactMap(\.text))
-            for entry in entries where landedIds.contains(entry.queueId) || (!entry.queued && landedTexts.contains(entry.text)) {
-                consumePendingQueued(threadId: threadId, queueId: entry.queueId)
-            }
+        // A send already acknowledged as live can match the returning text.
+        // Queued, awaiting, and unconfirmed sends need exact receipt evidence.
+        for threadId in Array(pendingQueued.keys) {
+            reconcilePendingSends(with: messages[threadId] ?? [], threadId: threadId, matchConfirmedText: true)
+        }
+    }
+
+    private mutating func reconcilePendingSends(
+        with page: [Message], threadId: String, matchConfirmedText: Bool = false
+    ) {
+        guard let pending = pendingQueued[threadId], !page.isEmpty else { return }
+        let queueIDs = Set(page.compactMap(\.queueId))
+        let userMessages = page.filter { $0.role == .user }
+        let userIDs = Set(userMessages.map(\.id))
+        let userTexts = matchConfirmedText ? Set(userMessages.compactMap(\.text)) : []
+        for entry in pending where queueIDs.contains(entry.queueId)
+            || userIDs.contains(entry.queueId)
+            || (!entry.queued && entry.delivery == nil && userTexts.contains(entry.text)) {
+            consumePendingQueued(threadId: threadId, queueId: entry.queueId)
         }
     }
 
@@ -510,6 +522,7 @@ public struct CompanionState: Sendable {
         let known = Set(existing.map(\.id))
         messages[threadId] = page.messages.filter { !known.contains($0.id) } + existing
         hasMore[threadId] = page.hasMore ?? false
+        reconcilePendingSends(with: page.messages, threadId: threadId)
     }
 
     /// Merge a search landing window into the pages already held.
@@ -523,6 +536,14 @@ public struct CompanionState: Sendable {
             $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at
         }
         if let more = page.hasMore { hasMore[threadId] = more }
+        reconcilePendingSends(with: page.messages, threadId: threadId)
+    }
+
+    /// Refresh the newest window without discarding the scrollback boundary.
+    public mutating func mergeLatestPage(_ page: ThreadPage, intoThread threadId: String) {
+        hydrationRevision &+= 1
+        mergeHydratedPage(page.messages, hasMore: page.hasMore ?? hasMore[threadId], threadId: threadId)
+        reconcilePendingSends(with: page.messages, threadId: threadId)
     }
 
     /// Turn-starter alternatives created by edit-and-retry or Regenerate,
@@ -563,6 +584,8 @@ public struct CompanionState: Sendable {
             if message.role == .user {
                 if let queueId = message.queueId, !queueId.isEmpty {
                     consumePendingQueued(threadId: threadId, queueId: queueId)
+                } else if pendingQueued[threadId]?.contains(where: { $0.queueId == message.id }) == true {
+                    cancelPendingQueued(threadId: threadId, queueId: message.id)
                 } else if inserted, let text = message.text {
                     consumePendingMatchingText(threadId: threadId, text: text)
                 }

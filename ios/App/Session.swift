@@ -79,7 +79,7 @@ final class Session: ObservableObject {
     /// The newest server code offered. Unlike the offer itself it outlives
     /// the alert's closing, so a tap on an offer a newer one replaced can be
     /// told apart, and ignored.
-    private var newestServerOffer: PairingInvite?
+    private var newestServerOffer: OfferedServerPairing?
     @Published var config: ConfigStatus?
     /// Cached APNs sender health from the sidecar, surfaced as a Settings
     /// row so a closed-app wake problem is visible without opening a
@@ -140,15 +140,33 @@ final class Session: ObservableObject {
     @Published private var dialedHostName: String?
     private var client: CompanionClient? {
         didSet {
-            let hostChanged = oldValue?.connection.id != client?.connection.id
+            let previousPairing = oldValue?.connection.id
+            let nextPairing = client?.connection.id
+            let hostChanged = previousPairing != nextPairing
             if hostChanged || oldValue?.connection.baseURL != client?.connection.baseURL {
                 notificationRouteGeneration &+= 1
                 clearNotificationFocus()
+                if !hostChanged {
+                    // Another address of this pairing resumes its own reply and cursor.
+                    flushDeltas()
+                    if !state.loadingThread.isEmpty { state.loadingThread.removeAll() }
+                }
             }
             if hostChanged {
                 notificationHostGeneration &+= 1
                 notificationRetry = nil
                 if notificationChat != nil { notificationChat = nil }
+                if let previousPairing, let nextPairing {
+                    discardDeltas()
+                    let stillPaired = connection?.id == previousPairing || connection?.bridgeConnection?.id == previousPairing
+                    state = hostStateCache.activate(
+                        pairingID: nextPairing, parking: state,
+                        for: stillPaired && status != .unauthorized ? previousPairing : nil
+                    )
+                    focusedMessageId = nil
+                    status = .connecting
+                    NotificationCoordinator.shared.setBadge(state.unreadCount)
+                }
             }
             let name = client?.connection.name
             if dialedHostName != name {
@@ -224,6 +242,11 @@ final class Session: ObservableObject {
     /// Bumped on pair / restore / sign-out so an in-flight instances warm
     /// cannot write the previous computer's provider map onto a new pairing.
     private var pairingGeneration = 0
+    private var pairingAttemptGeneration = 0
+    private var hostStateCache = CompanionHostStateCache()
+    private var bridgeSendGeneration = 0
+    @Published private var rejectedSendDrafts: [SendDestination: [RejectedSendDraft]] = [:]
+    private var queueCancellations: Set<QueueCancellation> = []
     private var reconnectBackoff = ReconnectBackoff()
     /// Open computer panels per bot.  A view can be pushed twice in a
     /// navigation stack; its last close releases that bot's subscription.
@@ -242,10 +265,10 @@ final class Session: ObservableObject {
     /// for the same attachment path.
     private var avatarFetches: [String: (id: UUID, task: Task<Data?, Never>)] = [:]
     private var avatarCacheGeneration = 0
-    /// Viewed-thread first pages in flight, by threadId. The store's
+    /// Viewed-thread first pages in flight, by route and thread. The store's
     /// `loadingThread` flag cannot guard this on its own: these calls run
     /// before the render that would publish the flag.
-    private var threadViewFetches: Set<String> = []
+    private var threadViewFetches: Set<TranscriptTarget> = []
     /// Per-mutation success flags for one settings flush.  `status` may be a
     /// recovery GET applied for display even when a PATCH failed; callers must
     /// require their own OK flag before treating the mutation as saved.
@@ -336,11 +359,11 @@ final class Session: ObservableObject {
     /// paired client can be rebuilt after unlock.
     private var pendingNotification: NotificationTarget?
     private var notificationHostGeneration = 0
-    private var notificationRouteGeneration = 0
+    @Published private var notificationRouteGeneration = 0
     private var notificationOpenGeneration = 0
     private var notificationFocusedMessageID: String?
     private var notificationRetry: (target: NotificationTarget, context: NotificationOpenContext)?
-    private var transcriptExportRosterRoute: (pairing: Int, host: Int)?
+    private var transcriptExportRosterAuthority: TranscriptAuthority?
 
     private struct NotificationOpenContext: Equatable {
         let pairing: Int
@@ -348,6 +371,49 @@ final class Session: ObservableObject {
         let route: Int
         let request: Int
     }
+
+    fileprivate struct SendPairing: Hashable {
+        let id: String
+        let generation: Int
+        let bridgeGeneration: Int?
+    }
+
+    fileprivate struct TranscriptAuthority: Hashable {
+        let pairing: SendPairing
+        let host: Int
+    }
+
+    fileprivate struct TranscriptRoute: Hashable {
+        let authority: TranscriptAuthority
+        let transport: Int
+    }
+
+    private var transcriptRoute: TranscriptRoute? {
+        guard let id = client?.connection.id else { return nil }
+        let pairing = SendPairing(
+            id: id,
+            generation: pairingGeneration,
+            bridgeGeneration: connection?.bridgeConnection?.id == id ? bridgeSendGeneration : nil
+        )
+        return TranscriptRoute(
+            authority: TranscriptAuthority(pairing: pairing, host: notificationHostGeneration),
+            transport: notificationRouteGeneration
+        )
+    }
+
+    private func isCurrentTranscriptRoute(_ route: TranscriptRoute) -> Bool {
+        !Task.isCancelled && transcriptRoute == route
+    }
+
+    private func holdsSendPairing(_ pairing: SendPairing) -> Bool {
+        guard pairing.generation == pairingGeneration else { return false }
+        if let bridgeGeneration = pairing.bridgeGeneration {
+            return bridgeGeneration == bridgeSendGeneration && connection?.bridgeConnection?.id == pairing.id
+        }
+        return connection?.id == pairing.id
+    }
+
+    var transcriptPairingID: String? { client?.connection.id }
 
     private var notificationOpenContext: NotificationOpenContext {
         NotificationOpenContext(
@@ -657,6 +723,7 @@ final class Session: ObservableObject {
             adoptWalk()
             if client == nil, let connection { client = CompanionClient(connection: connection, token: stored) }
             pairingGeneration += 1
+            rejectedSendDrafts.removeAll()
             cancelPendingSettingsMutations()
             cachedInstances = []
             instanceRoster.reset()
@@ -698,6 +765,20 @@ final class Session: ObservableObject {
         launchRestoreSettled = true
     }
 
+    private struct PairingOrigin: Equatable {
+        let id: String?
+        let generation: Int
+    }
+
+    private struct OfferedServerPairing: Equatable {
+        let invite: PairingInvite
+        let origin: PairingOrigin
+    }
+
+    private var pairingOrigin: PairingOrigin {
+        PairingOrigin(id: connection?.id, generation: pairingGeneration)
+    }
+
     /// Redeem a one-time pairing credential. On success the device token goes
     /// to the keychain and the connection to defaults — deliberately apart,
     /// so the thing that gets backed up is never the credential.
@@ -705,10 +786,37 @@ final class Session: ObservableObject {
         with connection: Connection,
         credential: String,
         deviceName: String,
-        pairRequestId: String,
-        role: PairingInvite.Role = .computer
+        pairRequestId: String
     ) async throws {
+        try await redeemPairing(
+            with: connection, credential: credential, deviceName: deviceName, pairRequestId: pairRequestId
+        )
+    }
+
+    private func redeemPairing(
+        with connection: Connection,
+        credential: String,
+        deviceName: String,
+        pairRequestId: String,
+        attaching offer: OfferedServerPairing? = nil
+    ) async throws {
+        try Task.checkCancellation()
+        let origin = pairingOrigin
+        if let offer {
+            guard origin.id != nil, offer.origin == origin, offer == newestServerOffer else {
+                throw CancellationError()
+            }
+        } else {
+            serverPairingOffer = nil
+            newestServerOffer = nil
+        }
         cancelLaunchRestore()
+        pairingAttemptGeneration &+= 1
+        let attempt = pairingAttemptGeneration
+        func isCurrentAttempt() -> Bool {
+            !Task.isCancelled && attempt == pairingAttemptGeneration && origin == pairingOrigin
+                && (offer == nil || offer == newestServerOffer)
+        }
         var invited = connection
         // QR invites already carry this policy. Manual entry reaches the
         // session as a parsed Connection, so establish the same consent
@@ -716,12 +824,20 @@ final class Session: ObservableObject {
         if invited.allowedRouteKinds == nil {
             invited.establishRoutePolicyFromInvite()
         }
-        let outcome = try await CompanionClient.pairFirstReachable(
-            connection: invited,
-            credential: credential,
-            deviceName: deviceName,
-            pairRequestId: pairRequestId
-        )
+        let outcome: PairingOutcome
+        do {
+            outcome = try await CompanionClient.pairFirstReachable(
+                connection: invited,
+                credential: credential,
+                deviceName: deviceName,
+                pairRequestId: pairRequestId
+            )
+        } catch {
+            guard isCurrentAttempt() else { throw CancellationError() }
+            throw error
+        }
+        // The remaining preparation and commit are synchronous on the main actor.
+        guard isCurrentAttempt() else { throw CancellationError() }
         let paired = outcome.response
         // prefer the name the computer calls itself over the Bonjour label
         var stored = outcome.connection
@@ -741,7 +857,7 @@ final class Session: ObservableObject {
 
         // A code the server opened pairs this phone with the server beside
         // the Mac it is already paired with. The Mac's pairing stays.
-        if role == .bridge, self.connection != nil {
+        if offer != nil {
             stored.bridge = nil
             try adoptServerPairing(stored, token: paired.token)
             return
@@ -780,6 +896,8 @@ final class Session: ObservableObject {
             token: paired.token
         )
         pairingGeneration += 1
+        hostStateCache = CompanionHostStateCache()
+        rejectedSendDrafts.removeAll()
         cancelPendingSettingsMutations()
         self.state = CompanionState()
         instanceDriverKinds = [:]
@@ -821,7 +939,7 @@ final class Session: ObservableObject {
         // pairing the Mac has revoked, it is simply the first pairing.
         if invite.role == .bridge, connection != nil, status != .unauthorized {
             serverPairingOffer = invite
-            newestServerOffer = invite
+            newestServerOffer = OfferedServerPairing(invite: invite, origin: pairingOrigin)
             return
         }
         pairingInvite = CompanionPairingInvitePolicy.nextInvite(
@@ -838,6 +956,7 @@ final class Session: ObservableObject {
     }
 
     func signOut() {
+        pairingAttemptGeneration &+= 1
         cancelLaunchRestore()
         connectRequested = false
         stopVoice()
@@ -885,6 +1004,8 @@ final class Session: ObservableObject {
         cachedInstances = []
         instanceRoster.reset()
         pairingGeneration += 1
+        hostStateCache = CompanionHostStateCache()
+        rejectedSendDrafts.removeAll()
         cancelPendingSettingsMutations()
         resetAvatarCache()
         NotificationCoordinator.shared.setBadge(0)
@@ -1108,26 +1229,22 @@ final class Session: ObservableObject {
     }
 
     private func run() async {
-        while !Task.isCancelled {
-            guard let client else { return }
-            let notificationRoute = notificationRouteGeneration
+        streamAttempts: while !Task.isCancelled {
+            guard let client, let route = transcriptRoute else { return }
             status = .connecting
             log.info("opening stream, cursor=\(self.state.cursor ?? "none", privacy: .public)")
             var isGatewayFailure = false
             var offlineMessage: String?
             do {
-                // The query is fixed when the connection opens, so changing
-                // it means a new connection — `restartStream()` cancels this
-                // task and starts another. Cancellation is the only exit;
-                // breaking out here instead would fall through to the "the
-                // harness went away" path and flash a lost-connection banner
-                // on what is actually a deliberate reconnect.
+                // This connection has a fixed route and query. A deliberate
+                // reconnect leaves the old attempt before it can fold a
+                // frame or report a lost connection for the new route.
                 for try await frame in try client.events(
                     since: state.cursor,
                     screens: !screenWatchers.isEmpty,
                     screenBotIds: Array(screenWatchers.keys).sorted()
                 ) {
-                    if Task.isCancelled { return }
+                    guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                     reconnectBackoff.reset()
 
                     // BF-2608: hold streamed deltas for one publish window.
@@ -1171,7 +1288,9 @@ final class Session: ObservableObject {
                             // mark, so the next fetch is not judged against it.
                             instanceRoster.forgetOrder()
                             coldHydration: while true {
-                                switch try await hydrateSnapshot(using: client) {
+                                let outcome = try await hydrateSnapshot(using: client)
+                                guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
+                                switch outcome {
                                 case .applied:
                                     state.resetCursor(cursor)
                                     break coldHydration
@@ -1186,7 +1305,7 @@ final class Session: ObservableObject {
                             }
                         }
                         status = .live
-                        retryNotificationOnReadyRoute(notificationRoute)
+                        retryNotificationOnReadyRoute(route.transport)
                         Task { await self.registerDevicePushTokenIfNeeded() }
                         // Remember what actually carried the stream for
                         // display and legacy ordering. Typed routes retain
@@ -1236,12 +1355,13 @@ final class Session: ObservableObject {
                 // Publish anything still held: the state survives the
                 // reconnect, and dropping the tail would truncate the reply
                 // the reader is watching (BF-2608).
+                guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                 flushDeltas()
                 // the stream ended without an error — the harness went away
                 log.notice("stream ended without an error")
                 offlineMessage = "Lost the connection."
             } catch let error as APIError where error.isUnauthorized {
-                guard !Task.isCancelled else { return }
+                guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                 // A refusal on a server route is the server's pairing gone,
                 // and says nothing about the Mac's: that pairing is dropped
                 // and the walk goes on. From the Mac it is the whole pairing.
@@ -1262,6 +1382,7 @@ final class Session: ObservableObject {
                     log.info("stream closed by us")
                     return
                 }
+                guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                 log.error("stream failed: \(error.localizedDescription, privacy: .public)")
                 isGatewayFailure = ConnectionAdvice.isGatewayOutage(error)
                 offlineMessage = failureMessage(for: error)
@@ -1286,22 +1407,27 @@ final class Session: ObservableObject {
     /// Fetch and apply one fleet snapshot without crossing either mutable
     /// boundary: a live reducer update or a pairing/client replacement.
     private func hydrateSnapshot(using requestClient: CompanionClient? = nil) async throws -> SnapshotHydrationOutcome {
-        guard let requestClient = requestClient ?? client else { return .pairingChanged }
-        let generation = pairingGeneration
-        let route = notificationRouteGeneration
+        guard let requestClient = requestClient ?? client, let route = transcriptRoute,
+              client?.connection.id == requestClient.connection.id,
+              client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
         let hydrationToken = state.hydrationToken
         let previousBots = state.bots
         let previousRooms = state.rooms
         let previousMessages = state.messages
         let previousHasMore = state.hasMore
         let previousPending = state.pendingQueued
-        let fleet = try await requestClient.fleet(messages: 1)
+        let fleet: Fleet
+        do {
+            fleet = try await requestClient.fleet(messages: 1)
+        } catch {
+            try Task.checkCancellation()
+            guard isCurrentTranscriptRoute(route) else { return .pairingChanged }
+            throw error
+        }
         try Task.checkCancellation()
-        guard pairingGeneration == generation, notificationRouteGeneration == route,
-              client?.connection.id == requestClient.connection.id,
-              client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
+        guard isCurrentTranscriptRoute(route) else { return .pairingChanged }
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
-        transcriptExportRosterRoute = (generation, notificationHostGeneration)
+        transcriptExportRosterAuthority = route.authority
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
         NotificationCoordinator.shared.setBadge(state.unreadCount)
         return .applied(changed:
@@ -1352,6 +1478,7 @@ final class Session: ObservableObject {
     private func dropServerPairing() {
         guard var mac = connection, let server = mac.bridgeConnection else { return }
         Keychain.remove(server.id)
+        forgetServerSendState(for: server.id)
         forgetPushTokenReceipt(for: server.id)
         bridgeToken = nil
         mac.bridgeConnection = nil
@@ -1364,8 +1491,9 @@ final class Session: ObservableObject {
     private func adoptServerPairing(_ server: Connection, token: String) throws {
         guard var mac = connection else { return }
         try Keychain.save(token, for: server.id)
-        if let previousID = mac.bridgeConnection?.id, previousID != server.id {
-            forgetPushTokenReceipt(for: previousID)
+        if let previousID = mac.bridgeConnection?.id {
+            forgetServerSendState(for: previousID)
+            if previousID != server.id { forgetPushTokenReceipt(for: previousID) }
         }
         bridgeToken = token
         mac.bridgeConnection = server
@@ -1385,23 +1513,37 @@ final class Session: ObservableObject {
         connect()
     }
 
+    private func forgetServerSendState(for pairingID: String) {
+        bridgeSendGeneration &+= 1
+        hostStateCache.forget(pairingID: pairingID)
+        rejectedSendDrafts = rejectedSendDrafts.filter { $0.key.pairing.id != pairingID }
+        if client?.connection.id == pairingID {
+            state.pendingQueued.removeAll()
+            state.consumedQueueIds.removeAll()
+        }
+    }
+
     /// Pairs with the server whose code was offered. The Mac's pairing stays.
     /// Takes the offer itself and not the session's copy of it, which the
     /// alert that asked clears as it closes.
     func pairWithOfferedServer(_ offer: PairingInvite) async {
         // A tap on an offer a newer one replaced is ignored; the newer one is
         // still offered.
-        guard offer == newestServerOffer else { return }
+        guard let offeredPairing = newestServerOffer, offer == offeredPairing.invite,
+              offeredPairing.origin == pairingOrigin else { return }
         if serverPairingOffer == offer { serverPairingOffer = nil }
         do {
-            try await pair(
+            try await redeemPairing(
                 with: offer.connection,
                 credential: offer.credential,
                 deviceName: PairingView.deviceName(),
                 pairRequestId: UUID().uuidString,
-                role: .bridge
+                attaching: offeredPairing
             )
+        } catch is CancellationError {
+            return
         } catch {
+            guard offeredPairing == newestServerOffer, offeredPairing.origin == pairingOrigin else { return }
             actionError = "\(error.localizedDescription)\u{00A0} Open BotFleet → Settings → Phone on your Mac and scan the server's code again."
         }
     }
@@ -1492,6 +1634,8 @@ final class Session: ObservableObject {
     /// Forgets the pairing with the server, and its token. The Mac's pairing
     /// is untouched, and the walk goes back to the Mac's routes.
     func forgetServerPairing() {
+        serverPairingOffer = nil
+        newestServerOffer = nil
         dropServerPairing()
         adoptWalk()
         restartStream()
@@ -1681,40 +1825,117 @@ final class Session: ObservableObject {
         let clientNonce: String
     }
 
+    struct RejectedSendDraft: Identifiable {
+        let id: String
+        let text: String
+        let attachments: [PendingChatAttachment]
+        let recording: (data: Data, transcript: String)?
+    }
+
+    private struct SendDestination: Hashable {
+        let pairing: SendPairing
+        let owner: TranscriptTarget.Owner
+        let threadID: String
+
+        init(_ target: TranscriptTarget) {
+            pairing = target.route.authority.pairing
+            owner = target.owner
+            threadID = target.threadID
+        }
+    }
+
+    private struct QueueCancellation: Hashable {
+        let origin: SendDestination
+        let queueID: String
+    }
+
+    private enum SendDelivery {
+        case accepted(queueID: String?)
+        case rejected
+        case unconfirmed
+        case ignored(String)
+
+        init(receipt: SendMessageResult, threadID: String) {
+            guard receipt.ok != false, receipt.threadId == nil || receipt.threadId == threadID else {
+                self = .unconfirmed
+                return
+            }
+            if let ignored = receipt.ignored, !ignored.isEmpty {
+                self = .ignored(ignored)
+            } else if receipt.queued == true {
+                if let id = receipt.queueId, !id.isEmpty {
+                    self = .accepted(queueID: id)
+                } else {
+                    self = .unconfirmed
+                }
+            } else {
+                self = receipt.ok == true || receipt.steered == true ? .accepted(queueID: nil) : .unconfirmed
+            }
+        }
+
+        init(failure: Error) {
+            // A timeout or gateway error can follow an accepted POST.
+            switch failure {
+            case APIError.badURL:
+                self = .rejected
+            case let APIError.status(code, _) where [400, 401, 403, 404, 409, 413, 415, 422].contains(code):
+                self = .rejected
+            default:
+                self = .unconfirmed
+            }
+        }
+
+        var accepted: Bool {
+            if case .accepted = self { return true }
+            return false
+        }
+    }
+
     @discardableResult
-    /// Sends a message.
-    ///
-    /// `intoConversation` is the conversation on screen when it is not the
-    /// bot's active one (BF-2726).  The message goes there:  queued by the
-    /// harness while the bot works, and the active conversation is moved
-    /// first when the bot is idle.  Without it, the message goes to the
-    /// chat's own conversation, as before.
+    /// A viewed bot conversation queues separately while the bot works, or
+    /// becomes active before an idle send. Room sends always use their own thread.
     func send(
         _ text: String,
         to chat: Chat,
         intoConversation viewedThreadId: String? = nil,
         attachments: [PendingChatAttachment] = [],
         recording: (data: Data, transcript: String)? = nil,
-        busyDelivery: String? = nil
+        busyDelivery: String? = nil,
+        from expectedTarget: TranscriptTarget? = nil
     ) async -> MessageSendOutcome {
-        guard let client else { return MessageSendOutcome(ok: false, clientNonce: "") }
-        var clientNonce = ""
+        let localID = UUID().uuidString
+        let unsent = MessageSendOutcome(ok: false, clientNonce: localID)
+        let otherThread = chat.isBot ? viewedThreadId : nil
+        let threadID = otherThread ?? chat.threadId
+        guard let route = expectedTarget?.route ?? transcriptRoute else { return unsent }
+        let target = TranscriptTarget(route: route, owner: .init(chat), threadID: threadID)
+        guard expectedTarget == nil || expectedTarget == target else { return unsent }
+        let origin = SendDestination(target)
+        let recovery = expectedTarget.map { _ in
+            RejectedSendDraft(id: localID, text: text, attachments: attachments, recording: recording)
+        }
+        var submitted = false
+        defer {
+            if !submitted { rememberRejectedDraft(recovery, in: origin) }
+        }
+
+        guard let client, isCurrentTranscriptRoute(route),
+              expectedTarget == nil || isCurrentTranscript(target) else { return unsent }
         do {
             var prompt = text
             if !attachments.isEmpty {
                 var uploaded: [ChatPromptAttachment] = []
                 uploaded.reserveCapacity(attachments.count)
                 for item in attachments {
+                    guard isCurrentTranscriptRoute(route) else { return unsent }
                     let saved = try await client.uploadChatAttachment(
-                        data: item.data,
-                        mime: item.mime,
-                        filename: item.name
+                        data: item.data, mime: item.mime, filename: item.name
                     )
                     uploaded.append(ChatPromptAttachment(kind: item.kind, path: saved.path))
                 }
                 prompt = ChatAttachments.composeMessage(text: text, attachments: uploaded)
             }
-            guard !prompt.isEmpty else { return MessageSendOutcome(ok: false, clientNonce: "") }
+            guard !prompt.isEmpty, isCurrentTranscriptRoute(route) else { return unsent }
             let savedRecording: IncomingRecording?
             if let recording {
                 let path = try await client.uploadRecording(recording.data)
@@ -1722,165 +1943,150 @@ final class Session: ObservableObject {
             } else {
                 savedRecording = nil
             }
-            var threadId: String
-            switch chat {
-            case let .bot(bot): threadId = bot.threadId
-            case let .room(room): threadId = room.threadId
-            }
-            let localId = UUID().uuidString
-            clientNonce = localId
+            guard isCurrentTranscriptRoute(route) else { return unsent }
 
-            // A message typed into another conversation of the bot belongs to
-            // that conversation, so it is routed there and not to the active
-            // one the person is not looking at.
-            if case let .bot(bot) = chat, let viewed = viewedThreadId, viewed != threadId {
-                let route = ConversationSendRoute.route(hasHarness: true, busy: bot.busy == true)
-                switch route {
+            var perContext = false
+            if case let .bot(bot) = chat, threadID != bot.threadId {
+                switch ConversationSendRoute.route(hasHarness: true, busy: bot.busy == true) {
                 case .perContext:
-                    return await sendIntoViewedConversation(
-                        prompt,
-                        bot: bot,
-                        threadId: viewed,
-                        localId: localId,
-                        rawText: text,
-                        attachments: attachments
-                    )
+                    perContext = true
                 case .switchThenSend:
-                    // The bot is idle, so the conversation on screen can
-                    // become its active one;  the harness refuses a switch
-                    // while it works, which is why the busy case queues.
                     do {
-                        state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: viewed)))
-                        // The send below goes to the conversation the bot
-                        // has just made active, not the one it left.
-                        threadId = viewed
-                    } catch let apiError as APIError where apiError.isConflict {
-                        await refreshAfterTaskConflict()
-                        return MessageSendOutcome(ok: false, clientNonce: localId)
+                        let switched = try await client.switchTask(botId: bot.id, threadId: threadID)
+                        guard isCurrentTranscriptRoute(route) else { return unsent }
+                        state.apply(.bot(switched))
+                    } catch let error as APIError where error.isConflict {
+                        if isCurrentTranscriptRoute(route) { await refreshAfterTaskConflict() }
+                        return unsent
                     } catch {
-                        recordActionError(error)
-                        return MessageSendOutcome(ok: false, clientNonce: localId)
+                        if isCurrentTranscriptRoute(route) { recordActionError(error) }
+                        return unsent
                     }
                 case .readOnly:
                     recordActionError(
                         APIError.status(code: 409, message: "This Mac cannot send into another conversation yet.")
                     )
-                    return MessageSendOutcome(ok: false, clientNonce: localId)
+                    return unsent
                 }
             }
-            state.rememberPendingSend(
-                threadId: threadId,
-                id: localId,
+            let existingUserIDs = Set(state.transcript(forThread: threadID).filter { $0.role == .user }.map(\.id))
+            guard let pending = state.rememberPendingSend(
+                threadId: threadID,
+                id: localID,
                 text: prompt,
                 queued: false,
                 rawText: text,
-                attachments: attachments
-            )
+                attachments: attachments,
+                delivery: .awaitingReceipt
+            ) else { return unsent }
+            submitted = true
+
+            // One attempt lets a direct rejection be distinguished from a
+            // rejection after a lost response. The nonce still scopes the request.
+            let delivery: SendDelivery
             do {
                 switch chat {
+                case let .bot(bot) where perContext:
+                    let result = try await client.send(
+                        text: prompt, toBot: bot.id, otherThread: threadID,
+                        idempotencyKey: localID, retryOnTransportFailure: false
+                    )
+                    delivery = .init(receipt: result, threadID: threadID)
                 case let .bot(bot):
                     let result = try await client.send(
-                        text: prompt,
-                        toBot: bot.id,
-                        threadId: threadId,
-                        idempotencyKey: localId,
-                        recording: savedRecording,
-                        busyDelivery: busyDelivery
+                        text: prompt, toBot: bot.id, threadId: threadID,
+                        idempotencyKey: localID, recording: savedRecording, busyDelivery: busyDelivery,
+                        retryOnTransportFailure: false
                     )
-                    if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
-                        let dest = result.threadId ?? bot.threadId
-                        if dest != threadId {
-                            state.cancelPendingQueued(threadId: threadId, queueId: localId)
-                            state.rememberPendingQueued(
-                                threadId: dest,
-                                queueId: queueId,
-                                text: prompt,
-                                rawText: text,
-                                attachments: attachments
-                            )
-                        } else {
-                            state.promotePendingSend(threadId: dest, from: localId, to: queueId)
-                        }
-                    }
+                    delivery = .init(receipt: result, threadID: threadID)
                 case let .room(room):
-                    try await client.send(
-                        text: prompt,
-                        toRoom: room.id,
-                        threadId: threadId,
-                        idempotencyKey: localId,
-                        recording: savedRecording
+                    let result = try await client.send(
+                        text: prompt, toRoom: room.id, threadId: threadID,
+                        idempotencyKey: localID, recording: savedRecording, retryOnTransportFailure: false
                     )
+                    delivery = .init(receipt: result, threadID: threadID)
                 }
-                return MessageSendOutcome(ok: true, clientNonce: localId)
             } catch {
-                state.cancelPendingQueued(threadId: threadId, queueId: localId)
-                if let apiError = error as? APIError, apiError.isConflict {
-                    await refreshAfterTaskConflict()
+                let failure = SendDelivery(failure: error)
+                settleSend(failure, pending: pending, in: origin, existingUserIDs: existingUserIDs, recovery: recovery)
+                if isCurrentTranscriptRoute(route), case .rejected = failure {
+                    if (error as? APIError)?.isUnauthorized == true {
+                        status = .unauthorized
+                    } else {
+                        if !perContext, (error as? APIError)?.isConflict == true {
+                            await refreshAfterTaskConflict()
+                        }
+                        if isCurrentTranscriptRoute(route) { recordActionError(error) }
+                    }
                 }
-                throw error
+                return unsent
             }
+            settleSend(delivery, pending: pending, in: origin, existingUserIDs: existingUserIDs, recovery: recovery)
+            if case let .ignored(reason) = delivery, isCurrentTranscriptRoute(route) {
+                actionError = reason == "self_echo"
+                    ? "The computer ignored this message because it matched a recent reply."
+                    : "The computer ignored this message."
+            }
+            return MessageSendOutcome(ok: delivery.accepted, clientNonce: localID)
         } catch let error as APIError where error.isUnauthorized {
-            status = .unauthorized
-            return MessageSendOutcome(ok: false, clientNonce: clientNonce)
+            if isCurrentTranscriptRoute(route) { status = .unauthorized }
+            return unsent
         } catch {
-            recordActionError(error)
-            return MessageSendOutcome(ok: false, clientNonce: clientNonce)
+            if isCurrentTranscriptRoute(route) { recordActionError(error) }
+            return unsent
         }
     }
 
-    /// Sends into the conversation on screen while the bot keeps working in
-    /// its active one.
-    ///
-    /// The harness queues the message on that conversation and answers with
-    /// the queue id, so the pending row moves from the local id to the
-    /// queue id on the conversation it belongs to.
-    private func sendIntoViewedConversation(
-        _ prompt: String,
-        bot: Bot,
-        threadId: String,
-        localId: String,
-        rawText: String,
-        attachments: [PendingChatAttachment]
-    ) async -> MessageSendOutcome {
-        guard let client else { return MessageSendOutcome(ok: false, clientNonce: localId) }
-        state.rememberPendingSend(
-            threadId: threadId,
-            id: localId,
-            text: prompt,
-            queued: false,
-            rawText: rawText,
-            attachments: attachments
-        )
-        do {
-            let result = try await client.send(
-                text: prompt,
-                toBot: bot.id,
-                otherThread: threadId,
-                idempotencyKey: localId
-            )
-            if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
-                let dest = result.threadId ?? threadId
-                if dest != threadId {
-                    state.cancelPendingQueued(threadId: threadId, queueId: localId)
-                    state.rememberPendingQueued(
-                        threadId: dest,
-                        queueId: queueId,
-                        text: prompt,
-                        rawText: rawText,
-                        attachments: attachments
-                    )
+    private func rememberRejectedDraft(_ draft: RejectedSendDraft?, in origin: SendDestination) {
+        guard let draft, holdsSendPairing(origin.pairing) else { return }
+        rejectedSendDrafts[origin, default: []].append(draft)
+    }
+
+    private func settleSend(
+        _ delivery: SendDelivery, pending: QueuedSend, in origin: SendDestination,
+        existingUserIDs: Set<String>, recovery: RejectedSendDraft?
+    ) {
+        let threadID = origin.threadID
+        var rejected = false
+        withOriginSendState(origin.pairing) { state in
+            guard let index = state.pendingQueued[threadID]?.firstIndex(of: pending) else { return }
+            switch delivery {
+            case .accepted(let queueID?):
+                let landed = state.transcript(forThread: threadID).contains { $0.queueId == queueID }
+                let alreadyQueued = state.pendingQueued[threadID]?.contains { $0.queued && $0.queueId == queueID } == true
+                if landed || alreadyQueued {
+                    state.cancelPendingQueued(threadId: threadID, queueId: pending.queueId)
                 } else {
-                    state.promotePendingSend(threadId: dest, from: localId, to: queueId)
+                    state.promotePendingSend(threadId: threadID, from: pending.queueId, to: queueID)
                 }
+            case .accepted(nil):
+                if ComposerSendRecovery.outgoingLineLanded(
+                    clientNonce: pending.queueId, sentText: pending.text, priorUserMessageIDs: existingUserIDs,
+                    transcript: state.transcript(forThread: threadID)
+                ) {
+                    state.cancelPendingQueued(threadId: threadID, queueId: pending.queueId)
+                } else {
+                    state.pendingQueued[threadID]?[index].delivery = nil
+                }
+            case .unconfirmed:
+                state.pendingQueued[threadID]?[index].delivery = .unconfirmed
+            case .ignored:
+                state.cancelPendingQueued(threadId: threadID, queueId: pending.queueId)
+            case .rejected:
+                state.cancelPendingQueued(threadId: threadID, queueId: pending.queueId)
+                rejected = true
             }
-            return MessageSendOutcome(ok: true, clientNonce: localId)
-        } catch let error as APIError where error.isUnauthorized {
-            status = .unauthorized
-            return MessageSendOutcome(ok: false, clientNonce: localId)
-        } catch {
-            state.cancelPendingQueued(threadId: threadId, queueId: localId)
-            recordActionError(error)
-            return MessageSendOutcome(ok: false, clientNonce: localId)
+        }
+
+        if rejected { rememberRejectedDraft(recovery, in: origin) }
+    }
+
+    private func withOriginSendState(_ pairing: SendPairing, _ update: (inout CompanionState) -> Void) {
+        guard holdsSendPairing(pairing) else { return }
+        if client?.connection.id == pairing.id {
+            update(&state)
+        } else {
+            hostStateCache.updateParkedState(pairingID: pairing.id, update)
         }
     }
 
@@ -1966,45 +2172,57 @@ final class Session: ObservableObject {
         await perform(quietly: true) { try await $0.registerLiveActivityToken(hex, kind: kind) }
     }
 
-    func dropPendingQueued(threadId: String, queueId: String) {
-        state.cancelPendingQueued(threadId: threadId, queueId: queueId)
-    }
-
-    /// Returns whether the harness took the queued entry (local chip removed).
+    /// Returns an affirmative cancellation of the exact observed row.
     @discardableResult
-    func cancelQueued(botId: String, queueId: String) async -> Bool {
-        guard let client else { return false }
-        func dropLocalChip() {
-            if let threadId = state.bot(botId)?.threadId {
-                state.cancelPendingQueued(threadId: threadId, queueId: queueId)
-            } else {
-                for (threadId, entries) in state.pendingQueued where entries.contains(where: { $0.queueId == queueId }) {
-                    state.cancelPendingQueued(threadId: threadId, queueId: queueId)
-                    break
-                }
+    func cancelQueued(_ item: QueuedSend, in target: TranscriptTarget, restoringDraft: Bool = false) async -> Bool {
+        guard let client, isCurrentTranscript(target), item.queued,
+              state.pendingQueued[target.threadID]?.contains(item) == true else { return false }
+        let origin = SendDestination(target)
+        let cancellation = QueueCancellation(origin: origin, queueID: item.queueId)
+        guard queueCancellations.insert(cancellation).inserted else { return false }
+        defer { queueCancellations.remove(cancellation) }
+
+        func removeOwnedRow(restore: Bool) -> Bool {
+            var removed = false
+            withOriginSendState(origin.pairing) { state in
+                guard state.pendingQueued[origin.threadID]?.contains(item) == true else { return }
+                state.cancelPendingQueued(threadId: origin.threadID, queueId: item.queueId)
+                removed = true
             }
+            if removed, restore {
+                let draft = RejectedSendDraft(
+                    id: item.queueId,
+                    text: item.rawText ?? item.text,
+                    attachments: item.rawText == nil ? [] : item.attachments,
+                    recording: nil
+                )
+                rememberRejectedDraft(draft, in: origin)
+            }
+            return removed
         }
+
+        // Room queue rows are local, while bot queue rows need a host receipt.
+        guard case let .bot(botID) = target.owner else { return removeOwnedRow(restore: restoringDraft) }
         do {
-            try await client.cancelQueued(botId: botId, queueId: queueId)
-            dropLocalChip()
-            return true
+            try await client.cancelQueued(botId: botID, queueId: item.queueId)
+            return removeOwnedRow(restore: restoringDraft)
         } catch let error as APIError where error.isUnauthorized {
-            status = .unauthorized
-            return false
+            if isCurrentTranscriptRoute(target.route) { status = .unauthorized }
         } catch let error as APIError where error.isNotFound {
             let message = error.errorDescription ?? ""
-            if message.contains("no route") {
+            if message == "no such queued message" || message == "no such bot" {
+                _ = removeOwnedRow(restore: false)
+            } else if isCurrentTranscriptRoute(target.route), message.contains("no route") {
                 // Packaged companion older than #224 deny-lists DELETE /queue/.
                 // Dropping the chip locally would hide a message that still sends.
                 actionError = "This Mac is running an older BotFleet.\u{00A0} Update BotFleet on your computer, then you can cancel a queued message."
-                return false
+            } else if isCurrentTranscriptRoute(target.route) {
+                recordActionError(error)
             }
-            dropLocalChip()
-            return true
         } catch {
-            recordActionError(error)
-            return false
+            if isCurrentTranscriptRoute(target.route) { recordActionError(error) }
         }
+        return false
     }
 
     func answer(chat: Chat, card: OptionCard, choice: String) async {
@@ -2596,23 +2814,82 @@ final class Session: ObservableObject {
         }
     }
 
-    func markRead(_ chat: Chat) async {
-        await perform(quietly: true) {
-            switch chat {
-            case let .bot(bot): try await $0.markRead(botId: bot.id)
-            case let .room(room): try await $0.markRead(roomId: room.id)
+    func markRead(in target: TranscriptTarget) async {
+        guard isCurrentTranscript(target) else { return }
+        await perform(quietly: true, from: target.route) {
+            switch target.owner {
+            case .bot(let id): try await $0.markRead(botId: id)
+            case .room(let id): try await $0.markRead(roomId: id)
             }
         }
     }
 
-    func loadOlder(threadId: String) async {
-        guard let client, let oldest = state.transcript(forThread: threadId).first else { return }
-        do {
-            let page = try await client.messages(threadId: threadId, before: oldest.id, limit: 50)
-            state.prepend(page, toThread: threadId)
-        } catch {
-            recordActionError(error)
+    struct TranscriptTarget: Hashable {
+        fileprivate enum Owner: Hashable {
+            case bot(String)
+            case room(String)
+
+            init(_ chat: Chat) {
+                switch chat {
+                case .bot(let bot): self = .bot(bot.id)
+                case .room(let room): self = .room(room.id)
+                }
+            }
         }
+
+        fileprivate let route: TranscriptRoute
+        fileprivate let owner: Owner
+        let threadID: String
+
+        fileprivate func matches(_ chat: Chat, threadID: String) -> Bool {
+            owner == Owner(chat) && self.threadID == threadID
+        }
+    }
+
+    func transcriptTarget(for chat: Chat, threadID: String) -> TranscriptTarget? {
+        guard let route = transcriptRoute else { return nil }
+        let target = TranscriptTarget(route: route, owner: .init(chat), threadID: threadID)
+        return isCurrentTranscript(target) ? target : nil
+    }
+
+    func isCurrentTranscript(_ target: TranscriptTarget) -> Bool {
+        isCurrentTranscriptRoute(target.route) && ownsTranscript(target)
+    }
+
+    func isCurrentSendDestination(_ target: TranscriptTarget, for chat: Chat, threadID: String) -> Bool {
+        !Task.isCancelled && transcriptRoute?.authority == target.route.authority
+            && target.matches(chat, threadID: threadID) && ownsTranscript(target)
+    }
+
+    func rejectedSendDraft(for chat: Chat, threadID: String) -> RejectedSendDraft? {
+        guard !rejectedSendDrafts.isEmpty,
+              let target = transcriptTarget(for: chat, threadID: threadID) else { return nil }
+        return rejectedSendDrafts[SendDestination(target)]?.first
+    }
+
+    func takeRejectedSendDraft(_ id: String, for chat: Chat, threadID: String) -> RejectedSendDraft? {
+        guard let target = transcriptTarget(for: chat, threadID: threadID) else { return nil }
+        let destination = SendDestination(target)
+        guard var drafts = rejectedSendDrafts[destination],
+              let index = drafts.firstIndex(where: { $0.id == id }) else { return nil }
+        let draft = drafts.remove(at: index)
+        rejectedSendDrafts[destination] = drafts.isEmpty ? nil : drafts
+        return draft
+    }
+
+    private func ownsTranscript(_ target: TranscriptTarget) -> Bool {
+        switch target.owner {
+        case .bot(let id):
+            guard let bot = state.bot(id) else { return false }
+            return bot.threadId == target.threadID || bot.tasks?.contains { $0.threadId == target.threadID } == true
+        case .room(let id):
+            return state.rooms.contains { $0.id == id && $0.threadId == target.threadID }
+        }
+    }
+
+    func loadOlder(in target: TranscriptTarget) async -> Bool {
+        guard isCurrentTranscript(target), let oldest = state.transcript(forThread: target.threadID).first else { return false }
+        return await loadTranscriptPage(in: target, before: oldest.id)
     }
 
     /// Fetch the newest page of messages for a thread that was hydrated
@@ -2634,15 +2911,24 @@ final class Session: ObservableObject {
     /// on open is the repair for both, and `merge` deduplicates by message
     /// id, so a thread that was already complete pays one redundant fetch
     /// and changes nothing.
-    func loadInitialMessages(threadId: String) async {
-        guard let client else { return }
+    func loadInitialMessages(in target: TranscriptTarget) async {
+        _ = await loadTranscriptPage(in: target, before: nil)
+    }
+
+    private func loadTranscriptPage(in target: TranscriptTarget, before cursor: String?) async -> Bool {
+        guard let client, isCurrentTranscript(target) else { return false }
         do {
-            // No `before:` — returns the newest 50, which includes the stub
-            // message already in state.  merge() deduplicates by message id.
-            let page = try await client.messages(threadId: threadId)
-            state.merge(page, intoThread: threadId)
+            let page = try await client.messages(threadId: target.threadID, before: cursor)
+            guard isCurrentTranscript(target) else { return false }
+            if cursor == nil {
+                state.mergeLatestPage(page, intoThread: target.threadID)
+            } else {
+                state.prepend(page, toThread: target.threadID)
+            }
+            return true
         } catch {
-            recordActionError(error)
+            if isCurrentTranscript(target) { recordActionError(error) }
+            return false
         }
     }
 
@@ -2658,11 +2944,14 @@ final class Session: ObservableObject {
     /// bulk hydrate: the launch fetch stays at one message per thread, and
     /// this runs when the chat list goes live, off the launch path.
     func backfillStubThreads() async {
-        let threadIds = state.bots.map(\.threadId) + state.rooms.map(\.threadId)
-        for threadId in threadIds {
-            guard (state.messages[threadId]?.count ?? 0) < 50,
-                  state.hasMore[threadId] ?? true else { continue }
-            await loadInitialMessages(threadId: threadId)
+        guard let route = transcriptRoute else { return }
+        let targets = state.bots.map { TranscriptTarget(route: route, owner: .bot($0.id), threadID: $0.threadId) }
+            + state.rooms.map { TranscriptTarget(route: route, owner: .room($0.id), threadID: $0.threadId) }
+        for target in targets {
+            guard isCurrentTranscriptRoute(route) else { return }
+            guard (state.messages[target.threadID]?.count ?? 0) < 50,
+                  state.hasMore[target.threadID] ?? true else { continue }
+            await loadInitialMessages(in: target)
         }
     }
 
@@ -2741,23 +3030,31 @@ final class Session: ObservableObject {
         // Only a retained, non-active thread needs its own page; the active
         // thread already lives on the bot. Reading never consults busy —
         // that guard stays on switching alone.
-        guard state.viewThread(botId: bot.id, threadId: task.threadId) else { return }
-        guard let client else {
-            state.threadTranscriptFailed(threadId: task.threadId)
-            return
+        if let target = transcriptTarget(for: .bot(bot), threadID: task.threadId) {
+            await loadViewedThread(in: target, botID: bot.id)
         }
-        guard threadViewFetches.insert(task.threadId).inserted else { return }
-        defer { threadViewFetches.remove(task.threadId) }
+    }
+
+    private func loadViewedThread(in target: TranscriptTarget, botID: String) async {
+        guard let client, isCurrentTranscript(target),
+              state.viewThread(botId: botID, threadId: target.threadID),
+              threadViewFetches.insert(target).inserted else { return }
+        defer {
+            threadViewFetches.remove(target)
+            if transcriptRoute == target.route, state.loadingThread[target.threadID] == true {
+                state.threadTranscriptFailed(threadId: target.threadID)
+            }
+        }
         do {
-            let page = try await client.messages(threadId: task.threadId)
+            let page = try await client.messages(threadId: target.threadID)
+            guard isCurrentTranscript(target) else { return }
             state.threadTranscriptLoaded(
-                threadId: task.threadId,
+                threadId: target.threadID,
                 messages: page.messages,
                 hasMore: page.hasMore
             )
         } catch {
-            state.threadTranscriptFailed(threadId: task.threadId)
-            recordActionError(error)
+            if isCurrentTranscript(target) { recordActionError(error) }
         }
     }
 
@@ -2770,12 +3067,10 @@ final class Session: ObservableObject {
     /// one — the store answers whether a fetch is still needed, so only a
     /// fetched page suppresses it; frames that landed first are buffered
     /// and merge after the page instead.
-    func ensureViewedThreadLoaded() async {
-        guard let botId = state.viewedBotId, let threadId = state.viewedThreadId,
-              let bot = state.bot(botId),
-              let task = bot.tasks?.first(where: { $0.threadId == threadId })
-        else { return }
-        await viewThread(task, for: bot)
+    func ensureViewedThreadLoaded(in target: TranscriptTarget) async {
+        guard case .bot(let id) = target.owner,
+              state.viewingThreadId(forBotId: id) == target.threadID else { return }
+        await loadViewedThread(in: target, botID: id)
     }
 
     func renameTask(_ task: BotTask, for bot: Bot, title: String) async {
@@ -4469,16 +4764,14 @@ final class Session: ObservableObject {
     }
 
     struct TranscriptExportRoute: Equatable {
-        fileprivate let pairing: Int
-        fileprivate let route: Int
+        fileprivate let route: TranscriptRoute
     }
 
     var transcriptExportRoute: TranscriptExportRoute? {
         // A host change can leave the previous host's roster on screen
         // while the new host connects, even when their thread IDs overlap.
-        guard client != nil, transcriptExportRosterRoute?.pairing == pairingGeneration,
-              transcriptExportRosterRoute?.host == notificationHostGeneration else { return nil }
-        return TranscriptExportRoute(pairing: pairingGeneration, route: notificationRouteGeneration)
+        guard let route = transcriptRoute, transcriptExportRosterAuthority == route.authority else { return nil }
+        return TranscriptExportRoute(route: route)
     }
 
     private func canExportTranscript(threadId: String, route: TranscriptExportRoute) -> Bool {
@@ -4865,15 +5158,20 @@ final class Session: ObservableObject {
     /// reading `actionError` to find out would mean clearing a message the
     /// user may be looking at.
     @discardableResult
-    private func perform(quietly: Bool = false, _ body: (CompanionClient) async throws -> Void) async -> Bool {
-        guard let client else { return false }
+    private func perform(
+        quietly: Bool = false, from route: TranscriptRoute? = nil,
+        _ body: (CompanionClient) async throws -> Void
+    ) async -> Bool {
+        guard let client, route.map(isCurrentTranscriptRoute) ?? true else { return false }
         do {
             try await body(client)
             return true
         } catch let error as APIError where error.isUnauthorized {
+            guard route.map(isCurrentTranscriptRoute) ?? true else { return false }
             status = .unauthorized
             return false
         } catch {
+            guard route.map(isCurrentTranscriptRoute) ?? true else { return false }
             if !quietly { recordActionError(error) }
             return false
         }
