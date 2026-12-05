@@ -116,6 +116,30 @@ struct CodexAppServerRunnerQuestionTests {
         #expect(state.messages[threadId]?.map(\.text) == ["Earlier assistant reply", "Prompt before a question", "Reply continues"])
     }
 
+    @Test func displayFieldsAllowTabsAndLineFeedsAndRejectOtherLineSeparators() throws {
+        let normal = CodexPresetFixture.modelQuestion
+        let originals = ["Choose a direction", "Which direction should I take?", "Use the first option"]
+        func decode(_ json: String) throws -> CodexPresetInput? {
+            let questions = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[String: Any]])
+            return CodexPresetInput(wireId: .integer(42), params: ["questions": questions])
+        }
+
+        let supported = originals.reduce(normal) { json, original in
+            json.replacingOccurrences(of: original, with: #"First\tChoice\nDetails"#)
+        }
+        let question = try #require(try decode(supported)?.question)
+        #expect(question.title == "First\tChoice\nDetails")
+        #expect(question.prompt == "First\tChoice\nDetails")
+        #expect(question.choices.first?.detail == "First\tChoice\nDetails")
+
+        for original in originals {
+            for separator in [#"\u0085"#, #"\u2028"#, #"\u2029"#] {
+                let invalid = normal.replacingOccurrences(of: original, with: "First\(separator)Details")
+                #expect(try decode(invalid) == nil, "\(original) contains \(separator)")
+            }
+        }
+    }
+
     @Test func unprovenQuestionRequestsFailClosed() async throws {
         let fixture = CodexPresetFixture()
         let mailbox = NativeMacPresetQuestions()

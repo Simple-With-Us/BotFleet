@@ -211,11 +211,12 @@ struct CodexPresetInput: Sendable {
         return value
     }
 
+    private static let disallowedDisplayCharacters = CharacterSet.controlCharacters.union(.newlines)
+        .subtracting(CharacterSet(charactersIn: "\t\n"))
+
     private static func displayText(_ field: Any?, limit: Int) -> String? {
         guard let text = field as? String, text.utf8.count <= limit,
-              !text.unicodeScalars.contains(where: {
-                  CharacterSet.controlCharacters.contains($0) && $0.value != 9 && $0.value != 10
-              }) else { return nil }
+              !text.unicodeScalars.contains(where: disallowedDisplayCharacters.contains) else { return nil }
         let redacted = Redact.redactSecretsInText(text)
         return redacted.utf8.count <= limit ? redacted : nil
     }
