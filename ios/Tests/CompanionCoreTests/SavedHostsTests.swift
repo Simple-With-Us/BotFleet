@@ -199,6 +199,43 @@ final class SavedHostsTests: XCTestCase {
         do { try await store.upsert(changed); XCTFail("Remote origin remains immutable") }
         catch { XCTAssertEqual(error as? SavedHostError, .differentOrigin) }
     }
+    func testReplacingUntestedAddressRejectsStaleSnapshotsAndNewPlacementReferences() async throws {
+        let (file, store) = try temporaryStore()
+        let second = HostStore(fileURL: file)
+        let host = HostRecord(name: "Original", origin: try HostOrigin("https://fixture.test"))
+        let origin = try HostOrigin("https://other.test")
+        try await store.upsert(host)
+        var renamed = host
+        renamed.name = "Renamed"
+        try await second.upsert(renamed)
+        do { _ = try await store.replaceUntestedAddress(of: host, with: origin); XCTFail("A stale snapshot must not replace the rename") }
+        catch { XCTAssertEqual(error as? SavedHostError, .addressEditUnavailable) }
+        let selection = PlacementSelection(mode: .serverFirst, serverID: renamed.id)
+        try await second.recordApplied(selection)
+        do { _ = try await store.replaceUntestedAddress(of: renamed, with: origin); XCTFail("An applied placement must be preserved") }
+        catch { XCTAssertEqual(error as? SavedHostError, .addressEditUnavailable) }
+        try await second.recordApplied(PlacementSelection())
+
+        var pinned = renamed
+        pinned.hostId = "server:11111111-1111-4111-8111-111111111111"
+        try await second.upsert(pinned)
+        do { _ = try await store.replaceUntestedAddress(of: renamed, with: origin); XCTFail("A new pin must be preserved") }
+        catch { XCTAssertEqual(error as? SavedHostError, .addressEditUnavailable) }
+        let records = try await store.hosts()
+        XCTAssertEqual(records, [.thisMac, pinned])
+    }
+    func testReplacingUntestedAddressCannotOverwriteUnreadableStore() async throws {
+        let (file, store) = try temporaryStore()
+        let host = HostRecord(name: "Original", origin: try HostOrigin("https://fixture.test"))
+        try await store.upsert(host)
+        let corrupt = Data("malformed fixture".utf8)
+        try corrupt.write(to: file)
+        do {
+            _ = try await store.replaceUntestedAddress(of: host, with: HostOrigin("https://other.test"))
+            XCTFail("Unreadable metadata must remain untouched")
+        } catch { XCTAssertEqual(error as? SavedHostError, .unreadableStore) }
+        XCTAssertEqual(try Data(contentsOf: file), corrupt)
+    }
     func testUppercaseUUIDPinIsAcceptedAndRemainsExact() async throws {
         let (_, store) = try temporaryStore()
         let remote = HostRecord(name: "Server", origin: try HostOrigin("https://fixture.test"), hostId: "server:ABCDEF12-1234-4123-8123-ABCDEF123456")
@@ -383,16 +420,18 @@ final class ServerHandshakeTests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [SavedHostURLProtocol.self]
         let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }
         let origin = try HostOrigin("https://fixture.test")
-        let gate = try HostGateCredential(origin: origin, token: RedactedSecret("fixture-gate"))
+        let gateToken = UUID().uuidString
+        let companionToken = UUID().uuidString
+        let gate = try HostGateCredential(origin: origin, token: RedactedSecret(gateToken))
         let endpoint = CompanionEndpoint(url: origin.url.absoluteString, kind: .hosted, priority: 0)!
         let connection = Connection(name: "Fixture", host: endpoint.host, port: endpoint.port, activeEndpoint: endpoint)
         SavedHostURLProtocol.reply = { request in
             XCTAssertEqual(request.url!.path, "/api/config")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "x-botfleet-gate-token"), "fixture-gate")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-companion")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-botfleet-gate-token"), gateToken)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(companionToken)")
             return (200, [:])
         }
-        _ = try await CompanionClient(connection: connection, token: "fixture-companion", session: session, gateCredential: gate).config()
+        _ = try await CompanionClient(connection: connection, token: companionToken, session: session, gateCredential: gate).config()
         let other = Connection(name: "Other", host: "other.test", port: 8799)
         SavedHostURLProtocol.reply = { _ in XCTFail("Wrong origin must not make a request"); return (200, [:]) }
         do { _ = try await CompanionClient(connection: other, token: nil, session: session, gateCredential: gate).config(); XCTFail("Wrong origin must fail") }
