@@ -231,6 +231,8 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     /// as `queueId`; drain stamps the same value on the real user line so
     /// the pending chip can retire. Absent on ordinary messages.
     public var queueId: String? = nil
+    /// The submitting phone's receipt identifier, separate from both server IDs.
+    public var clientNonce: UUID? = nil
     /// Client-only: this row is still waiting in the in-memory steer-queue
     /// and has not been appended to the transcript yet.
     public var queued: Bool? = nil
@@ -252,9 +254,13 @@ public struct QueuedSend: Hashable, Sendable {
     public enum Delivery: Hashable, Sendable {
         case awaitingReceipt
         case unconfirmed
+        /// The host acknowledged this submission nonce. Wait for its exact user row.
+        case confirmedByNonce
     }
 
     public var queueId: String
+    /// Survives promotion from the local ID to the server queue ID.
+    public let clientNonce: UUID?
     /// Wire prompt (`composeMessage`), shown on the pill and sent to the harness.
     public var text: String
     /// Composer text before attachment tags were folded in; used when editing
@@ -277,9 +283,11 @@ public struct QueuedSend: Hashable, Sendable {
         attachments: [PendingChatAttachment] = [],
         queued: Bool = true,
         at: Double = Date().timeIntervalSince1970 * 1000,
-        delivery: Delivery? = nil
+        delivery: Delivery? = nil,
+        clientNonce: UUID? = nil
     ) {
         self.queueId = queueId
+        self.clientNonce = clientNonce
         self.text = text
         self.rawText = rawText
         self.attachments = attachments
@@ -297,6 +305,24 @@ public struct SendMessageResult: Codable, Hashable, Sendable {
     public var queueId: String?
     public var threadId: String?
     public var ignored: String?
+    public var clientNonce: UUID?
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, queued, steered, queueId, threadId, ignored, clientNonce
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let body = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try body.decodeIfPresent(Bool.self, forKey: .ok)
+        queued = try body.decodeIfPresent(Bool.self, forKey: .queued)
+        steered = try body.decodeIfPresent(Bool.self, forKey: .steered)
+        queueId = try body.decodeIfPresent(String.self, forKey: .queueId)
+        threadId = try body.decodeIfPresent(String.self, forKey: .threadId)
+        ignored = try body.decodeIfPresent(String.self, forKey: .ignored)
+        // Only an absent field identifies a legacy reply. Malformed echoes
+        // are an ambiguous transport result, including an explicit null.
+        clientNonce = body.contains(.clientNonce) ? try body.decode(UUID.self, forKey: .clientNonce) : nil
+    }
 }
 
 // MARK: - Bots and rooms

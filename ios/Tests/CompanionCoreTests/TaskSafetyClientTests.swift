@@ -110,17 +110,20 @@ final class TaskSafetyClientTests: XCTestCase {
     }
 
     func testBotSendBindsDisplayedTaskAndPendingIdempotencyKey() async throws {
+        let nonce = UUID()
         _ = try await client.send(
             text: "Review this",
             toBot: "bot-1",
             threadId: "task-visible",
-            idempotencyKey: "pending-uuid"
+            idempotencyKey: "pending-uuid",
+            clientNonce: nonce
         )
 
         let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
         XCTAssertEqual(request.method, "POST")
         XCTAssertEqual(request.path, "/api/bots/bot-1/messages")
         XCTAssertEqual(try json(request.body), [
+            "clientNonce": nonce.uuidString,
             "idempotencyKey": "pending-uuid",
             "text": "Review this",
             "threadId": "task-visible",
@@ -133,33 +136,40 @@ final class TaskSafetyClientTests: XCTestCase {
             responseBody: Data(#"{"ok":true,"queued":true,"queueId":"q-viewed","threadId":"task-b"}"#.utf8)
         )
 
+        let nonce = UUID()
         let result = try await client.send(
             text: "When you can",
             toBot: "bot-1",
             otherThread: "task-b",
-            idempotencyKey: "viewed-uuid"
+            idempotencyKey: "viewed-uuid",
+            clientNonce: nonce
         )
 
         let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
         XCTAssertEqual(request.method, "POST")
         XCTAssertEqual(request.path, "/api/bots/bot-1/threads/task-b/messages")
-        XCTAssertEqual(try json(request.body), ["idempotencyKey": "viewed-uuid", "text": "When you can"])
+        XCTAssertEqual(try json(request.body), [
+            "clientNonce": nonce.uuidString, "idempotencyKey": "viewed-uuid", "text": "When you can",
+        ])
         XCTAssertEqual(result.queued, true)
         XCTAssertEqual(result.queueId, "q-viewed")
         XCTAssertEqual(result.threadId, "task-b")
     }
 
     func testRoomSendBindsDisplayedTaskAndPendingIdempotencyKey() async throws {
+        let nonce = UUID()
         try await client.send(
             text: "Compare options",
             toRoom: "room-1",
             threadId: "room-task-visible",
-            idempotencyKey: "pending-room-uuid"
+            idempotencyKey: "pending-room-uuid",
+            clientNonce: nonce
         )
 
         let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
         XCTAssertEqual(request.path, "/api/groups/room-1/messages")
         XCTAssertEqual(try json(request.body), [
+            "clientNonce": nonce.uuidString,
             "idempotencyKey": "pending-room-uuid",
             "text": "Compare options",
             "threadId": "room-task-visible",
@@ -178,6 +188,7 @@ final class TaskSafetyClientTests: XCTestCase {
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
         XCTAssertEqual(body["text"] as? String, "original")
         XCTAssertEqual(body["threadId"] as? String, "task-visible")
+        XCTAssertNil(body["clientNonce"])
         let linked = try XCTUnwrap(body["recording"] as? [String: String])
         XCTAssertEqual(linked["path"], "/api/attachments/one.wav")
         XCTAssertEqual(linked["transcript"], "original")
@@ -233,12 +244,14 @@ final class TaskSafetyClientTests: XCTestCase {
 
     func testSendCanSurfaceALostResponseWithoutASecondPost() async throws {
         TaskSafetyRequestStub.reset(failFirstTransport: true)
+        let nonce = UUID()
         do {
             _ = try await client.send(
                 text: "Could have arrived",
                 toBot: "bot-1",
                 threadId: "task-visible",
                 idempotencyKey: "single-attempt",
+                clientNonce: nonce,
                 retryOnTransportFailure: false
             )
             XCTFail("expected the original transport error")
@@ -247,6 +260,7 @@ final class TaskSafetyClientTests: XCTestCase {
         }
         let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
         XCTAssertEqual(try json(request.body)["idempotencyKey"], "single-attempt")
+        XCTAssertEqual(try json(request.body)["clientNonce"], nonce.uuidString)
     }
 
     func testQueueCancellationRequiresAnAffirmativeReceipt() async throws {
@@ -262,6 +276,22 @@ final class TaskSafetyClientTests: XCTestCase {
             XCTAssertEqual(confirmed, receipt == #"{"ok":true}"#)
             let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
             XCTAssertEqual(request.path, "/api/bots/bot-1/queue/queue-a")
+        }
+    }
+
+    func testAMalformedNonceEchoLeavesOneUnconfirmedAttempt() async throws {
+        for response in [#"{"ok":true,"clientNonce":null}"#, #"{"ok":true,"clientNonce":"wrong-format"}"#] {
+            TaskSafetyRequestStub.reset(statusCode: 202, responseBody: Data(response.utf8))
+            do {
+                _ = try await client.send(
+                    text: "Unknown delivery", toBot: "bot-1", threadId: "task-visible",
+                    idempotencyKey: "single-attempt", clientNonce: UUID(), retryOnTransportFailure: false
+                )
+                XCTFail("Expected an ambiguous reply")
+            } catch {
+                XCTAssertEqual(SendDelivery(failure: error), .unconfirmed)
+            }
+            XCTAssertEqual(TaskSafetyRequestStub.captured().count, 1)
         }
     }
 

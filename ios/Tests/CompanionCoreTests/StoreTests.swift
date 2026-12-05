@@ -800,6 +800,255 @@ final class StoreTests: XCTestCase {
         XCTAssertNil(state.pendingQueued[threadID])
     }
 
+    func testEarlyNonceReceiptWinsOverLateFailureForTheExactUserSend() throws {
+        let threadID = "the-senders-thread"
+        let nonce = UUID()
+        let otherNonce = UUID()
+        var state = CompanionState()
+        let pending = try XCTUnwrap(state.rememberPendingSend(
+            threadId: threadID, id: nonce.uuidString, text: "same words", queued: false,
+            delivery: .awaitingReceipt, clientNonce: nonce
+        ))
+        let otherPending = try XCTUnwrap(state.rememberPendingSend(
+            threadId: threadID, id: otherNonce.uuidString, text: "same words", queued: false,
+            delivery: .awaitingReceipt, clientNonce: otherNonce
+        ))
+
+        let data = Data("""
+        {"kind":"message","seq":42,"threadId":"\(threadID)","message":{
+          "id":"server-row","role":"user","kind":"text","at":234,"text":"same words","clientNonce":"\(nonce.uuidString.lowercased())"
+        }}
+        """.utf8)
+        let reply = try JSONDecoder().decode(StreamFrame.self, from: data)
+        guard case let .message(reportedThreadID, receipt) = reply.frame else {
+            return XCTFail("Expected a settled user message frame")
+        }
+        XCTAssertEqual(reportedThreadID, threadID)
+        XCTAssertEqual(receipt.clientNonce, nonce)
+        state.apply(.message(threadId: "another-thread", message: receipt))
+        var bot = receipt
+        bot.id = "bot-row"
+        bot.role = .bot
+        state.apply(.message(threadId: threadID, message: bot))
+        state.apply(.message(threadId: threadID, message: message("legacy-same-text", text: "same words")))
+        XCTAssertEqual(state.pendingQueued[threadID], [pending, otherPending])
+
+        state.apply(reply)
+        XCTAssertEqual(state.pendingQueued[threadID], [otherPending])
+        // The transcript can be paged out before the POST comes back.
+        state.messages.removeValue(forKey: threadID)
+        var rejected = state
+        XCTAssertEqual(rejected.settlePendingSend(
+            .rejected, pending: pending, threadId: threadID, priorUserMessageIDs: []
+        ), .accepted(queueID: nil))
+        XCTAssertEqual(state.settlePendingSend(
+            SendDelivery(failure: APIError.transport("fixture response lost")), pending: pending,
+            threadId: threadID, priorUserMessageIDs: []
+        ), .accepted(queueID: nil))
+        XCTAssertEqual(state.pendingQueued[threadID], [otherPending])
+    }
+
+    func testAnUnknownHostKeepsAnAmbiguousSendUntilItsNativeIDArrives() throws {
+        let nonce = UUID()
+        let threadID = "legacy-thread"
+        var state = CompanionState()
+        let pending = try XCTUnwrap(state.rememberPendingSend(
+            threadId: threadID, id: nonce.uuidString, text: "same words", queued: false,
+            delivery: .awaitingReceipt, clientNonce: nonce
+        ))
+        state.apply(.message(threadId: threadID, message: message("legacy-other-id", text: "same words")))
+        XCTAssertEqual(state.settlePendingSend(
+            .unconfirmed, pending: pending, threadId: threadID, priorUserMessageIDs: []
+        ), .unconfirmed)
+        XCTAssertEqual(state.pendingQueued[threadID]?.first?.delivery, .unconfirmed)
+        let legacyReceipt = message(nonce.uuidString, text: "same words")
+        XCTAssertNil(legacyReceipt.clientNonce)
+        state.apply(.message(threadId: threadID, message: legacyReceipt))
+        XCTAssertNil(state.pendingQueued[threadID])
+    }
+
+    func testMatchingAcknowledgementDisablesTextFallbackBeforeAndAfterTheResponse() throws {
+        let sample = try fleet()
+        let threadID = try XCTUnwrap(sample.bots.first?.threadId)
+        let nonce = UUID()
+        var state = CompanionState()
+        state.hydrate(sample)
+        state.apply(.message(threadId: threadID, message: message("foreign-before-send", text: "same words")))
+        let priorIDs = Set(state.transcript(forThread: threadID).map(\.id))
+        let pending = try XCTUnwrap(state.rememberPendingSend(
+            threadId: threadID, id: nonce.uuidString, text: "same words", queued: false,
+            delivery: .awaitingReceipt, clientNonce: nonce
+        ))
+        state.apply(.message(threadId: threadID, message: message("foreign-before-ack", text: "same words")))
+        let receipt = try JSONDecoder().decode(SendMessageResult.self, from: Data("""
+        {"ok":true,"clientNonce":"\(nonce.uuidString.lowercased())"}
+        """.utf8))
+        let outcome = SendDelivery(receipt: receipt, threadID: threadID, clientNonce: nonce)
+        XCTAssertEqual(state.settlePendingSend(
+            outcome, pending: pending, threadId: threadID, priorUserMessageIDs: priorIDs
+        ), .accepted(queueID: nil, requiresExactReceipt: true))
+        XCTAssertEqual(state.pendingQueued[threadID]?.first?.delivery, .confirmedByNonce)
+
+        state.apply(.message(threadId: threadID, message: message("foreign-after-ack", text: "same words")))
+        var snapshot = sample
+        snapshot.bots[0].messages = [message("foreign-on-hydrate", text: "same words")]
+        state.hydrate(snapshot)
+        XCTAssertEqual(state.pendingQueued[threadID]?.first?.delivery, .confirmedByNonce)
+
+        var landed = message("actual-submission", text: "same words")
+        landed.clientNonce = nonce
+        state.apply(.message(threadId: threadID, message: landed))
+        XCTAssertNil(state.pendingQueued[threadID])
+    }
+
+    func testMismatchedAcknowledgementRemainsAmbiguousUntilExactTranscriptProof() throws {
+        let threadID = "original-thread"
+        let nonce = UUID()
+        var state = CompanionState()
+        let pending = try XCTUnwrap(state.rememberPendingSend(
+            threadId: threadID, id: nonce.uuidString, text: "same words", queued: false,
+            delivery: .awaitingReceipt, clientNonce: nonce
+        ))
+        let receipt = try JSONDecoder().decode(SendMessageResult.self, from: Data("""
+        {"ok":true,"queued":true,"queueId":"other-queue","clientNonce":"\(UUID().uuidString)"}
+        """.utf8))
+        let outcome = SendDelivery(receipt: receipt, threadID: threadID, clientNonce: nonce)
+        XCTAssertEqual(state.settlePendingSend(
+            outcome, pending: pending, threadId: threadID, priorUserMessageIDs: []
+        ), .unconfirmed)
+        state.apply(.message(threadId: threadID, message: message("foreign-after-mismatch", text: "same words")))
+        XCTAssertEqual(state.pendingQueued[threadID]?.first?.delivery, .unconfirmed)
+        XCTAssertEqual(state.pendingQueued[threadID]?.first?.queueId, nonce.uuidString)
+
+        var landed = message("actual-submission", text: "same words")
+        landed.clientNonce = nonce
+        state.mergeLatestPage(ThreadPage(messages: [landed], hasMore: false), intoThread: threadID)
+        XCTAssertNil(state.pendingQueued[threadID])
+    }
+
+    func testAnAcceptedLegacyHostStillRetiresTheMatchingNewText() throws {
+        let threadID = "legacy-confirmed-thread"
+        let nonce = UUID()
+        var state = CompanionState()
+        let pending = try XCTUnwrap(state.rememberPendingSend(
+            threadId: threadID, id: nonce.uuidString, text: "legacy accepted", queued: false,
+            delivery: .awaitingReceipt, clientNonce: nonce
+        ))
+        state.apply(.message(threadId: threadID, message: message("legacy-confirmed", text: "legacy accepted")))
+        let receipt = try JSONDecoder().decode(SendMessageResult.self, from: Data(#"{"ok":true}"#.utf8))
+        XCTAssertNil(receipt.clientNonce)
+        let outcome = SendDelivery(receipt: receipt, threadID: threadID, clientNonce: nonce)
+        XCTAssertEqual(state.settlePendingSend(
+            outcome, pending: pending, threadId: threadID, priorUserMessageIDs: []
+        ), .accepted(queueID: nil))
+        XCTAssertNil(state.pendingQueued[threadID])
+    }
+
+    func testQueuePromotionPreservesTheNonceAndScopesLegacyQueueEvidence() throws {
+        let nonce = UUID()
+        let threadID = "queued-thread"
+        var state = CompanionState()
+        let pending = try XCTUnwrap(state.rememberPendingSend(
+            threadId: threadID, id: nonce.uuidString, text: "add this later", queued: false,
+            delivery: .awaitingReceipt, clientNonce: nonce
+        ))
+        var otherThread = message("other-user", text: "add this later")
+        otherThread.queueId = "older-host-queue"
+        state.apply(.message(threadId: "other-thread", message: otherThread))
+        let receiptBody = try JSONDecoder().decode(SendMessageResult.self, from: Data("""
+        {"ok":true,"queued":true,"queueId":"older-host-queue","clientNonce":"\(nonce.uuidString)"}
+        """.utf8))
+        XCTAssertEqual(state.settlePendingSend(
+            SendDelivery(receipt: receiptBody, threadID: threadID, clientNonce: nonce),
+            pending: pending, threadId: threadID, priorUserMessageIDs: []
+        ), .accepted(queueID: "older-host-queue", requiresExactReceipt: true))
+        XCTAssertEqual(state.pendingQueued[threadID]?.first?.queueId, "older-host-queue")
+        XCTAssertEqual(state.pendingQueued[threadID]?.first?.clientNonce, nonce)
+        XCTAssertEqual(state.pendingQueued[threadID]?.first?.delivery, .confirmedByNonce)
+        var wrong = message("different-phone", text: "add this later")
+        wrong.clientNonce = UUID()
+        wrong.queueId = "older-host-queue"
+        state.apply(.message(threadId: threadID, message: wrong))
+        XCTAssertEqual(state.pendingQueued[threadID]?.count, 1)
+        var receipt = message("accepted-user", text: "add this later")
+        receipt.clientNonce = nonce
+        state.apply(.message(threadId: threadID, message: receipt))
+        XCTAssertNil(state.pendingQueued[threadID])
+    }
+
+    func testNonceReconcilesFromFleetAndEachTranscriptPage() throws {
+        enum Source: CaseIterable {
+            case fleetBot, fleetRoom, newest, older, search, retained, streamPatch
+        }
+        let sample = try fleet()
+        let botThreadID = try XCTUnwrap(sample.bots.first?.threadId)
+        let roomThreadID = try XCTUnwrap(sample.groups.first?.threadId)
+        for source in Source.allCases {
+            let threadID = source == .fleetRoom ? roomThreadID : botThreadID
+            let nonce = UUID()
+            var state = CompanionState()
+            state.hydrate(sample)
+            state.rememberPendingSend(
+                threadId: threadID, id: nonce.uuidString, text: "from this phone", queued: false,
+                delivery: .unconfirmed, clientNonce: nonce
+            )
+            var row = message("landed", text: "from this phone")
+            row.clientNonce = nonce
+            let page = ThreadPage(messages: [row], hasMore: false)
+            switch source {
+            case .fleetBot:
+                var next = sample
+                next.bots[0].messages = [row]
+                state.hydrate(next)
+            case .fleetRoom:
+                var next = sample
+                next.groups[0].messages = [row]
+                state.hydrate(next)
+            case .newest:
+                state.mergeLatestPage(page, intoThread: threadID)
+            case .older:
+                state.prepend(page, toThread: threadID)
+            case .search:
+                state.merge(page, intoThread: threadID)
+            case .retained:
+                state.threadTranscriptLoaded(threadId: threadID, messages: page.messages, hasMore: page.hasMore)
+            case .streamPatch:
+                state.apply(StreamFrame(frame: .messagePatch(threadId: threadID, message: row), seq: 12))
+            }
+            XCTAssertNil(state.pendingQueued[threadID], "receipt from \(source)")
+            XCTAssertTrue(state.transcript(forThread: threadID).contains(row))
+        }
+    }
+
+    func testEarlyReceiptSettlesOnlyItsParkedOriginPairing() throws {
+        let threadID = "shared-thread-id"
+        let nonce = UUID()
+        var mac = CompanionState()
+        let pending = try XCTUnwrap(mac.rememberPendingSend(
+            threadId: threadID, id: nonce.uuidString, text: "Mac prompt", queued: false,
+            delivery: .awaitingReceipt, clientNonce: nonce
+        ))
+        var receipt = message("mac-server-row", text: "Mac prompt")
+        receipt.clientNonce = nonce
+        mac.apply(.message(threadId: threadID, message: receipt))
+        var cache = CompanionHostStateCache()
+        var server = cache.activate(pairingID: "server", parking: mac, for: "mac")
+        let serverPending = try XCTUnwrap(server.rememberPendingSend(
+            threadId: threadID, id: nonce.uuidString, text: "Server prompt", queued: false,
+            delivery: .awaitingReceipt, clientNonce: nonce
+        ))
+
+        cache.updateParkedState(pairingID: "mac") {
+            XCTAssertEqual($0.settlePendingSend(
+                .unconfirmed, pending: pending, threadId: threadID, priorUserMessageIDs: []
+            ), .accepted(queueID: nil))
+        }
+        XCTAssertEqual(server.pendingQueued[threadID], [serverPending])
+        mac = cache.activate(pairingID: "mac", parking: server, for: "server")
+        XCTAssertNil(mac.pendingQueued[threadID])
+        XCTAssertEqual(mac.transcript(forThread: threadID), [receipt])
+    }
+
     func testFetchedReceiptRetiresOnlyTheMatchingPendingRow() {
         var state = CompanionState()
         state.rememberPendingQueued(threadId: "thread", queueId: "accepted-queue", text: "same text")

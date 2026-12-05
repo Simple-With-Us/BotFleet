@@ -77,6 +77,19 @@ final class ComposerSendRecoveryTests: XCTestCase {
         )
     }
 
+    func testOnlyMatchingReceiptCanConfirmAReceiptBearingRow() {
+        let nonce = UUID()
+        var row = userMessage("server-id", text: "run this")
+        row.clientNonce = UUID()
+        XCTAssertTrue(ComposerSendRecovery.shouldRestoreClearedDraft(
+            sendSucceeded: false, clientNonce: nonce.uuidString, sentText: "run this", priorUserMessageIDs: [], transcript: [row]
+        ))
+        row.clientNonce = nonce
+        XCTAssertFalse(ComposerSendRecovery.shouldRestoreClearedDraft(
+            sendSucceeded: false, clientNonce: nonce.uuidString, sentText: "run this", priorUserMessageIDs: [], transcript: [row]
+        ))
+    }
+
     func testSlashCommandDraftPreservesNonEmptyText() {
         XCTAssertEqual(ComposerSendRecovery.slashCommandDraft(from: "ship it"), "/ship it")
         XCTAssertEqual(ComposerSendRecovery.slashCommandDraft(from: "/tasks"), "/tasks")

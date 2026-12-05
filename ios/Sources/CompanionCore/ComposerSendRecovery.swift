@@ -6,6 +6,52 @@
 // transcript.  Gate restore on whether that outgoing line actually landed.
 import Foundation
 
+public enum SendDelivery: Equatable, Sendable {
+    case accepted(queueID: String?, requiresExactReceipt: Bool = false)
+    case rejected
+    case unconfirmed
+    case ignored(String)
+
+    public init(receipt: SendMessageResult, threadID: String, clientNonce: UUID) {
+        guard receipt.ok != false,
+              receipt.threadId == nil || receipt.threadId == threadID,
+              receipt.clientNonce == nil || receipt.clientNonce == clientNonce else {
+            self = .unconfirmed
+            return
+        }
+        let requiresExactReceipt = receipt.clientNonce != nil
+        if let ignored = receipt.ignored, !ignored.isEmpty {
+            self = .ignored(ignored)
+        } else if receipt.queued == true {
+            if let id = receipt.queueId, !id.isEmpty {
+                self = .accepted(queueID: id, requiresExactReceipt: requiresExactReceipt)
+            } else {
+                self = .unconfirmed
+            }
+        } else {
+            self = receipt.ok == true || receipt.steered == true
+                ? .accepted(queueID: nil, requiresExactReceipt: requiresExactReceipt) : .unconfirmed
+        }
+    }
+
+    public init(failure: Error) {
+        // A timeout or gateway error can follow an accepted POST.
+        switch failure {
+        case APIError.badURL:
+            self = .rejected
+        case let APIError.status(code, _) where [400, 401, 403, 404, 409, 413, 415, 422].contains(code):
+            self = .rejected
+        default:
+            self = .unconfirmed
+        }
+    }
+
+    public var accepted: Bool {
+        if case .accepted = self { return true }
+        return false
+    }
+}
+
 public enum ComposerSendRecovery {
     /// Whether to put a cleared draft back after `send` reports failure.
     public static func shouldRestoreClearedDraft(
@@ -29,13 +75,26 @@ public enum ComposerSendRecovery {
         clientNonce: String,
         sentText: String,
         priorUserMessageIDs: Set<String>,
-        transcript: [Message]
+        transcript: [Message],
+        allowLegacyText: Bool = true
     ) -> Bool {
+        let nonce = UUID(uuidString: clientNonce)
         for message in transcript where message.role == .user {
-            if message.id == clientNonce || message.queueId == clientNonce { return true }
-            if !priorUserMessageIDs.contains(message.id), message.text == sentText { return true }
+            if matchesReceipt(message, pendingID: clientNonce, clientNonce: nonce) { return true }
+            if allowLegacyText, message.clientNonce == nil, message.queueId == nil,
+               !priorUserMessageIDs.contains(message.id), message.text == sentText { return true }
         }
         return false
+    }
+
+    static func matchesReceipt(
+        _ message: Message, pendingID: String, clientNonce: UUID?, queueID: String? = nil
+    ) -> Bool {
+        guard message.role == .user else { return false }
+        if let reported = message.clientNonce, let clientNonce { return reported == clientNonce }
+        if message.id == pendingID || message.id == clientNonce?.uuidString { return true }
+        guard let deliveredQueueID = message.queueId else { return false }
+        return deliveredQueueID == pendingID || deliveredQueueID == queueID || deliveredQueueID == clientNonce?.uuidString
     }
 
     /// Draft text when opening slash commands from the + sheet.

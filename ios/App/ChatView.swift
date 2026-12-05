@@ -1339,7 +1339,7 @@ struct ChatView: View {
     }
 
     @discardableResult
-    private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Bool, Never>? {
+    private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Session.MessageSendOutcome, Never>? {
         // This also cancels an in-flight permission prompt before it can
         // open the microphone after the message has already been sent.
         dictation.stop()
@@ -1396,7 +1396,7 @@ struct ChatView: View {
             if !outcome.ok, session.isCurrentSendDestination(target, for: current, threadID: displayedThreadId) {
                 restoreRejectedDraft(outcome.clientNonce)
             }
-            return outcome.ok
+            return outcome
         }
         return task
     }
@@ -1422,16 +1422,16 @@ struct ChatView: View {
         // steers nothing:  the interrupt would land on the bot's active
         // conversation, cancelling a turn the message never joined.
         if let viewed = viewedThreadId, viewed != current.threadId { return }
-        // Interrupt only once the harness has accepted the send.  A fixed
-        // 300ms sleep was a guess at how long the POST takes: on a slower run
-        // it elapsed first, the interrupt landed on the running turn, and the
-        // message was interrupted into nothing.  Waiting for the send means
-        // the queued message exists before anything cancels it.
+        // Interrupt only while this exact send is still waiting in the queue.
+        // A late acknowledgment may arrive after the send has already drained.
         guard let target = session.transcriptTarget(for: current, threadID: threadId),
               let sent = submit() else { return }
         Task {
-            guard await sent.value else { return }
-            guard session.isCurrentTranscript(target), current.threadId == target.threadID, current.busy else { return }
+            let outcome = await sent.value
+            guard outcome.ok, session.isCurrentTranscript(target), current.threadId == target.threadID, current.busy,
+                  session.state.pendingQueued[target.threadID]?.contains(where: {
+                      $0.queued && $0.clientNonce?.uuidString == outcome.clientNonce
+                  }) == true else { return }
             switch current {
             case let .bot(bot): await session.interrupt(bot: bot)
             case let .room(room): await session.interrupt(room: room)

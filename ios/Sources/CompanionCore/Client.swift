@@ -1520,11 +1520,13 @@ public struct CompanionClient: Sendable {
         toBot botId: String,
         threadId: String,
         idempotencyKey: String,
+        clientNonce: UUID? = nil,
         recording: IncomingRecording? = nil,
         busyDelivery: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce.uuidString }
         if let busyDelivery { body["busyDelivery"] = busyDelivery }
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
@@ -1548,9 +1550,11 @@ public struct CompanionClient: Sendable {
         toBot botId: String,
         otherThread threadId: String,
         idempotencyKey: String,
+        clientNonce: UUID? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
-        let body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        var body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce.uuidString }
         return try await sendIdempotent(
             try makeRequest("POST", "/api/bots/\(botId)/threads/\(threadId)/messages", body: body),
             as: SendMessageResult.self,
@@ -1605,10 +1609,12 @@ public struct CompanionClient: Sendable {
         toRoom groupId: String,
         threadId: String,
         idempotencyKey: String,
+        clientNonce: UUID? = nil,
         recording: IncomingRecording? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce.uuidString }
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
                                  "transcript": recording.transcript, "engine": recording.engine]

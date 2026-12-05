@@ -49,8 +49,10 @@ public struct CompanionState: Sendable {
     /// The harness holds those lines out of `messages[]` until drain, so
     /// the phone has to remember the 202 `queueId` or the user's words vanish.
     public var pendingQueued: [String: [QueuedSend]] = [:]
-    /// queueIds whose drain frame beat the POST continuation. One-shot.
-    public var consumedQueueIds: Set<String> = []
+    /// Legacy queue IDs whose drain frame beat the POST continuation.
+    private var consumedQueueIds: [String: Set<String>] = [:]
+    /// Exact lines already seen for sends still waiting for their HTTP result.
+    private var earlySendReceipts: [String: Set<String>] = [:]
     /// The thread open for reading when it is not its bot's active
     /// (execution) thread, with the bot that owns it. Viewing is passive:
     /// it never moves `Bot.threadId`, so the running turn keeps its target.
@@ -172,10 +174,10 @@ public struct CompanionState: Sendable {
         queued: Bool,
         rawText: String? = nil,
         attachments: [PendingChatAttachment] = [],
-        delivery: QueuedSend.Delivery? = nil
+        delivery: QueuedSend.Delivery? = nil,
+        clientNonce: UUID? = nil
     ) -> QueuedSend? {
-        if queued, consumedQueueIds.contains(id) {
-            consumedQueueIds.remove(id)
+        if queued, Self.takeReceipt(id, threadId: threadId, from: &consumedQueueIds) {
             return nil
         }
         var list = pendingQueued[threadId] ?? []
@@ -186,7 +188,8 @@ public struct CompanionState: Sendable {
             rawText: rawText,
             attachments: attachments,
             queued: queued,
-            delivery: delivery
+            delivery: delivery,
+            clientNonce: clientNonce
         )
         list.append(entry)
         pendingQueued[threadId] = list
@@ -194,19 +197,74 @@ public struct CompanionState: Sendable {
     }
 
     /// Swap a local pending id for the 202 `queueId` so drain can retire it.
-    public mutating func promotePendingSend(threadId: String, from localId: String, to queueId: String) {
-        if consumedQueueIds.contains(queueId) {
+    public mutating func promotePendingSend(
+        threadId: String, from localId: String, to queueId: String, delivery: QueuedSend.Delivery? = nil
+    ) {
+        if Self.takeReceipt(queueId, threadId: threadId, from: &consumedQueueIds) {
             cancelPendingQueued(threadId: threadId, queueId: localId)
-            consumedQueueIds.remove(queueId)
             return
         }
         var list = pendingQueued[threadId] ?? []
         if let index = list.firstIndex(where: { $0.queueId == localId }) {
             list[index].queueId = queueId
             list[index].queued = true
-            list[index].delivery = nil
+            list[index].delivery = delivery
             pendingQueued[threadId] = list
         }
+    }
+
+    /// Interpret the POST after any earlier transcript evidence has been folded.
+    /// A missing pending row cannot trigger draft recovery.
+    public mutating func settlePendingSend(
+        _ delivery: SendDelivery, pending: QueuedSend, threadId: String, priorUserMessageIDs: Set<String>
+    ) -> SendDelivery? {
+        if Self.takeReceipt(pending.queueId, threadId: threadId, from: &earlySendReceipts) {
+            return .accepted(queueID: nil)
+        }
+        guard let index = pendingQueued[threadId]?.firstIndex(of: pending) else { return nil }
+        switch delivery {
+        case .accepted(let queueID?, let requiresExactReceipt):
+            let landed = transcript(forThread: threadId).contains {
+                ComposerSendRecovery.matchesReceipt(
+                    $0, pendingID: pending.queueId, clientNonce: pending.clientNonce, queueID: queueID
+                )
+            }
+            let alreadyQueued = pendingQueued[threadId]?.contains { $0.queued && $0.queueId == queueID } == true
+            if landed || alreadyQueued {
+                cancelPendingQueued(threadId: threadId, queueId: pending.queueId)
+            } else {
+                promotePendingSend(
+                    threadId: threadId, from: pending.queueId, to: queueID,
+                    delivery: requiresExactReceipt ? .confirmedByNonce : nil
+                )
+            }
+        case .accepted(nil, let requiresExactReceipt):
+            if ComposerSendRecovery.outgoingLineLanded(
+                clientNonce: pending.queueId, sentText: pending.text, priorUserMessageIDs: priorUserMessageIDs,
+                transcript: transcript(forThread: threadId), allowLegacyText: !requiresExactReceipt
+            ) {
+                cancelPendingQueued(threadId: threadId, queueId: pending.queueId)
+            } else {
+                pendingQueued[threadId]?[index].delivery = requiresExactReceipt ? .confirmedByNonce : nil
+            }
+        case .unconfirmed:
+            pendingQueued[threadId]?[index].delivery = .unconfirmed
+        case .ignored, .rejected:
+            cancelPendingQueued(threadId: threadId, queueId: pending.queueId)
+        }
+        return delivery
+    }
+
+    public mutating func clearPendingSends() {
+        pendingQueued.removeAll()
+        consumedQueueIds.removeAll()
+        earlySendReceipts.removeAll()
+    }
+
+    private static func takeReceipt(_ id: String, threadId: String, from receipts: inout [String: Set<String>]) -> Bool {
+        guard receipts[threadId]?.remove(id) != nil else { return false }
+        if receipts[threadId]?.isEmpty == true { receipts.removeValue(forKey: threadId) }
+        return true
     }
 
     public mutating func consumePendingMatchingText(threadId: String, text: String) {
@@ -225,7 +283,7 @@ public struct CompanionState: Sendable {
         let prev = pendingQueued[threadId] ?? []
         let rest = prev.filter { $0.queueId != queueId }
         if rest.count == prev.count {
-            consumedQueueIds.insert(queueId)
+            consumedQueueIds[threadId, default: []].insert(queueId)
             return
         }
         if rest.isEmpty { pendingQueued.removeValue(forKey: threadId) }
@@ -310,6 +368,7 @@ public struct CompanionState: Sendable {
             messages[threadId] = page
         }
         if let more { hasMore[threadId] = more }
+        reconcilePendingSends(with: page, threadId: threadId)
     }
 
     /// Drop the loading flag when the first page fails. The pin stays, so
@@ -416,29 +475,38 @@ public struct CompanionState: Sendable {
         }
         for bot in fleet.bots {
             mergeHydratedPage(bot.messages, hasMore: bot.hasMore, threadId: bot.threadId)
+            reconcilePendingSends(with: bot.messages ?? [], threadId: bot.threadId, matchConfirmedText: true)
         }
         for room in fleet.groups {
             mergeHydratedPage(room.messages, hasMore: room.hasMore, threadId: room.threadId)
-        }
-        // A send already acknowledged as live can match the returning text.
-        // Queued, awaiting, and unconfirmed sends need exact receipt evidence.
-        for threadId in Array(pendingQueued.keys) {
-            reconcilePendingSends(with: messages[threadId] ?? [], threadId: threadId, matchConfirmedText: true)
+            reconcilePendingSends(with: room.messages ?? [], threadId: room.threadId, matchConfirmedText: true)
         }
     }
 
     private mutating func reconcilePendingSends(
         with page: [Message], threadId: String, matchConfirmedText: Bool = false
     ) {
-        guard let pending = pendingQueued[threadId], !page.isEmpty else { return }
-        let queueIDs = Set(page.compactMap(\.queueId))
-        let userMessages = page.filter { $0.role == .user }
-        let userIDs = Set(userMessages.map(\.id))
-        let userTexts = matchConfirmedText ? Set(userMessages.compactMap(\.text)) : []
-        for entry in pending where queueIDs.contains(entry.queueId)
-            || userIDs.contains(entry.queueId)
-            || (!entry.queued && entry.delivery == nil && userTexts.contains(entry.text)) {
-            consumePendingQueued(threadId: threadId, queueId: entry.queueId)
+        guard pendingQueued[threadId] != nil else { return }
+        for message in page {
+            reconcilePendingSend(with: message, threadId: threadId, matchConfirmedText: matchConfirmedText)
+        }
+    }
+
+    private mutating func reconcilePendingSend(with message: Message, threadId: String, matchConfirmedText: Bool) {
+        guard message.role == .user else { return }
+        if let entry = pendingQueued[threadId]?.first(where: {
+            ComposerSendRecovery.matchesReceipt(message, pendingID: $0.queueId, clientNonce: $0.clientNonce)
+        }) {
+            if entry.delivery == .awaitingReceipt {
+                earlySendReceipts[threadId, default: []].insert(entry.queueId)
+            }
+            cancelPendingQueued(threadId: threadId, queueId: entry.queueId)
+        } else if message.clientNonce == nil {
+            if let queueID = message.queueId, !queueID.isEmpty {
+                consumedQueueIds[threadId, default: []].insert(queueID)
+            } else if matchConfirmedText, let text = message.text {
+                consumePendingMatchingText(threadId: threadId, text: text)
+            }
         }
     }
 
@@ -563,6 +631,9 @@ public struct CompanionState: Sendable {
 
     public mutating func apply(_ streamFrame: StreamFrame) {
         apply(streamFrame.frame)
+        if case let .messagePatch(threadId, message) = streamFrame.frame {
+            reconcilePendingSend(with: message, threadId: threadId, matchConfirmedText: false)
+        }
     }
 
     public mutating func apply(_ frame: Frame) {
@@ -581,15 +652,7 @@ public struct CompanionState: Sendable {
 
         case let .message(threadId, message):
             let inserted = append(message, to: threadId)
-            if message.role == .user {
-                if let queueId = message.queueId, !queueId.isEmpty {
-                    consumePendingQueued(threadId: threadId, queueId: queueId)
-                } else if pendingQueued[threadId]?.contains(where: { $0.queueId == message.id }) == true {
-                    cancelPendingQueued(threadId: threadId, queueId: message.id)
-                } else if inserted, let text = message.text {
-                    consumePendingMatchingText(threadId: threadId, text: text)
-                }
-            }
+            reconcilePendingSend(with: message, threadId: threadId, matchConfirmedText: inserted)
             if supportsConversationBranches, let index = bots.firstIndex(where: { $0.threadId == threadId }) {
                 bots[index].activeLeafId = message.id
             }
