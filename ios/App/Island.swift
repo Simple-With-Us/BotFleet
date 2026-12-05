@@ -162,6 +162,11 @@ struct NeedsYouIsland: View {
     /// Show a new needs-you the moment it lands; never re-show one the user
     /// put away; fold away when it is answered elsewhere.
     private func reconcile() {
+#if DEBUG
+        // The roster remains mounted beside the chat on iPad. Keep its tap
+        // dismissal layer out of the software keyboard fixture.
+        guard !ChatFirstKeystrokeProbe.isRequested() else { return }
+#endif
         guard let update, update.kind == .needsYou, let id = update.card?.requestId else {
             shown = nil
             return

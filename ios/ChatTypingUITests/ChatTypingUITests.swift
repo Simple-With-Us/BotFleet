@@ -20,7 +20,7 @@ final class ChatTypingUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "The software keyboard must be visible.")
 
-        let transcript = app.staticTexts["Transcript Ready"]
+        let transcript = app.scrollViews["conversation-transcript"].staticTexts["Transcript Ready"]
         assertVisible(transcript, description: "The settled transcript")
         assertVisible(composer, description: "The composer")
 

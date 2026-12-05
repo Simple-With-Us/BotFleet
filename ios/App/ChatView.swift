@@ -642,6 +642,7 @@ struct ChatView: View {
                         repin: { repinToBottom(proxy) }
                     ))
                 }
+                .accessibilityIdentifier("conversation-transcript")
                 // Opaque header: the transcript starts below the tabs and
                 // never shows through them.  Glass over the bubbles was
                 // what made Monitor's thread leak into the tab strip.
