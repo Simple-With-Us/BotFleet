@@ -146,6 +146,9 @@ final class Session: ObservableObject {
                 clearNotificationFocus()
             }
             if hostChanged {
+                if oldValue != nil {
+                    rememberPreviousLinkThreads()
+                }
                 notificationHostGeneration &+= 1
                 notificationRetry = nil
                 if notificationChat != nil { notificationChat = nil }
@@ -334,13 +337,28 @@ final class Session: ObservableObject {
     /// A notification can cold-launch the app before protected Keychain data
     /// is available. Retain the last explicitly tapped destination until the
     /// paired client can be rebuilt after unlock.
-    private var pendingNotification: NotificationTarget?
+    private var pendingNotification: OpenDestination?
     private var notificationHostGeneration = 0
     private var notificationRouteGeneration = 0
     private var notificationOpenGeneration = 0
     private var notificationFocusedMessageID: String?
-    private var notificationRetry: (target: NotificationTarget, context: NotificationOpenContext)?
+    private var notificationRetry: (destination: OpenDestination, context: NotificationOpenContext)?
     private var transcriptExportRosterRoute: (pairing: Int, host: Int)?
+    private var previousLinkThreads: (pairing: Int, ids: Set<String>)?
+
+    private enum OpenDestination {
+        case notification(NotificationTarget)
+        case transcriptLink(TranscriptLink)
+    }
+
+    private struct TranscriptLink {
+        let botId: String
+        let threadId: String
+        let launch: Int
+        let savedPairingID: String?
+        let host: Int?
+        let request: Int
+    }
 
     private struct NotificationOpenContext: Equatable {
         let pairing: Int
@@ -667,7 +685,7 @@ final class Session: ObservableObject {
         // running.  Connect and a locked keychain keep it.  `finishLaunchRestore`
         // clears again, because a tap can still arrive before settle.
         if !CompanionLaunchRestore.retainsQueuedNotification(decision) {
-            pendingNotification = nil
+            discardPendingOpenOnUnpairedLaunch()
         }
     }
 
@@ -681,7 +699,7 @@ final class Session: ObservableObject {
         // unpaired, with no await in between, so the next `pair()` does not
         // open the stale chat.
         if !CompanionLaunchRestore.retainsQueuedNotification(launchRestoreDecision) {
-            pendingNotification = nil
+            discardPendingOpenOnUnpairedLaunch()
         }
         activateAfterFirstFrame()
         guard connectRequested, client != nil else { return }
@@ -792,8 +810,18 @@ final class Session: ObservableObject {
     }
 
     func receiveOpenURL(_ url: URL) {
-        if let link = ChatDeepLink.parse(url) {
-            Task { await openChat(botId: link.botId, threadId: link.threadId) }
+        if ChatDeepLink.recognizes(url) {
+            beginOpenRequest()
+            guard let link = ChatDeepLink.parse(url) else {
+                actionError = "This conversation link is incomplete or ambiguous."
+                return
+            }
+            let target = TranscriptLink(
+                botId: link.botId, threadId: link.threadId, launch: launchGeneration,
+                savedPairingID: connection?.id, host: client == nil ? nil : notificationHostGeneration,
+                request: notificationOpenGeneration
+            )
+            Task { await openDestination(.transcriptLink(target)) }
             return
         }
         receivePairingURL(url)
@@ -910,7 +938,10 @@ final class Session: ObservableObject {
             let context = notificationOpenContext
             Task { [weak self] in
                 guard let self, self.isSameNotificationOpen(context) else { return }
-                await self.openNotification(pendingNotification)
+                switch pendingNotification {
+                case let .notification(target): await self.openNotification(target)
+                case .transcriptLink: await self.openDestination(pendingNotification)
+                }
             }
         }
         // back before the grace period ran out: keep the stream, drop the task
@@ -1285,8 +1316,11 @@ final class Session: ObservableObject {
 
     /// Fetch and apply one fleet snapshot without crossing either mutable
     /// boundary: a live reducer update or a pairing/client replacement.
-    private func hydrateSnapshot(using requestClient: CompanionClient? = nil) async throws -> SnapshotHydrationOutcome {
-        guard let requestClient = requestClient ?? client else { return .pairingChanged }
+    private func hydrateSnapshot(
+        using requestClient: CompanionClient? = nil, expectedOpen: NotificationOpenContext? = nil
+    ) async throws -> SnapshotHydrationOutcome {
+        guard expectedOpen == nil || expectedOpen == notificationOpenContext,
+              let requestClient = requestClient ?? client else { return .pairingChanged }
         let generation = pairingGeneration
         let route = notificationRouteGeneration
         let hydrationToken = state.hydrationToken
@@ -1297,7 +1331,8 @@ final class Session: ObservableObject {
         let previousPending = state.pendingQueued
         let fleet = try await requestClient.fleet(messages: 1)
         try Task.checkCancellation()
-        guard pairingGeneration == generation, notificationRouteGeneration == route,
+        guard expectedOpen == nil || expectedOpen == notificationOpenContext,
+              pairingGeneration == generation, notificationRouteGeneration == route,
               client?.connection.id == requestClient.connection.id,
               client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
@@ -4303,25 +4338,55 @@ final class Session: ObservableObject {
     // MARK: - Notification navigation
 
     func openNotification(_ target: NotificationTarget) async {
+        beginOpenRequest()
+        await openDestination(.notification(target))
+    }
+
+    private func beginOpenRequest() {
         notificationOpenGeneration &+= 1
+        pendingNotification = nil
         notificationRetry = nil
+        if actionError == Self.transcriptLinkConnectionError { actionError = nil }
         clearNotificationFocus()
+    }
+
+    private func openDestination(_ destination: OpenDestination) async {
+        if case let .transcriptLink(link) = destination {
+            guard link.launch == launchGeneration, link.request == notificationOpenGeneration,
+                  link.savedPairingID == nil || link.savedPairingID == connection?.id,
+                  link.host == nil || link.host == notificationHostGeneration else { return }
+        }
         guard let client else {
             // Do not carry a stale destination into a future, unrelated
             // pairing. Only a saved connection waiting for Keychain access is
             // eligible for replay.
             if restorePending || !launchRestoreSettled {
-                pendingNotification = target
+                pendingNotification = destination
                 connect()
             } else {
-                actionError = "Pair this phone with your computer to open that task."
+                if case .transcriptLink = destination {
+                    actionError = unpairedTranscriptLinkError
+                } else {
+                    actionError = "Pair this phone with your computer to open that task."
+                }
             }
             return
         }
         pendingNotification = nil
         let context = notificationOpenContext
-        notificationRetry = (target, context)
-        await resolveNotification(target, using: client, context: context)
+        notificationRetry = (destination, context)
+        await resolveDestination(destination, using: client, context: context)
+    }
+
+    private var unpairedTranscriptLinkError: String {
+        "Pair this phone with your computer to open that conversation."
+    }
+
+    private static let transcriptLinkConnectionError = "Couldn’t load this conversation.\u{00A0} Try opening the link again."
+
+    private func discardPendingOpenOnUnpairedLaunch() {
+        if case .transcriptLink? = pendingNotification { actionError = unpairedTranscriptLinkError }
+        pendingNotification = nil
     }
 
     private func retryNotificationOnReadyRoute(_ route: Int) {
@@ -4332,9 +4397,30 @@ final class Session: ObservableObject {
             guard let self, self.notificationOpenContext == context,
                   self.notificationRetry?.context == retry.context else { return }
             self.notificationRetry = nil
+            if case .transcriptLink = retry.destination, self.actionError == Self.transcriptLinkConnectionError {
+                self.actionError = nil
+            }
             // A successful hello on the same logical host permits one replay.
             // This call never installs a second retry.
-            await self.resolveNotification(retry.target, using: client, context: context)
+            await self.resolveDestination(retry.destination, using: client, context: context)
+        }
+    }
+
+    private func resolveDestination(
+        _ destination: OpenDestination, using client: CompanionClient, context: NotificationOpenContext
+    ) async {
+        var keepRetry = false
+        defer {
+            if notificationRetry?.context == context,
+               Task.isCancelled || (notificationOpenContext == context && !keepRetry) {
+                notificationRetry = nil
+            }
+        }
+        switch destination {
+        case let .notification(target):
+            await resolveNotification(target, using: client, context: context)
+        case let .transcriptLink(target):
+            keepRetry = await resolveTranscriptLink(target, using: client, context: context)
         }
     }
 
@@ -4344,11 +4430,6 @@ final class Session: ObservableObject {
         let wantsExactCard = target.requestId != nil && (target.kind == "approval" || target.kind == "question")
         func isCurrent() -> Bool {
             !Task.isCancelled && notificationOpenContext == context
-        }
-        defer {
-            if notificationRetry?.context == context, Task.isCancelled || notificationOpenContext == context {
-                notificationRetry = nil
-            }
         }
         guard isCurrent() else { return }
         func ownsTarget(_ bot: Bot) -> Bool {
@@ -4441,11 +4522,104 @@ final class Session: ObservableObject {
 
     func consumeNotificationChat() { notificationChat = nil }
 
-    /// Lock-screen Live Activity (and any `botfleet-ios://chat` / legacy `botfleet://chat` URL) lands on
-    /// the named bot, switching task when the thread is not the active one.
     func openChat(botId: String, threadId: String) async {
         guard let target = NotificationTarget(botId: botId, threadId: threadId) else { return }
         await openNotification(target)
+    }
+
+    private func rememberPreviousLinkThreads() {
+        var previous: Set<String> = []
+        if let cached = previousLinkThreads, cached.pairing == pairingGeneration { previous = cached.ids }
+        for bot in state.bots {
+            previous.insert(bot.threadId)
+            previous.formUnion((bot.tasks ?? []).map(\.threadId))
+        }
+        for room in state.rooms {
+            previous.insert(room.threadId)
+            previous.formUnion((room.tasks ?? []).map(\.threadId))
+        }
+        previous.formUnion(state.messages.keys)
+        previous.formUnion(state.pendingQueued.keys)
+        previous.formUnion(state.loadingThread.keys)
+        previous.formUnion(state.streaming.keys)
+        previous.formUnion(state.reasoning.keys)
+        previousLinkThreads = (pairingGeneration, previous)
+    }
+
+    private func resolveTranscriptLink(
+        _ target: TranscriptLink, using client: CompanionClient, context: NotificationOpenContext
+    ) async -> Bool {
+        func isCurrent() -> Bool {
+            !Task.isCancelled && notificationOpenContext == context
+        }
+        func currentOwner() -> ChatDeepLink.Conversation? {
+            guard transcriptExportRosterRoute?.pairing == context.pairing,
+                  transcriptExportRosterRoute?.host == context.host else { return nil }
+            return ChatDeepLink.conversation(
+                botId: target.botId, threadId: target.threadId, in: Fleet(bots: state.bots, groups: state.rooms)
+            )
+        }
+        let unavailable = "This conversation is unavailable on the current host."
+        guard isCurrent() else { return false }
+        // The shared transcript cache can still hold rows keyed by this ID
+        // from a different paired host, even after the new roster hydrates.
+        if previousLinkThreads?.pairing == context.pairing,
+           previousLinkThreads?.ids.contains(target.threadId) == true {
+            actionError = "This link can’t identify the conversation after switching hosts."
+            return false
+        }
+        do {
+            if currentOwner() == nil {
+                let outcome = try await hydrateSnapshot(using: client, expectedOpen: context)
+                guard isCurrent() else { return false }
+                switch outcome {
+                case .pairingChanged:
+                    return false
+                case .newerState where currentOwner() == nil:
+                    if case .pairingChanged = try await hydrateSnapshot(using: client, expectedOpen: context) { return false }
+                case .applied, .newerState:
+                    break
+                }
+            }
+            guard isCurrent() else { return false }
+            guard let requestedOwner = currentOwner() else {
+                actionError = unavailable
+                return false
+            }
+            let page = try await client.messages(threadId: target.threadId)
+            guard isCurrent() else { return false }
+            guard let owner = currentOwner(), owner.hasSameOwner(as: requestedOwner) else {
+                actionError = unavailable
+                return false
+            }
+            switch owner {
+            case let .bot(bot):
+                if bot.threadId.utf8.elementsEqual(target.threadId.utf8) || state.loadedThread[target.threadId] == true {
+                    state.merge(page, intoThread: target.threadId)
+                } else {
+                    state.threadTranscriptLoaded(
+                        threadId: target.threadId, messages: page.messages, hasMore: page.hasMore
+                    )
+                }
+                state.viewThread(botId: bot.id, threadId: target.threadId)
+                notificationChat = .bot(bot)
+            case let .room(room):
+                state.merge(page, intoThread: target.threadId)
+                notificationChat = .room(room)
+            }
+            return false
+        } catch {
+            guard isCurrent(), !isCancellation(error) else { return false }
+            let recoverable: Bool
+            if let apiError = error as? APIError, case .transport = apiError {
+                recoverable = true
+            } else {
+                recoverable = ConnectionAdvice.shouldTryAnotherRoute(after: error)
+            }
+            let keepRetry = recoverable && notificationRetry?.context == context
+            actionError = keepRetry ? Self.transcriptLinkConnectionError : unavailable
+            return keepRetry
+        }
     }
 
     func react(to message: Message, in threadId: String, emoji: String) async {
