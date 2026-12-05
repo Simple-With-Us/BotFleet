@@ -1,14 +1,17 @@
 // The placement contract:  the real worker client, through the real HTTP boundary,
-// to the real lease service on a real SQLite store.  One process only;  the
-// two-process proof is T6b.  Production passes no transport, so none of this is
-// reachable there until T9.
+// to the real lease service on a real SQLite store.  On macOS the same
+// boundary can serve a separate Swift XCTest process.  Production passes no
+// worker transport until T9.
+import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, expect, it } from "vitest";
 import { z } from "zod";
+import { WORKER_INTENTS } from "../shared/placement-worker-http.mjs";
 import { PLACEMENT_WIRE_VERSION, type CapacitySample, type HostId } from "../shared/placement.ts";
 import { PlacementLeaseService } from "./placement-leases.ts";
 import { PlacementPayloadSpool } from "./placement-payloads.ts";
@@ -34,8 +37,18 @@ async function setup(link: typeof fetch) {
   const credentialId = randomUUID();
   const secret = randomBytes(32).toString("hex");
   const record: WorkerAuthorization = { format: "botfleet-placement-worker", version: 1, credentialId, revision: 1, hostId: workerId, audience: controllerId, role: "execution-worker", secretSha256: createHash("sha256").update(secret).digest("hex"), revoked: false, expiresAt: null };
+  const workerTransport = createWorkerTransport(service);
+  const refusals: string[] = [];
   const boundary = createWorkerRequestBoundary({
-    audience: controllerId, source: { read: () => record }, transport: createWorkerTransport(service),
+    audience: controllerId,
+    source: { read: () => record },
+    transport: {
+      handle(hostId, intent, message) {
+        const result = workerTransport.handle(hostId, intent, message);
+        if (result.status !== 200) refusals.push(`${intent}: ${result.body.error}`);
+        return result;
+      },
+    },
     readBody: (req) => new Promise((resolve, reject) => {
       const parts: Buffer[] = [];
       req.on("data", (part: Buffer) => parts.push(part));
@@ -47,8 +60,10 @@ async function setup(link: typeof fetch) {
   });
   await new Promise<void>((resolve) => server?.listen(0, "127.0.0.1", resolve));
   const { port } = z.object({ port: z.number() }).parse(server.address());
-  const client = new PlacementWorkerClient({ credential: { credentialId, secret }, workerHostId: workerId, audience: controllerId, controller: { controllerId, epoch: 0 }, baseUrl: `http://127.0.0.1:${port}/`, fetchImpl: link });
-  return { service, client };
+  const origin = `http://127.0.0.1:${port}`;
+  const credential = { credentialId, secret };
+  const client = new PlacementWorkerClient({ credential, workerHostId: workerId, audience: controllerId, controller: { controllerId, epoch: 0 }, baseUrl: origin, fetchImpl: link });
+  return { service, client, origin, credential, refusals };
 }
 
 it("real client, real boundary, real lease service, over node:http", async () => {
@@ -76,3 +91,79 @@ it("real fetch is refused by the boundary", async () => {
   const answer = await client.register({ capabilities: ["shell"], sample });
   expect(answer).toMatchObject({ outcome: "refused", status: 403 });
 });
+
+// Set BOTFLEET_SWIFT_WORKER_TEST_BUNDLE to the absolute path to the built
+// CompanionCore XCTest bundle to exercise Apple's real HTTP stack.
+const swiftWorkerTestBundle = process.env.BOTFLEET_SWIFT_WORKER_TEST_BUNDLE;
+it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined)(
+  "native Swift client registers, receives, stops and settles a loopback lease",
+  async () => {
+    if (!swiftWorkerTestBundle || !isAbsolute(swiftWorkerTestBundle)) {
+      throw new Error("Use the absolute path to the built CompanionCore XCTest bundle");
+    }
+    const controller = { controllerId, epoch: 0 };
+    const { service, origin, credential, refusals } = await setup(nodeHttpWorkerLink());
+    service.enqueue({
+      ...controller, version: PLACEMENT_WIRE_VERSION, jobId: "swift-fixture-job",
+      botId: "fixture-bot", threadId: "fixture-thread", cwd: "/fixture", timeoutMs: 60_000, command: "xcodebuild -version",
+    });
+
+    const observedIntents: string[] = [];
+    server?.prependListener("request", (request) => {
+      const intent = WORKER_INTENTS.find((name) => request.url === `/api/placement/worker/${name}`);
+      if (intent) observedIntents.push(intent);
+      if (intent !== "heartbeat") return;
+      const job = service.job("swift-fixture-job");
+      if (job?.status === "dispatching" && job.leaseId) {
+        service.stop({
+          controllerId, epoch: 0, version: PLACEMENT_WIRE_VERSION, jobId: job.jobId,
+          leaseId: job.leaseId, reason: "stop the fixture lease",
+        });
+      }
+    });
+
+    let redirectHits = 0;
+    const redirector = createServer((request, response) => {
+      redirectHits += 1;
+      if (request.url === "/api/placement/worker/register") {
+        response.writeHead(307, { location: "/redirected", "content-type": "application/json" });
+        response.end("{}");
+      } else {
+        response.writeHead(403).end();
+      }
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        redirector.once("error", reject);
+        redirector.listen(0, "127.0.0.1", resolve);
+      });
+      const { port: redirectPort } = z.object({ port: z.number() }).parse(redirector.address());
+      // Scope the child environment to this fixture.  In particular the test
+      // runner must never inherit the shell's credentials.
+      await promisify(execFile)("/usr/bin/xcrun", [
+        "xctest", "-XCTest", "CompanionCoreTests.PlacementWorkerClientTests/testControllerLoopback",
+        swiftWorkerTestBundle,
+      ], {
+        timeout: 45_000,
+        env: {
+          PATH: "/usr/bin:/bin",
+          TMPDIR: dir,
+          CFFIXED_USER_HOME: dir,
+          DEVELOPER_DIR: process.env.DEVELOPER_DIR || undefined,
+          BOTFLEET_SWIFT_WORKER_FIXTURE_ORIGIN: origin,
+          BOTFLEET_SWIFT_WORKER_FIXTURE_REDIRECT_ORIGIN: `http://127.0.0.1:${redirectPort}`,
+          BOTFLEET_SWIFT_WORKER_FIXTURE_CREDENTIAL: credential.credentialId,
+          BOTFLEET_SWIFT_WORKER_FIXTURE_SECRET: credential.secret,
+        },
+      });
+    } catch (error) {
+      const diagnostic = error instanceof Error ? error.message.replaceAll(credential.secret, "[redacted]") : "Unknown test error";
+      throw new Error(`Worker requests: ${observedIntents.join(", ") || "none"}. Redirect requests: ${redirectHits}. Refusals: ${refusals.join("; ") || "none"}.\n${diagnostic}`);
+    } finally {
+      await new Promise<void>((resolve) => redirector.close(() => resolve()));
+    }
+    expect(redirectHits).toBe(1);
+    expect(service.job("swift-fixture-job")).toMatchObject({ status: "killed", host: workerId, placedReason: "needs xcodebuild" });
+  },
+  55_000,
+);
