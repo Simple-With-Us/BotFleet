@@ -20,12 +20,15 @@ import { removeTempDir } from "./testing/cleanup.ts";
 import { openControllerEpochStore } from "./placement-identity.ts";
 import { PlacementLeaseService } from "./placement-leases.ts";
 import { PlacementModeStore } from "./placement-mode-store.ts";
+import { PlacementPayloadSpool } from "./placement-payloads.ts";
+import { openPlacementStore, type PlacementStore } from "./placement-store.ts";
 import { PlacementControllerBridge, type PlacementBridgeView } from "./placement-controller-bridge.ts";
 import { DEFAULT_JOBS_SETTINGS, JobRegistry, type JobRegistryDeps } from "./jobs/registry.ts";
 import type { JobSpawnResult, JobSpawnSpec } from "./jobs/runner.ts";
 
 const controllerId: HostId = "server:11111111-1111-4111-8111-111111111111";
 const otherHost: HostId = "server:22222222-2222-4222-8222-222222222222";
+const macHost: HostId = "mac:33333333-3333-4333-8333-333333333333";
 
 // A complete capacity sample:  the register route parses it strictly, so the
 // helper carries every field the wire shape requires.
@@ -49,22 +52,28 @@ const sample: CapacitySample = {
 
 const made: string[] = [];
 const registries: JobRegistry[] = [];
+const durableStores: PlacementStore[] = [];
 
 afterEach(async () => {
   for (const registry of registries.splice(0)) registry.dispose();
+  for (const store of durableStores.splice(0)) store.close();
   for (const dir of made.splice(0)) await removeTempDir(dir);
 });
 
 /** The bridge over a real lease service, with the mode record written the
  *  way the owner writes it. */
-function fixture(options: { mode?: "localOnly" | "serverFirst"; acknowledge?: boolean } = {}) {
+function fixture(options: { mode?: "localOnly" | "serverFirst"; acknowledge?: boolean; durableJobs?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "bf-placement-bridge-"));
   made.push(dir);
-  const epochStore = openControllerEpochStore(dir, controllerId);
+  const authority = options.durableJobs ? openPlacementStore(dir, controllerId) : undefined;
+  if (authority) durableStores.push(authority);
+  const epochStore = authority ? undefined : openControllerEpochStore(dir, controllerId);
   const leases = new PlacementLeaseService({
     hostId: controllerId,
-    controller: epochStore.read(),
+    controller: { controllerId, epoch: 0 },
     controllerStore: epochStore,
+    store: authority,
+    payloads: authority ? new PlacementPayloadSpool(dir) : undefined,
   });
   const store = new PlacementModeStore(join(dir, "jobs"), {
     controller: () => leases.controller(),
@@ -100,8 +109,9 @@ function fixture(options: { mode?: "localOnly" | "serverFirst"; acknowledge?: bo
     },
     queuedReason: (jobId) => leases.job(jobId)?.queuedReason,
     sweepUnreachable: () => leases.sweepUnreachable(),
+    jobs: authority ? leases : undefined,
   });
-  return { dir, leases, store, bridge, enqueued };
+  return { dir, authority, leases, store, bridge, enqueued };
 }
 
 const request = {
@@ -690,6 +700,100 @@ describe("the registry under the bridge", () => {
       stored = "";
     }
     expect(stored).not.toContain(enqueued[0]?.jobId ?? "job_");
+    expect(registry.get(job.id)).toBeNull();
+    expect(registry.list()).toEqual([]);
+  });
+
+  it("shows a durable queued job in the ordinary registry and stops it before a lease is issued", async () => {
+    const { authority, bridge, leases } = fixture({ durableJobs: true });
+    if (!authority) throw new Error("fixture did not open durable placement");
+    const broadcast = vi.fn();
+    const { registry, root, children } = registryHarness({ placementBridge: bridge, broadcast, frameDebounceMs: 0 });
+    const synthetic = "fixture-placeholder-without-a-real-credential";
+    const result = registry.start({
+      botId: "bot_1", threadId: "thread_1", command: `printf 'Authorization: Bearer ${synthetic}'`, cwd: root, onComplete: "notice",
+    });
+    if (!result.ok) throw new Error(result.error);
+    const { job } = result;
+    expect(job).toMatchObject({ status: "queued", controllerHostId: controllerId, epoch: leases.controller().epoch });
+    expect(job.label).toContain("redacted");
+    expect(job.label).not.toContain(synthetic);
+    expect(registry.get(job.id)).toEqual(job);
+    expect(registry.frameJobs(job.threadId)).toEqual([job]);
+    expect(registry.running({ botId: job.botId, threadId: job.threadId })).toEqual([job]);
+    expect(registry.list({ botId: "other" })).toEqual([]);
+    expect(registry.list({ threadId: "other" })).toEqual([]);
+    expect(registry.threads()).toEqual([job.threadId]);
+    expect(registry.readForOwner(job.id, { limit: 128 })).toBeNull();
+    await vi.waitFor(() => expect(broadcast).toHaveBeenCalledWith({ kind: "jobs", threadId: job.threadId, jobs: [job] }));
+
+    const stopped = await registry.kill(job.id, "owner");
+    expect(stopped).toMatchObject({ ok: true, job: { id: job.id, status: "killed", reason: "Stopped by the owner" } });
+    expect(stopped.job?.label).toBe("Background shell job");
+    expect(registry.running()).toEqual([]);
+    expect(registry.list()).toEqual([stopped.job]);
+    expect(authority.read().leases).toEqual([]);
+    expect(children).toHaveLength(0);
+    await vi.waitFor(() => expect(broadcast).toHaveBeenCalledWith({ kind: "jobs", threadId: job.threadId, jobs: [stopped.job] }));
+
+    authority.transaction(({ jobs }) => {
+      const stored = jobs.find((candidate) => candidate.jobId === job.id);
+      if (!stored) throw new Error("fixture did not persist the stopped job");
+      stored.hidden = true;
+    });
+    expect(registry.get(job.id)).toBeNull();
+    expect(registry.list()).toEqual([]);
+    expect(await registry.kill(job.id, "owner")).toEqual({ ok: false, job: null, error: "no such job" });
+  });
+
+  it("shows a leased Stop as pending until its worker reports the result", async () => {
+    const { bridge, leases } = fixture({ durableJobs: true });
+    const { registry, root, children } = registryHarness({ placementBridge: bridge });
+    const result = startJob(registry, root);
+    if (!result.ok) throw new Error(result.error);
+    const { job } = result;
+    const fence = { ...leases.controller(), version: PLACEMENT_WIRE_VERSION };
+    const worker = { ...fence, hostId: macHost };
+    expect(leases.register({ ...worker, role: "worker", capabilities: ["shell"], sample })).toMatchObject({ reply: { accepted: true } });
+    const heartbeat = (at: number, held: string[]) => leases.heartbeat({
+      ...worker, sample: { ...sample, at }, admission: { admit: true }, leases: held,
+    });
+    expect(heartbeat(2, [])).toMatchObject({ ok: true });
+    const issued = leases.assign(worker);
+    if (!issued.ok || !issued.reply.accepted) throw new Error("fixture did not issue a lease");
+    const { leaseId } = issued.reply.lease;
+    expect(heartbeat(3, [leaseId])).toMatchObject({ ok: true });
+    expect(registry.get(job.id)).toMatchObject({ status: "running", host: macHost, leaseId, epoch: fence.epoch });
+
+    expect(await registry.kill(job.id, "owner")).toMatchObject({ ok: true, job: { status: "stopping", reason: "Stopped by the owner" } });
+    expect(heartbeat(4, [leaseId])).toMatchObject({ reply: { pendingStops: [leaseId] } });
+    const held = { ...worker, jobId: job.id, leaseId };
+    expect(leases.stopReceipt(held)).toMatchObject({ reply: { accepted: true } });
+    const endedAt = Date.now();
+    expect(leases.report({ ...held, status: "killed", exitCode: null, signal: "SIGTERM", endedAt, reason: "Worker stopped the job" }))
+      .toMatchObject({ reply: { accepted: true } });
+    expect(registry.frameJobs(job.threadId)).toMatchObject([{ status: "killed", signal: "SIGTERM", endedAt, reason: "Worker stopped the job" }]);
+    expect(registry.running()).toEqual([]);
+    expect(children).toHaveLength(0);
+  });
+
+  it("preserves a local record's conversation when a placement record shares its job id", () => {
+    const { bridge, leases, store } = fixture({ mode: "localOnly", durableJobs: true });
+    const { registry, root } = registryHarness({ placementBridge: bridge });
+    const started = startJob(registry, root);
+    if (!started.ok) throw new Error(started.error);
+    const { job } = started;
+    const fence = leases.controller();
+    expect(store.apply({ ...fence, mode: "serverFirst", serverId: controllerId, allowOverflowToThisMac: false }))
+      .toMatchObject({ ok: true });
+    expect(bridge.admit({ ...request, jobId: job.id, threadId: "other" })).toMatchObject({ kind: "queued" });
+    expect(bridge.getJob(job.id)?.threadId).toBe("other");
+    expect(registry.get(job.id)?.threadId).toBe(job.threadId);
+    expect(registry.list()).toMatchObject([{ threadId: job.threadId }]);
+    expect(registry.list({ threadId: "other" })).toEqual([]);
+    expect(registry.threads()).toEqual([job.threadId]);
+    expect(leases.ownerJobSnapshots({ ...fence, epoch: fence.epoch + 1 })).toEqual([]);
+    expect(leases.ownerJobSnapshots({ ...fence, controllerId: otherHost })).toEqual([]);
   });
 
   it("refuses the start on a host that does not hold the controller", () => {

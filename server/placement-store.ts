@@ -70,6 +70,10 @@ export function placementFingerprint(job: Pick<StoredPlacementJob, "jobId" | "bo
   ])).digest("hex");
 }
 
+function isUnleasedKill(job: StoredPlacementJob): boolean {
+  return job.status === "killed" && job.leaseId === undefined;
+}
+
 function validateState(state: PlacementState): void {
   const jobs = new Map(state.jobs.map((job) => [job.jobId, job]));
   const leases = new Map(state.leases.map((lease) => [lease.leaseId, lease]));
@@ -85,6 +89,11 @@ function validateState(state: PlacementState): void {
         || job.queueExpiry.deadlineAt <= job.queuedAt || job.queueExpiry.expiredAt < job.queueExpiry.deadlineAt) throw new PlacementStoreError();
     } else if (job.status === "queued") {
       if (job.host !== undefined || job.leaseId !== undefined || job.report !== undefined) throw new PlacementStoreError();
+    } else if (isUnleasedKill(job)) {
+      // A rollback reader must understand unleased killed jobs before the owner-stop path is activated.
+      if (job.host !== undefined || job.queuedReason !== undefined || job.stopReason === undefined
+        || job.report?.status !== "killed" || job.report.exitCode !== null || job.report.signal !== null
+        || job.report.reason !== job.stopReason) throw new PlacementStoreError();
     } else {
       const lease = job.leaseId ? leases.get(job.leaseId) : undefined;
       if (!lease || lease.jobId !== job.jobId || lease.host !== job.host || lease.state !== (TERMINAL.has(job.status) ? "settled" : "active")) throw new PlacementStoreError();
@@ -428,6 +437,7 @@ export function openPlacementStore(dataDir: string, hostId: HostId, platform: No
       const old = oldJobs.get(job.jobId);
       if (job.queueExpiry && !old?.queueExpiry && (!old || old.status !== "queued" || old.host !== undefined || old.leaseId !== undefined)) throw new PlacementStoreError();
       if (old?.queueExpiry && JSON.stringify(old.queueExpiry) !== JSON.stringify(job.queueExpiry)) throw new PlacementStoreError();
+      if (isUnleasedKill(job) && old?.status !== "queued" && (!old || !isUnleasedKill(old))) throw new PlacementStoreError();
       if (old && JSON.stringify(old) === JSON.stringify(job)) continue;
       const columns: SQLInputValue[] = [TERMINAL.has(job.status) ? 0 : 1, job.hidden ? 1 : 0, job.queuedAt, job.report?.endedAt ?? null, job.leaseId ?? null, JSON.stringify(job)];
       if (old) run("UPDATE placement_jobs SET active=?,hidden=?,queued_at=?,finished_at=?,current_lease_id=?,json=? WHERE job_id=?", [...columns, job.jobId]);

@@ -644,18 +644,17 @@ export class JobRegistry {
 
   get(id: string): JobSnapshot | null {
     const record = this.records.get(id);
-    return record ? this.snapshot(record) : null;
+    return record ? this.snapshot(record) : this.deps.placementBridge?.getJob(id) ?? null;
   }
 
   /** Every job, or one bot's or one thread's, in display order. */
   list(filter: { botId?: string; threadId?: string } = {}): JobSnapshot[] {
-    return sortJobsForDisplay(
-      [...this.records.values()].filter(
-        (record) =>
-          (filter.botId === undefined || record.botId === filter.botId) &&
-          (filter.threadId === undefined || record.threadId === filter.threadId),
-      ),
-    ).map((record) => this.snapshot(record));
+    const matches = (job: Pick<JobSnapshot, "botId" | "threadId">): boolean =>
+      (filter.botId === undefined || job.botId === filter.botId) &&
+      (filter.threadId === undefined || job.threadId === filter.threadId);
+    const local = [...this.records.values()].filter(matches).map((record) => this.snapshot(record));
+    const placed = this.deps.placementBridge?.listJobs().filter((job) => !this.records.has(job.id) && matches(job)) ?? [];
+    return sortJobsForDisplay([...local, ...placed]);
   }
 
   /** What one thread's frame carries: every running job, and its newest
@@ -669,11 +668,20 @@ export class JobRegistry {
 
   /** Threads that hold any job, for a client that just connected. */
   threads(): string[] {
-    return [...new Set([...this.records.values()].map((record) => record.threadId))];
+    const threads = new Set([...this.records.values()].map((record) => record.threadId));
+    for (const job of this.deps.placementBridge?.listJobs() ?? []) {
+      if (!this.records.has(job.id)) threads.add(job.threadId);
+    }
+    return [...threads];
   }
 
   running(filter: { botId?: string; threadId?: string } = {}): JobSnapshot[] {
     return this.list(filter).filter(isJobActive);
+  }
+
+  /** Publish controller state through the same thread frames as local jobs. */
+  placementJobsChanged(threadIds: readonly string[]): void {
+    for (const threadId of threadIds) this.changed(threadId);
   }
 
   // ── start ─────────────────────────────────────────────────────────────
@@ -827,7 +835,14 @@ export class JobRegistry {
     if (admission?.kind === "refused") return { ok: false, error: admission.reason };
     if (admission?.kind === "queued") {
       const queuedNote = `Queued: ${admission.queuedReason}.  It will start when a host takes it; use bash instead if the command is short.`;
-      return { ok: true, job: this.snapshot(this.queuedView(admission, request, command, minutes, now)), note: note ? `${note}  ${queuedNote}` : queuedNote };
+      const owned = this.deps.placementBridge?.getJob(admission.jobId);
+      const visible = owned?.botId === request.botId && owned.threadId === request.threadId ? owned : undefined;
+      if (visible) this.changed(request.threadId);
+      return {
+        ok: true,
+        job: visible ?? this.snapshot(this.queuedView(admission, request, command, minutes, now)),
+        note: note ? `${note}  ${queuedNote}` : queuedNote,
+      };
     }
 
     const queuedReason = this.queueReasonFor(settings) ?? undefined;
@@ -1124,13 +1139,18 @@ export class JobRegistry {
 
   // ── stop ──────────────────────────────────────────────────────────────
 
-  /** Stop a running job: SIGTERM to its group, SIGKILL after the grace.
-   *  Resolves once it is settled.  `model` suppresses the notice; `owner`
+  /** Stop a local job or request a stop from its controller.
+   *  Local stops resolve once settled, while leased stops await a worker report.
+   *  For local jobs `model` suppresses the notice; `owner`
    *  and `system` tell the bot without waking it; `timeout` wakes it. */
   async kill(id: string, by: JobKilledBy, reason?: string): Promise<{ ok: boolean; job: JobSnapshot | null; error?: string }> {
     if (this.passive) return { ok: false, job: this.get(id), error: "This read-only rollback build cannot change or stop placement-owned jobs." };
     const record = this.records.get(id);
-    if (!record) return { ok: false, job: null, error: "no such job" };
+    if (!record) {
+      const stop = this.deps.placementBridge?.stopJob(id, reason ?? (by === "owner" ? "Stopped by the owner" : "Stop requested"));
+      if (stop?.ok && stop.job) this.changed(stop.job.threadId);
+      return stop ?? { ok: false, job: null, error: "no such job" };
+    }
     const inFlight = this.stopping.get(id);
     if (inFlight) {
       await inFlight;
