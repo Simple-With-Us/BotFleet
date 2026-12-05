@@ -195,7 +195,7 @@ it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined)(
 
 const nativeWorkCases = [
   { workKind: "xcode", command: "xcodebuild -version", overflow: false, placedReason: "needs xcodebuild" },
-  { workKind: "portable", command: "printf placement-overflow", overflow: true, placedReason: "server hold: fixture capacity hold" },
+  { workKind: "portable", command: "printf '%s\\n' placement-overflow && printf '%s\\n' placement-stderr >&2", overflow: true, placedReason: "server hold: fixture capacity hold" },
 ] as const;
 
 it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined).each(nativeWorkCases)(
@@ -347,7 +347,7 @@ it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined).e
       expect(ownerText).toMatch(/^Xcode /m);
       expect(ownerText).toMatch(/^Build version /m);
     } else {
-      expect(ownerText).toBe("placement-overflow");
+      expect(ownerText).toBe("placement-overflow\nplacement-stderr\n");
     }
     expect(output.content).toContain(`[UNTRUSTED JOB OUTPUT ${jobId}:`);
     expect(output.content).toContain(`\n${ownerText.trimEnd()}\n[/UNTRUSTED JOB OUTPUT]`);

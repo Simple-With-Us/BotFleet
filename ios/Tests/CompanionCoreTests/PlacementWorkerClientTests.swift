@@ -269,7 +269,7 @@ final class PlacementWorkerClientTests: XCTestCase {
                     XCTAssertTrue(lines.first?.hasPrefix("Xcode ") == true)
                     XCTAssertTrue(lines.last?.hasPrefix("Build version ") == true)
                 case .portable:
-                    XCTAssertEqual(result, "placement-overflow")
+                    XCTAssertEqual(result, "placement-overflow\nplacement-stderr\n")
                 }
                 return
             }
@@ -337,7 +337,7 @@ private enum MacFixtureWork: String {
     var command: String {
         switch self {
         case .xcode: "xcodebuild -version"
-        case .portable: "printf placement-overflow"
+        case .portable: #"printf '%s\n' placement-overflow && printf '%s\n' placement-stderr >&2"#
         }
     }
 }
@@ -357,8 +357,8 @@ private final class MacFixtureExecution: PlacementWorkerCoordinator.Execution, @
             process.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
             process.arguments = ["-version"]
         case .portable:
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/printf")
-            process.arguments = ["placement-overflow"]
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", kind.command]
         }
         process.currentDirectoryURL = cwd
         process.environment = [
