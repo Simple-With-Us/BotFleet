@@ -860,19 +860,24 @@ public actor NativeCompanionServer {
         database: DatabaseService, pairingCode: String? = nil, nativeChat: NativeCompanionChat
     ) async -> NativeCompanionServer {
         let server = NativeCompanionServer(database: database, pairingCode: pairingCode)
-        await server.bindPairedChat(nativeChat)
+        _ = await server.bindPairedChat(nativeChat, for: database)
         return server
     }
 
-    private func bindPairedChat(_ nativeChat: NativeCompanionChat) async {
-        let events = await nativeChat.events()
-        self.nativeChat = nativeChat
+    func bindPairedChat(_ broker: NativeCompanionChat, for database: DatabaseService) async -> Bool {
+        guard self.database === database else { return false }
+        if let nativeChat { return nativeChat === broker }
+        let events = await broker.events()
+        // A competing attach could have won while observer registration suspended.
+        if let nativeChat { return nativeChat === broker }
+        nativeChat = broker
         nativeChatObserver = Task { [weak self] in
             for await event in events {
                 guard !Task.isCancelled else { return }
                 await self?.broadcastNativeChatEvent(event)
             }
         }
+        return true
     }
 
     deinit { nativeChatObserver?.cancel() }
