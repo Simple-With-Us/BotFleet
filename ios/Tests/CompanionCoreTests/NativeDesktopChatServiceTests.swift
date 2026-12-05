@@ -32,6 +32,33 @@ struct NativeDesktopChatServiceTests {
         #expect(await fixture.coordinator.activeTurnCount() == 0)
     }
 
+    @Test("Paired bot history masks a generated value across reply chunks")
+    func pairedBotReplyRedactionIsStorageOnly() async throws {
+        let sample = "npm_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let suffix = " and the ordinary reply stays visible."
+        let plain = "The reply reported " + sample + suffix
+        let masked = "The reply reported «redacted \(sample.utf16.count) chars»" + suffix
+        let fixture = try await makeFixture(replyChunks: [
+            "The reply reported " + String(sample.prefix(10)),
+            String(sample.dropFirst(10)) + suffix,
+        ])
+        defer { fixture.cleanup() }
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+
+        let paired = try await fixture.service.send(
+            botId: "bot-a", threadId: "thread-a", text: "Paired question", userMessageId: "paired-redaction-fixture"
+        )
+        for await _ in paired {}
+        let desktop = try await fixture.service.send(botId: "bot-a", threadId: "thread-a", text: "Desktop question")
+        for await _ in desktop {}
+        let history = try await fixture.database.loadAllMessages(forThread: "thread-a")
+        #expect(history.filter { $0.role == "assistant" }.map(\.content) == [masked, plain])
+        #expect(history.filter { $0.role == "user" }.map(\.content) == ["Paired question", "Desktop question"])
+    }
+
     @Test("A trusted prompt ID is committed before acceptance and a replay cannot rerun or rewrite it")
     func trustedUserMessageIDIsInsertOnly() async throws {
         let fixture = try await makeFixture()
@@ -532,7 +559,8 @@ struct NativeDesktopChatServiceTests {
 
     private func makeFixture(
         credentials: any NativeServiceCredentialSource = FixtureCredentials(),
-        engine driver: (any EngineDriver)? = nil
+        engine driver: (any EngineDriver)? = nil,
+        replyChunks: [String] = ["hi from the native engine"]
     ) async throws -> Fixture {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("desktop-chat-\(UUID().uuidString)", isDirectory: true)
@@ -542,7 +570,7 @@ struct NativeDesktopChatServiceTests {
         try await database.upsertThread(
             ThreadRecord(id: "thread-a", title: "Fixture", botId: "bot-a", createdAt: 1, updatedAt: 1)
         )
-        let engine = DesktopFixtureEngine()
+        let engine = DesktopFixtureEngine(replyChunks: replyChunks)
         let coordinator = EngineCoordinatorActor(
             drivers: [driver ?? (engine as any EngineDriver)],
             botFallbackChains: ["bot-a": ["desktop-fixture"]],
@@ -576,12 +604,15 @@ private actor DesktopFixtureEngine: EngineDriver {
     nonisolated let engineId = "desktop-fixture"
     private(set) var prompts: [String] = []
     private(set) var workingDirectories: [String?] = []
+    private let replyChunks: [String]
+
+    init(replyChunks: [String]) { self.replyChunks = replyChunks }
 
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
         prompts.append(input.prompt)
         workingDirectories.append(input.workingDirectory)
         return AsyncStream { continuation in
-            continuation.yield(.textDelta("hi from the native engine"))
+            for chunk in replyChunks { continuation.yield(.textDelta(chunk)) }
             continuation.yield(.completed(stopReason: "end_turn", inputTokens: 1, outputTokens: 1))
             continuation.finish()
         }
