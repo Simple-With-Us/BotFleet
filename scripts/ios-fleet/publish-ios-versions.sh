@@ -209,9 +209,13 @@ cp "$BASE_JSON" "$BASE_SNAPSHOT"
 BASE_JSON="$BASE_SNAPSHOT"
 
 merge_doc() {
-  python3 - "$1" "$BUNDLE_ID" "$VERSION" "$BUILD" "$APPLE_ID" "$DISPLAY_NAME" <<'PY'
+  python3 - "$1" "$BUNDLE_ID" "$VERSION" "$BUILD" "$APPLE_ID" "$DISPLAY_NAME" "${2:-}" <<'PY'
 import json, sys, datetime
-path, bundle, version, build, apple_id, display = sys.argv[1:7]
+path, bundle, version, build, apple_id, display, published_path = sys.argv[1:]
+
+def decimal_build(value):
+    return int(value) if isinstance(value, str) and value.isascii() and value.isdecimal() else None
+
 with open(path, "r", encoding="utf-8") as fh:
     data = json.load(fh)
 if not isinstance(data, dict):
@@ -223,11 +227,37 @@ if not isinstance(apps, dict) or not apps:
     sys.exit(1)
 before = set(apps)
 entry = dict(apps.get(bundle) or {})
+if published_path:
+    with open(published_path, "r", encoding="utf-8") as fh:
+        published = json.load(fh)["apps"][bundle]
+    pending_number = decimal_build(entry.get("build"))
+    published_number = decimal_build(published.get("build"))
+    if (entry.get("marketingVersion") == published.get("marketingVersion")
+            and pending_number is not None and published_number is not None
+            and pending_number < published_number):
+        if {k: v for k, v in entry.items() if k != "build"} != {
+                k: v for k, v in published.items() if k != "build"}:
+            print(f"error: pending {bundle} build metadata differs from main. Reconcile by hand.", file=sys.stderr)
+            sys.exit(1)
+        apps[bundle] = published
+        data["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(json.dumps(data, indent=2))
+    sys.exit(0)
+apple_id = int(apple_id) if apple_id else None
+recorded_build = entry.get("build")
+recorded_number, requested_number = decimal_build(recorded_build), decimal_build(build)
+if (entry.get("marketingVersion") == version
+        and recorded_number is not None and requested_number is not None and requested_number < recorded_number):
+    print(f"version-manifest: skipping older {bundle} build {build} (recorded build {recorded_build})",
+          file=sys.stderr)
+    json.dump(data, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    sys.exit(3)
 entry["marketingVersion"] = version
 if build:
     entry["build"] = build
-if apple_id:
-    entry["appleId"] = int(apple_id)
+if apple_id is not None:
+    entry["appleId"] = apple_id
 if display:
     entry["displayName"] = display
 apps[bundle] = entry
@@ -243,7 +273,20 @@ json.dump(data, sys.stdout, indent=2)
 sys.stdout.write("\n")
 PY
 }
-MERGED="$(merge_doc "$BASE_JSON")"
+
+prepare_merge() {
+  local status=0
+  MERGED_DOCUMENT="$(merge_doc "$@")" || status=$?
+  REQUEST_BUILD_IS_OLDER=0
+  if [[ "$status" -eq 3 ]]; then
+    REQUEST_BUILD_IS_OLDER=1
+  else
+    return "$status"
+  fi
+}
+
+prepare_merge "$BASE_JSON"
+MERGED="$MERGED_DOCUMENT"
 
 # The local cache is written only once the document is out (or for a
 # --skip-push run, where local is the whole point), never before:  a failed
@@ -270,13 +313,16 @@ fi
 # ship that re-records the same marketing version with a NEW build is a real
 # change:  the version a tester installs is the build, not the label.
 #
-# This check runs BEFORE the credential is resolved.  A ship that has nothing
-# to publish must not need a token, and it must not reach the network at all;
-# a run that only re-records the version already on main leaves no pull
-# request behind and says so.
+# An identical initial request finishes before resolving credentials.  A
+# strictly older build still checks the shared branch for pending updates.
 # The comparison is the whole document minus updatedAt, so a change to the
 # Apple ID or display name is a real change too.
-if printf '%s\n' "$MERGED" | python3 -c '
+finish_already_recorded() {
+  echo "version-manifest: ${BUNDLE_ID} ${VERSION} is already recorded at the requested or a newer build"
+  exit 0
+}
+
+if [[ "$REQUEST_BUILD_IS_OLDER" -eq 0 ]] && printf '%s\n' "$MERGED" | python3 -c '
 import json, sys
 def strip(d):
     d = dict(d); d.pop("updatedAt", None); return d
@@ -285,8 +331,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 merged = json.loads(sys.stdin.read())
 sys.exit(0 if strip(base) == strip(merged) else 1)
 ' "$BASE_JSON"; then
-  echo "version-manifest: ${BUNDLE_ID} ${VERSION}${BUILD:+ build ${BUILD}} is already recorded"
-  exit 0
+  finish_already_recorded
 fi
 
 # Release gate: the fleet icon audit.  block (default) refuses to publish when
@@ -331,8 +376,8 @@ fi
 #   - when the default branch moved, the branch is brought up with a real merge
 #     commit made by a non-force ref update (a fast-forward from the branch
 #     head), so a bump another publisher pushed meanwhile is kept, never reset;
-#   - the branch is only reset when it is not ahead of the default branch,
-#     which means there is nothing on it to lose.
+#   - an ancestor branch can be fast-forwarded to the default branch with
+#     the same non-force check, so a concurrent update cannot be discarded.
 PR_BRANCH="${PR_BRANCH_PREFIX}/${AFC_MANIFEST_BRANCH_NAME:-fleet}"
 PR_TITLE="chore: record the fleet iOS versions in the manifest"
 # The gap between the sentences is a real no-break space plus a normal space,
@@ -357,34 +402,62 @@ PY
 
 # Re-seat the branch on the default branch's document without dropping what is
 # pending on it:  default doc + the apps the branch changed since their
-# common ancestor.  An app both sides changed differently is refused.
+# common ancestor.  Keep the higher decimal build when both rows describe
+# the same release train and have identical non-build metadata.
 reseat_branch() {
-  local branch_sha="$1" base_sha="$2" mb_sha
-  mb_sha="$(gh api "repos/${REPO}/compare/${BASE_BRANCH}...${PR_BRANCH}" --jq .merge_base_commit.sha)" || return 1
+  local branch_sha="$1" base_sha="$2" mb_sha="$3"
+  [[ -n "$mb_sha" ]] || return 1
   fetch_json_at "$mb_sha" "$MB_JSON" || return 1
-  fetch_json_at "$PR_BRANCH" "$BRANCH_JSON" || return 1
+  fetch_json_at "$branch_sha" "$BRANCH_JSON" || return 1
   local doc
   doc="$(python3 - "$MB_JSON" "$BRANCH_JSON" "$LIVE_JSON" <<'PY'
 import json, sys
+
+def newer_build(live_entry, branch_entry):
+    if not isinstance(live_entry, dict) or not isinstance(branch_entry, dict):
+        return None
+    train = live_entry.get("marketingVersion")
+    if not isinstance(train, str) or not train:
+        return None
+    if {k: v for k, v in live_entry.items() if k != "build"} != {
+            k: v for k, v in branch_entry.items() if k != "build"}:
+        return None
+    live_build, branch_build = live_entry.get("build"), branch_entry.get("build")
+    if not all(isinstance(build, str) and build.isascii() and build.isdecimal()
+               for build in (live_build, branch_build)):
+        return None
+    live_number, branch_number = int(live_build), int(branch_build)
+    if live_number == branch_number:
+        return None
+    return live_entry if live_number > branch_number else branch_entry
+
 mb, br, live = (json.load(open(p, encoding="utf-8")) for p in sys.argv[1:4])
 mba, bra, lva = (d.get("apps") or {} for d in (mb, br, live))
 out = dict(live)
 apps = dict(lva)
-for k, v in bra.items():
-    if mba.get(k) == v:
+missing = object()
+for bundle in sorted(mba.keys() | bra.keys()):
+    ancestor = mba.get(bundle, missing)
+    branch_entry = bra.get(bundle, missing)
+    live_entry = lva.get(bundle, missing)
+    if branch_entry == ancestor or branch_entry == live_entry:
         continue
-    if k in lva and lva[k] != mba.get(k) and lva[k] != v:
-        print("error: both the branch and the default branch changed " + k + " differently; reconcile by hand", file=sys.stderr)
-        sys.exit(1)
-    apps[k] = v
+    compatible = newer_build(live_entry, branch_entry)
+    if compatible is not None:
+        apps[bundle] = compatible
+    elif live_entry == ancestor and branch_entry is not missing:
+        apps[bundle] = branch_entry
+    else:
+        print(f"error: both the branch and the default branch changed {bundle} differently "
+              "or the pending manifest removed it. Reconcile by hand.", file=sys.stderr)
+        sys.exit(2)
 out["apps"] = apps
 json.dump(out, sys.stdout, indent=2)
-sys.stdout.write("\n")
 PY
-)" || return 1
+)" || return $?
   local tree_sha new_tree new_commit payload
   tree_sha="$(gh api "repos/${REPO}/git/commits/${base_sha}" --jq .tree.sha)" || return 1
-  payload="$(DOC="$doc" python3 -c 'import json,os,sys; print(json.dumps({"base_tree": sys.argv[1], "tree": [{"path": sys.argv[2], "mode": "100644", "type": "blob", "content": os.environ["DOC"]}]}))' "$tree_sha" "$REMOTE_PATH")"
+  payload="$(DOC="$doc" python3 -c 'import json,os,sys; print(json.dumps({"base_tree": sys.argv[1], "tree": [{"path": sys.argv[2], "mode": "100644", "type": "blob", "content": os.environ["DOC"] + "\n"}]}))' "$tree_sha" "$REMOTE_PATH")"
   new_tree="$(printf '%s' "$payload" | gh api --method POST "repos/${REPO}/git/trees" --input - --jq .sha)" || return 1
   payload="$(python3 -c 'import json,sys; print(json.dumps({"message": "chore: bring the manifest branch up to " + sys.argv[3][:7], "tree": sys.argv[1], "parents": [sys.argv[2], sys.argv[3]]}))' "$new_tree" "$branch_sha" "$base_sha")"
   new_commit="$(printf '%s' "$payload" | gh api --method POST "repos/${REPO}/git/commits" --input - --jq .sha)" || return 1
@@ -397,35 +470,53 @@ PY
 #     branch, so the write is always made on current state.
 PUBLISHED=0
 for attempt in 1 2 3 4 5; do
-  fetch_json_at "$BASE_BRANCH" "$LIVE_JSON" || { echo "error: could not re-read the live manifest before publishing" >&2; exit 1; }
   BASE_SHA="$(gh api "repos/${REPO}/git/ref/heads/${BASE_BRANCH}" --jq .object.sha)" || {
     echo "error: could not read ${REPO} ${BASE_BRANCH}" >&2
     exit 1
   }
+  fetch_json_at "$BASE_SHA" "$LIVE_JSON" || { echo "error: could not re-read the live manifest before publishing" >&2; exit 1; }
+  prepare_merge "$LIVE_JSON" || exit 1
+  printf '%s\n' "$MERGED_DOCUMENT" >"$MB_JSON"
+  MAIN_ALREADY_RECORDED=0
+  if docs_same "$MB_JSON" "$LIVE_JSON"; then
+    MAIN_ALREADY_RECORDED=1
+  fi
   if BRANCH_SHA="$(gh api "repos/${REPO}/git/ref/heads/${PR_BRANCH}" --jq .object.sha 2>/dev/null)" && [[ -n "$BRANCH_SHA" ]]; then
-    CMP="$(gh api "repos/${REPO}/compare/${BASE_BRANCH}...${PR_BRANCH}" --jq '[.ahead_by, .behind_by] | @tsv')" || continue
-    AHEAD="${CMP%%$'\t'*}"
-    BEHIND="${CMP#*$'\t'}"
+    CMP="$(gh api "repos/${REPO}/compare/${BASE_SHA}...${BRANCH_SHA}" --jq '[.ahead_by, .behind_by, .merge_base_commit.sha] | @tsv')" || continue
+    IFS=$'\t' read -r AHEAD BEHIND MERGE_BASE_SHA <<<"$CMP"
+    [[ "$AHEAD" =~ ^[0-9]+$ && "$BEHIND" =~ ^[0-9]+$ ]] || continue
     if [[ "$AHEAD" == "0" ]]; then
-      # Nothing on the branch that the default branch lacks:  safe to move.
+      [[ "$MAIN_ALREADY_RECORDED" -eq 0 ]] || finish_already_recorded
       if [[ "$BEHIND" != "0" ]]; then
-        gh api --method PATCH "repos/${REPO}/git/refs/heads/${PR_BRANCH}" -f sha="$BASE_SHA" -F force=true >/dev/null || continue
+        gh api --method PATCH "repos/${REPO}/git/refs/heads/${PR_BRANCH}" -f sha="$BASE_SHA" -F force=false >/dev/null || continue
+        BRANCH_SHA="$BASE_SHA"
       fi
     elif [[ "$BEHIND" != "0" ]]; then
-      if ! reseat_branch "$BRANCH_SHA" "$BASE_SHA"; then
-        echo "error: could not bring ${PR_BRANCH} up to ${BASE_BRANCH} without losing what is pending on it (attempt ${attempt})" >&2
-        [[ "$attempt" -lt 5 ]] && continue
+      rebase_status=0
+      reseat_branch "$BRANCH_SHA" "$BASE_SHA" "$MERGE_BASE_SHA" || rebase_status=$?
+      if [[ "$rebase_status" -eq 2 ]]; then
         exit 1
+      elif [[ "$rebase_status" -ne 0 ]]; then
+        echo "error: could not bring ${PR_BRANCH} up to ${BASE_BRANCH} without losing what is pending on it (attempt ${attempt})" >&2
       fi
       continue
     fi
   else
+    [[ "$MAIN_ALREADY_RECORDED" -eq 0 ]] || finish_already_recorded
     gh api --method POST "repos/${REPO}/git/refs" -f ref="refs/heads/${PR_BRANCH}" -f sha="$BASE_SHA" >/dev/null || continue
+    BRANCH_SHA="$BASE_SHA"
   fi
 
-  fetch_json_at "$PR_BRANCH" "$BRANCH_JSON" || continue
+  fetch_json_at "$BRANCH_SHA" "$BRANCH_JSON" || continue
   BRANCH_BLOB="$FETCHED_SHA"
-  MERGED_B="$(merge_doc "$BRANCH_JSON")" || exit 1
+  if [[ "$MAIN_ALREADY_RECORDED" -eq 1 ]]; then
+    # A branch based on main can still carry a lower pending build. Reconcile
+    # against the recorded row without applying the stale request.
+    prepare_merge "$BRANCH_JSON" "$LIVE_JSON" || exit 1
+  else
+    prepare_merge "$BRANCH_JSON" || exit 1
+  fi
+  MERGED_B="$MERGED_DOCUMENT"
 
   # The shrink guard:  the document must keep every app the default branch has.
   MERGED_JSON="$MERGED_B" python3 - "$LIVE_JSON" <<'PY' || exit 1
@@ -440,7 +531,9 @@ PY
 
   printf '%s\n' "$MERGED_B" >"$MB_JSON"
   if docs_same "$MB_JSON" "$BRANCH_JSON"; then
-    echo "version-manifest: ${BUNDLE_ID} ${VERSION} is already on ${PR_BRANCH}"
+    if [[ "$MAIN_ALREADY_RECORDED" -eq 0 ]]; then
+      echo "version-manifest: ${BUNDLE_ID} ${VERSION} is already on ${PR_BRANCH} at the requested or a newer build"
+    fi
     PUBLISHED=1
     break
   fi
@@ -460,12 +553,23 @@ if [[ "$PUBLISHED" -ne 1 ]]; then
   exit 1
 fi
 
+# A re-seated branch can have historical commits ahead of main and no pending
+# document changes. Keep that case out of pull-request creation.
+if [[ "$MAIN_ALREADY_RECORDED" -eq 1 ]] && docs_same "$MB_JSON" "$LIVE_JSON"; then
+  finish_already_recorded
+fi
+
 # 3.  The pull request.  The open one for the shared branch is reused.
 PR_NUMBER="$(gh api "repos/${REPO}/pulls?head=${REPO%%/*}:${PR_BRANCH}&state=open" --jq '.[0].number' 2>/dev/null || true)"
 if [[ -n "$PR_NUMBER" && "$PR_NUMBER" != "null" ]]; then
-  gh api --method PATCH "repos/${REPO}/pulls/${PR_NUMBER}" -f title="$PR_TITLE" -f body="$PR_BODY" >/dev/null
+  if [[ "$MAIN_ALREADY_RECORDED" -eq 0 ]]; then
+    gh api --method PATCH "repos/${REPO}/pulls/${PR_NUMBER}" -f title="$PR_TITLE" -f body="$PR_BODY" >/dev/null
+  fi
   PR_URL="https://github.com/${REPO}/pull/${PR_NUMBER}"
 else
+  if [[ "$MAIN_ALREADY_RECORDED" -eq 1 ]]; then
+    PR_BODY="Automated update for pending fleet iOS versions after reconciling the shared manifest branch."
+  fi
   PR_URL="$(gh api --method POST "repos/${REPO}/pulls" -f title="$PR_TITLE" -f body="$PR_BODY" -f head="$PR_BRANCH" -f base="$BASE_BRANCH" --jq .html_url)" || {
     echo "error: version-manifest publish failed (could not open the pull request)" >&2
     exit 1
