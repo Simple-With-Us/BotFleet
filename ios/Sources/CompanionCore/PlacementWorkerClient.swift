@@ -3,7 +3,7 @@ import Foundation
 /// The outbound worker wire contract. The credential, worker identity and
 /// controller audience are bound to one explicitly supplied origin.
 public actor PlacementWorkerClient: CustomReflectable {
-    public struct Fence: Decodable, Equatable, Sendable {
+    public struct Fence: Codable, Equatable, Sendable {
         public let controllerId: String
         public let epoch: Int
 
@@ -27,11 +27,11 @@ public actor PlacementWorkerClient: CustomReflectable {
         }
     }
 
-    public enum ReportStatus: String, Encodable, Sendable {
+    public enum ReportStatus: String, Codable, Sendable {
         case completed, failed, killed, lost
     }
 
-    public struct Report: Encodable, Sendable {
+    public struct Report: Codable, Sendable {
         public var jobId: String
         public var leaseId: String
         public var status: ReportStatus
@@ -74,7 +74,7 @@ public actor PlacementWorkerClient: CustomReflectable {
         }
     }
 
-    public struct Lease: Decodable, Equatable, Sendable {
+    public struct Lease: Codable, Equatable, Sendable {
         public let controller: Fence
         public let leaseId: String
         public let jobId: String
@@ -90,6 +90,14 @@ public actor PlacementWorkerClient: CustomReflectable {
             leaseId = try fields.decode(String.self, forKey: .leaseId)
             jobId = try fields.decode(String.self, forKey: .jobId)
             host = try fields.decode(String.self, forKey: .host)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            try controller.encode(to: encoder)
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(leaseId, forKey: .leaseId)
+            try fields.encode(jobId, forKey: .jobId)
+            try fields.encode(host, forKey: .host)
         }
     }
 
@@ -244,7 +252,7 @@ public actor PlacementWorkerClient: CustomReflectable {
 
     private static let maxWireInteger = 9_007_199_254_740_991
 
-    private static func validWireHost(_ host: String) -> Bool {
+    static func validWireHost(_ host: String) -> Bool {
         (host.hasPrefix("mac:") || host.hasPrefix("server:")) &&
             HostRecord.validHostId(host) && host == host.lowercased()
     }

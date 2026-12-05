@@ -175,6 +175,55 @@ final class PlacementWorkerClientTests: XCTestCase {
         }
     }
 
+    #if os(macOS)
+    // Run only against a fresh, independent controller with one fixture job.
+    func testNativeCoordinatorRunsFixedMacJobOnLoopback() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["BOTFLEET_SWIFT_WORKER_RUN_XCODE_FIXTURE"] == "1",
+              let origin = environment["BOTFLEET_SWIFT_WORKER_FIXTURE_ORIGIN"] else {
+            throw XCTSkip("Start the isolated Mac job fixture to exercise the real coordinator")
+        }
+        try requireFixtureOrigin(origin)
+        let credentialId = try XCTUnwrap(environment["BOTFLEET_SWIFT_WORKER_FIXTURE_CREDENTIAL"])
+        let secret = try RedactedSecret(XCTUnwrap(environment["BOTFLEET_SWIFT_WORKER_FIXTURE_SECRET"]))
+        let client = try makeWorker(origin: origin, credentialId: credentialId, secret: secret)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("bf-mac-worker-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try PlacementWorkerFileJournal(directory: directory, workerHostId: workerId)
+        let output = directory.appendingPathComponent("xcode-version.log")
+        let sample = sample
+        let coordinator = PlacementWorkerCoordinator(
+            transport: client, journal: journal,
+            observe: { .init(sample: sample, admission: .init(admit: true)) },
+            now: { Date().timeIntervalSince1970 * 1_000 },
+            start: { lease, payload in
+                guard lease.jobId == "swift-fixture-job", payload.command == "xcodebuild -version",
+                      payload.cwd == "/fixture", payload.timeoutMs == 60_000 else { throw Worker.Failure.invalidConfiguration }
+                return try MacVersionFixtureExecution(directory: directory, output: output)
+            }
+        )
+        try await coordinator.tick()
+        guard case .starting = try journal.load() else {
+            return XCTFail("Fixture did not start its one Mac job")
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(25)
+        while clock.now < deadline {
+            try await coordinator.tick()
+            if try journal.load() == nil {
+                let versionOutput = try String(contentsOf: output, encoding: .utf8)
+                XCTAssertTrue(versionOutput.contains("Xcode "))
+                XCTAssertTrue(versionOutput.contains("Build version "))
+                return
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try? await coordinator.revoke()
+        XCTFail("The loopback controller did not settle the Mac fixture job")
+    }
+    #endif
+
     private func makeWorker(
         origin: String = "https://worker.fixture.test",
         credentialId: String = UUID().uuidString.lowercased(),
@@ -223,6 +272,39 @@ final class PlacementWorkerClientTests: XCTestCase {
         }
     }
 }
+
+#if os(macOS)
+private final class MacVersionFixtureExecution: PlacementWorkerCoordinator.Execution, @unchecked Sendable {
+    private let process = Process()
+
+    init(directory: URL, output: URL) throws {
+        // An existing output file detects any second launch in this fixture.
+        try Data().write(to: output, options: .withoutOverwriting)
+        let handle = try FileHandle(forWritingTo: output)
+        defer { try? handle.close() }
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcodebuild")
+        process.arguments = ["-version"]
+        process.currentDirectoryURL = directory
+        process.environment = ["PATH": "/usr/bin:/bin", "TMPDIR": directory.path, "CFFIXED_USER_HOME": directory.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = handle
+        process.standardError = handle
+        try process.run()
+    }
+
+    func poll() -> PlacementWorkerCoordinator.Exit? {
+        guard !process.isRunning else { return nil }
+        let code = Int(process.terminationStatus)
+        return .init(status: code == 0 ? .completed : .failed, exitCode: code)
+    }
+
+    func stop() {
+        if process.isRunning { process.terminate() }
+    }
+
+    deinit { stop() }
+}
+#endif
 
 private final class PlacementWorkerFixtureProtocol: URLProtocol {
     static var handler: ((URLRequest) throws -> (Int, [String: Any]))?
