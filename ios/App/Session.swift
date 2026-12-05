@@ -8,6 +8,7 @@
 // down deliberately when the app leaves the screen, and on the way back the
 // server is asked what was missed rather than being asked for everything.
 import Foundation
+import Combine
 import OSLog
 import SwiftUI
 import CompanionCore
@@ -137,15 +138,26 @@ final class Session: ObservableObject {
     private var previewVoiceOptions: [Voice]?
     @Published private(set) var speakingMessageId: String?
 
+    @Published private(set) var nativeChatTextOnly: Bool?
+    @Published private(set) var chatRouteGeneration = 0
+    // A failed send may restore its draft across address changes on the same
+    // paired host, but never across a host switch or replacement pairing.
+    private(set) var chatDraftRecoveryGeneration = 0
+    private(set) var supportsDirectConversationSend = false
+    private var chatCapabilityWaitDeadline: ContinuousClock.Instant?
+    private var resumedChatCapabilityTask: Task<Void, Never>?
+
     @Published private var dialedHostName: String?
     private var client: CompanionClient? {
         didSet {
             let hostChanged = oldValue?.connection.id != client?.connection.id
             if hostChanged || oldValue?.connection.baseURL != client?.connection.baseURL {
+                resetChatCapabilities()
                 notificationRouteGeneration &+= 1
                 clearNotificationFocus()
             }
             if hostChanged {
+                chatDraftRecoveryGeneration &+= 1
                 notificationHostGeneration &+= 1
                 notificationRetry = nil
                 if notificationChat != nil { notificationChat = nil }
@@ -223,7 +235,21 @@ final class Session: ObservableObject {
     private var streamGeneration = 0
     /// Bumped on pair / restore / sign-out so an in-flight instances warm
     /// cannot write the previous computer's provider map onto a new pairing.
-    private var pairingGeneration = 0
+    private var pairingGeneration = 0 {
+        didSet {
+            chatDraftRecoveryGeneration &+= 1
+            resetChatCapabilities()
+        }
+    }
+
+    private func resetChatCapabilities() {
+        chatRouteGeneration &+= 1
+        chatCapabilityWaitDeadline = nil
+        resumedChatCapabilityTask?.cancel()
+        resumedChatCapabilityTask = nil
+        supportsDirectConversationSend = false
+        nativeChatTextOnly = nil
+    }
     private var reconnectBackoff = ReconnectBackoff()
     /// Open computer panels per bot.  A view can be pushed twice in a
     /// navigation stack; its last close releases that bot's subscription.
@@ -1182,6 +1208,8 @@ final class Session: ObservableObject {
                                     return
                                 }
                             }
+                        } else {
+                            refreshCapabilitiesAfterResuming(using: client)
                         }
                         status = .live
                         retryNotificationOnReadyRoute(notificationRoute)
@@ -1279,12 +1307,27 @@ final class Session: ObservableObject {
         }
     }
 
+    private func refreshCapabilitiesAfterResuming(using client: CompanionClient) {
+        guard nativeChatTextOnly == nil, resumedChatCapabilityTask == nil else { return }
+        let generation = chatRouteGeneration
+        resumedChatCapabilityTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.chatRouteGeneration == generation { self.resumedChatCapabilityTask = nil }
+            }
+            // The resumed stream can keep replaying while the fleet loads.
+            // A failure leaves the capability unknown without reconnecting it.
+            _ = try? await self.hydrateSnapshot(using: client)
+        }
+    }
+
     /// Fetch and apply one fleet snapshot without crossing either mutable
     /// boundary: a live reducer update or a pairing/client replacement.
     private func hydrateSnapshot(using requestClient: CompanionClient? = nil) async throws -> SnapshotHydrationOutcome {
         guard let requestClient = requestClient ?? client else { return .pairingChanged }
         let generation = pairingGeneration
         let route = notificationRouteGeneration
+        let chatRoute = chatRouteGeneration
         let hydrationToken = state.hydrationToken
         let previousBots = state.bots
         let previousRooms = state.rooms
@@ -1293,9 +1336,11 @@ final class Session: ObservableObject {
         let previousPending = state.pendingQueued
         let fleet = try await requestClient.fleet(messages: 1)
         try Task.checkCancellation()
-        guard pairingGeneration == generation, notificationRouteGeneration == route,
+        guard pairingGeneration == generation, notificationRouteGeneration == route, chatRouteGeneration == chatRoute,
               client?.connection.id == requestClient.connection.id,
               client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
+        supportsDirectConversationSend = fleet.supportsDirectConversationSend
+        nativeChatTextOnly = fleet.nativeChatTextOnly
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
         NotificationCoordinator.shared.setBadge(state.unreadCount)
@@ -1672,6 +1717,98 @@ final class Session: ObservableObject {
         let clientNonce: String
     }
 
+    private func checkChatRoute(_ generation: Int) -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard chatRouteGeneration == generation, client != nil else {
+            actionError = "The connection changed. Try again on the current host."
+            return false
+        }
+        return true
+    }
+
+    /// Recording, attachments and explicit queue actions wait for the stream's
+    /// existing capability hydration without starting a second fetch.
+    private func allowsLegacyChatAction(
+        on generation: Int, unsupported: String, waiting: String
+    ) async -> Bool {
+        guard client != nil else {
+            if !Task.isCancelled { actionError = waiting }
+            return false
+        }
+        guard checkChatRoute(generation) else { return false }
+        if nativeChatTextOnly == nil { await waitBrieflyForChatCapabilities(on: generation) }
+        guard checkChatRoute(generation) else { return false }
+        switch nativeChatTextOnly {
+        case .some(true):
+            actionError = unsupported
+        case nil:
+            actionError = waiting
+        case .some(false):
+            return true
+        }
+        return false
+    }
+
+    private func waitBrieflyForChatCapabilities(on generation: Int) async {
+        guard generation == chatRouteGeneration, nativeChatTextOnly == nil, !Task.isCancelled else { return }
+        let clock = ContinuousClock()
+        // Every action on this route shares one wait budget. Hydration can
+        // still enable the actions later, even after this deadline expires.
+        let deadline = chatCapabilityWaitDeadline ?? clock.now.advanced(by: .seconds(1))
+        chatCapabilityWaitDeadline = deadline
+        guard clock.now < deadline else { return }
+        let (updates, continuation) = AsyncStream<Bool?>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let subscription = $nativeChatTextOnly.dropFirst().sink { continuation.yield($0) }
+        defer {
+            subscription.cancel()
+            continuation.finish()
+        }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { for await _ in updates { return } }
+            group.addTask { try? await clock.sleep(until: deadline) }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    func allowsRecordingStart(on generation: Int) async -> Bool {
+        await allowsLegacyChatAction(
+            on: generation, unsupported: "This Mac accepts text messages only.",
+            waiting: "Wait for the connection before starting a recording."
+        )
+    }
+
+    func allowsComposerSend(
+        on generation: Int, hasAttachments: Bool, hasRecording: Bool,
+        busyDelivery: String?, intoOtherConversation: Bool
+    ) async -> Bool {
+        if hasRecording {
+            return await allowsLegacyChatAction(
+                on: generation, unsupported: "This Mac accepts text messages only.\u{00A0} Your recording is still here.",
+                waiting: "Wait for the connection before sending your recording."
+            )
+        }
+        if hasAttachments {
+            return await allowsLegacyChatAction(
+                on: generation, unsupported: "This Mac accepts text messages only.\u{00A0} Your attachments are still here.",
+                waiting: "Wait for the connection before sending attachments."
+            )
+        }
+        if busyDelivery != nil {
+            return await allowsLegacyChatAction(
+                on: generation, unsupported: "This Mac cannot queue messages yet.",
+                waiting: "Wait for the connection before queueing a message."
+            )
+        }
+        guard checkChatRoute(generation) else { return false }
+        guard intoOtherConversation, nativeChatTextOnly == nil else { return true }
+        await waitBrieflyForChatCapabilities(on: generation)
+        guard checkChatRoute(generation) else { return false }
+        if nativeChatTextOnly != nil { return true }
+        actionError = "Wait for the connection before sending into another conversation."
+        return false
+    }
+
     @discardableResult
     /// Sends a message.
     ///
@@ -1686,9 +1823,21 @@ final class Session: ObservableObject {
         intoConversation viewedThreadId: String? = nil,
         attachments: [PendingChatAttachment] = [],
         recording: (data: Data, transcript: String)? = nil,
-        busyDelivery: String? = nil
+        busyDelivery: String? = nil,
+        on expectedRouteGeneration: Int? = nil
     ) async -> MessageSendOutcome {
         guard let client else { return MessageSendOutcome(ok: false, clientNonce: "") }
+        let routeGeneration = expectedRouteGeneration ?? chatRouteGeneration
+        let intoOtherConversation: Bool
+        if case .bot(let bot) = chat, let viewedThreadId {
+            intoOtherConversation = viewedThreadId != bot.threadId
+        } else {
+            intoOtherConversation = false
+        }
+        guard await allowsComposerSend(
+            on: routeGeneration, hasAttachments: !attachments.isEmpty, hasRecording: recording != nil,
+            busyDelivery: busyDelivery, intoOtherConversation: intoOtherConversation
+        ) else { return MessageSendOutcome(ok: false, clientNonce: "") }
         var clientNonce = ""
         do {
             var prompt = text
@@ -1696,6 +1845,7 @@ final class Session: ObservableObject {
                 var uploaded: [ChatPromptAttachment] = []
                 uploaded.reserveCapacity(attachments.count)
                 for item in attachments {
+                    guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
                     let saved = try await client.uploadChatAttachment(
                         data: item.data,
                         mime: item.mime,
@@ -1708,11 +1858,13 @@ final class Session: ObservableObject {
             guard !prompt.isEmpty else { return MessageSendOutcome(ok: false, clientNonce: "") }
             let savedRecording: IncomingRecording?
             if let recording {
+                guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
                 let path = try await client.uploadRecording(recording.data)
                 savedRecording = IncomingRecording(path: path, transcript: recording.transcript)
             } else {
                 savedRecording = nil
             }
+            guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: "") }
             var threadId: String
             switch chat {
             case let .bot(bot): threadId = bot.threadId
@@ -1725,7 +1877,11 @@ final class Session: ObservableObject {
             // that conversation, so it is routed there and not to the active
             // one the person is not looking at.
             if case let .bot(bot) = chat, let viewed = viewedThreadId, viewed != threadId {
-                let route = ConversationSendRoute.route(hasHarness: true, busy: bot.busy == true)
+                let route = ConversationSendRoute.route(
+                    hasHarness: true,
+                    busy: bot.busy == true,
+                    supportsDirectConversationSend: supportsDirectConversationSend
+                )
                 switch route {
                 case .perContext:
                     return await sendIntoViewedConversation(
@@ -1734,22 +1890,26 @@ final class Session: ObservableObject {
                         threadId: viewed,
                         localId: localId,
                         rawText: text,
-                        attachments: attachments
+                        attachments: attachments,
+                        client: client,
+                        routeGeneration: routeGeneration
                     )
                 case .switchThenSend:
                     // The bot is idle, so the conversation on screen can
                     // become its active one;  the harness refuses a switch
                     // while it works, which is why the busy case queues.
                     do {
-                        state.apply(.bot(try await client.switchTask(botId: bot.id, threadId: viewed)))
+                        let updated = try await client.switchTask(botId: bot.id, threadId: viewed)
+                        guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: localId) }
+                        state.apply(.bot(updated))
                         // The send below goes to the conversation the bot
                         // has just made active, not the one it left.
                         threadId = viewed
                     } catch let apiError as APIError where apiError.isConflict {
-                        await refreshAfterTaskConflict()
+                        if chatRouteGeneration == routeGeneration { await refreshAfterTaskConflict() }
                         return MessageSendOutcome(ok: false, clientNonce: localId)
                     } catch {
-                        recordActionError(error)
+                        if chatRouteGeneration == routeGeneration { recordActionError(error) }
                         return MessageSendOutcome(ok: false, clientNonce: localId)
                     }
                 case .readOnly:
@@ -1778,6 +1938,9 @@ final class Session: ObservableObject {
                         recording: savedRecording,
                         busyDelivery: busyDelivery
                     )
+                    guard chatRouteGeneration == routeGeneration else {
+                        return MessageSendOutcome(ok: true, clientNonce: localId)
+                    }
                     if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
                         let dest = result.threadId ?? bot.threadId
                         if dest != threadId {
@@ -1804,6 +1967,9 @@ final class Session: ObservableObject {
                 }
                 return MessageSendOutcome(ok: true, clientNonce: localId)
             } catch {
+                guard chatRouteGeneration == routeGeneration else {
+                    return MessageSendOutcome(ok: false, clientNonce: localId)
+                }
                 state.cancelPendingQueued(threadId: threadId, queueId: localId)
                 if let apiError = error as? APIError, apiError.isConflict {
                     await refreshAfterTaskConflict()
@@ -1811,10 +1977,10 @@ final class Session: ObservableObject {
                 throw error
             }
         } catch let error as APIError where error.isUnauthorized {
-            status = .unauthorized
+            if chatRouteGeneration == routeGeneration { status = .unauthorized }
             return MessageSendOutcome(ok: false, clientNonce: clientNonce)
         } catch {
-            recordActionError(error)
+            if chatRouteGeneration == routeGeneration { recordActionError(error) }
             return MessageSendOutcome(ok: false, clientNonce: clientNonce)
         }
     }
@@ -1831,9 +1997,11 @@ final class Session: ObservableObject {
         threadId: String,
         localId: String,
         rawText: String,
-        attachments: [PendingChatAttachment]
+        attachments: [PendingChatAttachment],
+        client: CompanionClient,
+        routeGeneration: Int
     ) async -> MessageSendOutcome {
-        guard let client else { return MessageSendOutcome(ok: false, clientNonce: localId) }
+        guard checkChatRoute(routeGeneration) else { return MessageSendOutcome(ok: false, clientNonce: localId) }
         state.rememberPendingSend(
             threadId: threadId,
             id: localId,
@@ -1849,6 +2017,9 @@ final class Session: ObservableObject {
                 otherThread: threadId,
                 idempotencyKey: localId
             )
+            guard chatRouteGeneration == routeGeneration else {
+                return MessageSendOutcome(ok: true, clientNonce: localId)
+            }
             if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
                 let dest = result.threadId ?? threadId
                 if dest != threadId {
@@ -1866,9 +2037,12 @@ final class Session: ObservableObject {
             }
             return MessageSendOutcome(ok: true, clientNonce: localId)
         } catch let error as APIError where error.isUnauthorized {
-            status = .unauthorized
+            if chatRouteGeneration == routeGeneration { status = .unauthorized }
             return MessageSendOutcome(ok: false, clientNonce: localId)
         } catch {
+            guard chatRouteGeneration == routeGeneration else {
+                return MessageSendOutcome(ok: false, clientNonce: localId)
+            }
             state.cancelPendingQueued(threadId: threadId, queueId: localId)
             recordActionError(error)
             return MessageSendOutcome(ok: false, clientNonce: localId)

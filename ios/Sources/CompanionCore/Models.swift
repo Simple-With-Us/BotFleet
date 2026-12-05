@@ -658,7 +658,12 @@ public struct Fleet: Decodable, Sendable {
     public var bots: [Bot]
     public var groups: [Room]
 
-    private enum CodingKeys: String, CodingKey { case bots, groups }
+    public private(set) var supportsDirectConversationSend = false
+    public private(set) var nativeChatTextOnly = false
+
+    private enum CodingKeys: String, CodingKey {
+        case bots, groups, supportsDirectConversationSend, nativeChatTextOnly
+    }
 
     public init(bots: [Bot], groups: [Room]) {
         self.bots = bots
@@ -669,6 +674,8 @@ public struct Fleet: Decodable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         bots = try container.decodeIfPresent([Lossy<Bot>].self, forKey: .bots)?.compactMap(\.value) ?? []
         groups = try container.decodeIfPresent([Lossy<Room>].self, forKey: .groups)?.compactMap(\.value) ?? []
+        supportsDirectConversationSend = (try? container.decode(Bool.self, forKey: .supportsDirectConversationSend)) ?? false
+        nativeChatTextOnly = (try? container.decode(Bool.self, forKey: .nativeChatTextOnly)) ?? false
     }
 }
 
