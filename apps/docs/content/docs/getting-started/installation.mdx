@@ -1,44 +1,51 @@
 ---
 title: Installation
-description: Install native BotFleet on Apple Silicon or connect to a BotFleet server.
+description: Install the native Mac app or iPhone companion, or run BotFleet from source.
 icon: Download
 ---
 
-## Download a released build
+## Native Mac
 
-[Download native BotFleet for Apple Silicon](https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202612031201-native/BotFleetMac-0.1.0.dmg). Open the signed disk image and drag BotFleet to Applications.
+On an Apple Silicon Mac running macOS 14 or later, open the signed disk image and drag BotFleet to Applications. [Download BotFleet for Mac](https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202612051052-native/BotFleetMac-0.1.0.dmg)
 
-The Electron desktop app is retired. Use the native app for desktop access and its **Check for Updates** command for native Sparkle releases. The older installers are not the current download.
+For later updates, choose **BotFleet › Check For Updates…**.  To download an installer by hand, choose the newest published native Mac release.  The release archive also contains the retired Electron installers for Mac, Windows, and Ubuntu. [BotFleet Releases](https://github.com/Simple-With-Us/BotFleet/releases)
 
-## Install an agent CLI
+## iPhone
 
-BotFleet needs at least one supported agent engine installed and signed in. Claude and Codex are the most common starting points.
+Install TestFlight, join the BotFleet public beta on an iPhone running iOS 27 or later, and pair with a compatible BotFleet host. [Join the public beta](https://testflight.apple.com/join/ER6sPNMh) · [Pair an iPhone](/docs/mobile/ios-companion)
+
+## Install an Engine CLI
+
+Install and sign in to at least one supported engine CLI on the host where your bots run.  Claude and Codex are common starting points.
 
 1. Install the CLI from its official provider.
 2. Run it once in a terminal and complete sign-in.
-3. Restart BotFleet.
+3. If the CLI runs on your Mac, reopen BotFleet.
 4. Open the model picker. Available engines appear normally; unavailable engines explain what is missing.
 
 See [Agent engines](../providers/index.mdx) for the complete list and explicit path overrides.
 
-## Build from source
+## Run From Source
 
-Requirements: Node.js 24 or newer, pnpm 10.33.0, and at least one authenticated agent CLI.
+The harness and browser UI can run from source on macOS, Windows, or Ubuntu 24.04 x64.  Use Node.js 24 or later, the pnpm version pinned in `package.json`, and an authenticated engine CLI.
 
 ```bash
 git clone https://github.com/Simple-With-Us/BotFleet.git
 cd BotFleet
-corepack enable
 pnpm install --frozen-lockfile
 ```
 
-For web/server development, run the harness and web UI in separate terminals:
+For web and server development, run the harness and browser UI in separate terminals.
 
 ```bash
 pnpm dev:server
 pnpm dev
 ```
 
-## Where data lives
+## Linux Server
 
-BotFleet stores its application data under `~/.botfleet`.
+Use the headless deployment to run BotFleet as a service and connect from a private browser session or the native Mac app. [Linux deployment guide](https://github.com/Simple-With-Us/BotFleet/blob/main/deploy/linux-server/README.md)
+
+## Where Data Lives
+
+The local harness defaults to `~/.botfleet`.  A managed server uses its configured data directory. [Data and Backups](/docs/self-hosting/data-and-backups)
