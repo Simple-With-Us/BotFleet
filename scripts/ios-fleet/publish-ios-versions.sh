@@ -560,10 +560,17 @@ if [[ "$MAIN_ALREADY_RECORDED" -eq 1 ]] && docs_same "$MB_JSON" "$LIVE_JSON"; th
 fi
 
 # 3.  The pull request.  The open one for the shared branch is reused.
-PR_NUMBER="$(gh api "repos/${REPO}/pulls?head=${REPO%%/*}:${PR_BRANCH}&state=open" --jq '.[0].number' 2>/dev/null || true)"
-if [[ -n "$PR_NUMBER" && "$PR_NUMBER" != "null" ]]; then
+PR_LIST_JSON="$(gh api "repos/${REPO}/pulls?head=${REPO%%/*}:${PR_BRANCH}&state=open" 2>/dev/null)" || {
+  echo "error: could not list open pull requests for ${PR_BRANCH}" >&2
+  exit 1
+}
+PR_NUMBER="$(printf '%s' "$PR_LIST_JSON" | jq -r '.[0].number // empty')"
+if [[ -n "$PR_NUMBER" ]]; then
   if [[ "$MAIN_ALREADY_RECORDED" -eq 0 ]]; then
-    gh api --method PATCH "repos/${REPO}/pulls/${PR_NUMBER}" -f title="$PR_TITLE" -f body="$PR_BODY" >/dev/null
+    gh api --method PATCH "repos/${REPO}/pulls/${PR_NUMBER}" -f title="$PR_TITLE" -f body="$PR_BODY" >/dev/null || {
+      echo "could not update open manifest pull request #${PR_NUMBER}" >&2
+      exit 1
+    }
   fi
   PR_URL="https://github.com/${REPO}/pull/${PR_NUMBER}"
 else

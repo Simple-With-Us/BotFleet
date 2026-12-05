@@ -33,7 +33,19 @@ const FLEET = {
 };
 
 function run(args, env = {}) {
-  return spawnSync("bash", [SCRIPT, ...args], { encoding: "utf8", env: { ...process.env, FLEET_ICON_AUDIT: "off", ...env } });
+  // Both fixture paths are children of a file, so the installed helpers cannot run.
+  return spawnSync("bash", [SCRIPT, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      FLEET_ICON_AUDIT: "off",
+      FLEET_INFISICAL_READER: join(SCRIPT, "fixture-reader"),
+      FLEET_SHEET_SYNC: join(SCRIPT, "fixture-sheet-sync"),
+      GH_TOKEN: "",
+      GITHUB_TOKEN: "",
+      ...env,
+    },
+  });
 }
 
 function fixture(name, doc) {
@@ -359,7 +371,8 @@ elif path.endswith("/git/commits") and method == "POST":
     save()
     print(S["mergeSha"])
 elif "/pulls?head=" in path:
-    if S.get("prOpen"): print(1)
+    if S.get("prListFail"): sys.exit(1)
+    print(json.dumps([{"number": 1}] if S.get("prOpen") else []))
 elif path.endswith("/pulls") and method == "POST":
     S["prOpen"] = True; save(); print("https://github.com/Simple-With-Us/AI-Fleet-Coordinator/pull/1")
 sys.exit(0)
@@ -375,6 +388,7 @@ function stubDir(opts = {}) {
       ? { ahead: 1, behind: 0, mbDoc: main, sha: "b1", ...opts.branch }
       : null,
     prOpen: opts.prOpen ?? Boolean(opts.branch),
+    prListFail: Boolean(opts.prListFail),
     liveAdvance: opts.liveAdvance,
     mergeFail: Boolean(opts.mergeFail),
     race: Boolean(opts.race),
@@ -437,6 +451,25 @@ function publish(stub, extra = [], env = {}) {
     { PATH: `${stub}:${process.env.PATH}`, FAKE_GH_DIR: stub, GH_TOKEN: "ghp_notarealtoken", GITHUB_TOKEN: "", ...env },
   );
 }
+
+test("a failed pull request lookup leaves the branch available for a later publish", (t) => {
+  const stub = stubDir({ prListFail: true });
+  t.after(() => rmSync(stub, { recursive: true, force: true }));
+
+  const unavailable = publish(stub);
+  assert.notEqual(unavailable.status, 0);
+  assert.match(unavailable.stderr, /could not list open pull requests/);
+  assert.doesNotMatch(callsOf(stub), /method POST .*\/pulls |gh pr merge/);
+  const pending = stateOf(stub);
+  assert.equal(pending.prOpen, false);
+  assert.equal(pending.branch.doc.apps["com.socratictrade.ios"].marketingVersion, "1.0.69");
+
+  writeFileSync(join(stub, "state.json"), JSON.stringify({ ...pending, prListFail: false }));
+  const recovered = publish(stub);
+  assert.equal(recovered.status, 0, recovered.stderr || recovered.stdout);
+  assert.equal(stateOf(stub).prOpen, true);
+  assert.equal(callsOf(stub).match(/method POST .*\/pulls /g)?.length, 1);
+});
 
 test("a failed auto-merge arm exits nonzero after the pull request exists", () => {
   const stub = stubDir({ mergeFail: true });
