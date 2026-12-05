@@ -556,12 +556,11 @@ jobs:
           existing=$(jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
             if length <= 1 then .[0] else error("duplicate native release tag") end' "$inventory")
           if [[ "$existing" == null ]]; then
-            gh release create "$tag" --repo "$RELEASES_REPO" \
-              --draft --target "$SHA" --title "BotFleet $VERSION ($BUILD, native)" \
-              --notes "Assembled by the native release workflow and published automatically in the same run."
-            gh api --paginate --slurp "$endpoint?per_page=100" > "$inventory"
-            existing=$(jq -ce --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
-              if length == 1 then .[0] else error("native draft identity unavailable") end' "$inventory")
+            # The paged list can lag a successful create. Validate the exact POST receipt.
+            existing=$(gh api --method POST "$endpoint" \
+              --raw-field tag_name="$tag" --raw-field target_commitish="$SHA" \
+              --raw-field name="BotFleet $VERSION ($BUILD, native)" --field draft=true \
+              --raw-field body="Assembled by the native release workflow and published automatically in the same run.")
           fi
           if ! jq -e --arg tag "$tag" '.tag_name == $tag and .draft == true' <<< "$existing" >/dev/null; then
             echo "::error::$tag is not the intended draft; refusing to attach native assets."
