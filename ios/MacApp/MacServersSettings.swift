@@ -45,14 +45,19 @@ struct MacServersSettings: View {
                             HStack {
                                 if host.isLocal {
                                     Button("Edit Address…") { editor = .local(host) }
+                                        .help("Change the local address this app uses to reach BotFleet Server.")
                                 } else {
                                     Button("Rename…") { editor = .rename(host) }
+                                        .help("Change how this server is named in BotFleet.")
                                 }
                                 Button("Test") {
                                     if host.isLocal { coordinator.test(host) } else { editor = .test(host) }
-                                }.disabled(coordinator.testing.contains(host.id))
+                                }
+                                .disabled(coordinator.testing.contains(host.id))
+                                .help("Verify BotFleet can connect to this server.")
                                 if coordinator.testing.contains(host.id) {
                                     Button("Cancel Test") { coordinator.cancelTest(host.id) }
+                                        .help("Stop the current connection check.")
                                 }
                                 if !host.isLocal {
                                     Button("Remove…", role: .destructive) { removing = host }
@@ -78,9 +83,12 @@ struct MacServersSettings: View {
                     }
                 }
             }.disabled(!coordinator.isLoaded)
-            Button("Add A Server…") { editor = .add }.disabled(!coordinator.isLoaded)
+            Button("Add A Server…") { editor = .add }
+                .disabled(!coordinator.isLoaded)
+                .help("Save another BotFleet Server to use from this Mac.")
             if !coordinator.isLoaded {
                 Button("Reload Servers") { Task { await coordinator.load() } }
+                    .help("Retry loading the servers saved on this Mac.")
             }
             if let error = coordinator.errorMessage {
                 Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -142,8 +150,16 @@ private struct ServerEditorSheet: View {
             if let error = coordinator.errorMessage { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) { token = ""; dismiss() }.keyboardShortcut(.cancelAction)
-                Button(actionTitle) { submit() }.keyboardShortcut(.defaultAction).disabled(coordinator.isBusy)
+                Button("Cancel", role: .cancel) {
+                    token = ""
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .help("Close the server editor without saving")
+                Button(actionTitle) { submit() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(coordinator.isBusy)
+                    .help(actionHelp)
             }
         }
         .padding(24).frame(width: 430)
@@ -158,6 +174,16 @@ private struct ServerEditorSheet: View {
     }
 
     private var actionTitle: String { if case .test = editor { return "Test" }; return "Save" }
+
+    private var actionHelp: String {
+        switch editor {
+        case .add: return "Save this server’s address so you can test the connection."
+        case .local: return "Use this address to connect to the server on this Mac."
+        case .rename: return "Use this name for the server in BotFleet."
+        case .test: return "Verify the server’s identity and save the token if the check succeeds."
+        }
+    }
+
     private func submit() {
         if case .test(let host) = editor {
             let secret = token.isEmpty ? nil : RedactedSecret(token)

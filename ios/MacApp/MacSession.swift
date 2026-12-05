@@ -91,11 +91,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
     @Published public var selectedThreadId: String?
+    @Published private(set) var loadingOlderTranscripts: Set<String> = []
+    @Published private(set) var olderTranscriptErrors: [String: String] = [:]
+    @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
+    private var historicalImageCache: [String: Data] = [:]
     @Published public var isSending: Bool = false
-    /// True while the sidebar's add-a-bot action is waiting on the harness.
-    /// The button stays disabled for exactly this interval, so a slow create
-    /// cannot be double-submitted.
-    @Published public private(set) var isCreatingBot: Bool = false
+    @Published public private(set) var isCreatingBot = false
+    @Published private var isDeletingBot = false
+    @Published var botEditor: MacBotEditorTarget?
+    @Published var botToDelete: MacBotDeletionTarget?
     /// The last fleet-action failure in the owner's words, shown in the
     /// sidebar.  Nil after any successful fleet action.
     @Published public var fleetActionErrorMessage: String? {
@@ -208,6 +212,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Published model windows, keyed by instance and model.  Empty until a
     /// conversation asks for them.
     @Published public private(set) var modelWindows: [String: Int] = [:]
+    /// instanceId to driver kind, from the same instance list as `modelWindows`.
+    /// Empty until that list arrives, and never guessed from the instance id.
+    @Published public private(set) var instanceDriverKinds: [String: String] = [:]
     /// Bumped whenever something asks the composer to take the keyboard.
     @Published public var composerFocusToken: Int = 0
 
@@ -251,6 +258,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @Published private var nativeTurns: [String: NativeTurn] = [:]
     private var streamTask: Task<Void, Never>?
+    private var viewedThreadLoads: [String: Task<Void, Never>] = [:]
     private var connectionGeneration = UUID()
     private var reconnectAttempt = 0
     private let policyStore: MacPersistencePolicyStore
@@ -534,7 +542,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return activeBot?.threadId
     }
 
-    struct ComposerTarget: Equatable {
+    struct ComposerTarget: Hashable {
         let generation: UUID
         let destination: SidebarSelection
         let threadId: String
@@ -574,6 +582,156 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public var activeMessages: [Message] {
         guard let threadKey = activeThreadId else { return [] }
         return state.messages[threadKey] ?? []
+    }
+
+    /// Returns the previously oldest message so the window can keep it in view.
+    func loadOlderTranscript(for target: ComposerTarget) async -> String? {
+        let threadId = target.threadId
+        guard status.isConnected, composerTarget == target, state.hasMore[threadId] == true,
+              let cursor = state.messages[threadId]?.first?.id,
+              !loadingOlderTranscripts.contains(threadId) else { return nil }
+
+        loadingOlderTranscripts.insert(threadId)
+        olderTranscriptErrors.removeValue(forKey: threadId)
+        defer {
+            if connectionGeneration == target.generation { loadingOlderTranscripts.remove(threadId) }
+        }
+
+        do {
+            let page: ThreadPage
+            if let nativeChat {
+                page = try await nativeChat.olderTranscript(threadId: threadId, before: cursor)
+            } else if let client {
+                page = try await client.messages(threadId: threadId, before: cursor, limit: 50)
+            } else {
+                return nil
+            }
+            guard composerTarget == target, !Task.isCancelled,
+                  state.messages[threadId]?.first?.id == cursor else { return nil }
+            state.prepend(page, toThread: threadId)
+            return state.messages[threadId]?.first?.id == cursor ? nil : cursor
+        } catch {
+            guard composerTarget == target, !Task.isCancelled else { return nil }
+            olderTranscriptErrors[threadId] = "Could not load earlier messages.\u{00A0} Try again."
+            return nil
+        }
+    }
+
+    struct TranscriptCardTarget: Equatable {
+        let composer: ComposerTarget
+        let messageId: String
+        let requestId: String
+        let card: OptionCard
+    }
+
+    private struct TranscriptCardReplyKey: Hashable {
+        var threadId: String
+        var requestId: String
+    }
+
+    enum TranscriptCardReplyState: Equatable {
+        case sending, sent, failed
+    }
+
+    func transcriptCardTarget(threadId: String, messageId: String, card: OptionCard) -> TranscriptCardTarget? {
+        guard card.isPending, let requestId = card.requestId, !requestId.isEmpty,
+              let composer = composerTarget, composer.threadId == threadId,
+              transcriptHarness(for: composer) != nil, !isViewingOtherThread else { return nil }
+        // The bot's active leaf only fences the bot's own conversation.  A
+        // displayed thread that does not contain it (a room, another thread)
+        // is checked against its own transcript instead of being blocked.
+        let activeLeafId = activeBot?.activeLeafId.flatMap { leafId in
+            state.messages[threadId]?.contains(where: { $0.id == leafId }) == true ? leafId : nil
+        }
+        guard state.visibleTranscript(forThread: threadId, activeLeafId: activeLeafId).contains(where: {
+            $0.id == messageId && $0.kind == .options && $0.card == card
+        }) else { return nil }
+        return TranscriptCardTarget(composer: composer, messageId: messageId, requestId: requestId, card: card)
+    }
+
+    func transcriptCardReplyState(for target: TranscriptCardTarget) -> TranscriptCardReplyState? {
+        transcriptCardReplies[TranscriptCardReplyKey(threadId: target.composer.threadId, requestId: target.requestId)]
+    }
+
+    func answerTranscriptCard(_ choice: String, for target: TranscriptCardTarget) async -> Bool {
+        let threadId = target.composer.threadId
+        let address = TranscriptCardReplyKey(threadId: threadId, requestId: target.requestId)
+        guard let client = transcriptHarness(for: target.composer),
+              transcriptCardTarget(threadId: threadId, messageId: target.messageId, card: target.card) == target,
+              transcriptCardReplies[address] != .sending, transcriptCardReplies[address] != .sent,
+              !Task.isCancelled else { return false }
+        let offered = target.card.options.contains { $0.utf8.elementsEqual(choice.utf8) }
+        let answer = offered ? choice : choice.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !answer.isEmpty, !target.card.isPermission || offered else { return false }
+        let behavior = target.card.responseBehavior(for: answer)
+
+        transcriptCardReplies[address] = .sending
+        do {
+            try await client.respond(
+                threadId: threadId, requestId: target.requestId, behavior: behavior,
+                message: behavior == "answer" ? answer : nil
+            )
+        } catch {
+            if connectionGeneration == target.composer.generation, transcriptCardReplies[address] == .sending {
+                transcriptCardReplies[address] = .failed
+            }
+            return false
+        }
+        guard connectionGeneration == target.composer.generation,
+              transcriptCardReplies[address] == .sending else { return true }
+        transcriptCardReplies[address] = .sent
+
+        // A successful POST can mean the request was already closed.  Only
+        // the stream or the server's settled copy changes the displayed card.
+        if composerTarget == target.composer,
+           let page = try? await client.messages(threadId: threadId, around: target.messageId, limit: 1),
+           composerTarget == target.composer, transcriptCardReplies[address] == .sent,
+           let settled = page.messages.first(where: {
+               $0.id == target.messageId && $0.card?.requestId == target.requestId && $0.card?.isPending == false
+           }),
+           state.messages[threadId]?.contains(where: { $0.id == target.messageId && $0.card == target.card }) == true {
+            state.apply(.messagePatch(threadId: threadId, message: settled))
+            transcriptCardReplies.removeValue(forKey: address)
+        }
+        if transcriptCardReplies[address] == .sent {
+            // The settled card may still arrive on the stream, which clears
+            // this entry.  If it never does, do not strand the choices in
+            // .sent: after a bounded wait the reply becomes retryable.
+            let generation = target.composer.generation
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard let self, self.connectionGeneration == generation,
+                      self.transcriptCardReplies[address] == .sent else { return }
+                self.transcriptCardReplies[address] = .failed
+            }
+        }
+        return true
+    }
+
+    /// Historical pixels live on the harness that owns the visible row.
+    func historicalTranscriptImage(messageID: String, for target: ComposerTarget) async throws -> Data? {
+        guard let client = transcriptHarness(for: target), Self.isTranscriptRouteID(messageID),
+              state.messages[target.threadId]?.contains(where: {
+                  $0.id == messageID && $0.kind == .screen && $0.hasImage == true
+              }) == true, !Task.isCancelled else { return nil }
+        let cacheKey = "\(target.threadId)/\(messageID)"
+        if let cached = historicalImageCache[cacheKey] { return cached }
+        let data = try await client.image(threadId: target.threadId, messageId: messageID, usesCache: false)
+        guard composerTarget == target && !Task.isCancelled else { return nil }
+        historicalImageCache[cacheKey] = data
+        return data
+    }
+
+    private func transcriptHarness(for target: ComposerTarget) -> CompanionClient? {
+        guard composerTarget == target, status.isConnected, !isNativeConnection, nativeChat == nil,
+              Self.isTranscriptRouteID(target.threadId) else { return nil }
+        return client
+    }
+
+    private static func isTranscriptRouteID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.allSatisfy { byte in
+            (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || byte == 45 || byte == 95
+        }
     }
 
     public var activeStreamingText: String? {
@@ -1082,7 +1240,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// The conversations of this Mac's own store, in the harness's file shape.
+    /// Reads the complete native store in the harness's file shape.
     private func exportConversationsFromNativeStore() async throws -> MacFileExports.Conversations {
         guard let store = nativeStore else { throw MacFileExportError.unreadableAnswer }
         return try await MacNativeConversationExport.conversations(database: store)
@@ -1653,8 +1811,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        loadingOlderTranscripts.removeAll()
+        olderTranscriptErrors.removeAll()
+        transcriptCardReplies.removeAll()
+        historicalImageCache.removeAll()
         isSending = false
         isCreatingThread = false
+        isCreatingBot = false
+        isDeletingBot = false
+        botToDelete = nil
         streamTask?.cancel()
         streamTask = nil
         client = nil
@@ -1667,6 +1832,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         nativeTurns.removeAll()
         // These reads belonged to the previous connection.  Keep loaded
         // pages and let the next hydration restart any interrupted read.
+        for task in viewedThreadLoads.values { task.cancel() }
+        viewedThreadLoads.removeAll()
         if !state.loadingThread.isEmpty { state.loadingThread.removeAll() }
         servers.connectedRecordID = nil
         status = .disconnected
@@ -1719,6 +1886,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 for try await frame in stream {
                     if Task.isCancelled || connectionGeneration != generation { break }
                     self.state.apply(frame)
+                    if case let .messagePatch(threadId, message) = frame.frame,
+                       let card = message.card, !card.isPending, let requestId = card.requestId {
+                        self.transcriptCardReplies.removeValue(forKey: TranscriptCardReplyKey(
+                            threadId: threadId, requestId: requestId
+                        ))
+                    }
                     if case let .notify(notification) = frame.frame {
                         self.handleNotificationFrame(notification)
                     }
@@ -1840,7 +2013,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public var canSubmitMessage: Bool {
-        !isSending && activeNativeTurnThreadId == nil
+        status.isConnected && !isSending && activeNativeTurnThreadId == nil
     }
 
     public var hasActiveTurnOnScreen: Bool {
@@ -1873,7 +2046,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             }
         } catch {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            status = .failed("Send failed: \(error.localizedDescription)")
+            // A refused send stores a plain line in the conversation.  Show
+            // it here; the status line repeats the same sentence.
+            let stored = await chat.settledFrames(threadId: threadId)
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            for settled in stored { state.apply(settled) }
+            status = .failed(NativeTurnFailureCopy.statusLine(for: error))
+            fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
         }
         guard connectionGeneration == generation, !Task.isCancelled else {
@@ -1885,11 +2064,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             }
             return false
         }
-        // A refused send says so in the status; the next one that starts
-        // puts the connection back, since nothing else would.
-        if case .failed = status, nativeChat != nil {
-            status = .connected(endpoint: Self.nativeEndpointLabel)
-        }
+        fleetActionErrorMessage = nil
         let turnId = UUID()
         let task = Task { [weak self] in
             var needsSavedPrompt = roomTurn == nil
@@ -1995,11 +2170,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     idempotencyKey: UUID().uuidString
                 )
             }
-            return connectionGeneration == target.generation
+            guard connectionGeneration == target.generation else { return false }
+            fleetActionErrorMessage = nil
+            return true
         } catch {
             guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
-            print("Failed to send turn: \(error)")
-            status = .failed("Send failed: \(error.localizedDescription)")
+            fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
         }
     }
@@ -2116,7 +2292,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard nativeChat != nil || client != nil else { return }
         if state.viewThread(botId: bot.id, threadId: viewedId) {
             let generation = connectionGeneration
-            Task { await loadViewedThread(viewedId, generation: generation) }
+            // Reopening a thread can replace a read started before its pin
+            // was cleared.  A replaced first page must not overwrite scrollback.
+            viewedThreadLoads[viewedId]?.cancel()
+            viewedThreadLoads[viewedId] = Task { [weak self] in
+                await self?.loadViewedThread(viewedId, generation: generation)
+            }
         }
     }
 
@@ -2226,6 +2407,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// through the store, the way a failed page does on the phone.
     private func loadViewedThread(_ threadId: String, generation: UUID) async {
         guard connectionGeneration == generation, !Task.isCancelled else { return }
+        defer {
+            if connectionGeneration == generation, !Task.isCancelled {
+                viewedThreadLoads.removeValue(forKey: threadId)
+            }
+        }
         do {
             let page: (messages: [Message], hasMore: Bool?)
             if let nativeChat {
@@ -2246,39 +2432,109 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// Creates a bot through the native chat service when running without a
-    /// Node harness, or through the connected harness client otherwise.
-    /// A failure is reported in `fleetActionErrorMessage` instead of failing
-    /// silently behind a button that looks live.
-    public func createBot() async {
-        guard !isCreatingBot else { return }
-        guard nativeChat != nil || client != nil else {
-            fleetActionErrorMessage = "Not connected, so a bot cannot be added yet."
-            return
-        }
+    var canManageBots: Bool {
+        status.isConnected && (nativeChat != nil || client != nil) && !isDeletingBot
+    }
+
+    func presentNewBot() {
+        guard canManageBots, !isCreatingBot else { return }
+        botEditor = MacBotEditorTarget(generation: connectionGeneration, bot: nil)
+    }
+
+    func presentBotSettings(_ bot: Bot) {
+        guard canManageBots, let current = state.bots.first(where: { $0.id == bot.id }) else { return }
+        botEditor = MacBotEditorTarget(generation: connectionGeneration, bot: current)
+    }
+
+    func confirmDeleteBot(_ bot: Bot) {
+        guard canManageBots, let current = state.bots.first(where: { $0.id == bot.id }) else { return }
+        botToDelete = MacBotDeletionTarget(generation: connectionGeneration, bot: current)
+    }
+
+    func createBot(name: String, target: MacBotEditorTarget) async throws {
+        try requireBotConnection(target.generation)
+        guard !isCreatingBot else { throw MacBotActionError.creationInProgress }
         isCreatingBot = true
-        defer { isCreatingBot = false }
-        do {
-            let bot: Bot
-            if let chat = nativeChat {
-                bot = try await chat.createBot()
-            } else if let client = client {
-                bot = try await client.createBot()
-            } else {
-                return
-            }
-            // Creating a bot does not broadcast, so fold the new bot in
-            // optimistically, exactly as the phone does (Session.createBot):
-            // the bot is already made, and selecting a bot that is missing
-            // from state would leave the sidebar pointing at nothing.  The
-            // stream and the next roster snapshot reconcile it from there.
-            state.apply(.bot(bot))
-            selection = .bot(bot.id)
-            selectedThreadId = bot.threadId
-            fleetActionErrorMessage = nil
-        } catch {
-            fleetActionErrorMessage = "Adding a bot failed: \(error.localizedDescription)"
+        defer {
+            if connectionGeneration == target.generation { isCreatingBot = false }
         }
+
+        let bot: Bot
+        if let nativeChat {
+            bot = try await nativeChat.createBot(name: name)
+        } else if let client {
+            bot = try await client.createBot(name: name)
+        } else {
+            throw MacBotActionError.connectionChanged
+        }
+        try requireBotConnection(target.generation)
+        state.apply(.bot(bot))
+        selection = .bot(bot.id)
+        selectedThreadId = bot.threadId
+        syncViewedThreadPin()
+        fleetActionErrorMessage = nil
+    }
+
+    func saveBotSettings(_ patch: BotProfilePatch, target: MacBotEditorTarget) async throws {
+        try requireBotConnection(target.generation)
+        guard let botId = target.bot?.id, state.bots.contains(where: { $0.id == botId }) else {
+            throw MacBotActionError.botUnavailable
+        }
+
+        let updated: Bot
+        if let nativeChat {
+            updated = try await nativeChat.updateProfile(botId: botId, patch: patch)
+        } else if let client {
+            updated = try await client.updateProfile(botId: botId, patch: patch)
+        } else {
+            throw MacBotActionError.connectionChanged
+        }
+        try requireBotConnection(target.generation)
+        guard state.bots.contains(where: { $0.id == botId }) else { throw MacBotActionError.botUnavailable }
+        state.apply(.bot(updated))
+        fleetActionErrorMessage = nil
+    }
+
+    func deleteBot(_ target: MacBotDeletionTarget) async {
+        guard !isDeletingBot else { return }
+        let id = target.bot.id
+        do {
+            try requireBotConnection(target.generation)
+            guard state.bots.contains(where: { $0.id == id }) else { return }
+            isDeletingBot = true
+            defer {
+                if connectionGeneration == target.generation { isDeletingBot = false }
+            }
+
+            if let nativeChat {
+                try await nativeChat.deleteBot(id: id)
+            } else if let client {
+                try await client.deleteBot(id: id)
+            } else {
+                throw MacBotActionError.connectionChanged
+            }
+            try requireBotConnection(target.generation)
+            state.apply(.botDeleted(botId: id))
+            if selection == .bot(id) {
+                let nextBot = state.bots.first
+                selection = nextBot.map { SidebarSelection.bot($0.id) }
+                selectedThreadId = nextBot?.threadId
+                syncViewedThreadPin()
+            }
+            fleetActionErrorMessage = nil
+            fleetActionNotice = "Deleted \(target.bot.name)."
+            syncSystemSurfaces(force: true)
+        } catch {
+            guard connectionGeneration == target.generation else { return }
+            fleetActionErrorMessage = "Could not delete \(target.bot.name).\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    private func requireBotConnection(_ generation: UUID) throws {
+        guard connectionGeneration == generation, status.isConnected else {
+            throw MacBotActionError.connectionChanged
+        }
+        try Task.checkCancellation()
     }
 
     public func stopActiveTurn() async {
@@ -2787,7 +3043,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard let client else { return }
         guard let list = try? await client.instanceList() else { return }
         var next: [String: Int] = [:]
+        var kinds: [String: String] = [:]
         for instance in list.instances {
+            if !instance.driverKind.isEmpty {
+                kinds[instance.instanceId] = instance.driverKind
+            }
             for option in instance.models.options {
                 if let window = option.contextWindow, window > 0 {
                     next["\(instance.instanceId)\u{1e}\(option.id)"] = window
@@ -2795,6 +3055,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             }
         }
         modelWindows = next
+        instanceDriverKinds = kinds
     }
 
     /// Nil means compact started.  A string is the reason it did not.

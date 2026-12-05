@@ -213,8 +213,15 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     private let ownFileReadPolicy: NativeOwnFileReadPolicy?
     private let activitySampler: any NativeEngineActivitySampling
     private let quietClock: any NativeEngineQuietClock
+    private let launchPlanResolver: (any EngineLaunchPlanResolving)?
+    /// The plan this runner resolved once, kept for the turns that follow.
+    private var resolvedLaunchPlan: EngineLaunchPlan?
     private var quietEvidenceByThread: [String: NativeEngineQuietEvidence] = [:]
     private var activeSessions: [String: EngineProcessSession] = [:]
+    /// Threads whose turn is launching.  A turn claims its thread before its
+    /// first suspension point, so two turns for one thread cannot both pass
+    /// the "already active" guard.
+    private var reservedThreads: Set<String> = []
     private var activeSessionIds: [String: String] = [:]
     /// Identifies the turn that owns each registered session, so a turn that is winding down cannot
     /// clear a newer turn's session for the same thread.
@@ -228,7 +235,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         permissionHandler: PermissionHandler? = nil,
         ownFileReadPolicy: NativeOwnFileReadPolicy? = nil,
         activitySampler: any NativeEngineActivitySampling = NativeMacEngineActivitySampler(),
-        quietClock: any NativeEngineQuietClock = NativeMonotonicQuietClock()
+        quietClock: any NativeEngineQuietClock = NativeMonotonicQuietClock(),
+        launchPlanResolver: (any EngineLaunchPlanResolving)? = nil
     ) {
         self.harnessKind = harnessKind
         self.engineId = engineId ?? harnessKind.rawValue
@@ -238,11 +246,13 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         self.ownFileReadPolicy = ownFileReadPolicy
         self.activitySampler = activitySampler
         self.quietClock = quietClock
+        self.launchPlanResolver = launchPlanResolver
     }
 
     public static func buildSpawnSpec(
         harnessKind: AcpHarnessKind,
         executable: String? = nil,
+        launchPlan: EngineLaunchPlan? = nil,
         input: TurnInput
     ) -> EngineSpawnSpec {
         var env = input.environment
@@ -250,26 +260,65 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
             // Grok CLI uses subscription auth; remove ambient XAI_API_KEY so billing never flips to pay-as-you-go.
             env.removeValue(forKey: "XAI_API_KEY")
         }
+        for (key, value) in launchPlan?.environment ?? [:] {
+            env[key] = value
+        }
         return EngineSpawnSpec(
-            executable: executable ?? harnessKind.defaultExecutable,
-            arguments: harnessKind.buildSpawnArguments(input: input),
+            executable: launchPlan?.executable ?? executable ?? harnessKind.defaultExecutable,
+            arguments: launchPlan?.arguments ?? harnessKind.buildSpawnArguments(input: input),
             workingDirectory: input.workingDirectory,
             environment: env,
             unsetEnvironmentKeys: harnessKind == .grok ? ["XAI_API_KEY"] : []
         )
     }
 
+    /// The plan this runner launches under, resolved once and kept.
+    ///
+    /// A surface that answers under more than one program is picked on the
+    /// host, not in the matrix row, so the plan is resolved from the turn's
+    /// own environment and then reused by the turns that follow.
+    private func resolveLaunchPlan(input: TurnInput) async -> EngineLaunchPlan? {
+        guard let launchPlanResolver else { return nil }
+        if let resolvedLaunchPlan { return resolvedLaunchPlan }
+        let plan = await launchPlanResolver.launchPlan(engineId: engineId, environment: input.environment)
+        if let plan { resolvedLaunchPlan = plan }
+        return plan
+    }
+
     public func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
-        guard activeSessions[input.threadId] == nil else {
+        guard activeSessions[input.threadId] == nil, !reservedThreads.contains(input.threadId) else {
             throw EngineDriverError.turnAlreadyActive(threadId: input.threadId)
         }
 
         let acpServers = try input.toolPreparation?.acpServers(forBot: input.botId) ?? []
-        let spec = Self.buildSpawnSpec(harnessKind: harnessKind, executable: executable, input: input)
-        let session = try await launcher.launch(spec: spec, threadId: input.threadId, engineId: engineId)
+        // The thread is claimed before the first suspension point, so two
+        // turns for one thread cannot both pass the guard and launch two
+        // engines:  the second one would overwrite the first turn's session
+        // and orphan its process.
+        reservedThreads.insert(input.threadId)
+        let launchPlan = await resolveLaunchPlan(input: input)
+        let spec = Self.buildSpawnSpec(
+            harnessKind: harnessKind,
+            executable: executable,
+            launchPlan: launchPlan,
+            input: input
+        )
+        let session: EngineProcessSession
+        do {
+            session = try await launcher.launch(
+                spec: spec,
+                threadId: input.threadId,
+                engineId: engineId,
+                botId: input.botId
+            )
+        } catch {
+            reservedThreads.remove(input.threadId)
+            throw error
+        }
         let sessionToken = UUID()
         activeSessions[input.threadId] = session
         activeSessionTokens[input.threadId] = sessionToken
+        reservedThreads.remove(input.threadId)
         let quietEvidence = NativeEngineQuietEvidence()
         quietEvidenceByThread[input.threadId] = quietEvidence
         let quietClock = self.quietClock
@@ -464,6 +513,30 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                     }
                 }
 
+                // 3b. The posture the launch plan needs.
+                //
+                // The posture is mandatory:  a surface that will not take it
+                // must not run the turn under its own default, because that
+                // default can be "allow all".  The round-trip answer is the
+                // check, so an advertisement that cannot be read cannot
+                // refuse the turn either:  the surface's own answer decides.
+                if let launchPlan {
+                    for (configId, requestedValue) in launchPlan.sessionConfigOptions.sorted(by: { $0.key < $1.key }) {
+                        if let advertised = Self.advertisedConfigValues(configId: configId, sessionReply: sessionReply),
+                           !advertised.contains(requestedValue) {
+                            throw EngineDriverError.protocolError(
+                                code: "config_mismatch",
+                                message: "\(kind.rawValue) cannot be put on the '\(configId)' value this launch needs"
+                            )
+                        }
+                        try await coordinator.applyRequiredConfigOption(
+                            sessionId: sessionId,
+                            configId: configId,
+                            requestedValue: requestedValue
+                        )
+                    }
+                }
+
                 // 4. Open Gate 1 (`promptSent = true`) immediately before sending `session/prompt`.
                 await coordinator.markPromptSent()
 
@@ -530,10 +603,12 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     }
 
     public func quietActivity(threadId: String) async -> NativeEngineQuietActivity {
-        guard let session = activeSessions[threadId], let token = activeSessionTokens[threadId],
+        // The local name says which token it is:  the session's, not a
+        // credential.
+        guard let session = activeSessions[threadId], let sessionToken = activeSessionTokens[threadId],
               let evidence = quietEvidenceByThread[threadId] else { return .unknown }
         let sample = await activitySampler.sample(rootPID: session.pid)
-        guard activeSessionTokens[threadId] == token else { return .unknown }
+        guard activeSessionTokens[threadId] == sessionToken else { return .unknown }
         return await evidence.activity(process: sample)
     }
 
@@ -668,6 +743,21 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     /// position, not a model id, so it is left alone.
     private static func prefixedModelId(_ wireValue: String) -> String? {
         McodeModelWireValue.parse(wireValue)?.modelId
+    }
+
+    /// The values a session advertises for one config option, or nil when
+    /// the session advertises no such option or its values cannot be read.
+    ///
+    /// A malformed advertisement is "not advertised" and not "advertised
+    /// under other values":  the two are different answers, and a caller
+    /// that treats a malformed advertisement as a mismatch turns a surface
+    /// that cannot describe itself into a refused turn.
+    public static func advertisedConfigValues(configId: String, sessionReply: [String: Any]) -> [String]? {
+        let configOptions = sessionReply["configOptions"] as? [[String: Any]] ?? []
+        guard let option = configOptions.first(where: { ($0["id"] as? String) == configId }) else { return nil }
+        let options = option["options"] as? [[String: Any]] ?? []
+        let values = options.compactMap { $0["value"] as? String }
+        return values.isEmpty ? nil : values
     }
 
     /// Resolves a Muse picker id against the adapter's advertised `model` config option.
@@ -873,6 +963,44 @@ private actor AcpRpcSessionCoordinator {
         } else {
             continuation.yield(.configUpdated(key: configId, value: requestedValue))
         }
+    }
+
+    /// Applies a config option the turn cannot run without.
+    ///
+    /// The round-trip answer is the only evidence that the switch took, so
+    /// a reply that carries no `configOptions` array at all is not evidence
+    /// and the turn is refused.  A surface that ignored the switch, or that
+    /// answered with another value, is refused the same way:  the option
+    /// named a posture, and a turn must not run under another one.
+    func applyRequiredConfigOption(sessionId: String, configId: String, requestedValue: String) async throws {
+        let reply = try await sendRequest(
+            method: "session/set_config_option",
+            params: [
+                "sessionId": sessionId,
+                "configId": configId,
+                "value": requestedValue
+            ]
+        )
+        guard let options = reply["configOptions"] as? [[String: Any]] else {
+            throw EngineDriverError.protocolError(
+                code: "config_mismatch",
+                message: "\(harnessKind.rawValue) did not confirm config '\(configId)' = '\(requestedValue)'"
+            )
+        }
+        guard let matching = options.first(where: { ($0["id"] as? String) == configId }),
+              let reported = matching["currentValue"] as? String else {
+            throw EngineDriverError.protocolError(
+                code: "config_mismatch",
+                message: "\(harnessKind.rawValue) did not acknowledge config '\(configId)' = '\(requestedValue)'"
+            )
+        }
+        guard reported == requestedValue else {
+            throw EngineDriverError.protocolError(
+                code: "config_mismatch",
+                message: "\(harnessKind.rawValue) did not apply config '\(configId)' = '\(requestedValue)' (still '\(reported)')"
+            )
+        }
+        continuation.yield(.configUpdated(key: configId, value: reported))
     }
 
     func completeWithPromptResult(_ result: [String: Any]) {

@@ -169,9 +169,10 @@ struct NativeDesktopRoomServiceTests {
         let room = try await fixture.room(.init(kind: "everyone"))
         let frames = try await fixture.send("hello", room: room)
         #expect(await fixture.engine.inputs.isEmpty)
+        let reason = try #require(NativeDesktopChatError.runtimeNotNative(botId: "a").errorDescription)
         #expect(frames.contains {
             if case .message(_, let message) = $0 {
-                return message.role == .system && message.text?.contains("Node harness") == true
+                return message.role == .system && message.text == "Ada: \(reason)"
             }
             return false
         })

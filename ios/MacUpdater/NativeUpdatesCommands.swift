@@ -9,7 +9,7 @@ struct NativeUpdatesCommands: Commands {
         CommandGroup(after: .appInfo) {
             Button("Check For Updates…") { service.checkForUpdates() }
                 .disabled(!service.canCheckForUpdates)
-                .help(service.statusMessage)
+                .help(service.state == .idle ? "Look for a newer version of BotFleet." : service.statusMessage)
         }
     }
 }

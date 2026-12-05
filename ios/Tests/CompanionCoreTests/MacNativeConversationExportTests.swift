@@ -10,7 +10,7 @@ final class MacNativeConversationExportTests: XCTestCase {
     }
 
     /// A store with one bot, two conversations and a branched transcript.
-    private func store() async throws -> DatabaseService {
+    private func store(persistTasks: Bool = true, additionalTasks: [BotTask] = []) async throws -> DatabaseService {
         let database = try DatabaseService(path: ":memory:")
         let url = try XCTUnwrap(
             Bundle.module.url(forResource: "bots-paged", withExtension: "json", subdirectory: "Fixtures")
@@ -23,10 +23,10 @@ final class MacNativeConversationExportTests: XCTestCase {
         bot.createdAt = 100_000
         // The harness stores tasks newest first and exports that exact array
         // order. The native file must not reorder them by SQLite timestamps.
-        bot.tasks = [
+        bot.tasks = persistTasks ? additionalTasks + [
             try task("thread-2", title: "Release night", createdAt: 200_000),
             try task("thread-1", title: "Night Shift", createdAt: 100_000),
-        ]
+        ] : nil
         let botJSON = String(decoding: try JSONEncoder().encode(bot), as: UTF8.self)
         try await database.upsertBot(StoredBotRecord(
             id: bot.id, name: bot.name, threadId: bot.threadId, createdAt: bot.createdAt, rawJSON: botJSON
@@ -34,9 +34,10 @@ final class MacNativeConversationExportTests: XCTestCase {
         try await database.upsertThread(ThreadRecord(
             id: "thread-1", title: "Night Shift", botId: "bot-1", createdAt: 100, updatedAt: 400
         ))
-        try await database.upsertThread(ThreadRecord(
-            id: "thread-2", title: "Release night", botId: "bot-1", createdAt: 200, updatedAt: 300
+        let createdThread = try await database.insertThreadForExistingBot(ThreadRecord(
+            id: "thread-2", title: "New Thread", botId: "bot-1", createdAt: 195, updatedAt: 300
         ))
+        XCTAssertTrue(createdThread)
         // The first conversation: a question, an answer, and a branch off the
         // question that the conversation did not end on.
         try await database.insertMessage(MessageRecord(
@@ -90,6 +91,53 @@ final class MacNativeConversationExportTests: XCTestCase {
         XCTAssertEqual(conversations.last?["messageCount"] as? Int, 3)
     }
 
+    func testNativeExportIncludesMainAndSQLiteOnlyConversationWhenSavedBotHasNoTasks() async throws {
+        let answer = try await file(store(persistTasks: false))
+        XCTAssertEqual(answer["botCount"] as? Int, 1)
+        XCTAssertEqual(answer["conversationCount"] as? Int, 2)
+        let conversations = try XCTUnwrap(answer["conversations"] as? [[String: Any]])
+        XCTAssertEqual(conversations.map { $0["threadId"] as? String }, ["thread-1", "thread-2"])
+        XCTAssertEqual(conversations.map { $0["title"] as? String }, ["Night Shift", "New Thread"])
+        XCTAssertEqual(conversations.map { $0["createdAt"] as? Double }, [100_000, 195_000])
+        let secondary = try XCTUnwrap(conversations.last?["messages"] as? [[String: Any]])
+        XCTAssertEqual(secondary.map { $0["text"] as? String }, ["One", "Two"])
+        XCTAssertEqual(secondary.map { $0["at"] as? Double }, [200_000, 200_000])
+    }
+
+    func testNativeExportExcludesStaleForeignAndSchedulerThreads() async throws {
+        let excluded = ["stale", "foreign", "routine:nightly", "webhook:incoming"]
+        let database = try await store(additionalTasks: excluded.map {
+            try task($0, title: "Excluded", createdAt: 300_000)
+        })
+        for id in excluded.dropFirst() {
+            try await database.upsertThread(ThreadRecord(
+                id: id, title: "Excluded", botId: id == "foreign" ? "unregistered" : "bot-1"
+            ))
+        }
+
+        // A live bot with a stale main reference counts toward the roster
+        // but cannot claim the transcript of an unregistered owner.
+        let records = try await database.loadBots()
+        let fixture = try XCTUnwrap(records.first)
+        var foreignBot = try JSONDecoder().decode(Bot.self, from: Data(fixture.rawJSON.utf8))
+        foreignBot.id = "bot-with-foreign-main"
+        foreignBot.threadId = "foreign"
+        foreignBot.tasks = nil
+        let foreignJSON = String(decoding: try JSONEncoder().encode(foreignBot), as: UTF8.self)
+        try await database.upsertBot(StoredBotRecord(
+            id: foreignBot.id, name: foreignBot.name, threadId: foreignBot.threadId,
+            createdAt: foreignBot.createdAt, rawJSON: foreignJSON
+        ))
+
+        let answer = try await file(database)
+        XCTAssertEqual(answer["botCount"] as? Int, 2)
+        XCTAssertEqual(answer["conversationCount"] as? Int, 2)
+        let conversations = try XCTUnwrap(answer["conversations"] as? [[String: Any]])
+        XCTAssertEqual(conversations.map { $0["threadId"] as? String }, ["thread-2", "thread-1"])
+        XCTAssertEqual(conversations.map { $0["title"] as? String }, ["Release night", "Night Shift"])
+        XCTAssertEqual(conversations.map { $0["createdAt"] as? Double }, [200_000, 100_000])
+    }
+
     func testBotsAreNewestFirstLikeTheHarnessRoster() {
         let answer = MacNativeConversationExport.file(
             bots: [
@@ -123,6 +171,30 @@ final class MacNativeConversationExportTests: XCTestCase {
         let conversations = answer["conversations"] as? [[String: Any]] ?? []
         let messages = conversations.last?["messages"] as? [[String: Any]] ?? []
         XCTAssertEqual(messages.map { $0["onActivePath"] as? Bool }, [true, false, true])
+    }
+
+    func testPreviouslyImportedActivityUsesItsTypedFieldsAndParentInExport() throws {
+        let root = MessageRecord(
+            id: "root", threadId: "t", role: "user", content: "Check the fixture?", createdAt: 1_700_000_001
+        )
+        let activity = MessageRecord(
+            id: "tool", threadId: "t", role: "bot", kind: "activity",
+            content: #"{"id":"tool","at":1700000002000,"role":"bot","kind":"activity","parentId":"root","tool":{"name":"read_file","detail":"Read fixture.txt","turnId":"fixture-turn"},"futureField":{"key":"value"}}"#,
+            createdAt: 1_700_000_002, activeLeafId: "tool"
+        )
+        let alternative = MessageRecord(
+            id: "branch", threadId: "t", role: "bot", content: "Alternate reply", createdAt: 1_700_000_003,
+            metadataJSON: #"{"parentId":"root"}"#
+        )
+        let exported = MacNativeConversationExport.messages([root, activity, alternative])
+        XCTAssertEqual(exported.map(\.text), ["Check the fixture?", "", "Alternate reply"])
+        XCTAssertEqual(exported.map(\.onActivePath), [true, true, false])
+        let event = try XCTUnwrap(exported.first { $0.id == "tool" })
+        XCTAssertEqual(event.kind, "activity")
+        XCTAssertEqual(event.role, "bot")
+        XCTAssertEqual(event.json["parentId"] as? String, "root")
+        XCTAssertEqual((event.json["tool"] as? [String: Any])?["turnId"] as? String, "fixture-turn")
+        XCTAssertEqual((event.json["futureField"] as? [String: Any])?["key"] as? String, "value")
     }
 
     func testTwoMessagesWrittenInTheSameMillisecondAreBothKept() async throws {

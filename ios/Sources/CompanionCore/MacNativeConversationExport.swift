@@ -27,13 +27,18 @@ public enum MacNativeConversationExport {
         /// as the harness does.
         public let createdAtMilliseconds: Double
         public let tasks: [BotTask]
+        fileprivate let includesImplicitMain: Bool
 
-        public init(id: String, name: String, threadId: String, createdAtMilliseconds: Double, tasks: [BotTask]) {
+        public init(
+            id: String, name: String, threadId: String, createdAtMilliseconds: Double,
+            tasks: [BotTask], includesImplicitMain: Bool = true
+        ) {
             self.id = id
             self.name = name
             self.threadId = threadId
             self.createdAtMilliseconds = createdAtMilliseconds
             self.tasks = tasks
+            self.includesImplicitMain = includesImplicitMain
         }
     }
 
@@ -100,7 +105,7 @@ public enum MacNativeConversationExport {
             }
         let decoder = JSONDecoder()
         var bots: [BotRecord] = []
-        var messagesByThread: [String: [MessageRecord]] = [:]
+        var messagesByThread: [Data: [MessageRecord]] = [:]
         var skippedBots: [String] = []
         for record in storedBots {
             guard let bot = try? decoder.decode(Bot.self, from: Data(record.rawJSON.utf8)),
@@ -108,26 +113,49 @@ public enum MacNativeConversationExport {
                 skippedBots.append(record.name)
                 continue
             }
-            let tasks = bot.tasks ?? []
+
+            let ownedThreads = try await database.loadThreads(forBot: bot.id, limit: -1)
+            let tasks = exportTasks(for: bot, ownedThreads: ownedThreads)
             bots.append(BotRecord(
                 id: bot.id, name: bot.name, threadId: bot.threadId,
-                createdAtMilliseconds: bot.createdAt, tasks: tasks
+                createdAtMilliseconds: bot.createdAt, tasks: tasks, includesImplicitMain: false
             ))
-            let threadIds = tasks.isEmpty ? [bot.threadId] : tasks.map(\.threadId)
-            for threadId in threadIds where !isRoutineThread(threadId) && messagesByThread[threadId] == nil {
-                messagesByThread[threadId] = try await database.loadAllMessages(forThread: threadId)
+            for task in tasks {
+                messagesByThread[Data(task.threadId.utf8)] = try await database.loadAllMessages(forThread: task.threadId)
             }
         }
-        for room in rooms where messagesByThread[room.threadId] == nil {
-            messagesByThread[room.threadId] = try await database.loadAllMessages(forThread: room.threadId)
+
+        for room in rooms {
+            let threadKey = Data(room.threadId.utf8)
+            if messagesByThread[threadKey] == nil {
+                messagesByThread[threadKey] = try await database.loadAllMessages(forThread: room.threadId)
+            }
         }
 
-        let file = Self.file(bots: bots, rooms: rooms, messagesByThread: messagesByThread)
-        guard JSONSerialization.isValidJSONObject(file),
-              let data = try? JSONSerialization.data(withJSONObject: file) else {
+        let file = Self.file(bots: bots, rooms: rooms, exportedAt: Date()) { threadId in
+            messagesByThread[Data(threadId.utf8)] ?? []
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: file) else {
             throw MacFileExportError.unreadableAnswer
         }
         return try MacFileExports.Conversations(answer: data).withSkippedBots(skippedBots)
+    }
+
+    /// Keep the eligible saved task order and labels.  Append conversations
+    /// created directly in SQLite, including a main thread with no saved task.
+    private static func exportTasks(for bot: Bot, ownedThreads: [ThreadRecord]) -> [BotTask] {
+        let conversations = ownedThreads.filter { !isRoutineThread($0.id) }
+        // Match the SQLite primary keys by bytes, which also keeps a
+        // differently normalized Unicode name from claiming another row.
+        var unlisted = Set(conversations.map { Data($0.id.utf8) })
+        var tasks = (bot.tasks ?? []).filter { unlisted.remove(Data($0.threadId.utf8)) != nil }
+        if unlisted.remove(Data(bot.threadId.utf8)) != nil {
+            tasks.append(BotTask(threadId: bot.threadId, title: bot.name, createdAt: bot.createdAt))
+        }
+        tasks += conversations.compactMap { thread in
+            unlisted.contains(Data(thread.id.utf8)) ? NativeDesktopFleetSource.task(from: thread) : nil
+        }
+        return tasks
     }
 
     /// The file the harness would answer with, built from the native store.
@@ -136,19 +164,27 @@ public enum MacNativeConversationExport {
     /// each bot's task array in its own order (newest first).  The native
     /// record carries task order;  bot timestamps stand in for roster order,
     /// newest first, because the native table has no position column.  Loose
-    /// SQLite thread rows not in a live bot's task list are not conversations
-    /// the harness exports.  Native rooms follow the bot conversations in
-    /// roster order, with one conversation per room.
+    /// SQLite rows without a live owner are excluded by the collector.
+    /// Room conversations follow bot conversations in roster order.
     public static func file(
         bots: [BotRecord],
         rooms: [Room] = [],
         messagesByThread: [String: [MessageRecord]],
         exportedAt: Date = Date()
     ) -> [String: Any] {
+        file(bots: bots, rooms: rooms, exportedAt: exportedAt) { messagesByThread[$0] ?? [] }
+    }
+
+    private static func file(
+        bots: [BotRecord],
+        rooms: [Room],
+        exportedAt: Date,
+        messagesForThread: (String) -> [MessageRecord]
+    ) -> [String: Any] {
         var files: [Conversation] = []
         // The room's persisted thread assignment takes precedence over a
         // stale task reference in a bot's JSON.
-        var seen = Set(rooms.map(\.threadId))
+        var seen = Set(rooms.map { Data($0.threadId.utf8) })
         // New harness bots are inserted at the front of the roster.  The
         // native table has no explicit position, so creation time is the
         // stable proxy;  bots made in the same millisecond keep the store's
@@ -162,7 +198,8 @@ public enum MacNativeConversationExport {
             if bot.tasks.isEmpty {
                 // The harness's own rule for a bot with no tasks: its main
                 // conversation, under its name.
-                guard seen.insert(bot.threadId).inserted else { continue }
+                guard bot.includesImplicitMain, !isRoutineThread(bot.threadId),
+                      seen.insert(Data(bot.threadId.utf8)).inserted else { continue }
                 files.append(Conversation(
                     threadId: bot.threadId,
                     title: bot.name,
@@ -170,12 +207,12 @@ public enum MacNativeConversationExport {
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
-                    messages: messages(messagesByThread[bot.threadId] ?? [])
+                    messages: messages(messagesForThread(bot.threadId))
                 ))
                 continue
             }
             for task in bot.tasks where !isRoutineThread(task.threadId) {
-                guard seen.insert(task.threadId).inserted else { continue }
+                guard seen.insert(Data(task.threadId.utf8)).inserted else { continue }
                 files.append(Conversation(
                     threadId: task.threadId,
                     title: task.title,
@@ -183,7 +220,7 @@ public enum MacNativeConversationExport {
                     ownerKind: "bot",
                     ownerId: bot.id,
                     ownerName: bot.name,
-                    messages: messages(messagesByThread[task.threadId] ?? [])
+                    messages: messages(messagesForThread(task.threadId))
                 ))
             }
         }
@@ -195,7 +232,7 @@ public enum MacNativeConversationExport {
                 ownerKind: "channel",
                 ownerId: room.id,
                 ownerName: room.name,
-                messages: messages(messagesByThread[room.threadId] ?? [], isRoom: true)
+                messages: messages(messagesForThread(room.threadId), isRoom: true)
             ))
         }
         return [
@@ -230,15 +267,16 @@ public enum MacNativeConversationExport {
         let ordered = records.sorted { $0.createdAt < $1.createdAt }
         let active = isRoom ? [] : activePath(ordered)
         return ordered.map { record in
-            Message(
+            let payload = StoredTranscriptMessage(record)
+            return Message(
                 id: record.id,
                 at: record.createdAt * 1000,
                 role: isRoom && record.role == "assistant" ? "bot" : record.role,
                 kind: record.kind,
-                text: record.content,
+                text: payload.text ?? "",
                 onActivePath: isRoom || active.contains(record.id),
                 model: record.model,
-                extra: extraJSON(record)
+                extra: payload.metadata
             )
         }
     }
@@ -260,22 +298,8 @@ public enum MacNativeConversationExport {
 
     /// The parent of a message, from the part of its JSON the store keeps.
     static func parentId(of record: MessageRecord) -> String? {
-        guard let metadata = record.metadataJSON,
-              let object = try? JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? [String: Any],
-              let parent = object["parentId"] as? String, !parent.isEmpty else { return nil }
+        guard let parent = StoredTranscriptMessage(record).metadata["parentId"] as? String, !parent.isEmpty else { return nil }
         return parent
-    }
-
-    /// The part of a message's JSON that the store keeps beside its columns.
-    static func extraJSON(_ record: MessageRecord) -> [String: Any] {
-        guard let metadata = record.metadataJSON,
-              let object = try? JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? [String: Any] else { return [:] }
-        var extra = object
-        // The columns own these, and the file takes them from the columns.
-        for key in ["id", "at", "role", "kind", "text", "model"] {
-            extra.removeValue(forKey: key)
-        }
-        return extra
     }
 
     /// The stamp the harness writes, to the millisecond.

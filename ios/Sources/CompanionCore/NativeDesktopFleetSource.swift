@@ -169,47 +169,44 @@ public struct NativeDesktopFleetSource: Sendable {
 
     func recentTranscript(threadId: String) async throws -> (messages: [Message], hasMore: Bool) {
         let page = try await database.loadRecentMessages(forThread: threadId, limit: Self.pageSize)
-        let messages = page.messages
-            .compactMap(Self.message(from:))
-            .sorted { $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at }
-        return (messages, page.hasMore)
+        return (page.messages.compactMap(Self.message(from:)), page.hasMore)
+    }
+
+    func olderTranscript(threadId: String, before messageId: String) async throws -> ThreadPage {
+        let page = try await database.loadOlderMessages(forThread: threadId, before: messageId, limit: Self.pageSize)
+        return ThreadPage(messages: page.messages.compactMap(Self.message(from:)), hasMore: page.hasMore)
     }
 
     /// One stored message in the window's shape, or nil when it cannot be
     /// read as one.  A stored kind left empty reads as text, the kind every
     /// dispatcher-written message has.
     static func message(from record: MessageRecord) -> Message? {
-        // A message the legacy store kept as one JSON object carries the
-        // harness's own message shape, so it is read as that: the window
-        // then shows the text and the tool the row holds instead of the JSON
-        // itself.  The id has to be the row's own, or the content is only
-        // text that happens to parse.
-        if let frame = try? JSONDecoder().decode(Message.self, from: Data(record.content.utf8)),
-           frame.id == record.id {
-            var shown = frame
-            // A tool row carries no text of its own, so the window shows the
-            // line the tool reported instead of an empty bubble.
-            if (shown.text ?? "").isEmpty, let tool = frame.tool {
-                shown.text = tool.detail ?? tool.spoken ?? tool.name
-            }
-            return shown
-        }
+        let payload = StoredTranscriptMessage(record)
         let kind = record.kind.trimmingCharacters(in: .whitespacesAndNewlines)
-        let json: [String: Any] = [
+        var columns: [String: Any] = [
             "id": record.id,
             "at": record.createdAt * 1000,
             "role": role(fromStored: record.role),
             "kind": kind.isEmpty ? "text" : kind,
-            "text": record.content
         ]
-        guard JSONSerialization.isValidJSONObject(json),
-              let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
+        columns["text"] = payload.text
         let decoder = JSONDecoder()
-        guard var message = try? decoder.decode(Message.self, from: data) else { return nil }
-        if let metadata = record.metadataJSON {
-            message.from = (try? decoder.decode(SenderMetadata.self, from: Data(metadata.utf8)))?.from
+        func decode(_ fields: [String: Any]) -> Message? {
+            let json = columns.merging(fields) { column, _ in column }
+            guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
+            guard var message = try? decoder.decode(Message.self, from: data) else { return nil }
+            if payload.isLegacyEnvelope, message.kind == .activity,
+               message.text?.isEmpty != false, let tool = message.tool {
+                message.text = tool.detail ?? tool.spoken ?? tool.name
+            }
+            return message
         }
-        return message
+        if let message = decode(payload.metadata) { return message }
+
+        // A legacy field may have a shape this window does not accept.
+        // Keep the row and any other fields that still decode.
+        let readable = payload.metadata.filter { key, value in decode([key: value]) != nil }
+        return decode(readable)
     }
 
     /// The dispatcher stores `user` and `assistant`; the window says `user`
@@ -222,8 +219,4 @@ public struct NativeDesktopFleetSource: Sendable {
         default: return "bot"
         }
     }
-}
-
-private struct SenderMetadata: Decodable {
-    var from: Sender?
 }

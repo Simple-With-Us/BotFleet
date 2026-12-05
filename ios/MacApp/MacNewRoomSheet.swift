@@ -38,6 +38,7 @@ struct MacNewRoomSheet: View {
                 Text("Lead bot").tag("member")
                 Text("Only when mentioned").tag("mentions")
             }
+            .help("Choose how bots respond to messages in this room.")
             if responderKind == "member" {
                 // Only members can be the lead, and the harness refuses the
                 // mode without one, so there is no "none" to pick.
@@ -46,6 +47,7 @@ struct MacNewRoomSheet: View {
                         Text(bot.name).tag(bot.id)
                     }
                 }
+                .help("Choose the room member that responds by default.")
             }
 
             Divider()
@@ -58,6 +60,7 @@ struct MacNewRoomSheet: View {
                         ForEach(bots) { bot in
                             Toggle(isOn: membership(bot.id)) { Text(bot.name) }
                                 .toggleStyle(.checkbox)
+                                .help(members.contains(bot.id) ? "Leave this bot out of the room." : "Include this bot in the room.")
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -70,10 +73,13 @@ struct MacNewRoomSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .help("Close without creating a room")
                 Button("Create") { create() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!MacNewRoomForm.canSubmit(memberCount: members.count, sending: sending))
+                    .help(members.isEmpty ? "Select at least one bot first." : "Open a shared conversation with the selected bots.")
             }
         }
         .padding(24).frame(width: 460)

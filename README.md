@@ -116,7 +116,7 @@ See the [OpenMausBot repository](https://github.com/milind-soni/OpenMausBot) for
 
 ## Quick start
 
-**Native Mac beta (Apple Silicon):** [Download BotFleet for Mac](https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202611260113-native/BotFleetMac-0.1.0.dmg). Drag the signed app to Applications, then open it. The native app can connect to a BotFleet server or run supported engines on the Mac. Use the app's Sparkle updater for later native releases.
+**Native Mac beta (Apple Silicon):** [Download BotFleet for Mac](https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202612031201-native/BotFleetMac-0.1.0.dmg). Drag the signed app to Applications, then open it. The native app can connect to a BotFleet server or run supported engines on the Mac. Use the app's Sparkle updater for later native releases.
 
 The Electron desktop app is retired on all architectures. Historical release assets remain in [the release archive](https://github.com/Simple-With-Us/BotFleet/releases); they are not the current installer. iPhone continues through TestFlight.
 

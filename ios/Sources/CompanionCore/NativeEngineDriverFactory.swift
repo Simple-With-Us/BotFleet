@@ -63,7 +63,24 @@ public enum NativeEngineDriverFactory {
         case .mcode:
             return AcpProcessRunner(harnessKind: .mcode, engineId: id.rawValue, executable: executable, launcher: launcher)
         case .muse:
-            return AcpProcessRunner(harnessKind: .muse, engineId: id.rawValue, executable: executable, launcher: launcher)
+            // Muse answers under two surfaces:  its own ACP v1 server and
+            // the community adapter.  The plan resolver picks the one this
+            // host can offer the saved model on.
+            //
+            // The client gate is fail-closed and says so:  the native app has
+            // no approval surface of its own, so a request the engine makes
+            // is cancelled rather than silently allowed.  The launch plan
+            // puts the session on the posture the server runs Muse with, so
+            // the engine asks before it acts and the answer here is the
+            // only one there is.
+            return AcpProcessRunner(
+                harnessKind: .muse,
+                engineId: id.rawValue,
+                executable: executable,
+                launcher: launcher,
+                permissionHandler: { _, _, _ in .cancel },
+                launchPlanResolver: MuseAcpLaunchPlanResolver()
+            )
         case .cursor:
             // Cursor Agent rides the runner's vanilla ACP path: auth is CLI-
             // managed login (`cursor-agent` owns the credential), and model

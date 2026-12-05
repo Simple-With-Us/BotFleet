@@ -116,22 +116,19 @@ struct BotFleetMacApp: App {
             NativeUpdatesCommands(service: updater.service)
 
             //  The File menu's New Window never made sense for one window.
-            //  The group is what the window can start and save:  the action
-            //  the sidebar's add button runs, a new conversation on the
-            //  selected bot, a new room, the two exports, and the folder this
-            //  app keeps its data in (BF-2729).  Close Window is the menu's
-            //  own and stays.
+            //  The group is what the window can create and save, plus the
+            //  folder where the app keeps its data (BF-2729).
             CommandGroup(replacing: .newItem) {
-                Button("New Bot…") {
-                    Task { @MainActor in await session.createBot() }
-                }
-                .keyboardShortcut("n", modifiers: [.command])
-                .disabled(session.isCreatingBot || !session.status.isConnected)
+                Button("New Bot…", action: session.presentNewBot)
+                    .keyboardShortcut("n", modifiers: [.command])
+                    .disabled(session.isCreatingBot || !session.canManageBots)
+                    .help(session.status.isConnected ? "Open the form to name a new bot" : "Connect to a fleet to create a bot")
                 Button("New Thread…") {
                     Task { await session.createThreadOnActiveBot() }
                 }
                 .keyboardShortcut("t", modifiers: [.command])
                 .disabled(!session.canCreateThreadOnActiveBot)
+                .help("Start a separate conversation with the selected bot")
                 Button("New Room…") {
                     session.isPresentingNewRoom = true
                 }
@@ -145,6 +142,7 @@ struct BotFleetMacApp: App {
                     Task { await session.exportBots() }
                 }
                 .disabled(!session.canExportPlaybook)
+                .help("Save the fleet’s bot playbook as a file")
                 Button("Import Bots…") { session.presentTeamImport() }
                     .disabled(!session.canImportBots)
                     .help("Import A Playbook Or Scout A Folder On A Connected BotFleet Server.")
@@ -152,16 +150,32 @@ struct BotFleetMacApp: App {
                     Task { await session.exportAllConversations() }
                 }
                 .disabled(!session.canExportFiles)
+                .help("Save the fleet’s conversations as a file")
                 Divider()
                 Button("Open Data Folder") {
                     session.openDataFolder()
                 }
+                .help("Show BotFleet’s local data in Finder")
+            }
+
+            CommandMenu("Bot") {
+                Button("Bot Settings…") {
+                    if let bot = session.activeBot { session.presentBotSettings(bot) }
+                }
+                .disabled(session.activeBot == nil || !session.canManageBots)
+                .help("Edit the selected bot’s profile and notifications")
+                Button("Delete Bot…", role: .destructive) {
+                    if let bot = session.activeBot { session.confirmDeleteBot(bot) }
+                }
+                .disabled(session.activeBot == nil || !session.canManageBots)
+                .help("Review the permanent deletion of the selected bot")
             }
 
             CommandGroup(after: .help) {
                 Button("BotFleet Documentation") {
                     session.openDocumentation()
                 }
+                .help("Open the BotFleet documentation in your browser")
             }
 
             CommandGroup(replacing: .appInfo) {
@@ -173,6 +187,7 @@ struct BotFleetMacApp: App {
                         ]
                     )
                 }
+                .help("Show the installed version of BotFleet")
             }
 
             CommandMenu("Fleet") {
@@ -180,6 +195,7 @@ struct BotFleetMacApp: App {
                     session.reconnect()
                 }
                 .keyboardShortcut("r", modifiers: [.command])
+                .help("Refresh the connection to the fleet shown in this window")
 
                 //  The window shows one host at a time (BF-2721).  This is the
                 //  way back from a server, and the menu under it moves the
@@ -187,6 +203,7 @@ struct BotFleetMacApp: App {
                 //  Settings › Servers, where a server is tested.
                 if session.shownHost.isServer {
                     Button("Show This Mac In The Window") { session.connect() }
+                        .help("Open this Mac’s local fleet")
                 }
                 let switchableServers = MacWindowRoute.switchableServers(in: session.servers.hosts)
                 if !switchableServers.isEmpty {
@@ -196,8 +213,10 @@ struct BotFleetMacApp: App {
                                 session.connect(host: host)
                             }
                             .disabled(session.shownHost.shows(host))
+                            .help("Show this server’s fleet in the window")
                         }
                     }
+                    .help("Choose a server’s fleet to display in this window")
                 }
 
                 Button("Stop Active Turn") {
@@ -206,6 +225,7 @@ struct BotFleetMacApp: App {
                 }
                 .keyboardShortcut(".", modifiers: [.command])
                 .disabled(!session.canStopActiveTurn)
+                .help("Cancel the current turn in the displayed conversation")
 
                 Divider()
 
@@ -213,6 +233,7 @@ struct BotFleetMacApp: App {
                     session.triggerCuaEmergencyStop()
                 }
                 .keyboardShortcut(.escape, modifiers: [.command, .shift])
+                .help("Immediately stop BotFleet’s desktop control")
 
                 Button("Shut Down Server & Local VM") {
                     Task { await session.shutDownServerAndLocalVM() }
@@ -226,6 +247,7 @@ struct BotFleetMacApp: App {
                     Task { await session.startSharedVM() }
                 }
                 .disabled(!(session.controlStatus?.canStartSharedVM ?? false) || session.isControllingVM)
+                .help("Start the shared Local VM")
 
                 Button("Stop Local VMs") {
                     Task { await session.stopLocalVMs() }
@@ -233,6 +255,7 @@ struct BotFleetMacApp: App {
                 //  The stop route stops every VM the harness manages, so the
                 //  row is gated on any of them running, not on the shared one.
                 .disabled((session.controlStatus?.runningVMCount ?? 0) == 0 || session.isControllingVM)
+                .help("Stop the Local VMs managed by BotFleet")
 
                 //  The installed harness is started through launchd on request
                 //  (BF-2700).  The sentence that says why this row is greyed
@@ -254,8 +277,10 @@ struct BotFleetMacApp: App {
                             //  nothing.
                             session.presentSettingsScene()
                         }
+                        .help("Open \(section.displayTitle) settings")
                     }
                 }
+                .help("Open a section of BotFleet settings")
             }
         }
 
@@ -281,6 +306,7 @@ struct BotFleetMacApp: App {
                                             }
                                         )
                                     )
+                                    .help("Let the paired iPhone start BotFleet on this Mac")
 
                                     Toggle(
                                         "Keep Server Running When Window Closes",
@@ -293,6 +319,7 @@ struct BotFleetMacApp: App {
                                             }
                                         )
                                     )
+                                    .help("Keep the local server available when the BotFleet window closes")
 
                                     Toggle(
                                         "Host The Companion API From This App",
@@ -303,6 +330,7 @@ struct BotFleetMacApp: App {
                                             }
                                         )
                                     )
+                                    .help("Let paired devices connect to the native app on this Mac")
                                     Text(session.companionListenerState.summary)
                                         .font(.caption)
                                         .foregroundColor(.secondary)
@@ -314,6 +342,7 @@ struct BotFleetMacApp: App {
                                             Text(session.isShuttingDownServer ? "Shutting Down…" : "Shut Down Server & Local VM")
                                         }
                                         .disabled(session.isShuttingDownServer || session.shownHost.isServer)
+                                        .help("Shut down BotFleet Server and its Local VM on this Mac")
 
                                         Spacer()
                                     }

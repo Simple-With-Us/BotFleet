@@ -23,6 +23,7 @@ struct MacResourcesSettings: View {
                     }
                 }
                 .frame(maxWidth: 260)
+                .help("Choose the Mac or server whose resources you want to see.")
 
                 Spacer()
 
@@ -35,6 +36,7 @@ struct MacResourcesSettings: View {
                     )
                 }
                 .disabled(coordinator.state.isLoading || coordinator.state.isRefreshing)
+                .help("Read the selected host’s current capacity and limits.")
             }
 
             Text(HostResourcesPresentation.hostSubtitle(for: coordinator.selectedHost, activeReport: coordinator.currentReport))
@@ -64,6 +66,7 @@ struct MacResourcesSettings: View {
                         Button("Refresh") {
                             Task { await coordinator.refresh() }
                         }
+                        .help("Retry reading this host’s resources.")
                     }
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -193,7 +196,7 @@ private struct ThresholdsCard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                DisclosureGroup("Show environment variable names", isExpanded: $showEnvNames) {
+                DisclosureGroup(isExpanded: $showEnvNames) {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(thresholds) { row in
                             HStack(spacing: 6) {
@@ -207,6 +210,9 @@ private struct ThresholdsCard: View {
                         }
                     }
                     .padding(.top, 4)
+                } label: {
+                    Text("Show environment variable names")
+                        .help("See the setting and environment override for each limit.")
                 }
                 .font(.caption)
             }
@@ -309,6 +315,7 @@ private struct HeadroomCard: View {
                     }
                 }
                 .disabled(!isValid || saving)
+                .help("Apply the CPU and memory reserves to the selected host.")
 
                 Text("Saves via PUT /api/config, then reloads the report.")
                     .font(.caption)
@@ -318,7 +325,7 @@ private struct HeadroomCard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                DisclosureGroup("Show environment variable names", isExpanded: $showEnvNames) {
+                DisclosureGroup(isExpanded: $showEnvNames) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("BOTFLEET_JOBS_RESERVED_CPU_CORES")
                         Text("BOTFLEET_JOBS_RESERVED_RAM_MB")
@@ -328,6 +335,9 @@ private struct HeadroomCard: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                     .padding(.top, 4)
+                } label: {
+                    Text("Show environment variable names")
+                        .help("See which environment variables set CPU and memory reserves.")
                 }
                 .font(.caption)
             }

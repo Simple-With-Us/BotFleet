@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import CompanionCore
 
@@ -132,6 +133,50 @@ struct NativeDesktopChatTests {
         #expect(transcript.last?.role == .bot)
         #expect(state.streaming["thread-a"] == nil)
         #expect(await fixture.engine.prompts == ["hello"])
+    }
+
+    @Test("A turn the engine cannot start stays in the conversation with a plain explanation")
+    func missingEngineIsExplainedInTheConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        await fixture.engine.failWith(.spawnFailed("Executable 'muse-code-acp' not found"))
+        let chat = fixture.chat(registered: ["bot-a"])
+        var state = CompanionState()
+        state.hydrate(try await chat.start().snapshot.fleet)
+
+        for await frame in try await chat.send(botId: "bot-a", threadId: "thread-a", text: "is this working?") {
+            state.apply(frame)
+        }
+
+        let transcript = try #require(state.messages["thread-a"])
+        #expect(transcript.map(\.text) == [
+            "is this working?",
+            "This bot could not start on this Mac.\u{00A0} It could not find what it needs to run.",
+        ])
+        let explanation = try #require(transcript.last?.text)
+        for hidden in ["spawn", "ACP", "muse-code-acp", "harness", "coordinator", "engine", "turn"] {
+            #expect(!explanation.localizedCaseInsensitiveContains(hidden))
+        }
+        let stored = try await chat.recentTranscript(threadId: "thread-a")
+        #expect(stored.messages.map(\.text) == transcript.map(\.text))
+        #expect(await fixture.engine.prompts == ["is this working?"])
+    }
+
+    @Test("A turn that cannot start explains that in the conversation")
+    func unstartedTurnIsExplainedInTheConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+
+        await #expect(throws: NativeDesktopChatError.runtimeNotNative(botId: "bot-a")) {
+            _ = try await chat.send(botId: "bot-a", threadId: "thread-a", text: "is this working?")
+        }
+
+        let stored = try await chat.recentTranscript(threadId: "thread-a")
+        #expect(stored.messages.map(\.text) == ["This bot cannot reply on this Mac yet."])
+        #expect(await fixture.engine.prompts.isEmpty)
     }
 
     @Test("A message to a bot that was not moved is refused before any engine runs")
@@ -347,6 +392,8 @@ struct NativeDesktopChatTests {
                 botId: "bot-c", threadId: room.threadId, text: "not a member", roomId: room.id
             )
         }
+        let afterRefusal = try await source.recentTranscript(threadId: room.threadId)
+        #expect(afterRefusal.messages.map(\.text) == ["room turn", "hi from native"])
     }
 
     @Test("An owned secondary conversation survives reopening and sends to its own history")
@@ -393,6 +440,138 @@ struct NativeDesktopChatTests {
             _ = try await chat.send(botId: "bot-a", threadId: created.threadId, text: "after handback")
         }
         #expect(await fixture.engine.prompts == ["secondary"])
+    }
+
+    @Test func nativeProfilePatchesPreserveUnknownSettingsAndConversations() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        var raw = try #require(try JSONSerialization.jsonObject(with: Data(Self.botJSON(id: "bot-a", threadId: "thread-a").utf8)) as? [String: Any])
+        raw["futureSetting"] = ["enabled": true, "mode": "fixture"]
+        try await fixture.database.upsertBot(StoredBotRecord(id: "bot-a", name: "bot-a", threadId: "thread-a",
+            createdAt: 1, rawJSON: String(decoding: try JSONSerialization.data(withJSONObject: raw), as: UTF8.self)))
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let other = try await chat.createThread(botId: "bot-a")
+        for thread in ["thread-a", other.threadId] {
+            try await fixture.database.insertMessage(.init(id: "msg-" + thread, threadId: thread, role: "user", content: thread))
+        }
+        let renamed = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Ada", title: "Editor", notifications: true))
+        #expect(renamed.name == "Ada" && renamed.title == "Editor" && renamed.notifications)
+        #expect(renamed.id == "bot-a" && renamed.threadId == "thread-a")
+        #expect(renamed.tasks?.map(\.threadId) == [other.threadId])
+        #expect(renamed.messages == nil)
+        let updated = try await chat.updateProfile(botId: "bot-a", patch: .init(description: "Checks drafts"))
+        #expect(updated.name == "Ada" && updated.description == "Checks drafts")
+        await #expect(throws: NativeDesktopBotManagementError.unsupportedProfileFields) {
+            _ = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Discarded", autoApprove: true))
+        }
+        let reopened = try DatabaseService(path: fixture.base.appendingPathComponent("native.sqlite").path)
+        let saved = try #require(try await reopened.loadBots().first { $0.id == "bot-a" })
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(saved.rawJSON.utf8)) as? [String: Any])
+        #expect(saved.name == "Ada" && object["name"] as? String == "Ada")
+        #expect((object["futureSetting"] as? [String: Any])?["mode"] as? String == "fixture")
+        for thread in ["thread-a", other.threadId] {
+            #expect(try await reopened.loadMessages(forThread: thread).map(\.content) == [thread])
+        }
+        // Stored profiles without a native driver remain editable.
+        let imported = try await chat.updateProfile(botId: "bot-b", patch: .init(title: "Imported"))
+        #expect(imported.title == "Imported")
+    }
+
+    @Test func nativeDeletionFencesInFlightWorkAndDeletesOnlyOwnedHistory() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let other = try await chat.createThread(botId: "bot-a")
+        for thread in ["thread-a", other.threadId, "thread-b"] {
+            try await fixture.database.insertMessage(.init(id: "msg-" + thread, threadId: thread, role: "user", content: thread))
+        }
+        let switching = await fixture.runtime.runtime.engineSwitch
+        try await switching.beginTurn(botId: "bot-a", callerRuntime: .nativeSwift, turnId: "admitted")
+        await #expect(throws: NativeDesktopBotManagementError.botBusy) { try await chat.deleteBot(id: "bot-a") }
+        #expect(try await fixture.database.containsBot(id: "bot-a"))
+        await switching.endTurn(botId: "bot-a", turnId: "admitted")
+
+        // A second caller cannot acquire ownership during a suspended removal.
+        let gate = NativeDeletionFixtureGate()
+        let inspection = Task {
+            try await switching.deleteDesktopBot(botId: "bot-a") { _ in
+                await gate.wait()
+                throw HostFixtureError.storeUnavailable
+            }
+        }
+        await gate.waitForEntry()
+        await #expect(throws: BotEngineSwitchError.transitionInProgress(botId: "bot-a")) {
+            try await switching.beginTurn(botId: "bot-a", callerRuntime: .nativeSwift, turnId: "racing")
+        }
+        await gate.release()
+        await #expect(throws: HostFixtureError.storeUnavailable) { try await inspection.value }
+        try await chat.deleteBot(id: "bot-a")
+        let reopened = try DatabaseService(path: fixture.base.appendingPathComponent("native.sqlite").path)
+        #expect(try await !reopened.containsBot(id: "bot-a"))
+        #expect(await fixture.runtime.macExecutionContext.registeredProfile(forBotId: "bot-a") == nil)
+        #expect(await switching.owner(for: "bot-a") == .nodeHarness)
+        for thread in ["thread-a", other.threadId] {
+            #expect(try await reopened.loadThread(id: thread) == nil)
+            #expect(try await reopened.loadMessages(forThread: thread).isEmpty)
+        }
+        #expect(try await reopened.loadMessages(forThread: "thread-b").map(\.content) == ["thread-b"])
+        await #expect(throws: DatabaseError.notFound) {
+            _ = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Stale"))
+        }
+        // An earlier startup snapshot must not recreate the deleted thread.
+        await #expect(throws: DatabaseError.notFound) {
+            try await switching.switchToNativeSwift(botId: "bot-a", historySnapshot: .init(botId: "bot-a",
+                threads: [.init(id: "thread-a", title: "Old", botId: "bot-a")], messagesByThread: [:]), requiresStoredBot: true)
+        }
+        #expect(try await reopened.loadThread(id: "thread-a") == nil)
+    }
+
+    @Test func deleteRollbackPreservesWaitsAndCommittedDeletionRejectsStaleSnapshots() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        let runtime = fixture.runtime.runtime
+        let chat = fixture.chat(registered: [])
+        try await runtime.activate()
+        let first = try await runtime.registerWait(botId: "bot-a", threadId: "thread-a",
+                                                  prompt: "fixture A", predicate: .fileExists(relativePath: "a"))
+        let other = try await runtime.registerWait(botId: "bot-b", threadId: "thread-b",
+                                                  prompt: "fixture B", predicate: .fileExists(relativePath: "b"))
+        let claimed = NativeEventWait(id: "spent-fixture", botId: "bot-a", predicate: .botIdle,
+                                      createdAt: 1, deadlineAt: 500, status: .dispatching)
+        try await fixture.database.saveNativeEventWait(claimed)
+        #expect(try await fixture.database.claimNativeEventWaitDispatch(claimed))
+        let stale = try await fixture.database.loadNativeEventWaits()
+
+        // Fail the second part of the actual delete transaction after it has
+        // removed its bot row.  A rollback must also leave the live wait usable.
+        var raw: OpaquePointer?
+        try #require(sqlite3_open_v2(fixture.base.appendingPathComponent("native.sqlite").path, &raw,
+                                    SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        try #require(sqlite3_exec(raw, """
+            CREATE TRIGGER fixture_refuse_thread_delete BEFORE DELETE ON threads
+            BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;
+            """, nil, nil, nil) == SQLITE_OK)
+        await #expect(throws: DatabaseError.self) { try await chat.deleteBot(id: "bot-a") }
+        #expect(try await fixture.database.containsBot(id: "bot-a"))
+        #expect(await runtime.waitRegistry.wait(id: first.id)?.status == .pending)
+        #expect(try await fixture.database.loadNativeEventWaits() == stale)
+
+        try #require(sqlite3_exec(raw, "DROP TRIGGER fixture_refuse_thread_delete", nil, nil, nil) == SQLITE_OK)
+        try await chat.deleteBot(id: "bot-a")
+        #expect(await runtime.waitRegistry.wait(id: first.id) == nil)
+        await #expect(throws: NativeEventWaitError.invalidBotId) {
+            try await runtime.waitRegistry.register(botId: "bot-a", predicate: .botIdle)
+        }
+        let persistence = DatabaseNativeEventWaitPersistence(database: fixture.database, requiringRegisteredBots: true)
+        try await persistence.saveSnapshot(stale)
+        #expect(try await fixture.database.loadNativeEventWaits() == [other])
+        #expect(try await fixture.database.hasNativeEventWaitDispatchClaim(id: claimed.id))
+        await runtime.shutdown()
     }
 
     #if os(macOS)
@@ -534,10 +713,16 @@ private actor ChatFixtureEngine: EngineDriver {
     static let id = "chat-host-fixture"
     nonisolated let engineId = ChatFixtureEngine.id
     private(set) var inputs: [TurnInput] = []
+    private var failure: EngineDriverError?
     var prompts: [String] { inputs.map(\.prompt) }
+
+    func failWith(_ error: EngineDriverError) {
+        failure = error
+    }
 
     func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
         inputs.append(input)
+        if let failure { throw failure }
         return AsyncStream { continuation in
             continuation.yield(.textDelta("hi from native"))
             continuation.yield(.completed(stopReason: "end_turn", inputTokens: 1, outputTokens: 1))
@@ -546,4 +731,27 @@ private actor ChatFixtureEngine: EngineDriver {
     }
 
     func cancelTurn(threadId: String) async {}
+}
+
+private actor NativeDeletionFixtureGate {
+    private var suspended: CheckedContinuation<Void, Never>?
+    private var observer: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            suspended = continuation
+            observer?.resume()
+            observer = nil
+        }
+    }
+
+    func waitForEntry() async {
+        if suspended != nil { return }
+        await withCheckedContinuation { observer = $0 }
+    }
+
+    func release() {
+        suspended?.resume()
+        suspended = nil
+    }
 }

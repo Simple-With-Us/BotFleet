@@ -295,9 +295,7 @@ public struct StoreImporter: Sendable {
     /// The JSON keys a native `messages` row carries in full.  Every other key
     /// on a legacy row is metadata the native schema has no column for, so the
     /// import reports it instead of dropping it silently.
-    public static let nativelyCarriedMessageKeys: Set<String> = [
-        "at", "id", "kind", "model", "modelSelection", "role", "text"
-    ]
+    public static let nativelyCarriedMessageKeys = StoredTranscriptMessage.columnKeys
 
     public let batchSize: Int
 
@@ -1088,18 +1086,23 @@ public struct StoreImporter: Sendable {
                 }
 
                 let rawAt = sqlite3_column_double(stmt, 2)
-                let createdAt = rawAt > 10_000_000_000 ? rawAt / 1_000.0 : rawAt
+                let createdAt = StoredTranscriptMessage.seconds(fromLegacyTime: rawAt)
                 let role = String(cString: cRole)
                 let kind = String(cString: cKind)
                 let textCol = sqlite3_column_type(stmt, 5) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 5)) : nil
                 let jsonCol = sqlite3_column_type(stmt, 6) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 6)) : "{}"
 
-                // A NULL text column means the JSON IS the message, so nothing
-                // is lost.  Otherwise the JSON-only keys are metadata the
-                // native row has no column for.
-                let facts = textCol == nil
-                    ? StoreImporter.MessageJSONFacts(model: StoreImporter.analyzeMessageJSON(jsonCol).model, unmappedKeys: [], unmappedFragment: "")
-                    : StoreImporter.analyzeMessageJSON(jsonCol)
+                // Typed events usually have NULL text.  Their JSON carries
+                // the event fields alongside the row's own id, role and time.
+                let object = StoredTranscriptMessage.object(jsonCol)
+                let envelope = textCol == nil ? object.flatMap { fields in
+                    StoredTranscriptMessage.matchesEnvelope(
+                        fields, id: id, role: role, kind: kind, createdAt: createdAt
+                    ) ? fields : nil
+                } : nil
+                let facts = StoreImporter.analyzeMessageJSON(object, preserveMetadata: textCol != nil || envelope != nil)
+                // Preserve an unrecognized NULL-text payload intact.
+                let content = textCol ?? envelope.map { $0["text"] as? String ?? "" } ?? jsonCol
 
                 // `active_leaf_id` is a per-thread value: it belongs on the one
                 // message that IS the thread's active leaf, not on every row.
@@ -1111,7 +1114,7 @@ public struct StoreImporter: Sendable {
                     createdAt: createdAt,
                     role: role,
                     kind: kind,
-                    content: textCol ?? jsonCol,
+                    content: content,
                     model: facts.model,
                     activeLeafId: activeLeafId,
                     unmappedMetadataKeys: facts.unmappedKeys,
@@ -1404,9 +1407,8 @@ public struct StoreImporter: Sendable {
         let unmappedFragment: String
     }
 
-    private static func analyzeMessageJSON(_ jsonString: String) -> MessageJSONFacts {
-        guard let data = jsonString.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    private static func analyzeMessageJSON(_ obj: [String: Any]?, preserveMetadata: Bool) -> MessageJSONFacts {
+        guard let obj else {
             return MessageJSONFacts(model: nil, unmappedKeys: [], unmappedFragment: "")
         }
 
@@ -1418,17 +1420,16 @@ public struct StoreImporter: Sendable {
             model = selected
         }
 
-        let unmapped = obj.keys.filter { !Self.nativelyCarriedMessageKeys.contains($0) }.sorted()
-        guard !unmapped.isEmpty else {
+        guard preserveMetadata else {
             return MessageJSONFacts(model: model, unmappedKeys: [], unmappedFragment: "")
         }
-        var subset: [String: Any] = [:]
-        for key in unmapped {
-            subset[key] = obj[key] ?? NSNull()
+        let subset = StoredTranscriptMessage.metadata(in: obj)
+        guard !subset.isEmpty else {
+            return MessageJSONFacts(model: model, unmappedKeys: [], unmappedFragment: "")
         }
         let fragment = (try? JSONSerialization.data(withJSONObject: subset, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        return MessageJSONFacts(model: model, unmappedKeys: unmapped, unmappedFragment: fragment)
+        return MessageJSONFacts(model: model, unmappedKeys: subset.keys.sorted(), unmappedFragment: fragment)
     }
 
     private static func feedDigest(hasher: inout SHA256, threadId: String, id: String, content: String) {

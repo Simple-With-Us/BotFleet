@@ -89,6 +89,7 @@ public struct MarkdownText: View {
                     .buttonStyle(.plain)
                     .font(.caption)
                     .foregroundColor(.accentColor)
+                    .help("Copy the entire block, including code outside this preview.")
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
