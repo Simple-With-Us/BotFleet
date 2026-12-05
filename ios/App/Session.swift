@@ -340,6 +340,7 @@ final class Session: ObservableObject {
     private var notificationOpenGeneration = 0
     private var notificationFocusedMessageID: String?
     private var notificationRetry: (target: NotificationTarget, context: NotificationOpenContext)?
+    private var transcriptExportRosterRoute: (pairing: Int, host: Int)?
 
     private struct NotificationOpenContext: Equatable {
         let pairing: Int
@@ -1300,6 +1301,7 @@ final class Session: ObservableObject {
               client?.connection.id == requestClient.connection.id,
               client?.connection.baseURL == requestClient.connection.baseURL else { return .pairingChanged }
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
+        transcriptExportRosterRoute = (generation, notificationHostGeneration)
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
         NotificationCoordinator.shared.setBadge(state.unreadCount)
         return .applied(changed:
@@ -4466,17 +4468,59 @@ final class Session: ObservableObject {
         } catch { recordActionError(error) }
     }
 
-    func export(threadId: String, format: String) async -> URL? {
-        guard let client else { return nil }
+    struct TranscriptExportRoute: Equatable {
+        fileprivate let pairing: Int
+        fileprivate let route: Int
+    }
+
+    var transcriptExportRoute: TranscriptExportRoute? {
+        // A host change can leave the previous host's roster on screen
+        // while the new host connects, even when their thread IDs overlap.
+        guard client != nil, transcriptExportRosterRoute?.pairing == pairingGeneration,
+              transcriptExportRosterRoute?.host == notificationHostGeneration else { return nil }
+        return TranscriptExportRoute(pairing: pairingGeneration, route: notificationRouteGeneration)
+    }
+
+    private func canExportTranscript(threadId: String, route: TranscriptExportRoute) -> Bool {
+        guard !Task.isCancelled, transcriptExportRoute == route else { return false }
+        return state.bots.contains { bot in
+            bot.threadId.utf8.elementsEqual(threadId.utf8) ||
+                bot.tasks?.contains { $0.threadId.utf8.elementsEqual(threadId.utf8) } == true
+        } || state.rooms.contains { $0.threadId.utf8.elementsEqual(threadId.utf8) }
+    }
+
+    func export(threadId: String, format: String, route: TranscriptExportRoute) async -> URL? {
+        guard let client, canExportTranscript(threadId: threadId, route: route) else { return nil }
         do {
             let exported = try await client.export(threadId: threadId, format: format)
-            let name = URL(fileURLWithPath: exported.filename).lastPathComponent
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-            try exported.data.write(to: url, options: .atomic)
+            guard canExportTranscript(threadId: threadId, route: route) else { return nil }
+            let url = try await Self.writeTranscriptExport(exported, format: format)
+            guard canExportTranscript(threadId: threadId, route: route) else {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                return nil
+            }
             return url
         } catch {
-            recordActionError(error)
+            if canExportTranscript(threadId: threadId, route: route) { recordActionError(error) }
             return nil
+        }
+    }
+
+    @concurrent private nonisolated static func writeTranscriptExport(_ export: TranscriptExport, format: String) async throws -> URL {
+        try Task.checkCancellation()
+        let suggestedName = (export.filename as NSString).lastPathComponent
+        let defaultName = format == "json" ? "Conversation.json" : "Conversation.md"
+        let name = ["", ".", "..", "/"].contains(suggestedName) ? defaultName : suggestedName
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let url = directory.appendingPathComponent(name)
+        do {
+            try export.data.write(to: url, options: .atomic)
+            try Task.checkCancellation()
+            return url
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
         }
     }
 
