@@ -669,13 +669,27 @@ export class JobRegistry {
     return record ? this.snapshot(record) : this.deps.placementBridge?.getJob(id) ?? null;
   }
 
+  /** Placement snapshots are read once and reused until the bridge
+   *  publishes a change through placementJobsChanged: list() runs once per
+   *  thread per frame, so re-reading the controller's whole job set (and
+   *  every active job's payload spool) on each call multiplies one update
+   *  by the number of threads. */
+  private placedJobsCache: JobSnapshot[] | null = null;
+
+  private placedJobs(): JobSnapshot[] {
+    if (this.placedJobsCache === null) {
+      this.placedJobsCache = this.deps.placementBridge?.listJobs() ?? [];
+    }
+    return this.placedJobsCache;
+  }
+
   /** Every job, or one bot's or one thread's, in display order. */
   list(filter: { botId?: string; threadId?: string } = {}): JobSnapshot[] {
     const matches = (job: Pick<JobSnapshot, "botId" | "threadId">): boolean =>
       (filter.botId === undefined || job.botId === filter.botId) &&
       (filter.threadId === undefined || job.threadId === filter.threadId);
     const local = [...this.records.values()].filter(matches).map((record) => this.snapshot(record));
-    const placed = this.deps.placementBridge?.listJobs().filter((job) => !this.records.has(job.id) && matches(job)) ?? [];
+    const placed = this.placedJobs().filter((job) => !this.records.has(job.id) && matches(job));
     return sortJobsForDisplay([...local, ...placed]);
   }
 
@@ -691,7 +705,7 @@ export class JobRegistry {
   /** Threads that hold any job, for a client that just connected. */
   threads(): string[] {
     const threads = new Set([...this.records.values()].map((record) => record.threadId));
-    for (const job of this.deps.placementBridge?.listJobs() ?? []) {
+    for (const job of this.placedJobs()) {
       if (!this.records.has(job.id)) threads.add(job.threadId);
     }
     return [...threads];
@@ -703,6 +717,8 @@ export class JobRegistry {
 
   /** Publish controller state through the same thread frames as local jobs. */
   placementJobsChanged(threadIds: readonly string[]): void {
+    // The bridge's state moved: the next read reloads the snapshot once.
+    this.placedJobsCache = null;
     const changedThreads = new Set(threadIds);
     for (const threadId of changedThreads) this.changed(threadId);
     for (const id of this.endWaiters.keys()) {
@@ -1076,7 +1092,9 @@ export class JobRegistry {
     if (!record) {
       const capture = this.readPlacedOutput(id);
       if (!capture) {
-        this.placementOutputCursors.delete(id);
+        // A missing capture is transient (not yet delivered, or a swallowed
+        // store error): keep the model cursor so output is not resent from
+        // byte zero when the capture becomes available again.
         return null;
       }
       const cursor = this.placementOutputCursors.get(id);
