@@ -136,7 +136,8 @@ public actor NativeHostProcessLedger: EngineProcessLauncher, NativeEventWaitProc
     }
 
     public func launch(spec: EngineSpawnSpec, threadId: String, engineId: String) async throws -> EngineProcessSession {
-        guard !stopped, let thread = try await database.loadThread(id: threadId), let botId = thread.botId else {
+        guard !stopped, NativeRoomLaunchAuthority.current == nil,
+              let thread = try await database.loadThread(id: threadId), let botId = thread.botId else {
             throw NativeRuntimeServicesError.stopped
         }
         return try await launch(spec: spec, threadId: threadId, engineId: engineId, ownerBotId: botId)
@@ -144,16 +145,38 @@ public actor NativeHostProcessLedger: EngineProcessLauncher, NativeEventWaitProc
 
     /// The launch that names the bot that owns the process.
     ///
-    /// A room's thread belongs to the room and carries no bot of its own, so
-    /// the answering bot is named here;  every other thread names its own
-    /// bot and the named bot must be that one.
+    /// A private Room invocation takes its authority from the stored Room.
+    /// Its process identity remains the private thread ID used by Stop.
     public func launch(
         spec: EngineSpawnSpec,
         threadId: String,
         engineId: String,
         botId: String
     ) async throws -> EngineProcessSession {
-        guard !stopped, let thread = try await database.loadThread(id: threadId) else {
+        guard !stopped else { throw NativeRuntimeServicesError.stopped }
+        if let authority = NativeRoomLaunchAuthority.current {
+            guard threadId.utf8.elementsEqual(authority.invocationId.utf8),
+                  botId.utf8.elementsEqual(authority.responderBotId.utf8),
+                  try await database.permitsRoomLaunch(
+                    roomId: authority.roomId, threadId: authority.roomThreadId, botId: botId, invocationId: threadId
+                  ) else {
+                throw NativeRuntimeServicesError.stopped
+            }
+            try Task.checkCancellation()
+            try authority.lifetime.promptGate.check()
+            let session = try await launch(spec: spec, threadId: threadId, engineId: engineId, ownerBotId: botId)
+            do {
+                try Task.checkCancellation()
+                try authority.lifetime.promptGate.check()
+            } catch {
+                await session.cancel()
+                _ = await session.waitForExit()
+                throw error
+            }
+            return session
+        }
+
+        guard let thread = try await database.loadThread(id: threadId) else {
             throw NativeRuntimeServicesError.stopped
         }
         let ownerBotId = thread.botId ?? (botId.isEmpty ? nil : botId)

@@ -156,10 +156,13 @@ public actor MacExecutionContext: NativeExecutionContextSource {
 
     /// The room service has resolved this speaker from the room's stored roster.
     /// Use a fresh provider session so room context never enters a private thread.
-    func resolveRoomTurn(botId: String, providerThreadId: String, prompt: String, folder: String?) async throws -> TurnInput {
+    func resolveRoomTurn(authority: NativeRoomLaunchAuthority, prompt: String, folder: String?) async throws -> TurnInput {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
-        guard let profile = profiles[botId] else { throw NativeDesktopChatError.botNotRegistered(botId: botId) }
-        switch try await prepareTurn(profile: profile, threadId: providerThreadId, prompt: prompt) {
+        let botId = authority.responderBotId
+        guard let profile = profiles[botId], profile.id.utf8.elementsEqual(botId.utf8) else {
+            throw NativeDesktopChatError.botNotRegistered(botId: botId)
+        }
+        switch try await prepareTurn(profile: profile, threadId: authority.invocationId, prompt: prompt) {
         case .held(let reason): throw NativeDesktopChatError.held(reason)
         case .ready(let input):
             guard let folder else { return input }

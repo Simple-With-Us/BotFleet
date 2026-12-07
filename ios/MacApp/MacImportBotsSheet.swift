@@ -39,10 +39,11 @@ struct MacImportBotsSheet: View {
     }
 
     var body: some View {
+        let canUndo = receipt != nil && session.teamImportUndoTarget(for: target) != nil
         VStack(alignment: .leading, spacing: 14) {
             Text("Import Bots").font(.title2.bold())
             Text("Destination: \(hostName)").foregroundStyle(.secondary)
-            if receipt == nil ? !canUseTarget : session.teamImportUndoTarget(for: target) == nil {
+            if receipt == nil ? !canUseTarget : !canUndo {
                 Text("Return To The Original Host To Continue.").foregroundStyle(.secondary)
             }
             if let receipt {
@@ -68,17 +69,20 @@ struct MacImportBotsSheet: View {
                 Spacer()
                 Button(receipt == nil ? "Cancel" : "Done") { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .help(receipt == nil ? "Close the review without importing bots." : "Close the import summary.")
                     .disabled(working)
                 if receipt != nil {
                     if !remainingUndo.isEmpty {
                         Button("Undo Import", role: .destructive) { confirmUndo = true }
-                            .disabled(working || session.teamImportUndoTarget(for: target) == nil)
+                            .disabled(working || !canUndo)
+                            .help(undoHelp(canUndo: canUndo))
                     }
                 } else {
                     Button(replace && source == .playbook ? "Import And Archive Existing Bots" : "Import") {
                         importDraft()
                     }
                     .disabled(draft == nil || working || importAttempted || !canUseTarget)
+                    .help(importHelp)
                 }
             }
         }
@@ -90,6 +94,7 @@ struct MacImportBotsSheet: View {
         }
         .confirmationDialog("Undo This Import?", isPresented: $confirmUndo, titleVisibility: .visible) {
             Button("Undo Import", role: .destructive) { undoImport() }
+                .help("Remove the items created by the import and restore the archived bots.")
         } message: {
             Text("New Rooms And Their Conversations And New Routines Will Be Removed.\u{00A0} New Bots Will Be Archived, And Any Replaced Bots Will Be Restored.")
         }
@@ -102,16 +107,20 @@ struct MacImportBotsSheet: View {
                 Text("Project Folder").tag(Source.project)
             }
             .pickerStyle(.segmented)
+            .help("Choose whether to review a playbook or build a team from a project folder.")
             .onChange(of: source) { _ in clearPreview() }
             if source == .playbook {
                 Button("Choose Playbook…") { choose(.playbook) }
+                    .help("Open a playbook file and review its bots and rooms before importing.")
             } else if target.route.isServer {
                 TextField("Folder Path On This Server", text: $folderPath)
                     .onChange(of: folderPath) { _ in clearPreview() }
                 Button("Scout Folder") { scout(folderPath.trimmingCharacters(in: .whitespacesAndNewlines)) }
                     .disabled(folderPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Scan the server folder and review a suggested team.")
             } else {
                 Button("Choose Project Folder…") { choose(.project) }
+                    .help("Select a project folder to scan for a suggested team.")
             }
         }
     }
@@ -135,11 +144,13 @@ struct MacImportBotsSheet: View {
                         .font(.callout)
                 }
                 Toggle("Archive Existing Bots", isOn: $replace)
+                    .help("Archive the current bots on \(hostName) when importing the playbook.")
                 if replace { Text("The Current Bots On \(hostName) Will Be Archived, Not Deleted.").font(.callout) }
             case let .project(folder, scout):
                 Text(scout.profile.name).font(.headline)
                 Text(folder).font(.caption).foregroundStyle(.secondary)
                 TextField("New Room Name", text: $roomName)
+                    .help("Name the room that will be created for the suggested team.")
                 ForEach(scout.suggestion.manifest.team.members) { bot in
                     member(bot.name, title: bot.title)
                     if let reason = scout.suggestion.reasons?[bot.key] {
@@ -156,15 +167,32 @@ struct MacImportBotsSheet: View {
                                 else { selectedCandidates.remove(candidate.slug) }
                             }
                         )) { member(candidate.name, title: candidate.category) }
+                        .help("Include \(candidate.name) in the imported team.")
                         Text(candidate.prompt).font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
                     Button("Find Community Bots") {
                         perform { directory = try await target.client.teamImportCandidates(folder: folder) }
                     }
+                    .help("Find optional community bots matched to this project.")
                 }
             }
         }
+    }
+
+    private var importHelp: String {
+        if !canUseTarget { return "Return to the original host to import this team." }
+        if draft == nil { return "Choose a source and review the bots before importing." }
+        if replace && source == .playbook {
+            return "Import the reviewed playbook and archive the current bots on \(hostName)."
+        }
+        return "Import the reviewed team into \(hostName)."
+    }
+
+    private func undoHelp(canUndo: Bool) -> String {
+        if !canUndo { return "Return to \(hostName) to undo this import." }
+        if working { return "Wait for the current import action to finish." }
+        return "Review what will be restored or removed before undoing this import."
     }
 
     private func member(_ name: String, title: String) -> some View {

@@ -204,6 +204,24 @@ private final class SupervisedProcessState: @unchecked Sendable {
         }
     }
 
+    func writeRoomStdin(_ data: Data, writer: NativeRoomStdinWriter) async throws {
+        try await writer.write(data) { [self] data, offset in
+            try self.lock.withLock {
+                guard self.stdinWriteFd >= 0 else {
+                    throw EngineDriverError.stdinWriteFailed("stdin is already closed")
+                }
+                return try data.withUnsafeBytes { buffer in
+                    guard let start = buffer.baseAddress else { return 0 }
+                    let count = Darwin.write(self.stdinWriteFd, start.advanced(by: offset), buffer.count - offset)
+                    if count > 0 { return count }
+                    let error = errno
+                    if count < 0 && (error == EAGAIN || error == EINTR) { return 0 }
+                    throw EngineDriverError.stdinWriteFailed("write() failed with errno \(error)")
+                }
+            }
+        }
+    }
+
     func closeStdin() {
         lock.lock()
         let fd = stdinWriteFd
@@ -296,6 +314,12 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
         engineId: String
     ) async throws -> EngineProcessSession {
         #if os(macOS)
+        let roomAuthority = NativeRoomLaunchAuthority.current
+        if let roomAuthority, !threadId.utf8.elementsEqual(roomAuthority.invocationId.utf8) {
+            throw EngineDriverError.cancelled(threadId: threadId)
+        }
+        let roomPromptGate = roomAuthority?.lifetime.promptGate
+        let roomStdinWriter = roomPromptGate.map(NativeRoomStdinWriter.init)
         var mergedEnv = baseEnvironment
         for (k, v) in spec.environment {
             mergedEnv[k] = v
@@ -351,6 +375,13 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         }
         _ = fcntl(stdinPipe[1], F_SETNOSIGPIPE, 1)
+        // A Room write holds its cancellation gate for one syscall.  Its
+        // descriptor must never let a stalled child block that syscall.
+        if roomPromptGate != nil, fcntl(stdinPipe[1], F_SETFL, O_NONBLOCK) == -1 {
+            let error = errno
+            for fd in stdinPipe + stdoutPipe + stderrPipe { Darwin.close(fd) }
+            throw EngineDriverError.spawnFailed("Failed to configure Room stdin (errno \(error))")
+        }
 
         var fileActions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fileActions)
@@ -388,6 +419,13 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
             for ptr in cEnv where ptr != nil { free(ptr) }
         }
 
+        do {
+            try Task.checkCancellation()
+            try roomPromptGate?.check()
+        } catch {
+            for fd in stdinPipe + stdoutPipe + stderrPipe { Darwin.close(fd) }
+            throw error
+        }
         var childPid: pid_t = 0
         let spawnStatus = cArgs.withUnsafeBufferPointer { argsBuf in
             cEnv.withUnsafeBufferPointer { envBuf in
@@ -621,12 +659,17 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
             stdoutLines: stdoutLines,
             stderrChunks: stderrChunks,
             writeStdinLine: { line in
+                try roomPromptGate?.check()
                 try NativeCodexQuestionWrite.checkIfScoped()
                 if let tee {
                     tee(NativeProtocolRecord(engineId: engineId, threadId: threadId, direction: .outbound, line: line))
                 }
                 let payload = line.hasSuffix("\n") ? line : (line + "\n")
-                try state.writeStdin(Data(payload.utf8))
+                if let roomStdinWriter {
+                    try await state.writeRoomStdin(Data(payload.utf8), writer: roomStdinWriter)
+                } else {
+                    try state.writeStdin(Data(payload.utf8))
+                }
             },
             closeStdin: {
                 state.closeStdin()

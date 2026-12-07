@@ -95,7 +95,9 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Raw pages (no --slurp/--jq on gh): jq owns the reduction.
+          # Raw pages reduced to number/draft/repo only: the rotating 50-PR
+          # window needs the full eligible set, so pagination stays, but
+          # each page keeps only the fields the jq reduction reads.
           # 15-minute clock ticks: strictly advancing per sweep regardless
           # of how many event-path runs interleave (SWEEP_OFFSET override
           # exists for tests only; the workflow never sets it).
@@ -126,17 +128,26 @@ jobs:
 
   rearm-open-prs:
     needs: sweep
-    if: needs.sweep.result == 'success' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.sweep.outputs.prs != '' && needs.sweep.outputs.prs != '[]'
+    if: needs.sweep.result == 'success' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.repository.default_branch))) && needs.sweep.outputs.prs != '' && needs.sweep.outputs.prs != '[]'
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
         pr: ${{ fromJSON(needs.sweep.outputs.prs || '[]') }}
-    uses: Simple-With-Us/AI-Fleet-Coordinator/.github/workflows/auto-merge-reusable.yml@ec5eb78e0ec0566fcd3fcc8aa6d84ce531203869
+    uses: Simple-With-Us/AI-Fleet-Coordinator/.github/workflows/auto-merge-reusable.yml@30a395351f26b72b57f1366e7767f0a078161f04
     with:
       rearm_pr_number: ${{ matrix.pr }}
       expected_merge_actor: "swu-merge-automation[bot]"
       self_guard_paths: .github/workflows/auto-merge-prs.yml
+      # Effective review gate (AFC docs/AUTO-MERGE.md): arm on a full-review
+      # receipt for the exact head plus resolved threads and no outstanding
+      # CHANGES_REQUESTED, instead of requiring an APPROVED review on every
+      # head.  require_current_approval must be false for review_gate to
+      # take effect; true always wins.  GitHub's own rulesets (required
+      # checks, thread resolution, extra approval for unattributed changes)
+      # still apply on top and are not weakened here.
+      review_gate: effective
+      require_current_approval: false
     secrets:
       merge_app_id: ${{ vars.SWU_MERGE_AUTOMATION_APP_ID }}
       merge_app_private_key: ${{ secrets.SWU_MERGE_AUTOMATION_APP_PRIVATE_KEY }}

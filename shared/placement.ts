@@ -34,6 +34,7 @@ export type EnforcementState =
 
 /** Null readings are unknown, never zero capacity or zero use. */
 export interface CapacitySample {
+  /** Wall-clock time the resources were sampled. */
   at: number;
   cores: number | null;
   loadPerCore: number | null;
@@ -108,12 +109,15 @@ export interface RegisterMessage extends PlacementMessage {
   capabilities: Capability[];
   sample: CapacitySample;
 }
-export type RegisterReply = ({ accepted: true } | { accepted: false; reason: string }) & ControllerEpoch;
+export type RegisterReply = ({ accepted: true; registrationId?: string } | { accepted: false; reason: string }) & ControllerEpoch;
+/** Ordering within one controller-issued worker registration. */
+export interface WorkerHeartbeatOrder { registrationId: string; sequence: number }
 export interface HeartbeatMessage extends PlacementMessage {
   hostId: HostId;
   leases: string[];
   admission: AdmissionVerdict;
   sample: CapacitySample;
+  order?: WorkerHeartbeatOrder;
 }
 export interface HeartbeatReply extends ControllerEpoch { pendingStops: string[] }
 export interface ClaimMessage extends PlacementMessage { hostId: HostId; jobId: string }

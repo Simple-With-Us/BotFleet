@@ -28,6 +28,7 @@ export const CATALOG_MINIMAX_PRICES: ChatCompletionsPriceTable = {
     { maxInputTokens: 512_000, input: 0.3, output: 1.2, cachedInput: 0.06 },
     { input: 0.6, output: 2.4, cachedInput: 0.12 },
   ],
+  "MiniMax-M4": [{ input: 0.8, output: 3.1, cachedInput: 0.05 }],
   "MiniMax-M2.7": [{ input: 0.3, output: 1.2, cachedInput: 0.06 }],
   "MiniMax-M2.7-highspeed": [{ input: 0.6, output: 2.4, cachedInput: 0.06 }],
 };
@@ -63,6 +64,7 @@ export function catalogMinimaxPriceKey(model: string | null | undefined): string
   }
   if (lower.includes("1m")) return "MiniMax-M3.1-Flash-1M";
   if (lower.includes("m3.1") || lower.includes("m3-1")) return "MiniMax-M3.1-Flash";
+  if (lower.includes("m4")) return "MiniMax-M4";
   if (lower.includes("highspeed")) return "MiniMax-M2.7-highspeed";
   if (lower.includes("m2.7")) return "MiniMax-M2.7";
   if (lower.includes("minimax")) return "MiniMax-M3.1-Flash";

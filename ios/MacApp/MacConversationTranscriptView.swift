@@ -1,4 +1,6 @@
+import AppKit
 import CompanionCore
+import Observation
 import SwiftUI
 
 struct MacConversationTranscriptView: View {
@@ -7,7 +9,6 @@ struct MacConversationTranscriptView: View {
     @EnvironmentObject private var session: MacSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollTracking = TranscriptScrollTracking()
-    @State private var isNearLatest = true
     @State private var messageToRestore: String?
 
     private var messages: [Message] { session.state.messages[threadId] ?? [] }
@@ -48,12 +49,13 @@ struct MacConversationTranscriptView: View {
                             liveContent
                             Color.clear
                                 .frame(height: 1)
+                                .padding(.bottom, 16)
                                 .accessibilityHidden(true)
                                 .id(TranscriptAnchor.latest)
                         }
                         .frame(maxWidth: 760)
                         .padding(.horizontal, 22)
-                        .padding(.vertical, 16)
+                        .padding(.top, 16)
                         .frame(maxWidth: .infinity)
                         .background {
                             GeometryReader { content in
@@ -61,49 +63,58 @@ struct MacConversationTranscriptView: View {
                                 Color.clear.preference(
                                     key: TranscriptViewportKey.self,
                                     value: TranscriptViewport(
-                                        top: bounds.minY, distanceToBottom: bounds.maxY - available.size.height
+                                        top: bounds.minY, contentHeight: bounds.height, viewportHeight: available.size.height
                                     )
                                 )
                             }
                         }
+                        .background(alignment: .topLeading) {
+                            if #unavailable(macOS 15.0) {
+                                MacTranscriptLiveScroll { driver in
+                                    updateLegacyScrollPhase(driver, proxy: proxy)
+                                }
+                                .frame(width: 0, height: 0)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                            }
+                        }
                     }
                     .coordinateSpace(name: TranscriptScrollSpace.viewport)
-                    .modifier(MacTranscriptScrollAnchors())
-                    .onPreferenceChange(TranscriptViewportKey.self, perform: updateViewport)
+                    .modifier(MacTranscriptScrollAnchors { driver, settled in
+                        updateScrollPhase(driver, settled: settled, proxy: proxy)
+                    })
+                    .onPreferenceChange(TranscriptViewportKey.self) { viewport in
+                        updateViewport(viewport, proxy: proxy)
+                    }
                     .task {
-                        if #unavailable(macOS 15.0) {
-                            // The older default anchor also repositions on
-                            // content growth.  Set only the opening position.
-                            await Task.yield()
-                            if !Task.isCancelled { scrollToLatest(proxy) }
-                        }
+                        // A bottom anchor can reapply when the lazy stack grows.
+                        // Open at the latest message using the normal follow path.
+                        await Task.yield()
+                        if !Task.isCancelled { scheduleFollow(proxy) }
                     }
                     .onChange(of: messageToRestore) { _, messageId in
                         guard let messageId else { return }
                         if let row = transcriptRowId(containing: messageId, in: items) {
-                            proxy.scrollTo(TranscriptAnchor.message(row), anchor: .top)
+                            // The restoring scroll establishes a new baseline, so it cannot resume following.
+                            scrollTracking.viewport = nil
+                            withoutScrollAnimation { proxy.scrollTo(TranscriptAnchor.message(row), anchor: .top) }
                         }
                         messageToRestore = nil
                     }
-                    .onChange(of: messages.last?.id) { _, _ in
-                        if shouldFollowLatest { scrollToLatest(proxy, animated: true) }
-                    }
-                    .onChange(of: streaming) { _, text in
-                        if shouldFollowLatest, text?.isEmpty == false { scrollToLatest(proxy) }
-                    }
-                    .onChange(of: reasoning?.isEmpty == false) { _, hasReasoning in
-                        if shouldFollowLatest, hasReasoning, streaming?.isEmpty != false { scrollToLatest(proxy) }
+                    .onDisappear {
+                        if #unavailable(macOS 15.0) {
+                            updateScrollPhase(.system, settled: nil, proxy: proxy)
+                        } else {
+                            cancelPendingFollow()
+                        }
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        if !isNearLatest {
-                            Button("Jump to Latest", systemImage: "arrow.down") {
-                                scrollTracking.historyRestore = nil
-                                messageToRestore = nil
-                                scrollToLatest(proxy, animated: true)
-                            }
-                            .buttonStyle(.bordered)
-                            .help("Scroll to the latest messages in this conversation")
-                            .padding(12)
+                        MacTranscriptLatestButton(tracking: scrollTracking) {
+                            cancelPendingFollow()
+                            scrollTracking.historyRestore = nil
+                            messageToRestore = nil
+                            scrollTracking.follow.resume()
+                            scrollToLatest(proxy, animated: true)
                         }
                     }
                 }
@@ -143,9 +154,10 @@ struct MacConversationTranscriptView: View {
                         guard let target = session.composerTarget, target.threadId == threadId,
                               let oldest = messages.first?.id, scrollTracking.historyRestore == nil,
                               !session.loadingOlderTranscripts.contains(threadId) else { return }
-                        let pending = TranscriptHistoryRestore(messageId: oldest, top: scrollTracking.top)
+                        let pending = TranscriptHistoryRestore(messageId: oldest, top: scrollTracking.viewport?.top)
                         scrollTracking.historyRestore = pending
-                        scrollTracking.followsLatest = false
+                        scrollTracking.follow.leaveBottom(newestSettledId: BottomFollow.newestSettledId(in: messages))
+                        cancelPendingFollow()
                         Task {
                             let anchor = await session.loadOlderTranscript(for: target)
                             guard scrollTracking.historyRestore?.id == pending.id else { return }
@@ -208,35 +220,152 @@ struct MacConversationTranscriptView: View {
         }
     }
 
-    private var shouldFollowLatest: Bool {
-        scrollTracking.followsLatest && scrollTracking.historyRestore == nil && messageToRestore == nil
+    private var isRestoringHistory: Bool {
+        scrollTracking.historyRestore != nil || messageToRestore != nil
     }
 
-    private func updateViewport(_ next: TranscriptViewport?) {
+    private func updateViewport(_ next: TranscriptViewport?, proxy: ScrollViewProxy) {
         guard let next else { return }
+        let previous = scrollTracking.viewport
+        scrollTracking.viewport = next
         if let restoring = scrollTracking.historyRestore, let origin = restoring.top,
            messages.first?.id == restoring.messageId, abs(next.top - origin) > 40 {
             // Leave a later scroll where the reader put it.  Small layout
             // shifts, such as swapping the load button for progress, are fine.
             scrollTracking.historyRestore = nil
         }
-        if next.isNearLatest {
-            scrollTracking.followsLatest = true
-            scrollTracking.topNearLatest = next.top
-        } else if let latestTop = scrollTracking.topNearLatest, next.top > latestTop + 0.5 {
-            // Scrolling toward older messages moves the content's top down.
-            // Growth at the live end can leave the top where it was.
-            scrollTracking.followsLatest = false
+        guard !isRestoringHistory else { return }
+
+        let sample = next.sample
+        let scrolledOnly = previous.map { next.onlyScrolled(from: $0) } ?? false
+        if scrolledOnly, let previous, sample.offset < previous.sample.offset, scrollTracking.driver == .system {
+            scrollTracking.upwardStart = scrollTracking.upwardStart ?? previous.sample
+        } else {
+            scrollTracking.upwardStart = nil
         }
-        scrollTracking.top = next.top
-        if isNearLatest != next.isNearLatest { isNearLatest = next.isNearLatest }
+        let from = scrollTracking.upwardStart ?? previous?.sample
+        let driver = scrollTracking.motion.classify(
+            scrollTracking.driver, scrolledOnly: scrolledOnly, at: ProcessInfo.processInfo.systemUptime,
+            from: from, to: sample
+        )
+        var nextFollow = scrollTracking.follow
+        // A layout shift can leave a paused reader near the bottom.  Only a
+        // real scroll back down or a transcript that fits resumes following.
+        if nextFollow.isFollowing || !sample.isScrollable || scrolledOnly || driver == .finger || driver == .momentum {
+            nextFollow.observe(
+                from: from, to: sample, driver: driver,
+                gestureNewestOffset: scrollTracking.motion.gestureNewestOffset,
+                newestSettledId: BottomFollow.newestSettledId(in: messages)
+            )
+        }
+        if nextFollow != scrollTracking.follow { scrollTracking.follow = nextFollow }
+        if !nextFollow.isFollowing { cancelPendingFollow() }
+        if nextFollow.shouldRepin(at: sample, driver: driver) {
+            scheduleFollow(proxy)
+        }
+    }
+
+    private func updateScrollPhase(_ driver: TranscriptScrollDriver, settled: TranscriptScrollSample?, proxy: ScrollViewProxy) {
+        let previous = scrollTracking.driver
+        scrollTracking.driver = driver
+        if driver == .finger && previous != .finger {
+            scrollTracking.motion.scrollEnded()
+            scrollTracking.upwardStart = nil
+        }
+        if driver == .animation && previous != .animation {
+            scrollTracking.unaskedAnimation = ProcessInfo.processInfo.systemUptime >= scrollTracking.appJumpUntil
+        }
+        guard let settled else {
+            cancelPendingFollow()
+            return
+        }
+        scrollTracking.motion.scrollEnded()
+        scrollTracking.upwardStart = nil
+        let unasked = previous == .animation && scrollTracking.unaskedAnimation
+        scrollTracking.unaskedAnimation = false
+        scrollTracking.appJumpUntil = 0
+        guard !isRestoringHistory else { return }
+        var nextFollow = scrollTracking.follow
+        if unasked {
+            nextFollow.unaskedScrollEnded(at: settled, newestSettledId: BottomFollow.newestSettledId(in: messages))
+        }
+        nextFollow.settled(at: settled)
+        if nextFollow != scrollTracking.follow { scrollTracking.follow = nextFollow }
+        if nextFollow.shouldRepin(at: settled, driver: .system) { scheduleFollow(proxy) }
+    }
+
+    private func updateLegacyScrollPhase(_ driver: TranscriptScrollDriver, proxy: ScrollViewProxy) {
+        if driver == .system {
+            // A delayed wheel settlement cannot end a newer Jump to Latest.
+            guard scrollTracking.driver == .finger || scrollTracking.driver == .momentum else { return }
+            updateScrollPhase(.system, settled: scrollTracking.viewport?.sample, proxy: proxy)
+        } else if driver != scrollTracking.driver {
+            updateScrollPhase(driver, settled: nil, proxy: proxy)
+        }
+    }
+
+    private func scheduleFollow(_ proxy: ScrollViewProxy) {
+        guard scrollTracking.follow.isFollowing, !isRestoringHistory, scrollTracking.driver == .system else { return }
+        let delay: Double
+        switch StreamingFollowThrottle.decide(
+            now: ProcessInfo.processInfo.systemUptime, lastScroll: scrollTracking.lastFollow,
+            trailingScheduled: scrollTracking.pendingFollow != nil
+        ) {
+        case .now: delay = 0
+        case .after(let time): delay = time
+        case .skip: return
+        }
+        guard scrollTracking.pendingFollow == nil else { return }
+        scrollTracking.pendingFollow = Task { @MainActor in
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
+            } else {
+                await Task.yield()
+            }
+            guard !Task.isCancelled else { return }
+            scrollTracking.pendingFollow = nil
+            guard !isRestoringHistory, let sample = scrollTracking.viewport?.sample,
+                  scrollTracking.follow.shouldRepin(at: sample, driver: scrollTracking.driver) else { return }
+            scrollToLatest(proxy)
+        }
+    }
+
+    private func cancelPendingFollow() {
+        scrollTracking.pendingFollow?.cancel()
+        scrollTracking.pendingFollow = nil
     }
 
     private func scrollToLatest(_ proxy: ScrollViewProxy, animated: Bool = false) {
-        scrollTracking.followsLatest = true
-        withAnimation(animated && !reduceMotion ? .smooth : nil) {
-            proxy.scrollTo(TranscriptAnchor.latest, anchor: .bottom)
+        let now = ProcessInfo.processInfo.systemUptime
+        scrollTracking.lastFollow = now
+        // Putting the final marker at the top clamps to the actual bottom
+        // even when the lazy stack has only estimated the marker's position.
+        let scroll = { proxy.scrollTo(TranscriptAnchor.latest, anchor: .top) }
+        if animated && !reduceMotion {
+            let duration = 0.3
+            let jumpUntil = now + duration
+            scrollTracking.appJumpUntil = jumpUntil
+            if #available(macOS 15.0, *) {
+                withAnimation(.smooth(duration: duration), scroll)
+            } else {
+                updateScrollPhase(.animation, settled: nil, proxy: proxy)
+                withAnimation(.smooth(duration: duration), scroll)
+                // A SwiftUI transaction completion can precede the native scroll.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(duration))
+                    guard scrollTracking.driver == .animation, scrollTracking.appJumpUntil == jumpUntil else { return }
+                    updateScrollPhase(.system, settled: scrollTracking.viewport?.sample, proxy: proxy)
+                }
+            }
+        } else {
+            withoutScrollAnimation(scroll)
         }
+    }
+
+    private func withoutScrollAnimation(_ action: () -> Void) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction, action)
     }
 }
 
@@ -249,13 +378,34 @@ private enum TranscriptScrollSpace: Hashable {
     case viewport
 }
 
-// Scrolling can update the geometry on every frame.  Only crossing the visible
-// threshold re-renders the transcript and its Jump to Latest control.
+// Geometry changes on every frame.  Only the follow button observes
+// the pause state, so showing it cannot relayout the lazy transcript.
+@Observable
 private final class TranscriptScrollTracking {
-    var top: CGFloat?
-    var topNearLatest: CGFloat?
-    var followsLatest = true
-    var historyRestore: TranscriptHistoryRestore?
+    var follow = BottomFollow()
+    @ObservationIgnored var viewport: TranscriptViewport?
+    @ObservationIgnored var motion = TranscriptScrollMotion()
+    @ObservationIgnored var upwardStart: TranscriptScrollSample?
+    @ObservationIgnored var driver: TranscriptScrollDriver = .system
+    @ObservationIgnored var historyRestore: TranscriptHistoryRestore?
+    @ObservationIgnored var lastFollow: Double?
+    @ObservationIgnored var pendingFollow: Task<Void, Never>?
+    @ObservationIgnored var appJumpUntil: Double = 0
+    @ObservationIgnored var unaskedAnimation = false
+}
+
+private struct MacTranscriptLatestButton: View {
+    let tracking: TranscriptScrollTracking
+    let jump: () -> Void
+
+    var body: some View {
+        if !tracking.follow.isFollowing {
+            Button("Jump to Latest", systemImage: "arrow.down", action: jump)
+                .buttonStyle(.bordered)
+                .help("Scroll to the latest messages in this conversation")
+                .padding(12)
+        }
+    }
 }
 
 private struct TranscriptHistoryRestore {
@@ -266,8 +416,21 @@ private struct TranscriptHistoryRestore {
 
 private struct TranscriptViewport: Equatable {
     var top: CGFloat
-    var distanceToBottom: CGFloat
-    var isNearLatest: Bool { distanceToBottom <= 64 }
+    var contentHeight: CGFloat
+    var viewportHeight: CGFloat
+
+    var sample: TranscriptScrollSample {
+        .geometry(
+            contentOffsetY: -top, contentHeight: contentHeight, containerHeight: viewportHeight,
+            insetTop: 0, insetBottom: 0
+        )
+    }
+
+    func onlyScrolled(from previous: TranscriptViewport) -> Bool {
+        abs(contentHeight - previous.contentHeight) <= 0.5
+            && abs(viewportHeight - previous.viewportHeight) <= 0.5
+            && sample.offset != previous.sample.offset
+    }
 }
 
 private struct TranscriptViewportKey: PreferenceKey {
@@ -279,13 +442,117 @@ private struct TranscriptViewportKey: PreferenceKey {
 }
 
 private struct MacTranscriptScrollAnchors: ViewModifier {
+    let phaseChanged: (TranscriptScrollDriver, TranscriptScrollSample?) -> Void
+
     func body(content: Content) -> some View {
         if #available(macOS 15.0, *) {
             content
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .defaultScrollAnchor(.top, for: .alignment)
+                .defaultScrollAnchor(.top, for: .sizeChanges)
+                .onScrollPhaseChange { _, phase, context in
+                    switch phase {
+                    case .tracking, .interacting: phaseChanged(.finger, nil)
+                    case .decelerating: phaseChanged(.momentum, nil)
+                    case .animating: phaseChanged(.animation, nil)
+                    case .idle:
+                        let geometry = context.geometry
+                        phaseChanged(.system, .geometry(
+                            contentOffsetY: geometry.visibleRect.minY, contentHeight: geometry.contentSize.height,
+                            containerHeight: geometry.visibleRect.height, insetTop: geometry.contentInsets.top,
+                            insetBottom: geometry.contentInsets.bottom
+                        ))
+                    @unknown default: break
+                    }
+                }
         } else {
             content
+        }
+    }
+}
+
+private struct MacTranscriptLiveScroll: NSViewRepresentable {
+    let phaseChanged: (TranscriptScrollDriver) -> Void
+
+    func makeNSView(context: Context) -> Observer {
+        let view = Observer(frame: .zero)
+        view.phaseChanged = phaseChanged
+        return view
+    }
+
+    func updateNSView(_ view: Observer, context: Context) {
+        view.phaseChanged = phaseChanged
+        view.observeEnclosingScrollView()
+    }
+
+    static func dismantleNSView(_ view: Observer, coordinator: ()) {
+        view.stopObserving()
+        view.phaseChanged = nil
+    }
+
+    final class Observer: NSView {
+        var phaseChanged: ((TranscriptScrollDriver) -> Void)?
+        private weak var observedScrollView: NSScrollView?
+        private var isTracking = false
+        private var settlement: Task<Void, Never>?
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            observeEnclosingScrollView()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observeEnclosingScrollView()
+        }
+
+        func observeEnclosingScrollView() {
+            let scrollView = window == nil ? nil : enclosingScrollView
+            guard scrollView !== observedScrollView else { return }
+            stopObserving()
+            guard let scrollView else { return }
+            observedScrollView = scrollView
+
+            for name in [NSScrollView.willStartLiveScrollNotification,
+                         NSScrollView.didLiveScrollNotification,
+                         NSScrollView.didEndLiveScrollNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(liveScroll(_:)), name: name, object: scrollView)
+            }
+        }
+
+        func stopObserving() {
+            NotificationCenter.default.removeObserver(self)
+            observedScrollView = nil
+            isTracking = false
+            settlement?.cancel()
+            settlement = nil
+        }
+
+        @objc private func liveScroll(_ notification: Notification) {
+            if notification.name == NSScrollView.willStartLiveScrollNotification {
+                isTracking = true
+                settlement?.cancel()
+                settlement = nil
+                phaseChanged?(.finger)
+            } else if notification.name == NSScrollView.didEndLiveScrollNotification {
+                isTracking = false
+                settleAfterScroll()
+            } else {
+                let event = NSApp.currentEvent
+                let coasting = event?.type == .scrollWheel && event?.momentumPhase.isEmpty == false
+                phaseChanged?(coasting ? .momentum : .finger)
+                // Discrete mouse wheels can emit movement without a start or end.
+                if !isTracking { settleAfterScroll() }
+            }
+        }
+
+        private func settleAfterScroll() {
+            settlement?.cancel()
+            settlement = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(LegacyScrollActivity.lapse))
+                guard !Task.isCancelled, let self else { return }
+                settlement = nil
+                phaseChanged?(.system)
+            }
         }
     }
 }

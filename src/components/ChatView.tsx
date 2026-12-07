@@ -43,6 +43,7 @@ import { BotAvatar, BotMascot } from "./Avatar";
 import { BotOffBadge } from "./BotOffBadge";
 import { usePageVisible } from "@/lib/page-visible";
 import { ProviderMark } from "./ProviderIcons";
+import { DispatchedModelMark } from "./DispatchedModelMark";
 import { TurnPresence } from "./TurnPresence";
 import { showToolCallsEnabled, summarizeToolCallsEnabled } from "@/lib/feature-flags";
 import { automationSourceLabel } from "@/lib/replies";
@@ -468,24 +469,15 @@ function Bubble({
             </button>
           )}
         </div>
-        {/* Row 3: reactions, the "+", then which model answered — the mark
-            is a logo only; the model name still lives in its tooltip. */}
+        {/* Reactions and the model recorded at dispatch. */}
         <div className="flex items-center gap-1.5">
           {message.kind === "text" && <ReactionBar threadId={bot.threadId} message={message} />}
-          {message.role === "bot" && message.modelSelection && (() => {
-            const instance = state.instances.find((i: any) => i.instanceId === message.modelSelection?.instanceId);
-            const modelOption = instance?.models?.options?.find((o: any) => o.id === message.modelSelection?.model);
-            const modelName = modelOption?.label || message.modelSelection.model;
-            const title = instance ? `${modelName} (${instance.displayName || instance.driverKind})` : message.modelSelection.model;
-            return (
-              <span
-                className="flex items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
-                title={title}
-              >
-                <ProviderMark driverKind={instance?.driverKind ?? "openai"} model={message.modelSelection.model} size={16} />
-              </span>
-            );
-          })()}
+          <DispatchedModelMark
+            message={message}
+            instances={state.instances}
+            size={16}
+            className="flex items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
+          />
         </div>
       </div>
     </div>

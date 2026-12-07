@@ -16,6 +16,7 @@
  *  Ordinary bootstrap retains the legacy JSON epoch contract until activation. */
 import { randomUUID } from "node:crypto";
 import type { ControllerEpochStore } from "./placement-identity.ts";
+import type { PlacementModeView } from "./placement-mode-store.ts";
 import { commandDigest, issuedLease, placementFingerprint, PLACEMENT_ACTIVE_LIMIT, PLACEMENT_QUEUE_EXPIRED_REASON, PlacementStoreError, type PlacementScope, type PlacementState, type PlacementStore, type StoredPlacementJob, type StoredPlacementLease } from "./placement-store.ts";
 import { PLACEMENT_QUEUE_WINDOW_MS, type PlacementPayloads } from "./placement-payloads.ts";
 import { z } from "zod";
@@ -88,6 +89,8 @@ interface WorkerBook {
   role: "controller" | "worker";
   capabilities: Capability[];
   lastSeen: number;
+  heartbeatEpoch?: number;
+  heartbeatOrder?: { epoch: number; registrationId: string; sequence: number };
   admission: AdmissionVerdict;
 }
 
@@ -100,6 +103,8 @@ export interface PlacementLeaseDeps {
   payloads?: PlacementPayloads;
   /** Reads the existing resolved queueWaitMinutes setting, without a new knob. */
   queueWindowMs?: () => number;
+  /** Opt-in new-lease policy.  The paired Mac identity comes from enrollment. */
+  serverFirst?: { readMode: () => PlacementModeView; macWorkerId: HostId };
   /** Explicit legacy seam; production requires the transactional authority. */
   volatileForTests?: true;
   now?: () => number;
@@ -110,7 +115,9 @@ export interface PlacementLeaseDeps {
   newLeaseId?: () => string;
 }
 
-export type LeaseResult<T> = { ok: true; reply: T } | { ok: false; reason: string; controller: ControllerEpoch };
+export type LeaseResult<T> =
+  | { ok: true; reply: T }
+  | { ok: false; reason: string; controller: ControllerEpoch; registrationRequired?: true };
 
 export interface WorkerAssignmentMessage extends PlacementMessage { hostId: HostId }
 export interface WorkerLeaseMessage extends WorkerAssignmentMessage { jobId: string; leaseId: string }
@@ -126,6 +133,8 @@ function restoreMap<K, V>(target: Map<K, V>, source: Map<K, V>): void {
 export const MAX_TAKEOVER_EPOCH_JUMP = 100_000;
 
 export class PlacementLeaseService {
+  private readonly hostId: HostId;
+  private readonly serverFirst: PlacementLeaseDeps["serverFirst"];
   private current: ControllerEpoch;
   private readonly controllerStore?: ControllerEpochStore;
   private readonly store?: PlacementStore;
@@ -144,6 +153,8 @@ export class PlacementLeaseService {
 
   constructor(deps: PlacementLeaseDeps) {
     if (!deps.store && !deps.controllerStore && !deps.volatileForTests) throw new Error("A placement authority is required");
+    this.hostId = deps.hostId;
+    this.serverFirst = deps.serverFirst;
     this.store = deps.store;
     this.payloads = deps.payloads;
     this.queueWindowMs = deps.queueWindowMs ?? (() => PLACEMENT_QUEUE_WINDOW_MS);
@@ -383,9 +394,11 @@ export class PlacementLeaseService {
     return expired;
   }
 
-  private refused<T>(reason: string): LeaseResult<T> {
+  private refused<T>(reason: string, registrationRequired = false): LeaseResult<T> {
     // Last verified context is never authorization to mutate after a failed read.
-    return { ok: false, reason, controller: { ...this.current } };
+    const result: LeaseResult<T> = { ok: false, reason, controller: { ...this.current } };
+    if (registrationRequired) result.registrationRequired = true;
+    return result;
   }
 
   private clearPendingStop(hostId: HostId | undefined, leaseId: string | undefined): void {
@@ -405,14 +418,24 @@ export class PlacementLeaseService {
   private registerNow(message: RegisterMessage): LeaseResult<RegisterReply> {
     const stale = this.fence(message);
     if (stale) return { ok: true, reply: { accepted: false, reason: stale, ...this.current } };
-    this.workers.set(message.hostId, {
+    if (this.serverFirst && !Number.isFinite(message.sample.at)) {
+      return { ok: true, reply: { accepted: false, reason: "Invalid registration sample time", ...this.current } };
+    }
+    const registrationId = this.serverFirst ? randomUUID() : undefined;
+    const worker: WorkerBook = {
       hostId: message.hostId,
       role: message.role,
       capabilities: message.capabilities,
       lastSeen: this.now(),
       admission: this.store ? { admit: false, reason: "Waiting for a fresh worker heartbeat" } : { admit: true },
-    });
-    return { ok: true, reply: { accepted: true, ...this.current } };
+    };
+    const reply: RegisterReply = { accepted: true, ...this.current };
+    if (registrationId) {
+      worker.heartbeatOrder = { epoch: this.current.epoch, registrationId, sequence: 0 };
+      reply.registrationId = registrationId;
+    }
+    this.workers.set(message.hostId, worker);
+    return { ok: true, reply };
   }
 
   heartbeat(message: HeartbeatMessage): LeaseResult<HeartbeatReply> {
@@ -423,8 +446,21 @@ export class PlacementLeaseService {
     const stale = this.fence(message);
     if (stale) return this.refused(stale);
     const worker = this.workers.get(message.hostId);
-    if (!worker) return this.refused(`${message.hostId} is not registered with this controller`);
+    if (!worker) return this.refused(`${message.hostId} is not registered with this controller`, Boolean(this.serverFirst));
+    if (this.serverFirst) {
+      const registered = worker.heartbeatOrder;
+      const order = message.order;
+      if (!registered || !order || registered.epoch !== this.current.epoch || order.registrationId !== registered.registrationId) {
+        return this.refused("A current worker registration is required", true);
+      }
+      if (!Number.isSafeInteger(order.sequence) || order.sequence <= registered.sequence) {
+        return this.refused("Heartbeat sequence must advance within the current worker registration");
+      }
+      if (!Number.isFinite(message.sample.at)) return this.refused("Invalid heartbeat sample time");
+      registered.sequence = order.sequence;
+    }
     worker.lastSeen = this.now();
+    worker.heartbeatEpoch = this.current.epoch;
     worker.admission = message.admission;
     const held = new Set(message.leases);
     const dispatchingOnHost = new Set<string>();
@@ -540,6 +576,50 @@ export class PlacementLeaseService {
     return null;
   }
 
+  private hasFreshHeartbeat(worker: WorkerBook, now: number): boolean {
+    const age = now - worker.lastSeen;
+    return worker.heartbeatEpoch === this.current.epoch && age >= 0 && age <= this.unreachableAfterMs();
+  }
+
+  private serverFirstPlacement(worker: WorkerBook, job: PlacementJob, now: number):
+    { placedReason?: string } | { refusal: string } {
+    const policy = this.serverFirst;
+    if (!policy) return {};
+
+    let view: PlacementModeView;
+    try { view = policy.readMode(); }
+    catch { return { refusal: "The Server First mode record is unavailable" }; }
+    const { record, controller } = view;
+    const { controllerId, epoch } = this.current;
+    if (!view.acknowledged || view.appliedAt === null || record.mode !== "serverFirst"
+      || controller.controllerId !== controllerId || controller.epoch !== epoch
+      || record.controllerId !== controllerId || record.epoch !== epoch
+      || record.serverId !== controllerId || controllerId !== this.hostId || !controllerId.startsWith("server:")
+      || !HOST_ID_PATTERN.test(policy.macWorkerId) || !policy.macWorkerId.startsWith("mac:")) {
+      return { refusal: "Server First is not acknowledged by this controller at the current epoch" };
+    }
+
+    const isServer = worker.hostId === controllerId;
+    const isPairedMac = worker.hostId === policy.macWorkerId && worker.role === "worker";
+    if (!isServer && !isPairedMac) return { refusal: "This host is outside the Server First pairing" };
+    if (!this.hasFreshHeartbeat(worker, now)) return { refusal: "Waiting for a fresh admission heartbeat from this host" };
+
+    const required = derivedCapability(job.command, { cwd: job.cwd });
+    if (required) {
+      return isPairedMac ? { placedReason: required.reason } : { refusal: `${required.reason}; this job runs on the paired Mac` };
+    }
+    if (!worker.capabilities.includes("shell")) return { refusal: "This host cannot run portable shell work" };
+    if (isServer) return { placedReason: "preferred server" };
+    if (!record.allowOverflowToThisMac) return { refusal: "Overflow to the paired Mac is disabled" };
+
+    const preferred = this.workers.get(controllerId);
+    if (!preferred || !this.hasFreshHeartbeat(preferred, now) || !preferred.capabilities.includes("shell")) {
+      return { refusal: "Waiting for a fresh admission heartbeat from the preferred server" };
+    }
+    if (preferred.admission.admit !== false) return { refusal: "Portable work stays on the preferred server while it admits work" };
+    return { placedReason: preferred.admission.reason ? `server hold: ${preferred.admission.reason}` : "preferred server is holding new work" };
+  }
+
   /** The compare-and-set lease: only a `queued` job, only at the current
    *  epoch, only for a reachable worker that can run it and last said it
    *  would admit work.  A second claim for the same job is refused. */
@@ -556,7 +636,8 @@ export class PlacementLeaseService {
     if (!this.store && job.status !== "queued") return refuse(`job ${message.jobId} is ${job.status}, not queued; it is never re-dispatched`);
     const worker = this.workers.get(message.hostId);
     if (!worker) return refuse(`${message.hostId} is not registered with this controller`);
-    if (this.now() - worker.lastSeen > this.unreachableAfterMs()) return refuse(`${message.hostId} has not heartbeated within the window`);
+    const now = this.now();
+    if (now - worker.lastSeen > this.unreachableAfterMs()) return refuse(`${message.hostId} has not heartbeated within the window`);
     if (!worker.admission.admit) return refuse(worker.admission.reason ?? `${message.hostId} is not admitting work`);
     const existing = job.leaseId ? this.leases.get(job.leaseId) : undefined;
     if (this.store && job.status === "dispatching" && existing?.state === "active" && existing.host === message.hostId
@@ -571,6 +652,8 @@ export class PlacementLeaseService {
     if (!hostCanRunCommand(worker.capabilities, job.command, { cwd: job.cwd })) {
       return refuse(`${message.hostId} cannot run this job (${job.requiredReason ?? "capability missing"})`);
     }
+    const placement = this.serverFirstPlacement(worker, job, now);
+    if ("refusal" in placement) return refuse(placement.refusal);
     const lease: Lease = { leaseId: this.newLeaseId(), jobId: job.jobId, host: message.hostId, ...this.current };
     if (this.leases.has(lease.leaseId)) return refuse("lease_conflict");
     this.leases.set(lease.leaseId, { ...lease, state: "active" });
@@ -578,7 +661,7 @@ export class PlacementLeaseService {
     job.host = message.hostId;
     job.leaseId = lease.leaseId;
     job.queuedReason = undefined;
-    job.placedReason = job.requiredReason ?? "claimed by an eligible host";
+    job.placedReason = placement.placedReason ?? job.requiredReason ?? "claimed by an eligible host";
     return { ok: true, reply: { accepted: true, lease, ...this.current } };
   }
 
@@ -695,17 +778,20 @@ export class PlacementLeaseService {
     }
     const worker = this.workers.get(lease.host);
     if (!worker) return refuse(`${lease.host} is not registered with this controller`);
-    if (this.now() - worker.lastSeen > this.unreachableAfterMs()) return refuse(`${lease.host} has not heartbeated within the window`);
+    const now = this.now();
+    if (now - worker.lastSeen > this.unreachableAfterMs()) return refuse(`${lease.host} has not heartbeated within the window`);
     if (!worker.admission.admit) return refuse(worker.admission.reason ?? `${lease.host} is not admitting work`);
     if (!hostCanRunCommand(worker.capabilities, job.command, { cwd: job.cwd })) {
       return refuse(`${lease.host} cannot run this job (${job.requiredReason ?? "capability missing"})`);
     }
+    const placement = this.serverFirstPlacement(worker, job, now);
+    if ("refusal" in placement) return refuse(placement.refusal);
     this.leases.set(lease.leaseId, { ...lease, state: "active" });
     job.status = "dispatching";
     job.host = lease.host;
     job.leaseId = lease.leaseId;
     job.queuedReason = undefined;
-    job.placedReason = job.requiredReason ?? "dispatched to an eligible host";
+    job.placedReason = placement.placedReason ?? job.requiredReason ?? "dispatched to an eligible host";
     return { ok: true, reply: { accepted: true, leaseId: lease.leaseId, ...this.current } };
   }
 
@@ -998,6 +1084,7 @@ export const placementMessageSchemas = {
   heartbeat: z.object({
     ...fenced, hostId, leases: z.array(z.string().min(1)),
     admission: z.object({ admit: z.boolean(), reason: z.string().optional() }).strict(), sample,
+    order: z.object({ registrationId: z.uuid(), sequence: z.number().int().positive().safe() }).strict().optional(),
   }).strict(),
   claim: z.object({ ...fenced, hostId, jobId: z.string().min(1) }).strict(),
   dispatch: z.object({
