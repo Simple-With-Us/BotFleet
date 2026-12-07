@@ -148,7 +148,11 @@ function redactReportOutput(output: PlacementJobOutput): PlacementJobOutput {
   // Once shortened, expose only whole lines from the beginning. Redact
   // before clipping so a boundary cannot leave a fragment of a credential.
   const prefix = bytes.subarray(0, JOB_OUTPUT_MAX_BYTES);
-  return { text: prefix.subarray(0, prefix.lastIndexOf(0x0a) + 1).toString("utf8"), truncated: true };
+  const lastNewline = prefix.lastIndexOf(0x0a);
+  // Keep the whole prefix when it holds no newline at all; trimming to the
+  // last complete line must not discard a capture that is one long line.
+  const text = lastNewline < 0 ? prefix : prefix.subarray(0, lastNewline + 1);
+  return { text: text.toString("utf8"), truncated: true };
 }
 function restoreMap<K, V>(target: Map<K, V>, source: Map<K, V>): void {
   target.clear();
@@ -675,6 +679,9 @@ export class PlacementLeaseService {
     { placedReason?: string } | { refusal: string } {
     const policy = this.serverFirst;
     if (!policy) return {};
+    // Snapshot the pairing identity once: validation and host selection must
+    // judge the same value, never two reads of a caller-supplied getter.
+    const macWorkerId = policy.macWorkerId;
 
     let view: PlacementModeView;
     try { view = policy.readMode(); }
@@ -685,12 +692,12 @@ export class PlacementLeaseService {
       || controller.controllerId !== controllerId || controller.epoch !== epoch
       || record.controllerId !== controllerId || record.epoch !== epoch
       || record.serverId !== controllerId || controllerId !== this.hostId || !controllerId.startsWith("server:")
-      || !HOST_ID_PATTERN.test(policy.macWorkerId) || !policy.macWorkerId.startsWith("mac:")) {
+      || !HOST_ID_PATTERN.test(macWorkerId) || !macWorkerId.startsWith("mac:")) {
       return { refusal: "Server First is not acknowledged by this controller at the current epoch" };
     }
 
     const isServer = worker.hostId === controllerId;
-    const isPairedMac = worker.hostId === policy.macWorkerId && worker.role === "worker";
+    const isPairedMac = worker.hostId === macWorkerId && worker.role === "worker";
     if (!isServer && !isPairedMac) return { refusal: "This host is outside the Server First pairing" };
     if (!this.hasFreshHeartbeat(worker, now)) return { refusal: "Waiting for a fresh admission heartbeat from this host" };
 
@@ -1064,7 +1071,11 @@ export class PlacementLeaseService {
       return refuse(`lease ${message.leaseId} does not hold job ${message.jobId}`);
     }
     const output = message.output;
-    if (output && (!state || !placementOutputSchema.safeParse(output).success)) {
+    // Without durable state there is nowhere to store the capture, but the
+    // report itself must still settle the job: drop the capture, never the
+    // terminal report.  The capture is validated only when state exists to
+    // hold it.
+    if (output && state && !placementOutputSchema.safeParse(output).success) {
       return refuse("The controller could not accept the worker output capture");
     }
     const outputDigest = output && commandDigest(JSON.stringify([output.text, output.truncated]));
@@ -1074,7 +1085,7 @@ export class PlacementLeaseService {
         job.report.exitCode === message.exitCode &&
         job.report.signal === message.signal &&
         job.report.endedAt === message.endedAt && job.report.reason === message.reason &&
-        state?.reportOutput?.digest === outputDigest;
+        (!state || state.reportOutput?.digest === outputDigest);
       return replayed
         ? { ok: true, reply: { accepted: true, ...this.current } }
         : refuse(`job ${message.jobId} already reported as ${job.status}`);
@@ -1257,7 +1268,7 @@ export const placementMessageSchemas = {
     ...fenced, jobId: z.string().min(1), leaseId: z.string().min(1), hostId,
     status: z.enum(["completed", "failed", "killed", "lost"]),
     exitCode: z.number().int().nullable(), signal: z.string().nullable(),
-    endedAt: z.number(), reason: z.string().optional(), output: placementOutputSchema.optional(),
+    endedAt: z.number(), reason: z.string().max(1_000).optional(), output: placementOutputSchema.optional(),
   }).strict(),
 };
 
