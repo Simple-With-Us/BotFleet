@@ -129,6 +129,13 @@ const MODELS: ModelCatalog = {
       defaultEffort: "max",
       supportsMaxOutput: true,
     },
+    {
+      id: "MiniMax-M4",
+      label: "MiniMax M4 (1M)",
+      contextWindow: 1_000_000,
+      effortLevels: [],
+      supportsMaxOutput: true,
+    },
     // Explicit `[]`: src/lib/model-effort.ts gives a row with no list the
     // engine-wide one, which is M3.1's.
     { id: "MiniMax-M2.7-highspeed", label: "MiniMax M2.7 Highspeed", contextWindow: 204_800, effortLevels: [], supportsMaxOutput: true },
@@ -177,6 +184,7 @@ export const MINIMAX_PRICE_PER_MILLION: ChatCompletionsPriceTable = {
   // Retired from MODELS.options above (dominated by M3), but priced still —
   // a bot whose saved selection or a typed custom slug still names this id
   // keeps real cost tracking instead of silently going unpriced.
+  "MiniMax-M4": [{ input: 0.8, output: 3.1, cachedInput: 0.05 }],
   "MiniMax-M2.7": [{ input: 0.3, output: 1.2, cachedInput: 0.06 }],
   "MiniMax-M2.7-highspeed": [{ input: 0.6, output: 2.4, cachedInput: 0.06 }],
 };

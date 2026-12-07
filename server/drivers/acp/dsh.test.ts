@@ -87,6 +87,7 @@ describe("DshAgentDriver config", () => {
       "DeepSeek-V4.1-Flash",
       "DeepSeek-V4-Pro",
       "MiniMax-M3.1-Flash",
+      "MiniMax-M4",
       "MiniMax-M2.7-highspeed",
     ]);
   });

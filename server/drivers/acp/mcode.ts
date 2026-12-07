@@ -51,6 +51,10 @@ export const STATIC_MCODE_MODELS: ModelCatalog = {
       effortLevels: [...MCODE_M31_EFFORT_LEVELS],
       defaultEffort: "max",
     },
+    // One row only: MiniMax-M4 has no separate thinking id, so it is added
+    // once beside the thinking rows rather than under an invented id.
+    // Explicit `[]` for the same reason as the M2.7 row below.
+    { id: "MiniMax-M4", label: "MiniMax M4 (1M)", contextWindow: 1_000_000, effortLevels: [] },
     // Explicit `[]`, not an omitted field: src/lib/model-effort.ts falls back
     // to the engine-wide list for a row that declares none, and this engine's
     // list is M3.1's.  mcode advertises no `thinkingEffort` for M2.7.
