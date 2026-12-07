@@ -73,7 +73,10 @@ async function setup(
     }),
   });
   server = createServer((req, res) => {
-    void boundary(req, res).catch(() => { res.destroy(); });
+    void boundary(req, res).catch((error: unknown) => {
+      console.warn("Worker request boundary failed:", error instanceof Error ? error.message : String(error));
+      res.destroy();
+    });
   });
   const listener = server;
   await new Promise<void>((resolve, reject) => {
