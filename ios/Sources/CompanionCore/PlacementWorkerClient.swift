@@ -114,20 +114,24 @@ public actor PlacementWorkerClient: CustomReflectable {
         public let host: String
 
         private enum CodingKeys: String, CodingKey {
-            case leaseId, jobId, host
+            case controllerId, epoch, leaseId, jobId, host
         }
 
         public init(from decoder: Decoder) throws {
-            controller = try Fence(from: decoder)
             let fields = try decoder.container(keyedBy: CodingKeys.self)
+            controller = Fence(
+                controllerId: try fields.decode(String.self, forKey: .controllerId),
+                epoch: try fields.decode(Int.self, forKey: .epoch)
+            )
             leaseId = try fields.decode(String.self, forKey: .leaseId)
             jobId = try fields.decode(String.self, forKey: .jobId)
             host = try fields.decode(String.self, forKey: .host)
         }
 
         public func encode(to encoder: Encoder) throws {
-            try controller.encode(to: encoder)
             var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(controller.controllerId, forKey: .controllerId)
+            try fields.encode(controller.epoch, forKey: .epoch)
             try fields.encode(leaseId, forKey: .leaseId)
             try fields.encode(jobId, forKey: .jobId)
             try fields.encode(host, forKey: .host)
