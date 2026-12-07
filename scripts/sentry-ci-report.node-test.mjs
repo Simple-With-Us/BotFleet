@@ -105,13 +105,15 @@ test("the 15-minute auto-merge sweep sends no cron check-in (AFC-626)", () => {
   assert.equal(checkinStatus("Auto-merge PRs", "schedule", "main", "failure"), null);
 });
 
-test("sub-hourly monitors need three misses in a row before they turn red (AFC-626)", () => {
+test("sub-hourly monitors need misses in a row before they turn red (AFC-626)", () => {
   const catchUp = monitorConfig("Vercel production catch-up", "41 * * * *");
   assert.equal(catchUp.failure_issue_threshold, 3);
   assert.equal(catchUp.recovery_threshold, 1);
   assert.equal(catchUp.checkin_margin, 75);
   const ship = monitorConfig("iOS TestFlight ship (GitHub-hosted macOS)", "18,48 * * * *");
-  assert.equal(ship.failure_issue_threshold, 3);
+  // 24, not 3: GitHub delivers only ~3-4 of the ship cron's 48 daily slots,
+  // so routine gaps reach 12 consecutive missed check-ins (FLEET-INFRA-CX).
+  assert.equal(ship.failure_issue_threshold, 24);
   assert.equal(ship.checkin_margin, 105);
   const weekly = monitorConfig("CI", "17 9 * * 1");
   assert.equal(weekly.failure_issue_threshold, undefined);
