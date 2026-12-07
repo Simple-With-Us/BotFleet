@@ -204,7 +204,15 @@ actor PlacementWorkerCoordinator {
             try journal.replace(with: .held(lease))
             throw CancellationError()
         }
-        active = Active(lease: lease, execution: try start(lease, payload), reportOutput: payload.reportOutput)
+        do {
+            active = Active(lease: lease, execution: try start(lease, payload), reportOutput: payload.reportOutput)
+        } catch {
+            // A failed launch must not leave the journal in .starting with no
+            // active execution: the next drive() would read that as uncertain
+            // ownership and wedge the worker on this lease forever.
+            try journal.replace(with: .held(lease))
+            throw error
+        }
     }
 
     private func heartbeat(_ observation: Observation, fence: Worker.Fence) async throws -> [String] {
