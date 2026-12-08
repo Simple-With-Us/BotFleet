@@ -178,7 +178,8 @@ import {
   snapshotAvatarGenerationState,
 } from "./avatar-image.ts";
 import { parseBotProfilePatch, resolveMaxToolRounds } from "./bot-profile.ts";
-import { listMcpServersForBot, mcpServersForTurn, resolveMcpServers } from "./mcp-server-registry.ts";
+import { listMcpServersForBot, mcpServerCountProblem, mcpServersForTurn, resolveMcpServers } from "./mcp-server-registry.ts";
+import { MAX_MCP_SERVERS } from "./mcp-registry.ts";
 import type { JsonValue } from "./schema.ts";
 import { checkBotOrganizeBody, parseAutoUpdateBody } from "./companion-writes.ts";
 import { doomedDispatches, enableDoomedDispatchPersist, DOOMED_FAILURE_THRESHOLD } from "./doomed-dispatch.ts";
@@ -3440,7 +3441,7 @@ const wireGroupTask = (task: GroupTaskRecord) => {
  * unless the request carries a new one. */
 const botMcpServersBodySchema = z
   .object({
-    shared: z.array(z.string().min(1).max(64)).max(20).optional(),
+    shared: z.array(z.string().min(1).max(64)).max(MAX_MCP_SERVERS).optional(),
     servers: z
       .record(
         z.string().min(1).max(64),
@@ -3472,8 +3473,8 @@ const botMcpServersBodySchema = z
             error: "an MCP server needs a command or a url, not both and not neither",
           }),
       )
-      .refine((value) => Object.keys(value).length <= 20, {
-        error: "a bot may hold at most 20 MCP servers",
+      .refine((value) => Object.keys(value).length <= MAX_MCP_SERVERS, {
+        error: `a bot may hold at most ${MAX_MCP_SERVERS} MCP servers`,
       })
       .optional(),
   })
@@ -16242,6 +16243,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // existingBot lets a one-device `voices` change keep the other device's.
       const parsed = parseBotProfilePatch(body, true, existingBot);
       if (!parsed.ok) return json(res, 400, { error: parsed.error });
+      const mcpProblem = mcpServerCountProblem(cfg, existingBot, parsed.patch);
+      if (mcpProblem) return json(res, 400, { error: mcpProblem });
       if (
         localAutoConsentConfigBusy &&
         (parsed.patch.name !== undefined ||
@@ -16336,6 +16339,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (parsedBody.data.servers !== undefined) requested.ownMcpServers = parsedBody.data.servers;
       const parsed = parseBotProfilePatch(requested, true, bot);
       if (!parsed.ok) return json(res, 400, { error: parsed.error });
+      const mcpProblem = mcpServerCountProblem(cfg, bot, parsed.patch);
+      if (mcpProblem) return json(res, 400, { error: mcpProblem });
       if (parsed.patch.mcpServers === undefined && parsed.patch.ownMcpServers === undefined) {
         return json(res, 400, { error: "nothing to save" });
       }
@@ -16482,6 +16487,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // through the same validation and clear-value normalization.
       const profile = parseBotProfilePatch(body, false, existingBot);
       if (!profile.ok) return json(res, 400, { error: profile.error });
+      const mcpProblem = mcpServerCountProblem(cfg, existingBot ?? {}, profile.patch);
+      if (mcpProblem) return json(res, 400, { error: mcpProblem });
       if (profile.patch.avatarUrl && !storedAvatarExists(profile.patch.avatarUrl)) {
         return json(res, 400, { error: "avatarUrl must reference an existing stored image" });
       }

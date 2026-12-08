@@ -48,7 +48,27 @@ export function isRemoteMcpServer(server: McpServerSpec): server is RemoteMcpSpe
   return "url" in server;
 }
 
-export const MAX_MCP_SERVERS = 20;
+/** How many MCP servers one bot may hold.  Upstream OpenMausBot dropped the
+ * per-bot cap in v0.1.195 (upstream #8574):  a bot can use as many MCP servers as
+ * the install holds, and the install-wide limit of 100 is what remains.  The
+ * bot profile schema, the workspace registry and the bot patch schema all read
+ * this one constant, so none of them can drift from the others.
+ */
+export const MAX_MCP_SERVERS = 100;
+
+/** How many servers a bot ends up with: the shared ones it may mount plus
+ * its own.  A bot server of the same name replaces the shared one, so that
+ * one is not counted twice.
+ */
+export function effectiveMcpServerCount(
+  sharedNames: Iterable<string>,
+  ownNames: Iterable<string>,
+): number {
+  const names = new Set<string>();
+  for (const name of sharedNames) names.add(name);
+  for (const name of ownNames) names.add(name);
+  return names.size;
+}
 const MAX_ARGS = 64;
 export const MAX_ENV = 64;
 export const MAX_HEADERS = 32;

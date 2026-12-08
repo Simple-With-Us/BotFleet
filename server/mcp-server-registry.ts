@@ -43,14 +43,48 @@ import {
   environmentNameError,
   headerError,
   isHarnessOwnedMcpEnvName,
+  effectiveMcpServerCount,
   isRemoteMcpServer,
   MAX_ENV,
   MAX_HEADERS,
+  MAX_MCP_SERVERS,
   mcpServerNameError,
   type McpOAuthClientConfig,
   type StoredMcpServer,
   urlError,
 } from "./mcp-registry.ts";
+
+/**
+ * Why a bot's MCP servers cannot be saved as they stand, or null.
+ *
+ * The cap is on what a bot ends up with, not on each field: the shared
+ * servers it may mount plus its own.  A bot server of the same name
+ * replaces the shared one, so the shared one is not counted twice.
+ *
+ * The patch is the parsed one, so a field it carries is the field that
+ * counts: a narrowing list of null clears the narrowing, and the bot then
+ * mounts every shared server the install has.
+ */
+export function mcpServerCountProblem(
+  cfg: AppConfig,
+  bot: Pick<BotRecord, "mcpServers" | "ownMcpServers">,
+  patch?: { mcpServers?: string[]; ownMcpServers?: Record<string, StoredMcpServer> },
+): string | null {
+  const carriesShared = patch !== undefined && Object.prototype.hasOwnProperty.call(patch, "mcpServers");
+  const sharedNames = carriesShared ? patch.mcpServers ?? undefined : bot.mcpServers;
+  const carriesOwn = patch !== undefined && Object.prototype.hasOwnProperty.call(patch, "ownMcpServers");
+  const ownServers = carriesOwn ? patch.ownMcpServers ?? {} : bot.ownMcpServers ?? {};
+  const shared = Object.keys(sharedMcpServers(cfg, sharedNames));
+  // The bot's own servers go through the same parser and the same enabled
+  // rule the mount path uses, so a server that is turned off does not count
+  // against the cap: it mounts nothing, and the bot must not be refused for
+  // a server that is not there.
+  const own = Object.keys(botMcpServers({ ownMcpServers: ownServers }));
+  if (effectiveMcpServerCount(shared, own) > MAX_MCP_SERVERS) {
+    return `a bot may use at most ${MAX_MCP_SERVERS} MCP servers: the shared ones plus its own`;
+  }
+  return null;
+}
 
 /** The servers this bot may mount, by name. */
 export interface McpServersByName {
@@ -58,8 +92,10 @@ export interface McpServersByName {
 }
 
 /** How many servers one bot may hold.  The same bound the workspace's own
- * registry keeps, so a bot's list cannot grow without limit either. */
-export const MAX_BOT_MCP_SERVERS = 20;
+ * registry keeps, so a bot's list cannot grow without limit either.  The
+ * limit itself lives in `mcp-registry`, so this bound and the one the profile
+ * schema enforces cannot drift apart. */
+export const MAX_BOT_MCP_SERVERS = MAX_MCP_SERVERS;
 
 /** The scope a server is mounted in. */
 export type McpServerScope = "shared" | "bot";

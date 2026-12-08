@@ -147,6 +147,30 @@ describe("addDisabledMcpServer", () => {
     expect(addDisabledMcpServer(current, { name: "s0", command: "new" })).toMatchObject({ ok: false, status: 409 });
     expect(current).toEqual(before);
   });
+
+  it("holds the raised per-bot cap, so a bot may carry a hundred servers", () => {
+    expect(MAX_MCP_SERVERS).toBe(100);
+  });
+
+  it("accepts a server right up to the cap and refuses the one past it", () => {
+    const current: Record<string, unknown> = {};
+    for (let i = 0; i < MAX_MCP_SERVERS - 1; i++) current[`s${i}`] = { command: "x", args: [], env: {}, enabled: false };
+
+    // The registry hands back the new map instead of editing the one it was
+    // given, so the cap is read off the result.
+    const accepted = addDisabledMcpServer(current, { name: "last", command: "npx" });
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+    expect(Object.keys(accepted.next)).toHaveLength(MAX_MCP_SERVERS);
+
+    const full = accepted.next;
+    const refused = addDisabledMcpServer(full, { name: "extra", command: "npx" });
+    expect(refused).toEqual({
+      ok: false,
+      status: 400,
+      error: `You can add at most ${MAX_MCP_SERVERS} MCP servers.`,
+    });
+  });
 });
 
 describe("parseMcpServersImport", () => {

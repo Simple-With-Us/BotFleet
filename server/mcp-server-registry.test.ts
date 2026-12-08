@@ -1,10 +1,12 @@
 /* oxlint-disable anti-slop/require-safety-comment-for-type-assertion -- The fixtures build a stored entry and a config map from the shapes the registry reads, and a test fixture is not the dispatch's own object. */
 import { describe, expect, it } from "vitest";
 
+import { effectiveMcpServerCount, MAX_MCP_SERVERS } from "./mcp-registry.ts";
 import {
   MAX_BOT_MCP_SERVERS,
   botMcpServers,
   listMcpServersForBot,
+  mcpServerCountProblem,
   mcpServersForTurn,
   parseMcpServerEntry,
   resolveMcpServers,
@@ -301,6 +303,68 @@ describe("a disabled server", () => {
 
 describe("the bound on a bot's own servers", () => {
   it("is the same bound the workspace's registry keeps", () => {
-    expect(MAX_BOT_MCP_SERVERS).toBe(20);
+    expect(MAX_BOT_MCP_SERVERS).toBe(MAX_MCP_SERVERS);
+    expect(MAX_BOT_MCP_SERVERS).toBe(100);
+  });
+});
+
+describe("the count a bot ends up with", () => {
+  it("counts a shared server and a bot server of the same name once", () => {
+    expect(effectiveMcpServerCount(["shared"], ["shared", "mine"])).toBe(2);
+  });
+
+  it("refuses a bot whose shared and own servers together pass the cap", () => {
+    const shared: Record<string, JsonValue> = {};
+    for (let index = 0; index < 60; index += 1) shared[`s${index}`] = LOCAL;
+    const own: Record<string, StoredMcpServer> = {};
+    for (let index = 0; index < 60; index += 1) {
+      own[`o${index}`] = { command: "npx", args: [], env: {}, enabled: true };
+    }
+    const problem = mcpServerCountProblem(config(shared), bot({ ownMcpServers: own }), { ownMcpServers: own });
+    expect(problem).toContain(`a bot may use at most ${MAX_MCP_SERVERS} MCP servers`);
+  });
+
+  it("accepts a bot whose shared and own servers together stay within the cap", () => {
+    const shared: Record<string, JsonValue> = {};
+    for (let index = 0; index < 40; index += 1) shared[`s${index}`] = LOCAL;
+    const own: Record<string, StoredMcpServer> = {};
+    for (let index = 0; index < 60; index += 1) {
+      own[`o${index}`] = { command: "npx", args: [], env: {}, enabled: true };
+    }
+    expect(mcpServerCountProblem(config(shared), bot({ ownMcpServers: own }), { ownMcpServers: own })).toBeNull();
+  });
+
+  it("counts a bot server that replaces a shared one of the same name once", () => {
+    const shared = { mine: LOCAL };
+    const own = ownServer({ command: "npx", args: [], env: {}, enabled: true });
+    expect(mcpServerCountProblem(config(shared), bot({ ownMcpServers: own }), { ownMcpServers: own })).toBeNull();
+  });
+
+  it("does not count a bot's turned-off own servers against the cap", () => {
+    const shared: Record<string, JsonValue> = {};
+    for (let index = 0; index < 60; index += 1) shared[`s${index}`] = LOCAL;
+    const own: Record<string, StoredMcpServer> = {};
+    for (let index = 0; index < 60; index += 1) {
+      own[`o${index}`] = { command: "npx", args: [], env: {}, enabled: false };
+    }
+    // Every own server is turned off, so the bot mounts the sixty shared
+    // ones and nothing else: the cap is on what it mounts.
+    expect(mcpServerCountProblem(config(shared), bot({ ownMcpServers: own }), { ownMcpServers: own })).toBeNull();
+  });
+
+  it("counts the shared servers a bot narrows to, not every shared server", () => {
+    const shared: Record<string, JsonValue> = {};
+    for (let index = 0; index < 60; index += 1) shared[`s${index}`] = LOCAL;
+    const own: Record<string, StoredMcpServer> = {};
+    for (let index = 0; index < 60; index += 1) {
+      own[`o${index}`] = { command: "npx", args: [], env: {}, enabled: true };
+    }
+    // The bot narrows the shared set to two servers, so it mounts two shared
+    // servers and sixty of its own: within the cap.
+    const narrowed = mcpServerCountProblem(config(shared), bot({ ownMcpServers: own }), {
+      mcpServers: ["s0", "s1"],
+      ownMcpServers: own,
+    });
+    expect(narrowed).toBeNull();
   });
 });
