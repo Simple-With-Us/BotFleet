@@ -14,7 +14,7 @@ public enum NativeDesktopChatFrames {
     /// The frames one turn event becomes on `threadId`.  Events the window
     /// has no fold for yet (session start, tool calls and results,
     /// permission requests, config updates) become no frames rather than a
-    /// guess at their shape.
+    /// guess at their shape. Mac preset questions use their local send channel.
     public static func frames(for event: TurnEvent, threadId: String) -> [Frame] {
         switch event {
         case .textDelta(let text):
@@ -51,12 +51,15 @@ public enum NativeDesktopChatFrames {
             notice.text = explanation
             // A patch inserts a window-only notice without making it the bot's active branch leaf.
             return [.messagePatch(threadId: threadId, message: notice), end]
-        case .sessionStarted, .toolCall, .toolResult, .permissionRequest, .configUpdated:
+        case .sessionStarted, .toolCall, .toolResult, .permissionRequest, .configUpdated, .questionPresented, .questionResolved:
             return []
         }
     }
 
     /// A turn's whole event stream as window frames, in order.
+    ///
+    /// With `includeInitialTranscript`, the store supplies the saved prompt
+    /// once on the first nonterminal event, before any live reply frame.
     ///
     /// The stream is read to its end, not just to its first terminal event:
     /// `TurnDispatcherActor` writes the assistant reply to the native store
@@ -90,10 +93,12 @@ public enum NativeDesktopChatFrames {
     public static func frames(
         from events: AsyncStream<TurnEvent>,
         threadId: String,
+        includeInitialTranscript: Bool = false,
         settled: (@Sendable () async -> [Frame])? = nil
     ) -> AsyncStream<Frame> {
         AsyncStream(bufferingPolicy: .unbounded) { continuation in
             let relay = Task {
+                var needsInitialTranscript = includeInitialTranscript
                 var ending: [Frame]?
                 for await event in events {
                     switch event {
@@ -103,6 +108,10 @@ public enum NativeDesktopChatFrames {
                         ending = frames(for: event, threadId: threadId)
                     default:
                         guard ending == nil else { continue }
+                        if needsInitialTranscript, let settled {
+                            needsInitialTranscript = false
+                            for frame in await settled() { continuation.yield(frame) }
+                        }
                         for frame in NativeDesktopChatFrames.frames(for: event, threadId: threadId) {
                             continuation.yield(frame)
                         }

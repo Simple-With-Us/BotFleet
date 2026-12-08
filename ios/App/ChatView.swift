@@ -40,6 +40,7 @@ struct ChatView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var pickingFile = false
     @State private var sending = false
+    @State private var recordingCapabilityTask: Task<Void, Never>?
     @State private var shareFile: ShareFile?
     @State private var transcriptShareTask: Task<Void, Never>?
     @State private var composerFocusAfterPlusDismiss = false
@@ -392,6 +393,7 @@ struct ChatView: View {
             NotificationCoordinator.shared.viewingThreadId = displayedThreadId
         }
         .onChange(of: threadId) { _, newId in
+            recordingCapabilityTask?.cancel()
             dictation.stop()
             NotificationCoordinator.shared.viewingThreadId = newId
             // `.id(threadId)` rebuilds the scroll view, but this state lives
@@ -403,6 +405,7 @@ struct ChatView: View {
         // transcript, so the follow state starts over rather than carrying
         // the other thread's position across.
         .onChange(of: viewedThreadId) { _, newId in
+            recordingCapabilityTask?.cancel()
             NotificationCoordinator.shared.viewingThreadId = newId ?? threadId
             follow = BottomFollow()
             scrollTracker.reset()
@@ -414,6 +417,7 @@ struct ChatView: View {
             transcriptShareTask?.cancel()
         }
         .onDisappear {
+            recordingCapabilityTask?.cancel()
             transcriptShareTask?.cancel()
             isChatVisible = false
             dictation.stop()
@@ -423,6 +427,7 @@ struct ChatView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                recordingCapabilityTask?.cancel()
                 dictation.stop()
                 // ChatView stays mounted while backgrounded, so onDisappear
                 // never clears this — without clearing, same-thread APNs/SSE
@@ -434,11 +439,21 @@ struct ChatView: View {
                 NotificationCoordinator.shared.viewingThreadId = displayedThreadId
             }
         }
+        .onChange(of: session.chatRouteGeneration) { _, _ in
+            recordingCapabilityTask?.cancel()
+            if dictation.isStarting || dictation.isListening { dictation.stop() }
+        }
         .onChange(of: showingComputer) { _, shown in
-            if shown { dictation.stop() }
+            if shown {
+                recordingCapabilityTask?.cancel()
+                dictation.stop()
+            }
         }
         .onChange(of: showingTasks) { _, shown in
-            if shown { dictation.stop() }
+            if shown {
+                recordingCapabilityTask?.cancel()
+                dictation.stop()
+            }
         }
         .onChange(of: showingProfile) { _, shown in
             if shown { dictation.stop() }
@@ -1127,21 +1142,24 @@ struct ChatView: View {
     private var plusActions: [PlusAction] {
         var out: [PlusAction] = []
 
-        out.append(PlusAction(
-            id: "photo", systemImage: "photo", title: "Photo",
-            subtitle: "Attach a photo from your library"
-        ) { pickingPhoto = true })
-        out.append(PlusAction(
-            id: "file", systemImage: "doc", title: "File",
-            subtitle: "Attach any file from Files"
-        ) { pickingFile = true })
+        if session.nativeChatTextOnly != true {
+            out.append(PlusAction(
+                id: "photo", systemImage: "photo", title: "Photo",
+                subtitle: "Attach a photo from your library"
+            ) { pickingPhoto = true })
+            out.append(PlusAction(
+                id: "file", systemImage: "doc", title: "File",
+                subtitle: "Attach any file from Files"
+            ) { pickingFile = true })
+        }
         out.append(PlusAction(
             id: "dictate",
             systemImage: dictation.isListening ? "mic.fill" : "mic",
             title: dictation.isListening ? "Stop dictation" : "Dictate",
-            subtitle: dictation.isListening ? "Stop listening and keep the text" : "Talk instead of typing"
+            subtitle: dictation.isListening ? "Stop listening and keep the text" : "Talk instead of typing",
+            disabled: dictation.isStarting || recordingCapabilityTask != nil
         ) {
-            dictation.toggle(capturing: draft)
+            toggleComposerRecording()
         })
         out.append(PlusAction(
             id: "commands", systemImage: "command", title: "Slash commands",
@@ -1153,7 +1171,7 @@ struct ChatView: View {
             draft = ComposerSendRecovery.slashCommandDraft(from: draft)
             composerFocusAfterPlusDismiss = true
         })
-        if clipboardHasAttachment {
+        if session.nativeChatTextOnly != true && clipboardHasAttachment {
             out.append(PlusAction(
                 id: "paste", systemImage: "doc.on.clipboard", title: "Paste from clipboard",
                 subtitle: "Add the copied image or file"
@@ -1308,7 +1326,9 @@ struct ChatView: View {
 
     private var canSend: Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (!text.isEmpty || !pendingAttachments.isEmpty) && !sending && !(dictation.recordedWAV != nil && current.busy)
+        let nativeTurnIsBusy = session.nativeChatTextOnly == true && current.busy && displayedThreadId == current.threadId
+        return (!text.isEmpty || !pendingAttachments.isEmpty) && !sending
+            && !nativeTurnIsBusy && !(dictation.recordedWAV != nil && current.busy)
     }
 
     private var hasPendingApproval: Bool {
@@ -1342,6 +1362,7 @@ struct ChatView: View {
     private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Bool, Never>? {
         // This also cancels an in-flight permission prompt before it can
         // open the microphone after the message has already been sent.
+        recordingCapabilityTask?.cancel()
         dictation.stop()
         let text = (explicitText ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         let outgoing = pendingAttachments
@@ -1359,10 +1380,36 @@ struct ChatView: View {
             // recorded in, and refusing this send must not destroy it.
             return nil
         }
-        let destination = current
-        let viewedThread = viewedThreadId
-        let threadId = viewedThread ?? destination.threadId
-        guard let target = session.transcriptTarget(for: destination, threadID: threadId) else { return nil }
+        let routeGeneration = session.chatRouteGeneration
+        let targetThread = viewedThreadId
+        let targetChat = current
+        let targetThreadID = displayedThreadId
+        let intoOtherConversation: Bool
+        if case .bot = targetChat, let targetThread {
+            intoOtherConversation = targetThread != targetChat.threadId
+        } else {
+            intoOtherConversation = false
+        }
+        let usesLegacyContent = recording != nil || !outgoing.isEmpty || busyDelivery != nil
+        if (usesLegacyContent && session.nativeChatTextOnly != false)
+            || (intoOtherConversation && session.nativeChatTextOnly == nil) {
+            let capturedDraft = draft
+            sending = true
+            return Task {
+                let allowed = await session.allowsComposerSend(
+                    on: routeGeneration, hasAttachments: !outgoing.isEmpty, hasRecording: recording != nil,
+                    busyDelivery: busyDelivery, intoOtherConversation: intoOtherConversation
+                )
+                sending = false
+                guard allowed, session.chatRouteGeneration == routeGeneration,
+                      displayedThreadId == targetThreadID, current.id == targetChat.id,
+                      draft == capturedDraft, pendingAttachments == outgoing,
+                      dictation.recordedWAV == recording?.data,
+                      dictation.recordedTranscript == recording?.transcript else { return false }
+                return await submit(explicitText, busyDelivery: busyDelivery)?.value ?? false
+            }
+        }
+        let recoveryGeneration = session.chatDraftRecoveryGeneration
         draft = ""
         clearPendingAttachments()
         dictation.discardRecording()
@@ -1374,27 +1421,46 @@ struct ChatView: View {
         bottomScrollRequest &+= 1
         SoundEffects.playSent()
         Haptics.impact(.medium)
+        let threadId = targetThread ?? targetChat.threadId
+        let priorUserMessageIDs = Set(
+            session.state.transcript(forThread: threadId)
+                .filter { $0.role == .user }
+                .map(\.id)
+        )
         let sentText = text
         sending = true
         var delivery = busyDelivery
         // Until the config loads the client cannot know the workspace default, so it
         // sends no override and the server's own setting decides.
-        if delivery == nil, current.busy, case .bot = current, session.config != nil, busySendDefaultMode() == "queue" {
+        if delivery == nil, session.nativeChatTextOnly == false, current.busy,
+           case .bot = current, session.config != nil, busySendDefaultMode() == "queue" {
             delivery = "queue"
         }
         let task = Task {
             let outcome = await session.send(
                 sentText,
-                to: destination,
-                intoConversation: viewedThread,
+                to: targetChat,
+                intoConversation: targetThread,
                 attachments: outgoing,
                 recording: recording,
                 busyDelivery: delivery,
-                from: target
+                on: routeGeneration
             )
             sending = false
-            if !outcome.ok, session.isCurrentSendDestination(target, for: current, threadID: displayedThreadId) {
-                restoreRejectedDraft(outcome.clientNonce)
+            guard !outcome.ok, session.chatDraftRecoveryGeneration == recoveryGeneration,
+                  displayedThreadId == threadId, current.id == targetChat.id else { return outcome.ok }
+            let transcript = session.state.transcript(forThread: threadId)
+            guard outcome.clientNonce.isEmpty || ComposerSendRecovery.shouldRestoreClearedDraft(
+                sendSucceeded: outcome.ok,
+                clientNonce: outcome.clientNonce,
+                sentText: sentText,
+                priorUserMessageIDs: priorUserMessageIDs,
+                transcript: transcript
+            ) else { return outcome.ok }
+            if draft.isEmpty { draft = sentText }
+            if pendingAttachments.isEmpty { replacePendingAttachments(outgoing) }
+            if let recording, dictation.recordedWAV == nil {
+                dictation.restoreRecording(recording.data, transcript: recording.transcript)
             }
             return outcome.ok
         }
@@ -1427,12 +1493,14 @@ struct ChatView: View {
         // it elapsed first, the interrupt landed on the running turn, and the
         // message was interrupted into nothing.  Waiting for the send means
         // the queued message exists before anything cancels it.
-        guard let target = session.transcriptTarget(for: current, threadID: threadId),
-              let sent = submit() else { return }
+        let generation = session.chatRouteGeneration
+        let threadId = displayedThreadId
+        let target = current
+        guard let sent = submit() else { return }
         Task {
-            guard await sent.value else { return }
-            guard session.isCurrentTranscript(target), current.threadId == target.threadID, current.busy else { return }
-            switch current {
+            guard await sent.value, session.chatRouteGeneration == generation,
+                  displayedThreadId == threadId, current.id == target.id, current.busy else { return }
+            switch target {
             case let .bot(bot): await session.interrupt(bot: bot)
             case let .room(room): await session.interrupt(room: room)
             }
@@ -1762,8 +1830,28 @@ struct ChatView: View {
         .padding(.top, 6)
         .padding(.bottom, 8)
         .onDrop(of: [.image, .fileURL, .pdf, .data], isTargeted: nil) { providers in
+            guard session.nativeChatTextOnly != true else { return false }
             Task { await addDropItems(providers) }
             return true
+        }
+    }
+
+    private func toggleComposerRecording() {
+        if dictation.isListening {
+            dictation.stop()
+        } else if recordingCapabilityTask == nil {
+            let generation = session.chatRouteGeneration
+            let threadId = displayedThreadId
+            let capturedDraft = draft
+            recordingCapabilityTask = Task {
+                defer { recordingCapabilityTask = nil }
+                guard await session.allowsRecordingStart(on: generation),
+                      !Task.isCancelled, session.chatRouteGeneration == generation,
+                      displayedThreadId == threadId, draft == capturedDraft,
+                      scenePhase == .active, !sending else { return }
+                composerFocused = false
+                dictation.toggle(capturing: capturedDraft)
+            }
         }
     }
 
@@ -1773,12 +1861,7 @@ struct ChatView: View {
     /// looking for, on the one input where typing is the slower option.
     private var composerMicButton: some View {
         Button {
-            if dictation.isListening {
-                dictation.stop()
-            } else {
-                composerFocused = false
-                dictation.toggle(capturing: draft)
-            }
+            toggleComposerRecording()
             Haptics.selection()
         } label: {
             Image(systemName: dictation.isListening ? "mic.fill" : "mic")
@@ -1793,7 +1876,7 @@ struct ChatView: View {
                 .symbolEffect(.pulse, isActive: dictation.isListening)
         }
         .buttonStyle(.plain)
-        .disabled(dictation.isStarting)
+        .disabled(dictation.isStarting || recordingCapabilityTask != nil)
         // The glyph is 34pt; the target a thumb lands on is not.  This is the
         // control a person reaches for one-handed while holding the phone.
         .frame(minWidth: 44, minHeight: 44)
@@ -1848,7 +1931,7 @@ struct ChatView: View {
         } else {
             name = "the conversation on screen"
         }
-        return current.busy == true
+        return session.nativeChatTextOnly == false && !session.supportsDirectConversationSend && current.busy
             ? "Queues your message in \u{201C}\(name)\u{201D} while \(current.name) works"
             : "Sends your message in \u{201C}\(name)\u{201D}"
     }
@@ -1878,7 +1961,7 @@ struct ChatView: View {
         .contentShape(Rectangle())
         .animation(.easeOut(duration: 0.15), value: canSend)
         .contextMenu {
-            if canSend {
+            if canSend, session.nativeChatTextOnly == false {
                 Button {
                     steerSend()
                 } label: {

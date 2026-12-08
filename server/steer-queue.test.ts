@@ -21,10 +21,13 @@ import {
   cancelSteeredMessage,
   drainEveryReadyBatch,
   drainSteeredMessages,
+  dropQueuedForOffBot,
   dropSteeredMessagesForBot,
   queueSteeredMessage,
   queuedMessageIdsForBot,
   restoreSteeredEntries,
+  setSteerQueueObserver,
+  snapshotSteerQueue,
   steerBacklogInstruction,
   takeSteeredEntries,
   STEER_BACKLOG_THRESHOLD,
@@ -276,8 +279,8 @@ describe("steer-queue module", () => {
     const store = fakeStore([bot]);
     const first = queueSteeredMessage(bot, "keep me");
     const second = queueSteeredMessage(bot, "drop me");
-    expect(cancelSteeredMessage("thread-cancel", second.id)).toBe(true);
-    expect(cancelSteeredMessage("thread-cancel", "missing")).toBe(false);
+    expect(cancelSteeredMessage(bot.id, "thread-cancel", second.id)).toBe("removed");
+    expect(cancelSteeredMessage(bot.id, "thread-cancel", "missing")).toBe("missing");
     expect(_queuedCount("thread-cancel")).toBe(1);
 
     bot.busy = false;
@@ -380,6 +383,7 @@ describe("steer-queue module", () => {
 
   it("starts one batch per bot per pass, even across two of its threads", () => {
     const bot = fakeBot("bot-two-threads", "thread-one", true);
+    bot.tasks = ["thread-one", "thread-two"].map((threadId) => ({ threadId, title: threadId, createdAt: 0, resumeCursors: {} }));
     const store = fakeStore([bot]);
     queueSteeredMessage(bot, "on the first thread");
     bot.threadId = "thread-two";
@@ -421,6 +425,54 @@ describe("steer-queue module", () => {
     drainSteeredMessages(fakeStore([]), run);
     expect(run).not.toHaveBeenCalled();
     expect(_queuedCount("thread-d")).toBe(0);
+  });
+
+  it("drops former-owner sends without appending an Off notice or touching the new owner's queue", () => {
+    const old = fakeBot("bot-transferred-from", "thread-transferred", true);
+    const next = fakeBot("bot-transferred-to", "thread-transferred", true);
+    const store = fakeStore([old, next]);
+    queueSteeredMessage(old, "orphan behind the old owner");
+    old.threadId = "old-owner-new-thread";
+    const run = vi.fn();
+    drainSteeredMessages(store, run);
+    expect(_queuedCount(next.threadId)).toBe(0);
+    expect(run).not.toHaveBeenCalled();
+    expect(store.messages).toEqual([]);
+
+    const orphan = queueSteeredMessage(old, "stale queue for a moved thread", { threadId: next.threadId });
+    expect(cancelSteeredMessage(next.id, next.threadId, orphan.id)).toBe("missing");
+    dropQueuedForOffBot(store, old.id);
+    expect(store.messages).toEqual([]);
+
+    queueSteeredMessage(old, "left over before new admission", { threadId: next.threadId });
+    const accepted = queueSteeredMessage(next, "the new owner's send");
+    next.busy = false;
+    drainSteeredMessages(store, run);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.slice(0, 3)).toEqual([next.id, next.threadId, "the new owner's send"]);
+    expect(store.messages).toMatchObject([{ queueId: accepted.id, text: "the new owner's send" }]);
+  });
+
+  it("restores all parked threads before notifying the journal", () => {
+    const bots = [fakeBot("restore-one", "restored-one", true), fakeBot("restore-two", "restored-two", true)];
+    for (const bot of bots) queueSteeredMessage(bot, bot.threadId);
+    const entries = takeSteeredEntries((botId) => bots.some((bot) => bot.id === botId));
+    const record = vi.fn(snapshotSteerQueue);
+    setSteerQueueObserver(record);
+    try {
+      restoreSteeredEntries(entries, false);
+      expect(record).not.toHaveBeenCalled();
+      expect(snapshotSteerQueue()).toEqual(expect.arrayContaining(entries));
+      takeSteeredEntries((botId) => bots.some((bot) => bot.id === botId));
+
+      record.mockClear();
+      restoreSteeredEntries(entries);
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(record.mock.results[0]?.value).toEqual(expect.arrayContaining(entries));
+    } finally {
+      setSteerQueueObserver(null);
+      takeSteeredEntries((botId) => bots.some((bot) => bot.id === botId));
+    }
   });
 
   it("drops every thread one bot owns for a typed /stop, and no one else's", () => {

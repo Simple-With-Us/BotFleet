@@ -130,6 +130,13 @@ describe("MinimaxDriver", () => {
           defaultEffort: "max",
           supportsMaxOutput: true,
         },
+        {
+          id: "MiniMax-M4",
+          label: "MiniMax M4 (1M)",
+          contextWindow: 1_000_000,
+          effortLevels: [],
+          supportsMaxOutput: true,
+        },
         { id: "MiniMax-M2.7-highspeed", label: "MiniMax M2.7 Highspeed", contextWindow: 204_800, effortLevels: [], supportsMaxOutput: true },
       ],
     });
@@ -684,6 +691,13 @@ describe("MinimaxDriver", () => {
           contextWindow: 1_000_000,
           effortLevels: M31_LEVELS,
           defaultEffort: "max",
+          supportsMaxOutput: true,
+        },
+        {
+          id: "MiniMax-M4",
+          label: "MiniMax M4 (1M)",
+          contextWindow: 1_000_000,
+          effortLevels: [],
           supportsMaxOutput: true,
         },
         { id: "MiniMax-M2.7-highspeed", label: "MiniMax M2.7 Highspeed", contextWindow: 204_800, effortLevels: [], supportsMaxOutput: true },

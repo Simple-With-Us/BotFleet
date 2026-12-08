@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -107,16 +108,21 @@ describe("channel tasks", () => {
     const first = channel.threadId;
     store.appendMessage(first, { role: "user", kind: "text", text: "room inbox" });
     const second = store.createGroupTask(channel.id, "Research")!;
-    store.appendMessage(second.threadId, { role: "user", kind: "text", text: "research note" });
+    const source = store.appendMessage(second.threadId, {
+      role: "user", kind: "text", text: "research note", clientNonce: randomUUID(),
+    });
     store.switchGroupTask(channel.id, first);
 
     const stats = store.mergeAllExtraThreads();
     expect(stats).toEqual({ bots: 0, groups: 1, threads: 1 });
     expect(store.groupTasks(channel.id)).toHaveLength(1);
     expect(store.group(channel.id)!.threadId).toBe(first);
-    const texts = store.messagesFor(first).map((message) => message.text);
-    expect(texts).toContain("room inbox");
-    expect(texts).toContain("research note");
+    const history = store.messagesFor(first);
+    expect(history.some((message) => message.text === "room inbox")).toBe(true);
+    const copied = history.find((message) => message.text === "research note");
+    expect(copied?.id).toBeTruthy();
+    expect(copied?.id).not.toBe(source.id);
+    expect(copied).not.toHaveProperty("clientNonce");
   });
 
   it("preserves an App binding through bot and group transfers and a group reload", async () => {
