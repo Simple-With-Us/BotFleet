@@ -5,6 +5,8 @@ import CompanionCore
 /// may SSH into the owner's Mac when needed.
 struct LocalVmView: View {
     @EnvironmentObject var session: Session
+    @State private var confirmingRestart = false
+    @State private var confirmingStop = false
     @State private var confirmingRemove = false
     @State private var macSshSaveOutcome: PhoneWriteOutcome<ConfigStatus>?
     @State private var aliasDraft = ""
@@ -86,14 +88,14 @@ struct LocalVmView: View {
                 }
 
                 Button {
-                    Task { await session.runLocalVmAction("restart") }
+                    confirmingRestart = true
                 } label: {
                     Label("Restart VM", systemImage: "arrow.clockwise")
                 }
                 .disabled(session.isControllingLocalVm || !(status?.canRestart ?? false))
 
                 Button {
-                    Task { await session.runLocalVmAction("stop") }
+                    confirmingStop = true
                 } label: {
                     Label("Stop VM", systemImage: "stop.fill")
                 }
@@ -174,6 +176,22 @@ struct LocalVmView: View {
                 initializedAlias = true
             }
             await session.refreshLocalVmStatus()
+        }
+        .confirmationDialog("Restart Local VM?", isPresented: $confirmingRestart, titleVisibility: .visible) {
+            Button("Restart VM", role: .destructive) {
+                Task { await session.runLocalVmAction("restart") }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Active desktop work in the VM may be interrupted.")
+        }
+        .confirmationDialog("Stop Local VM?", isPresented: $confirmingStop, titleVisibility: .visible) {
+            Button("Stop VM", role: .destructive) {
+                Task { await session.runLocalVmAction("stop") }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Bots will pause desktop actions until the VM is started again.")
         }
         .confirmationDialog("Delete Local VM?", isPresented: $confirmingRemove, titleVisibility: .visible) {
             Button("Delete VM", role: .destructive) {
