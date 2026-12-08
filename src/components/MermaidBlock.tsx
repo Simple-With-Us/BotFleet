@@ -12,7 +12,8 @@
 // still fails to parse shows the source with an error line above it
 // instead of silently dropping the diagram.
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Download } from "lucide-react";
+import { downloadTextFile } from "@/lib/download-file";
 import { isDarkSkin, useResolvedSkin } from "@/lib/skins";
 import { hash, STREAM_SETTLE_MS } from "@/lib/stream-settle";
 
@@ -23,6 +24,13 @@ const MERMAID_CACHE_MAX = 50;
 // every mermaid.render() call needs an id no earlier call used, including
 // calls that failed and may have left an orphan element behind
 let mermaidRenderId = 0;
+
+/** A diagram can be saved only when the SVG on screen was rendered from the
+ * source on screen: the settle effect drops the previous SVG the moment the
+ * code or the skin changes, and a render that fails leaves no SVG to save. */
+export function diagramIsSaveable(svg: string | null, svgCode: string | null, code: string): boolean {
+  return Boolean(svg) && svgCode === code;
+}
 
 export interface MermaidBlockProps {
   /** Mermaid diagram source from a fenced code block. */
@@ -37,6 +45,9 @@ export function MermaidBlock({ code, streaming }: MermaidBlockProps) {
   // shiki-on-light-default) — the diagram follows the painted skin live.
   const dark = isDarkSkin(useResolvedSkin());
   const [svg, setSvg] = useState<string | null>(null);
+  // the code the SVG now on screen was rendered from, so a save can never hand
+  // out a diagram that belongs to an earlier fence
+  const [svgCode, setSvgCode] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const copyTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -46,6 +57,7 @@ export function MermaidBlock({ code, streaming }: MermaidBlockProps) {
     const cached = mermaidCache.get(key);
     if (cached) {
       setSvg(cached);
+      setSvgCode(code);
       setError(null);
       return;
     }
@@ -73,6 +85,7 @@ export function MermaidBlock({ code, streaming }: MermaidBlockProps) {
           }
           mermaidCache.set(key, out.svg);
           setSvg(out.svg);
+          setSvgCode(code);
           setError(null);
         })
         .catch((cause: unknown) => {
@@ -89,6 +102,7 @@ export function MermaidBlock({ code, streaming }: MermaidBlockProps) {
     // earlier code/theme rendered so a stale SVG or error line never shows
     // while the new one is in flight.
     setSvg(null);
+    setSvgCode(null);
     setError(null);
     if (streaming) {
       // an earlier render is of a shorter snapshot — drop it so the
@@ -118,20 +132,36 @@ export function MermaidBlock({ code, streaming }: MermaidBlockProps) {
     copyTimeout.current = setTimeout(() => setCopied(false), 1200);
   };
 
+  const canSave = diagramIsSaveable(svg, svgCode, code);
+  const saveDiagram = () => {
+    if (canSave && svg) downloadTextFile("diagram.svg", svg, "image/svg+xml;charset=utf-8");
+  };
+
   // Diagrams read left-to-right whatever language surrounds them, so the
   // frame pins its own direction rather than inheriting the message's.
   return (
     <div dir="ltr" className="my-2 overflow-hidden rounded-lg border border-hairline/40 bg-inset">
       <div className="flex items-center justify-between border-b border-hairline/30 px-3 py-1">
         <span className="text-[11px] uppercase tracking-wide text-ink-secondary">Mermaid diagram</span>
-        <button
-          onClick={copy}
-          className="rounded p-1 text-ink-secondary hover:bg-raised hover:text-ink"
-          title={copied ? "Copied" : "Copy Diagram Source"}
-          aria-label={copied ? "Copied" : "Copy Diagram Source"}
-        >
-          {copied ? <Check size={13} className="text-success" /> : <Copy size={13} />}
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={copy}
+            className="rounded p-1 text-ink-secondary hover:bg-raised hover:text-ink"
+            title={copied ? "Copied" : "Copy Diagram Source"}
+            aria-label={copied ? "Copied" : "Copy Diagram Source"}
+          >
+            {copied ? <Check size={13} className="text-success" /> : <Copy size={13} />}
+          </button>
+          <button
+            onClick={saveDiagram}
+            disabled={!canSave}
+            className="rounded p-1 text-ink-secondary hover:bg-raised hover:text-ink disabled:opacity-40"
+            title="Save Diagram as SVG"
+            aria-label="Save Diagram as SVG"
+          >
+            <Download size={13} />
+          </button>
+        </div>
       </div>
       {error && (
         <p role="alert" className="px-3 pt-2 text-[12px] text-danger">
