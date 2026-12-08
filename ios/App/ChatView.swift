@@ -1228,7 +1228,7 @@ struct ChatView: View {
             ) {
                 Task {
                     switch current {
-                    case let .bot(bot): await session.interrupt(bot: bot)
+                    case let .bot(bot): await session.interrupt(bot: bot, threadId: displayedThreadId)
                     case let .room(room): await session.interrupt(room: room)
                     }
                 }
@@ -1474,7 +1474,7 @@ struct ChatView: View {
     private func steerNow() {
         Task {
             switch current {
-            case let .bot(bot): await session.interrupt(bot: bot)
+            case let .bot(bot): await session.interrupt(bot: bot, threadId: displayedThreadId)
             case let .room(room): await session.interrupt(room: room)
             }
         }

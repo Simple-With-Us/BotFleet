@@ -36,6 +36,179 @@ struct NativeDesktopRoomServiceTests {
         }
     }
 
+    @Test func pairedRoomHistoryMasksOnlyAssistantTextAndKeepsAttribution() async throws {
+        let sample = "npm_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let suffix = " and the ordinary reply stays visible."
+        let plain = "The Room reply reported " + sample + suffix
+        let masked = "The Room reply reported «redacted \(sample.utf16.count) chars»" + suffix
+        let fixture = try await Fixture.make(replies: ["a": plain])
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "member", botId: "a"))
+        let paired = try await fixture.service.send(
+            roomId: room.id, threadId: room.threadId, text: "Paired question", userMessageId: "paired-room-redaction-fixture"
+        )
+        for await _ in paired.frames {}
+        _ = try await fixture.send("Desktop question", room: room)
+
+        let rows = try await fixture.database.loadAllMessages(forThread: room.threadId)
+        let replies = rows.filter { $0.role == "assistant" }
+        #expect(replies.map(\.content) == [masked, plain])
+        #expect(replies.compactMap(NativeDesktopFleetSource.message).compactMap(\.from?.botId) == ["a", "a"])
+        #expect(rows.filter { $0.role == "user" }.map(\.content) == ["Paired question", "Desktop question"])
+    }
+
+    @Test func pairedRoomReplaysOnceWithOrderedNativeAttribution() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        try await fixture.registerBot(id: "node", name: "Legacy Member")
+        let room = try await fixture.service.createRoom(.init(
+            name: "Paired", memberIds: ["b", "node", "a"], cwd: "", bulletin: "",
+            defaultResponder: .init(kind: "everyone")
+        ))
+        let destination = NativeCompanionChat.Destination.room(id: room.id, threadId: room.threadId)
+        let broker = fixture.pairedBroker()
+        let events = await broker.events()
+        async let first = broker.submit(destination, text: " hello ", requestID: "one-round", deviceID: "phone-fixture")
+        async let second = broker.submit(destination, text: "hello", requestID: "one-round", deviceID: "phone-fixture")
+        let (accepted, repeated) = try await (first, second)
+        #expect(accepted == repeated)
+        #expect(try await fixture.database.loadMessage(id: accepted.messageId)?.content == "hello")
+
+        let settled = try await settledRoomEvents(events, destination: destination)
+        let messages = settled.compactMap { event -> Message? in
+            guard case .frame(.message(let id, let message)) = event, id == room.threadId else { return nil }
+            return message
+        }
+        #expect(messages.filter { $0.role != .system }.compactMap(\.text) == ["hello", "Reply from b", "Reply from a"])
+        #expect(messages.compactMap(\.from?.botId) == ["b", "a"])
+        #expect(await fixture.engine.inputs.map(\.botId) == ["b", "a"])
+        #expect(await fixture.engineSwitch.owner(for: "node") == .nodeHarness)
+        let terminal = try #require(settled.indices.last(where: {
+            if case .frame(.runtime(let event)) = settled[$0] { return event.type == "turn.completed" }
+            return false
+        }))
+        #expect(terminal == settled.count - 2)
+        let before = try await fixture.database.loadAllMessages(forThread: room.threadId)
+        let reopened = fixture.pairedBroker()
+        let durable = try await reopened.submit(destination, text: "hello", requestID: "one-round", deviceID: "phone-fixture")
+        #expect(durable == accepted)
+        await #expect(throws: NativeCompanionChat.Failure.conflict) {
+            _ = try await reopened.submit(destination, text: "changed", requestID: "one-round", deviceID: "phone-fixture")
+        }
+        await #expect(throws: EngineDriverError.protocolError(
+            code: "duplicate_user_message_id", message: "The message ID is already in use"
+        )) {
+            _ = try await fixture.service.send(
+                roomId: room.id, threadId: room.threadId, text: "changed", userMessageId: accepted.messageId
+            )
+        }
+        #expect(try await fixture.database.loadAllMessages(forThread: room.threadId) == before)
+        #expect(await fixture.engine.inputs.count == 2)
+    }
+
+    @Test func pairedRoomRejectsLegacyAliasesAndWrongTypedThread() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let room = try await fixture.room(nil)
+        let other = try await fixture.room(nil)
+        func saveLegacy(id: String, threadId: String, declaredId: String? = nil) async throws {
+            var legacy = room
+            legacy.id = declaredId ?? id
+            legacy.threadId = threadId
+            try await fixture.database.upsertRoom(.init(
+                id: id, name: legacy.name, threadId: threadId, createdAt: 1,
+                rawJSON: String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self)
+            ))
+        }
+        try await saveLegacy(id: "aliases-native-thread", threadId: room.threadId)
+        try await fixture.database.upsertThread(ThreadRecord(id: "legacy-thread", title: "Legacy"))
+        try await saveLegacy(id: room.id, threadId: "legacy-thread")
+        try await saveLegacy(id: "wrong-json-id", threadId: "legacy-thread", declaredId: "mismatched")
+        try await saveLegacy(id: "standalone-legacy", threadId: "legacy-thread")
+        let broker = fixture.pairedBroker()
+        for destination: NativeCompanionChat.Destination in [
+            .room(id: "aliases-native-thread", threadId: room.threadId),
+            .room(id: room.id, threadId: "legacy-thread"),
+            .room(id: "wrong-json-id", threadId: "legacy-thread"),
+            .room(id: room.id, threadId: other.threadId),
+        ] {
+            await #expect(throws: NativeCompanionChat.Failure.missingConversation) {
+                _ = try await broker.submit(destination, text: "do not run", requestID: "rejected", deviceID: "phone-fixture")
+            }
+        }
+        await #expect(throws: NativeCompanionChat.Failure.unavailable) {
+            _ = try await broker.submit(.room(id: "standalone-legacy", threadId: "legacy-thread"),
+                                        text: "do not run", requestID: "legacy", deviceID: "phone-fixture")
+        }
+        #expect(try await fixture.database.loadAllMessages(forThread: room.threadId).isEmpty)
+        #expect(try await fixture.database.loadAllMessages(forThread: "legacy-thread").isEmpty)
+        #expect(await fixture.engine.inputs.isEmpty)
+    }
+
+    @Test func pairedRoomStopWaitsForExactRoundAndRejectsStaleStops() async throws {
+        let fixture = try await Fixture.make(holdEngine: true)
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let destination = NativeCompanionChat.Destination.room(id: room.id, threadId: room.threadId)
+        let broker = fixture.pairedBroker()
+        let stream = await broker.events()
+        let first = try await broker.submit(destination, text: "hold one", requestID: "stop-one", deviceID: "phone-fixture")
+        let original = try #require(await broker.generation(for: destination))
+        try await waitUntil { await fixture.engine.inputs.count == 1 }
+        #expect(await broker.interrupt(.room(id: room.id, threadId: "wrong-thread"), generation: original) == false)
+        await fixture.service.stopCompanion(roomId: room.id, threadId: "wrong-thread", userMessageId: first.messageId)
+        #expect(await fixture.engine.cancelled.isEmpty)
+
+        await fixture.engine.holdNextCancellation()
+        let stopping = Task { await broker.interrupt(destination, generation: original) }
+        try await waitUntil { await fixture.engine.cancellationWaiting }
+        #expect(await broker.activeDestinations() == [destination])
+        await #expect(throws: NativeCompanionChat.Failure.busy) {
+            _ = try await broker.submit(destination, text: "too soon", requestID: "too-soon", deviceID: "phone-fixture")
+        }
+        await fixture.engine.releaseCancellation()
+        #expect(await stopping.value)
+        let stopped = try await settledRoomEvents(stream, destination: destination)
+        #expect(stopped.contains {
+            if case .frame(.runtime(let event)) = $0 { return event.type == "turn.aborted" }
+            return false
+        })
+
+        let replacement = try await broker.submit(destination, text: "hold two", requestID: "stop-two", deviceID: "phone-fixture")
+        let current = try #require(await broker.generation(for: destination))
+        try await waitUntil { await fixture.engine.inputs.count == 2 }
+        let providerIDs = await fixture.engine.inputs.map(\.threadId)
+        #expect(await broker.interrupt(destination, generation: original) == false)
+        await fixture.service.stopCompanion(roomId: room.id, threadId: room.threadId, userMessageId: first.messageId)
+        #expect(await fixture.engine.cancelled == [providerIDs[0]])
+        #expect(await broker.interrupt(destination, generation: current))
+        #expect(await fixture.engine.cancelled == providerIDs)
+        #expect(try await fixture.database.loadAllMessages(forThread: room.threadId).map(\.id) == [
+            first.messageId, replacement.messageId,
+        ])
+    }
+
+    private func settledRoomEvents(
+        _ stream: AsyncStream<NativeCompanionChat.Event>, destination: NativeCompanionChat.Destination
+    ) async throws -> [NativeCompanionChat.Event] {
+        try await withThrowingTaskGroup(of: [NativeCompanionChat.Event].self) { group in
+            group.addTask {
+                var events: [NativeCompanionChat.Event] = []
+                for await event in stream {
+                    events.append(event)
+                    if case .busy(let current, false) = event, current == destination { return events }
+                }
+                throw FixtureError.timedOut
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(4))
+                throw FixtureError.timedOut
+            }
+            defer { group.cancelAll() }
+            return try #require(try await group.next())
+        }
+    }
+
     @Test func responderPoliciesAndValidation() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.clean() }
@@ -267,6 +440,18 @@ struct NativeDesktopRoomServiceTests {
             let json = try JSONEncoder().encode(bot)
             try await database.upsertBot(.init(id: id, name: name, threadId: bot.threadId, createdAt: 1,
                                                rawJSON: String(decoding: json, as: UTF8.self)))
+        }
+
+        func pairedBroker() -> NativeCompanionChat {
+            let service = self.service
+            return NativeCompanionChat(database: database, roomTurns: .init(send: { roomId, threadId, text, messageId in
+                try await service.send(roomId: roomId, threadId: threadId, text: text, userMessageId: messageId).frames
+            }, stop: { roomId, threadId, messageId in
+                await service.stopCompanion(roomId: roomId, threadId: threadId, userMessageId: messageId)
+            }), stop: { _, _ in }) { _, _, _, _ in
+                Issue.record("A paired Room must never fall through to a bot")
+                throw NativeCompanionChat.Failure.unavailable
+            }
         }
 
         func room(_ responder: GroupResponder?) async throws -> Room {
