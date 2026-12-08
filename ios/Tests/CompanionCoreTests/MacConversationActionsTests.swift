@@ -39,14 +39,16 @@ final class MacConversationActionsTests: XCTestCase {
         transcript: [Message],
         bot: Bot?,
         threadId: String? = nil,
-        canWrite: Bool = true
+        canWrite: Bool = true,
+        versionGroups: MacVersionGroups? = nil
     ) -> MacConversationActionContext {
         MacConversationActionContext(
             message: message,
             threadId: threadId ?? bot?.threadId ?? "thread",
             transcript: transcript,
             bot: bot,
-            canWrite: canWrite
+            canWrite: canWrite,
+            versionGroups: versionGroups
         )
     }
 
@@ -127,6 +129,34 @@ final class MacConversationActionsTests: XCTestCase {
     func testABotReplyHasNoSiblingVersions() {
         let reply = message(id: "b1", role: .bot, at: 1, text: "answer")
         XCTAssertTrue(MacConversationActionContext.siblingVersions(of: reply, in: [reply]).isEmpty)
+    }
+
+    func testTheVersionIndexReadsTheSameVersionsAsTheScan() {
+        let first = message(id: "u1", at: 1, text: "one")
+        let second = message(id: "u2", at: 2, text: "two")
+        let reply = message(id: "b1", role: .bot, at: 3, text: "answer")
+        let transcript = [first, second, reply]
+
+        let groups = MacVersionGroups(transcript: transcript)
+        XCTAssertEqual(groups.versions(of: first).map(\.id), ["u1", "u2"])
+        // A reply is not a turn starter, so it has no siblings.
+        XCTAssertEqual(groups.versions(of: reply).map(\.id), [])
+    }
+
+    func testAContextReadsItsVersionsFromTheIndex() {
+        let first = message(id: "u1", at: 1, text: "one")
+        let second = message(id: "u2", at: 2, text: "two")
+        let transcript = [first, second]
+        let groups = MacVersionGroups(transcript: transcript)
+
+        let rules = context(
+            message: second,
+            transcript: transcript,
+            bot: nil,
+            versionGroups: groups
+        )
+        XCTAssertEqual(rules.versions.map(\.id), ["u1", "u2"])
+        XCTAssertEqual(rules.versionPosition?.label, "2 of 2")
     }
 
     func testTheVersionPositionCountsTheSiblings() throws {

@@ -195,14 +195,23 @@ extension MacSession {
     }
 
     /// What one message offers, read from the state the window already has.
-    func conversationContext(for message: Message, threadId: String) -> MacConversationActionContext {
+    ///
+    /// The sibling versions of the whole transcript are indexed once and
+    /// handed to every context, so a transcript that draws many rows does
+    /// not rescan and sort the transcript for each of them.
+    func conversationContext(
+        for message: Message,
+        threadId: String,
+        versionGroups: MacVersionGroups? = nil
+    ) -> MacConversationActionContext {
         MacConversationActionContext(
             message: message,
             threadId: threadId,
             transcript: state.transcript(forThread: threadId),
             bot: conversationBot(forThread: threadId),
             canWrite: harnessClient != nil,
-            supportsBranches: state.conversationBranchesSupported
+            supportsBranches: state.conversationBranchesSupported,
+            versionGroups: versionGroups
         )
     }
 
