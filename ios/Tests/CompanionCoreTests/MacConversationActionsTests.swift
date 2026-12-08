@@ -87,13 +87,15 @@ final class MacConversationActionsTests: XCTestCase {
 
         let groups = MacConversationActionContext.reactionGroups(for: message.reactions)
         XCTAssertEqual(groups.count, 2)
-        XCTAssertEqual(groups.first?.emoji, "\u{1F602}")
-        XCTAssertEqual(groups.first?.count, 1)
-        XCTAssertEqual(groups.first?.mine, false)
-        XCTAssertEqual(groups.last?.emoji, "\u{1F44D}")
-        XCTAssertEqual(groups.last?.count, 2)
-        XCTAssertEqual(groups.last?.mine, true)
-        XCTAssertEqual(groups.last?.label, "\u{1F44D} 2")
+        // The groups come back in the order of their emoji, so the window
+        // draws the same chips in the same place every time.
+        XCTAssertEqual(groups.first?.emoji, "\u{1F44D}")
+        XCTAssertEqual(groups.first?.count, 2)
+        XCTAssertEqual(groups.first?.mine, true)
+        XCTAssertEqual(groups.last?.emoji, "\u{1F602}")
+        XCTAssertEqual(groups.last?.count, 1)
+        XCTAssertEqual(groups.last?.mine, false)
+        XCTAssertEqual(groups.last?.label, "\u{1F602} 1")
     }
 
     func testAReactionRowWithoutReactionsHasNoChips() {
