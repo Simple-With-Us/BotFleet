@@ -59,6 +59,14 @@ public struct NativeDesktopFleetSource: Sendable {
     /// named in `skipped`.
     public func snapshot(messageLimit: Int = Self.pageSize) async throws -> NativeDesktopFleetSnapshot {
         let records = try await database.loadBots()
+        let roomRecords = try await database.loadRooms()
+        var nativeRooms = try await database.loadNativeRooms()
+        // One batched query reads every transcript page this snapshot
+        // embeds, instead of one page query per bot and room.
+        let transcriptPages = (try? await database.loadRecentMessages(
+            forThreads: records.compactMap(\.threadId) + roomRecords.map(\.threadId) + nativeRooms.map(\.threadId),
+            limit: messageLimit
+        )) ?? [:]
         let decoder = JSONDecoder()
         var bots: [Bot] = []
         var skipped: [NativeDesktopFleetSkip] = []
@@ -83,7 +91,7 @@ public struct NativeDesktopFleetSource: Sendable {
                     ))
                     continue
                 }
-                let page = try await recentTranscript(threadId: bot.threadId, limit: messageLimit)
+                let page = try await transcriptPage(threadId: bot.threadId, limit: messageLimit, prefetched: transcriptPages)
                 bot.messages = page.messages
                 bot.hasMore = page.hasMore
 
@@ -99,10 +107,9 @@ public struct NativeDesktopFleetSource: Sendable {
         // A room is several bots sharing one conversation, so its
         // transcript is the room thread's, read the same way a bot's is.
         var rooms: [Room] = []
-        var nativeRooms = try await database.loadNativeRooms()
         let nativeRoomIDs = Set(nativeRooms.map { Data($0.id.utf8) })
         let nativeThreadIDs = Set(nativeRooms.map { Data($0.threadId.utf8) })
-        for record in try await database.loadRooms() {
+        for record in roomRecords {
             guard !nativeRoomIDs.contains(Data(record.id.utf8)), !nativeThreadIDs.contains(Data(record.threadId.utf8))
             else { continue }
             guard let data = record.rawJSON.data(using: .utf8),
@@ -119,7 +126,7 @@ public struct NativeDesktopFleetSource: Sendable {
                 continue
             }
             do {
-                let page = try await recentTranscript(threadId: room.threadId, limit: messageLimit)
+                let page = try await transcriptPage(threadId: room.threadId, limit: messageLimit, prefetched: transcriptPages)
                 room.messages = page.messages
                 room.hasMore = page.hasMore
             } catch {
@@ -131,7 +138,7 @@ public struct NativeDesktopFleetSource: Sendable {
             rooms.append(room)
         }
         for index in nativeRooms.indices {
-            let page = try await recentTranscript(threadId: nativeRooms[index].threadId, limit: messageLimit)
+            let page = try await transcriptPage(threadId: nativeRooms[index].threadId, limit: messageLimit, prefetched: transcriptPages)
             nativeRooms[index].messages = page.messages
             nativeRooms[index].hasMore = page.hasMore
         }
@@ -190,6 +197,18 @@ public struct NativeDesktopFleetSource: Sendable {
     public func settledFrames(threadId: String) async -> [Frame] {
         guard let page = try? await recentTranscript(threadId: threadId) else { return [] }
         return page.messages.map { Frame.message(threadId: threadId, message: $0) }
+    }
+
+    /// A snapshot transcript page: the batched page when the snapshot
+    /// prefetched one for this thread, otherwise a direct page read.
+    private func transcriptPage(
+        threadId: String, limit: Int,
+        prefetched: [String: (messages: [MessageRecord], hasMore: Bool)]
+    ) async throws -> (messages: [Message], hasMore: Bool) {
+        if let page = prefetched[threadId] {
+            return (page.messages.compactMap(Self.message(from:)), page.hasMore)
+        }
+        return try await recentTranscript(threadId: threadId, limit: limit)
     }
 
     func recentTranscript(threadId: String, limit: Int = Self.pageSize) async throws -> (messages: [Message], hasMore: Bool) {

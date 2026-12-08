@@ -10,9 +10,10 @@ actor NativeDesktopRoomService {
     private let executionContext: MacExecutionContext
     private let engineSwitch: BotNativeEngineSwitchActor
     private struct Round {
-        var generation: UUID
-        var threadId: String
-        var origin: NativeTurnOrigin
+        let generation: UUID
+        let roomId: String
+        let threadId: String
+        let origin: NativeTurnOrigin
         var task: Task<Void, Never>?
     }
     private var rounds: [String: Round] = [:]
@@ -63,21 +64,42 @@ actor NativeDesktopRoomService {
         return room
     }
 
-    func send(
-        roomId: String, threadId: String, text: String, origin: NativeTurnOrigin = .unscoped
+    func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
+        try await send(roomId: roomId, threadId: threadId, text: text, origin: .unscoped)
+    }
+
+    func send(roomId: String, threadId: String, text: String, userMessageId: String) async throws -> NativeDesktopRoomTurn {
+        try await send(roomId: roomId, threadId: threadId, text: text, origin: .companion(userMessageId: userMessageId))
+    }
+
+    func sendFromMacWindow(
+        roomId: String, threadId: String, text: String, foreground: NativeForegroundChatActivity
+    ) async throws -> NativeDesktopRoomTurn {
+        try await send(roomId: roomId, threadId: threadId, text: text, origin: .macWindow, foreground: foreground)
+    }
+
+    private func send(
+        roomId: String, threadId: String, text: String, origin requestedOrigin: NativeTurnOrigin,
+        foreground: NativeForegroundChatActivity? = nil
     ) async throws -> NativeDesktopRoomTurn {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw NativeDesktopChatError.emptyMessage }
-        let room = if origin.userMessageId == nil {
-            try await database.loadRoom(id: roomId)
-        } else {
-            try await database.loadNativeRoom(id: roomId)
+        var resolvedRoom = try await database.loadNativeRoom(id: roomId)
+        let isTypedRoom = resolvedRoom != nil
+        let origin: NativeTurnOrigin = requestedOrigin.isMacWindow && !isTypedRoom ? .unscoped : requestedOrigin
+        if origin.userMessageId == nil && resolvedRoom == nil {
+            resolvedRoom = try await database.loadRoom(id: roomId)
         }
-        let destination = NativeCompanionChat.Destination.room(id: roomId, threadId: threadId)
-        guard let room, room.id.utf8.elementsEqual(roomId.utf8),
-              room.threadId.utf8.elementsEqual(threadId.utf8),
-              origin.desktopDestination == nil || origin.desktopDestination == destination else {
+        guard let room = resolvedRoom, room.id.utf8.elementsEqual(roomId.utf8),
+              room.threadId.utf8.elementsEqual(threadId.utf8) else {
             throw NativeDesktopRoomError.wrongThread
+        }
+        if origin.isMacWindow {
+            guard room.id.utf8.elementsEqual(roomId.utf8),
+                  let thread = try await database.loadThread(id: threadId),
+                  thread.id.utf8.elementsEqual(threadId.utf8), thread.botId == nil else {
+                throw NativeDesktopRoomError.wrongThread
+            }
         }
         let roster = try await storedBots()
         let speakers = NativeRoomRouting.responders(to: text, members: room.memberIds.compactMap { roster[$0] },
@@ -86,15 +108,13 @@ actor NativeDesktopRoomService {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
         guard rounds[roomId] == nil else { throw NativeDesktopChatError.turnAlreadyActive(threadId: threadId) }
         let generation = UUID()
-        rounds[roomId] = Round(generation: generation, threadId: threadId, origin: origin)
+        rounds[roomId] = Round(generation: generation, roomId: roomId, threadId: threadId, origin: origin)
         let human = MessageRecord(
             id: origin.userMessageId ?? "user-\(UUID().uuidString)", threadId: threadId, role: "user", content: text
         )
         let storedHuman: MessageRecord
         do {
-            storedHuman = try await database.saveNativeRoomMessage(
-                human, roomId: roomId, requireNewID: origin.userMessageId != nil
-            )
+            storedHuman = try await database.saveNativeRoomMessage(human, roomId: roomId, requireNewID: origin.userMessageId != nil)
             try Task.checkCancellation()
             guard !stopped else { throw NativeRuntimeServicesError.stopped }
         } catch {
@@ -104,9 +124,15 @@ actor NativeDesktopRoomService {
 
         let (stream, output) = AsyncStream<Frame>.makeStream()
         emit(storedHuman, to: output)
+        let foreground = origin.isMacWindow ? foreground : nil
+        let destination = NativeCompanionChat.Destination.room(id: room.id, threadId: room.threadId)
         let task = Task {
+            var ending: NativeForegroundChatActivity.Ending = .completed
             defer {
-                if rounds[roomId]?.generation == generation { rounds.removeValue(forKey: roomId) }
+                if rounds[roomId]?.generation == generation {
+                    rounds.removeValue(forKey: roomId)
+                    foreground?.finish(destination, generation: generation, ending: Task.isCancelled ? .aborted : ending)
+                }
                 output.finish()
             }
             var state = room
@@ -118,7 +144,9 @@ actor NativeDesktopRoomService {
                 if Task.isCancelled { break }
                 guard spoken.insert(speaker.id).inserted else { continue }
                 do {
-                    let reply = try await speak(speaker.id, in: state, output: output)
+                    let reply = try await speak(
+                        speaker.id, in: state, redactStoredReply: origin.userMessageId != nil, output: output
+                    )
                     if canInvite, let reply, reply.contains("@") {
                         try Task.checkCancellation()
                         let current = try await storedBots()
@@ -131,6 +159,7 @@ actor NativeDesktopRoomService {
                     }
                 } catch {
                     if Task.isCancelled { break }
+                    ending = .failed
                     // Provider errors may contain sensitive CLI output.  Only local
                     // admission errors are safe to present in a shared transcript.
                     let reason = (error as? NativeDesktopChatError)?.errorDescription
@@ -154,37 +183,32 @@ actor NativeDesktopRoomService {
             state.working = false
             state.busyBotId = nil
             output.yield(.room(state))
-            if Task.isCancelled { end("turn.aborted", threadId: threadId, output: output) }
+            if Task.isCancelled, origin.userMessageId != nil { end("turn.aborted", threadId: threadId, output: output) }
         }
         rounds[roomId]?.task = task
+        foreground?.begin(destination, generation: generation) { [weak self, roomId = room.id, threadId = room.threadId] in
+            await self?.stopMacWindowRound(roomId: roomId, threadId: threadId, generation: generation) == true
+        }
         output.onTermination = { reason in
             if case .cancelled = reason { task.cancel() }
         }
         return NativeDesktopRoomTurn(frames: stream, task: task)
     }
 
-    func foregroundDestinations() -> [NativeCompanionChat.Destination] {
-        rounds.values.compactMap { $0.origin.desktopDestination }
-    }
-
-    func foregroundGeneration(for destination: NativeCompanionChat.Destination) -> UUID? {
-        guard case .room(let roomId, _) = destination,
-              let round = rounds[roomId], round.origin.desktopDestination == destination,
-              round.task != nil else { return nil }
-        return round.generation
-    }
-
-    func stopForeground(_ destination: NativeCompanionChat.Destination, generation: UUID) async -> Bool {
-        guard case .room(let roomId, _) = destination, foregroundGeneration(for: destination) == generation,
-              let task = rounds[roomId]?.task else { return false }
+    private func stopMacWindowRound(roomId: String, threadId: String, generation: UUID) async -> Bool {
+        guard let round = rounds[roomId], round.generation == generation, round.origin.isMacWindow,
+              round.roomId.utf8.elementsEqual(roomId.utf8), round.threadId.utf8.elementsEqual(threadId.utf8),
+              let task = round.task else { return false }
         task.cancel()
         await task.value
         return true
     }
 
     func stopCompanion(roomId: String, threadId: String, userMessageId: String) async {
-        guard let round = rounds[roomId], round.threadId.utf8.elementsEqual(threadId.utf8),
-              round.origin.userMessageId == userMessageId, let task = round.task else { return }
+        guard let round = rounds[roomId], round.roomId.utf8.elementsEqual(roomId.utf8),
+              round.threadId.utf8.elementsEqual(threadId.utf8),
+              round.origin.userMessageId?.utf8.elementsEqual(userMessageId.utf8) == true,
+              let task = round.task else { return }
         task.cancel()
         await task.value
     }
@@ -196,7 +220,9 @@ actor NativeDesktopRoomService {
         for task in tasks { await task.value }
     }
 
-    private func speak(_ botId: String, in state: Room, output: AsyncStream<Frame>.Continuation) async throws -> String? {
+    private func speak(
+        _ botId: String, in state: Room, redactStoredReply: Bool, output: AsyncStream<Frame>.Continuation
+    ) async throws -> String? {
         // A member the Node harness still owns is fenced before any turn
         // preparation, so the room round names that fence instead of
         // whatever a later preparation step happens to report.
@@ -231,7 +257,7 @@ actor NativeDesktopRoomService {
                current.hidden != true, !current.isOff {
                 try Task.checkCancellation()
                 reply = try await withTaskCancellationHandler {
-                    try await runSpeaker(current, input: input, in: state, authority: authority, output: output)
+                    try await runSpeaker(current, input: input, in: state, authority: authority, redactStoredReply: redactStoredReply, output: output)
                 } onCancel: {
                     authority.lifetime.promptGate.revoke()
                 }
@@ -250,8 +276,10 @@ actor NativeDesktopRoomService {
         return reply
     }
 
-    private func runSpeaker(_ speaker: Bot, input: TurnInput, in room: Room, authority: NativeRoomLaunchAuthority,
-                            output: AsyncStream<Frame>.Continuation) async throws -> String {
+    private func runSpeaker(
+        _ speaker: Bot, input: TurnInput, in room: Room, authority: NativeRoomLaunchAuthority,
+        redactStoredReply: Bool, output: AsyncStream<Frame>.Continuation
+    ) async throws -> String {
         let events: AsyncStream<TurnEvent>
         do {
             events = try await NativeRoomLaunchAuthority.$current.withValue(authority) {
@@ -281,8 +309,9 @@ actor NativeDesktopRoomService {
         if !answer.isEmpty {
             let sender = Sender(botId: speaker.id, name: speaker.name, color: speaker.color)
             let data = try JSONEncoder().encode(["from": sender])
+            let storedText = redactStoredReply ? Redact.redactSecretsInText(answer) : answer
             let row = MessageRecord(id: "assistant-\(UUID().uuidString)", threadId: state.threadId,
-                                    role: "assistant", content: Redact.redactSecretsInText(answer), model: input.modelId,
+                                    role: "assistant", content: storedText, model: input.modelId,
                                     metadataJSON: String(decoding: data, as: UTF8.self))
             let storedReply = try await database.saveNativeRoomMessage(row, roomId: state.id)
             emit(storedReply, to: output)

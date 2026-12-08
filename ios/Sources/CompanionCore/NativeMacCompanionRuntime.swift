@@ -113,6 +113,7 @@ public struct NativeMacCompanionRuntime: Sendable {
     /// visible to `processFinished` waits.  Nil off macOS.
     public let ownedProcessLauncher: (any EngineProcessLauncher)?
     private let database: DatabaseService
+    let foregroundChat = NativeForegroundChatActivity()
     #if os(macOS)
     let desktopRoomService: NativeDesktopRoomService
     #endif

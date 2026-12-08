@@ -898,7 +898,7 @@ public actor DatabaseService {
         let sql = """
         SELECT room.id, room.thread_id, room.settings_json, thread.created_at
         FROM native_rooms AS room
-        JOIN threads AS thread ON thread.id = room.thread_id AND thread.bot_id IS NULL
+        JOIN threads AS thread ON thread.id = room.thread_id
         \(id == nil ? "ORDER BY room.rowid DESC" : "WHERE room.id = ?1");
         """
         var stmt: OpaquePointer?
@@ -991,7 +991,10 @@ public actor DatabaseService {
         }
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
-            let room = try requireNewID ? loadNativeRoom(id: roomId) : loadRoom(id: roomId)
+            var room = try loadNativeRoom(id: roomId)
+            if !requireNewID && room == nil {
+                room = try loadRoom(id: roomId)
+            }
             guard let room else { throw DatabaseError.notFound }
             guard room.threadId.utf8.elementsEqual(message.threadId.utf8) else {
                 throw DatabaseError.executionFailed("Room message targets a different thread")
@@ -1059,6 +1062,22 @@ public actor DatabaseService {
 
     public func insertMessage(_ message: MessageRecord) throws {
         _ = try writeMessage(message, insertOnly: false)
+    }
+
+    /// Claims the message ID without overwriting any existing row.
+    func insertMessageIfAbsent(_ message: MessageRecord) throws -> Bool {
+        guard !message.id.isEmpty, !message.id.utf8.contains(0) else {
+            throw DatabaseError.executionFailed("Invalid native message ID")
+        }
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let inserted = try writeMessage(message, insertOnly: true)
+            try execute(sql: "COMMIT;")
+            return inserted
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
     }
 
     enum CompanionPromptClaim: Sendable {
@@ -1277,6 +1296,51 @@ public actor DatabaseService {
         try loadMessagePage(forThread: threadId, limit: limit, before: nil)
     }
 
+    /// The newest `limit` messages for each of several threads, read with a
+    /// single window-function query instead of one page query per thread.
+    /// Threads with no stored messages map to an empty page.
+    func loadRecentMessages(
+        forThreads threadIds: [String], limit: Int = 100
+    ) throws -> [String: (messages: [MessageRecord], hasMore: Bool)] {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let ids = threadIds.filter { !$0.utf8.contains(0) }
+        guard !ids.isEmpty else { return [:] }
+        let pageSize = min(max(limit, 0), Int(Int32.max) - 1)
+        let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+        let sql = """
+        SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json
+        FROM (
+            SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json,
+                   ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY created_at DESC, id DESC) AS rn
+            FROM messages
+            WHERE thread_id IN (\(placeholders))
+        )
+        WHERE rn <= ?
+        ORDER BY thread_id, created_at DESC, id DESC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        for (index, id) in ids.enumerated() {
+            sqlite3_bind_text(stmt, Int32(index + 1), (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        }
+        // One row past the page per thread says whether older messages exist.
+        sqlite3_bind_int(stmt, Int32(ids.count + 1), Int32(pageSize + 1))
+        let rows = try readMessageRows(stmt)
+        var pages: [String: (messages: [MessageRecord], hasMore: Bool)] = [:]
+        for id in ids { pages[id] = ([], false) }
+        var grouped: [String: [MessageRecord]] = [:]
+        for row in rows { grouped[row.threadId, default: []].append(row) }
+        for (id, newestFirst) in grouped {
+            let hasMore = newestFirst.count > pageSize
+            let kept = hasMore ? Array(newestFirst.dropLast()) : newestFirst
+            pages[id] = (Array(kept.reversed()), hasMore)
+        }
+        return pages
+    }
+
     /// The `limit` messages immediately before a cursor in this thread.
     /// A missing or foreign cursor returns an empty page.
     func loadOlderMessages(forThread threadId: String, before messageId: String, limit: Int = 100) throws -> (messages: [MessageRecord], hasMore: Bool) {
@@ -1345,7 +1409,7 @@ public actor DatabaseService {
 
     /// A conversation listed by a persisted bot or room, or owned by a bot
     /// as a task. An orphaned thread has no paged phone history.
-    func hasCompanionConversation(_ threadId: String) throws -> Bool {
+    private func hasCompanionConversation(_ threadId: String) throws -> Bool {
         guard !threadId.isEmpty, !threadId.utf8.contains(0) else { return false }
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
         let sql = """
@@ -2439,11 +2503,27 @@ public actor DatabaseService {
         return results
     }
 
-    /// Reads the typed room first, with an indexed fallback for legacy rooms.
+    /// One room from the new `rooms` store by id, decoded from its stored
+    /// JSON, or nil when no such room is stored there.
     public func loadRoom(id: String) throws -> Room? {
-        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
-        if let room = try loadNativeRoom(id: id) { return room }
-        return try loadLegacyRoom(id: id)
+        guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = "SELECT raw_json FROM rooms WHERE id = ?1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            guard let rawJSON = sqlite3_column_text(stmt, 0) else { return nil }
+            return try? JSONDecoder().decode(Room.self, from: Data(String(cString: rawJSON).utf8))
+        case SQLITE_DONE:
+            return nil
+        default:
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
     }
 
     func loadLegacyRoom(id: String) throws -> Room? {

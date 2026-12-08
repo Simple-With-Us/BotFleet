@@ -231,6 +231,52 @@ final class TaskSafetyClientTests: XCTestCase {
         XCTAssertEqual(try json(requests[1].body)["idempotencyKey"], "stable-key")
     }
 
+    func testSendCanSurfaceALostResponseWithoutASecondPost() async throws {
+        TaskSafetyRequestStub.reset(failFirstTransport: true)
+        do {
+            _ = try await client.send(
+                text: "Could have arrived",
+                toBot: "bot-1",
+                threadId: "task-visible",
+                idempotencyKey: "single-attempt",
+                retryOnTransportFailure: false
+            )
+            XCTFail("expected the original transport error")
+        } catch let error as APIError {
+            guard case .transport = error else { return XCTFail("expected a transport error") }
+        }
+        let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+        XCTAssertEqual(try json(request.body)["idempotencyKey"], "single-attempt")
+    }
+
+    func testQueueCancellationRequiresAnAffirmativeReceipt() async throws {
+        for receipt in [#"{"ok":true}"#, #"{"ok":false}"#, #"{}"#, "<html>Unavailable</html>"] {
+            TaskSafetyRequestStub.reset(statusCode: 200, responseBody: Data(receipt.utf8))
+            var confirmed = false
+            do {
+                try await client.cancelQueued(botId: "bot-1", queueId: "queue-a")
+                confirmed = true
+            } catch let error as APIError {
+                guard case .transport = error else { return XCTFail("expected an unconfirmed cancellation") }
+            }
+            XCTAssertEqual(confirmed, receipt == #"{"ok":true}"#)
+            let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+            XCTAssertEqual(request.path, "/api/bots/bot-1/queue/queue-a")
+        }
+    }
+
+    func testRoomSendKeepsTheHostsExplicitIgnoredReceipt() async throws {
+        TaskSafetyRequestStub.reset(
+            statusCode: 200, responseBody: Data(#"{"ok":true,"ignored":"self_echo"}"#.utf8)
+        )
+        let receipt = try await client.send(
+            text: "same as the recent reply", toRoom: "room-1", threadId: "thread-a", idempotencyKey: "same-text"
+        )
+        XCTAssertEqual(receipt.ok, true)
+        XCTAssertEqual(receipt.ignored, "self_echo")
+        XCTAssertEqual(TaskSafetyRequestStub.captured().count, 1)
+    }
+
     func testTaskConflictIsReturnedWithoutRetryingTheAction() async throws {
         TaskSafetyRequestStub.reset(
             statusCode: 409,

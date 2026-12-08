@@ -439,7 +439,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     allowRemoteDesktopLaunch: desktopLaunch.allowRemoteDesktopLaunch
                 ),
                 nativeRuntime: macRuntime.runtime,
-                nativeChat: opened.companionChat,
+                pairedChatHost: opened,
                 onDesktopOpen: desktopLaunch.onDesktopOpen,
                 installedMacBuild: installedMacBuild
             )
@@ -2241,7 +2241,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             case .bot(let botId):
                 let questions = NativeMacPresetQuestions()
                 presetQuestions = questions
-                frames = try await chat.send(botId: botId, threadId: threadId, text: text, presetQuestions: questions)
+                frames = try await chat.sendFromMacWindow(botId: botId, threadId: threadId, text: text, presetQuestions: questions)
                 roomTurn = nil
             case .room(let roomId):
                 let round = try await chat.sendFromMacWindow(roomId: roomId, threadId: threadId, text: text)

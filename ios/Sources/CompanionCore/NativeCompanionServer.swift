@@ -664,13 +664,14 @@ public actor NativeCompanionServer {
     public typealias APNsTransport = @Sendable (URLRequest) async throws -> (statusCode: Int, body: Data)
 
     private let database: DatabaseService
+    private var nativeChat: NativeCompanionChat?
+    private var nativeChatObserver: Task<Void, Never>?
+    private var nativeChatDeltaTails: [Data: [String: String]] = [:]
+    private static let nativeChatDeltaTailLength = 256
     /// The injecting app composition owns this shared runtime; listener activation does not transfer lifetime ownership.
     private let nativeRuntime: NativeRuntimeServices?
-    private let nativeChat: NativeCompanionChat?
-    private var nativeChatSubscription: Task<Void, Never>?
-    private var nativeChatObserver: Task<Void, Never>?
-    private var nativeChatDeltaTails: [String: [String: String]] = [:]
-    private static let nativeChatDeltaTailLength = 256
+    /// Only the native Mac app supplies an opened host for paired turns.
+    private let pairedChatHost: NativeMacRuntimeHost.Opened?
     /// The paired fleet, held only as token digests and per-device push tokens.
     /// When `deviceStoreURL` is set the fleet is durable across restarts, as
     /// `companion/src/devices.ts` keeps it; without one it is memory-only,
@@ -817,7 +818,7 @@ public actor NativeCompanionServer {
         apnsProvider: NativeAPNsProvider? = nil,
         apnsTransport: APNsTransport? = nil,
         nativeRuntime: NativeRuntimeServices? = nil,
-        nativeChat: NativeCompanionChat? = nil,
+        pairedChatHost: NativeMacRuntimeHost.Opened? = nil,
         endpointAdvertisement: CompanionEndpointAdvertisement = CompanionEndpointAdvertisement(),
         onDesktopOpen: (@Sendable () async throws -> Void)? = nil,
         onShutdown: (@Sendable () async -> Void)? = nil,
@@ -853,16 +854,38 @@ public actor NativeCompanionServer {
             return (status, data)
         }
         self.nativeRuntime = nativeRuntime
-        self.nativeChat = nativeChat
+        self.pairedChatHost = pairedChatHost
         self.onDesktopOpen = onDesktopOpen
         self.onShutdown = onShutdown
         self.installedMacBuild = installedMacBuild
     }
 
-    deinit {
-        nativeChatSubscription?.cancel()
-        nativeChatObserver?.cancel()
+    /// Dormant unless a composition explicitly supplies the paired turn broker.
+    static func withPairedChat(
+        database: DatabaseService, pairingCode: String? = nil, nativeChat: NativeCompanionChat
+    ) async -> NativeCompanionServer {
+        let server = NativeCompanionServer(database: database, pairingCode: pairingCode)
+        _ = await server.bindPairedChat(nativeChat, for: database)
+        return server
     }
+
+    func bindPairedChat(_ broker: NativeCompanionChat, for database: DatabaseService) async -> Bool {
+        guard self.database === database else { return false }
+        if let nativeChat { return nativeChat === broker }
+        let events = await broker.events()
+        // A competing attach could have won while observer registration suspended.
+        if let nativeChat { return nativeChat === broker }
+        nativeChat = broker
+        nativeChatObserver = Task { [weak self] in
+            for await event in events {
+                guard !Task.isCancelled else { return }
+                await self?.broadcastNativeChatEvent(event)
+            }
+        }
+        return true
+    }
+
+    deinit { nativeChatObserver?.cancel() }
 
     // MARK: - Security Helpers
 
@@ -1455,31 +1478,29 @@ public actor NativeCompanionServer {
 
         case ("GET", "/api/bots"):
             guard let rawLimit = request.queryItems["messages"] else { return .json(200, bots) }
-            guard let limit = Int(rawLimit), limit >= 0 else {
+            guard rawLimit.utf8.count <= 10, let limit = Int(rawLimit), limit >= 0 else {
                 return .error(400, "messages must be a non-negative whole number")
             }
             do {
                 struct FleetEnvelope: Encodable {
                     let bots: [Bot]
                     let groups: [Room]
+                    let usesChronologicalTranscript: Bool
                     let supportsDirectConversationSend: Bool?
                     let nativeChatTextOnly: Bool?
-                    let usesChronologicalTranscript: Bool
                 }
                 var fleet = try await NativeDesktopFleetSource(database: database)
                     .snapshot(messageLimit: min(limit, 200)).fleet
                 if let nativeChat {
-                    Self.projectNativeChatActivity(
-                        await nativeChat.activeDestinations() + nativeChat.foregroundRoomDestinations(),
-                        otherTurns: await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:],
-                        into: &fleet
-                    )
+                    Self.projectPairedBusy(await nativeChat.activeDestinations(), into: &fleet)
                 }
+                guard authenticatedDevice(request)?.id == device.id else {
+                    return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+                }
+                let pairedWrites = nativeChat == nil ? nil : true
                 return .json(200, FleetEnvelope(
-                    bots: fleet.bots, groups: fleet.groups,
-                    supportsDirectConversationSend: nativeChat == nil ? nil : true,
-                    nativeChatTextOnly: nativeChat == nil ? nil : true,
-                    usesChronologicalTranscript: true
+                    bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true,
+                    supportsDirectConversationSend: pairedWrites, nativeChatTextOnly: pairedWrites
                 ))
             } catch {
                 return .error(500, "failed_to_load_fleet")
@@ -1545,8 +1566,8 @@ public actor NativeCompanionServer {
             if method == "DELETE", let waitId = matchNativeWaitDeleteRoute(path: path) {
                 return await handleCancelNativeWait(id: waitId)
             }
-            if method == "POST", let chatRoute = matchNativeChatRoute(path) {
-                return await handleNativeChatRoute(chatRoute, request: request, deviceID: device.id)
+            if method == "POST", let nativeChat, let route = matchNativeChatRoute(path) {
+                return await handleNativeChatRoute(route, request: request, deviceID: device.id, broker: nativeChat)
             }
             if let threadRoute = matchThreadRoute(method: method, path: path) {
                 return await handleThreadRoute(threadRoute, request: request)
@@ -2207,15 +2228,23 @@ public actor NativeCompanionServer {
 
     private struct NativeChatSendBody: Decodable {
         let threadID: String?
-        let text: String?
-        let requestID: String?
+        let text: String
+        let requestID: String
 
         init(from decoder: Decoder) throws {
             let fields = try NativeChatBodyKey.decodeFields(decoder, allowing: .threadID, .text, .requestID)
             threadID = try? fields.decode(String.self, forKey: .threadID)
             if threadID == nil, fields.contains(.threadID) { throw NativeChatBodyFailure.invalidThreadID }
-            text = try? fields.decode(String.self, forKey: .text)
-            requestID = try? fields.decode(String.self, forKey: .requestID)
+            guard let text = try? fields.decode(String.self, forKey: .text),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  text.utf8.count <= CompanionFieldLimits.messageContent,
+                  !text.utf8.contains(0) else { throw NativeCompanionChat.Failure.invalidPrompt }
+            guard let requestID = try? fields.decode(String.self, forKey: .requestID),
+                  NativeCompanionServer.isValidPairedRequestID(requestID) else {
+                throw NativeCompanionChat.Failure.invalidRequestID
+            }
+            self.text = text
+            self.requestID = requestID
         }
     }
 
@@ -2234,11 +2263,11 @@ public actor NativeCompanionServer {
     private func matchNativeChatRoute(_ path: String) -> NativeChatRoute? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 5 || parts.count == 7, parts[0].isEmpty,
-              parts[1] == "api", Self.isValidIdentifier(String(parts[3])) else { return nil }
+              parts[1] == "api", Self.isValidPairedChatIdentifier(String(parts[3])) else { return nil }
         let id = String(parts[3])
         if parts.count == 7 {
             guard parts[2] == "bots", parts[4] == "threads", parts[6] == "messages",
-                  Self.isValidIdentifier(String(parts[5])) else { return nil }
+                  Self.isValidPairedChatIdentifier(String(parts[5])) else { return nil }
             return .sendBot(id, task: String(parts[5]))
         }
         switch (parts[2], parts[4]) {
@@ -2255,36 +2284,26 @@ public actor NativeCompanionServer {
         case threadMismatch
     }
 
-    private enum ChatStopGeneration {
-        case companion(UUID)
-        case desktop(UUID)
-        case foregroundRoom(UUID)
+    private static func isValidPairedChatIdentifier(_ id: String) -> Bool {
+        id.utf8.count <= CompanionFieldLimits.waitIdentifier && Self.isValidIdentifier(id)
     }
 
-    private func chatStopGeneration(
-        nativeChat: NativeCompanionChat, destination: NativeCompanionChat.Destination
-    ) async -> ChatStopGeneration? {
-        async let companion = nativeChat.generation(for: destination)
-        async let desktop = nativeRuntime?.engineCoordinator.desktopTurnGeneration(for: destination)
-        async let foregroundRoom = nativeChat.foregroundRoomGeneration(for: destination)
-        switch await (companion, desktop, foregroundRoom) {
-        case (let generation?, nil, nil): return .companion(generation)
-        case (nil, let generation?, nil): return .desktop(generation)
-        case (nil, nil, let generation?): return .foregroundRoom(generation)
-        // Observations can straddle a turn change. Stop only an unambiguous owner.
-        default: return nil
+    private static func isValidPairedRequestID(_ id: String) -> Bool {
+        (1...200).contains(id.utf8.count) && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                || $0 == 45 || $0 == 46 || $0 == 58 || $0 == 95
         }
     }
 
     private func handleNativeChatRoute(
-        _ route: NativeChatRoute, request: CompanionHTTPRequest, deviceID: String
+        _ route: NativeChatRoute, request: CompanionHTTPRequest, deviceID: String, broker: NativeCompanionChat
     ) async -> CompanionHTTPResponse {
-        guard let nativeChat else { return .error(404, "no_route") }
         guard let data = request.body else { return .error(400, "A JSON object is required.") }
-        let threadID: String
-        let sendBody: NativeChatSendBody?
         do {
             let decoder = JSONDecoder()
+            let threadID: String
+            let sendBody: NativeChatSendBody?
+            let stopDestination: NativeCompanionChat.Destination?
             switch route {
             case .sendBot, .sendRoom:
                 let body = try decoder.decode(NativeChatSendBody.self, from: data)
@@ -2293,73 +2312,44 @@ public actor NativeCompanionServer {
                 }
                 threadID = selectedThreadID
                 sendBody = body
-            case .stopBot, .stopRoom:
+                stopDestination = nil
+            case .stopBot(let id), .stopRoom(let id):
                 threadID = try decoder.decode(NativeChatStopBody.self, from: data).threadID
                 sendBody = nil
+                if case .stopBot = route { stopDestination = .bot(id: id, threadId: threadID) }
+                else { stopDestination = .room(id: id, threadId: threadID) }
             }
+            guard Self.isValidPairedChatIdentifier(threadID) else {
+                throw NativeChatBodyFailure.invalidThreadID
+            }
+
+            // Pin Stop to the turn seen before the ownership lookups suspend.
+            let stopTarget: NativeCompanionChat.StopTarget?
+            if let stopDestination {
+                stopTarget = await broker.stopTarget(for: stopDestination)
+            } else {
+                stopTarget = nil
+            }
+            let destination = try await nativeChatDestination(route, threadID: threadID)
+            guard authenticatedDevice(request)?.id == deviceID else {
+                return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+            }
+            if let sendBody {
+                let receipt = try await broker.submit(
+                    destination, text: sendBody.text, requestID: sendBody.requestID, deviceID: deviceID
+                )
+                return .json(202, ["threadId": receipt.threadId, "messageId": receipt.messageId])
+            }
+            guard let stopTarget, await broker.interrupt(destination, target: stopTarget) else {
+                return .error(409, "There is no active turn in this conversation.")
+            }
+            return .json(200, ["ok": true, "stopped": true])
         } catch NativeChatBodyFailure.unsupportedFields {
             return .error(400, "Native chat does not support those message options.")
         } catch NativeChatBodyFailure.invalidThreadID {
             return .error(400, "A valid conversation ID is required.")
-        } catch {
+        } catch is DecodingError {
             return .error(400, "A JSON object is required.")
-        }
-        guard Self.isValidIdentifier(threadID) else {
-            return .error(400, "A valid conversation ID is required.")
-        }
-
-        // Capture the turn before resolving ownership through SQLite. If it
-        // finishes during those awaits, this request cannot stop its replacement.
-        let stopGeneration: ChatStopGeneration?
-        switch route {
-        case .stopBot(let id):
-            stopGeneration = await chatStopGeneration(nativeChat: nativeChat, destination: .bot(id: id, threadId: threadID))
-        case .stopRoom(let id):
-            stopGeneration = await chatStopGeneration(nativeChat: nativeChat, destination: .room(id: id, threadId: threadID))
-        default:
-            stopGeneration = nil
-        }
-        do {
-            let destination = try await nativeChatDestination(route, threadID: threadID)
-            await ensureNativeChatObservation()
-            // Resolving the conversation crosses the database actor. A
-            // device revoked during that work must not start a new turn.
-            guard authenticatedDevice(request)?.id == deviceID else {
-                return .error(401, "pair this device from Phone settings in BotFleet on your computer")
-            }
-            switch route {
-            case .sendBot, .sendRoom:
-                guard let text = sendBody?.text,
-                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      text.utf8.count <= CompanionFieldLimits.messageContent,
-                      !text.utf8.contains(0) else {
-                    return .error(400, "A valid message is required.")
-                }
-                guard let requestID = sendBody?.requestID,
-                      NativeCompanionChat.isValidRequestID(requestID) else {
-                    return .error(400, "A valid idempotency key is required.")
-                }
-                let receipt = try await nativeChat.submit(
-                    destination, text: text, requestID: requestID, deviceID: deviceID
-                )
-                return .json(202, receipt)
-            case .stopBot, .stopRoom:
-                let stopped: Bool
-                switch stopGeneration {
-                case .companion(let generation):
-                    stopped = await nativeChat.interrupt(destination, generation: generation)
-                case .desktop(let generation):
-                    stopped = await nativeRuntime?.engineCoordinator.stopDesktopTurn(destination, generation: generation) == true
-                    if stopped { await broadcastNativeChatEvent(.busy(destination, false)) }
-                case .foregroundRoom(let generation):
-                    stopped = await nativeChat.stopForegroundRoom(destination, generation: generation)
-                    if stopped { await broadcastNativeChatEvent(.busy(destination, false)) }
-                case nil:
-                    stopped = false
-                }
-                guard stopped else { return .error(409, "There is no active turn in this conversation.") }
-                return .json(200, ["ok": true, "stopped": true])
-            }
         } catch ChatRouteFailure.missingConversation, NativeCompanionChat.Failure.missingConversation {
             return .error(404, "No such conversation.")
         } catch ChatRouteFailure.threadMismatch {
@@ -2369,11 +2359,9 @@ public actor NativeCompanionServer {
         } catch NativeCompanionChat.Failure.invalidRequestID {
             return .error(400, "A valid idempotency key is required.")
         } catch NativeCompanionChat.Failure.busy {
-            return .error(409, "The bot is already working.")
+            return .error(409, "This conversation is already working.")
         } catch NativeCompanionChat.Failure.conflict {
             return .error(409, "This idempotency key was already used for a different message.")
-        } catch NativeCompanionChat.Failure.unsupportedRoomResponder {
-            return .error(409, "This Mac supports paired room chat with a lead bot.\u{00A0} Choose a lead bot to send here.")
         } catch NativeCompanionChat.Failure.unavailable {
             return .error(503, "This conversation is unavailable on the Mac.")
         } catch {
@@ -2388,132 +2376,100 @@ public actor NativeCompanionServer {
         case .sendBot(let id, let task):
             let bot = try await nativeChatBot(id)
             if let task {
-                guard !task.utf8.elementsEqual(bot.threadId.utf8), threadID.utf8.elementsEqual(task.utf8) else {
+                guard !task.utf8.elementsEqual(bot.threadId.utf8), task.utf8.elementsEqual(threadID.utf8) else {
                     throw ChatRouteFailure.threadMismatch
                 }
-            } else if !threadID.utf8.elementsEqual(bot.threadId.utf8) {
+            } else if !bot.threadId.utf8.elementsEqual(threadID.utf8) {
                 throw ChatRouteFailure.threadMismatch
             }
-            return try await ownedBotChat(id: id, threadID: task ?? bot.threadId)
+            return try await ownedBotChat(id: id, threadID: threadID)
         case .stopBot(let id):
-            let bot = try await nativeChatBot(id)
-            return try await ownedBotChat(id: bot.id, threadID: threadID)
+            _ = try await nativeChatBot(id)
+            return try await ownedBotChat(id: id, threadID: threadID)
         case .sendRoom(let id), .stopRoom(let id):
             let room = try await nativeChatRoom(id)
-            guard threadID.utf8.elementsEqual(room.threadId.utf8) else { throw ChatRouteFailure.threadMismatch }
-            guard let thread = try await database.loadThread(id: room.threadId), thread.botId == nil else {
+            guard room.threadId.utf8.elementsEqual(threadID.utf8) else { throw ChatRouteFailure.threadMismatch }
+            guard let thread = try await database.loadThread(id: threadID),
+                  thread.id.utf8.elementsEqual(threadID.utf8), thread.botId == nil else {
                 throw ChatRouteFailure.missingConversation
             }
-            return .room(id: id, threadId: room.threadId)
+            return .room(id: id, threadId: threadID)
         }
     }
 
     private func ownedBotChat(id: String, threadID: String) async throws -> NativeCompanionChat.Destination {
         guard let thread = try await database.loadThread(id: threadID),
+              thread.id.utf8.elementsEqual(threadID.utf8),
               thread.botId?.utf8.elementsEqual(id.utf8) == true else {
             throw ChatRouteFailure.missingConversation
         }
-        return .bot(id: id, threadId: thread.id)
+        return .bot(id: id, threadId: threadID)
     }
 
     private func nativeChatBot(_ id: String) async throws -> Bot {
-        guard let record = try await database.loadBot(id: id),
+        guard let record = try await database.loadBot(id: id), record.id.utf8.elementsEqual(id.utf8),
               let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
-              bot.id == id, record.threadId == nil || record.threadId == bot.threadId else {
+              bot.id.utf8.elementsEqual(id.utf8),
+              record.threadId == nil || record.threadId?.utf8.elementsEqual(bot.threadId.utf8) == true else {
             throw ChatRouteFailure.missingConversation
         }
         return bot
     }
 
     private func nativeChatRoom(_ id: String) async throws -> Room {
-        guard let room = try await database.loadRoom(id: id) else {
+        guard let room = try await database.loadNativeRoom(id: id), room.id.utf8.elementsEqual(id.utf8) else {
             throw ChatRouteFailure.missingConversation
         }
         return room
     }
 
-    static func projectNativeChatActivity(
-        _ active: [NativeCompanionChat.Destination], otherTurns: [String: String], into fleet: inout Fleet
-    ) {
-        let roomThreads = Set(fleet.groups.map(\.threadId))
-        var busyBotThreads: [String: String] = [:]
-        for (thread, owner) in otherTurns.sorted(by: { $0.key < $1.key }) where !roomThreads.contains(thread) {
-            if busyBotThreads[owner] == nil { busyBotThreads[owner] = thread }
-        }
-        var workingRooms: Set<NativeCompanionChat.Destination> = []
-        for destination in active {
-            switch destination {
-            case .bot(let id, let threadID): busyBotThreads[id] = threadID
-            case .room: workingRooms.insert(destination)
-            }
-        }
-        for index in fleet.bots.indices {
-            guard let threadID = busyBotThreads[fleet.bots[index].id] else { continue }
+    private static func projectPairedBusy(_ active: [NativeCompanionChat.Destination], into fleet: inout Fleet) {
+        // Busy is per conversation: only a turn on the bot's main thread
+        // marks the bot busy, because the phone reads that flag against the
+        // main conversation.  A task-thread turn must not block sends to
+        // the main conversation the broker would admit.
+        let workingBots = Set(active.compactMap { destination -> String? in
+            guard case .bot(let id, let threadId) = destination else { return nil }
+            return "\(id)\u{0}\(threadId)"
+        })
+        for index in fleet.bots.indices
+        where workingBots.contains("\(fleet.bots[index].id)\u{0}\(fleet.bots[index].threadId)") {
             fleet.bots[index].busy = true
-            fleet.bots[index].inflightThreadId = threadID
         }
         for index in fleet.groups.indices {
             let room = fleet.groups[index]
-            if workingRooms.contains(.room(id: room.id, threadId: room.threadId)) || otherTurns[room.threadId] != nil {
+            if active.contains(.room(id: room.id, threadId: room.threadId)) {
                 fleet.groups[index].working = true
-            }
-        }
-    }
-
-    private func ensureNativeChatObservation() async {
-        guard let nativeChat, nativeChatObserver == nil else { return }
-        if nativeChatSubscription == nil {
-            nativeChatSubscription = Task { [weak self] in
-                let events = await nativeChat.events()
-                guard !Task.isCancelled else { return }
-                await self?.observeNativeChat(events)
-            }
-        }
-        await nativeChatSubscription?.value
-    }
-
-    private func observeNativeChat(_ events: AsyncStream<NativeCompanionChat.Event>) {
-        // This follows the server object's lifetime, not an individual
-        // socket. Reconnecting phones can replay the events a turn produced.
-        nativeChatObserver = Task { [weak self] in
-            for await event in events {
-                guard !Task.isCancelled else { return }
-                await self?.broadcastNativeChatEvent(event)
             }
         }
     }
 
     private func broadcastNativeChatEvent(_ event: NativeCompanionChat.Event) async {
         switch event {
+        case .foregroundTerminal(let destination, let ending):
+            // A replacement already captured by either owner has its own lifecycle.
+            guard let nativeChat, await !nativeChat.activeDestinations().contains(destination) else { return }
+            let event = RuntimeEvent(type: ending.rawValue, threadId: destination.threadId)
+            broadcastNativeChatPayload(event, kind: "runtime", key: "event")
         case .busy(.bot(let id, _), _):
-            guard var bot = try? await NativeDesktopFleetSource(database: database).botSummary(id: id) else { return }
-            bot.busy = false
-            bot.inflightThreadId = nil
-            let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
-            for thread in otherTurns.keys.sorted() where otherTurns[thread] == id {
-                if (try? await database.loadThread(id: thread))?.botId == id {
-                    bot.busy = true
-                    bot.inflightThreadId = thread
-                    break
-                }
-            }
-            // A delivery may lag behind either completion or a replacement
-            // admission. Refresh the live reservation rather than replaying
-            // the busy flag that was true when the event was queued.
-            for case .bot(let activeID, let activeThread) in await nativeChat?.activeDestinations() ?? []
-                where activeID == id {
-                bot.busy = true
-                bot.inflightThreadId = activeThread
-                break
+            guard var bot = try? await nativeChatBot(id),
+                  let nativeChat else { return }
+            // The bot DTO already carries its task list; a busy transition
+            // does not re-read every owned thread to rebuild it.  The full
+            // list is refreshed by the fleet snapshot, not by turn events.
+            bot.messages = nil
+            bot.hasMore = nil
+            bot.busy = await nativeChat.activeDestinations().contains { destination in
+                guard case .bot(let activeID, let activeThreadId) = destination else { return false }
+                return activeID.utf8.elementsEqual(id.utf8)
+                    && activeThreadId.utf8.elementsEqual(bot.threadId.utf8)
             }
             broadcastNativeChatPayload(bot, kind: "bot", key: "bot")
-        case .busy(.room(let id, _), _):
-            guard var room = try? await nativeChatRoom(id) else { return }
-            let otherTurns = await nativeRuntime?.engineCoordinator.nonCompanionTurns() ?? [:]
-            let active = await nativeChat?.activeDestinations() ?? []
-            let foreground = await nativeChat?.foregroundRoomDestinations() ?? []
-            let destination = NativeCompanionChat.Destination.room(id: id, threadId: room.threadId)
-            room.working = otherTurns[room.threadId] != nil || active.contains(destination) || foreground.contains(destination)
+        case .busy(.room(let id, let threadID), _):
+            guard var room = try? await nativeChatRoom(id), room.threadId.utf8.elementsEqual(threadID.utf8),
+                  let nativeChat else { return }
+            room.working = await nativeChat.activeDestinations().contains(.room(id: id, threadId: threadID))
+            if !room.isWorking { room.busyBotId = nil }
             room.messages = nil
             room.hasMore = nil
             broadcastNativeChatPayload(room, kind: "group", key: "group")
@@ -2525,42 +2481,55 @@ public actor NativeCompanionServer {
             room.messages = nil
             room.hasMore = nil
             broadcastNativeChatPayload(room, kind: "group", key: "group")
-        case .frame(.message(let threadID, var message)):
-            if message.role == .bot {
-                message.text = message.text.map(Redact.redactSecretsInText)
-            }
-            broadcastNativeChatPayload(message, kind: "message", key: "message", threadID: threadID)
+        case .frame(.message(let threadID, let message)):
+            broadcastPairedChatMessage(message, kind: "message", threadID: threadID)
+        case .frame(.messagePatch(let threadID, let message)):
+            broadcastPairedChatMessage(message, kind: "message.patch", threadID: threadID)
         case .frame(.runtime(let event)):
-            broadcastNativeChatPayload(redactNativeChatRuntimeEvent(event), kind: "runtime", key: "event")
+            if let projected = redactNativeChatRuntimeEvent(event) {
+                broadcastNativeChatPayload(projected, kind: "runtime", key: "event")
+            }
         case .frame:
             break
         }
     }
 
-    private func redactNativeChatRuntimeEvent(_ event: RuntimeEvent) -> RuntimeEvent {
+    private func broadcastPairedChatMessage(_ message: Message, kind: String, threadID: String) {
+        guard message.kind == .text else { return }
+        // Only the fields of a plain chat line cross the paired stream.
+        // Persisted read surfaces are outside this projection.
+        var line = Message(id: message.id, role: message.role, kind: .text, at: message.at)
+        line.text = message.role == .user ? message.text : message.text.map(Redact.redactSecretsInText)
+        if var sender = message.from {
+            sender.name = Redact.redactSecretsInText(sender.name)
+            line.from = sender
+        }
+        broadcastNativeChatPayload(line, kind: kind, key: "message", threadID: threadID)
+    }
+
+    private func redactNativeChatRuntimeEvent(_ event: RuntimeEvent) -> RuntimeEvent? {
+        let threadKey = Data(event.threadId.utf8)
         switch event.type {
         case "turn.completed", "turn.failed", "turn.aborted":
-            nativeChatDeltaTails.removeValue(forKey: event.threadId)
-            return event
+            nativeChatDeltaTails.removeValue(forKey: threadKey)
+            return RuntimeEvent(type: event.type, threadId: event.threadId)
         case "content.delta":
-            guard let delta = event.delta, let kind = event.streamKind else { return event }
-            let tail = nativeChatDeltaTails[event.threadId]?[kind] ?? ""
+            guard let delta = event.delta, let kind = event.streamKind,
+                  ["assistant_text", "reasoning_text"].contains(kind) else { return nil }
+            let tail = nativeChatDeltaTails[threadKey]?[kind] ?? ""
             let joined = tail + delta
-            nativeChatDeltaTails[event.threadId, default: [:]][kind] = String(
+            nativeChatDeltaTails[threadKey, default: [:]][kind] = String(
                 decoding: joined.utf16.suffix(Self.nativeChatDeltaTailLength), as: UTF16.self
             )
             let redactedTail = Redact.redactSecretsInText(tail)
             let redactedJoined = Redact.redactSecretsInText(joined)
-            // If a match began in an earlier delta its already-published
-            // prefix no longer agrees with the redacted text. Send nothing
-            // for this delta; the settled message carries the masked value.
-            var redacted = event
-            redacted.delta = redactedJoined.utf16.starts(with: redactedTail.utf16)
-                ? String(decoding: redactedJoined.utf16.dropFirst(redactedTail.utf16.count), as: UTF16.self)
-                : ""
-            return redacted
+            // A match starting in a preceding delta cannot overwrite its
+            // visible prefix. The settled message carries the masked value.
+            guard redactedJoined.utf16.starts(with: redactedTail.utf16) else { return nil }
+            let projected = String(decoding: redactedJoined.utf16.dropFirst(redactedTail.utf16.count), as: UTF16.self)
+            return RuntimeEvent(type: event.type, threadId: event.threadId, delta: projected, streamKind: kind)
         default:
-            return event
+            return nil
         }
     }
 
@@ -2718,11 +2687,7 @@ public actor NativeCompanionServer {
             }
 
         case .postMessage(let threadId):
-            // Native chat writes only through the broker, which owns the
-            // prompt identity, thread owner and actual engine admission.
-            guard nativeChat == nil else {
-                return .error(403, "Use the bot or room Send action for this conversation.")
-            }
+            guard nativeChat == nil else { return .error(403, "Use the bot or room Send action for this conversation.") }
             struct PostMessagePayload: Decodable {
                 let id: String?
                 let role: String?
@@ -2792,9 +2757,7 @@ public actor NativeCompanionServer {
             }
 
         case .interruptThread(let threadId):
-            guard nativeChat == nil else {
-                return .error(403, "Use the bot or room Stop action for this conversation.")
-            }
+            guard nativeChat == nil else { return .error(403, "Use the bot or room Stop action for this conversation.") }
             struct InterruptPayload: Encodable {
                 let ok: Bool
                 let threadId: String
@@ -2866,7 +2829,10 @@ public actor NativeCompanionServer {
             nwPort = resolved
         }
         try await nativeRuntime?.activate(pollIntervalSeconds: 1)
-        await ensureNativeChatObservation()
+        guard generation == listenerGeneration else { throw CancellationError() }
+        if nativeChat == nil, let pairedChatHost {
+            _ = await pairedChatHost.attachPairedChat(to: self)
+        }
         guard generation == listenerGeneration else { throw CancellationError() }
         let listener = try NWListener(using: .tcp, on: nwPort)
         // Loopback by default: the cleartext device port must not be reachable
@@ -3219,9 +3185,7 @@ public actor NativeCompanionServer {
 
     public static func serializeHTTPResponse(_ response: CompanionHTTPResponse) -> Data {
         var head = "HTTP/1.1 \(response.statusCode) \(reasonPhrase(for: response.statusCode))\r\n"
-        // This serializer writes one response per socket. Live SSE writes its own headers.
-        var headers = response.headers.filter { $0.key.lowercased() != "connection" }
-        headers["Connection"] = "close"
+        var headers = response.headers
         for (key, value) in privateResponseHeaders
         where !headers.keys.contains(where: { $0.lowercased() == key.lowercased() }) {
             headers[key] = value
