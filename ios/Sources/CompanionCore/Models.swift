@@ -297,6 +297,11 @@ public struct SendMessageResult: Codable, Hashable, Sendable {
     public var queueId: String?
     public var threadId: String?
     public var ignored: String?
+    /// The durable ID the prompt was stored under, when the host reports it.
+    /// The phone keys its pending row on its idempotency key; when the host
+    /// stored the prompt under a different ID, the row is rekeyed to this one
+    /// so the echoed prompt retires it.
+    public var messageId: String?
 }
 
 // MARK: - Bots and rooms

@@ -194,6 +194,17 @@ public struct CompanionState: Sendable {
     }
 
     /// Swap a local pending id for the 202 `queueId` so drain can retire it.
+    /// Point an idle pending row at the durable ID the host stored the
+    /// prompt under, without marking it queued: the row retires when the
+    /// echoed prompt with that ID lands in the transcript.
+    public mutating func rekeyPendingSend(threadId: String, from localId: String, to messageId: String) {
+        var list = pendingQueued[threadId] ?? []
+        if let index = list.firstIndex(where: { $0.queueId == localId }) {
+            list[index].queueId = messageId
+            pendingQueued[threadId] = list
+        }
+    }
+
     public mutating func promotePendingSend(threadId: String, from localId: String, to queueId: String) {
         if consumedQueueIds.contains(queueId) {
             cancelPendingQueued(threadId: threadId, queueId: localId)

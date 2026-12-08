@@ -2138,6 +2138,9 @@ final class Session: ObservableObject {
                     guard chatRouteGeneration == routeGeneration else {
                         return MessageSendOutcome(ok: true, clientNonce: localId)
                     }
+                    if let messageId = result.messageId, !messageId.isEmpty, messageId != localId {
+                        state.rekeyPendingSend(threadId: threadId, from: localId, to: messageId)
+                    }
                     if result.queued == true, let queueId = result.queueId, !queueId.isEmpty {
                         let dest = result.threadId ?? threadId
                         if dest != threadId {
@@ -2832,9 +2835,17 @@ final class Session: ObservableObject {
     }
 
     func interrupt(bot: Bot) async {
+        await interrupt(bot: bot, threadId: bot.threadId)
+    }
+
+    /// Stop the turn admitted on one of the bot's conversations, which is
+    /// not always the bot's main thread: a send into a viewed conversation
+    /// starts its turn under that conversation, and Stop must address it
+    /// there or the broker answers that no turn is active.
+    func interrupt(bot: Bot, threadId: String) async {
         guard let client else { return }
         do {
-            try await client.interrupt(botId: bot.id, threadId: bot.threadId)
+            try await client.interrupt(botId: bot.id, threadId: threadId)
         } catch let error as APIError where error.isUnauthorized {
             status = .unauthorized
         } catch let error as APIError where error.isConflict {
