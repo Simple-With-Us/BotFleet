@@ -4,7 +4,10 @@
 // refused before it pays for an answer.
 import { describe, expect, it } from "vitest";
 
-import { answerSideQuestion, dropSideQuestion, sideQuestionRequest, type SideQuestionDeps, type SideQuestionResult } from "./side-question.ts";
+import {
+  answerSideQuestion, dropSideQuestion, sideQuestionRequest, sideQuestionSelection,
+  type SideQuestionDeps, type SideQuestionResult,
+} from "./side-question.ts";
 import { createSideConversations } from "./side-conversations.ts";
 import { SIDE_QUESTION_MAX_EXCHANGES, type SideContextRow } from "../shared/side-question.ts";
 
@@ -39,6 +42,28 @@ function fixture(overrides: Partial<SideQuestionDeps> = {}) {
   };
   return { deps, prompts, transcript };
 }
+
+describe("sideQuestionSelection", () => {
+  it("answers on the task's own model when the task has one", () => {
+    const selection = sideQuestionSelection(
+      { modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } },
+      { modelSelection: { instanceId: "minimax", model: "minimax-m2" } }
+    );
+    expect(selection).toEqual({ instanceId: "minimax", model: "minimax-m2" });
+  });
+
+  it("answers on the bot's model when the task has none", () => {
+    const selection = sideQuestionSelection(
+      { modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } },
+      undefined
+    );
+    expect(selection).toEqual({ instanceId: "claude", model: "claude-sonnet-5" });
+  });
+
+  it("has no engine when neither the task nor the bot names one", () => {
+    expect(sideQuestionSelection({}, undefined)).toBeUndefined();
+  });
+});
 
 describe("answerSideQuestion", () => {
   it("answers beside the conversation and never writes into it", async () => {

@@ -5,6 +5,7 @@ import {
   type SideContextRow, type SideQuestionAnswer,
 } from "../shared/side-question.ts";
 import { sideConversationFull, type SideConversations } from "./side-conversations.ts";
+import type { ModelSelection } from "./contracts.ts";
 
 export const SIDE_QUESTION_PATH = "/api/side-question";
 export const SIDE_QUESTION_TIMEOUT_MS = 120_000;
@@ -29,8 +30,10 @@ export type SideQuestionOwner = z.infer<typeof sideQuestionDrop>;
 export interface SideQuestionDeps {
   /** The bot's name, when this thread is one of its own conversations. */
   ownerName(botId: string, threadId: string): string | null;
-  /** The conversation's messages on its active branch. */
-  messages(threadId: string): readonly SideContextRow[];
+  /** The conversation's messages on its active branch, up to the anchor the
+   *  side conversation started at.  Only the rows a side question reads are
+   *  returned:  the text rows at or before the anchor. */
+  messages(threadId: string, anchorId?: string): readonly SideContextRow[];
   /** A tool-free one-off call on this conversation's own engine, or null when it has none.
    *  The fork's engines take a prompt and nothing else, so the answer's own
    *  ceiling is the character clip, not a token count. */
@@ -62,7 +65,7 @@ export async function answerSideQuestion(deps: SideQuestionDeps, request: SideQu
   // Checked before the call, so a full conversation never pays for an answer it cannot keep.
   if (side && sideConversationFull(side)) return { status: 409, body: { error: "That side question has too many answers." } };
   if (side && answering.has(side.id)) return { status: 409, body: { error: "That side question is still being answered." } };
-  const context = sideContext(deps.messages(threadId), side?.anchorId);
+  const context = sideContext(deps.messages(threadId, side?.anchorId), side?.anchorId);
   if (!context) return { status: side ? 404 : 409, body: { error: side ? "That side question has ended." : "That conversation has no words to read yet." } };
   const refused = deps.refusal(botId, threadId);
   if (refused) return { status: 409, body: { error: refused } };
@@ -96,6 +99,16 @@ export function dropSideQuestion(deps: SideQuestionDeps, sideId: string, owner: 
 }
 
 const SIDE_QUESTION_TIMEOUT = "the side question timed out";
+
+/** The engine a side question answers on:  the task's own model when the
+ *  task has one, and the bot's otherwise.  A task that runs on its own model
+ *  answers its side questions there too. */
+export function sideQuestionSelection(
+  bot: { modelSelection?: ModelSelection },
+  task: { modelSelection?: ModelSelection } | undefined,
+): ModelSelection | undefined {
+  return task?.modelSelection ?? bot.modelSelection;
+}
 
 /** The engines of this fork take no options, so the answer's own ceiling is a timeout. */
 async function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
