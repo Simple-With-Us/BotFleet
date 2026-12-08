@@ -985,13 +985,17 @@ public actor DatabaseService {
     /// and the insert together even when a second SQLite connection writes.
     /// Return the committed record with its resolved parent link.
     @discardableResult
-    func saveNativeRoomMessage(_ message: MessageRecord, roomId: String) throws -> MessageRecord {
+    func saveNativeRoomMessage(_ message: MessageRecord, roomId: String, requireNewID: Bool = false) throws -> MessageRecord {
         guard !message.id.isEmpty, !message.id.utf8.contains(0), message.createdAt.isFinite else {
             throw DatabaseError.executionFailed("Invalid native room message record")
         }
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
-            guard let room = try loadNativeRoom(id: roomId) ?? loadRoom(id: roomId) else { throw DatabaseError.notFound }
+            var room = try loadNativeRoom(id: roomId)
+            if !requireNewID && room == nil {
+                room = try loadRoom(id: roomId)
+            }
+            guard let room else { throw DatabaseError.notFound }
             guard room.threadId.utf8.elementsEqual(message.threadId.utf8) else {
                 throw DatabaseError.executionFailed("Room message targets a different thread")
             }
@@ -1010,7 +1014,15 @@ public actor DatabaseService {
                 activeLeafId: message.activeLeafId,
                 metadataJSON: String(decoding: try JSONSerialization.data(withJSONObject: metadata), as: UTF8.self)
             )
-            try insertMessage(stored)
+            if requireNewID {
+                guard try writeMessage(stored, insertOnly: true) else {
+                    throw EngineDriverError.protocolError(
+                        code: "duplicate_user_message_id", message: "The message ID is already in use"
+                    )
+                }
+            } else {
+                try insertMessage(stored)
+            }
             try execute(sql: "COMMIT;")
             return stored
         } catch {
@@ -1050,6 +1062,22 @@ public actor DatabaseService {
 
     public func insertMessage(_ message: MessageRecord) throws {
         _ = try writeMessage(message, insertOnly: false)
+    }
+
+    /// Claims the message ID without overwriting any existing row.
+    func insertMessageIfAbsent(_ message: MessageRecord) throws -> Bool {
+        guard !message.id.isEmpty, !message.id.utf8.contains(0) else {
+            throw DatabaseError.executionFailed("Invalid native message ID")
+        }
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let inserted = try writeMessage(message, insertOnly: true)
+            try execute(sql: "COMMIT;")
+            return inserted
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
     }
 
     enum CompanionPromptClaim: Sendable {
@@ -1266,6 +1294,51 @@ public actor DatabaseService {
     /// drops the latest messages; a window opens on the end of a conversation.
     public func loadRecentMessages(forThread threadId: String, limit: Int = 100) throws -> (messages: [MessageRecord], hasMore: Bool) {
         try loadMessagePage(forThread: threadId, limit: limit, before: nil)
+    }
+
+    /// The newest `limit` messages for each of several threads, read with a
+    /// single window-function query instead of one page query per thread.
+    /// Threads with no stored messages map to an empty page.
+    func loadRecentMessages(
+        forThreads threadIds: [String], limit: Int = 100
+    ) throws -> [String: (messages: [MessageRecord], hasMore: Bool)] {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let ids = threadIds.filter { !$0.utf8.contains(0) }
+        guard !ids.isEmpty else { return [:] }
+        let pageSize = min(max(limit, 0), Int(Int32.max) - 1)
+        let placeholders = ids.map { _ in "?" }.joined(separator: ",")
+        let sql = """
+        SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json
+        FROM (
+            SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json,
+                   ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY created_at DESC, id DESC) AS rn
+            FROM messages
+            WHERE thread_id IN (\(placeholders))
+        )
+        WHERE rn <= ?
+        ORDER BY thread_id, created_at DESC, id DESC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        for (index, id) in ids.enumerated() {
+            sqlite3_bind_text(stmt, Int32(index + 1), (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        }
+        // One row past the page per thread says whether older messages exist.
+        sqlite3_bind_int(stmt, Int32(ids.count + 1), Int32(pageSize + 1))
+        let rows = try readMessageRows(stmt)
+        var pages: [String: (messages: [MessageRecord], hasMore: Bool)] = [:]
+        for id in ids { pages[id] = ([], false) }
+        var grouped: [String: [MessageRecord]] = [:]
+        for row in rows { grouped[row.threadId, default: []].append(row) }
+        for (id, newestFirst) in grouped {
+            let hasMore = newestFirst.count > pageSize
+            let kept = hasMore ? Array(newestFirst.dropLast()) : newestFirst
+            pages[id] = (Array(kept.reversed()), hasMore)
+        }
+        return pages
     }
 
     /// The `limit` messages immediately before a cursor in this thread.
@@ -2453,6 +2526,36 @@ public actor DatabaseService {
         }
     }
 
+    func loadLegacyRoom(id: String) throws -> Room? {
+        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+            SELECT thread_id, raw_json FROM rooms WHERE id = ?1
+            AND NOT EXISTS (
+                SELECT 1 FROM native_rooms WHERE native_rooms.id = rooms.id OR native_rooms.thread_id = rooms.thread_id
+            );
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            guard let threadID = sqlite3_column_text(stmt, 0), let rawJSON = sqlite3_column_text(stmt, 1),
+                  let room = try? JSONDecoder().decode(Room.self, from: Data(String(cString: rawJSON).utf8)),
+                  room.id.utf8.elementsEqual(id.utf8),
+                  room.threadId.utf8.elementsEqual(String(cString: threadID).utf8) else { return nil }
+            return room
+        case SQLITE_DONE:
+            return nil
+        default:
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     public func loadBots() throws -> [StoredBotRecord] {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         let sql = "SELECT id, name, thread_id, created_at, snoozed_until, raw_json FROM bots ORDER BY created_at ASC, id ASC;"
@@ -2464,22 +2567,38 @@ public actor DatabaseService {
 
         var results: [StoredBotRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = String(cString: sqlite3_column_text(stmt, 0))
-            let name = String(cString: sqlite3_column_text(stmt, 1))
-            let threadId = sqlite3_column_type(stmt, 2) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 2)) : nil
-            let createdAt = sqlite3_column_double(stmt, 3)
-            let snoozedUntil = sqlite3_column_type(stmt, 4) != SQLITE_NULL ? sqlite3_column_double(stmt, 4) : nil
-            let rawJSON = String(cString: sqlite3_column_text(stmt, 5))
-            results.append(StoredBotRecord(
-                id: id,
-                name: name,
-                threadId: threadId,
-                createdAt: createdAt,
-                snoozedUntil: snoozedUntil,
-                rawJSON: rawJSON
-            ))
+            results.append(storedBot(from: stmt))
         }
         return results
+    }
+
+    func loadBot(id: String) throws -> StoredBotRecord? {
+        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = "SELECT id, name, thread_id, created_at, snoozed_until, raw_json FROM bots WHERE id = ?1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return storedBot(from: stmt)
+        case SQLITE_DONE: return nil
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    private func storedBot(from stmt: OpaquePointer?) -> StoredBotRecord {
+        let id = String(cString: sqlite3_column_text(stmt, 0))
+        let name = String(cString: sqlite3_column_text(stmt, 1))
+        let threadId = sqlite3_column_type(stmt, 2) != SQLITE_NULL ? String(cString: sqlite3_column_text(stmt, 2)) : nil
+        let createdAt = sqlite3_column_double(stmt, 3)
+        let snoozedUntil = sqlite3_column_type(stmt, 4) != SQLITE_NULL ? sqlite3_column_double(stmt, 4) : nil
+        let rawJSON = String(cString: sqlite3_column_text(stmt, 5))
+        return StoredBotRecord(
+            id: id, name: name, threadId: threadId, createdAt: createdAt, snoozedUntil: snoozedUntil, rawJSON: rawJSON
+        )
     }
 
     public func upsertRoutine(_ routine: StoredRoutineRecord) throws {
