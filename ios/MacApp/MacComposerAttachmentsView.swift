@@ -47,7 +47,6 @@ struct MacAttachmentDropTarget: ViewModifier {
             }
             .onPasteCommand(of: [.fileURL]) { providers in
                 Task { await session.addPendingAttachments(await MacAttachmentFiles.urls(from: providers)) }
-                return true
             }
     }
 }
