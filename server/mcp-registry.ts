@@ -48,9 +48,9 @@ export function isRemoteMcpServer(server: McpServerSpec): server is RemoteMcpSpe
   return "url" in server;
 }
 
-/** How many MCP servers one bot may hold.  Upstream OpenMausBot dropped the
- * per-bot cap in v0.1.195 (upstream #8574):  a bot can use as many MCP servers as
- * the install holds, and the install-wide limit of 100 is what remains.  The
+/** How many MCP servers one bot may hold.  Upstream OpenMausBot dropped the
+ * per-bot cap in v0.1.195 (upstream #8574):  a bot can use as many MCP servers as
+ * the install holds, and the install-wide limit of 100 is what remains.  The
  * bot profile schema, the workspace registry and the bot patch schema all read
  * this one constant, so none of them can drift from the others.
  */
