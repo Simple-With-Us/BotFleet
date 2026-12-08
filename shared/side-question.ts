@@ -33,11 +33,12 @@ export const SIDE_QUESTION_MAX_CHARS = 4_000;
 export const SIDE_QUESTION_MAX_EXCHANGES = 20;
 export const SIDE_CONTEXT_MESSAGES = 10;
 const SIDE_CONTEXT_CHARS = 2_000;
+/** The most an answer may be.  Upstream caps one at 4,000 tokens, thinking
+ *  included where the provider counts it;  the fork's engines take a prompt
+ *  and nothing else, so the character clip is the only ceiling there is. */
 const SIDE_ANSWER_CHARS = 20_000;
 /** An earlier side answer as the next question reads it: enough to follow up on, not the whole of a long one. */
 const SIDE_EARLIER_CHARS = 2_000;
-/** What one answer may cost, thinking included where the provider counts it: a side answer is meant to be short. */
-export const SIDE_ANSWER_MAX_TOKENS = 4_000;
 /** What names a side conversation:  letters, digits, a dash and an underscore. */
 export const SIDE_ID_PATTERN = /^[\w-]{1,100}$/;
 

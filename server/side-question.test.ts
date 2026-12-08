@@ -134,6 +134,17 @@ describe("answerSideQuestion", () => {
     expect(after.status).toBe(404);
   });
 
+  it("takes a deleted bot's side conversations with it", async () => {
+    // The bot is gone, so the answers kept beside its conversations go too.
+    const conversations = createSideConversations();
+    const { deps } = fixture({ conversations });
+    const first = await answerSideQuestion(deps, { botId: "bot-a", threadId: "t1", text: "And who watches it?" });
+    const sideId = sideIdOf(first);
+    conversations.dropBot("bot-a");
+    const after = await answerSideQuestion(deps, { botId: "bot-a", threadId: "t1", text: "Still there?", sideId });
+    expect(after.status).toBe(404);
+  });
+
   it("will not end another conversation's side question", async () => {
     const { deps } = fixture();
     const first = await answerSideQuestion(deps, { botId: "bot-a", threadId: "t1", text: "And who watches it?" });
