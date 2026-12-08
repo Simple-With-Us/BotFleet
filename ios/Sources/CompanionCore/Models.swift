@@ -314,6 +314,16 @@ public struct ModelSelection: Codable, Hashable, Sendable {
     public var effort: String?
     /// A model class this entry floats on ("Latest Sonnet" is `latest: "sonnet"`).
     public var latest: String?
+    /// The most input tokens this entry may read, when the person sets a
+    /// ceiling under the model's published window.
+    ///
+    /// The harness stores and reads these two, so they travel with the
+    /// selection:  a build that dropped them would quietly raise a ceiling
+    /// the person had set.
+    public var contextCap: Int?
+    /// The most output tokens this entry may write, when the person sets a
+    /// ceiling under the model's own limit.
+    public var maxOutputTokens: Int?
     public var fallbacks: [ModelSelection]?
 
     public init(
@@ -321,12 +331,16 @@ public struct ModelSelection: Codable, Hashable, Sendable {
         model: String,
         effort: String? = nil,
         latest: String? = nil,
+        contextCap: Int? = nil,
+        maxOutputTokens: Int? = nil,
         fallbacks: [ModelSelection]? = nil
     ) {
         self.instanceId = instanceId
         self.model = model
         self.effort = effort
         self.latest = latest
+        self.contextCap = contextCap
+        self.maxOutputTokens = maxOutputTokens
         self.fallbacks = fallbacks
     }
 
@@ -335,6 +349,8 @@ public struct ModelSelection: Codable, Hashable, Sendable {
         case model
         case effort
         case latest
+        case contextCap
+        case maxOutputTokens
         case fallbacks
     }
 
@@ -344,6 +360,8 @@ public struct ModelSelection: Codable, Hashable, Sendable {
         let rawModel = try container.decode(String.self, forKey: .model)
         self.effort = try container.decodeIfPresent(String.self, forKey: .effort)
         let rawLatest = try container.decodeIfPresent(String.self, forKey: .latest)
+        self.contextCap = try container.decodeIfPresent(Int.self, forKey: .contextCap)
+        self.maxOutputTokens = try container.decodeIfPresent(Int.self, forKey: .maxOutputTokens)
         self.fallbacks = try container.decodeIfPresent([ModelSelection].self, forKey: .fallbacks)
 
         if let rawLatest, !rawLatest.isEmpty {
@@ -364,6 +382,8 @@ public struct ModelSelection: Codable, Hashable, Sendable {
         try container.encode(model, forKey: .model)
         try container.encodeIfPresent(effort, forKey: .effort)
         try container.encodeIfPresent(latest, forKey: .latest)
+        try container.encodeIfPresent(contextCap, forKey: .contextCap)
+        try container.encodeIfPresent(maxOutputTokens, forKey: .maxOutputTokens)
         try container.encodeIfPresent(fallbacks, forKey: .fallbacks)
     }
 }

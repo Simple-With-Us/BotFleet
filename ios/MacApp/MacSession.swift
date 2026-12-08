@@ -215,6 +215,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// instanceId to driver kind, from the same instance list as `modelWindows`.
     /// Empty until that list arrives, and never guessed from the instance id.
     @Published public private(set) var instanceDriverKinds: [String: String] = [:]
+    /// The engines the harness offers, with the models each one has.
+    /// Empty until that list arrives.
+    @Published public private(set) var modelInstances: [Instance] = []
     /// Bumped whenever something asks the composer to take the keyboard.
     @Published public var composerFocusToken: Int = 0
 
@@ -3269,6 +3272,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
         modelWindows = next
         instanceDriverKinds = kinds
+        modelInstances = list.instances
     }
 
     /// Nil means compact started.  A string is the reason it did not.

@@ -9,6 +9,9 @@ struct MacBotEditorSheet: View {
     @State private var title: String
     @State private var description: String
     @State private var notifications: Bool
+    /// The model this bot runs on, with the fallbacks it falls over to.
+    @State private var primaryModel: ModelSelection
+    @State private var modelFallbacks: [ModelSelection]
     @State private var isSaving = false
     @State private var failure: String?
 
@@ -20,6 +23,9 @@ struct MacBotEditorSheet: View {
         _title = State(initialValue: target.bot?.title ?? "")
         _description = State(initialValue: target.bot?.description ?? "")
         _notifications = State(initialValue: target.bot?.notifications ?? false)
+        let saved = target.bot?.modelSelection
+        _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
+        _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
     }
 
     var body: some View {
@@ -45,11 +51,45 @@ struct MacBotEditorSheet: View {
                     }
                     Toggle("Notifications", isOn: $notifications)
                         .help("Allow notifications for this bot")
+                    Section("Model") {
+                        MacModelSelectionFields(
+                            selection: $primaryModel,
+                            roster: session.modelInstances
+                        )
+                        MacTokenCeilingField(
+                            title: "Limit Input Tokens",
+                            help: "The most tokens this bot may read in one turn.",
+                            tokens: $primaryModel.contextCap
+                        )
+                        MacTokenCeilingField(
+                            title: "Limit Output Tokens",
+                            help: "The most tokens this bot may write in one turn.",
+                            tokens: $primaryModel.maxOutputTokens
+                        )
+                    }
+                    ForEach(modelFallbacks.indices, id: \.self) { index in
+                        Section("Fallback \(index + 1)") {
+                            MacModelSelectionFields(
+                                selection: $modelFallbacks[index],
+                                roster: session.modelInstances
+                            )
+                            Button("Remove Fallback", role: .destructive) {
+                                modelFallbacks.remove(at: index)
+                            }
+                        }
+                    }
+                    if modelFallbacks.count < MacModelSettings.maximumFallbacks {
+                        Section {
+                            Button("Add Fallback", systemImage: "plus.circle") {
+                                modelFallbacks.append(defaultFallback())
+                            }
+                        }
+                    }
                 }
             }
             .formStyle(.grouped)
             .disabled(isSaving)
-            .frame(height: target.bot == nil ? 82 : 280)
+            .frame(height: target.bot == nil ? 82 : 460)
 
             if let message = failure ?? validationMessage {
                 Label(message, systemImage: "exclamationmark.circle")
@@ -80,10 +120,28 @@ struct MacBotEditorSheet: View {
         .frame(width: 460)
         .interactiveDismissDisabled(isSaving)
         .onAppear { nameIsFocused = true }
+        .task { await session.refreshModelWindows() }
     }
 
     private var trimmedName: String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The primary selection with the fallbacks under it.
+    private var modelSelection: ModelSelection {
+        var model = primaryModel
+        model.fallbacks = modelFallbacks.isEmpty ? nil : modelFallbacks
+        return model
+    }
+
+    /// A new fallback starts on the first engine the picker offers.
+    private func defaultFallback() -> ModelSelection {
+        let listed = session.modelInstances.listed(keeping: [])
+        let instance = listed.first ?? session.modelInstances.first
+        return ModelSelection(
+            instanceId: instance?.instanceId ?? primaryModel.instanceId,
+            model: instance?.models.default ?? primaryModel.model
+        )
     }
 
     private var validationMessage: String? {
@@ -91,6 +149,13 @@ struct MacBotEditorSheet: View {
         if target.bot?.title != title, title.utf16.count > 200 { return "Title must be 200 characters or fewer." }
         if target.bot?.description != description, description.utf16.count > 4_000 {
             return "Description must be 4,000 characters or fewer."
+        }
+        if target.bot != nil, let problem = MacModelSettings.problem(
+            selection: modelSelection,
+            roster: session.modelInstances,
+            storedFallbacks: target.bot?.modelSelection.fallbacks?.count ?? 0
+        ) {
+            return problem
         }
         return nil
     }
@@ -103,13 +168,16 @@ struct MacBotEditorSheet: View {
             defer { isSaving = false }
             do {
                 if let bot = target.bot {
+                    let model = modelSelection
                     let patch = BotProfilePatch(
                         name: name == bot.name ? nil : trimmedName,
                         title: title == bot.title ? nil : title,
                         description: description == bot.description ? nil : description,
-                        notifications: notifications == bot.notifications ? nil : notifications
+                        notifications: notifications == bot.notifications ? nil : notifications,
+                        modelSelection: model == bot.modelSelection ? nil : model
                     )
-                    if patch.name != nil || patch.title != nil || patch.description != nil || patch.notifications != nil {
+                    if patch.name != nil || patch.title != nil || patch.description != nil
+                        || patch.notifications != nil || patch.modelSelection != nil {
                         try await session.saveBotSettings(patch, target: target)
                     }
                 } else {

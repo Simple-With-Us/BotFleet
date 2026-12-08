@@ -130,13 +130,14 @@ public enum NativeDesktopCreateBotError: LocalizedError, Equatable, Sendable {
 }
 
 public enum NativeDesktopBotManagementError: LocalizedError, Equatable, Sendable {
-    case unsupportedProfileFields, invalidName, profileTooLong, botBusy
+    case unsupportedProfileFields, invalidName, profileTooLong, invalidModelSelection, botBusy
 
     public var errorDescription: String? {
         switch self {
-        case .unsupportedProfileFields: return "This Mac can edit the bot’s name, title, description, and notifications."
+        case .unsupportedProfileFields: return "This Mac can edit the bot’s name, title, description, notifications, and model."
         case .invalidName: return "Enter a bot name of up to 100 characters."
         case .profileTooLong: return "Keep the title within 200 characters and the description within 4,000 characters."
+        case .invalidModelSelection: return "Choose an engine and a model for this bot."
         case .botBusy: return "Wait for the bot’s active turn to finish before deleting it."
         }
     }

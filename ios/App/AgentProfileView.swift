@@ -681,6 +681,11 @@ struct AgentProfileView: View {
             model: modelId,
             effort: effort,
             latest: latest,
+            // The token ceilings belong to the model the bot runs on, and
+            // this sheet does not draw them, so they carry over rather than
+            // being dropped by a change made here.
+            contextCap: baseline.modelSelection.contextCap,
+            maxOutputTokens: baseline.modelSelection.maxOutputTokens,
             fallbacks: fallbacks.isEmpty ? nil : fallbacks
         )
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
