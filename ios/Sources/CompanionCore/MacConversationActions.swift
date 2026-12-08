@@ -124,7 +124,7 @@ public struct MacVersionPosition: Equatable, Sendable {
 /// The sibling versions of every turn starter in one transcript.
 ///
 /// The versions of a turn are the other turn starters that share its
-/// parent, so a transcript holds one group per parent.  The groups are built
+/// parent, so a transcript holds one group per parent.  The groups are built
 /// once for a transcript and then read per message, so a transcript render
 /// does not rescan and sort the whole transcript for every row it draws.
 public struct MacVersionGroups: Equatable, Sendable {
@@ -143,9 +143,13 @@ public struct MacVersionGroups: Equatable, Sendable {
     }
 
     /// The sibling versions of one message, oldest first.
+    ///
+    /// The siblings of a turn share its parent and its role:{NB} a person's
+    /// message and an auto-delivered instruction under one parent are two
+    /// different things, not two versions of the same turn.
     public func versions(of message: Message) -> [Message] {
         guard message.role == .user || message.role == .system, message.kind == .text else { return [] }
-        return groups[message.parentId] ?? []
+        return (groups[message.parentId] ?? []).filter { $0.role == message.role }
     }
 }
 
@@ -175,7 +179,7 @@ public struct MacConversationActionContext: Equatable, Sendable {
     ///
     /// A caller that draws many rows of the same transcript builds this once
     /// and hands it to every context, so the versions of a turn are read
-    /// from the index rather than rescanned and sorted per row.{NB} Nil falls
+    /// from the index rather than rescanned and sorted per row.  Nil falls
     /// back to scanning the transcript, which is what a caller that has one
     /// message and no transcript wants.
     public var versionGroups: MacVersionGroups?
