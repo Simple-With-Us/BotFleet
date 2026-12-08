@@ -55,6 +55,18 @@ describe("activePathWindow", () => {
     expect(fromWindow).toEqual(fromWhole);
   });
 
+  it("does not let system or blank rows take the window", () => {
+    const store = new Store(selection);
+    const bot = store.createBot();
+    store.appendMessage(bot.threadId, { role: "user", kind: "text", text: "one" });
+    store.appendMessage(bot.threadId, { role: "system", kind: "text", text: "a routine delivered this" });
+    store.appendMessage(bot.threadId, { role: "user", kind: "text", text: "   " });
+    store.appendMessage(bot.threadId, { role: "bot", kind: "text", text: "two" });
+    const window = store.activePathWindow(bot.threadId, 2);
+    expect(window.filter((m) => m.kind === "text" && m.role !== "system" && m.text?.trim()).map((m) => m.text))
+      .toEqual(["one", "two"]);
+  });
+
   it("gives nothing when the anchor is no longer on the path", () => {
     const { store, threadId } = fixture();
     expect(store.activePathWindow(threadId, 2, "no-such-message")).toEqual([]);

@@ -2114,11 +2114,15 @@ export class Store {
       if (anchorId !== undefined && cur.id === anchorId) {
         atAnchor = true;
         window.push(cur);
-        // The anchor counts as one of the rows the window keeps, so the
-        // window holds the same text rows the whole path would have given.
-        if (cur.kind === "text") kept += 1;
+        // The anchor counts as one of the rows the window keeps when it is a
+        // row a side question reads, so the window holds the same rows the
+        // whole path would have given.
+        if (this.isSideQuestionRow(cur)) kept += 1;
       } else if (atAnchor) {
-        if (cur.kind === "text") {
+        // Only the rows a side question reads count against the window:  a
+        // system line and a blank one take no space, so they cannot push
+        // older words out of it.
+        if (this.isSideQuestionRow(cur)) {
           if (kept >= textRows) break;
           kept += 1;
           window.push(cur);
@@ -2128,6 +2132,13 @@ export class Store {
     }
     window.reverse();
     return window;
+  }
+
+  /** A row a side question reads:  a person's words or a bot's own.  A
+   *  system line (an auto-delivered instruction) and a blank row are not
+   *  words, and the side question leaves them out. */
+  private isSideQuestionRow(message: Message): boolean {
+    return message.kind === "text" && message.role !== "system" && Boolean(message.text?.trim());
   }
 
   /** IDs on the active branch without loading uncached threads into `ThreadCache`. */
