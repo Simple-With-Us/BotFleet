@@ -19,6 +19,18 @@ describe("sidebarSectionOrderSchema", () => {
     expect(sidebarSectionOrderSchema.safeParse([]).success).toBe(true);
   });
 
+  it("trims the names, because every surface compares them trimmed", () => {
+    const parsed = sidebarSectionOrderSchema.safeParse(["  Work ", "Home\t"]);
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data).toEqual(["Work", "Home"]);
+  });
+
+  it("refuses a name that is blank once trimmed", () => {
+    // A blank name names no section, so it could never match anything.
+    expect(sidebarSectionOrderSchema.safeParse(["Work", "   "]).success).toBe(false);
+    expect(sidebarSectionOrderSchema.safeParse([""]).success).toBe(false);
+  });
+
   it("refuses a name the phone and the Mac would refuse", () => {
     const tooLong = "x".repeat(SECTION_NAME_MAX_LENGTH + 1);
     expect(sidebarSectionOrderSchema.safeParse([tooLong]).success).toBe(false);

@@ -435,8 +435,15 @@ export type TtsConfig = z.infer<typeof ttsConfigSchema>;
 export const SECTION_NAME_MAX_LENGTH = 60;
 
 /** The saved order of the sidebar's sections.  An empty list is the same as
- *  no list:  the sections are ordered by name. */
-export const sidebarSectionOrderSchema = z.array(z.string().max(SECTION_NAME_MAX_LENGTH)).max(200);
+ *  no list:  the sections are ordered by name.
+ *
+ *  Every surface compares the saved names with the trimmed names of the bots
+ *  and rooms that sit in them, so a name with a space at either end would
+ *  never match and would silently do nothing.  The names are trimmed here,
+ *  and a name that is blank once trimmed is refused:  it names no section. */
+export const sidebarSectionOrderSchema = z
+  .array(z.string().trim().min(1).max(SECTION_NAME_MAX_LENGTH))
+  .max(200);
 
 const appConfigSchema = z.object({
   deleteInstance: optionalText,
