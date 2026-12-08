@@ -283,6 +283,10 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   { method: "PATCH", path: /^\/api\/terminology$/ },
   { method: "PATCH", path: /^\/api\/conversation-mode$/ },
   { method: "PATCH", path: /^\/api\/busy-send-default$/ },
+  // The order of the sidebar's sections.  A list of display names, not a
+  // credential, so it gets its own narrow route the way terminology does,
+  // and /api/config stays write-closed to a paired device.
+  { method: "PATCH", path: /^\/api\/sidebar-section-order$/ },
   // Display preferences only — never secrets. Mirrors terminology: each
   // setting gets its own narrow route so /api/config stays write-closed.
   { method: "PATCH", path: /^\/api\/features$/ },

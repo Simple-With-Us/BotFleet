@@ -590,6 +590,25 @@ describe("room terminology", () => {
   });
 });
 
+describe("sidebar section order", () => {
+  it("lets the phone set the order of the sidebar's sections without opening the config route", () => {
+    // A list of display names is not a credential, so it gets its own narrow
+    // route, the way room terminology does.
+    expect(allowed("PATCH", "/api/sidebar-section-order")).toBe(true);
+    // And the narrow route is one method on one exact path, not a family.
+    expect(allowed("GET", "/api/sidebar-section-order")).toBe(false);
+    expect(allowed("POST", "/api/sidebar-section-order")).toBe(false);
+    expect(allowed("PATCH", "/api/sidebar-section-order/extra")).toBe(false);
+    // The route that carries API keys stays shut in both write methods.
+    expect(allowed("PATCH", "/api/config")).toBe(false);
+    expect(allowed("PUT", "/api/config")).toBe(false);
+  });
+
+  it("still refuses an unpaired device", () => {
+    expect(ask("PATCH", "/api/sidebar-section-order", false)?.status).toBe(401);
+  });
+});
+
 describe("conversation mode", () => {
   it("lets the phone switch Simple and Projects without opening the config route", () => {
     expect(allowed("PATCH", "/api/conversation-mode")).toBe(true);
