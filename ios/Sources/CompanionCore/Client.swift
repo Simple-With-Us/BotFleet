@@ -1064,12 +1064,27 @@ public struct CompanionClient: Sendable {
     }
 
     /// Runs a Local VM lifecycle action (`run`, `start`, `stop`, `restart`, or `remove`).
+    ///
+    /// Each action builds its route from a literal path, so the companion
+    /// parity check can match every route this client builds against the
+    /// sidecar's allowlist.  An action outside the five the sidecar allows
+    /// is refused here instead of building a route nothing answers.
     @discardableResult
     public func performLocalVmAction(_ action: String) async throws -> LocalVmStatus {
-        try await send(
-            try makeRequest("POST", "/api/local-computer/\(action)", body: [:]),
-            as: LocalVmStatus.self
-        )
+        switch action {
+        case "run":
+            return try await send(try makeRequest("POST", "/api/local-computer/run", body: [:]), as: LocalVmStatus.self)
+        case "start":
+            return try await send(try makeRequest("POST", "/api/local-computer/start", body: [:]), as: LocalVmStatus.self)
+        case "stop":
+            return try await send(try makeRequest("POST", "/api/local-computer/stop", body: [:]), as: LocalVmStatus.self)
+        case "restart":
+            return try await send(try makeRequest("POST", "/api/local-computer/restart", body: [:]), as: LocalVmStatus.self)
+        case "remove":
+            return try await send(try makeRequest("POST", "/api/local-computer/remove", body: [:]), as: LocalVmStatus.self)
+        default:
+            throw APIError.transport("That Local VM action is not available from this app.")
+        }
     }
 
     /// Updates `localVm.allowMacSsh` (and optional host alias) through the narrow
