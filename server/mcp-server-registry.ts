@@ -46,6 +46,7 @@ import {
   isRemoteMcpServer,
   MAX_ENV,
   MAX_HEADERS,
+  MAX_MCP_SERVERS,
   mcpServerNameError,
   type McpOAuthClientConfig,
   type StoredMcpServer,
@@ -58,8 +59,10 @@ export interface McpServersByName {
 }
 
 /** How many servers one bot may hold.  The same bound the workspace's own
- * registry keeps, so a bot's list cannot grow without limit either. */
-export const MAX_BOT_MCP_SERVERS = 20;
+ * registry keeps, so a bot's list cannot grow without limit either.  The
+ * limit itself lives in `mcp-registry`, so this bound and the one the profile
+ * schema enforces cannot drift apart. */
+export const MAX_BOT_MCP_SERVERS = MAX_MCP_SERVERS;
 
 /** The scope a server is mounted in. */
 export type McpServerScope = "shared" | "bot";

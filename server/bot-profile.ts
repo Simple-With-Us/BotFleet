@@ -10,7 +10,7 @@ import {
   CONNECTOR_TOOL_NAME_PATTERN,
 } from "../shared/connector-tools.ts";
 
-import { isRemoteMcpServer, type StoredMcpServer } from "./mcp-registry.ts";
+import { isRemoteMcpServer, MAX_MCP_SERVERS, type StoredMcpServer } from "./mcp-registry.ts";
 import type { BotRecord } from "./store.ts";
 
 export const BOT_PROFILE_PATCH_FIELDS = [
@@ -128,9 +128,6 @@ const MAX_MCP_ENV_FIELDS = 64;
 /** How many headers one MCP server may carry. */
 const MAX_MCP_HEADER_FIELDS = 32;
 
-/** How many MCP servers one bot may hold. */
-const MAX_MCP_SERVERS_PER_BOT = 20;
-
 /** One MCP server as a patch carries it:  a command or a url, with the
  * fields that kind of server has, and the switch that says whether it is
  * on.  The stored form fills in the fields a kind does not carry.
@@ -228,16 +225,18 @@ const profilePatchSchema = z.object({
   maxHistoryTurns: z.union([z.string().max(64), z.number(), z.boolean(), z.null()]).optional(),
   historySummaryModel: z.boolean({ error: "historySummaryModel must be true or false" }).optional(),
   // The workspace's shared MCP servers this bot may mount.  Absent means
-  // every enabled shared server;  a list narrows it to those names.
-  mcpServers: z.union([z.array(z.string().min(1).max(64)).max(20), z.null()]).optional(),
+  // every enabled shared server;  a list narrows it to those names.  The
+  // list is bounded by the same per-bot limit the bot's own servers are, so
+  // one bot can never mount more servers than it may hold.
+  mcpServers: z.union([z.array(z.string().min(1).max(64)).max(MAX_MCP_SERVERS), z.null()]).optional(),
   // The bot's own MCP servers, by name.  A name here mounts for this bot
   // only, and a name here wins over a shared server of the same name.
   // The values are the server's own credentials, so they are never
   // returned by a listing and never logged.
   ownMcpServers: z
     .record(z.string().min(1).max(64), mcpServerEntrySchema)
-    .refine((value) => Object.keys(value).length <= MAX_MCP_SERVERS_PER_BOT, {
-      error: `a bot may hold at most ${MAX_MCP_SERVERS_PER_BOT} MCP servers`,
+    .refine((value) => Object.keys(value).length <= MAX_MCP_SERVERS, {
+      error: `a bot may hold at most ${MAX_MCP_SERVERS} MCP servers`,
     })
     .optional(),
 });
