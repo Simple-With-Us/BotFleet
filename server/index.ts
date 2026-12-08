@@ -16820,6 +16820,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         cancelPeerApprovalsFor(bot.id);
         jobHost?.releaseBot(bot.id);
         computerControl.forget(bot.id);
+        // Its side conversations go with it:  an answer kept beside a
+        // conversation that no longer exists is a question nobody can ask.
+        sideConversations.dropBot(bot.id);
         // The snapshot above was taken before soft-cleanup awaits.  A task
         // created while they ran has a record the delete below removes and a
         // pair of logs the snapshot never heard of, so take the union rather
