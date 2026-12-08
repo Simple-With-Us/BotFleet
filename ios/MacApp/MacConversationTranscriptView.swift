@@ -215,18 +215,24 @@ struct MacConversationTranscriptView: View {
         case .message(let message) where message.kind == .screen:
             MacTranscriptScreenshotView(message: message, threadId: threadId)
         case .message(let message):
+            // A message that carried files says so in its text,  so the
+            // window splits the files out and draws them beside the words.
+            let split = ChatAttachments.split(message.text ?? "")
             MacMessageBubbleView(
                 message: message,
                 threadId: threadId,
                 senderName: message.from?.name ?? session.activeTitle,
                 speakerName: message.from?.name ?? session.activeTitle,
-                renderedBlocks: session.transcriptEngine.renderedBlocks(for: message),
+                renderedBlocks: session.transcriptEngine.renderedBlocks(for: message, text: split.display),
                 compactSettled: messageIndices[message.id].map {
                     MacContextFill.compactSettled(message, in: messages, at: $0)
                 } ?? false,
                 onQuoteInReply: { text in
                     inputText = MacTranscriptContextMenuBuilder.applyQuoteInReply(text, to: inputText)
                 },
+                displayText: split.display,
+                attachedImages: split.images,
+                attachedFiles: split.files,
                 actionContext: actionContext(for: message, versionGroups: versionGroups),
                 onConversationAction: { action in
                     let context = actionContext(for: message, versionGroups: versionGroups)
