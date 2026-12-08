@@ -263,6 +263,8 @@ export interface Message {
   /** steer-queue entry this drained user line came from. The client pending
    * chip matches on this id, not on equal text. Absent on ordinary sends. */
   queueId?: string;
+  /** The originating client's correlation for this accepted user submission. */
+  clientNonce?: string;
   /** A "Job Finished" row (background jobs P1): an `activity` message whose
    * `tool` chip still reads sensibly to a client that predates this field,
    * plus what the chat needs to draw the row.  Never output: that is read
@@ -1688,7 +1690,7 @@ export class Store {
       this.appendMessages(intoThreadId, [
         { role: "user", kind: "text", text: `Merged “${label}” into this thread.` },
         ...incoming.map((message) => {
-          const { id: _id, parentId: _parent, ...rest } = message;
+          const { id: _id, parentId: _parent, clientNonce: _clientNonce, ...rest } = message;
           return rest;
         }),
       ]);
@@ -1737,7 +1739,7 @@ export class Store {
       this.appendMessages(intoThreadId, [
         { role: "user", kind: "text", text: `Merged “${label}” into this thread.` },
         ...incoming.map((message) => {
-          const { id: _id, parentId: _parent, ...rest } = message;
+          const { id: _id, parentId: _parent, clientNonce: _clientNonce, ...rest } = message;
           return rest;
         }),
       ]);

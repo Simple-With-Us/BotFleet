@@ -123,6 +123,98 @@ final class ServersCoordinatorTests: XCTestCase {
         try await settled(model)
         XCTAssertTrue(model.statuses[pinned.id]!.contains("Reached"))
     }
+    func testUntestedAddressEditPreservesNameAndRequiresExplicitTestAtNewOrigin() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("hosts.json")
+        let store = HostStore(fileURL: file), tokens = FixtureTokens(), held = HeldHandshake()
+        let origin = try HostOrigin("https://other.test")
+        let model = ServersCoordinator(store: store, tokens: tokens, handshake: { host, credential in
+            XCTAssertEqual(host.origin, origin)
+            XCTAssertNotNil(credential)
+            return await held.run()
+        })
+        XCTAssertFalse(model.canEditAddress(for: .thisMac))
+        await model.load()
+        let host = await add(model)
+        XCTAssertTrue(model.canEditAddress(for: host))
+        model.test(host)
+        try await settled(model)
+        XCTAssertNotNil(model.statuses[host.id])
+
+        let updated = await model.updateUntestedAddress(host, origin: "https://OTHER.test:443/")
+        XCTAssertTrue(updated)
+        let replacement = try XCTUnwrap(model.hosts.last)
+        XCTAssertNotEqual(replacement.id, host.id)
+        XCTAssertEqual(replacement.name, host.name)
+        XCTAssertEqual(replacement.origin, origin)
+        XCTAssertNil(replacement.hostId)
+        XCTAssertNil(model.statuses[host.id])
+        XCTAssertNil(model.statuses[replacement.id])
+        XCTAssertFalse(tokens.contains(host.id))
+        XCTAssertFalse(tokens.contains(replacement.id))
+        let handshakeStarted = await held.started()
+        XCTAssertFalse(handshakeStarted)
+        let persisted = try await HostStore(fileURL: file).hosts()
+        XCTAssertEqual(persisted, [.thisMac, replacement])
+        XCTAssertFalse(model.canEditAddress(for: host))
+
+        model.test(replacement, token: RedactedSecret(UUID().uuidString))
+        XCTAssertFalse(model.canEditAddress(for: replacement))
+        let whileTesting = await model.updateUntestedAddress(replacement, origin: "https://third.test")
+        XCTAssertFalse(whileTesting)
+        for _ in 0..<500 {
+            if await held.started() {
+                await held.finish(verified)
+                break
+            }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        try await settled(model)
+        let pinned = try XCTUnwrap(model.hosts.last)
+        XCTAssertEqual(pinned.id, replacement.id)
+        XCTAssertEqual(pinned.hostId, hostID)
+        XCTAssertFalse(model.canEditAddress(for: pinned))
+        XCTAssertNotNil(try tokens.read(for: pinned))
+        XCTAssertEqual(model.connectedRecordID, HostRecord.localID)
+    }
+    func testUntestedAddressEditRejectsActiveReferencesAndAnyExistingCredential() async throws {
+        let (model, _, tokens) = await fixture()
+        let host = await add(model)
+        let origin = "https://other.test"
+        model.connectedRecordID = host.id
+        XCTAssertFalse(model.canEditAddress(for: host))
+        model.connectedRecordID = HostRecord.localID
+        model.controllerID = host.id
+        XCTAssertFalse(model.canEditAddress(for: host))
+        model.controllerID = nil
+        model.leasedHostIDs = [host.id]
+        XCTAssertFalse(model.canEditAddress(for: host))
+        model.leasedHostIDs = []
+        let selection = PlacementSelection(mode: .serverFirst, serverID: host.id)
+        let saved = await model.savePlacement(selection)
+        XCTAssertTrue(saved)
+        XCTAssertFalse(model.canEditAddress(for: host))
+        let cleared = await model.savePlacement(PlacementSelection())
+        XCTAssertTrue(cleared)
+        let invalid = await model.updateUntestedAddress(host, origin: "https://other.test/path")
+        XCTAssertFalse(invalid)
+        XCTAssertEqual(model.errorMessage, SavedHostError.invalidOrigin.localizedDescription)
+
+        try tokens.write(RedactedSecret(UUID().uuidString), for: host)
+        let credentialed = await model.updateUntestedAddress(host, origin: origin)
+        XCTAssertFalse(credentialed)
+        XCTAssertEqual(model.errorMessage, SavedHostError.credentialExists.localizedDescription)
+        XCTAssertNotNil(try tokens.read(for: host))
+        var mismatchedBinding = host
+        mismatchedBinding.hostId = hostID
+        try tokens.write(RedactedSecret(UUID().uuidString), for: mismatchedBinding)
+        let mismatched = await model.updateUntestedAddress(host, origin: origin)
+        XCTAssertFalse(mismatched)
+        XCTAssertEqual(model.errorMessage, SavedHostError.differentHost.localizedDescription)
+        XCTAssertEqual(model.hosts, [.thisMac, host])
+        XCTAssertNotNil(try tokens.read(for: mismatchedBinding))
+    }
     func testMetadataFailureCompensatesNewCredentialAndDoesNotPublishPin() async throws {
         let (model, store, tokens) = await fixture()
         let host = await add(model)

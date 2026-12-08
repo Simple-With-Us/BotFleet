@@ -20,9 +20,7 @@ public struct HydrationToken: Equatable, Sendable {
 public struct CompanionState: Sendable {
     public var bots: [Bot] = []
     public var rooms: [Room] = []
-    public private(set) var supportsDirectConversationSend = false
-    // Native live messages do not carry branch ancestry, even when the
-    // imported messages already held for that conversation have parents.
+    // Native live messages have no branch ancestry even if imported history does.
     private var supportsConversationBranches = true
     /// Transcripts by thread, which is the key both bots and rooms share.
     public var messages: [String: [Message]] = [:]
@@ -378,7 +376,6 @@ public struct CompanionState: Sendable {
         hydrationRevision &+= 1
         bots = fleet.bots
         rooms = fleet.groups
-        supportsDirectConversationSend = fleet.supportsDirectConversationSend
         supportsConversationBranches = !fleet.usesChronologicalTranscript
         let liveThreadIds = Set(fleet.bots.map(\.threadId) + fleet.groups.map(\.threadId))
         // A pin that outlived its task reads as no pin everywhere else

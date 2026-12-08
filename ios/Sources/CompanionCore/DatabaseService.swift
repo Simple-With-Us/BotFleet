@@ -274,6 +274,7 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 /// transactional reads, concurrent background writes, and instant snippet search.
 public actor DatabaseService {
     private var db: OpaquePointer?
+    private var visibleTranscriptIndex: OpaquePointer?
     private let databasePath: String
 
     /// Opens the native store.
@@ -321,6 +322,7 @@ public actor DatabaseService {
     }
 
     deinit {
+        if let visibleTranscriptIndex { sqlite3_close(visibleTranscriptIndex) }
         if let db = db {
             sqlite3_close(db)
         }
@@ -378,12 +380,13 @@ public actor DatabaseService {
         );
 
         CREATE INDEX IF NOT EXISTS idx_messages_thread_created ON messages(thread_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_messages_thread_created_id ON messages(thread_id, created_at, id);
 
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
             content,
             thread_id UNINDEXED,
             message_id UNINDEXED,
-            tokenize = 'porter unicode61'
+            tokenize = '\(Self.transcriptTokenizer)'
         );
 
         CREATE TABLE IF NOT EXISTS routine_runs (
@@ -931,6 +934,53 @@ public actor DatabaseService {
         }
     }
 
+    /// The persisted Room, its ownerless conversation and the responder must agree in one SQLite read.
+    func permitsRoomLaunch(roomId: String, threadId: String, botId: String, invocationId: String) throws -> Bool {
+        guard [roomId, threadId, botId, invocationId].allSatisfy({ !$0.isEmpty && !$0.utf8.contains(0) }) else { return false }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        WITH stored_room(thread_id, payload, is_native) AS (
+            SELECT thread_id, settings_json, 1 FROM native_rooms WHERE id = ?1
+            UNION ALL
+            SELECT thread_id, raw_json, 0 FROM rooms
+            WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM native_rooms WHERE id = ?1)
+        )
+        SELECT stored_room.payload, stored_room.is_native FROM stored_room
+        JOIN threads ON threads.id = stored_room.thread_id AND threads.bot_id IS NULL
+        WHERE stored_room.thread_id = ?2
+          AND EXISTS (SELECT 1 FROM bots WHERE id = ?3)
+          AND NOT EXISTS (SELECT 1 FROM bots WHERE thread_id = ?2)
+          AND NOT EXISTS (SELECT 1 FROM threads WHERE id = ?4);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (roomId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (botId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 4, (invocationId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            let data = Data(String(cString: sqlite3_column_text(stmt, 0)).utf8)
+            let decoder = JSONDecoder()
+            if sqlite3_column_int(stmt, 1) == 1 {
+                let settings = try decoder.decode(NativeRoomSettings.self, from: data)
+                return settings.memberIds.contains { $0.utf8.elementsEqual(botId.utf8) }
+            }
+            let room = try decoder.decode(Room.self, from: data)
+            return room.id.utf8.elementsEqual(roomId.utf8)
+                && room.threadId.utf8.elementsEqual(threadId.utf8)
+                && room.memberIds.contains { $0.utf8.elementsEqual(botId.utf8) }
+        case SQLITE_DONE:
+            return false
+        default:
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     /// Admit a message using the room's stored ownership.  Keep the check
     /// and the insert together even when a second SQLite connection writes.
     /// Return the committed record with its resolved parent link.
@@ -1011,17 +1061,50 @@ public actor DatabaseService {
         _ = try writeMessage(message, insertOnly: false)
     }
 
-    /// Claims the message ID without overwriting any existing row.
-    func insertMessageIfAbsent(_ message: MessageRecord) throws -> Bool {
+    enum CompanionPromptClaim: Sendable {
+        case stored
+        case duplicate
+        case invalidMessageId
+        case conversationUnavailable
+    }
+
+    /// Recheck the paired conversation and claim the prompt in one transaction.
+    /// A deleted conversation cannot be recreated by an in-flight send.
+    func claimCompanionPrompt(_ message: MessageRecord, botId: String, roomId: String?) throws -> CompanionPromptClaim {
+        guard !message.id.isEmpty, !message.id.utf8.contains(0) else { return .invalidMessageId }
+        guard !message.threadId.isEmpty, !message.threadId.utf8.contains(0),
+              !botId.isEmpty, !botId.utf8.contains(0),
+              roomId.map({ !$0.isEmpty && !$0.utf8.contains(0) }) ?? true else { return .conversationUnavailable }
+        try Task.checkCancellation()
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
-            let inserted = try writeMessage(message, insertOnly: true)
+            let claim: CompanionPromptClaim
+            if try canClaimCompanionPrompt(threadId: message.threadId, botId: botId, roomId: roomId) {
+                try Task.checkCancellation()
+                claim = try writeMessage(message, insertOnly: true) ? .stored : .duplicate
+            } else {
+                claim = .conversationUnavailable
+            }
             try execute(sql: "COMMIT;")
-            return inserted
+            return claim
         } catch {
             try? execute(sql: "ROLLBACK;")
             throw error
         }
+    }
+
+    private func canClaimCompanionPrompt(threadId: String, botId: String, roomId: String?) throws -> Bool {
+        guard let thread = try loadThread(id: threadId),
+              thread.id.utf8.elementsEqual(threadId.utf8),
+              try containsBot(id: botId) else { return false }
+        if let roomId {
+            guard thread.botId == nil,
+                  let room = try loadRoom(id: roomId),
+                  room.id.utf8.elementsEqual(roomId.utf8),
+                  room.threadId.utf8.elementsEqual(threadId.utf8) else { return false }
+            return room.memberIds.contains { $0.utf8.elementsEqual(botId.utf8) }
+        }
+        return thread.botId?.utf8.elementsEqual(botId.utf8) == true
     }
 
     private func writeMessage(_ message: MessageRecord, insertOnly: Bool) throws -> Bool {
@@ -1102,6 +1185,7 @@ public actor DatabaseService {
     }
 
     func loadMessage(id: String) throws -> MessageRecord? {
+        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
         let sql = """
         SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json
@@ -1200,6 +1284,140 @@ public actor DatabaseService {
         return try loadMessagePage(forThread: threadId, limit: limit, before: messageId)
     }
 
+    /// An oldest-first page centred on a message in this thread.  At either
+    /// edge, fill spare room from the other side.  The anchor, neighbours and
+    /// older-page flag are read from the same SQLite snapshot.
+    func loadMessages(
+        forThread threadId: String,
+        around messageId: String,
+        limit: Int,
+        maximumLimit: Int = 100
+    ) throws -> (messages: [MessageRecord], hasMore: Bool) {
+        guard !threadId.utf8.contains(0), !messageId.utf8.contains(0) else { return ([], false) }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let pageSize = min(max(limit, 1), maximumLimit)
+        let sql = """
+        WITH anchor AS (
+            SELECT id, created_at FROM messages WHERE thread_id = ?1 AND id = ?2
+        ), older AS (
+            SELECT id, created_at FROM messages
+            WHERE thread_id = ?1 AND (created_at, id) < (SELECT created_at, id FROM anchor)
+            ORDER BY created_at DESC, id DESC LIMIT ?3
+        ), newer AS (
+            SELECT id, created_at FROM messages
+            WHERE thread_id = ?1 AND (created_at, id) > (SELECT created_at, id FROM anchor)
+            ORDER BY created_at, id LIMIT (?3 - 1)
+        ), bounds AS (
+            SELECT count(*) AS availableOlder,
+                   min(count(*), max((?3 - 1) / 2, ?3 - 1 - (SELECT count(*) FROM newer))) AS takeOlder
+            FROM older
+        ), page AS (
+            SELECT id FROM anchor
+            UNION ALL
+            SELECT id FROM (
+                SELECT id FROM older ORDER BY created_at DESC, id DESC LIMIT (SELECT takeOlder FROM bounds)
+            )
+            UNION ALL
+            SELECT id FROM (
+                SELECT id FROM newer ORDER BY created_at, id LIMIT (?3 - 1 - (SELECT takeOlder FROM bounds))
+            )
+        )
+        SELECT m.id, m.thread_id, m.role, m.kind, m.content, m.created_at, m.model, m.active_leaf_id, m.metadata_json,
+               bounds.availableOlder > bounds.takeOlder
+        FROM page JOIN messages m ON m.id = page.id CROSS JOIN bounds
+        ORDER BY m.created_at, m.id;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (messageId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 3, Int32(pageSize))
+
+        var hasMore = false
+        let messages = try readMessageRows(stmt) {
+            hasMore = sqlite3_column_int(stmt, 9) != 0
+        }
+        return (messages, hasMore)
+    }
+
+    /// A conversation listed by a persisted bot or room, or owned by a bot
+    /// as a task. An orphaned thread has no paged phone history.
+    func hasCompanionConversation(_ threadId: String) throws -> Bool {
+        guard !threadId.isEmpty, !threadId.utf8.contains(0) else { return false }
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+            SELECT 1 FROM bots WHERE thread_id = ?1
+            UNION ALL SELECT 1 FROM rooms WHERE thread_id = ?1
+            UNION ALL SELECT 1 FROM native_rooms JOIN threads ON threads.id = native_rooms.thread_id
+                WHERE native_rooms.thread_id = ?1 AND threads.bot_id IS NULL
+            UNION ALL SELECT 1 FROM threads JOIN bots ON threads.bot_id = bots.id WHERE threads.id = ?1
+            LIMIT 1;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+
+    enum MessagePagePosition: Sendable {
+        case latest
+        case before(String)
+        case around(String)
+    }
+
+    enum CompanionMessagePage: Sendable {
+        case noConversation
+        case noMessage
+        case page((messages: [MessageRecord], hasMore: Bool))
+    }
+
+    func loadCompanionMessagePage(
+        forThread threadId: String, limit: Int, position: MessagePagePosition
+    ) throws -> CompanionMessagePage {
+        // Check ownership and read the page in the same database actor turn.
+        guard try hasCompanionConversation(threadId) else { return .noConversation }
+        switch position {
+        case .latest:
+            return .page(try loadRecentMessages(forThread: threadId, limit: limit))
+        case .before(let id):
+            // Desktop scrollback treats an absent cursor as empty. The phone
+            // needs to distinguish that from a known cursor with no older rows.
+            let anchor = try loadMessages(forThread: threadId, around: id, limit: 1)
+            guard !anchor.messages.isEmpty else { return .noMessage }
+            return .page(try loadOlderMessages(forThread: threadId, before: id, limit: limit))
+        case .around(let id):
+            // Around always includes its anchor, even when limit is zero.
+            let page = try loadMessages(forThread: threadId, around: id, limit: limit, maximumLimit: 200)
+            return page.messages.isEmpty ? .noMessage : .page(page)
+        }
+    }
+
+    func companionTranscriptExportSnapshot(
+        threadId: String, includeMessages: Bool
+    ) throws -> NativeConversationTranscriptExport.Snapshot? {
+        // Keep the owner and every page on the same SQLite snapshot, including
+        // when a second connection is updating the fleet.
+        try execute(sql: "BEGIN DEFERRED TRANSACTION;")
+        defer { try? execute(sql: "ROLLBACK;") }
+        let owners = try companionConversationOwners(threadIDs: [threadId], forExport: true)
+        guard let owner = owners[Data(threadId.utf8)] else { return nil }
+        return .init(
+            conversation: .init(name: owner.exportTitle ?? owner.name, botName: owner.botId.map { _ in owner.name }),
+            records: includeMessages ? try loadAllMessages(forThread: threadId) : []
+        )
+    }
+
     private func loadMessagePage(
         forThread threadId: String,
         limit: Int,
@@ -1242,124 +1460,15 @@ public actor DatabaseService {
         return (Array(newestFirst.reversed()), hasMore)
     }
 
-    /// A conversation listed by a persisted bot or room, or owned by a bot
-    /// as a task. An orphaned thread cannot be read through the phone API.
-    func hasCompanionConversation(_ threadId: String) throws -> Bool {
-        guard !threadId.isEmpty, !threadId.utf8.contains(0) else { return false }
-        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
-        let sql = """
-            SELECT 1 FROM bots WHERE thread_id = ?1
-            UNION ALL SELECT 1 FROM rooms WHERE thread_id = ?1
-            UNION ALL SELECT 1 FROM native_rooms JOIN threads ON threads.id = native_rooms.thread_id
-                WHERE native_rooms.thread_id = ?1 AND threads.bot_id IS NULL
-            UNION ALL SELECT 1 FROM threads JOIN bots ON threads.bot_id = bots.id WHERE threads.id = ?1
-            LIMIT 1;
-            """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        switch sqlite3_step(stmt) {
-        case SQLITE_ROW: return true
-        case SQLITE_DONE: return false
-        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
-        }
-    }
-
-    enum MessagePagePosition {
-        case latest
-        case before(String)
-        case around(String)
-    }
-
-    func loadMessagePage(
-        forThread threadId: String, limit: Int, position: MessagePagePosition
-    ) throws -> (messages: [MessageRecord], hasMore: Bool)? {
-        let pageSize = min(max(limit, 0), Int(Int32.max) - 1)
-        let anchorId: String
-        switch position {
-        case .latest:
-            return try loadRecentMessages(forThread: threadId, limit: pageSize)
-        case .before(let id), .around(let id):
-            anchorId = id
-        }
-
-        guard let anchor = try loadOrderedMessages(forThread: threadId, limit: 1, exactId: anchorId).first else {
-            return nil
-        }
-        switch position {
-        case .latest:
-            return try loadRecentMessages(forThread: threadId, limit: pageSize)
-        case .before:
-            return try loadOlderMessages(forThread: threadId, before: anchorId, limit: pageSize)
-        case .around:
-            // Retrieve enough on both sides to backfill the window near either end.
-            let windowSize = max(pageSize, 1)
-            let older = try loadOrderedMessages(forThread: threadId, limit: windowSize, anchor: anchor)
-            let newer = try loadOrderedMessages(forThread: threadId, limit: windowSize - 1, anchor: anchor, ascending: true)
-            let centered = (windowSize - 1) / 2
-            let olderCount = min(older.count, max(centered, windowSize - 1 - newer.count))
-            let newerCount = windowSize - 1 - olderCount
-            // Match the Node transcript contract: hasMore tracks older rows, including in an around page.
-            return (
-                Array(older.prefix(olderCount).reversed()) + [anchor] + Array(newer.prefix(newerCount)),
-                older.count > olderCount
-            )
-        }
-    }
-
-    private func loadOrderedMessages(
-        forThread threadId: String, limit: Int, exactId: String? = nil,
-        anchor: MessageRecord? = nil, ascending: Bool = false
-    ) throws -> [MessageRecord] {
-        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
-        let direction = ascending ? "ASC" : "DESC"
-        let comparison = ascending ? ">" : "<"
-        var filter = ""
-        if exactId != nil {
-            filter = " AND id = ?3"
-        } else if anchor != nil {
-            filter = " AND (created_at, id) \(comparison) (?3, ?4)"
-        }
-        let sql = """
-            SELECT id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json
-            FROM messages WHERE thread_id = ?1\(filter)
-            ORDER BY created_at \(direction), id \(direction) LIMIT ?2;
-            """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 2, Int32(limit))
-        if let exactId {
-            sqlite3_bind_text(stmt, 3, (exactId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        } else if let anchor {
-            sqlite3_bind_double(stmt, 3, anchor.createdAt)
-            sqlite3_bind_text(stmt, 4, (anchor.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        }
-        var messages: [MessageRecord] = []
-        while true {
-            switch sqlite3_step(stmt) {
-            case SQLITE_ROW: messages.append(messageRecord(from: stmt))
-            case SQLITE_DONE: return messages
-            default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
-            }
-        }
-    }
-
     /// Every row of a prepared `messages` SELECT whose columns are, in order,
     /// id, thread_id, role, kind, content, created_at, model, active_leaf_id
     /// and metadata_json.
-    private func readMessageRows(_ stmt: OpaquePointer?) throws -> [MessageRecord] {
+    private func readMessageRows(_ stmt: OpaquePointer?, readExtraColumns: () -> Void = {}) throws -> [MessageRecord] {
         var results: [MessageRecord] = []
         var step = sqlite3_step(stmt)
         while step == SQLITE_ROW {
             results.append(messageRecord(from: stmt))
+            readExtraColumns()
             step = sqlite3_step(stmt)
         }
         guard step == SQLITE_DONE else {
@@ -1401,7 +1510,225 @@ public actor DatabaseService {
 
     /// Full-text search across transcripts using SQLite3 FTS5 with BM25 ranking and highlighted snippets.
     public func search(query: String, inThread threadId: String? = nil, limit: Int = 50) throws -> [DatabaseSearchResult] {
-        try performSearch(query: query, inThread: threadId, limit: limit).results
+        try searchMeasuringLatency(query: query, inThread: threadId, limit: limit).results
+    }
+
+    struct CompanionSearchOwner: Sendable {
+        let botId: String?
+        let groupId: String?
+        let name: String
+        var exportTitle: String? = nil
+    }
+
+    typealias CompanionSearchHit = (message: Message, threadId: String, snippet: String, owner: CompanionSearchOwner)
+
+    /// Keep the original ranked page for existing clients. The phone uses its
+    /// openable rows, with bounded lookahead when filtering consumes that page.
+    func companionSearch(
+        query: String, inThread threadId: String?, limit: Int, snippetStart: String, snippetEnd: String
+    ) throws -> (results: [DatabaseSearchResult], hits: [CompanionSearchHit]) {
+        let search = try performSearch(
+            query: query, inThread: threadId, limit: limit, snippetStart: snippetStart, snippetEnd: snippetEnd
+        )
+        let results = search.matches.map { record, snippet in
+            DatabaseSearchResult(
+                id: record.id, threadId: record.threadId,
+                snippet: snippet.replacingOccurrences(of: snippetStart, with: "<b>")
+                    .replacingOccurrences(of: snippetEnd, with: "</b>"),
+                content: record.content, createdAt: record.createdAt
+            )
+        }
+        let hits = try companionSearchHits(search.matches, query: query, snippetStart: snippetStart, snippetEnd: snippetEnd)
+        if hits.count == limit || search.matches.count < limit { return (results, hits) }
+
+        // Global legacy search sorts by rank alone. Restart with a row ID
+        // tiebreaker before using a cursor so ties cannot skip a result.
+        var cursor: TranscriptSearchCursor?
+        var scanned = 0
+        var phoneHits: [CompanionSearchHit] = []
+        let scanLimit = limit + 128
+        while phoneHits.count < limit, scanned < scanLimit {
+            try Task.checkCancellation()
+            let batchSize = min(max(limit, 32), scanLimit - scanned)
+            let page = try performSearch(
+                query: query, inThread: threadId, limit: batchSize, snippetStart: snippetStart,
+                snippetEnd: snippetEnd, after: cursor, stableOrder: true
+            )
+            let pageHits = try companionSearchHits(page.matches, query: query, snippetStart: snippetStart, snippetEnd: snippetEnd)
+            phoneHits.append(contentsOf: pageHits.prefix(limit - phoneHits.count))
+            scanned += page.matches.count
+            guard page.matches.count == batchSize, let next = page.last else { break }
+            cursor = next
+        }
+        return (results, phoneHits)
+    }
+
+    private func companionSearchHits(
+        _ matches: [(record: MessageRecord, snippet: String)], query: String, snippetStart: String, snippetEnd: String
+    ) throws -> [CompanionSearchHit] {
+        guard !matches.isEmpty else { return [] }
+        let threads = Dictionary(
+            matches.map { (Data($0.record.threadId.utf8), $0.record.threadId) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let owners = try companionConversationOwners(threadIDs: Array(threads.values))
+        let candidates = matches.compactMap { record, snippet
+            -> (message: Message, threadId: String, snippet: String?, owner: CompanionSearchOwner)? in
+            guard NativeCompanionServer.isValidIdentifier(record.threadId), !record.id.isEmpty,
+                  !record.id.utf8.contains(0), record.id.utf8.count <= CompanionFieldLimits.messageId,
+                  let owner = owners[Data(record.threadId.utf8)],
+                  let message = NativeDesktopFleetSource.message(from: record) else { return nil }
+            return (message, record.threadId, message.text == record.content ? snippet : nil, owner)
+        }
+        // Imported rows can index a whole JSON envelope. Recheck its visible text
+        // so the phone cannot display or match metadata that is not in the chat.
+        let legacyText = candidates.enumerated().compactMap { index, candidate -> (index: Int, text: String)? in
+            guard candidate.snippet == nil, let text = candidate.message.text else { return nil }
+            return (index, text)
+        }
+        let visibleSnippets = try visibleTranscriptSnippets(
+            query: query, candidates: legacyText, snippetStart: snippetStart, snippetEnd: snippetEnd
+        )
+        return candidates.enumerated().compactMap { index, candidate -> CompanionSearchHit? in
+            guard let snippet = candidate.snippet ?? visibleSnippets[index] else { return nil }
+            return (candidate.message, candidate.threadId, snippet, candidate.owner)
+        }
+    }
+
+    private func companionConversationOwners(
+        threadIDs: [String], forExport: Bool = false
+    ) throws -> [Data: CompanionSearchOwner] {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let slots = threadIDs.indices.map { "?\($0 + 1)" }.joined(separator: ", ")
+        let retainedBots = forExport ? """
+            UNION ALL
+            SELECT threads.id, bots.id, bots.name, bots.raw_json, 'retainedBot', 1
+            FROM threads JOIN bots ON threads.bot_id = bots.id
+            WHERE threads.id IN (\(slots)) AND (bots.thread_id IS NULL OR bots.thread_id <> threads.id)
+            """ : ""
+        let sql = """
+        WITH owners AS (
+            SELECT thread_id, id, name, raw_json AS payload, 'bot' AS kind, 1 AS unique_id
+            FROM bots WHERE thread_id IN (\(slots))
+            UNION ALL
+            SELECT thread_id, id, name, raw_json, 'room',
+                NOT EXISTS (SELECT 1 FROM native_rooms WHERE native_rooms.id = rooms.id)
+            FROM rooms WHERE thread_id IN (\(slots))
+            UNION ALL
+            SELECT thread_id, id, '', settings_json, 'nativeRoom',
+                NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.id = native_rooms.id)
+            FROM native_rooms WHERE thread_id IN (\(slots))
+            \(retainedBots)
+        )
+        SELECT owners.*, threads.id IS NOT NULL, threads.bot_id, threads.title
+        FROM owners LEFT JOIN threads ON threads.id = owners.thread_id;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        for (index, threadID) in threadIDs.enumerated() {
+            sqlite3_bind_text(stmt, Int32(index + 1), (threadID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        }
+
+        // A duplicate claim is ambiguous even if one of its records is invalid.
+        var seen = Set<Data>()
+        var owners: [Data: CompanionSearchOwner] = [:]
+        let decoder = JSONDecoder()
+        var step = sqlite3_step(stmt)
+        while step == SQLITE_ROW {
+            let threadID = String(cString: sqlite3_column_text(stmt, 0))
+            let key = Data(threadID.utf8)
+            let id = String(cString: sqlite3_column_text(stmt, 1))
+            let name = String(cString: sqlite3_column_text(stmt, 2))
+            let payload = Data(String(cString: sqlite3_column_text(stmt, 3)).utf8)
+            let kind = String(cString: sqlite3_column_text(stmt, 4))
+            let uniqueID = sqlite3_column_int(stmt, 5) != 0
+            let hasThread = sqlite3_column_int(stmt, 6) != 0
+            let threadBotID = sqlite3_column_text(stmt, 7).map { String(cString: $0) }
+            let storedTitle = forExport ? sqlite3_column_text(stmt, 8).flatMap { column -> String? in
+                let title = String(cString: column)
+                return title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title
+            } : nil
+            step = sqlite3_step(stmt)
+            guard seen.insert(key).inserted else {
+                owners.removeValue(forKey: key)
+                continue
+            }
+            guard uniqueID, !id.isEmpty else { continue }
+            switch kind {
+            case "bot", "retainedBot":
+                guard (!hasThread || threadBotID?.utf8.elementsEqual(id.utf8) == true),
+                      let bot = try? decoder.decode(Bot.self, from: payload),
+                      bot.id.utf8.elementsEqual(id.utf8),
+                      kind == "retainedBot" || bot.threadId.utf8.elementsEqual(threadID.utf8) else { continue }
+                let title = forExport ? Self.exportTaskTitle(threadID, tasks: bot.tasks) : nil
+                let retainedTitle = kind == "retainedBot" && storedTitle != threadID ? storedTitle : nil
+                owners[key] = CompanionSearchOwner(
+                    botId: id, groupId: nil, name: name, exportTitle: title ?? retainedTitle
+                )
+            case "room":
+                guard threadBotID == nil, let room = try? decoder.decode(Room.self, from: payload),
+                      room.id.utf8.elementsEqual(id.utf8),
+                      room.threadId.utf8.elementsEqual(threadID.utf8) else { continue }
+                owners[key] = CompanionSearchOwner(
+                    botId: nil, groupId: id, name: name,
+                    exportTitle: forExport ? Self.exportTaskTitle(threadID, tasks: room.tasks) : nil
+                )
+            case "nativeRoom":
+                guard hasThread, threadBotID == nil,
+                      let settings = try? decoder.decode(NativeRoomSettings.self, from: payload) else { continue }
+                owners[key] = CompanionSearchOwner(
+                    botId: nil, groupId: id, name: settings.name, exportTitle: storedTitle
+                )
+            default:
+                continue
+            }
+        }
+        guard step == SQLITE_DONE else {
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        return owners
+    }
+
+    private static func exportTaskTitle(_ threadID: String, tasks: [BotTask]?) -> String? {
+        tasks?.first {
+            $0.threadId.utf8.elementsEqual(threadID.utf8) &&
+                !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }?.title
+    }
+
+    struct TranscriptSearchCursor: Sendable {
+        fileprivate let rank: Double
+        fileprivate let rowID: Int64
+    }
+
+    func searchTranscript(
+        query: String,
+        inThread threadId: String,
+        limit: Int,
+        after cursor: TranscriptSearchCursor?,
+        snippetStart: String,
+        snippetEnd: String
+    ) throws -> (matches: [(record: MessageRecord, snippet: String)], next: TranscriptSearchCursor?) {
+        try Task.checkCancellation()
+        guard !threadId.isEmpty, limit > 0 else { return ([], nil) }
+        let batchLimit = min(limit, 100)
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        sqlite3_progress_handler(db, 1_000, { _ in Task<Never, Never>.isCancelled ? 1 : 0 }, nil)
+        defer { sqlite3_progress_handler(db, 0, nil, nil) }
+        do {
+            let result = try performSearch(
+                query: query, inThread: threadId, limit: batchLimit,
+                snippetStart: snippetStart, snippetEnd: snippetEnd, after: cursor
+            )
+            try Task.checkCancellation()
+            return (result.matches, result.matches.count == batchLimit ? result.last : nil)
+        } catch {
+            try Task.checkCancellation()
+            throw error
+        }
     }
 
     /// Runs the same FTS5 search as `search(query:inThread:limit:)` and reports
@@ -1416,50 +1743,143 @@ public actor DatabaseService {
         inThread threadId: String? = nil,
         limit: Int = 50
     ) throws -> (results: [DatabaseSearchResult], durationMs: Double) {
-        try performSearch(query: query, inThread: threadId, limit: limit)
+        let search = try performSearch(query: query, inThread: threadId, limit: limit, snippetStart: "<b>", snippetEnd: "</b>")
+        let results = search.matches.map { record, snippet in
+            DatabaseSearchResult(
+                id: record.id, threadId: record.threadId, snippet: snippet,
+                content: record.content, createdAt: record.createdAt
+            )
+        }
+        return (results, search.durationMs)
+    }
+
+    private static let transcriptTokenizer = "porter unicode61"
+    private static let transcriptSnippetTokens = 32
+
+    private static func transcriptMatchQuery(_ query: String) -> String? {
+        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanQuery.isEmpty, !cleanQuery.utf8.contains(0) else { return nil }
+        return cleanQuery
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+            .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }
+            .joined(separator: " ")
+    }
+
+    private func loadVisibleTranscriptIndex() throws -> OpaquePointer {
+        if let visibleTranscriptIndex { return visibleTranscriptIndex }
+        var handle: OpaquePointer?
+        guard sqlite3_open(":memory:", &handle) == SQLITE_OK, let handle else {
+            sqlite3_close(handle)
+            throw DatabaseError.openFailed("Could not open the temporary transcript index")
+        }
+        let create = "CREATE VIRTUAL TABLE visible_text USING fts5(content, tokenize = '\(Self.transcriptTokenizer)')"
+        guard sqlite3_exec(handle, create, nil, nil, nil) == SQLITE_OK else {
+            let error = DatabaseError.executionFailed(String(cString: sqlite3_errmsg(handle)))
+            sqlite3_close(handle)
+            throw error
+        }
+        self.visibleTranscriptIndex = handle
+        return handle
+    }
+
+    /// Validates a bounded page of legacy candidates against visible text.
+    /// Actor isolation and rollback keep the memory index empty between pages.
+    func visibleTranscriptSnippets(
+        query: String, candidates: [(index: Int, text: String)], snippetStart: String, snippetEnd: String
+    ) throws -> [Int: String] {
+        guard !candidates.isEmpty, let match = Self.transcriptMatchQuery(query) else { return [:] }
+        try Task.checkCancellation()
+        let memory = try loadVisibleTranscriptIndex()
+        guard sqlite3_exec(memory, "BEGIN", nil, nil, nil) == SQLITE_OK else {
+            throw DatabaseError.executionFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+        defer {
+            // Statements finalize before rollback, including on cancellation.
+            if sqlite3_exec(memory, "ROLLBACK", nil, nil, nil) != SQLITE_OK {
+                sqlite3_close(memory)
+                self.visibleTranscriptIndex = nil
+            }
+        }
+
+        var insert: OpaquePointer?
+        defer { sqlite3_finalize(insert) }
+        guard sqlite3_prepare_v2(memory, "INSERT INTO visible_text(rowid, content) VALUES (?1, ?2)", -1, &insert, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+        for (index, text) in candidates {
+            try Task.checkCancellation()
+            guard let byteCount = Int32(exactly: text.utf8.count),
+                  sqlite3_bind_int64(insert, 1, Int64(index)) == SQLITE_OK,
+                  text.withCString({ sqlite3_bind_text(insert, 2, $0, byteCount, SQLITE_TRANSIENT) }) == SQLITE_OK,
+                  sqlite3_step(insert) == SQLITE_DONE else {
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(memory)))
+            }
+            sqlite3_reset(insert)
+        }
+
+        var select: OpaquePointer?
+        defer { sqlite3_finalize(select) }
+        let sql = """
+        SELECT rowid, snippet(visible_text, 0, ?2, ?3, '…', \(Self.transcriptSnippetTokens))
+        FROM visible_text WHERE visible_text MATCH ?1
+        """
+        guard sqlite3_prepare_v2(memory, sql, -1, &select, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(memory)))
+        }
+        sqlite3_bind_text(select, 1, (match as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(select, 2, (snippetStart as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(select, 3, (snippetEnd as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        var snippets: [Int: String] = [:]
+        while true {
+            try Task.checkCancellation()
+            switch sqlite3_step(select) {
+            case SQLITE_ROW:
+                if let snippet = sqlite3_column_text(select, 1) {
+                    let bytes = UnsafeBufferPointer(start: snippet, count: Int(sqlite3_column_bytes(select, 1)))
+                    snippets[Int(sqlite3_column_int64(select, 0))] = String(decoding: bytes, as: UTF8.self)
+                }
+            case SQLITE_DONE:
+                return snippets
+            default:
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(memory)))
+            }
+        }
     }
 
     private func performSearch(
         query: String,
         inThread threadId: String?,
-        limit: Int
-    ) throws -> (results: [DatabaseSearchResult], durationMs: Double) {
+        limit: Int,
+        snippetStart: String,
+        snippetEnd: String,
+        after cursor: TranscriptSearchCursor? = nil,
+        stableOrder: Bool = false
+    ) throws -> (matches: [(record: MessageRecord, snippet: String)], durationMs: Double, last: TranscriptSearchCursor?) {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanQuery.isEmpty else { return ([], 0) }
+        guard let formattedQuery = Self.transcriptMatchQuery(query),
+              threadId?.utf8.contains(0) != true else { return ([], 0, nil) }
 
-        // Sanitize query tokens for FTS5 syntax
-        let formattedQuery = cleanQuery
-            .components(separatedBy: .whitespaces)
-            .filter { !$0.isEmpty }
-            .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }
-            .joined(separator: " ")
-
-        let sql = threadId == nil
-            ? """
-            SELECT m.id, m.thread_id, fts.snip, m.content, m.created_at
-            FROM (
-                SELECT rowid, snippet(messages_fts, 0, '<b>', '</b>', '…', 32) AS snip, rank
-                FROM messages_fts
-                WHERE messages_fts MATCH ?1
-                ORDER BY rank
-                LIMIT ?2
-            ) fts
-            JOIN messages m ON m.rowid = fts.rowid
-            ORDER BY fts.rank;
-            """
-            : """
-            SELECT m.id, m.thread_id, fts.snip, m.content, m.created_at
-            FROM (
-                SELECT rowid, snippet(messages_fts, 0, '<b>', '</b>', '…', 32) AS snip, rank
-                FROM messages_fts
-                WHERE messages_fts MATCH ?1 AND thread_id = ?3
-                ORDER BY rank
-                LIMIT ?2
-            ) fts
-            JOIN messages m ON m.rowid = fts.rowid
-            ORDER BY fts.rank;
-            """
+        // Build membership with the ordinary thread index before ranking.
+        // Unary plus keeps the rowid list out of the FTS virtual-table
+        // constraints, so SQLite can walk the MATCH postings once instead
+        // of seeking and evaluating the FTS query for every scoped rowid.
+        let scope = threadId.map { _ in "AND (+rowid) IN (SELECT rowid FROM messages WHERE thread_id = ?5)" } ?? ""
+        let after = cursor.map { _ in "AND (rank, rowid) > (?6, ?7)" } ?? ""
+        let usesCursorOrder = threadId != nil || stableOrder
+        let tieBreak = usesCursorOrder ? ", rowid" : ""
+        let sql = """
+        SELECT m.id, m.thread_id, m.role, m.kind, m.content, m.created_at, m.model, m.active_leaf_id, m.metadata_json, fts.snip, fts.rank, fts.rowid
+        FROM (
+            SELECT rowid, snippet(messages_fts, 0, ?3, ?4, '…', \(Self.transcriptSnippetTokens)) AS snip, rank
+            FROM messages_fts
+            WHERE messages_fts MATCH ?1 \(scope) \(after)
+            ORDER BY rank\(tieBreak)
+            LIMIT ?2
+        ) fts
+        JOIN messages m ON m.rowid = fts.rowid \(threadId == nil ? "" : "AND m.thread_id = ?5")
+        ORDER BY fts.rank\(usesCursorOrder ? ", fts.rowid" : "");
+        """
 
         let queryBegin = DispatchTime.now().uptimeNanoseconds
 
@@ -1470,31 +1890,30 @@ public actor DatabaseService {
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, (formattedQuery as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 2, Int32(limit))
-        if let threadId = threadId {
-            sqlite3_bind_text(stmt, 3, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 2, Int32(clamping: limit))
+        sqlite3_bind_text(stmt, 3, (snippetStart as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 4, (snippetEnd as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if let threadId {
+            sqlite3_bind_text(stmt, 5, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
         }
 
-        var results: [DatabaseSearchResult] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = String(cString: sqlite3_column_text(stmt, 0))
-            let threadId = String(cString: sqlite3_column_text(stmt, 1))
-            let snippet = String(cString: sqlite3_column_text(stmt, 2))
-            let content = String(cString: sqlite3_column_text(stmt, 3))
-            let createdAt = sqlite3_column_double(stmt, 4)
+        if let cursor {
+            sqlite3_bind_double(stmt, 6, cursor.rank)
+            sqlite3_bind_int64(stmt, 7, cursor.rowID)
+        }
 
-            results.append(DatabaseSearchResult(
-                id: id,
-                threadId: threadId,
-                snippet: snippet,
-                content: content,
-                createdAt: createdAt
-            ))
+        var snippets: [String] = []
+        var last: TranscriptSearchCursor?
+        let records = try readMessageRows(stmt) {
+            snippets.append(String(cString: sqlite3_column_text(stmt, 9)))
+            if usesCursorOrder {
+                last = TranscriptSearchCursor(rank: sqlite3_column_double(stmt, 10), rowID: sqlite3_column_int64(stmt, 11))
+            }
         }
 
         let queryEnd = DispatchTime.now().uptimeNanoseconds
         let durationMs = Double(queryEnd - queryBegin) / 1_000_000.0
-        return (results, durationMs)
+        return (zip(records, snippets).map { (record: $0.0, snippet: $0.1) }, durationMs, last)
     }
 
     // MARK: - Routine Runs
@@ -2252,7 +2671,11 @@ public actor DatabaseService {
         defer { sqlite3_finalize(stmt) }
 
         sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: break
+        case SQLITE_DONE: return nil
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
 
         let threadId = String(cString: sqlite3_column_text(stmt, 0))
         let title = String(cString: sqlite3_column_text(stmt, 1))

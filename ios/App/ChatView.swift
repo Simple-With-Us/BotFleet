@@ -41,6 +41,7 @@ struct ChatView: View {
     @State private var sending = false
     @State private var recordingCapabilityTask: Task<Void, Never>?
     @State private var shareFile: ShareFile?
+    @State private var transcriptShareTask: Task<Void, Never>?
     @State private var composerFocusAfterPlusDismiss = false
     @State private var composerFocused = false
     @StateObject private var dictation = SpeechDictation()
@@ -396,8 +397,15 @@ struct ChatView: View {
             follow = BottomFollow()
             scrollTracker.reset()
         }
+        .onChange(of: displayedThreadId) { _, _ in
+            transcriptShareTask?.cancel()
+        }
+        .onChange(of: session.transcriptExportRoute) { _, _ in
+            transcriptShareTask?.cancel()
+        }
         .onDisappear {
             recordingCapabilityTask?.cancel()
+            transcriptShareTask?.cancel()
             dictation.stop()
             if NotificationCoordinator.shared.viewingThreadId == displayedThreadId {
                 NotificationCoordinator.shared.viewingThreadId = nil
@@ -422,10 +430,16 @@ struct ChatView: View {
             if dictation.isStarting || dictation.isListening { dictation.stop() }
         }
         .onChange(of: showingComputer) { _, shown in
-            if shown { dictation.stop() }
+            if shown {
+                recordingCapabilityTask?.cancel()
+                dictation.stop()
+            }
         }
         .onChange(of: showingTasks) { _, shown in
-            if shown { dictation.stop() }
+            if shown {
+                recordingCapabilityTask?.cancel()
+                dictation.stop()
+            }
         }
         .onChange(of: showingProfile) { _, shown in
             if shown { dictation.stop() }
@@ -474,7 +488,9 @@ struct ChatView: View {
             }
         }
         .sheet(item: $shareFile) { file in
-            ActivityShareSheet(items: [file.url])
+            ActivityShareSheet(file: file) {
+                if shareFile?.id == file.id { shareFile = nil }
+            }
         }
         .modifier(CloseWhenGone(isGone: chatIsGone, waiting: showingProfile, close: { closeIfGone() }))
     }
@@ -1107,21 +1123,24 @@ struct ChatView: View {
     private var plusActions: [PlusAction] {
         var out: [PlusAction] = []
 
-        out.append(PlusAction(
-            id: "photo", systemImage: "photo", title: "Photo",
-            subtitle: "Attach a photo from your library"
-        ) { pickingPhoto = true })
-        out.append(PlusAction(
-            id: "file", systemImage: "doc", title: "File",
-            subtitle: "Attach any file from Files"
-        ) { pickingFile = true })
+        if session.nativeChatTextOnly != true {
+            out.append(PlusAction(
+                id: "photo", systemImage: "photo", title: "Photo",
+                subtitle: "Attach a photo from your library"
+            ) { pickingPhoto = true })
+            out.append(PlusAction(
+                id: "file", systemImage: "doc", title: "File",
+                subtitle: "Attach any file from Files"
+            ) { pickingFile = true })
+        }
         out.append(PlusAction(
             id: "dictate",
             systemImage: dictation.isListening ? "mic.fill" : "mic",
             title: dictation.isListening ? "Stop dictation" : "Dictate",
-            subtitle: dictation.isListening ? "Stop listening and keep the text" : "Talk instead of typing"
+            subtitle: dictation.isListening ? "Stop listening and keep the text" : "Talk instead of typing",
+            disabled: dictation.isStarting || recordingCapabilityTask != nil
         ) {
-            dictation.toggle(capturing: draft)
+            toggleComposerRecording()
         })
         out.append(PlusAction(
             id: "commands", systemImage: "command", title: "Slash commands",
@@ -1133,7 +1152,7 @@ struct ChatView: View {
             draft = ComposerSendRecovery.slashCommandDraft(from: draft)
             composerFocusAfterPlusDismiss = true
         })
-        if clipboardHasAttachment {
+        if session.nativeChatTextOnly != true && clipboardHasAttachment {
             out.append(PlusAction(
                 id: "paste", systemImage: "doc.on.clipboard", title: "Paste from clipboard",
                 subtitle: "Add the copied image or file"
@@ -1192,26 +1211,17 @@ struct ChatView: View {
                 ) { showingTasks = true })
             }
         }
+        let exportTarget = displayedThreadId
+        let exportRoute = session.transcriptExportRoute
+        let exportUnavailable = exportRoute == nil || transcriptShareTask != nil || shareFile != nil
         out.append(PlusAction(
-            id: "share", systemImage: "doc.plaintext", title: "Share transcript",
-            subtitle: "This chat as Markdown"
-        ) {
-            Task {
-                if let url = await session.export(threadId: current.threadId, format: "markdown") {
-                    shareFile = ShareFile(url: url)
-                }
-            }
-        })
+            id: "share", systemImage: "doc.plaintext", title: "Share Transcript",
+            subtitle: "This chat as Markdown", disabled: exportUnavailable
+        ) { shareTranscript(threadID: exportTarget, format: "markdown", route: exportRoute) })
         out.append(PlusAction(
             id: "share-json", systemImage: "curlybraces", title: "Share as JSON",
-            subtitle: "Structured transcript data"
-        ) {
-            Task {
-                if let url = await session.export(threadId: current.threadId, format: "json") {
-                    shareFile = ShareFile(url: url)
-                }
-            }
-        })
+            subtitle: "Structured transcript data", disabled: exportUnavailable
+        ) { shareTranscript(threadID: exportTarget, format: "json", route: exportRoute) })
         if current.busy {
             out.append(PlusAction(
                 id: "stop", systemImage: "stop.fill", title: "Interrupt",
@@ -1239,6 +1249,22 @@ struct ChatView: View {
             return out.filter { !Self.offBotComposingActionIds.contains($0.id) }
         }
         return out
+    }
+
+    private func shareTranscript(threadID: String, format: String, route: Session.TranscriptExportRoute?) {
+        guard let route, transcriptShareTask == nil, shareFile == nil,
+              session.transcriptExportRoute == route, displayedThreadId.utf8.elementsEqual(threadID.utf8) else { return }
+        transcriptShareTask = Task {
+            defer { transcriptShareTask = nil }
+            guard let url = await session.export(threadId: threadID, format: format, route: route) else { return }
+            let file = ShareFile(url: url)
+            guard !Task.isCancelled, session.transcriptExportRoute == route,
+                  displayedThreadId.utf8.elementsEqual(threadID.utf8) else {
+                file.remove()
+                return
+            }
+            shareFile = file
+        }
     }
 
     /// Where a run of bubbles gets its tail; `transcriptRowEndsRun` holds
@@ -1314,7 +1340,7 @@ struct ChatView: View {
     }
 
     @discardableResult
-    private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Void, Never>? {
+    private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Bool, Never>? {
         // This also cancels an in-flight permission prompt before it can
         // open the microphone after the message has already been sent.
         recordingCapabilityTask?.cancel()
@@ -1338,20 +1364,33 @@ struct ChatView: View {
         let routeGeneration = session.chatRouteGeneration
         let targetThread = viewedThreadId
         let targetChat = current
-        if let recording, session.nativeChatTextOnly != false {
+        let targetThreadID = displayedThreadId
+        let intoOtherConversation: Bool
+        if case .bot = targetChat, let targetThread {
+            intoOtherConversation = targetThread != targetChat.threadId
+        } else {
+            intoOtherConversation = false
+        }
+        let usesLegacyContent = recording != nil || !outgoing.isEmpty || busyDelivery != nil
+        if (usesLegacyContent && session.nativeChatTextOnly != false)
+            || (intoOtherConversation && session.nativeChatTextOnly == nil) {
             let capturedDraft = draft
-            let threadId = displayedThreadId
             sending = true
             return Task {
-                let allowed = await session.allowsRecordedSend(on: routeGeneration)
+                let allowed = await session.allowsComposerSend(
+                    on: routeGeneration, hasAttachments: !outgoing.isEmpty, hasRecording: recording != nil,
+                    busyDelivery: busyDelivery, intoOtherConversation: intoOtherConversation
+                )
                 sending = false
                 guard allowed, session.chatRouteGeneration == routeGeneration,
-                      displayedThreadId == threadId, current.id == targetChat.id,
+                      displayedThreadId == targetThreadID, current.id == targetChat.id,
                       draft == capturedDraft, pendingAttachments == outgoing,
-                      dictation.recordedWAV == recording.data else { return }
-                await submit(explicitText, busyDelivery: busyDelivery)?.value
+                      dictation.recordedWAV == recording?.data,
+                      dictation.recordedTranscript == recording?.transcript else { return false }
+                return await submit(explicitText, busyDelivery: busyDelivery)?.value ?? false
             }
         }
+        let recoveryGeneration = session.chatDraftRecoveryGeneration
         draft = ""
         clearPendingAttachments()
         dictation.discardRecording()
@@ -1389,19 +1428,22 @@ struct ChatView: View {
                 on: routeGeneration
             )
             sending = false
+            guard !outcome.ok, session.chatDraftRecoveryGeneration == recoveryGeneration,
+                  displayedThreadId == threadId, current.id == targetChat.id else { return outcome.ok }
             let transcript = session.state.transcript(forThread: threadId)
-            guard ComposerSendRecovery.shouldRestoreClearedDraft(
+            guard outcome.clientNonce.isEmpty || ComposerSendRecovery.shouldRestoreClearedDraft(
                 sendSucceeded: outcome.ok,
                 clientNonce: outcome.clientNonce,
                 sentText: sentText,
                 priorUserMessageIDs: priorUserMessageIDs,
                 transcript: transcript
-            ) else { return }
+            ) else { return outcome.ok }
             if draft.isEmpty { draft = sentText }
             if pendingAttachments.isEmpty { replacePendingAttachments(outgoing) }
             if let recording, dictation.recordedWAV == nil {
                 dictation.restoreRecording(recording.data, transcript: recording.transcript)
             }
+            return outcome.ok
         }
         return task
     }
@@ -1416,11 +1458,14 @@ struct ChatView: View {
         // it elapsed first, the interrupt landed on the running turn, and the
         // message was interrupted into nothing.  Waiting for the send means
         // the queued message exists before anything cancels it.
+        let generation = session.chatRouteGeneration
+        let threadId = displayedThreadId
+        let target = current
         guard let sent = submit() else { return }
         Task {
-            await sent.value
-            guard current.busy else { return }
-            switch current {
+            guard await sent.value, session.chatRouteGeneration == generation,
+                  displayedThreadId == threadId, current.id == target.id, current.busy else { return }
+            switch target {
             case let .bot(bot): await session.interrupt(bot: bot)
             case let .room(room): await session.interrupt(room: room)
             }
@@ -1781,8 +1826,28 @@ struct ChatView: View {
         .padding(.top, 6)
         .padding(.bottom, 8)
         .onDrop(of: [.image, .fileURL, .pdf, .data], isTargeted: nil) { providers in
+            guard session.nativeChatTextOnly != true else { return false }
             Task { await addDropItems(providers) }
             return true
+        }
+    }
+
+    private func toggleComposerRecording() {
+        if dictation.isListening {
+            dictation.stop()
+        } else if recordingCapabilityTask == nil {
+            let generation = session.chatRouteGeneration
+            let threadId = displayedThreadId
+            let capturedDraft = draft
+            recordingCapabilityTask = Task {
+                defer { recordingCapabilityTask = nil }
+                guard await session.allowsRecordingStart(on: generation),
+                      !Task.isCancelled, session.chatRouteGeneration == generation,
+                      displayedThreadId == threadId, draft == capturedDraft,
+                      scenePhase == .active, !sending else { return }
+                composerFocused = false
+                dictation.toggle(capturing: capturedDraft)
+            }
         }
     }
 
@@ -1792,22 +1857,7 @@ struct ChatView: View {
     /// looking for, on the one input where typing is the slower option.
     private var composerMicButton: some View {
         Button {
-            if dictation.isListening {
-                dictation.stop()
-            } else if recordingCapabilityTask == nil {
-                let generation = session.chatRouteGeneration
-                let threadId = displayedThreadId
-                let capturedDraft = draft
-                recordingCapabilityTask = Task {
-                    defer { recordingCapabilityTask = nil }
-                    guard await session.allowsRecordingStart(on: generation),
-                          !Task.isCancelled, session.chatRouteGeneration == generation,
-                          displayedThreadId == threadId, draft == capturedDraft,
-                          scenePhase == .active, !sending else { return }
-                    composerFocused = false
-                    dictation.toggle(capturing: capturedDraft)
-                }
-            }
+            toggleComposerRecording()
             Haptics.selection()
         } label: {
             Image(systemName: dictation.isListening ? "mic.fill" : "mic")
@@ -1877,7 +1927,7 @@ struct ChatView: View {
         } else {
             name = "the conversation on screen"
         }
-        return session.nativeChatTextOnly == false && current.busy == true
+        return session.nativeChatTextOnly == false && !session.supportsDirectConversationSend && current.busy
             ? "Queues your message in \u{201C}\(name)\u{201D} while \(current.name) works"
             : "Sends your message in \u{201C}\(name)\u{201D}"
     }
@@ -2738,13 +2788,23 @@ struct MessageRow: View {
 private struct ShareFile: Identifiable {
     let url: URL
     var id: String { url.path }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
 }
 
 private struct ActivityShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
+    let file: ShareFile
+    let onComplete: @MainActor () -> Void
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            file.remove()
+            Task { @MainActor in onComplete() }
+        }
+        return controller
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}

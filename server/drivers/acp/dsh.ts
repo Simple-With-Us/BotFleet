@@ -88,6 +88,9 @@ export const DSH_DEEPSEEK_FLASH_MODEL = "DeepSeek-V4.1-Flash";
  *  serves M3.1 now spells it this way, the native MiniMax HTTP driver
  *  included. */
 export const DSH_MINIMAX_M31_FLASH_MODEL = "MiniMax-M3.1-Flash";
+
+/** The MiniMax-M4 row offered beside the M3.1 Flash row. */
+export const DSH_MINIMAX_M4_MODEL = "MiniMax-M4";
 /** The pre-rename spelling of {@link DSH_MINIMAX_M31_FLASH_MODEL}.
  *
  *  Still needed in two places, neither of them a catalog row: the exclusion
@@ -130,6 +133,12 @@ export const STATIC_DSH_MODELS: ModelCatalog = {
       // `readDshModelCatalog` fills in what the install's settings entry
       // declares; this explicit `[]` keeps the engine-wide DeepSeek levels off
       // the row when nothing reads the file.
+      effortLevels: [],
+    },
+    {
+      id: DSH_MINIMAX_M4_MODEL,
+      label: DSH_MINIMAX_M4_MODEL,
+      contextWindow: 1_000_000,
       effortLevels: [],
     },
     {

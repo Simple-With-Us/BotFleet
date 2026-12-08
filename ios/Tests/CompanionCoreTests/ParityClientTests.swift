@@ -10,6 +10,7 @@ private final class ParityRequestStub: URLProtocol {
     struct Capture {
         let method: String?
         let path: String
+        let query: [URLQueryItem]
         let body: Data?
         let authorization: String?
     }
@@ -27,6 +28,7 @@ private final class ParityRequestStub: URLProtocol {
         Self.captures.append(Capture(
             method: request.httpMethod,
             path: request.url?.path ?? "",
+            query: request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? [],
             body: Self.readBody(from: request),
             authorization: request.value(forHTTPHeaderField: "Authorization")
         ))
@@ -111,6 +113,23 @@ final class ParityClientTests: XCTestCase {
     private func jsonObject(_ data: Data?) throws -> [String: Any] {
         let body = try XCTUnwrap(data)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    }
+
+    func testSearchSendsThreadScopeOnlyWhenRequested() async throws {
+        ParityRequestStub.reset(responseBody: #"{"hits":[]}"#)
+        _ = try await client.search("one & two", inThread: "thread-a", limit: 9)
+        _ = try await client.search("three")
+        let calls = ParityRequestStub.captured()
+        XCTAssertEqual(calls.map(\.method), ["GET", "GET"])
+        XCTAssertEqual(calls.map(\.path), ["/api/search", "/api/search"])
+        XCTAssertEqual(calls.map(\.query), [
+            [
+                URLQueryItem(name: "q", value: "one & two"),
+                URLQueryItem(name: "limit", value: "9"),
+                URLQueryItem(name: "threadId", value: "thread-a"),
+            ],
+            [URLQueryItem(name: "q", value: "three"), URLQueryItem(name: "limit", value: "40")],
+        ])
     }
 
     // MARK: - Approve All

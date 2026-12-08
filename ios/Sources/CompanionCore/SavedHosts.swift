@@ -4,7 +4,7 @@ import Darwin
 
 public enum SavedHostError: Error, LocalizedError, Equatable {
     case invalidOrigin, invalidRecord, unreadableStore, storeBusy, localAnchor, hostInUse, credentialUnavailable
-    case credentialExists
+    case credentialExists, addressEditUnavailable
     case differentOrigin, authentication, invalidResponse, differentHost, missingPlacementRoutes, incompatibleVersion
     case placementNotSaved, placementUnacknowledged
 
@@ -18,6 +18,7 @@ public enum SavedHostError: Error, LocalizedError, Equatable {
         case .hostInUse: return "This server is a controller or holds a lease.\u{00A0} Release it before removing it."
         case .credentialUnavailable: return "The server credential is unavailable."
         case .credentialExists: return "A credential already exists for this record.\u{00A0} Remove the server and add it again to enroll a fresh token."
+        case .addressEditUnavailable: return "This server’s address can only be edited before it is verified or in use."
         case .differentOrigin: return "The server credential belongs to a different origin."
         case .authentication: return "The server did not accept this credential."
         case .invalidResponse: return "The server did not return a valid BotFleet host response."
@@ -134,6 +135,20 @@ public actor HostStore {
         }
         else { file.hosts.append(host) }
         }
+    }
+    /// Compare and replace under the store lock so a stale editor cannot overwrite a
+    /// rename, enrollment, removal, or placement selection from another process.
+    public func replaceUntestedAddress(of host: HostRecord, with origin: HostOrigin) async throws -> HostRecord {
+        guard !host.isLocal, host.hostId == nil else { throw SavedHostError.addressEditUnavailable }
+        // A concurrent credential enrollment against the old UUID cannot bind to the new record.
+        let replacement = origin == host.origin ? host : HostRecord(name: host.name, origin: origin)
+        try mutate { file in
+            guard let index = file.hosts.firstIndex(of: host),
+                  file.placement.saved.serverID != host.id,
+                  file.placement.applied.serverID != host.id else { throw SavedHostError.addressEditUnavailable }
+            file.hosts[index] = replacement
+        }
+        return replacement
     }
     /// Only the fixed local anchor may explicitly change its loopback HTTP origin.
     public func updateThisMacOrigin(_ origin: HostOrigin) throws {

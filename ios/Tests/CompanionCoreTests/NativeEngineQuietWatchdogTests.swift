@@ -36,6 +36,7 @@ private actor QuietDriverFixture: EngineQuietActivityReporting {
         return stream
     }
     func cancelTurn(threadId: String) async { cancelled += 1; continuation?.finish() }
+    func emit(_ event: TurnEvent) { continuation?.yield(event) }
     func quietActivity(threadId: String) async -> NativeEngineQuietActivity {
         samples += 1
         let process = NativeProcessActivity(cpuSeconds: cpu.map { $0 + Double(samples) * cpuIncrement }, establishedTCP: tcp)
@@ -156,6 +157,32 @@ struct NativeEngineQuietWatchdogTests {
         #expect(await backup.sends == 0)
         #expect(events.contains { if case .toolCall = $0 { return true }; return false })
         #expect(events.contains { if case .error(code: "stall_timeout", message: _) = $0 { return true }; return false })
+    }
+
+    @Test("The quiet watchdog resumes after a bounded Codex question settles")
+    func waitingForPresetChoice() async throws {
+        let clock = QuietClockFixture()
+        let driver = QuietDriverFixture(events: [.questionPresented], cpu: 0, tcp: false)
+        let stream = try await driver.sendTurn(input: TurnInput(threadId: "preset", botId: "b", prompt: "fixture"))
+        let (observed, continuation) = AsyncStream<TurnEvent>.makeStream()
+        let consumed = Task {
+            await NativeEngineQuietWatchdog.consume(
+                stream: stream, driver: driver, threadId: "preset",
+                policy: NativeEngineQuietPolicy(hardQuietSeconds: 10), clock: clock,
+                onEvent: { _ = continuation.yield($0) }
+            )
+        }
+        var events = observed.makeAsyncIterator()
+        #expect(await events.next() == .questionPresented)
+        clock.advance(11)
+        try await waitForQuietSamples(driver, 3)
+        #expect(await driver.cancelled == 0)
+
+        await driver.emit(.questionResolved)
+        #expect(await events.next() == .questionResolved)
+        clock.advance(11)
+        #expect(await consumed.value == .stalled)
+        #expect(await driver.cancelled == 1)
     }
 
     @Test("Process inspection includes child CPU and established sockets and preserves unknown results")

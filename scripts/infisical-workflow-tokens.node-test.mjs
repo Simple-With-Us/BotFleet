@@ -14,7 +14,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const STEP_CONSUMERS = {
   "native-mac-release.yml": {
     "Load the Developer ID certificate": "native-mac-developer-id-certificate",
-    "Load the Sentry DSN (optional)": "native-mac-sentry",
+    "Load the Sentry DSN and auth token (optional)": "native-mac-sentry",
     "Load the notarization credentials": "native-mac-notarization",
     // The optional native host job (BF-2635) signs with the app's certificate
     // through the same binding;  it reads its notarization credentials itself

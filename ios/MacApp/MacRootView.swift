@@ -85,7 +85,7 @@ public struct MacRootView: View {
             ToolbarItem(placement: .automatic) {
                 MacStatusPillView(
                     kind: session.status.statusPillKind,
-                    detailText: session.status.displayText
+                    detailText: statusPillDetail
                 )
             }
             ToolbarItem(placement: .primaryAction) {
@@ -95,6 +95,14 @@ public struct MacRootView: View {
             }
         }
     }
+
+    private var statusPillDetail: String? {
+        guard session.status.isConnected else { return session.status.displayText }
+        let servers = session.servers
+        guard let id = servers.connectedRecordID,
+              let host = servers.hosts.first(where: { $0.id == id }) else { return nil }
+        return "Chats From \(host.name)"
+    }
 }
 
 struct MacStatusPillView: View {
@@ -103,9 +111,6 @@ struct MacStatusPillView: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(pillColor)
-                .frame(width: 8, height: 8)
             Image(systemName: kind.symbolName)
                 .font(.caption2)
                 .foregroundColor(pillColor)
@@ -118,9 +123,15 @@ struct MacStatusPillView: View {
         .padding(.vertical, 3)
         .background(pillColor.opacity(0.12))
         .clipShape(Capsule())
-        .help(detailText ?? kind.label)
+        .help(helpText)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(kind.accessibilityLabel(detailText: detailText))
+    }
+
+    private var helpText: String {
+        let label = detailText ?? kind.label
+        guard kind == .connected else { return label }
+        return "\(label).\u{00A0} To manage bot execution, go to Settings › Servers › \(PlacementModeAvailability.sectionTitle)."
     }
 
     private var pillColor: Color {
@@ -562,6 +573,15 @@ struct MacViewingThreadBanner: View {
 struct MacDetailChatView: View {
     @EnvironmentObject private var session: MacSession
     @Binding var inputText: String
+    @State private var findTarget: MacSession.ComposerTarget?
+    @State private var findRequest: UUID?
+    @State private var previousFocus: MacConversationInput?
+    @FocusState private var inputFocus: MacConversationInput?
+
+    private var visibleFindTarget: MacSession.ComposerTarget? {
+        guard session.canFindConversation, findTarget == session.composerTarget else { return nil }
+        return findTarget
+    }
 
     private var conversationTitle: String {
         if let room = session.activeRoom { return room.name }
@@ -574,8 +594,26 @@ struct MacDetailChatView: View {
             if let threadId = session.activeThreadId {
                 conversationHeader
                 Divider()
-                MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
-                    .id(session.composerTarget)
+                ZStack {
+                    MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
+                        .opacity(visibleFindTarget == nil ? 1 : 0)
+                        .allowsHitTesting(visibleFindTarget == nil)
+                        .accessibilityHidden(visibleFindTarget != nil)
+                    if let target = visibleFindTarget {
+                        MacConversationFindView(target: target, focusRequest: findRequest, inputFocus: $inputFocus) {
+                            closeFind(restoreFocus: true)
+                        }
+                    }
+                }
+                .id(session.composerTarget)
+
+                if let card = session.visibleNativePresetCard {
+                    Divider()
+                    MacNativePresetQuestionCard(question: card.question) { choice in
+                        await session.answerNativePreset(choice, for: card)
+                    }
+                    .id(card.question.id)
+                }
 
                 Divider()
 
@@ -615,14 +653,14 @@ struct MacDetailChatView: View {
                     if session.isViewingNativeThread
                         || session.viewedThreadSendRoute == .perContext
                         || session.viewedThreadSendRoute == .switchThenSend {
-                        MacComposerBar(inputText: $inputText)
+                        MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
                     }
                 } else {
                     if let bot = session.activeBot, session.activeRoom == nil {
                         MacContextMeterStrip(bot: bot, threadId: bot.threadId)
                     }
 
-                    MacComposerBar(inputText: $inputText)
+                    MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
                 }
             } else {
                 ContentUnavailableView(
@@ -633,6 +671,25 @@ struct MacDetailChatView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .focusedSceneValue(\.findConversation, session.canFindConversation ? requestFind : nil)
+        .onChange(of: session.composerTarget) { _, _ in closeFind(restoreFocus: false) }
+        .onChange(of: session.status.isConnected) { _, connected in
+            if !connected { closeFind(restoreFocus: false) }
+        }
+    }
+
+    private func requestFind() {
+        guard session.canFindConversation, let target = session.composerTarget else { return }
+        if findTarget != target { previousFocus = inputFocus }
+        findTarget = target
+        findRequest = UUID()
+    }
+
+    private func closeFind(restoreFocus: Bool) {
+        guard findTarget != nil else { return }
+        if inputFocus == .find { inputFocus = restoreFocus ? previousFocus : nil }
+        findTarget = nil
+        previousFocus = nil
     }
 
     private var conversationHeader: some View {
@@ -654,6 +711,12 @@ struct MacDetailChatView: View {
                         .lineLimit(1)
                 }
             }
+            Spacer()
+            Button("Find In Conversation", systemImage: "magnifyingglass", action: requestFind)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .disabled(!session.canFindConversation)
+                .help("Find In Conversation (⌘F)")
         }
         .frame(maxWidth: 760, alignment: .leading)
         .padding(.horizontal, 22)
@@ -897,7 +960,7 @@ struct MacReasoningChamberView: View {
 struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
     @Binding var inputText: String
-    @FocusState private var isComposerFocused: Bool
+    let inputFocus: FocusState<MacConversationInput?>.Binding
 
     private var canSend: Bool {
         session.canSubmitMessage && !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -950,6 +1013,8 @@ struct MacComposerBar: View {
             HStack(alignment: .bottom, spacing: 9) {
                 composerInput
 
+                let voiceState = session.voiceState
+                let dictationAction = Self.microphoneActionLabel(for: voiceState)
                 Button(action: {
                     inputText = session.toggleComposerDictation(currentDraft: inputText)
                 }) {
@@ -961,8 +1026,9 @@ struct MacComposerBar: View {
                         .foregroundColor(microphoneTintColor)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(session.voiceState.accessibilityLabel)
-                .help(session.voiceState.accessibilityLabel)
+                .accessibilityLabel(dictationAction)
+                .accessibilityValue(voiceState == .idle ? "" : voiceState.accessibilityLabel)
+                .help(dictationAction)
 
                 if session.hasActiveTurnOnScreen {
                     Button(action: {
@@ -1024,9 +1090,9 @@ struct MacComposerBar: View {
                         .font(.body)
                         .scrollContentBackground(.hidden)
                         .accessibilityLabel("Message")
-                        .focused($isComposerFocused)
+                        .focused(inputFocus, equals: .composer)
                         .onChange(of: session.composerFocusToken) { _, _ in
-                            isComposerFocused = true
+                            inputFocus.wrappedValue = .composer
                         }
                     if inputText.isEmpty {
                         Text("Message \(session.activeTitle)…")
@@ -1044,9 +1110,19 @@ struct MacComposerBar: View {
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
             .overlay {
                 RoundedRectangle(cornerRadius: 9)
-                    .strokeBorder(isComposerFocused ? Color.accentColor : Color.secondary.opacity(0.25))
+                    .strokeBorder(inputFocus.wrappedValue == .composer ? Color.accentColor : Color.secondary.opacity(0.25))
                     .allowsHitTesting(false)
             }
+    }
+
+    private static func microphoneActionLabel(for state: MacVoiceCaptureState) -> String {
+        switch state {
+        case .idle: return "Dictate Message"
+        case .starting: return "Cancel Dictation"
+        case .recording: return "Stop Dictation"
+        case .paused: return "Restart Dictation"
+        case .failed: return "Retry Dictation"
+        }
     }
 
     private var microphoneSymbolName: String {

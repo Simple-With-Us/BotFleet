@@ -774,6 +774,20 @@ public struct CompanionClient: Sendable {
         return try await send(try makeRequest("GET", "/api/bots", query: query), as: Fleet.self)
     }
 
+    /// Ask the existing roster route for no transcript rows and decode only
+    /// the advertised write features. Older fleet envelopes omit both flags.
+    public func chatCapabilities() async throws -> (supportsDirectConversationSend: Bool, nativeChatTextOnly: Bool) {
+        struct Response: Decodable {
+            let supportsDirectConversationSend: Bool?
+            let nativeChatTextOnly: Bool?
+        }
+        let response = try await send(
+            try makeRequest("GET", "/api/bots", query: [URLQueryItem(name: "messages", value: "0")]),
+            as: Response.self
+        )
+        return (response.supportsDirectConversationSend ?? false, response.nativeChatTextOnly ?? false)
+    }
+
     /// Scrollback: the page before a message already held.
     public func messages(threadId: String, before: String? = nil, limit: Int = 50) async throws -> ThreadPage {
         var query = [URLQueryItem(name: "limit", value: String(limit))]
@@ -790,11 +804,12 @@ public struct CompanionClient: Sendable {
         return try await send(try makeRequest("GET", "/api/threads/\(threadId)/messages", query: query), as: ThreadPage.self)
     }
 
-    public func search(_ query: String, limit: Int = 40) async throws -> [SearchHit] {
-        let items = [
+    public func search(_ query: String, inThread threadId: String? = nil, limit: Int = 40) async throws -> [SearchHit] {
+        var items = [
             URLQueryItem(name: "q", value: query),
             URLQueryItem(name: "limit", value: String(limit)),
         ]
+        if let threadId { items.append(URLQueryItem(name: "threadId", value: threadId)) }
         return try await send(try makeRequest("GET", "/api/search", query: items), as: SearchResponse.self).hits
     }
 

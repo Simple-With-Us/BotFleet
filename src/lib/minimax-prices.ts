@@ -35,6 +35,7 @@ export const MINIMAX_PRICE_PER_MILLION = {
     { maxInputTokens: 512_000, input: 0.3, output: 1.2, cachedInput: 0.06 },
     { input: 0.6, output: 2.4, cachedInput: 0.12 },
   ],
+  "MiniMax-M4": [{ input: 0.8, output: 3.1, cachedInput: 0.05 }],
   "MiniMax-M2.7-highspeed": [{ input: 0.6, output: 2.4, cachedInput: 0.06 }],
 } satisfies MinimaxPriceTable;
 
@@ -67,6 +68,7 @@ type MinimaxDisplayLabel = { model: string; badge: string };
 const DISPLAY: Record<string, MinimaxDisplayLabel> = {
   "MiniMax-M3.1-Flash": { model: "MiniMax M3.1 Flash (512K)", badge: "Default · 512K ctx" },
   "MiniMax-M3.1-Flash-1M": { model: "MiniMax M3.1 Flash (1M)", badge: "1M ctx" },
+  "MiniMax-M4": { model: "MiniMax M4 (1M)", badge: "1M ctx" },
   "MiniMax-M2.7-highspeed": { model: "MiniMax M2.7 Highspeed", badge: "API" },
 };
 

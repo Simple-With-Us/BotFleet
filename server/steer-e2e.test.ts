@@ -7,6 +7,7 @@
 //
 // POSIX-gated like the other CLI e2es (the fakes are shebang scripts).
 import type { ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -96,12 +97,19 @@ posixOnly("mid-turn steering e2e", () => {
       await waitFor(async () => (await getBot(created.id)).busy === true, "the turn to start");
       // the fake pauses after its tool result; this lands inside that gap
       await waitFor(async () => (await getBot(created.id)).messages.some((m: any) => m.kind === "activity"), "the tool chip");
-      const second = await api("POST", `/api/bots/${created.id}/messages`, { text: "and also this", busyDelivery: "steer" });
+      const clientNonce = randomUUID();
+      const second = await api("POST", `/api/bots/${created.id}/messages`, {
+        text: "and also this", busyDelivery: "steer", clientNonce,
+      });
       expect(second.status).toBe(202);
       expect(second.body.steered).toBe(true);
 
       await waitFor(async () => (await getBot(created.id)).busy === false, "the turn to settle");
       const bot = await getBot(created.id);
+      const steered = bot.messages.find((message: { text?: string }) => message.text === "and also this");
+      expect(steered).toMatchObject({ role: "user", steered: true, clientNonce });
+      expect(steered.id).not.toBe(clientNonce);
+      expect(steered.queueId).toBeUndefined();
       const texts = bot.messages.filter((m: any) => m.kind === "text").map((m: any) => `${m.role}:${m.text}`);
       // order: greeting, first, the fake's opening line, the steered message
       // (appended when it was sent — mid-turn), then ONE reply carrying it
@@ -111,8 +119,6 @@ posixOnly("mid-turn steering e2e", () => {
         "user:and also this",
         "bot:reply to: first + steered: and also this",
       ]);
-      const steered = bot.messages.find((m: any) => m.text === "and also this");
-      expect(steered.steered).toBe(true);
       // one turn, not two: exactly one reply
       expect(bot.messages.filter((m: any) => m.role === "bot" && m.kind === "text" && m.text.startsWith("reply to:"))).toHaveLength(1);
     },

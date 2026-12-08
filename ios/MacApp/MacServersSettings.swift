@@ -2,11 +2,12 @@ import SwiftUI
 import CompanionCore
 
 private enum ServerEditor: Identifiable {
-    case add, local(HostRecord), rename(HostRecord), test(HostRecord)
+    case add, local(HostRecord), address(HostRecord), rename(HostRecord), test(HostRecord)
     var id: String {
         switch self {
         case .add: return "add"
         case .local: return "local"
+        case .address(let host): return "address-\(host.id)"
         case .rename(let host): return "rename-\(host.id)"
         case .test(let host): return "test-\(host.id)"
         }
@@ -43,13 +44,23 @@ struct MacServersSettings: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Label(host.name, systemImage: host.isLocal ? "desktopcomputer" : "server.rack")
                                 .font(.headline)
-                            Text(host.origin.url.absoluteString)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .accessibilityLabel("Desktop address for \(host.name)")
-                                .accessibilityValue(host.origin.url.absoluteString)
-                                .help("Use this address to open chats from the Mac app.\u{00A0} Get phone pairing addresses in Phone settings.")
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(host.origin.url.absoluteString)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .accessibilityLabel("Desktop address for \(host.name)")
+                                    .accessibilityValue(host.origin.url.absoluteString)
+                                    .help("Use this address to open chats from the Mac app.\u{00A0} Get phone pairing addresses in Phone settings.")
+                                if coordinator.canEditAddress(for: host) {
+                                    Button("Edit URL…", systemImage: "pencil") { editor = .address(host) }
+                                        .buttonStyle(.borderless)
+                                        .controlSize(.small)
+                                        .fixedSize()
+                                        .accessibilityLabel("Edit Desktop Server URL for \(host.name)")
+                                        .help("Edit the saved Desktop Server URL.\u{00A0} Test the server separately.")
+                                }
+                            }
                             Text(coordinator.statuses[host.id] ?? (host.isLocal ? "Used by this app" : "Not tested in this session"))
                                 .font(.callout).textSelection(.enabled)
                             HStack {
@@ -183,6 +194,11 @@ private struct ServerEditorSheet: View {
                 TextField("Port", value: $port, format: .number.grouping(.never))
                 Text("Use the loopback address and port for this Mac’s desktop server.\u{00A0} The phone pairing address is in Settings → Phone.")
                     .font(.caption)
+            case .address:
+                Text("Edit Desktop Server URL").font(.headline)
+                TextField("Desktop Server URL", text: $address)
+                Text("Enter the server’s desktop HTTPS URL, including its port if required.\u{00A0} After saving, use Test to verify the connection.")
+                    .font(.caption)
             case .rename:
                 Text("Rename Server").font(.headline)
                 TextField("Name", text: $name)
@@ -210,6 +226,7 @@ private struct ServerEditorSheet: View {
         .onAppear {
             switch editor {
             case .local(let host): address = host.origin.url.host ?? "127.0.0.1"; port = host.origin.url.port ?? 80
+            case .address(let host): address = host.origin.url.absoluteString
             case .rename(let host): name = host.name
             default: break
             }
@@ -223,6 +240,7 @@ private struct ServerEditorSheet: View {
         switch editor {
         case .add: return "Save this server’s address so you can test the connection."
         case .local: return "Use this address to connect to the server on this Mac."
+        case .address: return "Save the Desktop Server URL without testing the connection."
         case .rename: return "Use this name for the server in BotFleet."
         case .test: return "Verify the server’s identity and save the token if the check succeeds."
         }
@@ -238,6 +256,7 @@ private struct ServerEditorSheet: View {
             let saved: Bool
             switch editor {
             case .add: saved = await coordinator.add(name: name, origin: address)
+            case .address(let host): saved = await coordinator.updateUntestedAddress(host, origin: address)
             case .rename(let host): saved = await coordinator.rename(host, name: name)
             case .local:
                 let origin = "http://\(Connection.urlHost(address)):\(port)"

@@ -411,6 +411,92 @@ test("native draft attachment fails closed on inventory, source, and same-name a
   assert.doesNotMatch(run, /--clobber/);
 });
 
+test("draft attachment trusts the create receipt without waiting for the paged list and reuses existing drafts", () => {
+  const attach = parseYaml(workflow).jobs.draft.steps.find((step) => step.id === "attach");
+  const version = "0.1.0", build = "202612051200", tag = `v${version}-${build}-native`;
+  const sha = "a".repeat(40), repo = "test/repo";
+  const root = mkdtempSync(join(tmpdir(), "botfleet-native-draft-"));
+  try {
+    const bin = join(root, "bin"), output = join(root, "output"), calls = join(root, "calls");
+    mkdirSync(bin);
+    mkdirSync(join(root, "assets"));
+    const names = [`BotFleetMac-${version}.zip`, `BotFleetMac-${version}.dmg`, "appcast.xml"];
+    const assets = names.map((name) => {
+      const data = Buffer.from(`fixture ${name}`);
+      writeFileSync(join(root, "assets", name), data);
+      return { name, state: "uploaded", digest: `sha256:${createHash("sha256").update(data).digest("hex")}` };
+    });
+    const entry = { id: 42, tag_name: tag, target_commitish: sha, draft: true };
+    writeFileSync(join(bin, "gh"), `#!/bin/bash
+set -eu
+case "$1 $2" in
+  "api --paginate")
+    [[ "$3" == --slurp && "$4" == 'repos/test/repo/releases?per_page=100' ]]
+    [[ ! -f "$RUNNER_TEMP/inventory-read" ]]
+    touch "$RUNNER_TEMP/inventory-read"
+    printf 'inventory\n' >> "$CALLS"
+    cat "$RUNNER_TEMP/inventory.json" ;;
+  "api --method")
+    [[ "$3" == POST && "$4" == repos/test/repo/releases ]]
+    printf 'create\n' >> "$CALLS"
+    printf '%s\n' "$@" > "$RUNNER_TEMP/create-args"
+    cat "$RUNNER_TEMP/created.json" ;;
+  "release upload")
+    [[ "$3" == "$EXPECTED_TAG" && "$5" == --repo && "$6" == test/repo ]]
+    printf 'upload %s\n' "$4" >> "$CALLS" ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+    writeFileSync(join(bin, "node"), `#!/bin/bash
+set -eu
+case "$1" in
+  scripts/native-update-release-config.mjs)
+    [[ "$2" == --output ]]
+    printf 'BOTFLEET_NATIVE_UPDATE_FEED_URL=https://example.invalid/appcast.xml\n' > "$3" ;;
+  .release-workflow/scripts/native-mac-build-plan.mjs)
+    [[ "$2" == fresh && "$3" == "$VERSION" && "$4" == "$BUILD" && -s "$5" && -f "$6" && "$7" == "$EXPECTED_TAG" ]]
+    printf 'freshness\n' >> "$CALLS" ;;
+  *) exit 98 ;;
+esac
+`, { mode: 0o755 });
+    writeFileSync(join(bin, "curl"), `#!/bin/bash
+set -eu
+while [[ "$1" != -o ]]; do shift; done
+touch "$2"
+`, { mode: 0o755 });
+
+    for (const reused of [false, true]) {
+      rmSync(join(root, "inventory-read"), { force: true });
+      writeFileSync(calls, "");
+      writeFileSync(output, "");
+      writeFileSync(join(root, "inventory.json"), JSON.stringify(reused ? [[{ ...entry, assets }]] : [[]]));
+      writeFileSync(join(root, "created.json"), JSON.stringify({ ...entry, assets: [] }));
+      const result = spawnSync("bash", ["-eo", "pipefail", "-c", attach.run], {
+        cwd: root, encoding: "utf8", env: {
+          ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: root, GITHUB_OUTPUT: output,
+          CALLS: calls, RELEASES_REPO: repo, NATIVE_TAG_SUFFIX: "-native", VERSION: version,
+          BUILD: build, SHA: sha, EXPECTED_TAG: tag,
+        },
+      });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      const expectedCalls = ["inventory", "freshness", ...(reused ? [] : ["create", ...names.map((name) => `upload assets/${name}`)])];
+      assert.deepEqual(readFileSync(calls, "utf8").trim().split("\n"), expectedCalls);
+      const expected = Object.fromEntries(assets.map(({ name, digest }) => [name, digest]));
+      assert.equal(readFileSync(output, "utf8"), `tag=${tag}\nrelease_id=42\nassets=${JSON.stringify(expected)}\n`);
+      if (!reused) {
+        assert.deepEqual(readFileSync(join(root, "create-args"), "utf8").trim().split("\n"), [
+          "api", "--method", "POST", `repos/${repo}/releases`,
+          "--raw-field", `tag_name=${tag}`, "--raw-field", `target_commitish=${sha}`,
+          "--raw-field", `name=BotFleet ${version} (${build}, native)`, "--field", "draft=true",
+          "--raw-field", "body=Assembled by the native release workflow and published automatically in the same run.",
+        ]);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("draft attachment reports why a release cannot be reused before uploading", () => {
   const attach = parseYaml(workflow).jobs.draft.steps.find((step) => step.id === "attach");
   const checks = attach.run.slice(attach.run.indexOf('if ! jq -e --arg tag'), attach.run.indexOf("expected='{}'"));

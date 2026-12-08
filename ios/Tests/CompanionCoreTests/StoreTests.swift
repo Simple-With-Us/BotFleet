@@ -616,69 +616,6 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(state.bot(bot.id)?.activeLeafId, "latest")
     }
 
-    func testNativeConversationKeepsImportedMessagesAcrossParentlessLiveRepliesAndRehydration() throws {
-        let saved = try fleet()
-        var snapshot = try JSONDecoder().decode(
-            Fleet.self, from: Data(#"{"supportsDirectConversationSend":true,"nativeChatTextOnly":true}"#.utf8)
-        )
-        snapshot.bots = saved.bots
-        snapshot.groups = saved.groups
-        let bot = try XCTUnwrap(snapshot.bots.first)
-        let initial = message("imported-prompt", at: 1)
-        var earlierReply = message("imported-reply", at: 2)
-        earlierReply.role = .bot
-        earlierReply.parentId = initial.id
-        let followUp = message("live-prompt", at: 3)
-        var latestReply = message("live-reply", at: 4)
-        latestReply.role = .bot
-        snapshot.bots[0].messages = [initial, earlierReply]
-        snapshot.bots[0].activeLeafId = earlierReply.id
-        var state = CompanionState()
-        state.hydrate(snapshot)
-
-        state.apply(.message(threadId: bot.threadId, message: followUp))
-        state.apply(.message(threadId: bot.threadId, message: latestReply))
-        var idle = snapshot.bots[0]
-        idle.messages = nil
-        idle.busy = false
-        state.apply(.bot(idle))
-        state.apply(.thread(threadId: bot.threadId, activeLeafId: latestReply.id))
-
-        let expected = [initial.id, earlierReply.id, followUp.id, latestReply.id]
-        XCTAssertEqual(state.visibleTranscript(forThread: bot.threadId).map(\.id), expected)
-        XCTAssertEqual(state.bot(bot.id)?.activeLeafId, earlierReply.id)
-        XCTAssertTrue(state.versions(of: followUp, inThread: bot.threadId).isEmpty)
-
-        snapshot.bots[0].messages = [latestReply]
-        state.hydrate(snapshot)
-        XCTAssertEqual(state.visibleTranscript(forThread: bot.threadId).map(\.id), expected)
-    }
-
-    func testNativeAndHarnessTranscriptsDifferEvenWhenBothSupportDirectSend() throws {
-        var harness = try fleet()
-        harness.supportsDirectConversationSend = true
-        let threadID = try XCTUnwrap(harness.bots.first).threadId
-        let original = message("original-root", at: 1)
-        let alternate = message("alternate-root", at: 2)
-        harness.bots[0].activeLeafId = alternate.id
-        harness.bots[0].messages = [original, alternate]
-        var native = try JSONDecoder().decode(
-            Fleet.self,
-            from: Data(#"{"supportsDirectConversationSend":true,"nativeChatTextOnly":false,"usesChronologicalTranscript":true}"#.utf8)
-        )
-        native.bots = harness.bots
-        native.groups = harness.groups
-        var state = CompanionState()
-        state.hydrate(native)
-
-        XCTAssertEqual(state.visibleTranscript(forThread: threadID, activeLeafId: alternate.id), [original, alternate])
-        XCTAssertTrue(state.versions(of: alternate, inThread: threadID).isEmpty)
-
-        state.hydrate(harness)
-        XCTAssertEqual(state.visibleTranscript(forThread: threadID), [alternate])
-        XCTAssertEqual(state.versions(of: alternate, inThread: threadID), [original, alternate])
-    }
-
     func testDeletingABotTakesItsTranscriptWithIt() throws {
         var state = try hydrated()
         let bot = try XCTUnwrap(state.bots.first)
@@ -728,6 +665,50 @@ final class StoreTests: XCTestCase {
 
     /// BOTFLEET-30: `pendingApprovals` resolves each bot's leaf directly
     /// rather than via `bot(forThread:)`, and must still honor the branch.
+    func testNativeConversationKeepsImportedMessagesAcrossParentlessLiveRepliesAndRehydration() throws {
+        let saved = try fleet()
+        var snapshot = try JSONDecoder().decode(
+            Fleet.self, from: Data(#"{"usesChronologicalTranscript":true}"#.utf8)
+        )
+        snapshot.bots = saved.bots
+        snapshot.groups = saved.groups
+        let bot = try XCTUnwrap(snapshot.bots.first)
+        let initial = message("imported-prompt", at: 1)
+        var earlierReply = message("imported-reply", at: 2)
+        earlierReply.role = .bot
+        earlierReply.parentId = initial.id
+        let followUp = message("live-prompt", at: 3)
+        var latestReply = message("live-reply", at: 4)
+        latestReply.role = .bot
+        snapshot.bots[0].messages = [initial, earlierReply]
+        snapshot.bots[0].activeLeafId = earlierReply.id
+        var state = CompanionState()
+        state.hydrate(snapshot)
+
+        state.apply(.message(threadId: bot.threadId, message: followUp))
+        state.apply(.message(threadId: bot.threadId, message: latestReply))
+        var idle = snapshot.bots[0]
+        idle.messages = nil
+        idle.busy = false
+        state.apply(.bot(idle))
+        state.apply(.thread(threadId: bot.threadId, activeLeafId: latestReply.id))
+
+        let expected = [initial.id, earlierReply.id, followUp.id, latestReply.id]
+        XCTAssertEqual(state.visibleTranscript(forThread: bot.threadId).map(\.id), expected)
+        XCTAssertEqual(state.bot(bot.id)?.activeLeafId, earlierReply.id)
+        XCTAssertTrue(state.versions(of: followUp, inThread: bot.threadId).isEmpty)
+
+        snapshot.bots[0].messages = [latestReply]
+        state.hydrate(snapshot)
+        XCTAssertEqual(state.visibleTranscript(forThread: bot.threadId).map(\.id), expected)
+
+        var harness = saved
+        harness.bots[0].messages = [initial, earlierReply, followUp, latestReply]
+        harness.bots[0].activeLeafId = earlierReply.id
+        state.hydrate(harness)
+        XCTAssertEqual(state.visibleTranscript(forThread: bot.threadId).map(\.id), [initial.id, earlierReply.id])
+    }
+
     func testPendingApprovalsOnlyCountTheActiveBranch() throws {
         var state = try hydrated()
         let bot = try XCTUnwrap(state.bots.first)

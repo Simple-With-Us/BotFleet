@@ -256,9 +256,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let id: UUID
         let task: Task<Void, Never>
         let isRoom: Bool
+        let questions: NativeMacPresetQuestions?
     }
 
     @Published private var nativeTurns: [String: NativeTurn] = [:]
+    @Published private var nativePresetCards: [String: NativePresetCard] = [:]
     private var streamTask: Task<Void, Never>?
     private var viewedThreadLoads: [String: Task<Void, Never>] = [:]
     private var connectionGeneration = UUID()
@@ -536,9 +538,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public var activeThreadId: String? {
-        if let selected = selectedThreadId { return selected }
-        if let room = activeRoom { return room.threadId }
-        return activeBot?.threadId
+        if case .room = selection { return activeRoom?.threadId }
+        return selectedThreadId ?? activeBot?.threadId
     }
 
     struct ComposerTarget: Hashable {
@@ -549,6 +550,31 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     var composerTarget: ComposerTarget? {
         targetForComposer(threadId: activeThreadId)
+    }
+
+    struct NativePresetCard {
+        let composer: ComposerTarget
+        let turnId: UUID
+        let question: NativeCodexPresetQuestion
+    }
+
+    var visibleNativePresetCard: NativePresetCard? {
+        guard let target = composerTarget, let card = nativePresetCards[target.threadId],
+              target.generation == card.composer.generation,
+              target.threadId.utf8.elementsEqual(card.composer.threadId.utf8),
+              case .bot(let botId) = target.destination,
+              case .bot(let cardBotId) = card.composer.destination,
+              botId.utf8.elementsEqual(cardBotId.utf8),
+              nativeTurns[target.threadId]?.id == card.turnId
+        else { return nil }
+        return card
+    }
+
+    func answerNativePreset(_ choice: String, for card: NativePresetCard) async -> Bool {
+        guard !Task.isCancelled, let visible = visibleNativePresetCard,
+              visible.turnId == card.turnId, visible.question.id == card.question.id,
+              let questions = nativeTurns[visible.composer.threadId]?.questions else { return false }
+        return await questions.answer(questionID: visible.question.id, choice: choice)
     }
 
     struct StopTarget: Equatable {
@@ -614,6 +640,55 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             olderTranscriptErrors[threadId] = "Could not load earlier messages.\u{00A0} Try again."
             return nil
         }
+    }
+
+    enum ConversationFindError: Error {
+        case disconnected
+        case missingMessage
+    }
+
+    var canFindConversation: Bool {
+        guard status.isConnected, let target = composerTarget, Self.isTranscriptRouteID(target.threadId) else {
+            return false
+        }
+        return nativeChat != nil || transcriptHarness(for: target) != nil
+    }
+
+    func findMessages(_ query: String, in target: ComposerTarget) async throws -> [SearchHit] {
+        try Task.checkCancellation()
+        guard canFindConversation, composerTarget == target else { throw ConversationFindError.disconnected }
+        let hits: [SearchHit]
+        if let nativeChat {
+            hits = try await nativeChat.search(query, inThread: target.threadId)
+        } else if let client = transcriptHarness(for: target) {
+            hits = try await client.search(query, inThread: target.threadId)
+        } else {
+            throw ConversationFindError.disconnected
+        }
+        try Task.checkCancellation()
+        guard status.isConnected, composerTarget == target else { throw CancellationError() }
+        return hits.filter { $0.threadId.utf8.elementsEqual(target.threadId.utf8) }
+    }
+
+    func findMessageContext(_ hit: SearchHit, in target: ComposerTarget) async throws -> [Message] {
+        try Task.checkCancellation()
+        guard canFindConversation, composerTarget == target, hit.threadId.utf8.elementsEqual(target.threadId.utf8) else {
+            throw ConversationFindError.disconnected
+        }
+        let page: ThreadPage
+        if let nativeChat {
+            page = try await nativeChat.transcript(threadId: target.threadId, around: hit.messageId, limit: 25)
+        } else if let client = transcriptHarness(for: target) {
+            page = try await client.messages(threadId: target.threadId, around: hit.messageId, limit: 25)
+        } else {
+            throw ConversationFindError.disconnected
+        }
+        try Task.checkCancellation()
+        guard status.isConnected, composerTarget == target else { throw CancellationError() }
+        guard page.messages.contains(where: { $0.id.utf8.elementsEqual(hit.messageId.utf8) }) else {
+            throw ConversationFindError.missingMessage
+        }
+        return page.messages
     }
 
     struct TranscriptCardTarget: Equatable {
@@ -1029,6 +1104,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             syncViewedThreadPin()
             return
         }
+        // A thread picked for a bot cannot be carried into a room.
+        if case .room = selection { selectedThreadId = nil }
         // A thread picked under another bot must not stay active when the
         // sidebar moves to a different bot: `activeThreadId` prefers the
         // picked thread, so without this the transcript keeps showing the
@@ -1934,6 +2011,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         isNativeConnection = false
         for turn in nativeTurns.values { turn.task.cancel() }
         nativeTurns.removeAll()
+        nativePresetCards.removeAll()
         // These reads belonged to the previous connection.  Keep loaded
         // pages and let the next hydration restart any interrupted read.
         for task in viewedThreadLoads.values { task.cancel() }
@@ -2157,10 +2235,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
         let frames: AsyncStream<Frame>
         let roomTurn: NativeDesktopRoomTurn?
+        var presetQuestions: NativeMacPresetQuestions?
         do {
             switch target.destination {
             case .bot(let botId):
-                frames = try await chat.sendFromMacWindow(botId: botId, threadId: threadId, text: text)
+                let questions = NativeMacPresetQuestions()
+                presetQuestions = questions
+                frames = try await chat.send(botId: botId, threadId: threadId, text: text, presetQuestions: questions)
                 roomTurn = nil
             case .room(let roomId):
                 let round = try await chat.sendFromMacWindow(roomId: roomId, threadId: threadId, text: text)
@@ -2168,6 +2249,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 roomTurn = round
             }
         } catch {
+            await presetQuestions?.close()
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
             // A refused send stores a plain line in the conversation.  Show
             // it here; the status line repeats the same sentence.
@@ -2179,6 +2261,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return false
         }
         guard connectionGeneration == generation, !Task.isCancelled else {
+            await presetQuestions?.close()
             if let roomTurn {
                 await roomTurn.cancelAndDrain()
             } else {
@@ -2189,20 +2272,21 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
         fleetActionErrorMessage = nil
         let turnId = UUID()
-        let task = Task { [weak self] in
-            var needsSavedPrompt = roomTurn == nil
+        let questionReader = presetQuestions.map { questions in
+            Task { @MainActor [weak self] in
+                for await question in questions.updates {
+                    guard let self, !Task.isCancelled, self.connectionGeneration == generation,
+                          self.nativeTurns[threadId]?.id == turnId else { return }
+                    self.nativePresetCards[threadId] = question.map {
+                        NativePresetCard(composer: target, turnId: turnId, question: $0)
+                    }
+                }
+            }
+        }
+        let task = Task { [weak self, presetQuestions] in
             for await frame in frames {
                 guard let self, !Task.isCancelled, self.connectionGeneration == generation,
                       self.nativeTurns[threadId]?.id == turnId else { break }
-                // Bot turns store the prompt out of band. Room turns send
-                // their own prompt and attributed responses in order.
-                if needsSavedPrompt {
-                    needsSavedPrompt = false
-                    let stored = await chat.settledFrames(threadId: threadId)
-                    guard !Task.isCancelled, self.connectionGeneration == generation,
-                          self.nativeTurns[threadId]?.id == turnId else { break }
-                    for settled in stored { self.state.apply(settled) }
-                }
                 self.state.apply(frame)
                 if self.activeThreadId == threadId, let streaming = self.state.streaming[threadId] {
                     self.transcriptEngine.updateStreamingText(streaming, messageId: "streaming:\(threadId)")
@@ -2210,6 +2294,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 self.syncSystemSurfaces()
             }
 
+            if let questionReader {
+                questionReader.cancel()
+                if let self, self.connectionGeneration == generation, self.nativeTurns[threadId]?.id == turnId {
+                    self.nativePresetCards[threadId] = nil
+                }
+            }
+            await presetQuestions?.close()
             var stoppedRoomFrames: [Frame]?
             if Task.isCancelled, let roomTurn {
                 // Keep the composer gated until this exact round releases its speaker.
@@ -2232,7 +2323,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             self.nativeTurns[threadId] = nil
             if stoppedRoomFrames != nil { self.syncSystemSurfaces() }
         }
-        nativeTurns[threadId] = NativeTurn(id: turnId, task: task, isRoom: roomTurn != nil)
+        nativeTurns[threadId] = NativeTurn(id: turnId, task: task, isRoom: roomTurn != nil, questions: presetQuestions)
         return true
     }
 
@@ -2241,6 +2332,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private func stopNativeTurn(threadId: String) {
         guard let turn = nativeTurns[threadId], !turn.task.isCancelled else { return }
         if !turn.isRoom { nativeTurns[threadId] = nil }
+        nativePresetCards[threadId] = nil
         turn.task.cancel()
         state.clearStream(threadId)
         syncSystemSurfaces()
@@ -2303,17 +2395,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// The active bot's main thread: the conversation the sidebar's Main
-    /// Thread row selects.  Nil when no bot is selected.
+    /// The primary conversation for the selected room or active bot.
     public var activeMainThreadId: String? {
-        activeBot?.threadId
+        if case .room = selection { return activeRoom?.threadId }
+        return activeBot?.threadId
     }
 
-    /// Selects the active bot's main thread in the conversation list, and
-    /// leaves any other conversation the window was reading.  Nil when no
-    /// bot is selected.
+    /// Leaves any other bot conversation the window was reading.
     public func selectMainThread() {
-        selectedThreadId = activeMainThreadId
+        selectedThreadId = activeBot?.threadId
         syncViewedThreadPin()
     }
 

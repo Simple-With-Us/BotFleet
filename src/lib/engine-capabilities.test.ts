@@ -329,6 +329,7 @@ describe("ENGINE_CAPABILITIES registry", () => {
     expect(mcode.defaultModels.map((m) => m.id)).toEqual([
       "MiniMax-M3.1-Flash-thinking",
       "MiniMax-M3.1-Flash-thinking-1M",
+      "MiniMax-M4",
       "MiniMax-M2.7-highspeed-thinking",
     ]);
     // The flash preview tier is the one a current mcode install defaults to,

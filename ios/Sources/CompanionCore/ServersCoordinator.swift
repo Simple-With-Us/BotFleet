@@ -5,12 +5,19 @@ public protocol ServersHostStore: Sendable {
     func hosts() async throws -> [HostRecord]
     func settings() async throws -> PlacementSettings
     func upsert(_ host: HostRecord) async throws
+    func replaceUntestedAddress(of host: HostRecord, with origin: HostOrigin) async throws -> HostRecord
     func updateThisMacOrigin(_ origin: HostOrigin) async throws
     func remove(id: String, controllerID: String?, leasedHostIDs: Set<String>) async throws
     func save(_ selection: PlacementSelection) async throws
     func recordApplied(_ selection: PlacementSelection) async throws
 }
 extension HostStore: ServersHostStore {}
+
+public extension ServersHostStore {
+    func replaceUntestedAddress(of host: HostRecord, with origin: HostOrigin) async throws -> HostRecord {
+        throw SavedHostError.addressEditUnavailable
+    }
+}
 
 /// Keychain may wait for the system; keep its synchronous calls off the UI actor.
 private actor ServersCredentials {
@@ -100,6 +107,39 @@ public final class ServersCoordinator: ObservableObject {
             try await store.upsert(updated)
             replace(updated); errorMessage = nil; return true
         } catch { errorMessage = safeMessage(error); return false }
+    }
+
+    public func canEditAddress(for host: HostRecord) -> Bool {
+        canMutate && isUntestedAddressEditable(host)
+    }
+
+    @discardableResult
+    public func updateUntestedAddress(_ host: HostRecord, origin: String) async -> Bool {
+        guard canEditAddress(for: host) else {
+            errorMessage = SavedHostError.addressEditUnavailable.localizedDescription
+            return false
+        }
+        isBusy = true; defer { isBusy = false }
+        do {
+            let origin = try HostOrigin(origin)
+            // An unpinned record can already hold a Control-imported credential.
+            guard try await credentials.read(host) == nil else { throw SavedHostError.credentialExists }
+            guard isUntestedAddressEditable(host) else { throw SavedHostError.addressEditUnavailable }
+            let replacement = try await store.replaceUntestedAddress(of: host, with: origin)
+            if let index = hosts.firstIndex(of: host) { hosts[index] = replacement }
+            if replacement.id != host.id { invalidate(host.id) }
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = (error as? SavedHostError)?.localizedDescription
+                ?? "Could not save the Desktop Server URL.\u{00A0} Try again."
+            return false
+        }
+    }
+
+    private func isUntestedAddressEditable(_ host: HostRecord) -> Bool {
+        !host.isLocal && host.hostId == nil && hosts.contains(host) && !testing.contains(host.id)
+            && removalReason(host) == nil && placement.saved.serverID != host.id && placement.applied.serverID != host.id
     }
 
     @discardableResult

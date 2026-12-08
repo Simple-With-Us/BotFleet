@@ -261,6 +261,129 @@ struct NativeCompanionPairingContractTests {
         #expect(identity.ready == true)
     }
 
+    @Test("A paired phone searches exact native bot and room messages using the existing client")
+    func pairedPhoneSearchesNativeTranscripts() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        func storeBot(id: String, threadID: String) async throws {
+            let raw = """
+            {"id":"\(id)","threadId":"\(threadID)","name":"Ava","title":"Assistant","description":"",
+             "notifications":false,"color":"#3366ff","unread":false,
+             "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
+            """
+            try await db.upsertBot(StoredBotRecord(id: id, name: "Ava", threadId: threadID, createdAt: 1, rawJSON: raw))
+        }
+        try await storeBot(id: "bot-a", threadID: "thread-bot")
+        try await storeBot(id: "bot-b", threadID: "thread-ambiguous")
+        try await storeBot(id: "bot-c", threadID: "thread-ambiguous")
+        let room = Room(
+            id: "room-a", threadId: "thread-room", name: "Engineering", memberIds: ["bot-a"],
+            defaultResponder: .init(kind: "mentions"), bulletin: "", unread: false, createdAt: 1
+        )
+        try await db.insertNativeRoom(room)
+        var legacy = room
+        legacy.id = "legacy-room"
+        legacy.threadId = "thread-legacy"
+        legacy.name = "Legacy"
+        try await db.upsertRoom(.init(
+            id: legacy.id, name: legacy.name, threadId: legacy.threadId, createdAt: 1,
+            rawJSON: String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self)
+        ))
+        for (id, owner) in [
+            ("thread-bot", "bot-a"), ("thread-detached", "bot-a"), ("thread-ambiguous", "bot-b"),
+            ("thread-orphan", nil), ("thread-legacy", nil)
+        ] {
+            try await db.upsertThread(ThreadRecord(id: id, title: id, botId: owner))
+        }
+        for (id, threadID) in [
+            ("anchor-bot", "thread-bot"), ("anchor-room", room.threadId),
+            ("anchor-legacy", legacy.threadId), ("anchor-detached", "thread-detached"),
+            ("anchor-orphan", "thread-orphan"), ("anchor-ambiguous", "thread-ambiguous")
+        ] {
+            try await db.insertMessage(MessageRecord(
+                id: id, threadId: threadID, role: "assistant", content: "📌 zirconium",
+                createdAt: 12, metadataJSON: ##"{"from":{"botId":"bot-a","name":"Ava","color":"#3366ff"}}"##
+            ))
+        }
+        try await db.insertMessage(MessageRecord(
+            id: "hidden-metadata", threadId: "thread-bot", role: "assistant",
+            content: #"{"id":"hidden-metadata","at":11,"role":"bot","kind":"text","text":"Visible only","debug":"zirconium"}"#,
+            createdAt: 11
+        ))
+        try await db.insertMessage(MessageRecord(
+            id: "newer-bot-message", threadId: "thread-bot", role: "assistant",
+            content: "Newest bot reply", createdAt: 31
+        ))
+        try await db.insertMessage(MessageRecord(
+            id: "newer-room-message", threadId: room.threadId, role: "assistant",
+            content: "Newest room reply", createdAt: 32
+        ))
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+
+        let denied = await #expect(throws: APIError.self) {
+            _ = try await harness.client(token: nil).search("zirconium")
+        }
+        #expect(denied?.statusCode == 401)
+        let pairing = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let client = harness.client(token: pairing.token)
+        let hits = try await client.search("zirconium")
+        #expect(Set(hits.map(\.messageId)) == ["anchor-bot", "anchor-room", "anchor-legacy"])
+
+        let bot = try #require(hits.first { $0.messageId == "anchor-bot" })
+        #expect(bot.threadId == "thread-bot" && bot.botId == "bot-a" && bot.groupId == nil)
+        #expect(bot.name == "Ava" && bot.task == nil && bot.onActivePath)
+        #expect(bot.role == .bot && bot.kind == .text && bot.at == 12_000)
+        #expect(bot.snippet == "📌 zirconium" && bot.matchStart == 3 && bot.matchLength == 9)
+        let roomHit = try #require(hits.first { $0.messageId == "anchor-room" })
+        #expect(roomHit.threadId == room.threadId && roomHit.groupId == room.id && roomHit.botId == nil)
+        #expect(roomHit.name == "Engineering" && roomHit.from == "Ava" && roomHit.task == nil)
+
+        for hit in [bot, roomHit] {
+            let latest = try await client.messages(threadId: hit.threadId, limit: 1)
+            #expect(latest.messages.allSatisfy { $0.id != hit.messageId })
+            let focus = try await client.messages(threadId: hit.threadId, around: hit.messageId, limit: 1)
+            #expect(focus.messages.map(\.id) == [hit.messageId])
+            #expect(focus.messages.first?.text == "📌 zirconium")
+        }
+        let foreignAnchor = await #expect(throws: APIError.self) {
+            _ = try await client.messages(threadId: roomHit.threadId, around: bot.messageId, limit: 1)
+        }
+        #expect(foreignAnchor?.statusCode == 404)
+
+        let raw = try await db.search(query: "zirconium")
+        let wire = await server.handleRequest(CompanionHTTPRequest(
+            method: "GET", path: "/api/search?q=zirconium",
+            headers: ["Authorization": "Bearer \(pairing.token)"]
+        ))
+        let decoded = try wire.decodeJSON(CompanionSearchResponse.self)
+        #expect(decoded.results == raw.map(CompanionSearchItem.init(from:)))
+        #expect(decoded.hits == hits)
+        #expect(hits.map(\.messageId) == raw.map(\.id).filter(Set(hits.map(\.messageId)).contains))
+        // All top-ranked rows in the first fallback window are unopenable.
+        // The phone's limit counts eligible hits, while legacy callers still
+        // receive the original ranked page.
+        for index in 0..<34 {
+            try await db.insertMessage(MessageRecord(
+                id: "unopenable-\(index)", threadId: "thread-orphan", role: "user",
+                content: "titanite titanite titanite", createdAt: 10
+            ))
+        }
+        try await db.insertMessage(MessageRecord(
+            id: "room-later", threadId: room.threadId, role: "user",
+            content: "The range marker is titanite and will appear after other matches.", createdAt: 12
+        ))
+        let rawLimited = try await db.search(query: "titanite", limit: 1)
+        #expect(rawLimited.first?.threadId == "thread-orphan")
+        let limited = try await client.search("titanite", limit: 1)
+        #expect(limited.map(\.messageId) == ["room-later"])
+        let missing = try await client.search("no-such-fixture-word")
+        #expect(missing.isEmpty)
+    }
+
     @Test("The manual code pairs the real client, and the envelope decodes as PairResponse")
     func manualCodePairsThroughTheRealClient() async throws {
         let db = try DatabaseService(path: ":memory:")
@@ -320,11 +443,34 @@ struct NativeCompanionPairingContractTests {
         }
     }
 
+    private static func insertMainBot(into db: DatabaseService) async throws {
+        let rawBot = #"""
+        {"id":"bot-a","threadId":"thread-a","name":"Ava","title":"Assistant","description":"",
+        "notifications":false,"color":"#3366ff","unread":false,
+        "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
+        """#
+        try await db.upsertBot(StoredBotRecord(
+            id: "bot-a", name: "Ava", threadId: "thread-a", createdAt: 1, rawJSON: rawBot
+        ))
+    }
+
     @Test("The paired phone hydrates the native fleet and pages exact in-thread message IDs")
     func pairedPhoneReadsNativeFleetAndHistory() async throws {
         let db = try DatabaseService(path: ":memory:")
         try await Self.insertMainBot(into: db)
         try await db.upsertBot(StoredBotRecord(id: "invalid", name: "Invalid", createdAt: 2, rawJSON: "{}"))
+        let typed = Room(
+            id: "typed-room", threadId: "thread-typed", name: "Native Room", memberIds: ["bot-a"],
+            defaultResponder: .init(kind: "mentions"), bulletin: "", unread: false, createdAt: 2_000
+        )
+        try await db.insertNativeRoom(typed)
+        var duplicate = typed
+        duplicate.threadId = "thread-shadow"
+        duplicate.name = "Shadow"
+        try await db.upsertRoom(.init(
+            id: duplicate.id, name: duplicate.name, threadId: duplicate.threadId, createdAt: 1,
+            rawJSON: String(decoding: try JSONEncoder().encode(duplicate), as: UTF8.self)
+        ))
         let rawRoom = #"""
         {"id":"room-a","threadId":"thread-room","name":"Room","memberIds":["bot-a"],
         "defaultResponder":{"kind":"mentions"},"bulletin":"","unread":false,"createdAt":1}
@@ -347,6 +493,7 @@ struct NativeCompanionPairingContractTests {
             ("msg-b", "thread-a", "assistant", 10),
             ("msg-d", "thread-a", "user", 11),
             ("room-msg", "thread-room", "user", 11),
+            ("typed-msg", "thread-typed", "assistant", 11),
             ("orphan-msg", "thread-orphan", "user", 11)
         ]
         for row in rows {
@@ -370,7 +517,10 @@ struct NativeCompanionPairingContractTests {
         #expect(bot.messages?.map(\.id) == ["msg-d"])
         #expect(bot.messages?.first?.at == 11_000)
         #expect(bot.hasMore == true)
-        #expect(fleet.groups.map(\.id) == ["room-a"])
+        #expect(fleet.usesChronologicalTranscript)
+        #expect(fleet.groups.map(\.id) == ["room-a", "typed-room"])
+        #expect(fleet.groups.last?.name == "Native Room")
+        #expect(fleet.groups.last?.messages?.map(\.id) == ["typed-msg"])
         #expect(fleet.groups.first?.messages?.map(\.id) == ["room-msg"])
         #expect(fleet.groups.first?.hasMore == false)
         let zero = try await client.fleet(messages: 0)
@@ -396,6 +546,9 @@ struct NativeCompanionPairingContractTests {
         #expect(middleWindow.hasMore == true)
         let roomPage = try await client.messages(threadId: "thread-room")
         #expect(roomPage.messages.map(\.id) == ["room-msg"])
+        let typedPage = try await client.messages(threadId: "thread-typed", around: "typed-msg")
+        #expect(typedPage.messages.map(\.id) == ["typed-msg"])
+        #expect(typedPage.messages.first?.role == .bot)
         let taskPage = try await client.messages(threadId: "thread-task")
         #expect(taskPage.messages.isEmpty)
         #expect(taskPage.hasMore == false)
@@ -416,16 +569,40 @@ struct NativeCompanionPairingContractTests {
             "/api/threads/thread-a/messages?before=room-msg",
             "/api/threads/thread-a/messages?around=missing",
             "/api/threads/thread-missing/messages?limit=1",
-            "/api/threads/thread-orphan/messages?limit=1",
-            "/api/threads/thread-orphan",
-            "/api/threads/thread-orphan/messages"
+            "/api/threads/thread-orphan/messages?limit=1"
         ] {
             let response = await server.handleRequest(.init(method: "GET", path: query, headers: headers))
             #expect(response.statusCode == 404)
         }
+        // The old write/read DTO still works for a standalone thread. Only
+        // the phone's paged route requires a persisted bot or room owner.
+        let legacyPath = "/api/threads/legacy-standalone"
+        let legacyPost = await server.handleRequest(.init(
+            method: "POST", path: legacyPath + "/messages", headers: headers,
+            jsonString: #"{"id":"legacy-message","content":"Standalone fixture"}"#
+        ))
+        #expect(legacyPost.statusCode == 201)
+        for route in [legacyPath, legacyPath + "/messages"] {
+            let response = await server.handleRequest(.init(method: "GET", path: route, headers: headers))
+            #expect(response.statusCode == 200)
+            let body = try #require(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+            let messages = try #require(body["messages"] as? [[String: Any]])
+            #expect(messages.first?["id"] as? String == "legacy-message")
+            #expect(messages.first?["content"] as? String == "Standalone fixture")
+        }
+        let standalonePage = await #expect(throws: APIError.self) {
+            _ = try await client.messages(threadId: "legacy-standalone", limit: 1)
+        }
+        #expect(standalonePage?.statusCode == 404)
+
         let zeroPage = try await client.messages(threadId: "thread-a", limit: 0)
         #expect(zeroPage.messages.isEmpty)
         #expect(zeroPage.hasMore == true)
+        let zeroBefore = try await client.messages(threadId: "thread-a", before: "msg-c", limit: 0)
+        #expect(zeroBefore.messages.isEmpty && zeroBefore.hasMore == true)
+        let zeroAround = try await client.messages(threadId: "thread-a", around: "msg-c", limit: 0)
+        #expect(zeroAround.messages.map(\.id) == ["msg-c"])
+        #expect(zeroAround.hasMore == true)
         let maxPage = try await client.messages(threadId: "thread-a", limit: 200)
         #expect(maxPage.messages.map(\.id) == ["msg-a", "msg-b", "msg-c", "msg-d"])
         #expect(maxPage.hasMore == false)
@@ -545,6 +722,257 @@ struct NativeCompanionPairingContractTests {
             return
         }
         if let deviceId { await server.revokeDevice(id: deviceId) }
+        await server.stopListening()
+    }
+
+    @Test("The paired phone exports a complete native conversation in Markdown and JSON")
+    func pairedPhoneExportsNativeConversation() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        let threadId = "export-secondary"
+        let title = "Release Checklist"
+        let roomThreadId = "export-room"
+        let nativeRoom = Room(
+            id: "typed-export-room", threadId: "export-native-room", name: "Native Release Room",
+            memberIds: ["bot-a"], defaultResponder: .init(kind: "mentions"), bulletin: "", unread: false, createdAt: 2_000
+        )
+        try await db.insertNativeRoom(nativeRoom)
+        for thread in [
+            ThreadRecord(id: "thread-a", title: "Main", botId: "bot-a"),
+            ThreadRecord(id: threadId, title: title, botId: "bot-a"),
+            ThreadRecord(id: roomThreadId, title: "Release Room"),
+            ThreadRecord(id: "routine:export-fixture", title: "Internal Routine", botId: "bot-a"),
+            ThreadRecord(id: "export-orphan", title: "Orphan")
+        ] {
+            try await db.upsertThread(thread)
+        }
+        try await db.upsertRoom(StoredRoomRecord(
+            id: "room-export", name: "Release Room", threadId: roomThreadId, createdAt: 1,
+            rawJSON: #"{"id":"room-export","name":"Release Room","threadId":"export-room","memberIds":["bot-a"],"defaultResponder":{"kind":"mentions"},"bulletin":"","unread":false,"createdAt":1}"#
+        ))
+
+        let privateMetadata = "private-metadata-export-canary"
+        let privateArchiveCanary = "opaque-imported-message-export-canary"
+        let attachmentPath = "/fixture/private-attachment-path.pdf"
+        let recordingPath = "/fixture/private-recording.wav"
+        let recordedText = "The recording's readable transcript."
+        let importedMessageId = "export-imported-user"
+        let importedEnvelope = #"{"id":"\#(importedMessageId)","at":1793300000500,"role":"user","kind":"text","privateArchiveCanary":"\#(privateArchiveCanary)"}"#
+        let recordedMessageId = "export-imported-recording"
+        let recordingEnvelope = #"{"id":"\#(recordedMessageId)","at":1793300000600,"role":"user","kind":"text","recording":{"path":"\#(recordingPath)","transcript":"\#(recordedText)","mime":"audio/wav","engine":"apple-on-device"}}"#
+        let screenPixels = Data("screen-pixel-export-canary".utf8).base64EncodedString()
+        let userText = #"{"question":"Révision 🌱"}"#
+        let replyText = "The release checklist is ready."
+        let screenId = "export-screen"
+        let history = (1...505).map { index in
+            MessageRecord(
+                id: "export-history-\(String(format: "%03d", index))", threadId: threadId, role: "user",
+                content: "History line \(index)", createdAt: 20
+            )
+        }
+        let expectedMessages = [
+            MessageRecord(id: "export-user", threadId: threadId, role: "user", content: userText, createdAt: 18),
+            MessageRecord(
+                id: "assistant-export", threadId: threadId, role: "assistant", content: replyText, createdAt: 19,
+                metadataJSON: ##"{"from":{"botId":"bot-a","name":"Ava","color":"#3366ff"},"internalDetail":"\##(privateMetadata)"}"##
+            ),
+            MessageRecord(
+                id: "export-attachment", threadId: threadId, role: "user",
+                content: "Attachment\n\n<attached-file path=\"\(attachmentPath)\" />", createdAt: 19.5
+            )
+        ] + history + [
+            MessageRecord(
+                id: importedMessageId, threadId: threadId, role: "user", kind: "text", content: importedEnvelope,
+                createdAt: 1_793_300_000.5
+            ),
+            MessageRecord(
+                id: recordedMessageId, threadId: threadId, role: "user", kind: "text", content: recordingEnvelope,
+                createdAt: 1_793_300_000.6
+            ),
+            MessageRecord(
+                id: screenId, threadId: threadId, role: "assistant", kind: "screen",
+                content: #"{"id":"\#(screenId)","at":1793300001000,"role":"bot","kind":"screen","png":"\#(screenPixels)","mime":"image/png"}"#,
+                createdAt: 1_793_300_001
+            )
+        ]
+        let otherText = "This message belongs to a different thread."
+        let roomText = "The room has its own release note."
+        let nativeRoomText = "The native room's separate release note."
+        try await db.insertMessagesBatch(expectedMessages + [
+            MessageRecord(id: "export-main-msg", threadId: "thread-a", role: "user", content: otherText),
+            MessageRecord(id: "export-room-msg", threadId: roomThreadId, role: "user", content: roomText),
+            MessageRecord(id: "export-native-room-msg", threadId: nativeRoom.threadId, role: "user", content: nativeRoomText),
+            MessageRecord(id: "export-routine-msg", threadId: "routine:export-fixture", role: "user", content: otherText),
+            MessageRecord(id: "export-orphan-msg", threadId: "export-orphan", role: "user", content: otherText)
+        ])
+
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let paired = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let client = harness.client(token: paired.token)
+        let preview = try await client.messages(threadId: threadId, limit: 1)
+        #expect(preview.messages.map(\.id) == [screenId])
+        #expect(preview.hasMore == true)
+
+        let markdownExport = try await client.export(threadId: threadId, format: "markdown")
+        #expect(markdownExport.filename == "Release Checklist.md")
+        #expect(markdownExport.contentType == "text/markdown; charset=utf-8")
+        let markdown = try #require(String(data: markdownExport.data, encoding: .utf8))
+        #expect(markdown.hasPrefix("# \(title)\n"))
+        #expect(markdown.contains("**User:**\n\n\(userText)"))
+        #expect(markdown.contains("**Ava:**\n\n\(replyText)"))
+        #expect(markdown.contains("[file attachment]"))
+        #expect(markdown.contains(recordedText))
+        #expect(markdown.contains("> [screen capture]"))
+        let historyLines = markdown.components(separatedBy: "\n").filter { $0.hasPrefix("History line ") }
+        #expect(historyLines == history.map(\.content))
+
+        let jsonExport = try await client.export(threadId: threadId, format: "json")
+        #expect(jsonExport.filename == "Release Checklist.json")
+        #expect(jsonExport.contentType == "application/json")
+        let json = try #require(JSONSerialization.jsonObject(with: jsonExport.data) as? [String: Any])
+        #expect(json["name"] as? String == title)
+        #expect(json["threadId"] as? String == threadId)
+        let messages = try #require(json["messages"] as? [[String: Any]])
+        #expect(messages.compactMap { $0["id"] as? String } == expectedMessages.map(\.id))
+        #expect(messages.first?["text"] as? String == userText)
+        #expect(messages.first?["role"] as? String == "user")
+        let reply = try #require(messages.first { $0["id"] as? String == "assistant-export" })
+        #expect(reply["text"] as? String == replyText)
+        #expect(reply["role"] as? String == "bot")
+        #expect((reply["from"] as? [String: Any])?["name"] as? String == "Ava")
+        let importedMessage = try #require(messages.first { $0["id"] as? String == importedMessageId })
+        #expect(importedMessage["role"] as? String == "user")
+        #expect(importedMessage["kind"] as? String == "text")
+        #expect(importedMessage["at"] as? Double == 1_793_300_000_500)
+        #expect(importedMessage["text"] == nil)
+        let recording = try #require(messages.first { $0["id"] as? String == recordedMessageId })
+        #expect(recording["text"] as? String == recordedText)
+        #expect(recording["recording"] == nil)
+        let screen = try #require(messages.last)
+        #expect(screen["kind"] as? String == "screen")
+        #expect(screen["at"] as? Double == 1_793_300_001_000)
+        #expect(screen["png"] == nil)
+        #expect(screen["mime"] == nil)
+
+        let jsonText = try #require(String(data: jsonExport.data, encoding: .utf8))
+        for output in [markdown, jsonText] {
+            #expect(!output.contains(privateMetadata))
+            #expect(!output.contains(importedEnvelope))
+            #expect(!output.contains(privateArchiveCanary))
+            #expect(!output.contains("privateArchiveCanary"))
+            #expect(!output.contains(screenPixels))
+            #expect(!output.contains(otherText))
+            #expect(!output.contains(roomText))
+            #expect(!output.contains(nativeRoomText))
+            #expect(!output.contains(attachmentPath))
+            #expect(!output.contains(recordingPath))
+        }
+
+        let exportURL = try #require(harness.connection.baseURL?.appending(path: "api/threads/\(threadId)/export"))
+        var request = URLRequest(url: exportURL)
+        request.setValue("Bearer \(paired.token)", forHTTPHeaderField: "Authorization")
+        let (defaultData, response) = try await harness.session.data(for: request)
+        let defaultExport = try #require(response as? HTTPURLResponse)
+        #expect(defaultExport.statusCode == 200)
+        #expect(defaultExport.value(forHTTPHeaderField: "Content-Disposition") == #"attachment; filename="Release Checklist.md""#)
+        #expect(defaultExport.value(forHTTPHeaderField: "Cache-Control")?.contains("no-store") == true)
+        #expect(defaultData == markdownExport.data)
+
+        let primaryExport = try await client.export(threadId: "thread-a", format: "markdown")
+        #expect(primaryExport.filename == "Ava.md")
+        let primaryMarkdown = try #require(String(data: primaryExport.data, encoding: .utf8))
+        #expect(primaryMarkdown.contains(otherText))
+        #expect(!primaryMarkdown.contains(userText))
+
+        let roomExport = try await client.export(threadId: roomThreadId, format: "markdown")
+        #expect(roomExport.filename == "Release Room.md")
+        let roomMarkdown = try #require(String(data: roomExport.data, encoding: .utf8))
+        #expect(roomMarkdown.contains(roomText))
+        #expect(!roomMarkdown.contains(userText))
+        #expect(!roomMarkdown.contains(nativeRoomText))
+
+        let typedRoomExport = try await client.export(threadId: nativeRoom.threadId, format: "markdown")
+        #expect(typedRoomExport.filename == "Native Release Room.md")
+        let typedRoomMarkdown = try #require(String(data: typedRoomExport.data, encoding: .utf8))
+        #expect(typedRoomMarkdown.contains(nativeRoomText))
+        #expect(!typedRoomMarkdown.contains(roomText))
+
+        let unsupported = await #expect(throws: APIError.self) {
+            _ = try await client.export(threadId: threadId, format: "pdf")
+        }
+        #expect(unsupported?.statusCode == 400)
+        // A room row claiming a retained bot's thread makes the owner ambiguous.
+        var collision = nativeRoom
+        collision.id = "collision"
+        collision.threadId = threadId
+        try await db.upsertRoom(.init(
+            id: collision.id, name: collision.name, threadId: collision.threadId, createdAt: 1,
+            rawJSON: String(decoding: try JSONEncoder().encode(collision), as: UTF8.self)
+        ))
+        for deniedThread in ["export-missing", "export-orphan", "routine:export-fixture", threadId] {
+            let denied = await #expect(throws: APIError.self) {
+                _ = try await client.export(threadId: deniedThread, format: "json")
+            }
+            #expect(denied?.statusCode == 404)
+        }
+        let unauthenticated = await #expect(throws: APIError.self) {
+            _ = try await harness.client(token: nil).export(threadId: nativeRoom.threadId, format: "json")
+        }
+        #expect(unauthenticated?.statusCode == 401)
+        #expect(await server.revokeDevice(id: paired.device.id))
+        let revoked = await #expect(throws: APIError.self) {
+            _ = try await client.export(threadId: nativeRoom.threadId, format: "json")
+        }
+        #expect(revoked?.statusCode == 401)
+    }
+
+    @Test("A phone reads bounded native history through an ephemeral loopback listener")
+    func pairedPhoneReadsHistoryOverLoopback() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(ThreadRecord(id: "thread-a", title: "Main", botId: "bot-a"))
+        for index in 0..<204 {
+            try await db.insertMessage(MessageRecord(
+                id: "message-\(index)", threadId: "thread-a", role: "assistant",
+                content: "Fixture response", createdAt: Double(index)
+            ))
+        }
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let port = try #require(try await server.startListening(port: 0))
+        do {
+            let connection = Connection(name: "Loopback Fixture", host: "127.0.0.1", port: Int(port))
+            let paired = try await CompanionClient.pair(
+                connection: connection, credential: PairingFixture.code,
+                deviceName: PairingFixture.deviceName, session: session
+            )
+            let client = CompanionClient(connection: connection, token: paired.token, session: session)
+            let fleet = try await client.fleet(messages: 201)
+            #expect(fleet.bots.first?.messages?.count == 200)
+            #expect(fleet.bots.first?.messages?.last?.id == "message-203")
+            #expect(fleet.bots.first?.hasMore == true)
+            let page = try await client.messages(threadId: "thread-a", around: "message-102", limit: 200)
+            #expect(page.messages.count == 200)
+            #expect(page.messages.contains { $0.id == "message-102" })
+            #expect(page.messages.first?.at == 3_000)
+            #expect(page.hasMore == true)
+            let export = try await client.export(threadId: "thread-a", format: "json")
+            let envelope = try #require(JSONSerialization.jsonObject(with: export.data) as? [String: Any])
+            let messages = try #require(envelope["messages"] as? [[String: Any]])
+            #expect(export.filename == "Ava.json")
+            #expect(messages.count == 204)
+            #expect(messages.first?["id"] as? String == "message-0")
+            #expect(messages.last?["id"] as? String == "message-203")
+        } catch {
+            await server.stopListening()
+            throw error
+        }
         await server.stopListening()
         #expect(await server.listeningPort == nil)
     }
@@ -984,18 +1412,6 @@ struct NativeCompanionPairingContractTests {
             return frames
         }
     }
-
-    private static func insertMainBot(into db: DatabaseService) async throws {
-        let rawBot = #"""
-        {"id":"bot-a","threadId":"thread-a","name":"Ava","title":"Assistant","description":"",
-        "notifications":false,"color":"#3366ff","unread":false,
-        "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
-        """#
-        try await db.upsertBot(StoredBotRecord(
-            id: "bot-a", name: "Ava", threadId: "thread-a", createdAt: 1, rawJSON: rawBot
-        ))
-    }
-
     @Test("The QR credential pairs the real client and spends the manual code with it")
     func qrCredentialPairsThroughTheRealClient() async throws {
         let db = try DatabaseService(path: ":memory:")

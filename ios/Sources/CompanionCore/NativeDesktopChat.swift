@@ -180,6 +180,16 @@ public struct NativeDesktopChat: Sendable {
         try await source.olderTranscript(threadId: threadId, before: messageId)
     }
 
+    /// Search only the specified native conversation.
+    public func search(_ query: String, inThread threadId: String, limit: Int = 40) async throws -> [SearchHit] {
+        try await source.search(query, inThread: threadId, limit: limit)
+    }
+
+    /// Read a bounded window around an exact stored message, oldest first.
+    public func transcript(threadId: String, around messageId: String, limit: Int = 50) async throws -> ThreadPage {
+        try await source.transcript(threadId: threadId, around: messageId, limit: limit)
+    }
+
     /// Waits for the stored bots to register, moves each registered bot onto
     /// the native runtime, then reads the fleet.  A bot that cannot move is
     /// named in `cutoverSkipped` and costs no other bot its move.  Throws only
@@ -290,7 +300,7 @@ public struct NativeDesktopChat: Sendable {
         } else {
             events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
         }
-        return frames(from: events, threadId: threadId)
+        return windowFrames(from: events, threadId: threadId)
     }
 
     /// Sends from the active Mac conversation and permits an exactly targeted paired Stop.
@@ -298,14 +308,17 @@ public struct NativeDesktopChat: Sendable {
         botId: String, threadId: String, text: String, roomId: String? = nil
     ) async throws -> AsyncStream<Frame> {
         let events = try await service.sendFromMacWindow(botId: botId, threadId: threadId, text: text, roomId: roomId)
-        return frames(from: events, threadId: threadId)
+        return windowFrames(from: events, threadId: threadId)
     }
 
-    private func frames(from events: AsyncStream<TurnEvent>, threadId: String) -> AsyncStream<Frame> {
+    private func windowFrames(
+        from events: AsyncStream<TurnEvent>, threadId: String, includeInitialTranscript: Bool = false
+    ) -> AsyncStream<Frame> {
         let source = self.source
         return NativeDesktopChatFrames.frames(
             from: events,
             threadId: threadId,
+            includeInitialTranscript: includeInitialTranscript,
             settled: { await source.settledFrames(threadId: threadId) }
         )
     }
@@ -315,6 +328,23 @@ public struct NativeDesktopChat: Sendable {
     }
 
     #if os(macOS)
+    /// Runs a direct local Mac conversation that can answer transient Codex presets.
+    public func send(
+        botId: String, threadId: String, text: String, presetQuestions: NativeMacPresetQuestions
+    ) async throws -> AsyncStream<Frame> {
+        guard !threadId.utf8.contains(0), !botId.utf8.contains(0),
+              let thread = try await database.loadThread(id: threadId),
+              thread.id.utf8.elementsEqual(threadId.utf8),
+              thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
+            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        }
+        let scope = NativeCodexPresetScope(questions: presetQuestions, threadId: threadId, botId: botId)
+        let events = try await NativeCodexPresetScope.$current.withValue(scope) {
+            try await service.sendFromMacWindow(botId: botId, threadId: threadId, text: text)
+        }
+        return windowFrames(from: events, threadId: threadId, includeInitialTranscript: true)
+    }
+
     /// Creates a room on the Mac's shared native runtime.
     public func createRoom(_ request: MacNewRoomForm.Submission) async throws -> Room {
         try await runtime.desktopRoomService.createRoom(request)
