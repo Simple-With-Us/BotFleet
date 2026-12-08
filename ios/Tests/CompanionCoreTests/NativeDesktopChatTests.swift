@@ -800,6 +800,20 @@ struct NativeDesktopChatTests {
         await #expect(throws: NativeDesktopBotManagementError.unsupportedProfileFields) {
             _ = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Discarded", autoApprove: true))
         }
+        // The model the bot runs on is editable here too, and the native
+        // runtime reads it from the same record.
+        let remodelled = try await chat.updateProfile(
+            botId: "bot-a",
+            patch: .init(modelSelection: ModelSelection(instanceId: "claude", model: "claude-opus-4-1"))
+        )
+        #expect(remodelled.modelSelection.instanceId == "claude")
+        #expect(remodelled.modelSelection.model == "claude-opus-4-1")
+        await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+            _ = try await chat.updateProfile(
+                botId: "bot-a",
+                patch: .init(modelSelection: ModelSelection(instanceId: "  ", model: ""))
+            )
+        }
         let reopened = try DatabaseService(path: fixture.base.appendingPathComponent("native.sqlite").path)
         let saved = try #require(try await reopened.loadBots().first { $0.id == "bot-a" })
         let object = try #require(try JSONSerialization.jsonObject(with: Data(saved.rawJSON.utf8)) as? [String: Any])

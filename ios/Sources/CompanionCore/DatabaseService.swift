@@ -778,7 +778,7 @@ public actor DatabaseService {
     func updateDesktopBotProfile(id: String, patch: BotProfilePatch) throws {
         let encoded = try JSONEncoder().encode(patch)
         let fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
-        let editable: Set<String> = ["name", "title", "description", "notifications"]
+        let editable: Set<String> = ["name", "title", "description", "notifications", "modelSelection"]
         guard let fields, Set(fields.keys).isSubset(of: editable) else {
             throw NativeDesktopBotManagementError.unsupportedProfileFields
         }
@@ -788,6 +788,16 @@ public actor DatabaseService {
         }
         guard (patch.title?.utf16.count ?? 0) <= 200, (patch.description?.utf16.count ?? 0) <= 4_000 else {
             throw NativeDesktopBotManagementError.profileTooLong
+        }
+        // The model the bot runs on is part of what the window may edit, and
+        // the native runtime reads it from the same record, so a bot may
+        // only be given a selection that names an engine and a model.
+        if let selection = patch.modelSelection {
+            let instanceId = selection.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let model = selection.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !instanceId.isEmpty, !model.isEmpty else {
+                throw NativeDesktopBotManagementError.invalidModelSelection
+            }
         }
         let changed = try executeBotMutation("""
             UPDATE bots SET
