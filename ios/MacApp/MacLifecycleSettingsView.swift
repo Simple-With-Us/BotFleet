@@ -186,12 +186,8 @@ struct MacLifecycleSettingsView: View {
                     }
                 }
 
-                let macSshOn = session.state.config?.localVm?.allowMacSsh
-                    ?? session.localVmStatus?.allowMacSsh
-                    ?? false
-                let macAlias = session.state.config?.localVm?.macSshAlias
-                    ?? session.localVmStatus?.macSshAlias
-                    ?? "mac"
+                let macSshOn = session.localVmStatus?.allowMacSsh ?? false
+                let macAlias = session.localVmStatus?.macSshAlias ?? "mac"
                 Toggle("Allow Bots to SSH to Mac (`ssh \(macAlias)`)", isOn: Binding(
                     get: { macSshOn },
                     set: { next in

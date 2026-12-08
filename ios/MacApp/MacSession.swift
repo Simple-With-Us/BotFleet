@@ -2989,9 +2989,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard let client else { return false }
         let generation = connectionGeneration
         do {
-            let saved = try await client.setMacSsh(enabled: enabled, alias: alias)
+            _ = try await client.setMacSsh(enabled: enabled, alias: alias)
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            state.config = saved
             await refreshLocalVmStatus()
             localVmError = nil
             return true
