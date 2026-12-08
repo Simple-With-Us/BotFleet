@@ -933,6 +933,17 @@ public struct CompanionClient: Sendable {
         )
     }
 
+    /// The order of the sidebar's sections, shared with the phone.  It has
+    /// its own narrow route, because /api/config carries the API keys and
+    /// the sidecar refuses every write to it.
+    public func updateSidebarSectionOrder(_ order: [String]) async throws -> ConfigStatus {
+        struct Body: Encodable { let order: [String] }
+        return try await send(
+            try makeRequest("PATCH", "/api/sidebar-section-order", encodedBody: Body(order: order)),
+            as: ConfigStatus.self
+        )
+    }
+
     public func updateBusySendDefault(_ busySendDefault: String) async throws -> ConfigStatus {
         struct Body: Encodable { let busySendDefault: String }
         return try await send(
