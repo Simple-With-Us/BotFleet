@@ -779,6 +779,13 @@ struct MacMessageBubbleView: View {
     let renderedBlocks: [MacRenderedMarkdownBlock]
     var compactSettled = false
     var onQuoteInReply: ((String) -> Void)?
+    /// The message's words without the attachment tags,  so the copy and
+    /// the quote carry the sentence and not the file markers.
+    var displayText: String? = nil
+    /// The pictures the message attached.
+    var attachedImages: [String] = []
+    /// The files the message attached.
+    var attachedFiles: [String] = []
     /// What this message offers, when the window is talking to a harness
     /// that accepts writes.  Nil leaves the bubble with the three text
     /// actions it always had.
@@ -843,7 +850,7 @@ struct MacMessageBubbleView: View {
                         in: RoundedRectangle(cornerRadius: isUser ? 10 : 12)
                     )
                     .contextMenu {
-                        let raw = message.text ?? ""
+                        let raw = shownText
                         let codeBlocks: [(code: String, language: String?)] = renderedBlocks.compactMap { block in
                             if case .code(let language, let code) = block.block {
                                 return (code, language)
@@ -898,6 +905,10 @@ struct MacMessageBubbleView: View {
                             )
                         }
                     }
+                if let clips = message.audio, !clips.isEmpty {
+                    MacVoiceClipRow(threadId: threadId, messageId: message.id, clips: clips)
+                        .padding(.horizontal, isUser ? 11 : 13)
+                }
                 if let actionContext {
                     MacReactionChipsRow(groups: actionContext.reactionGroups) { emoji in
                         onConversationAction?(.toggleReaction(emoji: emoji))
@@ -933,8 +944,24 @@ struct MacMessageBubbleView: View {
                 MacTranscriptCardView(card: card, threadId: threadId, messageId: message.id)
             }
         } else {
-            MarkdownText(renderedBlocks: renderedBlocks)
+            VStack(alignment: .leading, spacing: 6) {
+                MarkdownText(renderedBlocks: renderedBlocks)
+                ForEach(Array(attachedImages.enumerated()), id: \.offset) { _, path in
+                    MacAttachedImageView(path: path)
+                }
+                ForEach(Array(attachedFiles.enumerated()), id: \.offset) { _, path in
+                    Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
+    }
+
+    /// The words of this message,  without the markers that name the files
+    /// it carried.
+    private var shownText: String {
+        displayText ?? message.text ?? ""
     }
 
     private var messageCaption: String {
@@ -1028,7 +1055,10 @@ struct MacComposerBar: View {
     let inputFocus: FocusState<MacConversationInput?>.Binding
 
     private var canSend: Bool {
-        session.canSubmitMessage && !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        session.canSubmitMessage && (
+            !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !session.pendingAttachments.isEmpty
+        )
     }
 
     private var sendHelp: String {
@@ -1075,7 +1105,18 @@ struct MacComposerBar: View {
                 .padding(.horizontal, 12)
             }
 
+            if let attachmentError = session.attachmentErrorMessage {
+                Text(attachmentError)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .padding(.horizontal, 12)
+            }
+
+            MacPendingAttachmentStrip()
+
             HStack(alignment: .bottom, spacing: 9) {
+                MacAttachButton()
+
                 composerInput
 
                 let voiceState = session.voiceState
@@ -1178,6 +1219,7 @@ struct MacComposerBar: View {
                     .strokeBorder(inputFocus.wrappedValue == .composer ? Color.accentColor : Color.secondary.opacity(0.25))
                     .allowsHitTesting(false)
             }
+            .modifier(MacAttachmentDropTarget())
     }
 
     private static func microphoneActionLabel(for state: MacVoiceCaptureState) -> String {

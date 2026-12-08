@@ -139,8 +139,12 @@ public final class MacTranscriptEngine: @unchecked Sendable {
     /// The cache is keyed by the message id AND the text it was parsed from:
     /// a message patched under the same id carries new text, and serving the
     /// old blocks would leave the transcript showing pre-patch Markdown.
-    public func renderedBlocks(for message: Message) -> [MacRenderedMarkdownBlock] {
-        let raw = message.text ?? ""
+    /// The rendered blocks for a message.
+    ///
+    /// The text is the message's own unless the caller passes the display
+    /// text,  which is the message without the attachment tags.
+    public func renderedBlocks(for message: Message, text: String? = nil) -> [MacRenderedMarkdownBlock] {
+        let raw = text ?? message.text ?? ""
         if let cached = settledBlockCache[message.id], settledBlockText[message.id] == raw {
             return cached
         }
