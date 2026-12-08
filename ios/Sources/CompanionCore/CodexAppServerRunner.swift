@@ -527,7 +527,16 @@ private actor CodexRpcCoordinator {
     }
 
     private func handleUserInput(rawId: Any, params: [String: Any]) async {
-        guard !settled, let wireId = CodexPresetWireID(rawId) else { return }
+        guard !settled else { return }
+        guard let wireId = CodexPresetWireID(rawId) else {
+            // An unparseable id still gets exactly one reply, like every other
+            // server request in this coordinator; dropping it would leave the
+            // provider waiting on a response that never comes.
+            _ = await sendServerReply(
+                id: rawId, key: "error",
+                payload: ["code": -32602, "message": "Unsupported user input request"])
+            return
+        }
         guard let scope = questionScope, let generation = scope.generation, let attempt = scope.attempt else {
             await rejectQuestion(wireId, code: -32601)
             return
@@ -636,8 +645,13 @@ private actor CodexRpcCoordinator {
             return
         }
         if offeredPresetDuringTurn, method == "turn/completed" {
-            guard matchesProviderThread(params), let turn = params["turn"] as? [String: Any],
-                  matchesProviderTurn(turn["id"]) else { return }
+            // A missing identifier is not a mismatch: an older app-server omits
+            // threadId, and the turn id exists only when turn/start reported
+            // one.  Mirror the error guard below or the completion is dropped
+            // and waitForTurnCompletion() never returns.
+            guard params["threadId"] == nil || matchesProviderThread(params),
+                  let turn = params["turn"] as? [String: Any],
+                  turn["id"] == nil || matchesProviderTurn(turn["id"]) else { return }
         }
 
         if offeredPresetDuringTurn, method == "error" {
