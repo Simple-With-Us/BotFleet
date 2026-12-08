@@ -8,13 +8,14 @@
 #
 # Usage: native-mac-debug-files.sh <path-to.xcarchive>
 #
-# The token arrives already resolved in SENTRY_AUTH_TOKEN (in CI, from the
-# infisical-secrets action with the synced GitHub secret as fallback).  It
-# is passed to sentry-cli through the environment only, never as an
+# The caller supplies SENTRY_ORG, SENTRY_PROJECT and the already-resolved
+# SENTRY_AUTH_TOKEN (in CI, from the workflow configuration and the
+# infisical-secrets action with the synced GitHub secret as fallback).  The
+# token is passed to sentry-cli through the environment only, never as an
 # argument, and every token shape is redacted from sentry-cli's output
 # before any of it is printed.  Nothing here can fail a release: a missing
-# archive, token or tool, and a failed upload alike, skip with a note and
-# exit 0.  Sentry then simply stays unsymbolicated for that build.
+# archive, destination, token or tool, and a failed upload alike, skip with
+# a note and exit 0.  Sentry then simply stays unsymbolicated for that build.
 set -uo pipefail
 
 archive="${1:-}"
@@ -23,12 +24,16 @@ if [ -z "$archive" ]; then
   exit 64
 fi
 
-sentry_org="${SENTRY_ORG:-simple-with-us}"
-sentry_project="${SENTRY_PROJECT:-botfleet}"
+sentry_org="${SENTRY_ORG:-}"
+sentry_project="${SENTRY_PROJECT:-}"
 token="${SENTRY_AUTH_TOKEN:-}"
 
 if [ ! -d "$archive/dSYMs" ]; then
   echo "note: no dSYMs in $archive; skipping the Sentry debug-files upload"
+  exit 0
+fi
+if [ -z "$sentry_org" ] || [ -z "$sentry_project" ]; then
+  echo "note: SENTRY_ORG and SENTRY_PROJECT must be configured; skipping the Sentry debug-files upload"
   exit 0
 fi
 if [ -z "$token" ]; then
