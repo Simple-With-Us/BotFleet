@@ -1,0 +1,127 @@
+import Foundation
+import SwiftUI
+
+/// The reading size a person picks for chat transcript text.
+///
+/// BotFleet had no appearance setting that carried a text size; upstream
+/// OpenMausBot v0.1.194 adds one.  The preference is per device on purpose:
+/// a reading size is not account state, so it lives in `UserDefaults` under
+/// one key and it never reaches the server.
+///
+/// The default size returns the semantic fonts the transcript used before
+/// this setting existed, so a device that never chooses a size renders
+/// exactly as it did, accessibility text scaling included.  Only the three
+/// other sizes switch to an explicit scaled size.
+public enum ChatTextSize: String, CaseIterable, Sendable, Codable {
+    case small
+    case medium
+    case large
+    case extraLarge
+
+    /// The one key the setting is stored under.  Renaming it is a breaking
+    /// change, and it is the key a later iPhone slice would read.
+    public static let defaultsKey = "botfleet.chat.textSize"
+
+    /// What a device that has never chosen a size gets.
+    public static let defaultValue: ChatTextSize = .medium
+
+    /// The platform's own body size, which every non-default scale multiplies.
+    private static var bodyBase: CGFloat {
+        #if os(macOS)
+        return 13
+        #else
+        return 17
+        #endif
+    }
+
+    /// The platform's own `.headline` size.
+    private static var headlineBase: CGFloat {
+        #if os(macOS)
+        return 13
+        #else
+        return 17
+        #endif
+    }
+
+    /// The platform's own `.subheadline` size.
+    private static var subheadlineBase: CGFloat {
+        #if os(macOS)
+        return 11
+        #else
+        return 15
+        #endif
+    }
+
+    /// The multiplier applied to every transcript font size.
+    public var scale: CGFloat {
+        switch self {
+        case .small: return 0.9
+        case .medium: return 1.0
+        case .large: return 1.15
+        case .extraLarge: return 1.3
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .small: return "Small"
+        case .medium: return "Medium"
+        case .large: return "Large"
+        case .extraLarge: return "Extra Large"
+        }
+    }
+
+    /// The size a stored raw value names, or the default when the value is
+    /// missing or is not a size this build knows.
+    ///
+    /// SwiftUI views read the raw value through `@AppStorage(defaultsKey)` and
+    /// resolve it here, so changing the setting re-renders the transcript at
+    /// once.  Reading `UserDefaults` inside a view body would not: the view
+    /// would keep the old size until the next launch.
+    public static func resolve(_ raw: String?) -> ChatTextSize {
+        guard let raw, let size = ChatTextSize(rawValue: raw) else {
+            return defaultValue
+        }
+        return size
+    }
+
+    /// The transcript body font at this size.
+    public func bodyFont() -> Font {
+        guard self != .medium else { return .body }
+        return .system(size: Self.bodyBase * scale)
+    }
+
+    /// The transcript body font at this size, for a table header.
+    public func boldBodyFont() -> Font {
+        guard self != .medium else { return .body.bold() }
+        return .system(size: Self.bodyBase * scale, weight: .bold)
+    }
+
+    /// The heading font at this size, keeping the existing level ladder.
+    ///
+    /// The caller adds its own weight, so this returns the size only.
+    public func headingFont(level: Int) -> Font {
+        guard self != .medium else {
+            switch level {
+            case 1: return .title2
+            case 2: return .title3
+            case 3: return .headline
+            default: return .subheadline
+            }
+        }
+        let base: CGFloat
+        switch level {
+        case 1: base = 22
+        case 2: base = 20
+        case 3: base = Self.headlineBase
+        default: base = Self.subheadlineBase
+        }
+        return .system(size: base * scale)
+    }
+
+    /// The fenced-code font at this size.
+    public func codeFont() -> Font {
+        guard self != .medium else { return .system(.callout, design: .monospaced) }
+        return .system(size: (Self.bodyBase - 1) * scale, design: .monospaced)
+    }
+}

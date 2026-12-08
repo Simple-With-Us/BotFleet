@@ -10,6 +10,8 @@ import AppKit
 public struct MarkdownText: View {
     public let blocks: [MacRenderedMarkdownBlock]
     public var onCopyCodeBlock: ((String) -> Void)?
+    @AppStorage(ChatTextSize.defaultsKey) private var textSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    private var textSize: ChatTextSize { ChatTextSize.resolve(textSizeRaw) }
 
     public init(_ text: String, isStreaming: Bool = false, onCopyCodeBlock: ((String) -> Void)? = nil) {
         self.blocks = Markdown.blocks(text).enumerated().map { idx, blk in
@@ -36,20 +38,20 @@ public struct MarkdownText: View {
         switch item.block {
         case .heading(let level, let text):
             inlineText(text)
-                .font(headingFont(for: level))
+                .font(textSize.headingFont(level: level))
                 .fontWeight(.semibold)
                 .padding(.top, level <= 2 ? 4 : 2)
 
         case .paragraph(let text):
             inlineText(text)
-                .font(.body)
+                .font(textSize.bodyFont())
 
         case .bullet(let indent, let text):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("•")
                     .foregroundColor(.secondary)
                 inlineText(text)
-                    .font(.body)
+                    .font(textSize.bodyFont())
             }
             .padding(.leading, CGFloat(indent) * 14)
 
@@ -59,7 +61,7 @@ public struct MarkdownText: View {
                     .foregroundColor(.secondary)
                     .monospacedDigit()
                 inlineText(text)
-                    .font(.body)
+                    .font(textSize.bodyFont())
             }
             .padding(.leading, CGFloat(indent) * 14)
 
@@ -69,7 +71,7 @@ public struct MarkdownText: View {
                     .fill(Color.accentColor.opacity(0.6))
                     .frame(width: 3)
                 inlineText(text)
-                    .font(.body)
+                    .font(textSize.bodyFont())
                     .foregroundColor(.secondary)
             }
             .padding(.vertical, 2)
@@ -97,7 +99,7 @@ public struct MarkdownText: View {
 
                 ScrollView(.horizontal, showsIndicators: true) {
                     Text(page.text)
-                        .font(.system(.callout, design: .monospaced))
+                        .font(textSize.codeFont())
                         .textSelection(.enabled)
                         .padding(10)
                 }
@@ -124,7 +126,7 @@ public struct MarkdownText: View {
                         GridRow {
                             ForEach(header.indices, id: \.self) { column in
                                 inlineText(header[column])
-                                    .font(.body.bold())
+                                    .font(textSize.boldBodyFont())
                                     .gridColumnAlignment(horizontalAlignment(of: alignments, column: column))
                             }
                         }
@@ -133,7 +135,7 @@ public struct MarkdownText: View {
                             GridRow {
                                 ForEach(header.indices, id: \.self) { column in
                                     inlineText(visibleRows[row][column])
-                                        .font(.body)
+                                        .font(textSize.bodyFont())
                                         .gridColumnAlignment(horizontalAlignment(of: alignments, column: column))
                                 }
                             }
@@ -177,14 +179,6 @@ public struct MarkdownText: View {
         }
     }
 
-    private func headingFont(for level: Int) -> Font {
-        switch level {
-        case 1: return .title2
-        case 2: return .title3
-        case 3: return .headline
-        default: return .subheadline
-        }
-    }
 
     private func copyToPasteboard(_ string: String) {
         #if os(macOS)

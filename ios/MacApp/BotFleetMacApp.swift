@@ -386,6 +386,14 @@ struct BotFleetMacApp: App {
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
+
+                            GroupBox("Appearance") {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    MacChatTextSizeSetting()
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         } else if section == .servers {
                             MacServersSettings(
                                 coordinator: session.servers,
