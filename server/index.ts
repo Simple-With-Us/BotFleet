@@ -164,10 +164,11 @@ import {
 import { isTunnelWebhookPath, proxyTunnelWebhook } from "./hooks-tunnel-proxy.ts";
 import { botOffError, isBotOffError } from "./bot-stop-policy.ts";
 import {
-  answerSideQuestion, dropSideQuestion, sideQuestionDrop, sideQuestionRequest, SIDE_QUESTION_PATH,
-  type SideQuestionDeps,
+  answerSideQuestion, dropSideQuestion, sideQuestionDrop, sideQuestionRequest, sideQuestionSelection,
+  SIDE_QUESTION_PATH, type SideQuestionDeps,
 } from "./side-question.ts";
 import { sideConversations } from "./side-conversations.ts";
+import { SIDE_CONTEXT_MESSAGES } from "../shared/side-question.ts";
 import {
   BOT_OFF_CODE,
   BOT_OFF_REFUSAL,
@@ -13094,10 +13095,13 @@ const sideQuestionDeps: SideQuestionDeps = {
     if (!bot) return null;
     return store.taskByThread(botId, threadId) ? bot.name : null;
   },
-  messages: (threadId) => store.activePath(threadId),
-  writer: (botId) => {
+  messages: (threadId, anchorId) => store.activePathWindow(threadId, SIDE_CONTEXT_MESSAGES, anchorId),
+  writer: (botId, threadId) => {
     const bot = store.bot(botId);
-    const instance = bot ? registry.get(bot.modelSelection?.instanceId ?? "") : null;
+    if (!bot) return null;
+    // A task with its own model answers its side questions on that model.
+    const selection = sideQuestionSelection(bot, store.taskByThread(botId, threadId));
+    const instance = registry.get(selection?.instanceId ?? "");
     if (!instance?.generateText) return null;
     const generateText = instance.generateText.bind(instance);
     return { generateText: (prompt: string) => generateText(prompt) };
