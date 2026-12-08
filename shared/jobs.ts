@@ -102,6 +102,8 @@ export const JOB_OUTPUT_MAX_BYTES = 16 * 1024;
 export const JOB_LOG_MAX_BYTES = 8 * 1024 * 1024;
 /** Metadata records `jobs.json` keeps, newest first. */
 export const JOB_RECORD_MAX = 500;
+/** Retention for local finished-job history and captured worker output. */
+export const JOB_FINISHED_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 /** Longest `job_output` may wait for a job on the HTTP tool lane. */
 export const JOB_OUTPUT_WAIT_MAX_SECONDS_HTTP = 75;
 /** Longest `job_output` may wait for a job over MCP (jobs P2).  Longer than

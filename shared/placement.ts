@@ -131,6 +131,11 @@ export interface DispatchMessage extends PlacementMessage {
 export interface DispatchReply extends ControllerEpoch { accepted: boolean; leaseId: string; reason?: string }
 export interface StopMessage extends PlacementMessage { jobId: string; leaseId: string; reason: string }
 export interface StopReply extends ControllerEpoch { accepted: boolean; jobId: string; leaseId: string; reason?: string }
+export interface PlacementJobOutput {
+  text: string;
+  /** Only a prefix of the job's combined stdout and stderr was captured. */
+  truncated: boolean;
+}
 export interface ReportMessage extends PlacementMessage {
   jobId: string;
   leaseId: string;
@@ -140,6 +145,7 @@ export interface ReportMessage extends PlacementMessage {
   signal: string | null;
   endedAt: number;
   reason?: string;
+  output?: PlacementJobOutput;
 }
 export interface ReportReply extends ControllerEpoch { accepted: boolean; reason?: string }
 export interface TakeoverMessage extends PlacementMessage { reconcile: boolean }

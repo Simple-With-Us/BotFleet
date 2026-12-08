@@ -122,14 +122,9 @@ export type AssignmentReply = ClaimReply;
  *  the worker can run it without a second call.  The digest is not sent
  *  back, because the controller checks it against the immutable binding
  *  when it reads the spool.  A read never consumes the claim.  Slice T2's
- *  route ratifies the parse. */
-export interface PayloadReply extends ControllerEpoch {
-  accepted: boolean;
-  command?: string;
-  cwd?: string;
-  timeoutMs?: number;
-  reason?: string;
-}
+ *  route ratifies the parse.  The exported PayloadReply type is derived
+ *  from the payloadReply schema below with z.infer, so the schema stays
+ *  the single source of truth. */
 /** The plan's stop receipt records delivery only; the report still settles
  *  the lease.  Slice T2's route ratifies the parse. */
 export interface StopReceiptReply extends ControllerEpoch {
@@ -193,8 +188,10 @@ const payloadReply = z.object({
   command: z.string().optional(),
   cwd: z.string().optional(),
   timeoutMs: z.number().optional(),
+  reportOutput: z.literal(true).optional(),
   reason: z.string().optional(),
 }).strip();
+export type PayloadReply = z.infer<typeof payloadReply>;
 const stopReceiptReply = z.object({
   ...pairFields,
   accepted: z.boolean(),

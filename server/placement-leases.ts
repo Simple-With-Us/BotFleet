@@ -17,11 +17,13 @@
 import { randomUUID } from "node:crypto";
 import type { ControllerEpochStore } from "./placement-identity.ts";
 import type { PlacementModeView } from "./placement-mode-store.ts";
-import { commandDigest, issuedLease, placementFingerprint, PLACEMENT_ACTIVE_LIMIT, PLACEMENT_QUEUE_EXPIRED_REASON, PlacementStoreError, type PlacementScope, type PlacementState, type PlacementStore, type StoredPlacementJob, type StoredPlacementLease } from "./placement-store.ts";
+import { commandDigest, issuedLease, placementFingerprint, placementOutputSchema, PLACEMENT_ACTIVE_LIMIT, PLACEMENT_QUEUE_EXPIRED_REASON, PlacementStoreError, type PlacementScope, type PlacementState, type PlacementStore, type StoredPlacementJob, type StoredPlacementLease } from "./placement-store.ts";
 import { PLACEMENT_QUEUE_WINDOW_MS, type PlacementPayloads } from "./placement-payloads.ts";
 import { z } from "zod";
-import { JOB_CAP_PER_BOT, JOB_CAP_PER_THREAD } from "../shared/jobs.ts";
+import { JOB_CAP_PER_BOT, JOB_CAP_PER_THREAD, JOB_FINISHED_MAX_AGE_MS, JOB_OUTPUT_MAX_BYTES, type JobSnapshot } from "../shared/jobs.ts";
 import { derivedCapability, hostCanRunCommand } from "../shared/mac-only-capabilities.ts";
+import { redactSecretsInText } from "./redact.ts";
+import { commandLabel } from "./tools/process-group.ts";
 import {
   HOST_ID_PATTERN,
   PLACEMENT_WIRE_VERSION,
@@ -41,6 +43,7 @@ import {
   type Lease,
   type LeaseReleaseMessage,
   type LeaseReleaseReply,
+  type PlacementJobOutput,
   type PlacementMessage,
   type RegisterMessage,
   type RegisterReply,
@@ -105,6 +108,8 @@ export interface PlacementLeaseDeps {
   queueWindowMs?: () => number;
   /** Opt-in new-lease policy.  The paired Mac identity comes from enrollment. */
   serverFirst?: { readMode: () => PlacementModeView; macWorkerId: HostId };
+  /** Notify owner job views after a transaction commits visible changes. */
+  onOwnerJobsChanged?: (threadIds: readonly string[]) => void;
   /** Explicit legacy seam; production requires the transactional authority. */
   volatileForTests?: true;
   now?: () => number;
@@ -119,12 +124,38 @@ export type LeaseResult<T> =
   | { ok: true; reply: T }
   | { ok: false; reason: string; controller: ControllerEpoch; registrationRequired?: true };
 
+export interface PlacementOwnerStopMessage extends PlacementMessage {
+  jobId: string;
+  botId: string;
+  threadId: string;
+  reason: string;
+}
+export type PlacementOwnerStopReply = ({ accepted: true } | { accepted: false; reason: string }) & ControllerEpoch;
+
 export interface WorkerAssignmentMessage extends PlacementMessage { hostId: HostId }
 export interface WorkerLeaseMessage extends WorkerAssignmentMessage { jobId: string; leaseId: string }
-export type WorkerPayloadReply = ({ accepted: true; command: string; cwd: string; timeoutMs: number } | { accepted: false; reason: string }) & ControllerEpoch;
+export type WorkerPayloadReply = (
+  | { accepted: true; command: string; cwd: string; timeoutMs: number; reportOutput?: true }
+  | { accepted: false; reason: string }
+) & ControllerEpoch;
 export type WorkerStopReceiptReply = ({ accepted: true } | { accepted: false; reason: string }) & ControllerEpoch;
 
 const TERMINAL: readonly PlacementJobStatus[] = ["completed", "failed", "killed", "lost"];
+
+function redactReportOutput(output: PlacementJobOutput): PlacementJobOutput {
+  const bytes = Buffer.from(redactSecretsInText(output.text));
+  if (!output.truncated && bytes.length <= JOB_OUTPUT_MAX_BYTES) {
+    return { text: bytes.toString("utf8"), truncated: false };
+  }
+  // Once shortened, expose only whole lines from the beginning. Redact
+  // before clipping so a boundary cannot leave a fragment of a credential.
+  const prefix = bytes.subarray(0, JOB_OUTPUT_MAX_BYTES);
+  const lastNewline = prefix.lastIndexOf(0x0a);
+  // Keep the whole prefix when it holds no newline at all; trimming to the
+  // last complete line must not discard a capture that is one long line.
+  const text = lastNewline < 0 ? prefix : prefix.subarray(0, lastNewline + 1);
+  return { text: text.toString("utf8"), truncated: true };
+}
 function restoreMap<K, V>(target: Map<K, V>, source: Map<K, V>): void {
   target.clear();
   for (const [key, value] of source) target.set(key, value);
@@ -135,6 +166,7 @@ export const MAX_TAKEOVER_EPOCH_JUMP = 100_000;
 export class PlacementLeaseService {
   private readonly hostId: HostId;
   private readonly serverFirst: PlacementLeaseDeps["serverFirst"];
+  private readonly onOwnerJobsChanged: PlacementLeaseDeps["onOwnerJobsChanged"];
   private current: ControllerEpoch;
   private readonly controllerStore?: ControllerEpochStore;
   private readonly store?: PlacementStore;
@@ -155,6 +187,7 @@ export class PlacementLeaseService {
     if (!deps.store && !deps.controllerStore && !deps.volatileForTests) throw new Error("A placement authority is required");
     this.hostId = deps.hostId;
     this.serverFirst = deps.serverFirst;
+    this.onOwnerJobsChanged = deps.onOwnerJobsChanged;
     this.store = deps.store;
     this.payloads = deps.payloads;
     this.queueWindowMs = deps.queueWindowMs ?? (() => PLACEMENT_QUEUE_WINDOW_MS);
@@ -164,7 +197,10 @@ export class PlacementLeaseService {
     this.unreachableAfterMs = deps.unreachableAfterMs ?? (() => 30_000);
     this.newLeaseId = deps.newLeaseId ?? (() => `lease_${randomUUID()}`);
     if (this.store) {
-      this.store.transactionScope({ active: true }, (state) => this.reconcilePayloads(state));
+      this.store.transactionScope(
+        { active: true, pruneReportOutputBefore: this.now() - JOB_FINISHED_MAX_AGE_MS },
+        (state) => this.reconcilePayloads(state),
+      );
       this.installState(this.store.readScope({ active: true }));
       this.cleanupPayloads();
     }
@@ -221,7 +257,7 @@ export class PlacementLeaseService {
     if (this.store) job.command = TERMINAL.includes(job.status) ? "" : this.payloads?.read(this.storedJob(job)) ?? "";
   }
 
-  private mutate<T>(operation: () => T, scope: PlacementScope = {}, reconcileForAdmission = false): T {
+  private mutate<T>(operation: (state?: PlacementState) => T, scope: PlacementScope = {}, reconcileForAdmission = false): T {
     if (!this.store) return operation();
     const before = {
       current: { ...this.current }, reconcile: this.reconcileState,
@@ -229,19 +265,29 @@ export class PlacementLeaseService {
       workers: structuredClone(this.workers), pendingStops: structuredClone(this.pendingStops),
     };
     let result: T;
+    const changedThreads = new Set<string>();
     try {
       result = this.store.transactionScope({ ...scope, active: true }, (state) => {
+        const previous = this.onOwnerJobsChanged
+          ? new Map(state.jobs.filter((job) => !job.hidden).map((job) => [job.jobId, JSON.stringify(job)]))
+          : undefined;
         this.installState(state);
         this.inTransaction = true;
         // Orphans are reclaimed only before new payload publication, using
         // fresh committed references while this writer still owns the lock.
         if (reconcileForAdmission) this.reconcilePayloads(state);
-        const reply = operation();
+        const reply = operation(state);
         state.controller = { ...this.current };
         state.reconcile = this.reconcileState;
         state.jobs = [...this.jobs.values()].map((job) => this.storedJob(job));
         state.leases = [...this.leases.values()];
         state.pendingStops = [...this.pendingStops].flatMap(([hostId, ids]) => [...ids].map((leaseId) => ({ hostId, leaseId })));
+        if (previous) {
+          for (const job of state.jobs) {
+            const visible = job.hidden ? undefined : JSON.stringify(job);
+            if (visible !== previous.get(job.jobId)) changedThreads.add(job.threadId);
+          }
+        }
         return reply;
       });
     } catch {
@@ -256,6 +302,10 @@ export class PlacementLeaseService {
     // A post-commit cleanup failure must not roll memory back or report a failed write.
     try { this.cleanupPayloads(); }
     catch { /* The next mutation retries cleanup against committed metadata. */ }
+    if (changedThreads.size > 0) {
+      try { this.onOwnerJobsChanged?.([...changedThreads]); }
+      catch { /* The owner view can refresh the committed state on its next read. */ }
+    }
     return result;
   }
 
@@ -329,6 +379,56 @@ export class PlacementLeaseService {
       this.loadJobCommand(job);
       return { ...job };
     });
+  }
+
+  /** Owner-facing job records at one durable controller fence. */
+  ownerJobSnapshots(expected: ControllerEpoch, jobId?: string): JobSnapshot[] {
+    if (!this.store || expected.controllerId !== this.hostId) return [];
+    const state = this.store.readScope(jobId === undefined ? { active: true, recent: true } : { jobIds: [jobId] });
+    if (state.controller.controllerId !== expected.controllerId || state.controller.epoch !== expected.epoch) return [];
+    const leases = new Map(state.leases.map((lease) => [lease.leaseId, lease]));
+    return state.jobs.filter((job) => !job.hidden).map((job) => {
+      const lease = job.leaseId === undefined ? undefined : leases.get(job.leaseId);
+      const report = job.report;
+      const command = TERMINAL.includes(job.status) ? null : this.payloads?.read(job);
+      const reason = report ? report.reason : job.stopReason;
+      const stopping = job.stopReason !== undefined && (job.status === "dispatching" || job.status === "running");
+      return {
+        id: job.jobId,
+        botId: job.botId,
+        threadId: job.threadId,
+        origin: "botfleet",
+        kind: "shell",
+        label: (command && commandLabel(command)) || "Background shell job",
+        cwd: job.cwd,
+        status: stopping ? "stopping" : job.status,
+        controllerHostId: lease?.controllerId ?? state.controller.controllerId,
+        host: job.host,
+        leaseId: lease?.leaseId,
+        epoch: lease?.epoch ?? state.controller.epoch,
+        placedReason: job.placedReason === undefined ? undefined : redactSecretsInText(job.placedReason),
+        queuedReason: job.queuedReason === undefined ? undefined : redactSecretsInText(job.queuedReason),
+        exitCode: report?.exitCode ?? null,
+        signal: report?.signal ?? null,
+        startedAt: job.queuedAt,
+        endedAt: report?.endedAt ?? null,
+        timeoutMs: job.timeoutMs,
+        onComplete: "none",
+        notice: "none",
+        reason: reason === undefined ? undefined : redactSecretsInText(reason),
+      };
+    });
+  }
+
+  /** Private output is visible only at the same durable fence as its job. */
+  ownerJobOutput(expected: ControllerEpoch, jobId: string): PlacementJobOutput | null {
+    if (!this.store || expected.controllerId !== this.hostId) return null;
+    const state = this.store.readScope({ reportOutputJobId: jobId });
+    if (state.controller.controllerId !== expected.controllerId || state.controller.epoch !== expected.epoch) return null;
+    const job = state.jobs.find((job) => job.jobId === jobId);
+    const capture = state.reportOutput;
+    if (!job || job.hidden || !capture || capture.receivedAt < this.now() - JOB_FINISHED_MAX_AGE_MS) return null;
+    return capture.output;
   }
 
   /** The jobs this authority still holds, named by their bot and their
@@ -585,6 +685,9 @@ export class PlacementLeaseService {
     { placedReason?: string } | { refusal: string } {
     const policy = this.serverFirst;
     if (!policy) return {};
+    // Snapshot the pairing identity once: validation and host selection must
+    // judge the same value, never two reads of a caller-supplied getter.
+    const macWorkerId = policy.macWorkerId;
 
     let view: PlacementModeView;
     try { view = policy.readMode(); }
@@ -595,12 +698,12 @@ export class PlacementLeaseService {
       || controller.controllerId !== controllerId || controller.epoch !== epoch
       || record.controllerId !== controllerId || record.epoch !== epoch
       || record.serverId !== controllerId || controllerId !== this.hostId || !controllerId.startsWith("server:")
-      || !HOST_ID_PATTERN.test(policy.macWorkerId) || !policy.macWorkerId.startsWith("mac:")) {
+      || !HOST_ID_PATTERN.test(macWorkerId) || !macWorkerId.startsWith("mac:")) {
       return { refusal: "Server First is not acknowledged by this controller at the current epoch" };
     }
 
     const isServer = worker.hostId === controllerId;
-    const isPairedMac = worker.hostId === policy.macWorkerId && worker.role === "worker";
+    const isPairedMac = worker.hostId === macWorkerId && worker.role === "worker";
     if (!isServer && !isPairedMac) return { refusal: "This host is outside the Server First pairing" };
     if (!this.hasFreshHeartbeat(worker, now)) return { refusal: "Waiting for a fresh admission heartbeat from this host" };
 
@@ -715,7 +818,12 @@ export class PlacementLeaseService {
       if (!found.job.command) {
         return { ok: true, reply: { accepted: false, reason: "Private placement payload is missing or damaged; the job is held without execution", ...this.current } };
       }
-      return { ok: true, reply: { accepted: true, command: found.job.command, cwd: found.job.cwd, timeoutMs: found.job.timeoutMs, ...this.current } };
+      const reply: WorkerPayloadReply = {
+        accepted: true, command: found.job.command, cwd: found.job.cwd, timeoutMs: found.job.timeoutMs,
+        ...this.current,
+      };
+      if (this.store) reply.reportOutput = true;
+      return { ok: true, reply };
     }, { jobIds: [message.jobId], leaseIds: [message.leaseId] });
   }
 
@@ -816,14 +924,58 @@ export class PlacementLeaseService {
     if (TERMINAL.includes(job.status)) {
       return refuse(`job ${message.jobId} is already ${job.status}`);
     }
-    let stops = this.pendingStops.get(job.host);
-    if (!stops) {
-      stops = new Set<string>();
-      this.pendingStops.set(job.host, stops);
-    }
-    stops.add(message.leaseId);
+    this.requestLeaseStop(job.host, message.leaseId);
     job.stopReason = message.reason;
     return { ok: true, reply: { accepted: true, jobId: message.jobId, leaseId: message.leaseId, ...this.current } };
+  }
+
+  private requestLeaseStop(hostId: HostId, leaseId: string): void {
+    let stops = this.pendingStops.get(hostId);
+    if (!stops) {
+      stops = new Set<string>();
+      this.pendingStops.set(hostId, stops);
+    }
+    stops.add(leaseId);
+  }
+
+  /** Settle an unleased job here or ask its holding worker to stop an active lease. */
+  stopOwnedJob(message: PlacementOwnerStopMessage): LeaseResult<PlacementOwnerStopReply> {
+    return this.mutate(() => this.stopOwnedJobNow(message), { jobIds: [message.jobId] });
+  }
+
+  private stopOwnedJobNow(message: PlacementOwnerStopMessage): LeaseResult<PlacementOwnerStopReply> {
+    const refuse = (reason: string): LeaseResult<PlacementOwnerStopReply> => ({
+      ok: true, reply: { accepted: false, reason, ...this.current },
+    });
+    const stale = this.fence(message, false);
+    if (stale) return refuse(stale);
+    if (!this.store || this.current.controllerId !== this.hostId) {
+      return refuse("This host does not hold the current durable placement authority");
+    }
+    const job = this.jobs.get(message.jobId);
+    if (!job || job.hidden || job.botId !== message.botId || job.threadId !== message.threadId) {
+      return refuse("No placement job with that ID belongs to this conversation");
+    }
+
+    this.expireQueuedNow();
+    if (TERMINAL.includes(job.status)) return refuse(`job ${message.jobId} is already ${job.status}`);
+    if (job.status === "queued" && job.host === undefined && job.leaseId === undefined) {
+      job.status = "killed";
+      job.stopReason = message.reason;
+      job.report = { status: "killed", exitCode: null, signal: null, endedAt: this.now(), reason: message.reason };
+      job.queuedReason = undefined;
+      job.command = "";
+    } else {
+      const lease = job.leaseId ? this.leases.get(job.leaseId) : undefined;
+      if (!lease || lease.state !== "active" || lease.host !== job.host || lease.jobId !== job.jobId) {
+        return refuse("The job has no active placement lease to stop");
+      }
+      if (!this.pendingStops.get(lease.host)?.has(lease.leaseId)) {
+        this.requestLeaseStop(lease.host, lease.leaseId);
+        job.stopReason = message.reason;
+      }
+    }
+    return { ok: true, reply: { accepted: true, ...this.current } };
   }
 
   /** Clean controller handoff (transition 4): requires zero active jobs on
@@ -905,10 +1057,13 @@ export class PlacementLeaseService {
    *  first report settles the job, a replay of it is acknowledged and
    *  applies nothing twice. */
   report(message: ReportMessage): LeaseResult<ReportReply> {
-    return this.mutate(() => this.reportNow(message), { jobIds: [message.jobId], leaseIds: [message.leaseId] });
+    return this.mutate((state) => this.reportNow(message, state), {
+      reportOutputJobId: message.jobId,
+      leaseIds: [message.leaseId],
+    });
   }
 
-  private reportNow(message: ReportMessage): LeaseResult<ReportReply> {
+  private reportNow(message: ReportMessage, state?: PlacementState): LeaseResult<ReportReply> {
     const stale = this.fence(message);
     const issued = this.leases.get(message.leaseId);
     const issuingFence = this.store && message.version === PLACEMENT_WIRE_VERSION && issued?.controllerId === message.controllerId && issued.epoch === message.epoch;
@@ -921,18 +1076,33 @@ export class PlacementLeaseService {
     if (job.leaseId !== message.leaseId || job.host !== message.hostId) {
       return refuse(`lease ${message.leaseId} does not hold job ${message.jobId}`);
     }
+    const output = message.output;
+    // Without durable state there is nowhere to store the capture, but the
+    // report itself must still settle the job: drop the capture, never the
+    // terminal report.  The capture is validated only when state exists to
+    // hold it.
+    if (output && state && !placementOutputSchema.safeParse(output).success) {
+      return refuse("The controller could not accept the worker output capture");
+    }
+    const outputDigest = output && commandDigest(JSON.stringify([output.text, output.truncated]));
     if (TERMINAL.includes(job.status)) {
       const replayed =
         job.report?.status === message.status &&
         job.report.exitCode === message.exitCode &&
         job.report.signal === message.signal &&
-        job.report.endedAt === message.endedAt && job.report.reason === message.reason;
+        job.report.endedAt === message.endedAt && job.report.reason === message.reason &&
+        (!state || state.reportOutput?.digest === outputDigest);
       return replayed
         ? { ok: true, reply: { accepted: true, ...this.current } }
         : refuse(`job ${message.jobId} already reported as ${job.status}`);
     }
     job.status = message.status;
     job.report = { status: message.status, exitCode: message.exitCode, signal: message.signal, endedAt: message.endedAt, reason: message.reason };
+    if (state && output && outputDigest) {
+      state.reportOutput = {
+        jobId: job.jobId, digest: outputDigest, receivedAt: this.now(), output: redactReportOutput(output),
+      };
+    }
     if (issued) issued.state = "settled";
     this.clearPendingStop(job.host, job.leaseId);
     return { ok: true, reply: { accepted: true, ...this.current } };
@@ -969,7 +1139,7 @@ export class PlacementLeaseService {
   /** Mark quiet workers' leased jobs unreachable.  Returns the jobs whose
    *  state changed; nothing is requeued, so nothing runs twice. */
   sweepUnreachable(at = this.now()): string[] {
-    return this.mutate(() => this.sweepUnreachableNow(at));
+    return this.mutate(() => this.sweepUnreachableNow(at), { pruneReportOutputBefore: at - JOB_FINISHED_MAX_AGE_MS });
   }
 
   private sweepUnreachableNow(at: number): string[] {
@@ -1105,7 +1275,7 @@ export const placementMessageSchemas = {
     ...fenced, jobId: z.string().min(1), leaseId: z.string().min(1), hostId,
     status: z.enum(["completed", "failed", "killed", "lost"]),
     exitCode: z.number().int().nullable(), signal: z.string().nullable(),
-    endedAt: z.number(), reason: z.string().optional(),
+    endedAt: z.number(), reason: z.string().optional().transform((value) => value?.slice(0, 1_000)), output: placementOutputSchema.optional(),
   }).strict(),
 };
 

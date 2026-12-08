@@ -22,6 +22,9 @@
 // notice a worker that went quiet, and nothing is requeued when it does.
 import { PLACEMENT_WIRE_VERSION } from "../shared/placement.ts";
 import type { EnqueueMessage, EnqueueReply, HostId, PlacementMode } from "../shared/placement.ts";
+import type { JobSnapshot } from "../shared/jobs.ts";
+import type { PlacementLeaseService } from "./placement-leases.ts";
+import { redactSecretsInText } from "./redact.ts";
 
 /** What the registry asks the bridge about one job start. */
 export interface PlacementAdmissionRequest {
@@ -82,6 +85,8 @@ export interface PlacementBridgeDeps {
   sweepUnreachable: () => string[];
   /** Optional forwarder to the controller when this host does not hold the controller. */
   forward?: (message: EnqueueMessage) => PlacementEnqueueResult;
+  /** Optional owner-facing reads and stops from the durable controller. */
+  jobs?: Pick<PlacementLeaseService, "ownerJobSnapshots" | "ownerJobOutput" | "stopOwnedJob">;
 }
 
 /** How often the unreachable sweep runs when nothing else says. */
@@ -131,6 +136,61 @@ export class PlacementControllerBridge {
       // the refusal, and this stays a plain read.
       return "localOnly";
     }
+  }
+
+  getJob(jobId: string): JobSnapshot | null {
+    return this.listJobs(jobId)[0] ?? null;
+  }
+
+  listJobs(jobId?: string): JobSnapshot[] {
+    if (!this.deps.jobs) return [];
+    try {
+      const view = this.ownerJobView();
+      return view ? this.deps.jobs.ownerJobSnapshots(view, jobId) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  getJobOutput(jobId: string) {
+    if (!this.deps.jobs) return null;
+    try {
+      const view = this.ownerJobView();
+      return view ? this.deps.jobs.ownerJobOutput(view, jobId) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  stopJob(jobId: string, reason: string): { ok: boolean; job: JobSnapshot | null; error?: string } | null {
+    if (!this.deps.jobs) return null;
+    try {
+      const view = this.ownerJobView();
+      if (!view) return null;
+      const job = this.deps.jobs.ownerJobSnapshots(view, jobId)[0];
+      if (!job) return null;
+      const result = this.deps.jobs.stopOwnedJob({
+        version: PLACEMENT_WIRE_VERSION,
+        controllerId: view.controllerId,
+        epoch: view.epoch,
+        jobId,
+        botId: job.botId,
+        threadId: job.threadId,
+        reason: redactSecretsInText(reason),
+      });
+      const updated = this.getJob(jobId);
+      if (!result.ok) return { ok: false, job: updated, error: redactSecretsInText(result.reason) };
+      return result.reply.accepted
+        ? { ok: true, job: updated }
+        : { ok: false, job: updated, error: redactSecretsInText(result.reply.reason) };
+    } catch {
+      return { ok: false, job: null, error: "The controller could not stop the background job." };
+    }
+  }
+
+  private ownerJobView(): PlacementBridgeView | null {
+    const view = this.deps.view();
+    return view.mode !== "localOnly" && view.acknowledged && view.controllerId === this.deps.hostId ? view : null;
   }
 
   /** The controller's answer for one job start. */

@@ -214,6 +214,8 @@ interface OutputState {
   error?: string;
   /** The sheet shows the newest bytes only: earlier output exists. */
   truncated?: boolean;
+  /** The worker stopped capturing at its own limit: later output exists nowhere. */
+  captureTruncated?: boolean;
 }
 
 export interface JobsMenuViewProps {
@@ -323,11 +325,11 @@ export function JobsMenuView({ threadId, jobs, botNames, helperCount = 0, now: f
     const request = ++outputRequest.current;
     setOutput({ jobId, text: "", loading: true });
     try {
-      const body: { output?: { text?: string; from?: number; dropped?: number } } | null = await api(`/api/jobs/${encodeURIComponent(jobId)}/output`);
+      const body: { output?: { text?: string; from?: number; dropped?: number; captureTruncated?: boolean } } | null = await api(`/api/jobs/${encodeURIComponent(jobId)}/output`);
       if (request !== outputRequest.current) return; // a newer request, or Back
       const from = Number(body?.output?.from ?? 0);
       const dropped = Number(body?.output?.dropped ?? 0);
-      setOutput({ jobId, text: String(body?.output?.text ?? ""), loading: false, truncated: from > 0 || dropped > 0 });
+      setOutput({ jobId, text: String(body?.output?.text ?? ""), loading: false, truncated: from > 0 || dropped > 0, captureTruncated: body?.output?.captureTruncated === true });
     } catch (error) {
       if (request !== outputRequest.current) return;
       setOutput({ jobId, text: "", loading: false, error: error instanceof Error ? error.message : "Could not read the output." });
@@ -460,6 +462,9 @@ export function JobsMenuView({ threadId, jobs, botNames, helperCount = 0, now: f
               </div>
               {output.truncated && !output.loading && !output.error && (
                 <p className="px-1 text-[11px] text-ink-secondary">{`Showing the newest ${OUTPUT_LIMIT_LABEL}.${GAP}Earlier output is not shown.`}</p>
+              )}
+              {output.captureTruncated && !output.loading && !output.error && (
+                <p className="px-1 text-[11px] text-ink-secondary">{`The worker captured only the first part of this output.${GAP}Later output is not shown.`}</p>
               )}
               <pre
                 data-testid="job-output"
