@@ -108,6 +108,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             if fleetActionNotice != nil { fleetActionNotice = nil }
         }
     }
+    /// The last conversation-action failure in the owner's words, shown under
+    /// the transcript.  Nil after any successful action.
+    @Published public var conversationActionErrorMessage: String?
     @Published public private(set) var host: String = "127.0.0.1"
     @Published public private(set) var port: Int = 8799
     public let servers: ServersCoordinator
@@ -230,6 +233,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     #endif
 
     private var client: CompanionClient?
+    /// The harness client, when the window is talking to a harness that
+    /// accepts writes.  The native engine and a disconnected window have
+    /// none, so the per-message conversation actions stay off.
+    var harnessClient: CompanionClient? {
+        guard status.isConnected, !isNativeConnection, nativeChat == nil else { return nil }
+        return client
+    }
     /// The chat window on the native engine, set while This Mac has no Node
     /// harness installed and the native store has been read (BF-2705).
     /// Messages go here instead of to `client` while it is set.

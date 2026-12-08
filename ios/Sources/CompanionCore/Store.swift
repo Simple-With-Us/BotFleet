@@ -558,6 +558,11 @@ public struct CompanionState: Sendable {
         reconcilePendingSends(with: page.messages, threadId: threadId)
     }
 
+    /// Whether the conversation keeps branches.  A fleet that reports one
+    /// chronological transcript has no versions to switch between, so the
+    /// controls that move between them stay off.
+    public var conversationBranchesSupported: Bool { supportsConversationBranches }
+
     /// Turn-starter alternatives created by edit-and-retry or Regenerate,
     /// oldest first.  A turn starter is a person's "user" message OR an
     /// auto-delivered routine/webhook/resource instruction stored as

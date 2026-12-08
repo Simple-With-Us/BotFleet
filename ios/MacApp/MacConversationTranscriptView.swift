@@ -215,9 +215,19 @@ struct MacConversationTranscriptView: View {
                 } ?? false,
                 onQuoteInReply: { text in
                     inputText = MacTranscriptContextMenuBuilder.applyQuoteInReply(text, to: inputText)
+                },
+                actionContext: actionContext(for: message),
+                onConversationAction: { action in
+                    let context = actionContext(for: message)
+                    Task { await session.performConversationAction(action, context: context) }
                 }
             )
         }
+    }
+
+    /// What one message offers, read from the state the window already holds.
+    private func actionContext(for message: Message) -> MacConversationActionContext {
+        session.conversationContext(for: message, threadId: threadId)
     }
 
     private var isRestoringHistory: Bool {
