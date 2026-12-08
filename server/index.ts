@@ -179,6 +179,7 @@ import {
 } from "./avatar-image.ts";
 import { parseBotProfilePatch, resolveMaxToolRounds } from "./bot-profile.ts";
 import { listMcpServersForBot, mcpServersForTurn, resolveMcpServers } from "./mcp-server-registry.ts";
+import { MAX_MCP_SERVERS } from "./mcp-registry.ts";
 import type { JsonValue } from "./schema.ts";
 import { checkBotOrganizeBody, parseAutoUpdateBody } from "./companion-writes.ts";
 import { doomedDispatches, enableDoomedDispatchPersist, DOOMED_FAILURE_THRESHOLD } from "./doomed-dispatch.ts";
@@ -3472,8 +3473,8 @@ const botMcpServersBodySchema = z
             error: "an MCP server needs a command or a url, not both and not neither",
           }),
       )
-      .refine((value) => Object.keys(value).length <= 20, {
-        error: "a bot may hold at most 20 MCP servers",
+      .refine((value) => Object.keys(value).length <= MAX_MCP_SERVERS, {
+        error: `a bot may hold at most ${MAX_MCP_SERVERS} MCP servers`,
       })
       .optional(),
   })

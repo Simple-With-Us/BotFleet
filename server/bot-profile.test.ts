@@ -9,6 +9,7 @@
 import { describe, expect, it } from "vitest";
 
 import { parseBotProfilePatch, resolveMaxToolRounds } from "./bot-profile.ts";
+import { MAX_MCP_SERVERS } from "./mcp-registry.ts";
 import type { StoredMcpServer } from "./mcp-registry.ts";
 
 describe("parseBotProfilePatch (strict — the paired boundary)", () => {
@@ -410,9 +411,11 @@ describe("the bot's own MCP servers", () => {
 
   it("refuses more servers than a bot may hold", () => {
     const many: Record<string, { command: string }> = {};
-    for (let index = 0; index < 21; index += 1) many[`s${index}`] = { command: "npx" };
+    for (let index = 0; index <= MAX_MCP_SERVERS; index += 1) many[`s${index}`] = { command: "npx" };
     const parsed = parseBotProfilePatch({ ownMcpServers: many }, true, null);
     expect(parsed.ok).toBe(false);
+    if (parsed.ok) return;
+    expect(parsed.error).toContain(`a bot may hold at most ${MAX_MCP_SERVERS} MCP servers`);
   });
 
   it("clears the shared narrowing with null and leaves it alone when absent", () => {
@@ -426,6 +429,34 @@ describe("the bot's own MCP servers", () => {
     if (!absent.ok) return;
     expect(absent.patch.mcpServers).toBeUndefined();
     expect(Object.hasOwn(absent.patch, "mcpServers")).toBe(false);
+  });
+
+  it("takes a bot's own MCP servers up to the shared cap and refuses the one past it", () => {
+    const servers: Record<string, { command: string }> = {};
+    for (let index = 0; index < MAX_MCP_SERVERS; index += 1) servers[`s${index}`] = { command: "npx" };
+
+    const atCap = parseBotProfilePatch({ ownMcpServers: servers }, true, null);
+    expect(atCap.ok).toBe(true);
+
+    const pastCap = parseBotProfilePatch(
+      { ownMcpServers: { ...servers, extra: { command: "npx" } } },
+      true,
+      null,
+    );
+    expect(pastCap.ok).toBe(false);
+    if (pastCap.ok) return;
+    expect(pastCap.error).toContain(`a bot may hold at most ${MAX_MCP_SERVERS} MCP servers`);
+  });
+
+  it("takes a bot's shared server list up to the shared cap and refuses the one past it", () => {
+    const names: string[] = [];
+    for (let index = 0; index < MAX_MCP_SERVERS; index += 1) names.push(`s${index}`);
+
+    const atCap = parseBotProfilePatch({ mcpServers: names }, true, null);
+    expect(atCap.ok).toBe(true);
+
+    const pastCap = parseBotProfilePatch({ mcpServers: [...names, "one-too-many"] }, true, null);
+    expect(pastCap.ok).toBe(false);
   });
 });
 });

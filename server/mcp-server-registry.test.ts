@@ -1,6 +1,7 @@
 /* oxlint-disable anti-slop/require-safety-comment-for-type-assertion -- The fixtures build a stored entry and a config map from the shapes the registry reads, and a test fixture is not the dispatch's own object. */
 import { describe, expect, it } from "vitest";
 
+import { MAX_MCP_SERVERS } from "./mcp-registry.ts";
 import {
   MAX_BOT_MCP_SERVERS,
   botMcpServers,
@@ -301,6 +302,7 @@ describe("a disabled server", () => {
 
 describe("the bound on a bot's own servers", () => {
   it("is the same bound the workspace's registry keeps", () => {
-    expect(MAX_BOT_MCP_SERVERS).toBe(20);
+    expect(MAX_BOT_MCP_SERVERS).toBe(MAX_MCP_SERVERS);
+    expect(MAX_BOT_MCP_SERVERS).toBe(100);
   });
 });
