@@ -101,6 +101,32 @@ struct NativeDesktopChatServiceTests {
         }
     }
 
+    @Test("A paired Room prompt is stored in the exact member's Room conversation")
+    func pairedRoomPromptIsAdmitted() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+        let room = try await fixture.service.createRoom(name: "Fixture Room", memberIds: ["bot-a"])
+        let messageId = "paired-room-prompt"
+
+        await #expect(throws: NativeDesktopChatError.threadNotOwned(threadId: room.threadId)) {
+            _ = try await fixture.service.send(botId: "bot-a", threadId: room.threadId, text: "room prompt", userMessageId: messageId)
+        }
+        let stream = try await fixture.service.send(
+            botId: "bot-a", threadId: room.threadId, text: "room prompt", roomId: room.id, userMessageId: messageId
+        )
+        let receipt = try #require(try await fixture.database.loadMessage(id: messageId))
+        #expect(receipt.threadId == room.threadId)
+        #expect(receipt.content == "room prompt")
+        for await _ in stream {}
+        #expect(await fixture.engine.prompts == ["room prompt"])
+        #expect(try await fixture.database.loadThread(id: room.threadId)?.botId == nil)
+        #expect(try await fixture.database.loadMessages(forThread: "thread-a").isEmpty)
+    }
+
     @Test("Only the exact trusted prompt can stop a turn, including during teardown")
     func exactPromptStopLeavesReplacementRunning() async throws {
         let engine = HangingFixtureEngine(holdCancellation: true)

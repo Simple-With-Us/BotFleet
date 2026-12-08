@@ -313,9 +313,13 @@ async function existingAncestor(path) {
  * existing ancestor carries the same device number.
  */
 export async function sameVolume(left, right, statPath = stat) {
+  const [leftAncestor, rightAncestor] = await Promise.all([
+    existingAncestor(left),
+    existingAncestor(right),
+  ]);
   const [leftDetails, rightDetails] = await Promise.all([
-    statPath(await existingAncestor(left)),
-    statPath(await existingAncestor(right)),
+    statPath(leftAncestor),
+    statPath(rightAncestor),
   ]);
   return leftDetails.dev === rightDetails.dev;
 }

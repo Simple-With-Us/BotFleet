@@ -288,6 +288,11 @@ public struct SendMessageResult: Codable, Hashable, Sendable {
     public var steered: Bool?
     public var queueId: String?
     public var threadId: String?
+    /// The durable ID the prompt was stored under, when the host reports it.
+    /// The phone keys its pending row on its idempotency key; when the host
+    /// stored the prompt under a different ID, the row is rekeyed to this one
+    /// so the echoed prompt retires it.
+    public var messageId: String?
 }
 
 // MARK: - Bots and rooms
@@ -658,13 +663,13 @@ public struct Fleet: Decodable, Sendable {
     public var bots: [Bot]
     public var groups: [Room]
 
-    public private(set) var supportsDirectConversationSend = false
-    public private(set) var nativeChatTextOnly = false
     /// Native history and live replies are chronological even when imported rows have parents.
     public private(set) var usesChronologicalTranscript = false
+    public private(set) var supportsDirectConversationSend = false
+    public private(set) var nativeChatTextOnly = false
 
     private enum CodingKeys: String, CodingKey {
-        case bots, groups, supportsDirectConversationSend, nativeChatTextOnly, usesChronologicalTranscript
+        case bots, groups, usesChronologicalTranscript, supportsDirectConversationSend, nativeChatTextOnly
     }
 
     public init(bots: [Bot], groups: [Room]) {
@@ -676,9 +681,9 @@ public struct Fleet: Decodable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         bots = try container.decodeIfPresent([Lossy<Bot>].self, forKey: .bots)?.compactMap(\.value) ?? []
         groups = try container.decodeIfPresent([Lossy<Room>].self, forKey: .groups)?.compactMap(\.value) ?? []
+        usesChronologicalTranscript = (try? container.decode(Bool.self, forKey: .usesChronologicalTranscript)) ?? false
         supportsDirectConversationSend = (try? container.decode(Bool.self, forKey: .supportsDirectConversationSend)) ?? false
         nativeChatTextOnly = (try? container.decode(Bool.self, forKey: .nativeChatTextOnly)) ?? false
-        usesChronologicalTranscript = (try? container.decode(Bool.self, forKey: .usesChronologicalTranscript)) ?? false
     }
 }
 

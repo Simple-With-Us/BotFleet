@@ -89,7 +89,7 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(view?.turns, "2 turns")
         XCTAssertEqual(view?.steps, "27 steps")
         XCTAssertEqual(view?.rate, "92 tok/s")
-        XCTAssertEqual(view?.rows.map(\.label), ["Model time", "Tool time", "Avg time to first token", "Tokens per second"])
+        XCTAssertEqual(view?.rows.map(\.label), ["Model time", "Tool time", "Average time to first model output", "Tokens per second"])
         XCTAssertEqual(view?.rows.map(\.value), ["4m40s", "22m16s", "1.5s", "92"])
         XCTAssertNil(view?.note)
 
@@ -112,10 +112,30 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(quick?.steps, "1 step")
         XCTAssertEqual(ThreadChatFacts.deriveSessionStats(stats(turns: 1, modelMs: 10), usage: usage(turns: 1))?.turns, "1 turn")
 
-        let partial = ThreadChatFacts.deriveSessionStats(stats(turns: 2, steps: 5, modelMs: 8_000), usage: usage(turns: 7))
+        let partial = ThreadChatFacts.deriveSessionStats(
+            stats(turns: 2, steps: 5, modelMs: 8_000, ttftMsSum: 3_000, ttftSamples: 2),
+            usage: usage(turns: 7)
+        )
         XCTAssertEqual(partial?.turns, "7 turns")
         XCTAssertNil(partial?.steps)
         XCTAssertEqual(partial?.note, "Timing covers 2 of 7 turns")
+        XCTAssertTrue(partial?.rows.contains(.init(label: "Average time to first model output", value: "1.5s")) ?? false)
+    }
+
+    func testFirstModelOutputShowsOnlyPartialSampleCoverage() {
+        let label = "Average time to first model output"
+        for (samples, value) in [(1, "750ms · 1 sample"), (2, "750ms · 2 samples")] {
+            let view = ThreadChatFacts.deriveSessionStats(
+                stats(turns: 3, ttftMsSum: 750 * Double(samples), ttftSamples: samples),
+                usage: usage(turns: 7)
+            )
+            XCTAssertEqual(view?.rows, [.init(label: label, value: value)])
+            XCTAssertEqual(view?.note, "Timing covers 3 of 7 turns")
+        }
+        for sum in [-1.0, .nan, .infinity] {
+            let view = ThreadChatFacts.deriveSessionStats(stats(turns: 3, ttftMsSum: sum, ttftSamples: 1), usage: nil)
+            XCTAssertEqual(view?.rows, [])
+        }
     }
 
     func testTokenUsageOmitsWhatTheEngineDidNotReport() {

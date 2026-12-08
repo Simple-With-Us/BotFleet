@@ -273,7 +273,7 @@ public struct NativeDesktopChat: Sendable {
             let events = try await service.send(
                 botId: botId, threadId: threadId, text: text, userMessageId: messageId
             )
-            return frames(from: events, threadId: threadId)
+            return windowFrames(from: events, threadId: threadId)
         })
     }
 
@@ -358,7 +358,7 @@ public struct NativeDesktopChat: Sendable {
         roomId: String? = nil
     ) async throws -> AsyncStream<Frame> {
         let events = try await service.send(botId: botId, threadId: threadId, text: text, roomId: roomId)
-        return frames(from: events, threadId: threadId)
+        return windowFrames(from: events, threadId: threadId)
     }
 
     /// Makes an admitted main-bot turn visible to this Mac's paired clients.
@@ -366,19 +366,60 @@ public struct NativeDesktopChat: Sendable {
         let events = try await service.sendFromMacWindow(
             botId: botId, threadId: threadId, text: text, foreground: runtime.foregroundChat
         )
-        return frames(from: events, threadId: threadId)
+        return windowFrames(from: events, threadId: threadId)
     }
 
-    private func frames(from events: AsyncStream<TurnEvent>, threadId: String) -> AsyncStream<Frame> {
+    private func windowFrames(
+        from events: AsyncStream<TurnEvent>, threadId: String, includeInitialTranscript: Bool = false
+    ) -> AsyncStream<Frame> {
         let source = self.source
         return NativeDesktopChatFrames.frames(
             from: events,
             threadId: threadId,
+            includeInitialTranscript: includeInitialTranscript,
             settled: { await source.settledFrames(threadId: threadId) }
         )
     }
 
     #if os(macOS)
+    /// Runs a direct local Mac conversation that can answer transient Codex presets.
+    public func send(
+        botId: String, threadId: String, text: String, presetQuestions: NativeMacPresetQuestions
+    ) async throws -> AsyncStream<Frame> {
+        guard !threadId.utf8.contains(0), !botId.utf8.contains(0),
+              let thread = try await database.loadThread(id: threadId),
+              thread.id.utf8.elementsEqual(threadId.utf8),
+              thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
+            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        }
+        let scope = NativeCodexPresetScope(questions: presetQuestions, threadId: threadId, botId: botId)
+        let events = try await NativeCodexPresetScope.$current.withValue(scope) {
+            try await service.send(botId: botId, threadId: threadId, text: text)
+        }
+        return windowFrames(from: events, threadId: threadId, includeInitialTranscript: true)
+    }
+
+    /// Runs a Mac-window turn that stays visible to paired clients and can
+    /// answer transient Codex presets, combining the preset scope with the
+    /// foreground activity the paired clients mirror.
+    public func sendFromMacWindow(
+        botId: String, threadId: String, text: String, presetQuestions: NativeMacPresetQuestions
+    ) async throws -> AsyncStream<Frame> {
+        guard !threadId.utf8.contains(0), !botId.utf8.contains(0),
+              let thread = try await database.loadThread(id: threadId),
+              thread.id.utf8.elementsEqual(threadId.utf8),
+              thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
+            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        }
+        let scope = NativeCodexPresetScope(questions: presetQuestions, threadId: threadId, botId: botId)
+        let events = try await NativeCodexPresetScope.$current.withValue(scope) {
+            try await service.sendFromMacWindow(
+                botId: botId, threadId: threadId, text: text, foreground: runtime.foregroundChat
+            )
+        }
+        return windowFrames(from: events, threadId: threadId, includeInitialTranscript: true)
+    }
+
     /// Creates a room on the Mac's shared native runtime.
     public func createRoom(_ request: MacNewRoomForm.Submission) async throws -> Room {
         try await runtime.desktopRoomService.createRoom(request)

@@ -11,6 +11,17 @@ final class ConversationSendRouteTests: XCTestCase {
         XCTAssertEqual(ConversationSendRoute.route(hasHarness: true, busy: false), .switchThenSend)
     }
 
+    func testRecordingOrSteeringCanSwitchOnlyAnIdleBotEvenWithDirectSend() {
+        XCTAssertEqual(ConversationSendRoute.route(
+            hasHarness: true, busy: false, supportsDirectConversationSend: true,
+            requiresActiveConversation: true
+        ), .switchThenSend)
+        XCTAssertEqual(ConversationSendRoute.route(
+            hasHarness: true, busy: true, supportsDirectConversationSend: true,
+            requiresActiveConversation: true
+        ), .readOnly)
+    }
+
     func testTheNativeEngineCanSendNothingFromAnotherConversation() {
         XCTAssertEqual(ConversationSendRoute.route(hasHarness: false, busy: true), .readOnly)
         XCTAssertEqual(ConversationSendRoute.route(hasHarness: false, busy: false), .readOnly)

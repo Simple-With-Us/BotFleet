@@ -53,6 +53,7 @@ describe("STATIC_MCODE_MODELS", () => {
     expect(STATIC_MCODE_MODELS.options.map((o) => o.id)).toEqual([
       "MiniMax-M3.1-Flash-thinking",
       "MiniMax-M3.1-Flash-thinking-1M",
+      "MiniMax-M4",
       "MiniMax-M2.7-highspeed-thinking",
     ]);
   });
@@ -88,6 +89,7 @@ describe("STATIC_MCODE_MODELS", () => {
           { value: "m:minimax:MiniMax-M3.1-Flash:v:", name: "M3.1-Flash" },
           { value: "m:minimax:MiniMax-M3.1-Flash:v:thinking", name: "flash · thinking" },
           { value: "m:minimax:MiniMax-M2.7-highspeed:v:thinking", name: "M2.7 highspeed" },
+          { value: "m:minimax:MiniMax-M4:v:", name: "M4" },
           ],
       },
     ];

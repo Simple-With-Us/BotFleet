@@ -90,7 +90,8 @@ actor NativeDesktopRoomService {
         if origin.userMessageId == nil && resolvedRoom == nil {
             resolvedRoom = try await database.loadRoom(id: roomId)
         }
-        guard let room = resolvedRoom, room.threadId.utf8.elementsEqual(threadId.utf8) else {
+        guard let room = resolvedRoom, room.id.utf8.elementsEqual(roomId.utf8),
+              room.threadId.utf8.elementsEqual(threadId.utf8) else {
             throw NativeDesktopRoomError.wrongThread
         }
         if origin.isMacWindow {
@@ -230,14 +231,17 @@ actor NativeDesktopRoomService {
         }
         let roster = try await storedBots()
         let members = state.memberIds.compactMap { roster[$0] }
-        guard let speaker = members.first(where: { $0.id == botId }), speaker.hidden != true, !speaker.isOff else { return nil }
+        guard let speaker = members.first(where: { $0.id.utf8.elementsEqual(botId.utf8) }),
+              speaker.hidden != true, !speaker.isOff else { return nil }
         let page = try await database.loadRecentMessages(forThread: state.threadId, limit: 30)
         let prompt = NativeRoomRouting.prompt(room: state, speaker: speaker, members: members,
                                               history: page.messages.compactMap(NativeDesktopFleetSource.message))
         let providerId = "room-turn-\(UUID().uuidString.lowercased())"
+        let authority = NativeRoomLaunchAuthority(
+            roomId: state.id, roomThreadId: state.threadId, invocationId: providerId, responderBotId: speaker.id
+        )
         try Task.checkCancellation()
-        let input = try await executionContext.resolveRoomTurn(botId: speaker.id, providerThreadId: providerId,
-                                                               prompt: prompt, folder: state.cwd)
+        let input = try await executionContext.resolveRoomTurn(authority: authority, prompt: prompt, folder: state.cwd)
         try Task.checkCancellation()
         do {
             try await engineSwitch.beginTurn(botId: botId, callerRuntime: .nativeSwift, turnId: providerId)
@@ -249,14 +253,22 @@ actor NativeDesktopRoomService {
         var reply: String?
         do {
             // Preparation may suspend while the member is switched off or archived.
-            if let current = try await storedBots()[botId], current.hidden != true, !current.isOff {
+            if let current = try await storedBots()[botId], current.id.utf8.elementsEqual(botId.utf8),
+               current.hidden != true, !current.isOff {
                 try Task.checkCancellation()
-                reply = try await runSpeaker(current, input: input, in: state, redactStoredReply: redactStoredReply, output: output)
+                reply = try await withTaskCancellationHandler {
+                    try await runSpeaker(current, input: input, in: state, authority: authority, redactStoredReply: redactStoredReply, output: output)
+                } onCancel: {
+                    authority.lifetime.promptGate.revoke()
+                }
             }
         } catch {
             // The provider ID is private to this invocation.  Join its exact
             // teardown before releasing the native-vs-Node ownership fence.
-            if Task.isCancelled { await engineCoordinator.cancelTurn(threadId: providerId) }
+            if Task.isCancelled {
+                await engineCoordinator.cancelTurn(threadId: providerId)
+                await authority.lifetime.cancelProcessesAndWait()
+            }
             await engineSwitch.endTurn(botId: botId, turnId: providerId)
             throw error
         }
@@ -265,11 +277,14 @@ actor NativeDesktopRoomService {
     }
 
     private func runSpeaker(
-        _ speaker: Bot, input: TurnInput, in room: Room, redactStoredReply: Bool, output: AsyncStream<Frame>.Continuation
+        _ speaker: Bot, input: TurnInput, in room: Room, authority: NativeRoomLaunchAuthority,
+        redactStoredReply: Bool, output: AsyncStream<Frame>.Continuation
     ) async throws -> String {
         let events: AsyncStream<TurnEvent>
         do {
-            events = try await engineCoordinator.sendRoomTurn(input: input)
+            events = try await NativeRoomLaunchAuthority.$current.withValue(authority) {
+                try await engineCoordinator.sendRoomTurn(input: input)
+            }
         } catch EngineDriverError.turnAlreadyActive {
             throw NativeDesktopRoomError.speakerBusy
         }

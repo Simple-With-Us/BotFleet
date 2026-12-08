@@ -32,7 +32,7 @@ export const bindings = [
     consumers: [
       { name: "native-mac-build-plan", keys: ["APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID", "APPLE_API_KEY_P8_BASE64"], required: ["APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID", "APPLE_API_KEY_P8_BASE64"], fallbackKeys: [] },
       { name: "native-mac-developer-id-certificate", keys: ["MAC_CERT_P12_BASE64", "MAC_CERT_PASSWORD"], required: ["MAC_CERT_P12_BASE64", "MAC_CERT_PASSWORD"], fallbackKeys: ["MAC_CERT_P12_BASE64", "MAC_CERT_PASSWORD"] },
-      { name: "native-mac-sentry", keys: ["SENTRY_DSN"], required: [], fallbackKeys: ["SENTRY_DSN"] },
+      { name: "native-mac-sentry", keys: ["SENTRY_DSN", "SENTRY_AUTH_TOKEN"], required: [], fallbackKeys: ["SENTRY_DSN", "SENTRY_AUTH_TOKEN"] },
       { name: "native-mac-notarization", keys: ["APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID"], required: ["APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID"], fallbackKeys: ["APPLE_API_KEY_P8_BASE64", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID"] },
       { name: "native-mac-sparkle-appcast", keys: ["SPARKLE_EDDSA_PRIVATE_KEY_B64"], required: [], fallbackKeys: [] },
     ],

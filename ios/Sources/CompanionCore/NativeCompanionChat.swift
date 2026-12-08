@@ -75,6 +75,7 @@ actor NativeCompanionChat {
         let generation: UUID
         let destination: Destination
         let messageId: String
+        let admissionKey: String
         var reader: Task<Void, Never>?
         var stopTask: Task<Void, Never>?
         var stopRequested = false
@@ -108,10 +109,17 @@ actor NativeCompanionChat {
             throw Failure.invalidRequestID
         }
 
+        // The durable prompt carries the client's own validated idempotency
+        // key, so the phone's pending row (keyed on the same key) matches the
+        // echoed prompt, and a retry with the same key replays this receipt
+        // instead of minting a second prompt.  Concurrent admissions of the
+        // same key from different devices stay separate in the admission
+        // table, which is keyed by the device-scoped digest.
         let key = Data("\(deviceID.utf8.count):\(deviceID)\(requestID)".utf8)
         let digest = SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
-        let messageId = "phone-\(digest)"
-        if let pending = admissions[messageId] {
+        let admissionKey = "phone-\(digest)"
+        let messageId = requestID
+        if let pending = admissions[admissionKey] {
             guard pending.destination == destination, pending.text.utf8.elementsEqual(prompt.utf8) else {
                 throw Failure.conflict
             }
@@ -119,9 +127,9 @@ actor NativeCompanionChat {
         }
 
         // A cancelled waiter cannot cancel or duplicate the durable turn.
-        let task = Task { try await admit(destination, text: prompt, messageId: messageId) }
-        admissions[messageId] = Admission(destination: destination, text: prompt, task: task)
-        defer { admissions.removeValue(forKey: messageId) }
+        let task = Task { try await admit(destination, text: prompt, messageId: messageId, admissionKey: admissionKey) }
+        admissions[admissionKey] = Admission(destination: destination, text: prompt, task: task)
+        defer { admissions.removeValue(forKey: admissionKey) }
         return try await task.value
     }
 
@@ -159,7 +167,7 @@ actor NativeCompanionChat {
             await reader.value
         } else {
             // Admission starts the requested stop if it installs a reader.
-            _ = try? await admissions[turn.messageId]?.task.value
+            _ = try? await admissions[turn.admissionKey]?.task.value
             if turns[key]?.generation == generation {
                 await turns[key]?.reader?.value
             }
@@ -210,7 +218,7 @@ actor NativeCompanionChat {
         }
     }
 
-    private func admit(_ destination: Destination, text: String, messageId: String) async throws -> Receipt {
+    private func admit(_ destination: Destination, text: String, messageId: String, admissionKey: String) async throws -> Receipt {
         let threadId = destination.threadId
         let owned = try await validate(destination)
         let receipt = Receipt(threadId: threadId, messageId: messageId)
@@ -230,7 +238,7 @@ actor NativeCompanionChat {
         let key = Data(threadId.utf8)
         guard turns[key] == nil else { throw Failure.busy }
         let generation = UUID()
-        turns[key] = Turn(generation: generation, destination: destination, messageId: messageId)
+        turns[key] = Turn(generation: generation, destination: destination, messageId: messageId, admissionKey: admissionKey)
 
         let knownMessageIDs: Set<String>
         let frames: AsyncStream<Frame>

@@ -179,8 +179,10 @@ public enum ThreadChatFacts {
         }
         if stats.modelMs > 0 { add("Model time", formatDuration(stats.modelMs)) }
         if stats.steps > 0 || stats.toolMs > 0 { add("Tool time", formatDuration(stats.toolMs)) }
-        if let samples = stats.ttftSamples, samples > 0, let sum = stats.ttftMsSum {
-            add("Avg time to first token", formatDuration(sum / Double(samples)))
+        if let samples = stats.ttftSamples, samples > 0, let sum = stats.ttftMsSum,
+           let duration = formatDuration(sum / Double(samples)) {
+            let value = samples < stats.turns ? "\(duration) · \(plural(samples, "sample"))" : duration
+            add("Average time to first model output", value)
         }
         let rateText = formatRate(rate)
         if let rateText {

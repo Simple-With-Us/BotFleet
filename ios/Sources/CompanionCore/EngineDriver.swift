@@ -74,6 +74,8 @@ public enum TurnEvent: Equatable, Sendable, Codable {
     case toolCall(id: String, name: String, argumentsJSON: String)
     case toolResult(id: String, output: String, isError: Bool)
     case permissionRequest(id: String, tool: String, description: String)
+    case questionPresented
+    case questionResolved
     case configUpdated(key: String, value: String)
     case completed(stopReason: String, inputTokens: Int?, outputTokens: Int?)
     case error(code: String, message: String)
@@ -85,9 +87,9 @@ public enum TurnEvent: Equatable, Sendable, Codable {
             return !text.isEmpty
         case .reasoningDelta(let text):
             return !text.isEmpty
-        case .toolCall, .toolResult, .permissionRequest:
+        case .toolCall, .toolResult, .permissionRequest, .questionPresented:
             return true
-        case .sessionStarted, .configUpdated, .completed, .error:
+        case .sessionStarted, .configUpdated, .completed, .error, .questionResolved:
             return false
         }
     }
@@ -219,6 +221,7 @@ public struct EngineProcessSession: Sendable {
     public let closeStdin: @Sendable () async -> Void
     public let cancel: @Sendable () async -> Void
     public let waitForExit: @Sendable () async -> ProcessExitReason
+    private(set) var isRoomProcess = false
 
     public init(
         pid: Int32,
@@ -236,6 +239,24 @@ public struct EngineProcessSession: Sendable {
         self.closeStdin = closeStdin
         self.cancel = cancel
         self.waitForExit = waitForExit
+    }
+
+    func cancelAndWaitForExit() async {
+        await cancel()
+        _ = await waitForExit()
+    }
+
+    func ownedByRoom(
+        writeStdinLine: @escaping @Sendable (String) async throws -> Void,
+        cancel: @escaping @Sendable () async -> Void,
+        waitForExit: @escaping @Sendable () async -> ProcessExitReason
+    ) -> Self {
+        var session = Self(
+            pid: pid, stdoutLines: stdoutLines, stderrChunks: stderrChunks,
+            writeStdinLine: writeStdinLine, closeStdin: closeStdin, cancel: cancel, waitForExit: waitForExit
+        )
+        session.isRoomProcess = true
+        return session
     }
 }
 
@@ -270,6 +291,31 @@ extension EngineProcessLauncher {
         botId: String
     ) async throws -> EngineProcessSession {
         try await launch(spec: spec, threadId: threadId, engineId: engineId)
+    }
+
+    func launchTurn(
+        spec: EngineSpawnSpec,
+        threadId: String,
+        engineId: String,
+        botId: String
+    ) async throws -> EngineProcessSession {
+        guard let authority = NativeRoomLaunchAuthority.current else {
+            return try await launch(spec: spec, threadId: threadId, engineId: engineId, botId: botId)
+        }
+        guard threadId.utf8.elementsEqual(authority.invocationId.utf8),
+              botId.utf8.elementsEqual(authority.responderBotId.utf8) else {
+            throw EngineDriverError.cancelled(threadId: threadId)
+        }
+        try authority.lifetime.promptGate.check()
+        let session = try await launch(spec: spec, threadId: threadId, engineId: engineId, botId: botId)
+        let tracked = authority.lifetime.track(session)
+        do {
+            try authority.lifetime.promptGate.check()
+        } catch {
+            await tracked.cancelAndWaitForExit()
+            throw error
+        }
+        return tracked
     }
 }
 
@@ -456,7 +502,7 @@ public struct BoundedTurnEventBuffer: Sendable {
 /// Trusted caller identity retained through the turn and driver teardown.
 enum NativeTurnOrigin: Sendable {
     case unscoped
-    case companion(userMessageId: String)
+    case companion(userMessageId: String, roomId: String? = nil)
     case macWindow
 
     var isMacWindow: Bool {
@@ -465,7 +511,7 @@ enum NativeTurnOrigin: Sendable {
     }
 
     var userMessageId: String? {
-        if case .companion(let id) = self { return id }
+        if case .companion(let id, _) = self { return id }
         return nil
     }
 }
@@ -484,6 +530,7 @@ public actor TurnDispatcherActor {
         let origin: NativeTurnOrigin
         let transcriptOwner: NativeTranscriptOwner
         let foreground: NativeForegroundChatActivity?
+        let roomInvocation: NativeRoomInvocationLifetime?
         var currentEngine: any EngineDriver
         var currentModelId: String?
         let task: Task<Void, Never>
@@ -497,6 +544,7 @@ public actor TurnDispatcherActor {
         let origin: NativeTurnOrigin
         let transcriptOwner: NativeTranscriptOwner
         let foreground: NativeForegroundChatActivity?
+        let roomInvocation: NativeRoomInvocationLifetime?
         let task: Task<Void, Never>
         var driverStopped = false
     }
@@ -590,7 +638,12 @@ public actor TurnDispatcherActor {
 
     private func cancelTurn(threadId: String, generation: UUID) async {
         guard let task = beginCancellation(threadId: threadId, generation: generation) else { return }
+        let cancellation = cancellations[generation]
+        let roomPipeline = cancellation?.transcriptOwner == .room ? unsettledTasks[generation] : nil
         await task.value
+        // A Room cannot release its speaker while the launcher still owns the process handoff.
+        await roomPipeline?.value
+        await cancellation?.roomInvocation?.cancelProcessesAndWait()
         finishCancellation(threadId: threadId, generation: generation)
     }
 
@@ -600,11 +653,12 @@ public actor TurnDispatcherActor {
             return cancellation.threadId == threadId ? cancellation.task : nil
         }
         guard let active = activeTurns[threadId], active.generation == generation else { return nil }
+        active.roomInvocation?.promptGate.revoke()
         let driver = active.currentEngine
         let task = Task { await driver.cancelTurn(threadId: threadId) }
         cancellations[generation] = Cancellation(
             threadId: threadId, botId: active.botId, origin: active.origin,
-            transcriptOwner: active.transcriptOwner, foreground: active.foreground, task: task
+            transcriptOwner: active.transcriptOwner, foreground: active.foreground, roomInvocation: active.roomInvocation, task: task
         )
         cancellationByThread[threadId] = generation
         activeTurns.removeValue(forKey: threadId)
@@ -697,22 +751,38 @@ public actor TurnDispatcherActor {
 
         let generation = UUID()
         let foreground = origin.isMacWindow && transcriptOwner == .dispatcher ? foreground : nil
-        let task = Task { [weak self] in
+        var presetScope: NativeCodexPresetScope?
+        if transcriptOwner == .dispatcher, origin.userMessageId == nil,
+           var requested = NativeCodexPresetScope.current, requested.generation == nil, requested.matches(input) {
+            requested.generation = generation
+            presetScope = requested
+        }
+
+        let task = Task { [weak self, presetScope] in
             guard let self else {
                 admission?.resume(throwing: EngineDriverError.cancelled(threadId: input.threadId))
                 continuation.finish()
                 return
             }
-            await self.runTurnPipeline(
-                input: input,
-                fallbackChain: fallbackChain,
-                transcriptOwner: transcriptOwner,
-                generation: generation,
-                continuation: continuation,
-                userMessageId: origin.userMessageId,
-                pendingAdmission: admission.map { ($0, stream) },
-                turnTools: turnTools
-            )
+            let scope: NativeCodexPresetScope?
+            if let presetScope, await presetScope.questions.bind(generation: generation) {
+                scope = presetScope
+            } else {
+                scope = nil
+            }
+            await NativeCodexPresetScope.$current.withValue(scope) {
+                await self.runTurnPipeline(
+                    input: input,
+                    fallbackChain: fallbackChain,
+                    transcriptOwner: transcriptOwner,
+                    generation: generation,
+                    continuation: continuation,
+                    origin: origin,
+                    pendingAdmission: admission.map { ($0, stream) },
+                    turnTools: turnTools
+                )
+            }
+            await scope?.questions.close()
         }
 
         activeTurns[input.threadId] = ActiveTurnContext(
@@ -722,6 +792,7 @@ public actor TurnDispatcherActor {
             origin: origin,
             transcriptOwner: transcriptOwner,
             foreground: foreground,
+            roomInvocation: transcriptOwner == .room ? NativeRoomLaunchAuthority.current?.lifetime : nil,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
             task: task
@@ -822,13 +893,74 @@ public actor TurnDispatcherActor {
         continuation.yield(.error(code: code, message: message))
     }
 
+    private func prepareCompanionTurn(
+        input: TurnInput, userMessageId: String, roomId: String?, turnTools: NativeTurnToolsActor?
+    ) async throws -> TurnInput {
+        try Task.checkCancellation()
+        let preparation = if let turnTools {
+            await turnTools.prepare(botId: input.botId)
+        } else {
+            input.toolPreparation
+        }
+        let prepared: TurnInput
+        do {
+            prepared = try input.withToolPreparation(preparation)
+        } catch {
+            throw EngineDriverError.protocolError(
+                code: "tool_preparation_failed", message: "Native turn tools could not be prepared"
+            )
+        }
+        try Task.checkCancellation()
+
+        let claim: DatabaseService.CompanionPromptClaim
+        do {
+            guard let database else { throw DatabaseError.openFailed("Native turn store unavailable") }
+            claim = try await database.claimCompanionPrompt(
+                MessageRecord(
+                    id: userMessageId,
+                    threadId: input.threadId,
+                    role: "user",
+                    kind: "text",
+                    content: input.prompt,
+                    createdAt: Date().timeIntervalSince1970,
+                    model: input.modelId
+                ),
+                botId: input.botId, roomId: roomId
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if requiresDurablePersistence { persistenceFailed = true }
+            throw EngineDriverError.protocolError(
+                code: "persistence_failed", message: "Native turn input could not be persisted"
+            )
+        }
+
+        switch claim {
+        case .stored:
+            // The committed user message is also the durable acceptance receipt.
+            // A transport retry cannot safely repeat an accepted turn's tool work.
+            return prepared
+        case .duplicate:
+            throw EngineDriverError.protocolError(
+                code: "duplicate_user_message_id", message: "The message ID is already in use"
+            )
+        case .invalidMessageId:
+            throw EngineDriverError.protocolError(
+                code: "invalid_user_message_id", message: "The message ID is invalid"
+            )
+        case .conversationUnavailable:
+            throw NativeDesktopChatError.threadNotOwned(threadId: input.threadId)
+        }
+    }
+
     private func runTurnPipeline(
         input originalInput: TurnInput,
         fallbackChain: [any EngineDriver],
         transcriptOwner: NativeTranscriptOwner,
         generation: UUID,
         continuation: AsyncStream<TurnEvent>.Continuation,
-        userMessageId: String?,
+        origin: NativeTurnOrigin,
         pendingAdmission: (CheckedContinuation<AsyncStream<TurnEvent>, Error>, AsyncStream<TurnEvent>)?,
         turnTools: NativeTurnToolsActor?
     ) async {
@@ -838,36 +970,25 @@ public actor TurnDispatcherActor {
             continuation.finish()
         }
 
-        if let userMessageId, let (admission, stream) = pendingAdmission {
+        let input: TurnInput
+        if case .companion(let userMessageId, let roomId) = origin, let (admission, stream) = pendingAdmission {
             do {
-                try Task.checkCancellation()
-                guard let database else {
-                    throw EngineDriverError.protocolError(
-                        code: "persistence_failed", message: "Native turn input could not be persisted"
-                    )
-                }
-                let inserted = try await database.insertMessageIfAbsent(
-                    MessageRecord(
-                        id: userMessageId,
-                        threadId: originalInput.threadId,
-                        role: "user",
-                        kind: "text",
-                        content: originalInput.prompt,
-                        createdAt: Date().timeIntervalSince1970,
-                        model: originalInput.modelId
-                    )
+                input = try await prepareCompanionTurn(
+                    input: originalInput, userMessageId: userMessageId, roomId: roomId, turnTools: turnTools
                 )
-                guard inserted else {
-                    throw EngineDriverError.protocolError(
-                        code: "duplicate_user_message_id", message: "The message ID is already in use"
-                    )
-                }
                 admission.resume(returning: stream)
+            } catch is CancellationError {
+                admission.resume(throwing: EngineDriverError.cancelled(threadId: originalInput.threadId))
+                return
             } catch {
                 admission.resume(throwing: error)
                 return
             }
-        } else if transcriptOwner == .dispatcher, let database {
+        } else {
+            input = originalInput
+        }
+
+        if pendingAdmission == nil, transcriptOwner == .dispatcher, let database {
             do {
                 let now = Date().timeIntervalSince1970
                 // Preserve the existing title and bot ownership when persisting a
@@ -909,22 +1030,6 @@ public actor TurnDispatcherActor {
             }
         }
 
-        let input: TurnInput
-        if let turnTools {
-            guard !Task.isCancelled, dispatchIsCurrent(threadId: originalInput.threadId, generation: generation) else { return }
-            do {
-                input = try originalInput.withToolPreparation(await turnTools.prepare(botId: originalInput.botId))
-            } catch {
-                await endUnanswered(
-                    threadId: originalInput.threadId, code: "tool_preparation_failed",
-                    message: "Native turn tools could not be prepared", continuation: continuation
-                )
-                return
-            }
-        } else {
-            input = originalInput
-        }
-
         var accumulatedText = ""
         var buffer = BoundedTurnEventBuffer(capacity: bufferCapacity)
         var lastErrorEvent: TurnEvent?
@@ -944,9 +1049,13 @@ public actor TurnDispatcherActor {
                 var didComplete = false
                 var activityPrefix = ""
                 var pendingWorkTools: Set<String> = []
+                var presetScope = NativeCodexPresetScope.current
+                presetScope?.attempt = UUID()
 
                 do {
-                    let driverStream = try await driver.sendTurn(input: engineInput)
+                    let driverStream = try await NativeCodexPresetScope.$current.withValue(presetScope) {
+                        try await driver.sendTurn(input: engineInput)
+                    }
                     let outcome = await consumeWithStallWatchdog(
                         driverStream: driverStream,
                         driver: driver,
@@ -1005,6 +1114,13 @@ public actor TurnDispatcherActor {
                 if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return }
 
                 if let err = terminalError, !didComplete {
+                    // The watchdog can stop the event stream just before the
+                    // mailbox presents a question. The original attempt still
+                    // owns that visible work even if its marker was dropped.
+                    if !sawVisibleOutput, let presetScope, let attempt = presetScope.attempt {
+                        sawVisibleOutput = await presetScope.questions.didPresent(generation: generation, attempt: attempt)
+                        guard !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation) else { return }
+                    }
                     await recovery.markUnhealthy(route: route)
                     let limit = NativeEngineLimitClassifier.classify(code: err.code, message: err.message)
                     if let limit {
@@ -1060,7 +1176,7 @@ public actor TurnDispatcherActor {
                                     threadId: input.threadId,
                                     role: "assistant",
                                     kind: "text",
-                                    content: userMessageId == nil ? accumulatedText : Redact.redactSecretsInText(accumulatedText),
+                                    content: origin.userMessageId == nil ? accumulatedText : Redact.redactSecretsInText(accumulatedText),
                                     createdAt: Date().timeIntervalSince1970,
                                     model: input.modelId
                                 )
@@ -1202,7 +1318,7 @@ public actor EngineCoordinatorActor {
     ) async throws -> AsyncStream<TurnEvent> {
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
         let preparedInput: TurnInput
-        if case .companion = origin, turnTools != nil {
+        if case .companion = origin, transcriptOwner == .dispatcher {
             preparedInput = input
         } else if let turnTools {
             preparedInput = try input.withToolPreparation(await turnTools.prepare(botId: input.botId))

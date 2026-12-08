@@ -20,10 +20,14 @@ public enum ConversationSendRoute: Equatable, Sendable {
 
     /// The route for a message typed into another conversation of a bot.
     ///
+    /// When the send needs the active endpoint, it can switch only if the
+    /// bot is idle. The detached endpoint already queues when the bot is busy.
     public static func route(
-        hasHarness: Bool, busy: Bool, supportsDirectConversationSend: Bool = false
+        hasHarness: Bool, busy: Bool, supportsDirectConversationSend: Bool = false,
+        requiresActiveConversation: Bool = false
     ) -> ConversationSendRoute {
         guard hasHarness else { return .readOnly }
+        if requiresActiveConversation { return busy ? .readOnly : .switchThenSend }
         return busy || supportsDirectConversationSend ? .perContext : .switchThenSend
     }
 }

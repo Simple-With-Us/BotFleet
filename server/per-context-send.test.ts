@@ -11,12 +11,18 @@
 // Harness: a spawned child plus server/testing/fake-openai-server.ts, the
 // same shape as server/task-app-context-api.test.ts and server/bot-off.test.ts.
 import type { ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { z } from "zod";
 
+import { createProxyHandler } from "../companion/src/proxy.ts";
 import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts";
 import {
   startFakeOpenAiServer,
@@ -26,6 +32,7 @@ import {
 } from "./testing/fake-openai-server.ts";
 import { freePortBlock } from "./testing/ports.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { openSse, type SseRecorder } from "./testing/sse.ts";
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
@@ -51,6 +58,7 @@ interface WireMessage {
   kind?: string;
   text?: string;
   queueId?: string;
+  clientNonce?: string;
 }
 
 posixOnly("explicit per-context send", () => {
@@ -202,6 +210,179 @@ posixOnly("explicit per-context send", () => {
     // The parent's targeting never moved and its transcript is untouched.
     expect((await rosterBot(botId))?.threadId).toBe(active);
     expect(await texts(active!)).not.toContain("hello side");
+  });
+
+  it("confirms authenticated sends through events even when their HTTP responses are lost", async () => {
+    const botId = await makeBot();
+    const active = (await rosterBot(botId))!.threadId!;
+    const other = await makeTask(botId, "retained receipt thread");
+    await activateTask(botId, active);
+    const roomResult = await api("POST", "/api/groups", { name: "Receipt room", memberIds: [botId] });
+    expect(roomResult.status).toBe(201);
+    const room = roomResult.body.group;
+    expect((await api("PATCH", `/api/groups/${room.id}/setup`, { action: "skip" })).status).toBe(200);
+    expect((await api("PATCH", `/api/groups/${room.id}`, { defaultResponder: { kind: "member", botId } })).status).toBe(200);
+
+    const token = "fixture-paired-device";
+    const proxy = createProxyHandler({
+      harnessPort: Number(new URL(base).port),
+      authenticate: (candidate) => candidate === token ? { id: "fixture-phone", cloudDesktopAccess: false } : null,
+      redeem: () => ({ error: "fixture is already paired" }),
+      serverName: () => "Fixture",
+    });
+    const droppedStatuses: number[] = [];
+    const sidecar = createServer((req, res) => {
+      if (req.headers["x-fixture-drop-response"] === "1") {
+        // The real proxy reaches end only after receiving the harness response.
+        res.end = () => {
+          droppedStatuses.push(res.statusCode);
+          return res.destroy();
+        };
+      }
+      void proxy(req, res).catch((error: Error) => res.destroy(error));
+    });
+    sidecar.listen(0, "127.0.0.1");
+    await once(sidecar, "listening");
+    const address = z.object({ port: z.number().int().positive() }).parse(sidecar.address());
+    const phone = `http://127.0.0.1:${address.port}`;
+    const authorization = { authorization: `Bearer ${token}` };
+    const post = (path: string, body: Record<string, JsonValue>, headers: Record<string, string> = authorization) =>
+      fetch(`${phone}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+    const loseReply = async (path: string, body: Record<string, JsonValue>) => {
+      const before = droppedStatuses.length;
+      await expect(post(path, body, { ...authorization, "x-fixture-drop-response": "1" })).rejects.toThrow();
+      expect(droppedStatuses.slice(before)).toEqual([202]);
+    };
+    const directPath = `/api/bots/${botId}/messages`;
+    const retainedPath = `/api/bots/${botId}/threads/${other}/messages`;
+    const roomPath = `/api/groups/${room.id}/messages`;
+    let stream: SseRecorder | undefined;
+    try {
+      const recording = await openSse(`${phone}/api/events`, authorization);
+      stream = recording;
+      const observed = async (threadId: string, clientNonce: string): Promise<WireMessage> => {
+        const frame = await recording.until((candidate) => candidate.kind === "message" && candidate.threadId === threadId
+          && candidate.message?.role === "user" && candidate.message.clientNonce === clientNonce);
+        return frame.message;
+      };
+
+      const refused = { text: "should never enter a transcript", clientNonce: randomUUID() };
+      expect((await post(directPath, refused, {})).status).toBe(401);
+      for (const path of [directPath, retainedPath, roomPath]) {
+        const invalid = await post(path, { ...refused, clientNonce: `${refused.clientNonce}\n` });
+        expect(invalid.status).toBe(400);
+        expect(await invalid.json()).toEqual({ error: "clientNonce must be a UUID" });
+      }
+
+      engine.queueCompletion(heldUntilReleased("receipt-active", says("direct fixture answer")));
+      const first = { text: "direct fixture answer", clientNonce: randomUUID().toUpperCase(), idempotencyKey: "receipt-active", threadId: active };
+      await loseReply(directPath, first);
+      const activeRow = await observed(active, first.clientNonce);
+      expect(activeRow.id).toBeTruthy();
+      expect(activeRow.id).not.toBe(first.clientNonce);
+      expect(await waitForBotBusy(botId)).not.toBeNull();
+      const retried = await post(directPath, { ...first, clientNonce: randomUUID() });
+      expect(retried.status).toBe(202);
+      expect(await retried.json()).toEqual({ ok: true, replayed: true });
+
+      const queued = [0, 1].map((i) => ({ text: "two identical sends", clientNonce: randomUUID(), idempotencyKey: `receipt-queued-${i}` }));
+      for (const send of queued) await loseReply(retainedPath, send);
+      expect(await texts(other)).not.toContain(queued[0]!.text);
+      engine.queueCompletion(says("queued fixture answer"));
+      engine.releaseGate("receipt-active");
+      const drained = await Promise.all(queued.map((send) => observed(other, send.clientNonce)));
+      expect(new Set(drained.map((row) => row.id)).size).toBe(2);
+      expect(new Set(drained.map((row) => row.queueId)).size).toBe(2);
+      for (const [i, row] of drained.entries()) {
+        expect(row.queueId).toBeTruthy();
+        expect(row.queueId).not.toBe(queued[i]!.clientNonce);
+        expect(row.id).not.toBe(row.queueId);
+        const retry = await post(retainedPath, queued[i]!);
+        expect(retry.status).toBe(202);
+        expect(await retry.json()).toEqual({ ok: true, queued: true, queueId: row.queueId, threadId: other, replayed: true });
+      }
+      expect(await waitForBotIdle(botId)).not.toBeNull();
+
+      engine.queueCompletion(says("retained fixture answer"));
+      const retained = { text: "retained fixture answer", clientNonce: randomUUID(), idempotencyKey: "receipt-retained" };
+      await loseReply(retainedPath, retained);
+      expect((await observed(other, retained.clientNonce)).queueId).toBeUndefined();
+      expect((await rosterBot(botId))?.threadId).toBe(active);
+
+      engine.queueCompletion(says("room fixture answer"));
+      const roomSend = { text: "room fixture answer", clientNonce: randomUUID(), idempotencyKey: "receipt-room", threadId: room.threadId };
+      await loseReply(roomPath, roomSend);
+      const roomRow = await observed(room.threadId, roomSend.clientNonce);
+      expect(roomRow.id).not.toBe(roomSend.clientNonce);
+
+      for (const [path, threadId, send] of [
+        [directPath, active, first], [retainedPath, other, retained], [roomPath, room.threadId, roomSend],
+      ] as const) {
+        expect(await waitFor(async () => (await messages(threadId)).find((row) => row.role === "bot" && row.text === send.text), 30_000)).toBeTruthy();
+        const replay = await post(path, send);
+        expect(replay.status).toBe(202);
+        expect(await replay.json()).toEqual({ ok: true, replayed: true });
+        for (const idempotencyKey of [undefined, "unused-echo-key"]) {
+          const echo = { text: send.text, clientNonce: randomUUID() };
+          const ignored = await post(path, idempotencyKey ? { ...echo, idempotencyKey } : echo);
+          expect(ignored.status).toBe(200);
+          expect(await ignored.json()).toEqual({ ok: true, ignored: "self_echo" });
+        }
+      }
+      for (const [threadId, nonces] of [
+        [active, [first.clientNonce]], [other, [...queued.map((send) => send.clientNonce), retained.clientNonce]], [room.threadId, [roomSend.clientNonce]],
+      ] as const) {
+        const history = await fetch(`${phone}/api/threads/${threadId}/messages?limit=100`, { headers: authorization });
+        expect(history.status).toBe(200);
+        // SAFETY: the thread history response contains the existing messages array.
+        const { messages: rows } = await history.json() as { messages: WireMessage[] };
+        expect(rows.filter((row) => row.role === "user").map((row) => row.clientNonce)).toEqual(nonces);
+      }
+    } finally {
+      engine.releaseGate("receipt-active");
+      stream?.close();
+      sidecar.closeAllConnections();
+      await new Promise<void>((resolve) => sidecar.close(() => resolve()));
+    }
+  }, 60_000);
+
+  it("discards a deleted retained thread's queue while its bot is busy", async () => {
+    const botId = await makeBot();
+    const active = (await rosterBot(botId))!.threadId!;
+    const removed = await makeTask(botId, "deleted retained thread");
+    const retained = await makeTask(botId, "retained healthy thread");
+    await activateTask(botId, active);
+    const precedingRequests = engine.requests.length;
+    engine.queueCompletion(heldUntilReleased("delete-retained-parent", says("parent finished normally")));
+    try {
+      expect((await api("POST", `/api/bots/${botId}/messages`, { text: "parent turn stays busy" })).status).toBe(202);
+      expect(await waitForBotBusy(botId)).not.toBeNull();
+      for (const threadId of [removed, retained]) {
+        const queued = await api("POST", `/api/bots/${botId}/threads/${threadId}/messages`, {
+          text: `queued in ${threadId}`, clientNonce: randomUUID(),
+        });
+        expect(queued).toMatchObject({ status: 202, body: { queued: true, threadId } });
+      }
+      expect((await api("DELETE", `/api/bots/${botId}/tasks/${removed}`)).status).toBe(200);
+      expect(await waitForBotBusy(botId)).not.toBeNull();
+
+      engine.queueCompletion(says("healthy retained reply"));
+      engine.releaseGate("delete-retained-parent");
+      expect(await waitForText(retained, "healthy retained reply")).not.toBeNull();
+      expect(await waitForBotIdle(botId)).not.toBeNull();
+      const dispatched = engine.requests.slice(precedingRequests).filter((request) => request.method === "POST");
+      expect(dispatched).toHaveLength(2);
+      expect((await api("GET", `/api/threads/${removed}/messages`)).status).toBe(404);
+      const db = new DatabaseSync(join(home, ".botfleet", "messages.db"), { readOnly: true });
+      try {
+        expect(db.prepare("SELECT id FROM messages WHERE thread_id = ?").all(removed)).toEqual([]);
+        expect(db.prepare("SELECT active_leaf_id FROM thread_state WHERE thread_id = ?").all(removed)).toEqual([]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      engine.releaseGate("delete-retained-parent");
+    }
   });
 
   it("queues for a viewed thread while the parent works, then runs it", async () => {

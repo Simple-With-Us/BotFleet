@@ -21,6 +21,7 @@
 const WINDOWS: ReadonlyMap<string, number> = new Map([
   ["minimax-m3.1-flash", 1_000_000],
   ["minimax-m3.1-flash-1m", 1_000_000],
+  ["minimax-m4", 1_000_000],
   ["minimax-m3", 1_000_000],
   ["minimax-m2.7", 204_800],
   ["minimax-m2.7-highspeed", 204_800],
