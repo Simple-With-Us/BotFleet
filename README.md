@@ -19,6 +19,12 @@
 
 See the [BotFleet product page](https://simplewithus.com/botfleet/) for availability and earlier interface captures.
 
+## Screenshots
+
+<img src="docs/screenshots/botfleet-task-workspace.webp" width="760" alt="BotFleet workspace with a sample bot, app filters, and task threads">
+
+BotFleet’s web workspace, pictured with sample data.  [Capture source](https://github.com/Simple-With-Us/BotFleet/actions/runs/48183683836/artifacts/16227807444).
+
 ## What BotFleet Adds
 
 These are features this fork layered on after OpenMausBot.  **All of them are in testing** — some are used regularly on this fleet, and their behavior and setup may change.  Card-by-card provenance lives at **[botfleet.app](https://botfleet.app)**.
