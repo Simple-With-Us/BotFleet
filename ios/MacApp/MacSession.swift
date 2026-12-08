@@ -2383,6 +2383,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     attachmentErrorMessage = "\(name) is a folder, and a folder cannot be sent."
                     continue
                 }
+                // The size is judged before the bytes are read, so a file
+                // that is too large for the chat is refused without ever
+                // being loaded.
+                let byteCount = values.fileSize ?? 0
+                let ceiling = MacAttachmentRules.ceiling(forName: name)
+                if byteCount > ceiling {
+                    let megabytes = ceiling / (1_024 * 1_024)
+                    attachmentErrorMessage = "\(name) is larger than \(megabytes) MB."
+                    continue
+                }
                 let data = try Data(contentsOf: url, options: [.mappedIfSafe])
                 let mime = MacAttachmentRules.mime(forName: name, bytes: data)
                 let assessment = MacAttachmentRules.assess(
