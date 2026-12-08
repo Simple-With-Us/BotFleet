@@ -143,6 +143,18 @@ final class MacConversationActionsTests: XCTestCase {
         XCTAssertEqual(groups.versions(of: reply).map(\.id), [])
     }
 
+    func testTheVersionIndexKeepsTheRolesApart() {
+        let asked = message(id: "u1", role: .user, at: 1, text: "one")
+        let delegated = message(id: "s1", role: .system, at: 2, text: "delegated")
+        let transcript = [asked, delegated]
+
+        let groups = MacVersionGroups(transcript: transcript)
+        // A person and an auto-delivered instruction under one parent are
+        // two different things, not two versions of the same turn.
+        XCTAssertEqual(groups.versions(of: asked).map(\.id), ["u1"])
+        XCTAssertEqual(groups.versions(of: delegated).map(\.id), ["s1"])
+    }
+
     func testAContextReadsItsVersionsFromTheIndex() {
         let first = message(id: "u1", at: 1, text: "one")
         let second = message(id: "u2", at: 2, text: "two")

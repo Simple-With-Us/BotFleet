@@ -143,9 +143,13 @@ public struct MacVersionGroups: Equatable, Sendable {
     }
 
     /// The sibling versions of one message, oldest first.
+    ///
+    /// The siblings of a turn share its parent and its role:{NB} a person's
+    /// message and an auto-delivered instruction under one parent are two
+    /// different things, not two versions of the same turn.
     public func versions(of message: Message) -> [Message] {
         guard message.role == .user || message.role == .system, message.kind == .text else { return [] }
-        return groups[message.parentId] ?? []
+        return (groups[message.parentId] ?? []).filter { $0.role == message.role }
     }
 }
 
