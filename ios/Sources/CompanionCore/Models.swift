@@ -249,6 +249,11 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
 /// Ordinary sends use `queued == false` so the user's own bubble is on
 /// screen the moment they tap send, without claiming the steer-queue.
 public struct QueuedSend: Hashable, Sendable {
+    public enum Delivery: Hashable, Sendable {
+        case awaitingReceipt
+        case unconfirmed
+    }
+
     public var queueId: String
     /// Wire prompt (`composeMessage`), shown on the pill and sent to the harness.
     public var text: String
@@ -258,6 +263,8 @@ public struct QueuedSend: Hashable, Sendable {
     /// Attachment chips the composer held at send time, restored on edit.
     public var attachments: [PendingChatAttachment]
     public var queued: Bool
+    /// A submitted send whose receipt is still pending or could not be confirmed.
+    public var delivery: Delivery?
     /// Epoch milliseconds when the phone first showed this line.  Stamped
     /// once at remember-time so `visibleTranscript` never remints "now" on
     /// every re-render (which made stuck or slow-drain chips look newly sent).
@@ -269,7 +276,8 @@ public struct QueuedSend: Hashable, Sendable {
         rawText: String? = nil,
         attachments: [PendingChatAttachment] = [],
         queued: Bool = true,
-        at: Double = Date().timeIntervalSince1970 * 1000
+        at: Double = Date().timeIntervalSince1970 * 1000,
+        delivery: Delivery? = nil
     ) {
         self.queueId = queueId
         self.text = text
@@ -277,17 +285,18 @@ public struct QueuedSend: Hashable, Sendable {
         self.attachments = attachments
         self.queued = queued
         self.at = at
+        self.delivery = delivery
     }
 }
 
-/// Body of `POST /api/bots/:id/messages`. A live send is `{ok:true}`; a
-/// busy bot is `{ok:true, queued:true, queueId, threadId}`.
+/// Message send receipt for bot and room routes.
 public struct SendMessageResult: Codable, Hashable, Sendable {
     public var ok: Bool?
     public var queued: Bool?
     public var steered: Bool?
     public var queueId: String?
     public var threadId: String?
+    public var ignored: String?
     /// The durable ID the prompt was stored under, when the host reports it.
     /// The phone keys its pending row on its idempotency key; when the host
     /// stored the prompt under a different ID, the row is rekeyed to this one

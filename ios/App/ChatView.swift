@@ -27,6 +27,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var draft = ""
+    @State private var isChatVisible = false
     @State private var pendingAttachments: [PendingChatAttachment] = []
     @State private var showingTasks = false
     @State private var showingRoutines = false
@@ -295,6 +296,7 @@ struct ChatView: View {
     }
 
     var body: some View {
+        let initialTranscript = session.transcriptTarget(for: current, threadID: threadId)
         VStack(spacing: 0) {
             transcriptColumn
             ThreadFactsStrip(facts: threadFacts)
@@ -313,6 +315,12 @@ struct ChatView: View {
                 if current.isOff, case let .bot(bot) = current {
                     offComposer(for: bot)
                 } else {
+                    if let unsent = session.rejectedSendDraft(for: current, threadID: displayedThreadId) {
+                        Button("Restore Unsent Draft") { restoreRejectedDraft(unsent.id) }
+                            .buttonStyle(.bordered)
+                            .font(.footnote)
+                            .disabled(!canRestoreRejectedDraft)
+                    }
                     composer
                 }
             }
@@ -355,13 +363,15 @@ struct ChatView: View {
         .navigationDestination(isPresented: $showingVoiceCall) {
             VoiceCallView(call: VoiceCall(chat: current, botName: current.name, session: session))
         }
-        .task(id: threadId) {
-            if current.unread { await session.markRead(current) }
+        .task(id: initialTranscript) {
             // Hydration now carries only one message per thread to avoid
             // blocking the main thread with bulk text layout at launch.
             // Load the full initial page here, the first time this chat is
             // opened, so the transcript is complete before the user scrolls.
-            await session.loadInitialMessages(threadId: threadId)
+            if let initialTranscript {
+                if current.unread { await session.markRead(in: initialTranscript) }
+                await session.loadInitialMessages(in: initialTranscript)
+            }
 #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-open-plus") { showingPlus = true }
             if ProcessInfo.processInfo.arguments.contains("-open-profile") { showingProfile = true }
@@ -376,9 +386,12 @@ struct ChatView: View {
 #endif
         }
         .onChange(of: current.unread) { _, unread in
-            if unread { Task { await session.markRead(current) } }
+            if unread, let initialTranscript { Task { await session.markRead(in: initialTranscript) } }
         }
-        .onAppear { NotificationCoordinator.shared.viewingThreadId = displayedThreadId }
+        .onAppear {
+            isChatVisible = true
+            NotificationCoordinator.shared.viewingThreadId = displayedThreadId
+        }
         .onChange(of: threadId) { _, newId in
             recordingCapabilityTask?.cancel()
             dictation.stop()
@@ -406,6 +419,7 @@ struct ChatView: View {
         .onDisappear {
             recordingCapabilityTask?.cancel()
             transcriptShareTask?.cancel()
+            isChatVisible = false
             dictation.stop()
             if NotificationCoordinator.shared.viewingThreadId == displayedThreadId {
                 NotificationCoordinator.shared.viewingThreadId = nil
@@ -528,6 +542,7 @@ struct ChatView: View {
     /// chrome and the transcript independently.  The combined expression
     /// exceeded the type-check budget on CI.
     private var transcriptColumn: some View {
+        let target = session.transcriptTarget(for: current, threadID: displayedThreadId)
         let transcript = messages
         let items = groupMessageRuns(transcript)
         let live = liveRow
@@ -553,7 +568,7 @@ struct ChatView: View {
                     // before swapping, because the anchor cost above is a
                     // correctness loss, not a performance trade.
                     VStack(alignment: .leading, spacing: 6) {
-                        if session.state.hasMore[displayedThreadId] == true {
+                        if let target, session.state.hasMore[target.threadID] == true {
                             Button("Load earlier messages") {
                                 // keep the reader where they were: after older
                                 // messages are prepended, sit back on the row
@@ -562,7 +577,10 @@ struct ChatView: View {
                                 follow.leaveBottom(newestSettledId: newestSettled)
                                 prepending = true
                                 Task {
-                                    await session.loadOlder(threadId: displayedThreadId)
+                                    defer { prepending = false }
+                                    guard await session.loadOlder(in: target),
+                                          session.isCurrentTranscript(target),
+                                          displayedThreadId == target.threadID else { return }
                                     // Found again in the new rows: the old top
                                     // row may have joined a longer tool run
                                     // from the loaded page, under a new id.
@@ -573,9 +591,9 @@ struct ChatView: View {
                                     // Let the prepended rows lay out under the
                                     // bottom anchor before handing it back.
                                     try? await Task.sleep(for: .milliseconds(250))
-                                    prepending = false
                                 }
                             }
+                            .disabled(prepending)
                             .font(.footnote)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
@@ -724,8 +742,10 @@ struct ChatView: View {
                 // A viewed thread's first page may not be held yet; the
                 // store answers whether a fetch is still needed, so a frame
                 // that landed first is never refetched.
+                .task(id: target) {
+                    if viewingOther, let target { await session.ensureViewedThreadLoaded(in: target) }
+                }
                 .task(id: displayedThreadId) {
-                    if viewingOther { await session.ensureViewedThreadLoaded() }
                     if let messageId = session.focusedMessageId,
                        let row = transcriptRowId(containing: messageId, in: items) {
                         follow.leaveBottom(newestSettledId: newestSettled)
@@ -1447,6 +1467,22 @@ struct ChatView: View {
         return task
     }
 
+    private var canRestoreRejectedDraft: Bool {
+        isChatVisible && !viewingOther && !current.isOff && !sending && draft.isEmpty && pendingAttachments.isEmpty
+            && !dictation.isListening && !dictation.isStarting && dictation.recordedWAV == nil
+    }
+
+    private func restoreRejectedDraft(_ id: String, focus: Bool = false) {
+        guard canRestoreRejectedDraft,
+              let unsent = session.takeRejectedSendDraft(id, for: current, threadID: displayedThreadId) else { return }
+        draft = unsent.text
+        replacePendingAttachments(unsent.attachments)
+        if let recording = unsent.recording {
+            dictation.restoreRecording(recording.data, transcript: recording.transcript)
+        }
+        if focus { composerFocused = true }
+    }
+
     private func steerSend() {
         // A message sent into a viewed conversation queues there and
         // steers nothing:  the interrupt would land on the bot's active
@@ -1480,46 +1516,15 @@ struct ChatView: View {
         }
     }
 
-    private func cancelQueuedMessage(_ queueId: String) {
-        switch current {
-        case let .bot(bot):
-            // A bot's queued send lives on the harness, so the chip comes down
-            // only once the server has taken it: Session.cancelQueued drops it
-            // on success and leaves it up, with the reason, when the call
-            // fails.  Dropping here first would strand a message that still
-            // sends behind a row the person already believes is gone.
-            Task { await session.cancelQueued(botId: bot.id, queueId: queueId) }
-        case let .room(room):
-            // A room's queued send is held client-side only, so there is no
-            // server call to wait for and the chip is ours to remove.
-            session.dropPendingQueued(threadId: room.threadId, queueId: queueId)
-        }
-    }
-
-    private func editQueuedMessage(_ item: QueuedSend) {
-        switch current {
-        case let .bot(bot):
-            Task {
-                guard await session.cancelQueued(botId: bot.id, queueId: item.queueId) else { return }
-                restoreQueuedDraft(from: item)
+    private func cancelQueuedMessage(_ item: QueuedSend, restoringDraft: Bool = false) {
+        guard let target = session.transcriptTarget(for: current, threadID: displayedThreadId) else { return }
+        Task {
+            let cancelled = await session.cancelQueued(item, in: target, restoringDraft: restoringDraft)
+            if cancelled, restoringDraft,
+               session.isCurrentSendDestination(target, for: current, threadID: displayedThreadId) {
+                restoreRejectedDraft(item.queueId, focus: true)
             }
-        case let .room(room):
-            session.dropPendingQueued(threadId: room.threadId, queueId: item.queueId)
-            restoreQueuedDraft(from: item)
         }
-    }
-
-    private func restoreQueuedDraft(from item: QueuedSend) {
-        if let rawText = item.rawText {
-            draft = rawText
-            replacePendingAttachments(item.attachments)
-        } else {
-            // Legacy rows only stored composed wire text; re-applying chips would
-            // duplicate markers already embedded in `text`.
-            draft = item.text
-            clearPendingAttachments()
-        }
-        composerFocused = true
     }
 
     // MARK: - Composer
@@ -1641,7 +1646,7 @@ struct ChatView: View {
                 .transition(.opacity)
             }
 
-            let queuedSends = session.state.pendingQueued[current.threadId] ?? []
+            let queuedSends = session.state.pendingQueued[current.threadId]?.filter(\.queued) ?? []
             if !queuedSends.isEmpty {
                 VStack(spacing: 6) {
                     ForEach(queuedSends, id: \.queueId) { item in
@@ -1679,7 +1684,7 @@ struct ChatView: View {
                             .accessibilityLabel("Steer Now")
 
                             Button {
-                                editQueuedMessage(item)
+                                cancelQueuedMessage(item, restoringDraft: true)
                             } label: {
                                 Text("Edit")
                                     .font(.scaled(12, weight: .semibold, relativeTo: .caption))
@@ -1694,7 +1699,7 @@ struct ChatView: View {
                             .accessibilityLabel("Edit Queued Message")
 
                             Button {
-                                cancelQueuedMessage(item.queueId)
+                                cancelQueuedMessage(item)
                             } label: {
                                 Text("Cancel")
                                     .font(.scaled(12, weight: .semibold, relativeTo: .caption))
@@ -2300,6 +2305,11 @@ struct MessageRow: View {
 
     private static let reactionChoices = ["👍", "❤️", "😂", "🎉", "👀"]
 
+    private var pendingDelivery: QueuedSend.Delivery? {
+        guard message.role == .user, message.queueId == message.id else { return nil }
+        return session.state.pendingQueued[tid]?.first(where: { $0.queueId == message.id })?.delivery
+    }
+
     private var versions: [Message] {
         session.state.versions(of: message, inThread: tid)
     }
@@ -2453,7 +2463,11 @@ struct MessageRow: View {
             // Stay up while `message.queued` is true, even after `bot.busy`
             // flips false.  Gating on busy made the chip vanish in the gap
             // between turn-end and the drain frame (Sentry on #224).
-            if message.queued == true {
+            if pendingDelivery == .unconfirmed {
+                Text("Delivery Unconfirmed")
+                    .font(.caption2)
+                    .foregroundStyle(Color.secondary)
+            } else if message.queued == true {
                 HStack(spacing: 4) {
                     Image(systemName: "clock")
                     Text("Queued — sends when this turn finishes")
@@ -2591,7 +2605,7 @@ struct MessageRow: View {
             // Pins, reactions and retries all write against the thread on
             // screen, which a viewed thread is not allowed to be. Copying
             // and the timestamp stay, because they write nothing.
-            if !readOnly {
+            if !readOnly && pendingDelivery == nil {
                 // One pin per chat, shown above the transcript.  Pinning another
                 // message replaces it, as on the desktop.
                 if BotOrganize.canPin(message) {
