@@ -52,7 +52,8 @@ final class MacSidebarOrganizationTests: XCTestCase {
             rooms: [try makeRoom(id: "r", section: "Work")],
             order: []
         )
-        XCTAssertEqual(groups.map(\.title), ["Work", "Bots", "Rooms"])
+        // The room is in the section, so there is no loose Rooms group.
+        XCTAssertEqual(groups.map(\.title), ["Work", "Bots"])
         XCTAssertEqual(groups.first?.bots.map(\.id), ["a"])
         XCTAssertEqual(groups.first?.rooms.map(\.id), ["r"])
     }
