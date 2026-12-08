@@ -21,10 +21,14 @@ public actor CodexAppServerRunner: EngineDriver {
     private let launcher: any EngineProcessLauncher
     private let approvalHandler: ApprovalHandler?
     private let ownFileReadPolicy: NativeOwnFileReadPolicy?
-    private var activeSessions: [String: EngineProcessSession] = [:]
-    /// Identifies the turn that owns each registered session, so a turn that is winding down cannot
-    /// clear a newer turn's session for the same thread.
-    private var activeSessionTokens: [String: UUID] = [:]
+    private struct ActiveSession {
+        let token: UUID
+        let session: EngineProcessSession
+        let questionCoordinator: CodexRpcCoordinator?
+        var cancellation: Task<Void, Never>?
+    }
+
+    private var activeSessions: [String: ActiveSession] = [:]
 
     /// Outcome fields excluded when serializing a Codex tool item's input arguments,
     /// matching `CODEX_ITEM_OUTCOME_FIELDS` in `server/drivers/codex.ts`.
@@ -106,27 +110,27 @@ public actor CodexAppServerRunner: EngineDriver {
             throw CancellationError()
         }
         let sessionToken = UUID()
-        activeSessions[input.threadId] = session
-        activeSessionTokens[input.threadId] = sessionToken
-
         let (stream, continuation) = AsyncStream<TurnEvent>.makeStream()
         let threadId = input.threadId
-        let handler = approvalHandler
-        let ownFilePolicy = ownFileReadPolicy
-        let turnBotId = input.botId
-        let turnCwd = input.workingDirectory ?? "/"
+        let questionScope = NativeCodexPresetScope.current.flatMap {
+            $0.generation != nil && $0.attempt != nil && $0.matches(input) ? $0 : nil
+        }
         let fullAuto = input.configOptions["fullAuto"] == "true"
+        let coordinator = CodexRpcCoordinator(
+            session: session,
+            continuation: continuation,
+            approvalHandler: approvalHandler,
+            fullAuto: fullAuto,
+            ownFileReadPolicy: ownFileReadPolicy,
+            botId: input.botId,
+            workingDirectory: input.workingDirectory ?? "/",
+            questionScope: questionScope
+        )
+        activeSessions[threadId] = ActiveSession(
+            token: sessionToken, session: session, questionCoordinator: questionScope == nil ? nil : coordinator
+        )
 
         Task { [weak self] in
-            let coordinator = CodexRpcCoordinator(
-                session: session,
-                continuation: continuation,
-                approvalHandler: handler,
-                fullAuto: fullAuto,
-                ownFileReadPolicy: ownFilePolicy,
-                botId: turnBotId,
-                workingDirectory: turnCwd
-            )
 
             let readerTask = Task {
                 for await line in session.stdoutLines {
@@ -137,27 +141,26 @@ public actor CodexAppServerRunner: EngineDriver {
 
             do {
                 // 1. Handshake: initialize + initialized notification.
-                _ = try await coordinator.sendRequest(
-                    method: "initialize",
-                    params: [
-                        "clientInfo": [
-                            "name": "botfleet",
-                            "version": "2"
-                        ]
-                    ]
-                )
+                var initialization: [String: Any] = ["clientInfo": ["name": "botfleet", "version": "2"]]
+                if questionScope != nil {
+                    initialization["capabilities"] = ["experimentalApi": true]
+                }
+                _ = try await coordinator.sendRequest(method: "initialize", params: initialization)
                 try await coordinator.sendNotification(method: "initialized", params: [:])
 
                 // 2. Resume or start thread.
                 let cwd = input.workingDirectory ?? "/tmp"
                 let codexThreadId: String
+                let verifiedProviderThread: Bool
                 if let resumeId = input.resumeSessionId, !resumeId.isEmpty {
                     let resumed = try await coordinator.sendRequest(
                         method: "thread/resume",
                         params: ["threadId": resumeId]
                     )
                     let threadObj = resumed["thread"] as? [String: Any]
-                    codexThreadId = (threadObj?["id"] as? String) ?? resumeId
+                    let returnedThread = threadObj?["id"] as? String
+                    codexThreadId = returnedThread ?? resumeId
+                    verifiedProviderThread = returnedThread?.utf8.elementsEqual(resumeId.utf8) == true
                 } else {
                     var startParams: [String: Any] = [
                         "cwd": cwd,
@@ -177,9 +180,10 @@ public actor CodexAppServerRunner: EngineDriver {
                         throw EngineDriverError.protocolError(code: "missing_thread_id", message: "thread/start returned no thread id")
                     }
                     codexThreadId = id
+                    verifiedProviderThread = true
                 }
 
-                await coordinator.setCodexThreadId(codexThreadId)
+                await coordinator.setCodexThreadId(codexThreadId, verified: verifiedProviderThread)
                 continuation.yield(.sessionStarted(sessionId: codexThreadId))
 
                 // 3. Kick off the turn and await `turn/completed` notification.
@@ -200,6 +204,7 @@ public actor CodexAppServerRunner: EngineDriver {
             } catch let error as EngineDriverError {
                 // The turn is over: release the thread before the terminal event, so a consumer that
                 // retries the moment it sees the failure is not told a turn is still active.
+                await coordinator.invalidateQuestion()
                 await self?.clearSession(threadId: threadId, token: sessionToken)
                 switch error {
                 case .protocolError(let code, let message):
@@ -210,6 +215,7 @@ public actor CodexAppServerRunner: EngineDriver {
                     await coordinator.settleWithError(code: "codex_error", message: error.localizedDescription)
                 }
             } catch {
+                await coordinator.invalidateQuestion()
                 await self?.clearSession(threadId: threadId, token: sessionToken)
                 await coordinator.settleWithError(code: "codex_error", message: error.localizedDescription)
             }
@@ -227,17 +233,34 @@ public actor CodexAppServerRunner: EngineDriver {
     }
 
     public func cancelTurn(threadId: String) async {
-        guard let session = activeSessions.removeValue(forKey: threadId) else { return }
-        activeSessionTokens.removeValue(forKey: threadId)
-        await session.cancel()
+        guard let active = activeSessions[threadId] else { return }
+        guard let coordinator = active.questionCoordinator else {
+            activeSessions.removeValue(forKey: threadId)
+            await active.session.cancel()
+            return
+        }
+
+        let cancellation: Task<Void, Never>
+        if let existing = active.cancellation {
+            cancellation = existing
+        } else {
+            cancellation = Task {
+                await coordinator.cancelQuestionTurn(threadId: threadId)
+                await active.session.cancel()
+                _ = await active.session.waitForExit()
+            }
+            activeSessions[threadId]?.cancellation = cancellation
+        }
+        await cancellation.value
+        if activeSessions[threadId]?.token == active.token {
+            activeSessions.removeValue(forKey: threadId)
+        }
     }
 
     private func clearSession(threadId: String, token: UUID) {
-        // Only the turn that registered the session may clear it: a cancelled turn winds down after the
-        // cancel, and by then a newer turn may already own the thread.
-        guard activeSessionTokens[threadId] == token else { return }
+        // A winding-down attempt cannot clear a replacement or a Stop that is still draining.
+        guard let active = activeSessions[threadId], active.token == token, active.cancellation == nil else { return }
         activeSessions.removeValue(forKey: threadId)
-        activeSessionTokens.removeValue(forKey: threadId)
     }
 }
 
@@ -251,6 +274,21 @@ private actor CodexRpcCoordinator {
     private let ownFileReadPolicy: NativeOwnFileReadPolicy?
     private let botId: String
     private let workingDirectory: String
+    private let questionScope: NativeCodexPresetScope?
+
+    private struct PendingQuestion {
+        let wireId: CodexPresetWireID
+        let valid: NativeCodexQuestionValidity
+        let task: Task<Void, Never>
+        var awaitingChoice = true
+    }
+
+    private var presetIDs: Set<CodexPresetWireID> = []
+    private var pendingQuestion: PendingQuestion?
+    private var offeredPresetDuringTurn = false
+    private var verifiedProviderThread = false
+    private var turnStartRequestId: Int?
+    private var providerTurnId: String?
 
     private var nextId: Int = 1
     private var pendingRequests: [Int: CheckedContinuation<[String: Any], Error>] = [:]
@@ -268,7 +306,8 @@ private actor CodexRpcCoordinator {
         fullAuto: Bool,
         ownFileReadPolicy: NativeOwnFileReadPolicy? = nil,
         botId: String = "",
-        workingDirectory: String = "/"
+        workingDirectory: String = "/",
+        questionScope: NativeCodexPresetScope?
     ) {
         self.session = session
         self.continuation = continuation
@@ -277,15 +316,19 @@ private actor CodexRpcCoordinator {
         self.ownFileReadPolicy = ownFileReadPolicy
         self.botId = botId
         self.workingDirectory = workingDirectory
+        self.questionScope = questionScope
     }
 
-    func setCodexThreadId(_ id: String) {
+    func setCodexThreadId(_ id: String, verified: Bool) {
         codexThreadId = id
+        verifiedProviderThread = verified
     }
 
     func sendRequest(method: String, params: [String: Any]) async throws -> [String: Any] {
+        guard !settled else { throw EngineDriverError.protocolError(code: "turn_ended", message: "Codex turn ended") }
         let requestId = nextId
         nextId += 1
+        if questionScope != nil, method == "turn/start" { turnStartRequestId = requestId }
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": requestId,
@@ -335,22 +378,28 @@ private actor CodexRpcCoordinator {
 
     func settleWithError(code: String, message: String) {
         guard !settled else { return }
+        invalidateQuestion()
         settled = true
         continuation.yield(.error(code: code, message: message))
         resumeCompletionWaiters()
     }
 
     func handleStdoutEOF() {
-        let remaining = pendingRequests
+        settleWithError(code: "eof_before_result", message: "Codex app-server exited before turn/completed")
+        failPendingRequests(EngineDriverError.protocolError(
+            code: "eof_before_result", message: "Codex app-server closed stdout before completing RPC"
+        ))
+    }
+
+    func cancelQuestionTurn(threadId: String) {
+        settleWithError(code: "cancelled", message: "Codex turn was cancelled")
+        failPendingRequests(EngineDriverError.cancelled(threadId: threadId))
+    }
+
+    private func failPendingRequests(_ error: EngineDriverError) {
+        let remaining = pendingRequests.values
         pendingRequests.removeAll()
-        for (_, cont) in remaining {
-            cont.resume(throwing: EngineDriverError.protocolError(code: "eof_before_result", message: "Codex app-server closed stdout before completing RPC"))
-        }
-        if !settled {
-            settled = true
-            continuation.yield(.error(code: "eof_before_result", message: "Codex app-server exited before turn/completed"))
-            resumeCompletionWaiters()
-        }
+        for request in remaining { request.resume(throwing: error) }
     }
 
     private func failPendingRequest(id: Int, error: Error) {
@@ -393,6 +442,11 @@ private actor CodexRpcCoordinator {
                 cont.resume(throwing: EngineDriverError.protocolError(code: codeStr, message: message))
             } else {
                 let resultDict = (msg["result"] as? [String: Any]) ?? [:]
+                if method == nil, id == turnStartRequestId, CodexPresetWireID(msg["id"]) == .integer(id),
+                   let turn = resultDict["turn"] as? [String: Any],
+                   let turnId = turn["id"] as? String, !turnId.isEmpty, turnId.utf8.count <= 512 {
+                    providerTurnId = turnId
+                }
                 cont.resume(returning: resultDict)
             }
         } else if msg["id"] != nil, let method {
@@ -405,6 +459,10 @@ private actor CodexRpcCoordinator {
     private func handleServerRequest(msg: [String: Any], method: String) async {
         let rawId = msg["id"] ?? 0
         let params = (msg["params"] as? [String: Any]) ?? [:]
+        if method == "item/tool/requestUserInput" {
+            await handleUserInput(rawId: rawId, params: params)
+            return
+        }
         let isLegacy = (method == "execCommandApproval" || method == "applyPatchApproval")
         let meta = params["_meta"] as? [String: Any]
         let isMcpElicitation = (method == "mcpServer/elicitation/request") && ((meta?["codex_approval_kind"] as? String) == "mcp_tool_call")
@@ -414,8 +472,6 @@ private actor CodexRpcCoordinator {
             toolName = (params["tool"] as? String) ?? "mcp"
         } else if method == "item/fileChange/requestApproval" || method == "applyPatchApproval" {
             toolName = "edit"
-        } else if method == "item/tool/requestUserInput" {
-            toolName = "ask_user"
         } else {
             toolName = "shell"
         }
@@ -431,7 +487,7 @@ private actor CodexRpcCoordinator {
         continuation.yield(.permissionRequest(id: reqId, tool: toolName, description: description))
 
         // Own-file shell reads never wait for the person when a policy is
-        // injected (upstream #3791); edits, questions and MCP elicitations
+        // injected (upstream #3791); edits and MCP elicitations
         // always keep the handler path.
         let isOwnFileRead: Bool = {
             guard let ownFileReadPolicy, toolName == "shell",
@@ -443,7 +499,7 @@ private actor CodexRpcCoordinator {
         let decision: CodexApprovalDecision
         if isOwnFileRead {
             decision = .accept
-        } else if fullAuto && method != "item/tool/requestUserInput" {
+        } else if fullAuto {
             decision = .accept
         } else if let approvalHandler {
             decision = await approvalHandler(reqId, toolName, description)
@@ -467,20 +523,143 @@ private actor CodexRpcCoordinator {
             resultPayload = ["decision": word]
         }
 
-        let response: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": rawId,
-            "result": resultPayload
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]),
-           let json = String(data: data, encoding: .utf8) {
-            try? await session.writeStdinLine(json)
+        await sendServerReply(id: rawId, key: "result", payload: resultPayload)
+    }
+
+    private func handleUserInput(rawId: Any, params: [String: Any]) async {
+        guard !settled else { return }
+        guard let wireId = CodexPresetWireID(rawId) else {
+            // An unparseable id still gets exactly one reply, like every other
+            // server request in this coordinator; dropping it would leave the
+            // provider waiting on a response that never comes.
+            _ = await sendServerReply(
+                id: rawId, key: "error",
+                payload: ["code": -32602, "message": "Unsupported user input request"])
+            return
+        }
+        guard let scope = questionScope, let generation = scope.generation, let attempt = scope.attempt else {
+            await rejectQuestion(wireId, code: -32601)
+            return
+        }
+        guard !presetIDs.contains(wireId) else { return }
+        guard presetIDs.count < 256 else {
+            await rejectQuestion(wireId)
+            return
+        }
+        presetIDs.insert(wireId)
+        guard pendingQuestion == nil, verifiedProviderThread, matchesProviderThread(params),
+              matchesProviderTurn(params["turnId"]),
+              let request = CodexPresetInput(wireId: wireId, params: params)
+        else {
+            await rejectQuestion(wireId)
+            return
+        }
+
+        offeredPresetDuringTurn = true
+        let valid = NativeCodexQuestionValidity()
+        let task = Task {
+            let outcome = await scope.questions.ask(
+                request.question, generation: generation, attempt: attempt, valid: valid
+            ) { [continuation] in
+                _ = continuation.yield(.questionPresented)
+            }
+            await finishQuestion(request, outcome: outcome)
+        }
+        pendingQuestion = PendingQuestion(wireId: wireId, valid: valid, task: task)
+    }
+
+    private func finishQuestion(_ request: CodexPresetInput, outcome: NativeMacPresetQuestions.Outcome) async {
+        guard let pendingQuestion, pendingQuestion.wireId == request.wireId else { return }
+        self.pendingQuestion?.awaitingChoice = false
+        if pendingQuestion.valid.wasPresented { continuation.yield(.questionResolved) }
+        defer {
+            if self.pendingQuestion?.wireId == request.wireId { self.pendingQuestion = nil }
+        }
+        guard !settled, !Task.isCancelled, pendingQuestion.valid.ifActive({ true }) else { return }
+
+        let answers: [String: [String: [String]]]
+        switch outcome {
+        case .selected(let label): answers = [request.providerQuestionId: ["answers": [label]]]
+        case .timedOut: answers = [:]
+        case .unavailable:
+            await NativeCodexQuestionWrite.$validity.withValue(pendingQuestion.valid) {
+                await rejectQuestion(request.wireId)
+            }
+            return
+        }
+        let sent = await NativeCodexQuestionWrite.$validity.withValue(pendingQuestion.valid) {
+            await sendServerReply(id: request.wireId.jsonValue, key: "result", payload: ["answers": answers])
+        }
+        if !sent, !settled, !Task.isCancelled, self.pendingQuestion?.wireId == request.wireId,
+           pendingQuestion.valid.ifActive({ true }) {
+            settleWithError(code: "codex_error", message: "Codex stopped accepting the question response")
+        }
+    }
+
+    func invalidateQuestion() {
+        guard let pendingQuestion else { return }
+        pendingQuestion.valid.invalidate()
+        self.pendingQuestion = nil
+        pendingQuestion.task.cancel()
+        if pendingQuestion.awaitingChoice, pendingQuestion.valid.wasPresented { continuation.yield(.questionResolved) }
+    }
+
+    private func rejectQuestion(_ id: CodexPresetWireID, code: Int = -32602) async {
+        let message = code == -32601 ? "User input is unavailable" : "Unsupported user input request"
+        await sendServerReply(id: id.jsonValue, key: "error", payload: ["code": code, "message": message])
+    }
+
+    private func matchesProviderThread(_ params: [String: Any]) -> Bool {
+        guard let codexThreadId, let candidate = params["threadId"] as? String else { return false }
+        return candidate.utf8.elementsEqual(codexThreadId.utf8)
+    }
+
+    private func matchesProviderTurn(_ value: Any?) -> Bool {
+        guard let providerTurnId, let candidate = value as? String else { return false }
+        return candidate.utf8.elementsEqual(providerTurnId.utf8)
+    }
+
+    @discardableResult
+    private func sendServerReply(id: Any, key: String, payload: [String: Any]) async -> Bool {
+        let response: [String: Any] = ["jsonrpc": "2.0", "id": id, key: payload]
+        guard let data = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { return false }
+        do {
+            try NativeCodexQuestionWrite.checkIfScoped()
+            try await session.writeStdinLine(json)
+            return true
+        } catch {
+            return false
         }
     }
 
     private func handleNotification(msg: [String: Any], method: String) {
         guard !settled else { return }
         let params = (msg["params"] as? [String: Any]) ?? [:]
+        if method == "serverRequest/resolved" {
+            // A missing threadId is not a mismatch: an older app-server omits
+            // it, and the request id alone identifies the withdrawn question.
+            guard let pendingQuestion, params["threadId"] == nil || matchesProviderThread(params),
+                  CodexPresetWireID(params["requestId"]) == pendingQuestion.wireId,
+                  params["turnId"] == nil || matchesProviderTurn(params["turnId"])
+            else { return }
+            invalidateQuestion()
+            return
+        }
+        if offeredPresetDuringTurn, method == "turn/completed" {
+            // A missing identifier is not a mismatch: an older app-server omits
+            // threadId, and the turn id exists only when turn/start reported
+            // one.  Mirror the error guard below or the completion is dropped
+            // and waitForTurnCompletion() never returns.
+            guard params["threadId"] == nil || matchesProviderThread(params),
+                  let turn = params["turn"] as? [String: Any],
+                  turn["id"] == nil || matchesProviderTurn(turn["id"]) else { return }
+        }
+
+        if offeredPresetDuringTurn, method == "error" {
+            guard params["threadId"] == nil || matchesProviderThread(params),
+                  params["turnId"] == nil || matchesProviderTurn(params["turnId"]) else { return }
+        }
 
         // Filter out helper-thread notifications unless they are tool items, matching `server/drivers/codex.ts`.
         if let notifiedThread = params["threadId"] as? String,
@@ -567,6 +746,7 @@ private actor CodexRpcCoordinator {
                 }
             }
             if status == "completed" {
+                invalidateQuestion()
                 settled = true
                 let stopReason = (turnObj["stopReason"] as? String) ?? "completed"
                 continuation.yield(.completed(
