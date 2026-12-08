@@ -2097,6 +2097,50 @@ export class Store {
     return path.reverse();
   }
 
+  /** The window of the active path a side question reads:  the text rows at
+   *  or before the anchor, and the anchor itself.  Walking back from the
+   *  leaf keeps the work to the window instead of the whole conversation,
+   *  and the rows it returns are the rows the whole path would have given.
+   *  An anchor that is no longer on the path yields nothing, which is how a
+   *  side conversation that lost its anchor ends. */
+  activePathWindow(threadId: string, textRows: number, anchorId?: string): Message[] {
+    const t = this.thread(threadId);
+    const byId = new Map(t.messages.map((m) => [m.id, m]));
+    const window: Message[] = [];
+    let cur = t.activeLeafId ? byId.get(t.activeLeafId) : undefined;
+    let atAnchor = anchorId === undefined;
+    let kept = 0;
+    while (cur) {
+      if (anchorId !== undefined && cur.id === anchorId) {
+        atAnchor = true;
+        window.push(cur);
+        // The anchor counts as one of the rows the window keeps when it is a
+        // row a side question reads, so the window holds the same rows the
+        // whole path would have given.
+        if (this.isSideQuestionRow(cur)) kept += 1;
+      } else if (atAnchor) {
+        // Only the rows a side question reads count against the window:  a
+        // system line and a blank one take no space, so they cannot push
+        // older words out of it.
+        if (this.isSideQuestionRow(cur)) {
+          if (kept >= textRows) break;
+          kept += 1;
+          window.push(cur);
+        }
+      }
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    }
+    window.reverse();
+    return window;
+  }
+
+  /** A row a side question reads:  a person's words or a bot's own.  A
+   *  system line (an auto-delivered instruction) and a blank row are not
+   *  words, and the side question leaves them out. */
+  private isSideQuestionRow(message: Message): boolean {
+    return message.kind === "text" && message.role !== "system" && Boolean(message.text?.trim());
+  }
+
   /** IDs on the active branch without loading uncached threads into `ThreadCache`. */
   activePathIds(threadId: string): Set<string> {
     if (this.threads.has(threadId)) {
