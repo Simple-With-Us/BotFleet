@@ -170,6 +170,18 @@ jobs:
           token: ${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}
         env:
           GH_FALLBACK_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      # Best-effort, like the DSN above:  without the token the release
+      # still succeeds and the debug-files upload after the archive skips
+      # with a note, leaving that build's Mac crashes unsymbolicated
+      # (BF-2767).  Same token route as the Sentry deploy workflow.
+      - name: Load the Sentry auth token (optional)
+        uses: ./.github/actions/infisical-secrets
+        with:
+          names: SENTRY_AUTH_TOKEN
+          project-id: ${{ secrets.INFISICAL_PROJECT_ID }}
+          token: ${{ secrets.INFISICAL_SENTRY_DEPLOY_READ_TOKEN }}
+        env:
+          GH_FALLBACK_SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       - name: Import the Developer ID certificate into a throwaway keychain
         env:
           MAC_CERT_P12_BASE64: ${{ env.MAC_CERT_P12_BASE64 }}
@@ -256,6 +268,13 @@ jobs:
             -archivePath "$RUNNER_TEMP/BotFleetMac.xcarchive" \
             -exportOptionsPlist ios/ExportOptions-DeveloperID.plist \
             -exportPath "$RUNNER_TEMP/export"
+      # The helper never fails the release: a missing token or tool and a
+      # failed upload alike warn and continue (BF-2767).  It prints no
+      # token and redacts sentry-cli's output before showing any of it.
+      - name: Upload Mac debug files to Sentry (best-effort)
+        env:
+          SENTRY_AUTH_TOKEN: ${{ env.SENTRY_AUTH_TOKEN }}
+        run: bash scripts/native-mac-debug-files.sh "$RUNNER_TEMP/BotFleetMac.xcarchive"
       - name: "Gate: the signature must verify BEFORE notarization"
         run: |
           app="$RUNNER_TEMP/export/BotFleet.app"
