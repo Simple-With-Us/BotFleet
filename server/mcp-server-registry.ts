@@ -75,7 +75,11 @@ export function mcpServerCountProblem(
   const carriesOwn = patch !== undefined && Object.prototype.hasOwnProperty.call(patch, "ownMcpServers");
   const ownServers = carriesOwn ? patch.ownMcpServers ?? {} : bot.ownMcpServers ?? {};
   const shared = Object.keys(sharedMcpServers(cfg, sharedNames));
-  const own = Object.keys(ownServers);
+  // The bot's own servers go through the same parser and the same enabled
+  // rule the mount path uses, so a server that is turned off does not count
+  // against the cap: it mounts nothing, and the bot must not be refused for
+  // a server that is not there.
+  const own = Object.keys(botMcpServers({ ownMcpServers: ownServers }));
   if (effectiveMcpServerCount(shared, own) > MAX_MCP_SERVERS) {
     return `a bot may use at most ${MAX_MCP_SERVERS} MCP servers: the shared ones plus its own`;
   }
