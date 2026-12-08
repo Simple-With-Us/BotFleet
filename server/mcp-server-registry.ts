@@ -43,6 +43,7 @@ import {
   environmentNameError,
   headerError,
   isHarnessOwnedMcpEnvName,
+  effectiveMcpServerCount,
   isRemoteMcpServer,
   MAX_ENV,
   MAX_HEADERS,
@@ -52,6 +53,34 @@ import {
   type StoredMcpServer,
   urlError,
 } from "./mcp-registry.ts";
+
+/**
+ * Why a bot's MCP servers cannot be saved as they stand, or null.
+ *
+ * The cap is on what a bot ends up with, not on each field: the shared
+ * servers it may mount plus its own.  A bot server of the same name
+ * replaces the shared one, so the shared one is not counted twice.
+ *
+ * The patch is the parsed one, so a field it carries is the field that
+ * counts: a narrowing list of null clears the narrowing, and the bot then
+ * mounts every shared server the install has.
+ */
+export function mcpServerCountProblem(
+  cfg: AppConfig,
+  bot: Pick<BotRecord, "mcpServers" | "ownMcpServers">,
+  patch?: { mcpServers?: string[]; ownMcpServers?: Record<string, StoredMcpServer> },
+): string | null {
+  const carriesShared = patch !== undefined && Object.prototype.hasOwnProperty.call(patch, "mcpServers");
+  const sharedNames = carriesShared ? patch.mcpServers ?? undefined : bot.mcpServers;
+  const carriesOwn = patch !== undefined && Object.prototype.hasOwnProperty.call(patch, "ownMcpServers");
+  const ownServers = carriesOwn ? patch.ownMcpServers ?? {} : bot.ownMcpServers ?? {};
+  const shared = Object.keys(sharedMcpServers(cfg, sharedNames));
+  const own = Object.keys(ownServers);
+  if (effectiveMcpServerCount(shared, own) > MAX_MCP_SERVERS) {
+    return `a bot may use at most ${MAX_MCP_SERVERS} MCP servers: the shared ones plus its own`;
+  }
+  return null;
+}
 
 /** The servers this bot may mount, by name. */
 export interface McpServersByName {
