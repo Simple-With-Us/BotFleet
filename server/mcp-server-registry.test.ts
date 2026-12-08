@@ -335,10 +335,8 @@ describe("the count a bot ends up with", () => {
   });
 
   it("counts a bot server that replaces a shared one of the same name once", () => {
-    const shared: Record<string, JsonValue> = { mine: LOCAL };
-    const own: Record<string, StoredMcpServer> = {
-      mine: { command: "npx", args: [], env: {}, enabled: true },
-    };
+    const shared = { mine: LOCAL };
+    const own = ownServer({ command: "npx", args: [], env: {}, enabled: true });
     expect(mcpServerCountProblem(config(shared), bot({ ownMcpServers: own }), { ownMcpServers: own })).toBeNull();
   });
 
