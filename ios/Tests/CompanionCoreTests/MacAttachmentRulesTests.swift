@@ -85,6 +85,15 @@ final class MacAttachmentRulesTests: XCTestCase {
         XCTAssertEqual(MacAttachmentRules.mime(forName: "notes.txt", bytes: text), "text/plain")
     }
 
+    func testTheCeilingIsJudgedFromTheNameAlone() {
+        // A picture's ceiling is the smaller one, and it is known before
+        // the bytes are read.
+        XCTAssertEqual(MacAttachmentRules.ceiling(forName: "shot.png"), ChatAttachments.imageMaxBytes)
+        XCTAssertEqual(MacAttachmentRules.ceiling(forName: "notes.txt"), ChatAttachments.fileMaxBytes)
+        // A name with no extension travels as the ordinary kind of file.
+        XCTAssertEqual(MacAttachmentRules.ceiling(forName: "README"), ChatAttachments.fileMaxBytes)
+    }
+
     func testAFileWithNoNameExtensionTravelsAsTheOrdinaryKindOfFile() {
         let bytes = Data("hello".utf8)
         XCTAssertEqual(MacAttachmentRules.mime(forName: "README", bytes: bytes), "application/octet-stream")

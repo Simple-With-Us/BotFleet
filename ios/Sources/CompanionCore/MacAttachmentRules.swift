@@ -60,6 +60,19 @@ public enum MacAttachmentRules {
     /// The content type of a file, read from its bytes first and its name
     /// second,  so a renamed picture is still a picture and a file with no
     /// name extension still travels as the ordinary kind of file.
+    /// The largest file of this name the chat can carry, judged from the
+    /// name alone.
+    ///
+    /// The content type is normally read from the bytes, but a file that is
+    /// too large for the chat must be refused without reading it, so the
+    /// ceiling is decided from the name first.  A name that names an image
+    /// is an image whatever the bytes hold, because the type falls back to
+    /// the name when the bytes are not a picture.
+    public static func ceiling(forName name: String) -> Int {
+        let mime = ChatAttachments.mime(forExtension: (name as NSString).pathExtension)
+        return ChatAttachments.maxBytes(forMIME: mime)
+    }
+
     public static func mime(forName name: String, bytes: Data) -> String {
         if let sniffed = ChatAttachments.sniffImageMIME(bytes) { return sniffed }
         let ext = (name as NSString).pathExtension
