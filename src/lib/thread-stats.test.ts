@@ -59,7 +59,7 @@ describe("formatRate", () => {
     expect(formatRate(0.1)).toBe("0.1 tok/s");
     const view = deriveSessionStats(stats({ turns: 1, tpsTokens: 10, tpsMs: 300_000 }), usage({ turns: 1 }));
     expect(view?.rate).toBeUndefined();
-    expect(view?.rows.map((r) => r.label)).not.toContain("Tokens per second");
+    expect(view?.rows.map((r) => r.label)).not.toContain("Tokens per Second");
   });
 
   it("has no answer for a missing or non-positive rate", () => {
@@ -88,10 +88,10 @@ describe("deriveSessionStats", () => {
     expect(view?.steps).toBe("27 steps");
     expect(view?.rate).toBe("92 tok/s");
     expect(view?.rows).toEqual([
-      { label: "Model time", value: "4m40s" },
-      { label: "Tool time", value: "22m16s" },
-      { label: "Average time to first model output", value: "1.5s" },
-      { label: "Tokens per second", value: "92" },
+      { label: "Model Time", value: "4m40s" },
+      { label: "Tool Time", value: "22m16s" },
+      { label: "Average Time to First Output", value: "1.5s" },
+      { label: "Tokens per Second", value: "92" },
     ]);
     expect(view?.note).toBeUndefined();
   });
@@ -104,7 +104,7 @@ describe("deriveSessionStats", () => {
   it("omits every row with no data rather than showing a fake 0", () => {
     // an engine that streamed nothing, ran no tools and reported no output
     const view = deriveSessionStats(stats({ turns: 1, modelMs: 6_000 }), usage({ turns: 1 }));
-    expect(view?.rows).toEqual([{ label: "Model time", value: "6s" }]);
+    expect(view?.rows).toEqual([{ label: "Model Time", value: "6s" }]);
     expect(view?.steps).toBeUndefined();
     expect(view?.rate).toBeUndefined();
   });
@@ -114,13 +114,13 @@ describe("deriveSessionStats", () => {
       stats({ modelMs: 1_000, ttftMsSum: 500, ttftSamples: 0, tpsTokens: 100, tpsMs: 0 }),
       usage({ turns: 1 }),
     );
-    expect(view?.rows.map((r) => r.label)).toEqual(["Model time"]);
+    expect(view?.rows.map((r) => r.label)).toEqual(["Model Time"]);
     expect(view?.rate).toBeUndefined();
   });
 
   it("keeps the tool row for a step too quick to time", () => {
     const view = deriveSessionStats(stats({ steps: 1, modelMs: 900 }), usage({ turns: 1 }));
-    expect(view?.rows).toContainEqual({ label: "Tool time", value: "0ms" });
+    expect(view?.rows).toContainEqual({ label: "Tool Time", value: "0ms" });
     expect(view?.steps).toBe("1 step");
   });
 
@@ -136,7 +136,7 @@ describe("deriveSessionStats", () => {
     expect(view?.turns).toBe("7 turns");
     expect(view?.steps).toBeUndefined();
     expect(view?.note).toBe("Timing covers 2 of 7 turns");
-    expect(view?.rows).toContainEqual({ label: "Average time to first model output", value: "1.5s" });
+    expect(view?.rows).toContainEqual({ label: "Average Time to First Output", value: "1.5s" });
   });
 
   it.each([
@@ -144,7 +144,7 @@ describe("deriveSessionStats", () => {
     { samples: 2, value: "750ms · 2 samples" },
   ])("shows partial first-output coverage with $samples", ({ samples, value }) => {
     const view = deriveSessionStats(stats({ turns: 3, ttftMsSum: 750 * samples, ttftSamples: samples }), usage({ turns: 7 }));
-    expect(view?.rows).toEqual([{ label: "Average time to first model output", value }]);
+    expect(view?.rows).toEqual([{ label: "Average Time to First Output", value }]);
     expect(view?.note).toBe("Timing covers 3 of 7 turns");
   });
 
@@ -184,9 +184,9 @@ describe("deriveTokenUsage", () => {
     expect(view?.cacheHit).toBe("91%");
     expect(view?.headline).toBe("645k tokens");
     expect(view?.rows).toEqual([
-      { label: "Cache hit", value: "91%" },
-      { label: "Uncached input", value: "54k" },
-      { label: "Cached input", value: "546k" },
+      { label: "Cache Hit", value: "91%" },
+      { label: "Uncached Input", value: "54k" },
+      { label: "Cached Input", value: "546k" },
       { label: "Output", value: "45k" },
       { label: "Cost", value: "$1.23" },
     ]);
@@ -208,8 +208,8 @@ describe("deriveTokenUsage", () => {
 
   it("omits Output for an engine that banks none (DSH) and Cost when unpriced", () => {
     const view = deriveTokenUsage(usage({ input: 5_000, output: 0, cachedInput: 0, costUsd: null, turns: 1 }));
-    expect(view?.rows.map((r) => r.label)).toEqual(["Cache hit", "Uncached input", "Cached input"]);
-    expect(view?.rows).toContainEqual({ label: "Cache hit", value: "0%" });
+    expect(view?.rows.map((r) => r.label)).toEqual(["Cache Hit", "Uncached Input", "Cached Input"]);
+    expect(view?.rows).toContainEqual({ label: "Cache Hit", value: "0%" });
   });
 
   it("keeps a zero cost that was reported", () => {
@@ -219,7 +219,7 @@ describe("deriveTokenUsage", () => {
 
   it("never lets uncached input go negative when cached exceeds input", () => {
     const view = deriveTokenUsage(usage({ input: 100, output: 5, cachedInput: 500, turns: 1 }));
-    expect(view?.rows).toContainEqual({ label: "Uncached input", value: "0" });
-    expect(view?.rows).toContainEqual({ label: "Cached input", value: "100" });
+    expect(view?.rows).toContainEqual({ label: "Uncached Input", value: "0" });
+    expect(view?.rows).toContainEqual({ label: "Cached Input", value: "100" });
   });
 });

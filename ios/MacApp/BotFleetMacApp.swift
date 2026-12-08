@@ -278,6 +278,12 @@ struct BotFleetMacApp: App {
                 .disabled(!(session.controlStatus?.canStartSharedVM ?? false) || session.isControllingVM)
                 .help("Start the shared Local VM")
 
+                Button("Restart Shared VM") {
+                    Task { await session.restartSharedVM() }
+                }
+                .disabled(!(session.controlStatus?.canRestartSharedVM ?? false) || session.isControllingVM)
+                .help("Recreate and restart the shared Local VM")
+
                 Button("Stop Local VMs") {
                     Task { await session.stopLocalVMs() }
                 }

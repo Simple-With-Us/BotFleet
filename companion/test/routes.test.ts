@@ -409,7 +409,8 @@ describe("what it may not", () => {
       ["PATCH", "/api/config"],
       ["GET", "/api/devices"],
       ["GET", "/api/companion"],
-      ["POST", "/api/local-computer/start"],
+      ["POST", "/api/local-computer/pull"],
+      ["POST", "/api/local-computer/mode"],
       ["POST", "/api/webhooks"],
       ["POST", "/api/webhooks/wh_1/rotate"],
       ["POST", "/api/resource-triggers"],
@@ -442,6 +443,19 @@ describe("what it may not", () => {
     expect(ask("POST", "/api/companion/push-token", false)?.status).toBe(401);
     expect(ask("POST", "/api/companion/push-token")).toBeNull();
     expect(ask("GET", "/api/companion/push-token")?.status).toBe(403);
+  });
+
+  it("lets paired devices monitor, control, and configure Mac SSH for the Local VM", () => {
+    expect(ask("GET", "/api/local-computer", false)?.status).toBe(401);
+    expect(ask("GET", "/api/local-computer")).toBeNull();
+    for (const action of ["run", "start", "stop", "restart", "remove"]) {
+      expect(ask("POST", `/api/local-computer/${action}`)).toBeNull();
+    }
+    expect(ask("PATCH", "/api/local-computer/mac-ssh")).toBeNull();
+    expect(ask("GET", "/api/local-computer/mac-ssh")?.status).toBe(404);
+    expect(ask("POST", "/api/local-computer/unknown")?.status).toBe(404);
+    expect(ask("POST", "/api/local-computer/pull")?.status).toBe(403);
+    expect(ask("POST", "/api/local-computer/mode")?.status).toBe(403);
   });
 
   it("lets a paired phone register its Live Activity token, and only paired", () => {

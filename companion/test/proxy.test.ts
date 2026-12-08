@@ -323,13 +323,23 @@ describe("the sidecar in front of an unmodified harness", () => {
     expect((await device("PUT", "/api/config", { body: { xai: { apiKey: "x" } } })).status).toBe(403);
     expect((await device("GET", "/api/devices")).status).toBe(403);
     expect((await device("GET", "/api/companion")).status).toBe(403);
-    expect((await device("POST", "/api/local-computer/start")).status).toBe(403);
+    expect((await device("POST", "/api/local-computer/pull")).status).toBe(403);
+    expect((await device("POST", "/api/local-computer/mode")).status).toBe(403);
     // the internal peer-comms API does not exist off-machine
     expect((await device("GET", "/api/internal/peers")).status).toBe(404);
     // nor does the desktop UI
     expect((await device("GET", "/")).status).toBe(404);
     // but reading config is fine — it is booleans, not keys
     expect((await device("GET", "/api/config")).status).toBe(200);
+    // reading Local VM status scrubs viewer_url for companion clients, and mac-ssh can be toggled narrowly
+    const vmStatus = await device("GET", "/api/local-computer");
+    expect(vmStatus.status).toBe(200);
+    expect(vmStatus.body.viewer_url ?? "").toBe("");
+    const toggled = await device("PATCH", "/api/local-computer/mac-ssh", { body: { allowMacSsh: true, macSshAlias: "mac" } });
+    expect(toggled.status).toBe(200);
+    expect(toggled.body.localVm?.allowMacSsh).toBe(true);
+    expect(toggled.body.localVm?.macSshAlias).toBe("mac");
+    await device("PATCH", "/api/local-computer/mac-ssh", { body: { allowMacSsh: false } });
 
     // General-purpose PATCH routes can change execution policy, connected
     // apps, working directories and computer targets. The phone gets narrow

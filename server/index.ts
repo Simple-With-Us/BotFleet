@@ -180,7 +180,7 @@ import {
 import { parseBotProfilePatch, resolveMaxToolRounds } from "./bot-profile.ts";
 import { listMcpServersForBot, mcpServersForTurn, resolveMcpServers } from "./mcp-server-registry.ts";
 import type { JsonValue } from "./schema.ts";
-import { checkBotOrganizeBody, parseAutoUpdateBody } from "./companion-writes.ts";
+import { checkBotOrganizeBody, parseAutoUpdateBody, parseMacSshBody } from "./companion-writes.ts";
 import { doomedDispatches, enableDoomedDispatchPersist, DOOMED_FAILURE_THRESHOLD } from "./doomed-dispatch.ts";
 import { isMcodeLockContentionMessage } from "./mcode-lock-contention.ts";
 import { ThreadWedgeGuard, type ThreadWedgeFailureInput } from "./thread-wedge-guard.ts";
@@ -282,6 +282,7 @@ import {
   applyComputerMounts,
   autoDestinations,
   computerSystemPrompt,
+  macSshSystemPrompt,
   resolveCloudBackend,
   cloudRunUsesBoxAgent,
   filterGrantedByProviders,
@@ -349,6 +350,7 @@ import {
   vpsCpus,
   vpsMemoryGib,
   vpsSshAlias,
+  localVmMacSshAlias,
   autoUpdateDue,
   DATA_DIR,
   EVENTS_DIR,
@@ -8238,6 +8240,7 @@ async function startTurn(
             vpsShared: isSharedVpsMode(cfg),
           }) + turnComputers.unavailableNote,
         },
+        { id: "mac-ssh", label: "Mac SSH", text: macSshSystemPrompt(cfg.localVm) },
         // `integrations.composio` exists only when the selected driver
         // declared and mounted that capability above.
         {
@@ -10740,6 +10743,7 @@ async function runGroupMemberTurn(
         vpsShared: isSharedVpsMode(cfg),
       }) + turnComputers.unavailableNote,
     },
+    { id: "mac-ssh", label: "Mac SSH", text: macSshSystemPrompt(cfg.localVm) },
     // The room lane mounts the same recall proxy the 1:1 lane does (see the
     // `integrations.qdrant` assignment above), so it owes the bot the same
     // sentences about it.  Both sentences belong here, in the same order the
@@ -11634,15 +11638,19 @@ function stderrOf(err: unknown): string {
   return typeof s === "string" ? s : Buffer.isBuffer(s) ? s.toString("utf8") : "";
 }
 
-async function localVmPayload(target: LocalVmTarget) {
+async function localVmPayload(target: LocalVmTarget, options?: { fromCompanion?: boolean }) {
   const status = await containerComputerStatus(undefined, undefined, target);
-  return {
+  const payload = {
     ...status,
     commands: setupCommands(status.runtime, process.platform, target),
     idle_timeout_ms: LOCAL_VM_IDLE_MS,
     mode: cfg.localVm?.mode ?? "shared",
     max_instances: localVmMaxInstances(cfg),
+    allow_mac_ssh: Boolean(cfg.localVm?.allowMacSsh),
+    mac_ssh_alias: localVmMacSshAlias(cfg),
   };
+  if (options?.fromCompanion) payload.viewer_url = "";
+  return payload;
 }
 
 type LocalComputerActionFailure = { status: number; error: string };
@@ -11888,6 +11896,8 @@ function configStatus() {
       shareCliCredentials: Boolean(cfg.localVm?.shareCliCredentials),
       shareGpgPrivateKeys: Boolean(cfg.localVm?.shareGpgPrivateKeys),
       allowHostTerminal: Boolean(cfg.localVm?.allowHostTerminal),
+      allowMacSsh: Boolean(cfg.localVm?.allowMacSsh),
+      macSshAlias: localVmMacSshAlias(cfg),
     },
     // No invented endpoint or collection: the operator's own values or
     // nothing at all, so an unconfigured install reads as unconfigured.
@@ -15988,7 +15998,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         // runtime and the same image, so asking once per target made this
         // route cost N runtime probes and N image probes for N answers.
         statusAll: async (targets) => {
-          const states = new Map<string, { container: string }>();
+          const states = new Map<string, Awaited<ReturnType<typeof containerComputerStatus>>>();
           if (!targets.length) return states;
           const context = await containerProbeContext();
           await Promise.all(targets.map(async (target) => {
@@ -16009,7 +16019,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           localVmLifecycleBusy.add(target.key);
           try {
             await containerComputerAction(action, undefined, undefined, target);
-            if (action === "run" || action === "start") localVmIdleFor(target).touch();
+            if (action === "run" || action === "start" || action === "restart") localVmIdleFor(target).touch();
           } finally {
             localVmLifecycleBusy.delete(target.key);
           }
@@ -16054,6 +16064,15 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           reserveControl();
           try {
             return json(res, 200, { ok: true, vm: await control.startShared() });
+          } finally { localVmModeChangeBusy = false; }
+        }
+        if (method === "POST" && path === "/api/system/control/vms/restart") {
+          if (cfg.localVm?.mode === "per-bot" || localVmProviderOff(cfg)) {
+            return json(res, 409, { error: "Enable shared Local VM in Computer settings first" });
+          }
+          reserveControl();
+          try {
+            return json(res, 200, { ok: true, vm: await control.restartShared() });
           } finally { localVmModeChangeBusy = false; }
         }
         if (method === "POST" && path === "/api/system/control/stop") {
@@ -17884,7 +17903,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // what the user's machine can host: which runtime is installed, whether
     // its daemon is up, and whether the desktop image and container exist
     if (method === "GET" && path === "/api/local-computer") {
-      return json(res, 200, await localVmPayload(SHARED_LOCAL_VM_TARGET));
+      return json(res, 200, await localVmPayload(SHARED_LOCAL_VM_TARGET, {
+        fromCompanion: req.headers["x-botfleet-companion"] === "1",
+      }));
     }
     if (method === "GET" && path === "/api/vps-computer") {
       return json(res, 200, await vps.vpsComputerStatus(cfg, "workspace"));
@@ -17926,7 +17947,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       return json(res, 200, await vps.vpsSwitchToPreparedImage(cfg));
     }
-    m = path.match(/^\/api\/local-computer\/(pull|run|start|stop|remove)$/);
+    m = path.match(/^\/api\/local-computer\/(pull|run|start|restart|stop|remove)$/);
     if (m && method === "POST") {
       // Requiring JSON makes these localhost lifecycle mutations non-simple
       // browser requests. A hostile web page cannot submit them with a form,
@@ -17935,39 +17956,44 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
         return json(res, 415, { error: UNSUPPORTED_JSON_BODY });
       }
-      const action = z.enum(["pull", "run", "start", "stop", "remove"]).parse(m[1]);
+      const action = z.enum(["pull", "run", "start", "restart", "stop", "remove"]).parse(m[1]);
       // A Local VM turned off in Computer settings must not be started from
       // the same page that turned it off.  Same rule as the cloud computer
       // routes: stop and remove stay open because they only wind the VM down,
       // and an install with no `computerProviders` yet defers to the legacy
       // allowlist.
-      if ((action === "run" || action === "start") && localVmProviderOff(cfg)) {
+      if ((action === "run" || action === "start" || action === "restart") && localVmProviderOff(cfg)) {
         return json(res, 409, { error: `${COMPUTER_PROVIDER_LABEL.localVm} is turned off in Computer settings` });
       }
       if (localVmImageBusy || localVmModeChangeBusy || localVmLifecycleBusy.has(SHARED_LOCAL_VM_TARGET.key)) {
         return json(res, 409, { error: "another Local VM setup action is still running" });
       }
       const perBot = cfg.localVm?.mode === "per-bot";
-      if (perBot && (action === "run" || action === "start")) {
+      if (perBot && (action === "run" || action === "start" || action === "restart")) {
         return json(res, 409, { error: "Per-bot mode creates each desktop from that bot's Computer panel" });
       }
       const vmOwner = localVmLeaseFor(SHARED_LOCAL_VM_TARGET).current(localVmOwnerBusy);
-      if (vmOwner && (action === "stop" || action === "remove" || action === "run")) {
+      if (vmOwner && (action === "stop" || action === "remove" || action === "run" || action === "restart")) {
         return json(res, 409, { error: "the Local VM is being used by a bot — stop that turn first" });
       }
       if (action === "pull") localVmImageBusy = true;
       else localVmLifecycleBusy.add(SHARED_LOCAL_VM_TARGET.key);
       try {
         const status = await containerComputerAction(action, undefined, undefined, SHARED_LOCAL_VM_TARGET);
-        if (action === "run" || action === "start") localVmIdleFor(SHARED_LOCAL_VM_TARGET).touch();
+        if (action === "run" || action === "start" || action === "restart") localVmIdleFor(SHARED_LOCAL_VM_TARGET).touch();
         if (action === "stop" || action === "remove") localVmIdleFor(SHARED_LOCAL_VM_TARGET).cancel();
-        return json(res, 200, {
+        const fromCompanion = req.headers["x-botfleet-companion"] === "1";
+        const payload = {
           ...status,
           commands: setupCommands(status.runtime, process.platform, SHARED_LOCAL_VM_TARGET),
           idle_timeout_ms: LOCAL_VM_IDLE_MS,
           mode: cfg.localVm?.mode ?? "shared",
           max_instances: localVmMaxInstances(cfg),
-        });
+          allow_mac_ssh: Boolean(cfg.localVm?.allowMacSsh),
+          mac_ssh_alias: localVmMacSshAlias(cfg),
+        };
+        if (fromCompanion) payload.viewer_url = "";
+        return json(res, 200, payload);
       } catch (error) {
         const failure = localComputerActionError(error);
         return json(res, failure.status, { error: failure.error });
@@ -18051,25 +18077,28 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "GET") {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
-      return json(res, 200, await localVmPayload(localVmTargetForBot(bot.id)));
+      return json(res, 200, await localVmPayload(localVmTargetForBot(bot.id), {
+        fromCompanion: req.headers["x-botfleet-companion"] === "1",
+      }));
     }
-    m = path.match(/^\/api\/bots\/([\w-]+)\/local-computer\/(run|stop|remove)$/);
+    m = path.match(/^\/api\/bots\/([\w-]+)\/local-computer\/(run|stop|restart|remove)$/);
     if (m && method === "POST") {
       if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
         return json(res, 415, { error: UNSUPPORTED_JSON_BODY });
       }
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
-      const action = z.enum(["run", "stop", "remove"]).parse(m[2]);
+      const action = z.enum(["run", "stop", "restart", "remove"]).parse(m[2]);
       // Same Local VM provider gate as the shared lifecycle route above.
-      if (action === "run" && localVmProviderOff(cfg)) {
+      if ((action === "run" || action === "restart") && localVmProviderOff(cfg)) {
         return json(res, 409, { error: `${COMPUTER_PROVIDER_LABEL.localVm} is turned off in Computer settings` });
       }
       const target = localVmTargetForBot(bot.id);
       if (localVmImageBusy || localVmModeChangeBusy || localVmLifecycleBusy.has(target.key)) {
         return json(res, 409, { error: "this Local VM setup action is still running" });
       }
-      if (action === "run" && localVmProvisionBusy) {
+      const createsContainer = action === "run" || action === "restart";
+      if (createsContainer && localVmProvisionBusy) {
         return json(res, 409, { error: "another Local VM is being created — retry after it finishes" });
       }
       const vmOwner = localVmLeaseFor(target).current(localVmOwnerBusy);
@@ -18077,27 +18106,32 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // Fence this target, and the cross-target capacity decision for creates,
       // before the first await so two requests cannot both pass the limit.
       localVmLifecycleBusy.add(target.key);
-      if (action === "run") localVmProvisionBusy = true;
+      if (createsContainer) localVmProvisionBusy = true;
       try {
-        if (action === "run") {
+        if (createsContainer) {
           const before = await containerComputerStatus(undefined, undefined, target);
           if (!before.runtime) return json(res, 409, { error: before.problem ?? "No container runtime is installed" });
         }
         const status = await containerComputerAction(action, undefined, undefined, target);
-        if (action === "run") localVmIdleFor(target).touch();
+        if (createsContainer) localVmIdleFor(target).touch();
         if (action === "stop" || action === "remove") localVmIdleFor(target).cancel();
-        return json(res, 200, {
+        const fromCompanion = req.headers["x-botfleet-companion"] === "1";
+        const payload = {
           ...status,
           commands: setupCommands(status.runtime, process.platform, target),
           idle_timeout_ms: LOCAL_VM_IDLE_MS,
           mode: cfg.localVm?.mode ?? "shared",
           max_instances: localVmMaxInstances(cfg),
-        });
+          allow_mac_ssh: Boolean(cfg.localVm?.allowMacSsh),
+          mac_ssh_alias: localVmMacSshAlias(cfg),
+        };
+        if (fromCompanion) payload.viewer_url = "";
+        return json(res, 200, payload);
       } catch (error) {
         const failure = localComputerActionError(error);
         return json(res, failure.status, { error: failure.error });
       } finally {
-        if (action === "run") localVmProvisionBusy = false;
+        if (createsContainer) localVmProvisionBusy = false;
         localVmLifecycleBusy.delete(target.key);
       }
     }
@@ -19490,6 +19524,27 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // updater's check record is written to the file behind this process's
       // back, and the status below should report what is stored.
       cfg.autoUpdate = loadConfig().autoUpdate;
+      const status = configStatus();
+      broadcast({ kind: "config", ...status });
+      return json(res, 200, status);
+    }
+    if (method === "PATCH" && path === "/api/local-computer/mac-ssh") {
+      if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
+        return json(res, 415, { error: UNSUPPORTED_JSON_BODY });
+      }
+      const checked = parseMacSshBody(await readBody(req));
+      if (!checked.ok) return json(res, 400, { error: checked.error });
+      const patch = parseConfigPatch({
+        localVm:
+          checked.macSshAlias !== undefined
+            ? { allowMacSsh: checked.allowMacSsh, macSshAlias: checked.macSshAlias }
+            : { allowMacSsh: checked.allowMacSsh },
+      });
+      if (!patch.localVm) {
+        return json(res, 400, { error: "nothing to save" });
+      }
+      saveConfig({ localVm: patch.localVm });
+      cfg.localVm = loadConfig().localVm;
       const status = configStatus();
       broadcast({ kind: "config", ...status });
       return json(res, 200, status);

@@ -226,6 +226,39 @@ struct MacControlStatusTests {
         #expect(plain == "Stopped the local VMs.")
     }
 
+    @Test("Stopped shared VM can start or restart")
+    func testStoppedAndRestartSharedVM() async throws {
+        let stoppedStatus = MacControlStatus(
+            localVms: [
+                MacControlVm(
+                    key: "shared",
+                    name: "Local VM",
+                    running: false,
+                    state: "stopped",
+                    ready: false,
+                    desktopReady: false,
+                    problem: "Start the Local VM",
+                    containerName: "botfleet-computer-jay",
+                    runtime: "docker"
+                )
+            ]
+        )
+        #expect(stoppedStatus.canStartSharedVM)
+        #expect(stoppedStatus.canRestartSharedVM)
+        #expect(!stoppedStatus.canStopSharedVM)
+        #expect(stoppedStatus.sharedVM?.containerName == "botfleet-computer-jay")
+        #expect(stoppedStatus.sharedVM?.runtime == "docker")
+
+        MacControlStatusStubURLProtocol.configure { request, body in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/system/control/vms/restart")
+            #expect(body == Data("{}".utf8))
+            return (200, Data(#"{"ok": true, "vm": {"key": "shared", "name": "Local VM", "running": true, "state": "running"}}"#.utf8), nil)
+        }
+        let restarted = try await makeClient().restartSharedVM()
+        #expect(restarted.contains("Local VM"))
+    }
+
     // MARK: - The Startup Policy Markers
 
     @Test("An untouched data directory reads as the install default")

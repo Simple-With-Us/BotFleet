@@ -336,6 +336,7 @@ export function createAntigravityQuotaPoller(opts: {
   let ticking = false;
   let consecutiveFailures = 0;
   let nextAttemptAt = 0;
+  let missingCliLogged = false;
   // "Unexpected end of JSON input" (10 of 350 lines in the field) usually
   // means the CLI was caught mid-write, not that it is actually down — one
   // immediate retry next tick is cheaper than waiting out a full backoff
@@ -353,6 +354,7 @@ export function createAntigravityQuotaPoller(opts: {
       // honoring a delay left over from a previous, unrelated run.
       consecutiveFailures = 0;
       nextAttemptAt = 0;
+      missingCliLogged = false;
       truncatedRetried = false;
       failureLog.reset();
       return snapshot;
@@ -369,6 +371,7 @@ export function createAntigravityQuotaPoller(opts: {
       lastRefreshAt = now();
       consecutiveFailures = 0;
       nextAttemptAt = 0;
+      missingCliLogged = false;
       truncatedRetried = false;
       failureLog.reset();
       const applied = applyAntigravityUsageToRegistry(parsed, registry, now());
@@ -399,7 +402,14 @@ export function createAntigravityQuotaPoller(opts: {
       }
       consecutiveFailures += 1;
       nextAttemptAt = now() + backoffForFailure(consecutiveFailures);
-      failureLog.report(kind, detail);
+      if (missing) {
+        if (!missingCliLogged) {
+          missingCliLogged = true;
+          failureLog.report(kind, detail);
+        }
+      } else {
+        failureLog.report(kind, detail);
+      }
       return snapshot;
     } finally {
       ticking = false;

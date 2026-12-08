@@ -29,7 +29,7 @@ import { PersistentActionErrorCard } from "./PersistentActionErrorCard";
 // running on the harness.
 const STATUS_TIMEOUT_MS = 40_000;
 
-type Action = "pull" | "run" | "start" | "stop" | "remove" | "recreate";
+type Action = "pull" | "run" | "start" | "restart" | "stop" | "remove" | "recreate";
 
 interface Status {
   platform: string;
@@ -548,6 +548,11 @@ export function LocalVmRuntimeCard() {
             {status?.container === "running" && (
               <ActionButton action="stop" pending={pending} onClick={() => void act("stop")}>
                 <Square size={12} /> Stop
+              </ActionButton>
+            )}
+            {status?.daemonUp && status?.image && (
+              <ActionButton action="restart" pending={pending} onClick={() => void act("restart")} disabled={localVmOff}>
+                <RotateCcw size={12} /> Restart
               </ActionButton>
             )}
             <ActionButton action="remove" pending={pending} onClick={() => void act("remove")} danger>

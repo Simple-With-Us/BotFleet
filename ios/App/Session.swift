@@ -97,6 +97,11 @@ final class Session: ObservableObject {
     /// `sharedMemoryNotReported`.
     @Published private(set) var sharedMemoryStatus: SharedMemoryStatus?
     @Published private(set) var sharedMemoryNotReported = false
+    @Published private(set) var localVmStatus: LocalVmStatus?
+    @Published private(set) var localVmError: String?
+    @Published private(set) var localVmActionMessage: String?
+    @Published private(set) var isRefreshingLocalVm = false
+    @Published private(set) var isControllingLocalVm = false
 
     /// instanceId -> driverKind, cached from the last `instances()` fetch so
     /// the chat header can resolve a bot's current-model provider mark
@@ -4122,6 +4127,78 @@ final class Session: ObservableObject {
             let saved = try await client.setAutoUpdate(enabled: enabled)
             guard pairingGeneration == pairing else { return .failed(nil) }
             self.config = saved
+            return .saved(saved)
+        } catch let error as APIError where error.isUnauthorized {
+            self.status = .unauthorized
+            return .failed(nil)
+        } catch {
+            if isCancellation(error) { return .failed(nil) }
+            return PhoneWriteOutcome<ConfigStatus>.failure(error)
+        }
+    }
+
+    @MainActor
+    func refreshLocalVmStatus() async {
+        guard let client, !isRefreshingLocalVm else { return }
+        isRefreshingLocalVm = true
+        defer { isRefreshingLocalVm = false }
+        let pairing = pairingGeneration
+        do {
+            let status = try await client.fetchLocalVmStatus()
+            guard pairingGeneration == pairing else { return }
+            self.localVmStatus = status
+            self.localVmError = nil
+        } catch let error as APIError where error.isUnauthorized {
+            self.status = .unauthorized
+        } catch {
+            if isCancellation(error) { return }
+            self.localVmError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func runLocalVmAction(_ action: String) async {
+        guard let client, !isControllingLocalVm else { return }
+        isControllingLocalVm = true
+        defer { isControllingLocalVm = false }
+        localVmError = nil
+        localVmActionMessage = nil
+        let pairing = pairingGeneration
+        do {
+            let status = try await client.performLocalVmAction(action)
+            guard pairingGeneration == pairing else { return }
+            self.localVmStatus = status
+            switch action {
+            case "run":
+                self.localVmActionMessage = status.ready == true ? "Local VM created and started." : "Local VM created."
+            case "start":
+                self.localVmActionMessage = status.ready == true ? "Local VM started." : "Start requested."
+            case "restart":
+                self.localVmActionMessage = status.ready == true ? "Local VM restarted." : "Restart requested."
+            case "stop":
+                self.localVmActionMessage = "Local VM stopped."
+            case "remove":
+                self.localVmActionMessage = "Local VM removed."
+            default:
+                self.localVmActionMessage = nil
+            }
+        } catch let error as APIError where error.isUnauthorized {
+            self.status = .unauthorized
+        } catch {
+            if isCancellation(error) { return }
+            self.localVmError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func setMacSshEnabled(_ enabled: Bool, alias: String? = nil) async -> PhoneWriteOutcome<ConfigStatus> {
+        guard let client else { return .failed(nil) }
+        let pairing = pairingGeneration
+        do {
+            let saved = try await client.setMacSsh(enabled: enabled, alias: alias)
+            guard pairingGeneration == pairing else { return .failed(nil) }
+            self.config = saved
+            await refreshLocalVmStatus()
             return .saved(saved)
         } catch let error as APIError where error.isUnauthorized {
             self.status = .unauthorized

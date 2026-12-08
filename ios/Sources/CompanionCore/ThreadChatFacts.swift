@@ -35,6 +35,7 @@ public enum ThreadChatFacts {
     /// Lines the thread strip shows. Empty fields are omitted on screen.
     public struct Strip: Equatable, Sendable {
         public var headline: String?
+        public var summaryLine: String?
         public var context: String?
         public var sessionLine: String?
         public var sessionAccessibility: String?
@@ -44,14 +45,12 @@ public enum ThreadChatFacts {
         public var details: [Row]
 
         public var hasContent: Bool {
-            headline != nil || context != nil || sessionLine != nil || tokenLine != nil || timingNote != nil
+            headline != nil || summaryLine != nil || context != nil || sessionLine != nil || tokenLine != nil || timingNote != nil || !details.isEmpty
         }
 
         public var accessibilityLabel: String {
-            let summary = [headline, context, sessionAccessibility, timingNote, tokenAccessibility]
+            let summary = [headline, summaryLine, sessionAccessibility, tokenAccessibility]
                 .compactMap { $0 }
-            // The strip renders with accessibility children ignored, so the
-            // label is the only route VoiceOver has to the breakdown rows.
             let detailRows = details.map { "\($0.label): \($0.value)" }
             return (summary + detailRows).joined(separator: ", ")
         }
@@ -117,23 +116,47 @@ public enum ThreadChatFacts {
         let session = deriveSessionStats(task?.stats, usage: task?.usage)
         let tokens = deriveTokenUsage(task?.usage)
         var headlineParts: [String] = []
-        if let status = cleaned(status) { headlineParts.append(status) }
+        if let status = cleaned(status), status.caseInsensitiveCompare("Idle") != .orderedSame {
+            headlineParts.append(status)
+        }
         if let identity = identity(model: model, engine: engine) { headlineParts.append(identity) }
         var contextParts: [String] = []
-        if let startedText = cleaned(startedText) { contextParts.append("Started \(startedText)") }
+        if let startedText = cleaned(startedText) { contextParts.append("Started: \(startedText)") }
         if let count = task?.messageCount, count >= 0 {
             contextParts.append(plural(count, "message"))
         }
         let sessionBits = [session?.turns, session?.steps, session?.rate].compactMap { $0 }
+        let tokenPart = tokens.map(tokenLine)
+        let summaryParts = [tokenPart, sessionBits.isEmpty ? nil : sessionBits.joined(separator: " · ")].compactMap { $0 }
+
+        var detailRows: [Row] = []
+        if let cleanedModel = cleaned(model), let cleanedEngine = cleaned(engine),
+           cleanedModel.caseInsensitiveCompare(cleanedEngine) != .orderedSame {
+            detailRows.append(Row(label: "Engine", value: cleanedEngine))
+        }
+        if let startedText = cleaned(startedText) {
+            detailRows.append(Row(label: "Started", value: startedText))
+        }
+        if let count = task?.messageCount, count >= 0 {
+            detailRows.append(Row(label: "Messages", value: "\(count)"))
+        }
+        if let note = session?.note {
+            let timingValue = note.hasPrefix("Timing covers ") ? String(note.dropFirst("Timing covers ".count)) : note
+            detailRows.append(Row(label: "Timing Coverage", value: timingValue))
+        }
+        detailRows.append(contentsOf: session?.rows ?? [])
+        detailRows.append(contentsOf: tokens?.rows ?? [])
+
         return Strip(
             headline: headlineParts.isEmpty ? nil : headlineParts.joined(separator: " · "),
+            summaryLine: summaryParts.isEmpty ? nil : summaryParts.joined(separator: " · "),
             context: contextParts.isEmpty ? nil : contextParts.joined(separator: " · "),
             sessionLine: sessionBits.isEmpty ? nil : sessionBits.joined(separator: " · "),
             sessionAccessibility: sessionBits.isEmpty ? nil : "Session Statistics: \(sessionBits.joined(separator: ", "))",
             timingNote: session?.note,
-            tokenLine: tokens.map(tokenLine),
+            tokenLine: tokenPart,
             tokenAccessibility: tokens.map(tokenAccessibility),
-            details: (session?.rows ?? []) + (tokens?.rows ?? [])
+            details: detailRows
         )
     }
 
@@ -177,16 +200,16 @@ public enum ThreadChatFacts {
         func add(_ label: String, _ value: String?) {
             if let value { rows.append(Row(label: label, value: value)) }
         }
-        if stats.modelMs > 0 { add("Model time", formatDuration(stats.modelMs)) }
-        if stats.steps > 0 || stats.toolMs > 0 { add("Tool time", formatDuration(stats.toolMs)) }
+        if stats.modelMs > 0 { add("Model Time", formatDuration(stats.modelMs)) }
+        if stats.steps > 0 || stats.toolMs > 0 { add("Tool Time", formatDuration(stats.toolMs)) }
         if let samples = stats.ttftSamples, samples > 0, let sum = stats.ttftMsSum,
            let duration = formatDuration(sum / Double(samples)) {
             let value = samples < stats.turns ? "\(duration) · \(plural(samples, "sample"))" : duration
-            add("Average time to first model output", value)
+            add("Average Time to First Output", value)
         }
         let rateText = formatRate(rate)
         if let rateText {
-            add("Tokens per second", rateText.replacingOccurrences(of: " tok/s", with: ""))
+            add("Tokens per Second", rateText.replacingOccurrences(of: " tok/s", with: ""))
         }
         return SessionStats(
             turns: plural(turns, "turn"),
@@ -218,9 +241,9 @@ public enum ThreadChatFacts {
         var rows: [Row] = []
         if let pct {
             let cached = UsageMath.cachedInput(UsageTotals(usage))
-            rows.append(Row(label: "Cache hit", value: "\(pct)%"))
-            rows.append(Row(label: "Uncached input", value: UsageMath.formatTokens(Double(usage.input) - cached)))
-            rows.append(Row(label: "Cached input", value: UsageMath.formatTokens(cached)))
+            rows.append(Row(label: "Cache Hit", value: "\(pct)%"))
+            rows.append(Row(label: "Uncached Input", value: UsageMath.formatTokens(Double(usage.input) - cached)))
+            rows.append(Row(label: "Cached Input", value: UsageMath.formatTokens(cached)))
         } else if usage.input > 0 {
             rows.append(Row(label: "Input", value: UsageMath.formatTokens(Double(usage.input))))
         }
@@ -240,7 +263,7 @@ public enum ThreadChatFacts {
 
     private static func tokenLine(_ usage: TokenUsage) -> String {
         var parts = [usage.total]
-        if let cacheHit = usage.cacheHit { parts.append("Cache hit \(cacheHit)") }
+        if let cacheHit = usage.cacheHit { parts.append("Cache Hit: \(cacheHit)") }
         if let cost = usage.rows.first(where: { $0.label == "Cost" })?.value { parts.append(cost) }
         return parts.joined(separator: " · ")
     }
@@ -253,16 +276,10 @@ public enum ThreadChatFacts {
     }
 
     private static func identity(model: String?, engine: String?) -> String? {
-        switch (cleaned(model), cleaned(engine)) {
-        case let (model?, engine?) where model.caseInsensitiveCompare(engine) != .orderedSame:
-            return "\(engine) · \(model)"
-        case let (model?, _):
+        if let model = cleaned(model) {
             return model
-        case let (_, engine?):
-            return engine
-        default:
-            return nil
         }
+        return cleaned(engine)
     }
 
     private static func cleaned(_ value: String?) -> String? {

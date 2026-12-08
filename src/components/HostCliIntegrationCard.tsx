@@ -3,20 +3,25 @@
 // their own rather than inside the Local VM runtime card.  Each toggle saves
 // as soon as it is clicked, shows that it is saving, and reports its own
 // failure here: a save that fails must never leave a box that looks ticked.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { api, useStore, type ConfigStatus } from "@/state/store";
 import { Card } from "./SettingsPrimitives";
 import { redactCommandSecrets } from "@/lib/redact-command-secrets";
 import { PersistentActionErrorCard } from "./PersistentActionErrorCard";
 
-type VmToggle = "shareCliCredentials" | "shareGpgPrivateKeys" | "allowHostTerminal";
+type VmToggle = "shareCliCredentials" | "shareGpgPrivateKeys" | "allowHostTerminal" | "allowMacSsh";
 
 export function HostCliIntegrationCard() {
   const { state, dispatch } = useStore();
-  const [saving, setSaving] = useState<VmToggle | null>(null);
+  const [saving, setSaving] = useState<VmToggle | "macSshAlias" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const localVm = state.config?.localVm;
+  const [aliasDraft, setAliasDraft] = useState(localVm?.macSshAlias ?? "mac");
+
+  useEffect(() => {
+    setAliasDraft(localVm?.macSshAlias ?? "mac");
+  }, [localVm?.macSshAlias]);
 
   const save = (key: VmToggle, value: boolean) => {
     setSaving(key);
@@ -24,6 +29,21 @@ export function HostCliIntegrationCard() {
     api("/api/config", {
       method: "PUT",
       body: JSON.stringify({ localVm: { [key]: value } }),
+    })
+      .then((config: ConfigStatus) => {
+        dispatch({ type: "configStatus", config });
+      })
+      .catch((e) => setError(redactCommandSecrets(e instanceof Error ? e.message : String(e))))
+      .finally(() => setSaving(null));
+  };
+
+  const saveAlias = () => {
+    const trimmed = aliasDraft.trim() || "mac";
+    setSaving("macSshAlias");
+    setError(null);
+    api("/api/config", {
+      method: "PUT",
+      body: JSON.stringify({ localVm: { macSshAlias: trimmed } }),
     })
       .then((config: ConfigStatus) => {
         dispatch({ type: "configStatus", config });
@@ -54,6 +74,12 @@ export function HostCliIntegrationCard() {
       body:
         "Lets bots using a Local VM or the Shared VPS run shell commands on your Mac (for example `gh`, `kodus`, and other CLIs you already installed) while every mouse click, keystroke, and desktop view stays inside the VM.\u00a0 Heavy or auth-bound tools stay on the host; the VM image can stay lean.",
     },
+    {
+      key: "allowMacSsh",
+      title: "Allow Bots to SSH into Owner Mac",
+      body:
+        "Tells bots they can run non-interactive SSH commands against your Mac (via your configured SSH alias, default `mac`) whenever needed for macOS-only tasks like Xcode, simulators, or Mac files.\u00a0 Keep this enabled only when passwordless SSH to your Mac is configured on this host.",
+    },
   ];
 
   return (
@@ -81,6 +107,29 @@ export function HostCliIntegrationCard() {
             </div>
           </label>
         ))}
+        {Boolean(localVm?.allowMacSsh) && (
+          <div className="ml-6 flex flex-wrap items-center gap-2 text-[12.5px]">
+            <label htmlFor="setting-mac-ssh-alias" className="text-ink-secondary">
+              SSH Host Alias:
+            </label>
+            <input
+              id="setting-mac-ssh-alias"
+              type="text"
+              value={aliasDraft}
+              onChange={(e) => setAliasDraft(e.target.value)}
+              placeholder="mac"
+              className="w-36 rounded-md border border-hairline/50 bg-transparent px-2 py-1 text-[12.5px] text-ink"
+            />
+            <button
+              type="button"
+              onClick={saveAlias}
+              disabled={saving === "macSshAlias"}
+              className="rounded-md border border-hairline/50 px-2.5 py-1 text-[12px] text-ink hover:bg-control disabled:opacity-40"
+            >
+              {saving === "macSshAlias" ? "Saving…" : "Save Alias"}
+            </button>
+          </div>
+        )}
         {error && (
           <PersistentActionErrorCard message={error} onDismiss={() => setError(null)} />
         )}

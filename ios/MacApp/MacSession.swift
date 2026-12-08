@@ -133,6 +133,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var isControllingVM = false
     /// What the last VM action did, so the button is not the only witness.
     @Published public var vmActionMessage: String?
+    /// Live Local VM state from `GET /api/local-computer` on whichever host is currently shown.
+    @Published public var localVmStatus: LocalVmStatus?
+    @Published public var localVmError: String?
+    @Published public var localVmActionMessage: String?
+    @Published public var isRefreshingLocalVm = false
+    @Published public var isControllingLocalVm = false
     /// The harness startup policy as the data directory's markers state it.
     @Published public var startupPolicy: MacServerLoginPolicy = .legacy
     /// Whether the installed wrapper honours the policy markers at all.  A
@@ -1658,6 +1664,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             state = CompanionState()
             selection = nil
             selectedThreadId = nil
+            localVmStatus = nil
+            localVmError = nil
+            localVmActionMessage = nil
         }
         shownHost = route
     }
@@ -2060,6 +2069,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                         Task { [weak self, generation] in
                             guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
                             await self.refreshControlStatus()
+                            await self.refreshLocalVmStatus()
                         }
                     }
                 )
@@ -2912,9 +2922,84 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         await runVMAction { try await $0.startSharedVM() }
     }
 
+    /// Recreates and starts the shared Local VM with current workspace ACLs and config.
+    public func restartSharedVM() async {
+        await runVMAction { try await $0.restartSharedVM() }
+    }
+
     /// Stops every Local VM the harness manages.
     public func stopLocalVMs() async {
         await runVMAction { try await $0.stopLocalVMs() }
+    }
+
+    /// Fetches `/api/local-computer` for the currently shown host (local Mac or remote server).
+    public func refreshLocalVmStatus() async {
+        guard let client, !isRefreshingLocalVm else { return }
+        isRefreshingLocalVm = true
+        defer { isRefreshingLocalVm = false }
+        let generation = connectionGeneration
+        do {
+            let status = try await client.fetchLocalVmStatus()
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            localVmStatus = status
+            localVmError = nil
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            localVmError = error.localizedDescription
+        }
+    }
+
+    /// Runs `run`, `start`, `restart`, `stop`, or `remove` on `/api/local-computer/:action`
+    /// on whichever host is currently shown.
+    public func runLocalVmAction(_ action: String) async {
+        guard let client, !isControllingLocalVm else { return }
+        isControllingLocalVm = true
+        defer { isControllingLocalVm = false }
+        localVmError = nil
+        localVmActionMessage = nil
+        let generation = connectionGeneration
+        do {
+            let status = try await client.performLocalVmAction(action)
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            localVmStatus = status
+            switch action {
+            case "run":
+                localVmActionMessage = status.ready == true ? "Local VM created and started." : "Local VM created."
+            case "start":
+                localVmActionMessage = status.ready == true ? "Local VM started." : "Start requested."
+            case "restart":
+                localVmActionMessage = status.ready == true ? "Local VM restarted." : "Restart requested."
+            case "stop":
+                localVmActionMessage = "Local VM stopped."
+            case "remove":
+                localVmActionMessage = "Local VM removed."
+            default:
+                localVmActionMessage = nil
+            }
+            await refreshControlStatus()
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            localVmError = error.localizedDescription
+        }
+    }
+
+    /// Updates `localVm.allowMacSsh` (and optional host alias) on the shown host.
+    @discardableResult
+    public func setMacSshEnabled(_ enabled: Bool, alias: String? = nil) async -> Bool {
+        guard let client else { return false }
+        let generation = connectionGeneration
+        do {
+            let saved = try await client.setMacSsh(enabled: enabled, alias: alias)
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            state.config = saved
+            await refreshLocalVmStatus()
+            localVmError = nil
+            return true
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            localVmError = error.localizedDescription
+            return false
+        }
     }
 
     private func runVMAction(_ action: @Sendable (MacControlStatusClient) async throws -> String) async {

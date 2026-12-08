@@ -12,6 +12,7 @@ import {
   instanceConfigs,
   isValidSshAlias,
   loadConfig,
+  localVmMacSshAlias,
   localVmMaxInstances,
   parseConfigPatch,
   parseStoredConfig,
@@ -2605,6 +2606,15 @@ describe("agentProxy settings and environment", () => {
       address: "127.0.0.1:17322",
       projectId: "saved-project",
     });
+  });
+
+  it("persists localVm.allowMacSsh and validates macSshAlias", () => {
+    saveConfig({ localVm: { allowMacSsh: true, macSshAlias: "studio-mac" } });
+    const loaded = loadConfig();
+    expect(loaded.localVm).toMatchObject({ allowMacSsh: true, macSshAlias: "studio-mac" });
+    expect(localVmMacSshAlias(loaded)).toBe("studio-mac");
+    expect(localVmMacSshAlias({})).toBe("mac");
+    expect(() => parseConfigPatch({ localVm: { macSshAlias: "bad host; rm -rf /" } })).toThrow(/macSshAlias/);
   });
 });
 

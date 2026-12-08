@@ -1058,6 +1058,50 @@ public struct CompanionClient: Sendable {
         )
     }
 
+    /// Reads the shared Local VM status (`GET /api/local-computer`).
+    public func fetchLocalVmStatus() async throws -> LocalVmStatus {
+        try await send(try makeRequest("GET", "/api/local-computer"), as: LocalVmStatus.self)
+    }
+
+    /// Runs a Local VM lifecycle action (`run`, `start`, `stop`, `restart`, or `remove`).
+    @discardableResult
+    public func performLocalVmAction(_ action: String) async throws -> LocalVmStatus {
+        try await send(
+            try makeRequest("POST", "/api/local-computer/\(action)", body: [:]),
+            as: LocalVmStatus.self
+        )
+    }
+
+    /// Updates `localVm.allowMacSsh` (and optional host alias) through the narrow
+    /// companion-safe route without opening `/api/config`.
+    public func setMacSsh(enabled: Bool, alias: String? = nil) async throws -> ConfigStatus {
+        struct Body: Encodable {
+            let allowMacSsh: Bool
+            let macSshAlias: String?
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(allowMacSsh, forKey: .allowMacSsh)
+                if let alias {
+                    try container.encode(alias, forKey: .macSshAlias)
+                }
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case allowMacSsh
+                case macSshAlias
+            }
+        }
+        return try await send(
+            try makeRequest(
+                "PATCH",
+                "/api/local-computer/mac-ssh",
+                encodedBody: Body(allowMacSsh: enabled, macSshAlias: alias)
+            ),
+            as: ConfigStatus.self
+        )
+    }
+
     /// Set All Bots To Default on the Models screen: one call that writes
     /// the chosen places to every bot.  Nothing is stored as a default.  A
     /// bot that cannot take the change (busy, or an empty place before a

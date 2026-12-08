@@ -292,6 +292,13 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   // route and /api/config stays write-closed.  Reading it needs no new route,
   // because GET /api/config already carries `autoUpdate.enabled`.
   { method: "PATCH", path: /^\/api\/auto-update$/ },
+  // Local VM monitoring and lifecycle controls (start/stop/restart/recreate/remove),
+  // plus toggling SSH access to the owner's Mac.  `viewer_url` is scrubbed on the
+  // harness whenever `x-botfleet-companion: 1` is present so the companion still
+  // never receives the local VNC password or desktop stream URL.
+  { method: "GET", path: /^\/api\/local-computer$/ },
+  { method: "POST", path: /^\/api\/local-computer\/(run|start|stop|restart|remove)$/ },
+  { method: "PATCH", path: /^\/api\/local-computer\/mac-ssh$/ },
   { method: "PATCH", path: /^\/api\/profile$/ },
   { method: "GET", path: /^\/api\/events$/ },
   { method: "GET", path: /^\/api\/instances$/ },
@@ -525,7 +532,7 @@ const EXPLAINED: ReadonlyArray<{ path: RegExp; error: string }> = [
     path: /^\/api\/bots\/apply-defaults$/,
     error: "computer defaults for every bot are set on your computer",
   },
-  { path: /^\/api\/local-computer(\/|$)/, error: "the Local VM is set up on your computer" },
+  { path: /^\/api\/local-computer\/(pull|mode)(\/|$)/, error: "the Local VM image and mode are set up on your computer" },
   {
     // Creating one exposes an endpoint to the internet, and rotating a
     // secret breaks whatever was sending to it. Neither belongs on a device

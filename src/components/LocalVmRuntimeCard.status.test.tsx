@@ -360,5 +360,7 @@ describe("LocalVmRuntimeCard header for the other setup states", () => {
       problem: "Couldn't reach the Local VM desktop just now; retrying",
     });
     expect(card.pill).toBe("Couldn't reach the Local VM desktop just now; retrying");
+    expect(card.buttons).toContain("Restart");
+    expect(card.buttons).toContain("Stop");
   });
 });

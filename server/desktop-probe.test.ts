@@ -152,4 +152,21 @@ describe("judgeDesktopProbeFailure", () => {
       unreachable: false,
     });
   });
+
+  it("strips raw Command failed docker exec lines instead of leaking them into desktopError", () => {
+    const execFailure = new Error(
+      "Command failed: docker exec -u cua -e HOME=/home/cua -e DISPLAY=:1 botfleet-computer-jay cua-driver status --socket /run/user/1000/botfleet-cua.sock",
+    );
+    expect(judgeDesktopProbeFailure(execFailure, "")).toEqual({
+      desktopError: null,
+      unreachable: false,
+    });
+    const withStderr = new Error(
+      "Command failed: docker exec -u cua botfleet-computer-jay cua-driver status\nerror: no daemon on /run/user/1000/botfleet-cua.sock",
+    );
+    expect(judgeDesktopProbeFailure(withStderr, "")).toEqual({
+      desktopError: "error: no daemon on /run/user/1000/botfleet-cua.sock",
+      unreachable: false,
+    });
+  });
 });

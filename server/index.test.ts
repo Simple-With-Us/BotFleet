@@ -5128,6 +5128,8 @@ describe("harness HTTP API", () => {
       shareCliCredentials: false,
       shareGpgPrivateKeys: false,
       allowHostTerminal: false,
+      allowMacSsh: false,
+      macSshAlias: "mac",
     });
 
     const shared = await api("GET", `/api/bots/${first.id}/local-computer`);
@@ -5144,6 +5146,8 @@ describe("harness HTTP API", () => {
       shareCliCredentials: false,
       shareGpgPrivateKeys: false,
       allowHostTerminal: false,
+      allowMacSsh: false,
+      macSshAlias: "mac",
     });
 
     const [firstStatus, secondStatus] = await Promise.all([

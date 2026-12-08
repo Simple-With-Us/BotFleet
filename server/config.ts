@@ -70,6 +70,7 @@ export const DEFAULT_LOCAL_VM_MODE = "shared" as const;
 export const DEFAULT_LOCAL_VM_MAX_INSTANCES = 2;
 export const MIN_LOCAL_VM_MAX_INSTANCES = 1;
 export const MAX_LOCAL_VM_MAX_INSTANCES = 4;
+export const DEFAULT_MAC_SSH_ALIAS = "mac";
 
 export function isValidSshAlias(value: unknown): value is string {
   if (Object.prototype.toString.call(value) !== "[object String]") return false;
@@ -261,6 +262,14 @@ const localVmConfigSchema = z.object({
   shareCliCredentials: z.boolean().optional(),
   shareGpgPrivateKeys: z.boolean().optional(),
   allowHostTerminal: z.boolean().optional(),
+  allowMacSsh: z.boolean().optional(),
+  macSshAlias: z
+    .string()
+    .trim()
+    .refine((value) => value === "" || isValidSshAlias(value), {
+      message: "macSshAlias must be a valid SSH host alias",
+    })
+    .optional(),
   /** Optional ceilings for the Local VM container.  Absent means "request about
    * 2 CPUs and 3 GiB, then adapt to what the container runtime actually has,
    * up to 4 CPUs / 8 GiB". */
@@ -881,6 +890,8 @@ export interface AppConfig {
     shareCliCredentials?: boolean;
     shareGpgPrivateKeys?: boolean;
     allowHostTerminal?: boolean;
+    allowMacSsh?: boolean;
+    macSshAlias?: string;
     cpus?: number;
     memoryGib?: number;
   };
@@ -1700,6 +1711,11 @@ export function applyAgentProxyEnv(
 
 export function localVmMaxInstances(cfg: AppConfig): number {
   return cfg.localVm?.maxInstances ?? DEFAULT_LOCAL_VM_MAX_INSTANCES;
+}
+
+export function localVmMacSshAlias(cfg: AppConfig): string {
+  const raw = cfg.localVm?.macSshAlias?.trim();
+  return raw && isValidSshAlias(raw) ? raw : DEFAULT_MAC_SSH_ALIAS;
 }
 
 /** The destinations any bot is allowed to run on.  An absent allowlist means

@@ -550,4 +550,57 @@ describe("a handoff row that names a prototype member", () => {
     expect(windowLengthMs("weekly")).toBe(7 * 86_400_000);
     expect(windowLengthMs("session")).toBe(5 * 3_600_000);
   });
+
+  it("accepts null optional metadata fields from /api/quota-windows without dropping rows", async () => {
+    const poller = new UsageQuotaPoller();
+    poller.configure({
+      settings: () => ({ ingestUrl: "https://usage.example.test", readToken: "tok" }),
+      instances: () => [],
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          generatedAt: "2026-12-08T00:00:00Z",
+          windows: [
+            {
+              id: "w1",
+              provider: "claude",
+              via: null,
+              source: null,
+              sourceApp: null,
+              label: "Session",
+              modelId: null,
+              modelType: null,
+              window: null,
+              remainingPercent: 80,
+              resetAt: null,
+              status: "ok",
+              skip: false,
+              skipReason: null,
+            },
+          ],
+          skipModelTypes: [],
+          skipModelIds: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    try {
+      await poller.poll();
+      expect(warn).not.toHaveBeenCalled();
+      expect(poller.getWindows()).toHaveLength(1);
+      expect(poller.getWindows()[0]).toMatchObject({
+        id: "w1",
+        provider: "claude",
+        sourceApp: "",
+        modelType: "",
+        window: "",
+      });
+    } finally {
+      fetchMock.mockRestore();
+      warn.mockRestore();
+    }
+  });
 });

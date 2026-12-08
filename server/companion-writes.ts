@@ -6,6 +6,7 @@
 // the same shapes itself, here, in one place a test can reach without booting
 // a server.
 import { z } from "zod";
+import { isValidSshAlias } from "./config.ts";
 
 const flag = (name: string) => z.boolean({ error: `${name} must be true or false` }).optional();
 
@@ -82,4 +83,39 @@ export function parseAutoUpdateBody(body: JsonInput): AutoUpdateBody {
   return parsed.success
     ? { ok: true, enabled: parsed.data.enabled }
     : { ok: false, error: parsed.error.issues[0]?.message ?? "enabled must be true or false" };
+}
+
+export const macSshBodySchema = z
+  .object(
+    {
+      allowMacSsh: z.boolean({ error: "allowMacSsh must be true or false" }),
+      macSshAlias: z
+        .string({ error: "macSshAlias must be a string" })
+        .trim()
+        .refine((value) => value.length > 0 && isValidSshAlias(value), {
+          message: "macSshAlias must be a valid SSH host alias",
+        })
+        .optional(),
+    },
+    { error: BODY_ERROR },
+  )
+  .strip();
+
+export type MacSshBody =
+  | { ok: true; allowMacSsh: boolean; macSshAlias?: string }
+  | { ok: false; error: string };
+
+export function parseMacSshBody(body: JsonInput): MacSshBody {
+  const parsed = macSshBodySchema.safeParse(body);
+  if (!parsed.success) {
+    return { ok: false, error: parsed.error.issues[0]?.message ?? "invalid Mac SSH settings body" };
+  }
+  const result: MacSshBody = {
+    ok: true,
+    allowMacSsh: parsed.data.allowMacSsh,
+  };
+  if (parsed.data.macSshAlias !== undefined) {
+    result.macSshAlias = parsed.data.macSshAlias;
+  }
+  return result;
 }

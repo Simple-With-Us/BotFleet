@@ -116,42 +116,99 @@ struct MacLifecycleSettingsView: View {
     // MARK: - Local VM
 
     private var vmGroup: some View {
-        GroupBox("Local VM") {
+        GroupBox("Local VM (\(session.shownHost.isServer ? "Connected Server" : "This Mac"))") {
             VStack(alignment: .leading, spacing: 8) {
-                let status = session.controlStatus
-                let canStart = status?.canStartSharedVM == true
-                //  The stop route stops every VM the harness manages, so the
-                //  button follows that:  any running VM makes it available,
-                //  shared or not.
-                let canStop = (status?.runningVMCount ?? 0) > 0
-                HStack {
-                    Button("Start Shared VM") {
-                        Task { await session.startSharedVM() }
+                if let vm = session.localVmStatus {
+                    HStack {
+                        Text(vm.statusSummary)
+                            .font(.subheadline.weight(.medium))
+                        if let name = vm.containerName, !name.isEmpty {
+                            Text("· \(name)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("Refresh") {
+                            Task { await session.refreshLocalVmStatus() }
+                        }
+                        .disabled(session.isRefreshingLocalVm || session.isControllingLocalVm)
                     }
-                    .disabled(!canStart || session.isControllingVM)
-                    .help("Make the shared virtual machine available to bots on this Mac.")
-                    Button("Stop Local VMs…", role: .destructive) {
-                        Task { await session.stopLocalVMs() }
+                    HStack {
+                        if let startAction = vm.startActionName {
+                            Button(startAction == "run" ? "Create & Start VM" : "Start VM") {
+                                Task { await session.runLocalVmAction(startAction) }
+                            }
+                            .disabled(session.isControllingLocalVm)
+                        }
+                        Button("Restart VM") {
+                            Task { await session.runLocalVmAction("restart") }
+                        }
+                        .disabled(!vm.canRestart || session.isControllingLocalVm)
+                        Button("Stop VM", role: .destructive) {
+                            Task { await session.runLocalVmAction("stop") }
+                        }
+                        .disabled(!vm.canStop || session.isControllingLocalVm)
+                        if session.isControllingLocalVm || session.isRefreshingLocalVm {
+                            ProgressView().controlSize(.small)
+                        }
+                        Spacer()
                     }
-                    .disabled(!canStop || session.isControllingVM)
-                    .help(canStop ? "Stop every virtual machine managed by this server." : "No local virtual machines are running.")
-                    if session.isControllingVM {
-                        ProgressView().controlSize(.small)
+                    if let problem = vm.problem, !problem.isEmpty {
+                        Text(problem)
+                            .font(.caption)
+                            .foregroundColor(.orange)
                     }
-                    Spacer()
+                } else {
+                    let status = session.controlStatus
+                    let canStart = status?.canStartSharedVM == true
+                    let canRestart = status?.canRestartSharedVM == true
+                    let canStop = (status?.runningVMCount ?? 0) > 0
+                    HStack {
+                        Button("Start Shared VM") {
+                            Task { await session.startSharedVM() }
+                        }
+                        .disabled(!canStart || session.isControllingVM)
+                        .help("Make the shared virtual machine available to bots.")
+                        Button("Restart Shared VM") {
+                            Task { await session.restartSharedVM() }
+                        }
+                        .disabled(!canRestart || session.isControllingVM)
+                        .help("Recreate and restart the shared Local VM.")
+                        Button("Stop Local VMs…", role: .destructive) {
+                            Task { await session.stopLocalVMs() }
+                        }
+                        .disabled(!canStop || session.isControllingVM)
+                        .help(canStop ? "Stop every virtual machine managed by this server." : "No local virtual machines are running.")
+                        if session.isControllingVM {
+                            ProgressView().controlSize(.small)
+                        }
+                        Spacer()
+                    }
                 }
-                Text(
-                    (status?.runningVMCount ?? 0) > 0
-                        ? "A stop reaches every VM this harness manages, not only the shared one."
-                        : "No local VM is running."
-                )
-                .font(.caption)
-                .foregroundColor(.secondary)
 
-                if let message = session.vmActionMessage {
+                let macSshOn = session.state.config?.localVm?.allowMacSsh
+                    ?? session.localVmStatus?.allowMacSsh
+                    ?? false
+                let macAlias = session.state.config?.localVm?.macSshAlias
+                    ?? session.localVmStatus?.macSshAlias
+                    ?? "mac"
+                Toggle("Allow Bots to SSH to Mac (`ssh \(macAlias)`)", isOn: Binding(
+                    get: { macSshOn },
+                    set: { next in
+                        Task { await session.setMacSshEnabled(next, alias: macAlias) }
+                    }
+                ))
+                .disabled(session.status == .disconnected)
+
+                if let message = session.localVmActionMessage ?? session.vmActionMessage {
                     Text(message)
                         .font(.caption)
                         .foregroundColor(.secondary)
+                }
+                if let error = session.localVmError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.red)
                 }
             }
             .padding(8)

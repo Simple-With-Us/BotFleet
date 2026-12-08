@@ -95,6 +95,14 @@ final class ProviderMarkRoutingTests: XCTestCase {
             ProviderMarkRouting.displayName(for: "mcodeAgent", model: nil),
             "MiniMax Code"
         )
+        XCTAssertEqual(
+            ProviderMarkRouting.displayName(for: "museAgent", model: "muse-wonder-1.0-contributor"),
+            "Muse"
+        )
+        XCTAssertEqual(
+            ProviderMarkRouting.displayName(for: "zcodeAcp", model: nil),
+            "ZCode"
+        )
     }
 
     func testModelNameRoutesWhenDriverIsGeneric() {
