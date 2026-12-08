@@ -105,3 +105,52 @@ PR [#1460](https://github.com/Simple-With-Us/BotFleet/pull/1460) (commit `644a3f
 MC owns the remaining app-native bot-import, driver, and credential composition.  The original P-BF-6 full session `01a18e51-fa5e-77a3-8d7b-b5baa414ab98` owns BF-2604, BF-2605, and BF-2606; AG owns BF-2515 and BF-2485 decommission; MM owns BF-2514.  [BotFleet PR #1544](https://github.com/Simple-With-Us/BotFleet/pull/1544) fixes the NativeEngineRecovery capacity stale-hold issue by clearing suppression only for the exact route when healthy sibling activity is observed; `NativeEngineRecovery.swift` implements the clearing and `NativeEngineRecoveryTests.swift` covers the regression.  This handoff records the merged code change, not runtime acceptance or new work ownership.
 
 This documentation update did not launch, install, or restart an app or service, and makes no assertion about which runtimes are currently running.  No runtime cutover or live acceptance is claimed.  Preserve the standalone Mac app and independently functional Linux backend.
+
+## Upstream Review Through v0.1.199
+
+Review window: OpenMausBot v0.1.193 through v0.1.199, released Dec 3-8, 2026, against the v0.1.192 baseline
+of Dec 2, 2026.  Each feature below was read in the upstream release notes and the pull request list of
+v0.1.199, then checked in the BotFleet tree.  The status column says what is true of the code, not what
+is planned.  Nothing here claims a port that has not landed.
+
+| Feature | Upstream | BotFleet status |
+|---|---|---|
+| A bot may use as many MCP servers as the install holds (the per-bot cap of 20 is gone, the install-wide limit of 100 remains) | v0.1.195, [#8574](https://github.com/milind-soni/OpenMausBot/pull/8574) | Ported in [#2363](https://github.com/Simple-With-Us/BotFleet/pull/2363): one `MAX_MCP_SERVERS` constant read by every enforcement site, raised to 100, with the cap on what a bot ends up with rather than on each field |
+| Per-message conversation actions in the native Mac app: emoji reactions, switching between the versions of a turn, editing a message, regenerating, retrying | Parity with the phone and the desktop app rather than an upstream change | Ported in [#2364](https://github.com/Simple-With-Us/BotFleet/pull/2364): the rules live in CompanionCore beside the phone's own rules, and the writes go through the same client calls the phone makes |
+| A native Mac composer that carries files, and a reply that can be played out loud | Parity with the phone and the desktop app rather than an upstream change | Ported in [#2365](https://github.com/Simple-With-Us/BotFleet/pull/2365): the picker, a drop and a paste, the rules for what may be attached in CompanionCore, and a play button that waits the way the phone's does while the harness is still making a clip |
+| Grok Build as one engine | v0.1.194 | Present: `server/drivers/acp/grok.ts` |
+| Kimi engine | v0.1.193 | Present: `server/drivers/acp/kimi.ts` |
+| MiniMax Code as a built-in ACP engine | v0.1.199, [#8638](https://github.com/milind-soni/OpenMausBot/pull/8638) | Present: `server/drivers/acp/mcode.ts` |
+| Gemini and Antigravity sign-in through Google's own CLI | v0.1.193 | Present: `server/drivers/antigravity.ts`.  BotFleet accepts agy 1.1.12 and 1.1.26; upstream asks for 1.5.1 or newer |
+| Tool search on every engine | v0.1.195 | Present by a different route: `server/mcp-directory.ts` offers `search_tools`, `describe_tool` and `call_tool` |
+| Turning automatic updates off | v0.1.193 | Present: `src/lib/automatic-update-setting.ts` |
+| The SuperGrok subscription engine | v0.1.196 | Not ported: `server/drivers/grok.ts` is the xAI API driver, and a SuperGrok subscription is a different credential BotFleet does not hold |
+| Claude bots on Anthropic's official Agent SDK | v0.1.195 | Not ported: `server/drivers/claude.ts` runs the Claude Code CLI.  An SDK runtime is a new driver with its own session and tool contract, not a setting |
+| Entra ID sign-in for custom MCP servers | v0.1.193 | Not ported: `server/mcp-oauth.ts` is a generic issuer flow and carries no directory provider |
+| The Office-network connector | v0.1.195, v0.1.199, [#8961](https://github.com/milind-soni/OpenMausBot/pull/8961) | Not ported: no Office connector exists in BotFleet to extend |
+| Setting up your own server from the app over SSH | v0.1.195 | Not ported: BotFleet ships the server as a package and runs it as a service, so the app has nothing to install over SSH |
+| A one-time link to share this computer | v0.1.195 | Not ported: the Mac app pairs through the harness and its own code, and a share link is a second way in |
+| Editable drafts a bot wrote | v0.1.193 | Not ported: BotFleet edits a message the person sent and edits a composer draft, which is a different thing from a draft card the bot authored |
+| `/btw` side questions | v0.1.194 | Not ported: the command needs a side turn that answers without joining the conversation, and BotFleet's turn machinery has no such path yet |
+| Video generation, voiceovers and the Video Studio skill | v0.1.194 | Not ported: BotFleet makes images; a clip needs a second paid surface, a spend cap and a preview card |
+| A per-bot image model and a daily image allowance | v0.1.198, [#8669](https://github.com/milind-soni/OpenMausBot/pull/8669), [#8831](https://github.com/milind-soni/OpenMausBot/pull/8831) | Not ported: the image key is shared, and a per-bot model plus an allowance is new state in the bot profile |
+| Script Skill Burgers | v0.1.198, [#8736](https://github.com/milind-soni/OpenMausBot/pull/8736) | Not ported: no counterpart in BotFleet |
+| Long jobs on a cloud computer | v0.1.198, [#8754](https://github.com/milind-soni/OpenMausBot/pull/8754) | Half present: the job host and the placement worker exist, and the script-runner half does not |
+| Composio apps for your own project key | v0.1.198, [#8780](https://github.com/milind-soni/OpenMausBot/pull/8780) | Not ported: the broker carries no per-project key |
+| Persian and Indonesian, and right-to-left text | v0.1.194, v0.1.199 | Not ported: BotFleet has no locale table, so this is a new string catalog for every surface rather than a translation of one |
+| A chat text size setting | v0.1.194 | Not ported: no appearance setting carries a text size |
+| Thread archive and an Archived chat section | v0.1.193, v0.1.194 | Half present: BotFleet archives bots, not threads |
+| Opening a document beside the chat, and leaving the bot a comment on a file | v0.1.199, [#8785](https://github.com/milind-soni/OpenMausBot/pull/8785), [#8786](https://github.com/milind-soni/OpenMausBot/pull/8786) | Not ported: the harness accepts the mimes, and the desktop renders pictures only |
+| Charts, choice cards and pages a bot posts unprompted | v0.1.199, [#8708](https://github.com/milind-soni/OpenMausBot/pull/8708) | Not ported: the message shape has no such card |
+| Saving a rendered diagram as SVG | v0.1.199, [#8549](https://github.com/milind-soni/OpenMausBot/pull/8549) | Half present: Mermaid diagrams render, and there is no SVG export |
+| A library of every bot's files in one window | v0.1.199, [#8534](https://github.com/milind-soni/OpenMausBot/pull/8534) | Not ported: no files index exists |
+| Reviewing a conversation for skills with `/refine` | v0.1.199, [#8782](https://github.com/milind-soni/OpenMausBot/pull/8782) | Not ported: the command has no counterpart |
+| Skills library usage counts | v0.1.198, [#8711](https://github.com/milind-soni/OpenMausBot/pull/8711) | Not ported: BotFleet counts no skill use, and its skills reach a bot as an index line plus files on disk rather than as one mounted instruction |
+| One routine running for several bots | v0.1.199, [#8470](https://github.com/milind-soni/OpenMausBot/pull/8470) | Not ported: a routine binds one bot, and a shared routine changes the run record and the scheduler together |
+| An MCP question card for details a task needs mid-way | v0.1.193 | Not ported: BotFleet's preset question card is a Codex question, not an MCP elicitation |
+| Privacy switches for usage data, a daily check-in and off-the-grid | v0.1.195 | Not ported: BotFleet has its own telemetry, its own outbox and Sentry, and those switches are a product decision the owner has not taken |
+
+The upstream features that extend Team Cloud, Cloud billing, computer lending and Tailscale have no BotFleet
+counterpart by design, and are not port debt.  The features above that read as missing are the ones BF-2769
+tracks, in the order they were judged worth doing.  One upstream change was read and not copied on purpose:
+upstream's `enterprise/` directory is not Apache 2.0, so nothing under it may be ported.
