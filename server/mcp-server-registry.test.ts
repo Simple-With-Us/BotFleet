@@ -340,6 +340,18 @@ describe("the count a bot ends up with", () => {
     expect(mcpServerCountProblem(config(shared), bot({ ownMcpServers: own }), { ownMcpServers: own })).toBeNull();
   });
 
+  it("does not count a bot's turned-off own servers against the cap", () => {
+    const shared: Record<string, JsonValue> = {};
+    for (let index = 0; index < 60; index += 1) shared[`s${index}`] = LOCAL;
+    const own: Record<string, StoredMcpServer> = {};
+    for (let index = 0; index < 60; index += 1) {
+      own[`o${index}`] = { command: "npx", args: [], env: {}, enabled: false };
+    }
+    // Every own server is turned off, so the bot mounts the sixty shared
+    // ones and nothing else: the cap is on what it mounts.
+    expect(mcpServerCountProblem(config(shared), bot({ ownMcpServers: own }), { ownMcpServers: own })).toBeNull();
+  });
+
   it("counts the shared servers a bot narrows to, not every shared server", () => {
     const shared: Record<string, JsonValue> = {};
     for (let index = 0; index < 60; index += 1) shared[`s${index}`] = LOCAL;
