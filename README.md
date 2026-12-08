@@ -5,17 +5,19 @@
 
 # BotFleet
 
-**Choose an Engine for Each Bot.**<br>
-**Bring the Accounts and Tools You Configure.**
+**Run a team of AI bots on a host you manage.**<br>
+**Choose a supported engine for each bot and review work by channel and task.**
 
 <sub>A friendly fork of <a href="https://github.com/milind-soni/OpenMausBot">OpenMausBot</a> — run a coordinated team of bots on your own computer, with an iPhone companion.  Every BotFleet-layer add-on is in testing.</sub>
 
 <br>
 <br>
 
-<a href="https://botfleet.app"><b>botfleet.app</b></a> &nbsp;·&nbsp; <a href="https://testflight.apple.com/join/ER6sPNMh">iPhone companion on TestFlight (public beta)</a> &nbsp;·&nbsp; <a href="https://simplewithus.com/">From Simple With Us</a> &nbsp;·&nbsp; <a href="https://github.com/Simple-With-Us/BotFleet">source</a> &nbsp;·&nbsp; <a href="https://github.com/milind-soni/OpenMausBot"><b>upstream OpenMausBot</b></a>
+<a href="https://botfleet.app"><b>botfleet.app</b></a> &nbsp;·&nbsp; <a href="https://github.com/Simple-With-Us/BotFleet/releases/latest">Latest native Mac beta</a> &nbsp;·&nbsp; <a href="https://simplewithus.com/">From Simple With Us</a> &nbsp;·&nbsp; <a href="https://github.com/Simple-With-Us/BotFleet">source</a> &nbsp;·&nbsp; <a href="https://github.com/milind-soni/OpenMausBot"><b>upstream OpenMausBot</b></a>
 
 </div>
+
+See the [BotFleet product page](https://simplewithus.com/botfleet/) for availability and earlier interface captures.
 
 ## What BotFleet Adds
 
@@ -24,7 +26,7 @@ These are features this fork layered on after OpenMausBot.  **All of them are in
 ### Messaging, companion, and desktop
 
 - **iMessage relay** — a Mac relay can connect bot group chats in Messages.app to BotFleet while its host service is running.
-- **iOS companion (public TestFlight)** — pairs with a running Mac host to show conversations and approvals.  Notification behavior depends on the Mac sidecar and iOS permissions; iPad runs in compatibility mode.
+- **iPhone companion (TestFlight beta)** — pairs with a configured host to show conversations and approvals.  The public beta is not accepting new testers as of December 8, 2026.  Notification behavior depends on the Mac sidecar and iOS permissions; iPad runs in compatibility mode.
 - **Nested conversations under channels** — renameable task threads live under their channel, can be moved, searched, and collapsed, with a custom word for "room" if you want one.
 - **Chat bubble and request-ID copy** — click a bubble to copy its text; hover and right-click also copy Request ID or Message ID.
 - **macOS menu bar tray** — a menu-bar extra keeps BotFleet reachable while the window is hidden.
