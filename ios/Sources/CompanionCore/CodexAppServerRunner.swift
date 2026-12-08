@@ -251,10 +251,13 @@ public actor CodexAppServerRunner: EngineDriver {
             }
             activeSessions[threadId]?.cancellation = cancellation
         }
-        await cancellation.value
+        // Release the thread before draining: if the process never exits,
+        // the entry must not keep later turns failing with turnAlreadyActive.
+        // The token guard leaves a replacement session untouched.
         if activeSessions[threadId]?.token == active.token {
             activeSessions.removeValue(forKey: threadId)
         }
+        await cancellation.value
     }
 
     private func clearSession(threadId: String, token: UUID) {
@@ -459,7 +462,7 @@ private actor CodexRpcCoordinator {
     private func handleServerRequest(msg: [String: Any], method: String) async {
         let rawId = msg["id"] ?? 0
         let params = (msg["params"] as? [String: Any]) ?? [:]
-        if method == "item/tool/requestUserInput" {
+        if method == "item/tool/requestUserInput", questionScope != nil {
             await handleUserInput(rawId: rawId, params: params)
             return
         }
@@ -472,6 +475,8 @@ private actor CodexRpcCoordinator {
             toolName = (params["tool"] as? String) ?? "mcp"
         } else if method == "item/fileChange/requestApproval" || method == "applyPatchApproval" {
             toolName = "edit"
+        } else if method == "item/tool/requestUserInput" {
+            toolName = "ask_user"
         } else {
             toolName = "shell"
         }
@@ -499,7 +504,7 @@ private actor CodexRpcCoordinator {
         let decision: CodexApprovalDecision
         if isOwnFileRead {
             decision = .accept
-        } else if fullAuto {
+        } else if fullAuto && method != "item/tool/requestUserInput" {
             decision = .accept
         } else if let approvalHandler {
             decision = await approvalHandler(reqId, toolName, description)
@@ -580,7 +585,7 @@ private actor CodexRpcCoordinator {
         let answers: [String: [String: [String]]]
         switch outcome {
         case .selected(let label): answers = [request.providerQuestionId: ["answers": [label]]]
-        case .timedOut: answers = [:]
+        case .timedOut: answers = [request.providerQuestionId: ["answers": [NativeMacPresetQuestions.timeoutNote]]]
         case .unavailable:
             await NativeCodexQuestionWrite.$validity.withValue(pendingQuestion.valid) {
                 await rejectQuestion(request.wireId)
@@ -637,7 +642,9 @@ private actor CodexRpcCoordinator {
         guard !settled else { return }
         let params = (msg["params"] as? [String: Any]) ?? [:]
         if method == "serverRequest/resolved" {
-            guard let pendingQuestion, matchesProviderThread(params),
+            // A missing threadId is not a mismatch: an older app-server omits
+            // it, and the request id alone identifies the withdrawn question.
+            guard let pendingQuestion, params["threadId"] == nil || matchesProviderThread(params),
                   CodexPresetWireID(params["requestId"]) == pendingQuestion.wireId,
                   params["turnId"] == nil || matchesProviderTurn(params["turnId"])
             else { return }
