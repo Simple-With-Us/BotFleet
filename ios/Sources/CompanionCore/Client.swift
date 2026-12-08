@@ -1082,8 +1082,8 @@ public struct CompanionClient: Sendable {
             func encode(to encoder: Encoder) throws {
                 var container = encoder.container(keyedBy: CodingKeys.self)
                 try container.encode(allowMacSsh, forKey: .allowMacSsh)
-                if let alias {
-                    try container.encode(alias, forKey: .macSshAlias)
+                if let macSshAlias {
+                    try container.encode(macSshAlias, forKey: .macSshAlias)
                 }
             }
 

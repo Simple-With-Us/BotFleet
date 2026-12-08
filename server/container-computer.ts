@@ -1621,7 +1621,7 @@ export async function ensureVmWorkspace(platform: NodeJS.Platform, target: Local
   // remapping, so when the harness runs as another UID (for example UID 1001)
   // the 0700 host directory would otherwise deny `/home/cua/workspace`.
   if (platform === "linux" && process.getuid?.() !== 1000) {
-    await run("setfacl", ["-m", "u:1000:rwx", "-d", "-m", "u:1000:rwx", target.workspaceDir]).catch(() => undefined);
+    await run("setfacl", ["-m", "u:1000:rwx,d:u:1000:rwx", target.workspaceDir]).catch(() => undefined);
   }
 }
 
