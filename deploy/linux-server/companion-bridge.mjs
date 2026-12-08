@@ -59,6 +59,10 @@ const PAIRED_PHONE_HARNESS_ROUTE_GROUPS = [
       ['PATCH', '/api/terminology', /^\/api\/terminology$/],
       ['PATCH', '/api/conversation-mode', /^\/api\/conversation-mode$/],
       ['PATCH', '/api/busy-send-default', /^\/api\/busy-send-default$/],
+      // The order of the sidebar's sections.  A list of display names and
+      // nothing else, so it gets the same narrow route the other display
+      // preferences get and /api/config stays write-closed to a phone.
+      ['PATCH', '/api/sidebar-section-order', /^\/api\/sidebar-section-order$/],
       ['PATCH', '/api/features', /^\/api\/features$/],
       ['PATCH', '/api/room-turn-timeout', /^\/api\/room-turn-timeout$/],
       ['PATCH', '/api/auto-update', /^\/api\/auto-update$/],
