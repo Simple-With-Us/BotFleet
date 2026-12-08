@@ -23,10 +23,6 @@ public actor NativeMacPresetQuestions {
         case unavailable
     }
 
-    /// The note a timed-out question is answered with, matching the server
-    /// driver's QUESTION_TIMEOUT_NOTE in server/drivers/codex.ts.
-    public static let timeoutNote = "No answer was given — use your best judgment."
-
     private struct Pending {
         let question: NativeCodexPresetQuestion
         let attempt: UUID
