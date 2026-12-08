@@ -52,6 +52,15 @@ struct MacBotEditorSheet: View {
                     Toggle("Notifications", isOn: $notifications)
                         .help("Allow notifications for this bot")
                     Section("Model") {
+                        if let active = target.bot?.activeModelSelection,
+                           active != target.bot?.modelSelection {
+                            // The harness may have moved the bot onto
+                            // another model, and the person should see which
+                            // one is running rather than only the one saved.
+                            Label("Running \(active.model) now", systemImage: "bolt.horizontal.circle")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
                         MacModelSelectionFields(
                             selection: $primaryModel,
                             roster: session.modelInstances
