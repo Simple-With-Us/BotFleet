@@ -121,6 +121,34 @@ public struct MacVersionPosition: Equatable, Sendable {
     public var label: String { "\(index + 1) of \(total)" }
 }
 
+/// The sibling versions of every turn starter in one transcript.
+///
+/// The versions of a turn are the other turn starters that share its
+/// parent, so a transcript holds one group per parent.  The groups are built
+/// once for a transcript and then read per message, so a transcript render
+/// does not rescan and sort the whole transcript for every row it draws.
+public struct MacVersionGroups: Equatable, Sendable {
+    /// The turn starters, by the parent they share.
+    private var groups: [String?: [Message]] = [:]
+
+    public init(transcript: [Message]) {
+        var grouped: [String?: [Message]] = [:]
+        for row in transcript {
+            guard row.role == .user || row.role == .system, row.kind == .text else { continue }
+            grouped[row.parentId, default: []].append(row)
+        }
+        for (parent, rows) in grouped {
+            groups[parent] = rows.sorted { $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at }
+        }
+    }
+
+    /// The sibling versions of one message, oldest first.
+    public func versions(of message: Message) -> [Message] {
+        guard message.role == .user || message.role == .system, message.kind == .text else { return [] }
+        return groups[message.parentId] ?? []
+    }
+}
+
 /// Everything the rules need to decide what one message offers.
 ///
 /// The context is built from what the client already holds, so the rules
@@ -143,6 +171,14 @@ public struct MacConversationActionContext: Equatable, Sendable {
     /// no branches to switch between, which is what the state says for a
     /// fleet that reports a chronological transcript.
     public var supportsBranches: Bool
+    /// The sibling versions of the whole transcript, indexed once.
+    ///
+    /// A caller that draws many rows of the same transcript builds this once
+    /// and hands it to every context, so the versions of a turn are read
+    /// from the index rather than rescanned and sorted per row.{NB} Nil falls
+    /// back to scanning the transcript, which is what a caller that has one
+    /// message and no transcript wants.
+    public var versionGroups: MacVersionGroups?
 
     public init(
         message: Message,
@@ -150,7 +186,8 @@ public struct MacConversationActionContext: Equatable, Sendable {
         transcript: [Message],
         bot: Bot?,
         canWrite: Bool,
-        supportsBranches: Bool = true
+        supportsBranches: Bool = true,
+        versionGroups: MacVersionGroups? = nil
     ) {
         self.message = message
         self.threadId = threadId
@@ -158,6 +195,7 @@ public struct MacConversationActionContext: Equatable, Sendable {
         self.bot = bot
         self.canWrite = canWrite
         self.supportsBranches = supportsBranches
+        self.versionGroups = versionGroups
     }
 
     // MARK: - Reading
@@ -203,6 +241,7 @@ public struct MacConversationActionContext: Equatable, Sendable {
     /// branches, so it offers no versions to switch between.
     public var versions: [Message] {
         guard supportsBranches else { return [] }
+        if let versionGroups { return versionGroups.versions(of: message) }
         return MacConversationActionContext.siblingVersions(of: message, in: transcript)
     }
 

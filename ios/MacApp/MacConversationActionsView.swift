@@ -195,14 +195,19 @@ extension MacSession {
     }
 
     /// What one message offers, read from the state the window already has.
-    func conversationContext(for message: Message, threadId: String) -> MacConversationActionContext {
+    func conversationContext(
+        for message: Message,
+        threadId: String,
+        versionGroups: MacVersionGroups? = nil
+    ) -> MacConversationActionContext {
         MacConversationActionContext(
             message: message,
             threadId: threadId,
             transcript: state.transcript(forThread: threadId),
             bot: conversationBot(forThread: threadId),
             canWrite: harnessClient != nil,
-            supportsBranches: state.conversationBranchesSupported
+            supportsBranches: state.conversationBranchesSupported,
+            versionGroups: versionGroups
         )
     }
 
