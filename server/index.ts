@@ -164,6 +164,11 @@ import {
 import { isTunnelWebhookPath, proxyTunnelWebhook } from "./hooks-tunnel-proxy.ts";
 import { botOffError, isBotOffError } from "./bot-stop-policy.ts";
 import {
+  answerSideQuestion, dropSideQuestion, sideQuestionDrop, sideQuestionRequest, SIDE_QUESTION_PATH,
+  type SideQuestionDeps,
+} from "./side-question.ts";
+import { sideConversations } from "./side-conversations.ts";
+import {
   BOT_OFF_CODE,
   BOT_OFF_REFUSAL,
   botIsOff,
@@ -13079,6 +13084,27 @@ async function runGracefulStop(context: string, options: {
 function botIsOffId(botId: string): boolean {
   return botIsOff(store.bot(botId));
 }
+
+/** A side question beside a conversation:  the person's own quick question,
+ *  answered on the bot's engine without touching the conversation it was
+ *  asked beside.  The answer never enters that conversation. */
+const sideQuestionDeps: SideQuestionDeps = {
+  ownerName: (botId, threadId) => {
+    const bot = store.bot(botId);
+    if (!bot) return null;
+    return store.taskByThread(botId, threadId) ? bot.name : null;
+  },
+  messages: (threadId) => store.activePath(threadId),
+  writer: (botId) => {
+    const bot = store.bot(botId);
+    const instance = bot ? registry.get(bot.modelSelection?.instanceId ?? "") : null;
+    if (!instance?.generateText) return null;
+    const generateText = instance.generateText.bind(instance);
+    return { generateText: (prompt: string) => generateText(prompt) };
+  },
+  refusal: (botId) => (botIsOffId(botId) ? "this bot is off" : null),
+  conversations: sideConversations,
+};
 /** A bot was just switched Off: settle what was waiting for it.
  *
  *  - Queued routine, webhook and resource receipts become `Skipped: this bot
@@ -14503,6 +14529,32 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       return routines!.remove(routineMatch[1])
         ? json(res, 200, { ok: true })
         : json(res, 404, { error: "no such routine" });
+    }
+    // ── a side question beside a conversation ──────────────────────────
+    if (path === SIDE_QUESTION_PATH && method === "POST") {
+      let body: unknown;
+      try {
+        body = await readBody(req, 64 * 1024);
+      } catch {
+        return json(res, 400, { error: "Send botId, threadId and text." });
+      }
+      const request = sideQuestionRequest.safeParse(body);
+      if (!request.success) return json(res, 400, { error: "Send botId, threadId and text." });
+      const result = await answerSideQuestion(sideQuestionDeps, request.data);
+      return json(res, result.status, result.body);
+    }
+    const sideQuestionEnd = path.match(/^\/api\/side-question\/([\w-]{1,100})$/);
+    if (sideQuestionEnd && method === "DELETE") {
+      let body: unknown;
+      try {
+        body = await readBody(req, 8 * 1024);
+      } catch {
+        return json(res, 400, { error: "Send botId and threadId." });
+      }
+      const owner = sideQuestionDrop.safeParse(body);
+      if (!owner.success) return json(res, 400, { error: "Send botId and threadId." });
+      const result = dropSideQuestion(sideQuestionDeps, sideQuestionEnd[1]!, owner.data);
+      return json(res, result.status, result.body);
     }
     // Acknowledge the unseen-failure backlog, or just one trigger's share of
     // it when a per-trigger badge is cleared.  A trigger that has been failing
