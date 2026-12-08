@@ -1268,7 +1268,7 @@ export const placementMessageSchemas = {
     ...fenced, jobId: z.string().min(1), leaseId: z.string().min(1), hostId,
     status: z.enum(["completed", "failed", "killed", "lost"]),
     exitCode: z.number().int().nullable(), signal: z.string().nullable(),
-    endedAt: z.number(), reason: z.string().max(1_000).optional(), output: placementOutputSchema.optional(),
+    endedAt: z.number(), reason: z.string().optional().transform((value) => value?.slice(0, 1_000)), output: placementOutputSchema.optional(),
   }).strict(),
 };
 
