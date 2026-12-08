@@ -1470,7 +1470,7 @@
     {"path":"server/mcp-gate-config.ts","category":"runtime","reason":"Import from server/drivers/antigravity.ts"},
     {"path":"server/mcp-gate.ts","category":"runtime-asset","reason":"Declared subprocess in server/proxy-paths.ts"},
     {"path":"server/mcp-http.ts","category":"runtime-asset","reason":"Import from server/mcp-remote-proxy.ts"},
-    {"path":"server/mcp-registry.ts","category":"runtime","reason":"Import from server/bot-profile.ts"},
+    {"path":"server/mcp-registry.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/mcp-remote-proxy.ts","category":"runtime-asset","reason":"Declared subprocess in server/proxy-paths.ts"},
     {"path":"server/mcp-schema-validator.ts","category":"runtime-asset","reason":"Import from server/mcp-remote-proxy.ts"},
     {"path":"server/mcp-server-config.ts","category":"runtime","reason":"Import from server/permission-allow-key.ts"},
