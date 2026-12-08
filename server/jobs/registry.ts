@@ -669,16 +669,24 @@ export class JobRegistry {
     return record ? this.snapshot(record) : this.deps.placementBridge?.getJob(id) ?? null;
   }
 
-  /** Placement snapshots are read once and reused until the bridge
-   *  publishes a change through placementJobsChanged: list() runs once per
-   *  thread per frame, so re-reading the controller's whole job set (and
-   *  every active job's payload spool) on each call multiplies one update
-   *  by the number of threads. */
+  /** Placement snapshots are read once and reused for the rest of the
+   *  current tick, and until the bridge publishes a change through
+   *  placementJobsChanged: list() runs once per thread per frame, so
+   *  re-reading the controller's whole job set (and every active job's
+   *  payload spool) on each call multiplies one update by the number of
+   *  threads.  The reuse never crosses a tick, so a later read always
+   *  reloads: the store is shared with other processes, whose commits no
+   *  in-process signal can see. */
   private placedJobsCache: JobSnapshot[] | null = null;
+  private placedJobsCacheGeneration = 0;
 
   private placedJobs(): JobSnapshot[] {
     if (this.placedJobsCache === null) {
+      const generation = ++this.placedJobsCacheGeneration;
       this.placedJobsCache = this.deps.placementBridge?.listJobs() ?? [];
+      queueMicrotask(() => {
+        if (this.placedJobsCacheGeneration === generation) this.placedJobsCache = null;
+      });
     }
     return this.placedJobsCache;
   }
@@ -718,6 +726,7 @@ export class JobRegistry {
   /** Publish controller state through the same thread frames as local jobs. */
   placementJobsChanged(threadIds: readonly string[]): void {
     // The bridge's state moved: the next read reloads the snapshot once.
+    this.placedJobsCacheGeneration += 1;
     this.placedJobsCache = null;
     const changedThreads = new Set(threadIds);
     for (const threadId of changedThreads) this.changed(threadId);

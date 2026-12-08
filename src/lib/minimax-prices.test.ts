@@ -22,13 +22,14 @@ describe("MiniMax published rates", () => {
     expect(minimaxPriceRows().map((row) => [row.model, row.input, row.cache, row.output, row.badge])).toEqual([
       ["MiniMax M3.1 Flash (512K)", "$0.30", "$0.06", "$1.20", "Default · 512K ctx"],
       ["MiniMax M3.1 Flash (1M)", "$0.30", "$0.06", "$1.20", "1M ctx"],
+      ["MiniMax M4 (1M)", "$0.80", "$0.05", "$3.10", "1M ctx"],
       ["MiniMax M2.7 Highspeed", "$0.60", "$0.06", "$2.40", "API"],
     ]);
   });
 
-  it("has exactly one row per catalog model id — MiniMax-M3.1-Flash, MiniMax-M3.1-Flash-1M, MiniMax-M2.7-highspeed", () => {
+  it("has exactly one row per catalog model id — MiniMax-M3.1-Flash, MiniMax-M3.1-Flash-1M, MiniMax-M4, MiniMax-M2.7-highspeed", () => {
     expect(Object.keys(MINIMAX_PRICE_PER_MILLION).sort()).toEqual(
-      ["MiniMax-M2.7-highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash-1M"].sort(),
+      ["MiniMax-M2.7-highspeed", "MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash-1M", "MiniMax-M4"].sort(),
     );
     // a coverage test can only force a decision when a model is ADDED to
     // the catalog with no row — it cannot, on its own, detect a model
@@ -36,7 +37,7 @@ describe("MiniMax published rates", () => {
     // driver's catalog, which is exactly what server/drivers/minimax.test.ts's
     // "has a real price row for every model in its own catalog" check is
     // for, against the driver's own live MinimaxDriver.models.
-    expect(minimaxPriceRows()).toHaveLength(3);
+    expect(minimaxPriceRows()).toHaveLength(4);
   });
 
   it("every row parses to finite, positive USD numbers", () => {

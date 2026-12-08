@@ -140,6 +140,7 @@ import {
   drainViewOf,
   inFlightCounts,
   carriedWorkIds,
+  HELD_SENDS_FILE,
   journalItemStillOwed,
   partitionByAge,
   readQueueJournal,
@@ -445,18 +446,21 @@ import { exportMessageSpeaker, promptWithReply, transcriptText } from "./replies
 import { lastInterruptedChatStarter, resumedDelegationChannel } from "./update-turn-starter.ts";
 import { createJobHost, type JobHost, type JobHostBody } from "./job-host.ts";
 import {
+  botOwnsSteerThread,
   cancelSteeredMessage,
   drainJobNotices,
   drainSteeredMessages,
   dropJobNotices,
   dropJobNoticesForBot,
   dropQueuedForOffBot,
+  dropSteeredMessages,
   dropSteeredMessagesForBot,
   pendingJobNotices,
   queueJobNotice,
   queueSteeredMessage,
   queuedMessageCount,
   queuedMessageCountFor,
+  queuedMessageIds,
   queuedMessageIdsForBot,
   restoreJobNotices,
   drainEveryReadyBatch,
@@ -1401,12 +1405,15 @@ const PLUGIN_SLUG = z.string().min(1).max(64).regex(/^[\w][\w-]*$/);
 const PLUGIN_PATH_PARAMS = z.tuple([PLUGIN_SLUG]);
 const PLUGIN_ITEM_PATH_PARAMS = z.tuple([PLUGIN_SLUG, PLUGIN_SLUG]);
 
+const CLIENT_NONCE_SCHEMA = z.uuid().length(36).optional();
+const CLIENT_NONCE_ERROR = "clientNonce must be a UUID";
 // Request schema for the explicit per-context send route.  Bodies are
 // untrusted input; the handler only ever sees parsed values.
 const PER_CONTEXT_SEND_BODY = z.object({
   text: z.unknown(),
   recording: z.unknown().optional(),
   idempotencyKey: z.unknown().optional(),
+  clientNonce: z.unknown().optional(),
   replyToId: z.unknown().optional(),
   source: z.unknown().optional(),
   senderVerified: z.unknown().optional(),
@@ -6981,17 +6988,18 @@ const relayQueuedMessageIds = new Set<string>();
 let unrestoredQueueJournal: HeldQueueEntry[] = placementRollbackReadOnly
   ? []
   : readQueueJournal(DATA_DIR, (line) => console.warn(line));
+let bootSteerQueueRestored = false;
 /** When each live queued send was first journaled, so rewriting the journal
  *  never makes an old send look new to the age rule. */
-const queuedFirstSeen = new Map<string, number>();
+let queuedFirstSeen = new Map<string, number>();
 
-function steerJournalEntries(): HeldQueueEntry[] {
+function steerJournalEntries(queued: readonly SteerQueueSnapshot[], firstSeen: Map<string, number>): HeldQueueEntry[] {
   const now = Date.now();
-  const live = snapshotSteerQueue().map((entry): HeldQueueEntry => {
+  const live = queued.map((entry): HeldQueueEntry => {
     let heldAt = now;
     const items = entry.items.map((item): HeldQueueEntry["items"][number] => {
-      const seen = queuedFirstSeen.get(item.messageId) ?? now;
-      queuedFirstSeen.set(item.messageId, seen);
+      const seen = firstSeen.get(item.messageId) ?? now;
+      firstSeen.set(item.messageId, seen);
       heldAt = Math.min(heldAt, item.committed ? item.committed.heldAt : seen);
       const held: HeldQueueEntry["items"][number] = {
         messageId: item.messageId,
@@ -6999,6 +7007,7 @@ function steerJournalEntries(): HeldQueueEntry[] {
         prompt: item.prompt,
         relayed: item.committed ? item.committed.relayed : Boolean(item.relayed) || relayQueuedMessageIds.has(item.messageId),
       };
+      if (item.clientNonce) held.clientNonce = item.clientNonce;
       if (item.replyToId) held.replyToId = item.replyToId;
       if (item.linqChatId) held.linqChatId = item.linqChatId;
       if (item.automationSource) held.automationSource = item.automationSource;
@@ -7008,37 +7017,45 @@ function steerJournalEntries(): HeldQueueEntry[] {
     return { botId: entry.botId, threadId: entry.threadId, heldAt, items };
   });
   const liveIds = new Set(live.flatMap((entry) => entry.items.map((item) => item.messageId)));
-  for (const id of queuedFirstSeen.keys()) if (!liveIds.has(id)) queuedFirstSeen.delete(id);
+  for (const id of firstSeen.keys()) if (!liveIds.has(id)) firstSeen.delete(id);
   return [...live, ...unrestoredQueueJournal];
 }
 
 /** Why the last journal write failed, or null when it succeeded.  A queued
- *  send is only acknowledged while this is null: a send the journal could not
- *  save is refused, not accepted into a memory-only queue. */
+ *  send or its cancellation is only acknowledged after a successful write. */
 let steerJournalFailure: string | null = null;
-function writeSteerJournal() {
-  if (placementRollbackReadOnly) return;
-  const failure = writeQueueJournal(DATA_DIR, steerJournalEntries());
+function writeSteerJournal(proposed?: readonly SteerQueueSnapshot[]): boolean {
+  if (placementRollbackReadOnly) return false;
+  // A failed cancellation also leaves the original entries' ages unchanged.
+  const firstSeen = proposed ? new Map(queuedFirstSeen) : queuedFirstSeen;
+  const failure = writeQueueJournal(DATA_DIR, steerJournalEntries(proposed ?? snapshotSteerQueue(), firstSeen));
+  if (!failure && proposed) queuedFirstSeen = firstSeen;
   // Only the error code is logged: nothing a user wrote ever reaches a log line.
   // SAFETY: the journal writer only reports fs errors, which carry an optional string code.
   steerJournalFailure = failure ? ((failure as NodeJS.ErrnoException).code ?? failure.name) : null;
   if (failure) console.warn(`[steer-queue] could not write the crash journal (${steerJournalFailure})`);
+  return failure === null;
 }
 setSteerQueueObserver(writeSteerJournal);
+
+function queuedThreadStillOwned(entry: Pick<SteerQueueSnapshot, "botId" | "threadId">): boolean {
+  const bot = store.bot(entry.botId);
+  return bot !== null && botOwnsSteerThread(bot, entry.threadId);
+}
 
 /** What the last run's journal still holds that is not already running or
  *  carried: a send that was drained into its thread before the journal caught
  *  up (its `queueId` is on a transcript line), or that an update carried, is
  *  dropped here so nothing runs twice. */
-function takeRecoveredQueueJournal(carried: HeldWork): HeldQueueEntry[] {
+function recoverQueueJournalEntries(carried: HeldWork): HeldQueueEntry[] {
   const carriedIds = carriedWorkIds(carried);
   const recovered: HeldQueueEntry[] = [];
   for (const entry of unrestoredQueueJournal) {
+    if (!queuedThreadStillOwned(entry)) continue;
     const inThread = new Set(store.messagesFor(entry.threadId).flatMap((message) => (message.queueId ? [message.queueId] : [])));
     const items = entry.items.filter((item) => journalItemStillOwed(item, carriedIds, inThread, (messageId) => store.hasMessage(entry.threadId, messageId)));
     if (items.length > 0) recovered.push({ ...entry, items });
   }
-  unrestoredQueueJournal = [];
   return recovered;
 }
 
@@ -7051,6 +7068,7 @@ function takeRelayMark(threadId: string, excludeIds: readonly string[]): boolean
 
 /** Run one drained batch: the turn typing the same words would have run. */
 function runQueuedSend(send: Omit<HeldSend, "heldAt">, userMessage: Message, heldAt = Date.now()) {
+  if (!queuedThreadStillOwned(send)) return;
   // A plain attended turn — no automationSource, no unattended, no comms
   // depth: exactly what typing the same words into an idle bot would run.
   // Drain just appended the held lines; userMessage keeps startTurn
@@ -7067,8 +7085,9 @@ function runQueuedSend(send: Omit<HeldSend, "heldAt">, userMessage: Message, hel
     // turn), or an update fenced in between: the words are in the thread
     // already, so they wait again, at the head of the line, as the batch they
     // are.  Never an error line for a send that simply was not its turn yet.
+    if (!queuedThreadStillOwned(send)) return;
     const message = err instanceof Error ? err.message : String(err);
-    if (store.bot(send.botId) && (/already working/i.test(message) || /quiescing for an update/i.test(message))) {
+    if (/already working/i.test(message) || /quiescing for an update/i.test(message)) {
       restoreSteeredEntries([committedEntry(send, heldAt)]);
       return;
     }
@@ -7156,12 +7175,12 @@ function commitHeldSends(): HeldSend[] {
  *  and a send whose bot something else took first (a routine, a resumed turn)
  *  waits for it.  Too-old work is written into its thread unrun, so the words
  *  are never lost (HELD_SENDS_MAX_AGE_MS). */
-function restoreHeldWork(work: HeldWork, context: string) {
+function restoreHeldWork(work: HeldWork, context: string, { saveJournal = true } = {}) {
   const now = Date.now();
   const sends = partitionByAge(work.sends, now);
   const queued = partitionByAge(work.queued, now);
   for (const send of sends.stale) {
-    if (!store.bot(send.botId)) continue;
+    if (!queuedThreadStillOwned(send)) continue;
     store.appendMessage(send.threadId, {
       role: "bot",
       kind: "activity",
@@ -7172,10 +7191,14 @@ function restoreHeldWork(work: HeldWork, context: string) {
     });
   }
   for (const entry of queued.stale) {
-    if (!store.bot(entry.botId)) continue;
+    if (!queuedThreadStillOwned(entry)) continue;
     for (const item of entry.items) {
       if (item.committed) continue; // already in the thread
-      store.appendMessage(entry.threadId, { role: "user", kind: "text", text: item.text, replyToId: item.replyToId });
+      const message: Omit<Message, "id" | "at"> = {
+        role: "user", kind: "text", text: item.text, replyToId: item.replyToId, queueId: item.messageId,
+      };
+      if (item.clientNonce) message.clientNonce = item.clientNonce;
+      store.appendMessage(entry.threadId, message);
     }
     store.appendMessage(entry.threadId, {
       role: "bot",
@@ -7229,7 +7252,7 @@ function restoreHeldWork(work: HeldWork, context: string) {
   }
   const pending: Array<{ heldAt: number; entry: SteerQueueSnapshot }> = [];
   for (const send of sends.run) {
-    if (!store.bot(send.botId)) continue;
+    if (!queuedThreadStillOwned(send)) continue;
     if (!store.hasMessage(send.threadId, send.userMessageId)) {
       console.log(`[${context}] held message for bot ${send.botId} is no longer in its thread; nothing to run`);
       continue;
@@ -7237,7 +7260,7 @@ function restoreHeldWork(work: HeldWork, context: string) {
     pending.push({ heldAt: send.heldAt, entry: committedEntry(send, send.heldAt) });
   }
   for (const entry of queued.run) {
-    if (!store.bot(entry.botId)) continue;
+    if (!queuedThreadStillOwned(entry)) continue;
     for (const item of entry.items) if (item.relayed && !item.committed) relayQueuedMessageIds.add(item.messageId);
     // Keep the send's true age: without this the next journal rewrite would
     // treat every restored send as first seen now and reset its clock.
@@ -7249,6 +7272,7 @@ function restoreHeldWork(work: HeldWork, context: string) {
         botId: entry.botId,
         items: entry.items.map((item) => {
           const restored: SteerQueueSnapshot["items"][number] = { messageId: item.messageId, text: item.text, prompt: item.prompt };
+          if (item.clientNonce) restored.clientNonce = item.clientNonce;
           if (item.replyToId) restored.replyToId = item.replyToId;
           if (item.linqChatId) restored.linqChatId = item.linqChatId;
           if (item.relayed && !item.committed) restored.relayed = true;
@@ -7272,7 +7296,7 @@ function restoreHeldWork(work: HeldWork, context: string) {
     if (line) line.items.push(...entry.items);
     else byThread.set(entry.threadId, { ...entry, items: [...entry.items] });
   }
-  restoreSteeredEntries([...byThread.values()]);
+  restoreSteeredEntries([...byThread.values()], saveJournal);
   const total = work.sends.length + work.queued.length;
   if (total > 0) {
     console.log(`[${context}] requeued ${pending.length} held batch(es) on ${byThread.size} thread(s), ${sends.stale.length + queued.stale.length} too old to run`);
@@ -7321,6 +7345,7 @@ async function startTurn(
     cardContinuation?: boolean;
     /** Earlier text message this user turn is replying to. */
     replyTo?: Message;
+    clientNonce?: string;
     /** Linq chat that originated this turn; bound after sendTurn returns a turnId. */
     linqChatId?: string;
     recording?: Message["recording"];
@@ -7600,21 +7625,23 @@ async function startTurn(
       command: { id: opts.command.id, name: opts.command.name, source: "engine", role: "invocation", surface: opts.command.surface },
     });
   }
+  if (!userMessage && opts?.cardContinuation) {
+    userMessage = { id: `card-${randomUUID()}`, at: Date.now(), role: "user", kind: "text", text };
+  }
   if (!userMessage) {
-    const storedRole = opts?.automationSource ? "system" : "user";
-    userMessage = opts?.cardContinuation
-      ? { id: `card-${randomUUID()}`, at: Date.now(), role: "user", kind: "text", text }
-      : store.appendMessage(threadId, {
-          role: storedRole,
-          kind: "text",
-          text,
-          replyToId: opts?.replyTo?.id,
-          recording: opts?.recording,
-          automationSource: opts?.automationSource,
-          from: opts?.from,
-          comm: opts?.comm,
-          toolPolicy: turnToolPolicy,
-        });
+    const message: Omit<Message, "id" | "at"> = {
+      role: opts?.automationSource ? "system" : "user",
+      kind: "text",
+      text,
+      replyToId: opts?.replyTo?.id,
+      recording: opts?.recording,
+      automationSource: opts?.automationSource,
+      from: opts?.from,
+      comm: opts?.comm,
+      toolPolicy: turnToolPolicy,
+    };
+    if (message.role === "user" && opts?.clientNonce) message.clientNonce = opts.clientNonce;
+    userMessage = store.appendMessage(threadId, message);
   }
   if (capabilityWarn) {
     // A notice row's headline is tool.target (the verb for this kind is
@@ -10994,7 +11021,10 @@ async function runGroupMemberTurn(
   return true;
 }
 
-function startGroupTurn(groupId: string, text: string, replyTo?: Message, recording?: Message["recording"]) {
+function startGroupTurn(
+  groupId: string, text: string,
+  { replyTo, recording, clientNonce }: { replyTo?: Message; recording?: Message["recording"]; clientNonce?: string },
+) {
   const group = store.group(groupId);
   if (!group) throw Object.assign(new Error("no such group"), { status: 404 });
   if (roomSetupPending(group)) {
@@ -11003,7 +11033,11 @@ function startGroupTurn(groupId: string, text: string, replyTo?: Message, record
   // Capture the active thread once. Every queued responder below is bound to
   // this task even if another client asks to switch later.
   const threadId = group.threadId;
-  store.appendMessage(threadId, { role: "user", kind: "text", text, replyToId: replyTo?.id, recording });
+  const message: Omit<Message, "id" | "at"> = {
+    role: "user", kind: "text", text, replyToId: replyTo?.id, recording,
+  };
+  if (clientNonce) message.clientNonce = clientNonce;
+  store.appendMessage(threadId, message);
   if (!group.dm) store.titleGroupTaskFromFirstMessage(group.id, text, threadId);
 
   const members = group.memberIds
@@ -15741,6 +15775,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (body.recording !== undefined && !recording) return json(res, 400, { error: "recording must be a saved WAV attachment" });
       const idempotencyKey = idempotencyKeyFrom(body.idempotencyKey);
       if (idempotencyKey === null) return json(res, 400, { error: IDEMPOTENCY_KEY_ERROR });
+      const nonce = CLIENT_NONCE_SCHEMA.safeParse(body.clientNonce);
+      if (!nonce.success) return json(res, 400, { error: CLIENT_NONCE_ERROR });
       const expectedThreadId = body.threadId ?? group.threadId;
       const scopedIdempotencyKey = idempotencyKey && `channel:${group.id}:${expectedThreadId}:${idempotencyKey}`;
       if (expectedThreadId !== group.threadId) {
@@ -15760,13 +15796,15 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         (msg) => msg.text?.trim() === text || (text.length > 50 && msg.text?.trim().includes(text)),
       );
       if (isSelfEcho) {
+        const replay = scopedIdempotencyKey && await replayMessageReply(scopedIdempotencyKey);
+        if (replay) return json(res, replay.status, replay.body);
         console.warn(`[inbound-message] DROPPING duplicate channel self-echo for channel ${group.name} (${group.id})`);
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
 
       const replyTo = resolveReplyTarget(group.threadId, body.replyToId);
       const reply = await replyOnce(scopedIdempotencyKey, async () => {
-        startGroupTurn(group.id, text, replyTo, recording);
+        startGroupTurn(group.id, text, { replyTo, recording, clientNonce: nonce.data });
         return { status: 202, body: { ok: true } };
       });
       return json(res, reply.status, reply.body);
@@ -16997,6 +17035,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (body.recording !== undefined && !recording) return json(res, 400, { error: "recording must be a saved WAV attachment" });
       const idempotencyKey = idempotencyKeyFrom(body.idempotencyKey);
       if (idempotencyKey === null) return json(res, 400, { error: IDEMPOTENCY_KEY_ERROR });
+      const nonce = CLIENT_NONCE_SCHEMA.safeParse(body.clientNonce);
+      if (!nonce.success) return json(res, 400, { error: CLIENT_NONCE_ERROR });
       const expectedThreadId = body.threadId ?? bot.threadId;
       const scopedIdempotencyKey = idempotencyKey && `bot:${bot.id}:${expectedThreadId}:${idempotencyKey}`;
       if (expectedThreadId !== bot.threadId) {
@@ -17058,11 +17098,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return botText === rawText || (rawText.length > 50 && botText.includes(rawText));
       });
       if (isSelfEcho) {
+        const replay = scopedIdempotencyKey && await replayMessageReply(scopedIdempotencyKey);
+        if (replay) return json(res, replay.status, replay.body);
         console.warn(`[inbound-message] DROPPING duplicate self-echo for bot ${bot.name} (${bot.id})`);
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
 
-      const replyTo = resolveReplyTarget(bot.threadId, body.replyToId);
+      const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
       // Text that arrived over iMessage or Linq came from somewhere the
       // harness did not choose: a stranger's phone, not the owner's
       // keyboard.  Running it as an ATTENDED turn let Auto mode and
@@ -17071,9 +17113,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // message dispatches unattended and the approval layer still asks.
       // An owner-typed message is untouched: it stays attended.
       const relaySourced = fromImessage || fromLinq;
+      const clientNonce = relaySourced ? undefined : nonce.data;
       const deliver = async (): Promise<RouteReply> => {
-        // Steering/queueing does not preserve message metadata. A recorded
-        // turn waits for idle rather than pretending its audio was retained.
+        // A recorded turn waits for idle because steering and queueing
+        // cannot retain its audio attachment.
         if (recording && bot.busy) return { status: 409, body: { error: "wait for the current turn before sending a recording" } };
         // An update is waiting for work in flight to finish, and a new turn
         // on an idle bot is new work: the words wait in the same queue a busy
@@ -17099,26 +17142,35 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             instance.adapter.steer
           ) {
             const steered = await instance.adapter
-              .steer(bot.threadId, promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User"))
+              .steer(expectedThreadId, promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User"))
               .catch(() => false);
+            const ownsThread = queuedThreadStillOwned({ botId: bot.id, threadId: expectedThreadId });
             if (steered) {
-              // A steer from a relay joins a turn the owner may be watching,
-              // so it must not clear the unattended mark: the card is the
-              // only thing standing between a stranger's text and Auto mode.
-              if (relaySourced) markUnattended(bot.id);
-              else clearUnattended(bot.id);
-              store.appendMessage(bot.threadId, {
-                role: "user",
-                kind: "text",
-                text,
-                replyToId: replyTo?.id,
-                steered: true,
-                ...(fromImessage ? { automationSource: "imessage" as const } : {}),
-              });
+              // The provider accepted the steer even if the conversation was removed during the write.
+              if (ownsThread) {
+                // A steered relay prompt still needs the unattended approval guard.
+                if (relaySourced) markUnattended(bot.id);
+                else clearUnattended(bot.id);
+                const message: Omit<Message, "id" | "at"> = {
+                  role: "user",
+                  kind: "text",
+                  text,
+                  replyToId: replyTo?.id,
+                  steered: true,
+                  ...(fromImessage ? { automationSource: "imessage" as const } : {}),
+                };
+                if (clientNonce) message.clientNonce = clientNonce;
+                store.appendMessage(expectedThreadId, message);
+              }
               return { status: 202, body: { ok: true, steered: true } };
+            }
+            if (!ownsThread) {
+              return { status: 409, body: { error: "the bot switched tasks before it could receive the message" } };
             }
           }
           const queued = queueSteeredMessage(bot, text, {
+            threadId: expectedThreadId,
+            clientNonce,
             replyToId: replyTo?.id,
             prompt: promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User"),
             linqChatId,
@@ -17128,13 +17180,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           if (steerJournalFailure) {
             // Not durable: refuse rather than acknowledge a send a crash would lose.
             const failedWith = steerJournalFailure;
-            cancelSteeredMessage(bot.threadId, queued.id);
+            cancelSteeredMessage(bot.id, expectedThreadId, queued.id);
             return { status: 503, body: { error: `could not save the queued message (${failedWith}); send it again` } };
           }
           if (relaySourced) relayQueuedMessageIds.add(queued.id);
           // The same answer a busy bot's queued send gets: the client's
           // response schema is strict, and the pending chip is already right.
-          return { status: 202, body: { ok: true, queued: true, queueId: queued.id, threadId: bot.threadId } };
+          return { status: 202, body: { ok: true, queued: true, queueId: queued.id, threadId: expectedThreadId } };
         }
         // `automationSource` is the richer half and is what the transcript
         // and the prompt boundary read: it stores the message as `system`
@@ -17144,6 +17196,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         // on its own.  `unattended` is passed as well because a Linq-sourced
         // turn has no `automationSource` value and still must not be attended.
         await startTurn(bot.id, text, {
+          threadId: expectedThreadId,
+          clientNonce,
           replyTo,
           linqChatId,
           recording,
@@ -17176,8 +17230,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!bot) return json(res, 404, { error: "no such bot" });
       if (botIsOff(bot)) return json(res, 409, { error: BOT_OFF_REFUSAL, code: BOT_OFF_CODE });
       const targetThreadId = m[2];
-      const ownedThreads = [bot.threadId, ...(bot.tasks ?? []).map((task) => task.threadId)];
-      if (!ownedThreads.includes(targetThreadId)) return json(res, 404, { error: "no such thread for this bot" });
+      if (!botOwnsSteerThread(bot, targetThreadId)) return json(res, 404, { error: "no such thread for this bot" });
       if (targetThreadId === bot.threadId) {
         return json(res, 400, { error: "this is the active thread — post to /api/bots/:id/messages instead" });
       }
@@ -17185,6 +17238,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (body.recording !== undefined && !recording) return json(res, 400, { error: "recording must be a saved WAV attachment" });
       const idempotencyKey = idempotencyKeyFrom(body.idempotencyKey);
       if (idempotencyKey === null) return json(res, 400, { error: IDEMPOTENCY_KEY_ERROR });
+      const nonce = CLIENT_NONCE_SCHEMA.safeParse(body.clientNonce);
+      if (!nonce.success) return json(res, 400, { error: CLIENT_NONCE_ERROR });
       const scopedIdempotencyKey = idempotencyKey && `bot:${bot.id}:${targetThreadId}:${idempotencyKey}`;
       const userAgent = Array.isArray(req.headers["user-agent"]) ? req.headers["user-agent"][0] : req.headers["user-agent"] ?? "unknown";
       const origin = req.headers.origin ?? "direct";
@@ -17223,17 +17278,21 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return botText === rawText || (rawText.length > 50 && botText.includes(rawText));
       });
       if (isSelfEcho) {
+        const replay = scopedIdempotencyKey && await replayMessageReply(scopedIdempotencyKey);
+        if (replay) return json(res, replay.status, replay.body);
         console.warn(`[inbound-message] DROPPING duplicate self-echo for bot ${bot.name} (${bot.id})`);
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
       const replyTo = resolveReplyTarget(targetThreadId, body.replyToId);
       const relaySourced = fromImessage || fromLinq;
+      const clientNonce = relaySourced ? undefined : nonce.data;
       const deliver = async (): Promise<RouteReply> => {
         if (recording && bot.busy) return { status: 409, body: { error: "wait for the current turn before sending a recording" } };
         const holdForUpdate = !bot.busy && !recording && updateDrain.active;
         if (bot.busy || holdForUpdate) {
           const queued = queueSteeredMessage(bot, text, {
             threadId: targetThreadId,
+            clientNonce,
             replyToId: replyTo?.id,
             prompt: promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User"),
             linqChatId,
@@ -17243,7 +17302,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           if (steerJournalFailure) {
             // Not durable: refuse rather than acknowledge a send a crash would lose.
             const failedWith = steerJournalFailure;
-            cancelSteeredMessage(targetThreadId, queued.id);
+            cancelSteeredMessage(bot.id, targetThreadId, queued.id);
             return { status: 503, body: { error: `could not save the queued message (${failedWith}); send it again` } };
           }
           if (relaySourced) relayQueuedMessageIds.add(queued.id);
@@ -17251,6 +17310,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         }
         await startTurn(bot.id, text, {
           threadId: targetThreadId,
+          clientNonce,
           replyTo,
           linqChatId,
           recording,
@@ -17271,13 +17331,26 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // A per-context send queues against its own thread, so the active
       // thread's queue is not the only place a queued id can live.
       const queuedThreads = [bot.threadId, ...(bot.tasks ?? []).map((task) => task.threadId)];
-      if (!queuedThreads.some((threadId) => cancelSteeredMessage(threadId, queueId))) {
-        return json(res, 404, { error: "no such queued message" });
+      for (const threadId of queuedThreads) {
+        const result = cancelSteeredMessage(bot.id, threadId, queueId, writeSteerJournal);
+        if (result === "missing") continue;
+        if (result === "journal_failed") {
+          return json(res, 503, { error: "could not cancel the queued message; try again" });
+        }
+        // A cancelled relayed message must not leave a mark for later drains.
+        relayQueuedMessageIds.delete(queueId);
+        return json(res, 200, { ok: true });
       }
-      // A cancelled relayed message must not leave a mark behind: the next
-      // drain of this thread would then run an owner's words unattended.
-      relayQueuedMessageIds.delete(queueId);
-      return json(res, 200, { ok: true });
+      if (!bootSteerQueueRestored) {
+        const parked = unrestoredQueueJournal.some((entry) =>
+          entry.botId === bot.id && queuedThreads.includes(entry.threadId) &&
+          entry.items.some((item) => item.messageId === queueId),
+        );
+        if (parked || existsSync(join(DATA_DIR, HELD_SENDS_FILE))) {
+          return json(res, 503, { error: "queued messages are still being restored; try again" });
+        }
+      }
+      return json(res, 404, { error: "no such queued message" });
     }
 
     // edit a user message → fork the conversation there and rerun the turn.
@@ -17761,6 +17834,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       const updated = store.deleteTask(m[1], m[2]);
       if (!updated) return json(res, 400, { error: "a bot keeps at least one task" });
+      for (const id of queuedMessageIds(m[2]!)) relayQueuedMessageIds.delete(id);
+      dropSteeredMessages(m[2]!);
       for (const dir of TRANSCRIPT_LOG_DIRS) removeTranscriptLogs(dir, [m[2]!]);
       stopJobsForDeleted([m[2]!], "its conversation was deleted");
       const fresh = botWithThread(updated);
@@ -21308,12 +21383,13 @@ if (!placementRollbackReadOnly) setTimeout(() => {
     .catch((error) => console.error("[boot-recovery] failed:", error))
     .finally(() => {
       const carried = takeHeldWork(DATA_DIR, (line) => console.warn(line));
-      const recovered = takeRecoveredQueueJournal(carried);
+      const recovered = recoverQueueJournalEntries(carried);
       if (recovered.length > 0) console.warn(`[boot-recovery] ${recovered.length} queued send batch(es) survived a crash in the journal`);
-      restoreHeldWork({ ...carried, queued: [...carried.queued, ...recovered] }, "update-held");
-      // The journal must now say what is in memory, even when nothing changed
-      // the queue (a too-old send was written into its thread instead).
+      restoreHeldWork({ ...carried, queued: [...carried.queued, ...recovered] }, "update-held", { saveJournal: false });
+      // Keep the old file until every thread has been restored in memory.
+      unrestoredQueueJournal = [];
       writeSteerJournal();
+      bootSteerQueueRestored = true;
       drainQueuedSends();
       drainRoomQueue();
     });

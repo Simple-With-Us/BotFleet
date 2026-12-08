@@ -99,6 +99,35 @@ describe("PlacementWorkerRuntime", () => {
     });
   });
 
+  it("coalesces overlapping registration refusals and samples again on the next heartbeat", async () => {
+    const { dir, spool, mockClient, now } = fixtureEnv();
+    const reRegister: WorkerCallOutcome<HeartbeatReply> = {
+      outcome: "refused", status: 409, reason: "A current worker registration is required", registrationRequired: true,
+    };
+    mockClient.heartbeat.mockResolvedValueOnce(reRegister).mockResolvedValueOnce(reRegister);
+    let finishRegistration!: (outcome: WorkerCallOutcome<RegisterReply>) => void;
+    mockClient.register.mockReturnValueOnce(new Promise((resolve) => { finishRegistration = resolve; }));
+    let sampledAt = 0;
+    const runtime = new PlacementWorkerRuntime({
+      client: mockClient, spool, hostId: workerId, capabilities: ["shell"], dataDir: dir,
+      sampleProvider: () => ({ ...sample, at: ++sampledAt }),
+      admissionProvider: () => ({ admit: true }), spawnJob: vi.fn(), stopJob: vi.fn(), now,
+    });
+    const first = runtime.tickHeartbeat();
+    const second = runtime.tickHeartbeat();
+    await Promise.resolve();
+    expect(mockClient.register).toHaveBeenCalledTimes(1);
+    expect(mockClient.register).toHaveBeenCalledWith({ capabilities: ["shell"], sample: { ...sample, at: 3 } });
+    finishRegistration({ outcome: "accepted", reply: { accepted: true, controllerId, epoch: 1 } });
+    await Promise.all([first, second]);
+    expect(mockClient.heartbeat).toHaveBeenCalledTimes(2);
+    expect(runtime.isRegistered()).toBe(true);
+
+    await runtime.tickHeartbeat();
+    expect(mockClient.register).toHaveBeenCalledTimes(1);
+    expect(mockClient.heartbeat).toHaveBeenLastCalledWith({ leases: [], admission: { admit: true }, sample: { ...sample, at: 4 } });
+  });
+
   it("sends heartbeats and acknowledges pending stops from controller", async () => {
     const { dir, spool, mockClient, now } = fixtureEnv();
     const stopped: string[] = [];

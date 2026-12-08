@@ -296,6 +296,7 @@ public struct CompanionSearchItem: Codable, Sendable, Equatable, Identifiable {
 /// Search response envelope for `GET /api/search`.
 public struct CompanionSearchResponse: Codable, Sendable, Equatable {
     public let results: [CompanionSearchItem]
+    public let hits: [SearchHit]?
 }
 
 // MARK: - Native APNs ES256 Provider
@@ -1712,9 +1713,30 @@ public actor NativeCompanionServer {
         let limit = min(max(requestedLimit, 1), Self.maxSearchLimit)
 
         do {
-            let hits = try await database.search(query: query, inThread: threadId, limit: limit)
-            let items = hits.map(CompanionSearchItem.init(from:))
-            return .json(200, CompanionSearchResponse(results: items))
+            let marker = UUID().uuidString
+            let startMarker = "\u{E000}\(marker)"
+            let endMarker = "\u{E001}\(marker)"
+            let page = try await database.companionSearch(
+                query: query, inThread: threadId, limit: limit, snippetStart: startMarker, snippetEnd: endMarker
+            )
+            let hits = page.hits.map { message, threadID, highlighted, owner in
+                var match = NSRange(location: 0, length: 0)
+                if let start = highlighted.range(of: startMarker),
+                   let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {
+                    match = NSRange(
+                        location: highlighted[..<start.lowerBound].utf16.count,
+                        length: highlighted[start.upperBound..<end.lowerBound].utf16.count
+                    )
+                }
+                let snippet = highlighted.replacingOccurrences(of: startMarker, with: "")
+                    .replacingOccurrences(of: endMarker, with: "")
+                return SearchHit(
+                    threadId: threadID, messageId: message.id, at: message.at, role: message.role, kind: message.kind,
+                    snippet: snippet, matchStart: match.location, matchLength: match.length,
+                    botId: owner.botId, groupId: owner.groupId, name: owner.name, from: message.from?.name, onActivePath: true
+                )
+            }
+            return .json(200, CompanionSearchResponse(results: page.results.map(CompanionSearchItem.init(from:)), hits: hits))
         } catch {
             return .error(500, "search_failed")
         }
@@ -2100,6 +2122,7 @@ public actor NativeCompanionServer {
     private enum ThreadRoute {
         case getThread(String)
         case getThreadMessages(String)
+        case exportThread(String)
         case postMessage(String)
         case interruptThread(String)
     }
@@ -2120,13 +2143,16 @@ public actor NativeCompanionServer {
             if method == "GET" { return .getThreadMessages(threadId) }
             if method == "POST" { return .postMessage(threadId) }
         }
+        if segments.count == 2 && segments[1] == "export" && method == "GET" {
+            return .exportThread(threadId)
+        }
         if segments.count == 2 && segments[1] == "interrupt" && method == "POST" {
             return .interruptThread(threadId)
         }
         return nil
     }
 
-    private static func isValidIdentifier(_ value: String) -> Bool {
+    static func isValidIdentifier(_ value: String) -> Bool {
         guard !value.isEmpty else { return false }
         return value.unicodeScalars.allSatisfy { scalar in
             CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_"
@@ -2169,8 +2195,38 @@ public actor NativeCompanionServer {
         }
     }
 
+    private func handleThreadExport(threadId: String, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
+        do {
+            let format = NativeConversationTranscriptExport.Format(rawValue: request.queryItems["format"] ?? "markdown")
+            let snapshot = try await database.companionTranscriptExportSnapshot(
+                threadId: threadId, includeMessages: format != nil
+            )
+            guard isAuthenticated(request) else {
+                return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+            }
+            guard let snapshot else { return .error(404, "no such conversation") }
+            guard let format else { return .error(400, "format must be markdown or json") }
+
+            let file = try await NativeConversationTranscriptExport.render(
+                snapshot: snapshot, threadId: threadId, format: format
+            )
+            guard isAuthenticated(request) else {
+                return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+            }
+            var headers = Self.privateResponseHeaders
+            headers["Content-Type"] = file.contentType
+            headers["Content-Disposition"] = "attachment; filename=\"\(file.filename)\""
+            return CompanionHTTPResponse(statusCode: 200, headers: headers, body: file.data)
+        } catch {
+            return .error(500, "failed_to_export_thread")
+        }
+    }
+
     private func handleThreadRoute(_ route: ThreadRoute, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
         switch route {
+        case .exportThread(let threadId):
+            return await handleThreadExport(threadId: threadId, request: request)
+
         case .getThreadMessages(let threadId) where
             request.queryItems["limit"] != nil || request.queryItems["before"] != nil || request.queryItems["around"] != nil:
             return await handleThreadMessagePage(threadId: threadId, request: request)

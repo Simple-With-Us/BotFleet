@@ -144,6 +144,7 @@ export class PlacementWorkerRuntime {
   private heartbeatTimer?: NodeJS.Timeout;
   private assignmentTimer?: NodeJS.Timeout;
   private pullTail: Promise<void> = Promise.resolve();
+  private registering?: Promise<WorkerCallOutcome<RegisterReply>>;
   private draining = false;
   private registered = false;
   private running = false;
@@ -378,15 +379,17 @@ export class PlacementWorkerRuntime {
   }
 
   /** Announce capabilities and initial capacity to the controller. */
-  async register(): Promise<WorkerCallOutcome<{ accepted: boolean; reason?: string }>> {
-    const outcome = await this.deps.client.register({
+  async register(): Promise<WorkerCallOutcome<RegisterReply>> {
+    this.registering ??= this.deps.client.register({
       capabilities: this.deps.capabilities,
       sample: this.deps.sampleProvider(),
+    }).then((outcome) => {
+      if (outcome.outcome === "accepted") this.registered = true;
+      return outcome;
+    }).finally(() => {
+      this.registering = undefined;
     });
-    if (outcome.outcome === "accepted") {
-      this.registered = true;
-    }
-    return outcome;
+    return this.registering;
   }
 
   /** Perform one heartbeat tick: reports leases, admission, sample; handles pending stops. */
@@ -396,6 +399,11 @@ export class PlacementWorkerRuntime {
     const sample = this.deps.sampleProvider();
 
     const outcome = await this.deps.client.heartbeat({ leases, admission, sample });
+    if (outcome.outcome === "refused" && outcome.registrationRequired) {
+      this.registered = false;
+      // The next heartbeat samples admission and held leases again under the new receipt.
+      await this.register();
+    }
     // A passive worker signals nothing, so it acknowledges no stop either.
     if (outcome.outcome === "accepted" && this.deps.passiveReason === undefined) {
       // The controller lists the leases to stop (`stopNow` in

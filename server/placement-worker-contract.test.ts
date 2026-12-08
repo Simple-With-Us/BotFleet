@@ -13,7 +13,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { JobsFrame } from "../shared/jobs.ts";
 import { WORKER_INTENTS } from "../shared/placement-worker-http.mjs";
-import { PLACEMENT_WIRE_VERSION, type CapacitySample, type HostId } from "../shared/placement.ts";
+import { PLACEMENT_WIRE_VERSION, type Capability, type CapacitySample, type HostId } from "../shared/placement.ts";
 import type { TurnToolRuntime } from "./contracts.ts";
 import { DEFAULT_JOBS_SETTINGS, JobRegistry } from "./jobs/registry.ts";
 import { PlacementControllerBridge } from "./placement-controller-bridge.ts";
@@ -46,11 +46,27 @@ afterEach(async () => {
 
 async function setup(
   link: typeof fetch,
-  options: Pick<PlacementLeaseDeps, "serverFirst" | "onOwnerJobsChanged"> = {},
+  options: boolean | Pick<PlacementLeaseDeps, "serverFirst" | "onOwnerJobsChanged"> = false,
 ) {
   dir = mkdtempSync(join(tmpdir(), "bf-contract-"));
   store = openPlacementStore(dir, controllerId);
-  const service = new PlacementLeaseService({ hostId: controllerId, controller: { controllerId, epoch: 0 }, store, payloads: new PlacementPayloadSpool(dir), ...options });
+  const controller = { controllerId, epoch: 0 };
+  const deps: PlacementLeaseDeps = {
+    hostId: controllerId, controller, store, payloads: new PlacementPayloadSpool(dir),
+  };
+  if (options === true) {
+    deps.serverFirst = {
+      macWorkerId: workerId,
+      readMode: () => ({
+        controller, acknowledged: true, appliedAt: 1, reason: null,
+        record: { ...controller, mode: "serverFirst", serverId: controllerId, allowOverflowToThisMac: false },
+      }),
+    };
+  } else if (options) {
+    if (options.serverFirst) deps.serverFirst = options.serverFirst;
+    if (options.onOwnerJobsChanged) deps.onOwnerJobsChanged = options.onOwnerJobsChanged;
+  }
+  const service = new PlacementLeaseService(deps);
   const credentialId = randomUUID();
   const secret = randomBytes(32).toString("hex");
   const record: WorkerAuthorization = { format: "botfleet-placement-worker", version: 1, credentialId, revision: 1, hostId: workerId, audience: controllerId, role: "execution-worker", secretSha256: createHash("sha256").update(secret).digest("hex"), revoked: false, expiresAt: null };
@@ -93,7 +109,8 @@ async function setup(
 it("real client, real boundary, real lease service, over node:http", async () => {
   const { service, client } = await setup(nodeHttpWorkerLink());
   service.enqueue({ controllerId, epoch: 0, version: PLACEMENT_WIRE_VERSION, jobId: "job-1", botId: "b", threadId: "t", cwd: "/fixture", timeoutMs: 60_000, command: "printf ok" });
-  expect(await client.register({ capabilities: ["shell"], sample })).toMatchObject({ outcome: "accepted" });
+  expect(await client.register({ capabilities: ["shell"], sample }))
+    .toEqual({ outcome: "accepted", reply: { accepted: true, controllerId, epoch: 0 } });
   expect(await client.heartbeat({ leases: [], admission: { admit: true }, sample })).toMatchObject({ outcome: "accepted" });
   const assigned = await client.assignment();
   expect(assigned).toMatchObject({ outcome: "accepted", reply: { accepted: true, lease: { jobId: "job-1", host: workerId } } });
@@ -107,6 +124,24 @@ it("real client, real boundary, real lease service, over node:http", async () =>
   // A report whose answer was lost is sent again and must not settle twice.
   expect(await client.report({ jobId: "job-1", leaseId, status: "completed", exitCode: 0, signal: null, endedAt: 2000 })).toMatchObject({ outcome: "accepted" });
   expect(service.job("job-1")?.status).toBe("completed");
+});
+
+it("negotiates opt-in heartbeat ordering across the authenticated worker route", async () => {
+  const { client, service } = await setup(nodeHttpWorkerLink(), true);
+  const capabilities: Capability[] = ["shell"];
+  expect(await client.register({ capabilities, sample: { ...sample, at: 100 } }))
+    .toMatchObject({ outcome: "accepted", reply: { registrationId: expect.any(String) } });
+  const heartbeat = { leases: [], admission: { admit: true }, sample: { ...sample, at: 90 } };
+  expect(await client.heartbeat(heartbeat)).toEqual({ outcome: "accepted", reply: { controllerId, epoch: 0, pendingStops: [] } });
+
+  // A new registration for the same host supersedes this client's receipt.
+  expect(service.register({
+    controllerId, epoch: 0, version: PLACEMENT_WIRE_VERSION, role: "worker", hostId: workerId,
+    capabilities, sample,
+  })).toMatchObject({ ok: true, reply: { accepted: true } });
+  expect(await client.heartbeat(heartbeat)).toMatchObject({ outcome: "refused", status: 409, registrationRequired: true });
+  expect(await client.register({ capabilities, sample })).toMatchObject({ outcome: "accepted" });
+  expect(await client.heartbeat({ ...heartbeat, sample })).toMatchObject({ outcome: "accepted" });
 });
 
 // Node's fetch adds sec-fetch-mode, which the boundary treats as a browser.

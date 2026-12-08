@@ -341,6 +341,8 @@ const HeldQueueEntrySchema = z.object({
     messageId: nonEmpty,
     text: z.string(),
     prompt: z.string(),
+    // Invalid correlation metadata must not discard otherwise valid queued words.
+    clientNonce: z.uuid().length(36).optional().catch(undefined),
     replyToId: z.string().optional(),
     linqChatId: z.string().optional(),
     automationSource: z.string().optional(),

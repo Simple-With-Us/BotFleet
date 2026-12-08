@@ -67,9 +67,6 @@ export function deriveSessionStats(
   const covers = stats.turns >= banked;
   const turns = Math.max(stats.turns, banked);
   const rate = positive(stats.tpsTokens) && positive(stats.tpsMs) ? stats.tpsTokens / (stats.tpsMs / 1000) : undefined;
-  const avgTtft = positive(stats.ttftSamples) && typeof stats.ttftMsSum === "number"
-    ? stats.ttftMsSum / stats.ttftSamples
-    : undefined;
   const rows: SessionStatsView["rows"] = [];
   const addRow = (label: string, value: string | undefined) => {
     if (value !== undefined) rows.push({ label, value });
@@ -77,7 +74,14 @@ export function deriveSessionStats(
   if (positive(stats.modelMs)) addRow("Model time", formatDuration(stats.modelMs));
   // a tool that ran for under a millisecond is still a step worth a row
   if (positive(stats.steps) || positive(stats.toolMs)) addRow("Tool time", formatDuration(stats.toolMs));
-  addRow("Avg time to first token", formatDuration(avgTtft));
+  const samples = stats.ttftSamples;
+  if (positive(samples) && Number.isSafeInteger(samples) && typeof stats.ttftMsSum === "number") {
+    const duration = formatDuration(stats.ttftMsSum / samples);
+    if (duration !== undefined) {
+      const value = samples < stats.turns ? `${duration} · ${plural(samples, "sample")}` : duration;
+      addRow("Average time to first model output", value);
+    }
+  }
   const rateText = formatRate(rate);
   addRow("Tokens per second", rateText?.replace(/ tok\/s$/, ""));
   return {

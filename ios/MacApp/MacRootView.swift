@@ -85,7 +85,7 @@ public struct MacRootView: View {
             ToolbarItem(placement: .automatic) {
                 MacStatusPillView(
                     kind: session.status.statusPillKind,
-                    detailText: session.status.displayText
+                    detailText: statusPillDetail
                 )
             }
             ToolbarItem(placement: .primaryAction) {
@@ -95,6 +95,14 @@ public struct MacRootView: View {
             }
         }
     }
+
+    private var statusPillDetail: String? {
+        guard session.status.isConnected else { return session.status.displayText }
+        let servers = session.servers
+        guard let id = servers.connectedRecordID,
+              let host = servers.hosts.first(where: { $0.id == id }) else { return nil }
+        return "Chats From \(host.name)"
+    }
 }
 
 struct MacStatusPillView: View {
@@ -103,9 +111,6 @@ struct MacStatusPillView: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(pillColor)
-                .frame(width: 8, height: 8)
             Image(systemName: kind.symbolName)
                 .font(.caption2)
                 .foregroundColor(pillColor)
@@ -118,9 +123,15 @@ struct MacStatusPillView: View {
         .padding(.vertical, 3)
         .background(pillColor.opacity(0.12))
         .clipShape(Capsule())
-        .help(detailText ?? kind.label)
+        .help(helpText)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(kind.accessibilityLabel(detailText: detailText))
+    }
+
+    private var helpText: String {
+        let label = detailText ?? kind.label
+        guard kind == .connected else { return label }
+        return "\(label).\u{00A0} To manage bot execution, go to Settings › Servers › \(PlacementModeAvailability.sectionTitle)."
     }
 
     private var pillColor: Color {
@@ -596,6 +607,14 @@ struct MacDetailChatView: View {
                 }
                 .id(session.composerTarget)
 
+                if let card = session.visibleNativePresetCard {
+                    Divider()
+                    MacNativePresetQuestionCard(question: card.question) { choice in
+                        await session.answerNativePreset(choice, for: card)
+                    }
+                    .id(card.question.id)
+                }
+
                 Divider()
 
                 factsStrip
@@ -994,6 +1013,8 @@ struct MacComposerBar: View {
             HStack(alignment: .bottom, spacing: 9) {
                 composerInput
 
+                let voiceState = session.voiceState
+                let dictationAction = Self.microphoneActionLabel(for: voiceState)
                 Button(action: {
                     inputText = session.toggleComposerDictation(currentDraft: inputText)
                 }) {
@@ -1005,8 +1026,9 @@ struct MacComposerBar: View {
                         .foregroundColor(microphoneTintColor)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(session.voiceState.accessibilityLabel)
-                .help(session.voiceState.accessibilityLabel)
+                .accessibilityLabel(dictationAction)
+                .accessibilityValue(voiceState == .idle ? "" : voiceState.accessibilityLabel)
+                .help(dictationAction)
 
                 if session.hasActiveTurnOnScreen {
                     Button(action: {
@@ -1091,6 +1113,16 @@ struct MacComposerBar: View {
                     .strokeBorder(inputFocus.wrappedValue == .composer ? Color.accentColor : Color.secondary.opacity(0.25))
                     .allowsHitTesting(false)
             }
+    }
+
+    private static func microphoneActionLabel(for state: MacVoiceCaptureState) -> String {
+        switch state {
+        case .idle: return "Dictate Message"
+        case .starting: return "Cancel Dictation"
+        case .recording: return "Stop Dictation"
+        case .paused: return "Restart Dictation"
+        case .failed: return "Retry Dictation"
+        }
     }
 
     private var microphoneSymbolName: String {

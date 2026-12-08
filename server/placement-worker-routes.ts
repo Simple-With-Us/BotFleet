@@ -20,7 +20,7 @@ export type WorkerReply = RegisterReply | HeartbeatReply | ClaimReply | WorkerPa
 export type WorkerTransportResponse =
   | { status: 200; body: WorkerReply }
   | { status: 400 | 403 | 503; body: { error: string } }
-  | { status: 409; body: { error: string } & ControllerEpoch };
+  | { status: 409; body: { error: string; registrationRequired?: true } & ControllerEpoch };
 
 export interface WorkerTransport {
   // oxlint-disable-next-line anti-slop/no-unknown-parameters -- validation boundary: the message is untrusted and safeParse-checked per intent before any field is read
@@ -32,7 +32,14 @@ const leaseSchema = z.object({ ...placementFence, jobId: z.string().min(1), leas
 const fieldsSchema = z.object({}).loose();
 
 function answer<T extends WorkerReply>(result: LeaseResult<T>): WorkerTransportResponse {
-  if (!result.ok) return { status: 409, body: { error: result.reason, ...result.controller } };
+  if (!result.ok) {
+    const response: WorkerTransportResponse = {
+      status: 409,
+      body: { error: result.reason, ...result.controller },
+    };
+    if (result.registrationRequired) response.body.registrationRequired = true;
+    return response;
+  }
   return { status: 200, body: result.reply };
 }
 

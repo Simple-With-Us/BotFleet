@@ -1,4 +1,5 @@
 import { ProviderMark } from "./ProviderIcons";
+import { DispatchedModelMark } from "./DispatchedModelMark";
 
 // A room: several bots + you in one shared thread. The sidebar and call view
 // carry the personality; avatars inside the room stay still so a busy group
@@ -247,22 +248,9 @@ function GroupTextRow({
             </button>
             <PinToggle group={group} message={m} />
             <ReactionBar threadId={group.threadId} message={m} />
-            <div className="flex items-center text-[11px] text-ink-secondary/70 opacity-0 transition-opacity group-hover:opacity-100 px-1">
+            <div className="flex items-center text-[11px] text-ink-secondary/70 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 px-1">
               {formatHoverTime(m.at)}
-              {m.from?.botId && (() => {
-                const bot = members.find((b) => b.id === m.from?.botId);
-                const currentSelection = bot?.modelSelection;
-                if (!currentSelection) return null;
-                const instance = state.instances.find((i) => i.instanceId === currentSelection.instanceId);
-                const modelOption = instance?.models.options.find((o) => o.id === currentSelection.model);
-                const modelName = modelOption?.label || currentSelection.model;
-                const title = instance ? `${modelName} (${instance.displayName || instance.driverKind})` : currentSelection.model;
-                return (
-                  <span className="ml-1.5 flex items-center" title={title}>
-                    <ProviderMark driverKind={instance?.driverKind ?? currentSelection.instanceId} model={currentSelection.model} size={12} />
-                  </span>
-                );
-              })()}
+              <DispatchedModelMark message={m} instances={state.instances} size={12} className="ml-1.5 flex items-center" />
             </div>
           </div>
         )}

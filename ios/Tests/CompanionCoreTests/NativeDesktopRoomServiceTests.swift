@@ -74,6 +74,24 @@ struct NativeDesktopRoomServiceTests {
         #expect(confined.cwd == URL(fileURLWithPath: workspace).resolvingSymlinksInPath().path)
     }
 
+    @Test func olderRoomKeepsItsDefaultResponderAndHonorsExplicitMentions() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let legacy = NativeDesktopChatService(
+            database: fixture.database, executionContext: fixture.context,
+            engineCoordinator: fixture.coordinator, engineSwitch: fixture.engineSwitch
+        )
+        let room = try await legacy.createRoom(name: "Existing Room", memberIds: ["a", "b"])
+        #expect(room.defaultResponder == .init(kind: "agent", botId: "a"))
+
+        _ = try await fixture.send("Send an update.", room: room)
+        _ = try await fixture.send("@Ada Two, check the update.", room: room)
+        try await fixture.registerBot(id: "a", name: "Ada", off: true)
+        _ = try await fixture.send("Continue the update.", room: room)
+
+        #expect(await fixture.engine.inputs.map(\.botId) == ["a", "b"])
+    }
+
     @Test func botMentionsRunOnceInReplyOrderAndStopAfterOneHop() async throws {
         let fixture = try await Fixture.make(
             replies: ["a": "Check this, @Chloe @Chloe and @Ada.", "c": "Thanks, @Ada Two."])
