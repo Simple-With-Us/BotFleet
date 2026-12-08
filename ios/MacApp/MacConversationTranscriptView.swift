@@ -29,6 +29,9 @@ struct MacConversationTranscriptView: View {
                 messages.enumerated().map { ($1.id, $0) },
                 uniquingKeysWith: { first, _ in first }
             )
+            // The sibling versions of the whole transcript, indexed once for
+            // this render rather than rescanned for every row.
+            let versionGroups = MacVersionGroups(transcript: messages)
             GeometryReader { available in
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -42,7 +45,11 @@ struct MacConversationTranscriptView: View {
                                             .foregroundStyle(.secondary)
                                             .padding(.vertical, 4)
                                     }
-                                    transcriptRow(item, messageIndices: messageIndices)
+                                    transcriptRow(
+                                        item,
+                                        messageIndices: messageIndices,
+                                        versionGroups: versionGroups
+                                    )
                                 }
                                 .id(TranscriptAnchor.message(item.id))
                             }
@@ -195,7 +202,11 @@ struct MacConversationTranscriptView: View {
     }
 
     @ViewBuilder
-    private func transcriptRow(_ item: TranscriptItem, messageIndices: [String: Int]) -> some View {
+    private func transcriptRow(
+        _ item: TranscriptItem,
+        messageIndices: [String: Int],
+        versionGroups: MacVersionGroups
+    ) -> some View {
         switch item {
         case .run(_, let messages):
             MacTranscriptActivityRunView(messages: messages)
@@ -215,9 +226,22 @@ struct MacConversationTranscriptView: View {
                 } ?? false,
                 onQuoteInReply: { text in
                     inputText = MacTranscriptContextMenuBuilder.applyQuoteInReply(text, to: inputText)
+                },
+                actionContext: actionContext(for: message, versionGroups: versionGroups),
+                onConversationAction: { action in
+                    let context = actionContext(for: message, versionGroups: versionGroups)
+                    Task { await session.performConversationAction(action, context: context) }
                 }
             )
         }
+    }
+
+    /// What one message offers, read from the state the window already holds.
+    private func actionContext(
+        for message: Message,
+        versionGroups: MacVersionGroups
+    ) -> MacConversationActionContext {
+        session.conversationContext(for: message, threadId: threadId, versionGroups: versionGroups)
     }
 
     private var isRestoringHistory: Bool {

@@ -619,6 +619,16 @@ struct MacDetailChatView: View {
 
                 factsStrip
 
+                if let conversationError = session.conversationActionErrorMessage {
+                    Text(conversationError)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .lineLimit(3)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 6)
+                        .accessibilityLabel("Conversation action failed: \(conversationError)")
+                }
+
                 if let task = session.viewedThread {
                     // This conversation keeps its own transcript and send route.
                     MacViewingThreadBanner(task: task)
@@ -769,6 +779,14 @@ struct MacMessageBubbleView: View {
     let renderedBlocks: [MacRenderedMarkdownBlock]
     var compactSettled = false
     var onQuoteInReply: ((String) -> Void)?
+    /// What this message offers, when the window is talking to a harness
+    /// that accepts writes.  Nil leaves the bubble with the three text
+    /// actions it always had.
+    var actionContext: MacConversationActionContext?
+    /// Runs one conversation action against the harness.
+    var onConversationAction: ((MacConversationAction) -> Void)?
+
+    @State private var editRequest: MacMessageEditRequest?
 
     private var isUser: Bool {
         message.role == .user
@@ -783,6 +801,18 @@ struct MacMessageBubbleView: View {
                 .padding(.vertical, 4)
         } else {
             bubble
+                .sheet(item: $editRequest) { request in
+                    MacMessageEditSheet(
+                        originalText: request.text,
+                        onSave: { text in
+                            editRequest = nil
+                            onConversationAction?(.editMessage(text: text))
+                        },
+                        onCancel: {
+                            editRequest = nil
+                        }
+                    )
+                }
         }
     }
 
@@ -853,7 +883,42 @@ struct MacMessageBubbleView: View {
                                 .help("Add the message as a quote in your draft")
                             }
                         }
+                        if let actionContext {
+                            MacConversationActionMenu.items(
+                                context: actionContext,
+                                onEdit: {
+                                    editRequest = MacMessageEditRequest(
+                                        id: message.id,
+                                        text: message.text ?? ""
+                                    )
+                                },
+                                onAction: { action in
+                                    onConversationAction?(action)
+                                }
+                            )
+                        }
                     }
+                if let actionContext {
+                    MacReactionChipsRow(groups: actionContext.reactionGroups) { emoji in
+                        onConversationAction?(.toggleReaction(emoji: emoji))
+                    }
+                    if let position = actionContext.versionPosition {
+                        MacVersionSwitcher(
+                            index: position.index,
+                            total: position.total,
+                            canGoBack: actionContext.canSwitchToPreviousVersion,
+                            canGoForward: actionContext.canSwitchToNextVersion
+                        ) {
+                            if let target = actionContext.previousVersionTarget {
+                                onConversationAction?(.previousVersion(messageId: target.id))
+                            }
+                        } onNext: {
+                            if let target = actionContext.nextVersionTarget {
+                                onConversationAction?(.nextVersion(messageId: target.id))
+                            }
+                        }
+                    }
+                }
             }
 
             if !isUser { Spacer(minLength: 36) }
