@@ -442,7 +442,7 @@ final class Session: ObservableObject {
     private var notificationOpenContext: NotificationOpenContext {
         NotificationOpenContext(
             pairing: pairingGeneration, host: notificationHostGeneration,
-            route: notificationRouteGeneration, request: notificationOpenGeneration
+            route: chatRouteGeneration, request: notificationOpenGeneration
         )
     }
 
@@ -1300,23 +1300,22 @@ final class Session: ObservableObject {
 
                     if case let .hello(cursor, resumed) = frame.frame {
                         log.info("stream live, resumed=\(resumed, privacy: .public)")
-                        // false means the server could not replay the gap —
-                        // the one case that costs a full hydrate. Commit the
-                        // hello cursor only after that hydrate succeeds: if
-                        // the request dies halfway through replay/hydration,
-                        // reconnecting must still ask for the missing gap.
-                        if !resumed {
-                            // A stream that cannot resume is usually a restarted
-                            // harness, whose describedAt clock owes nothing to
-                            // the last process's.  Keep the roster, drop the
-                            // mark, so the next fetch is not judged against it.
-                            instanceRoster.forgetOrder()
+                        // Hydrate when replay cannot bridge the gap or the
+                        // dialed endpoint has yet to advertise its capabilities.
+                        // A replay gap keeps its previous cursor until hydration
+                        // succeeds, so a failed request can ask for that gap again.
+                        if !resumed || nativeChatTextOnly == nil {
+                            if !resumed {
+                                // A restarted harness has a new describedAt clock.
+                                // Keep the roster but drop its previous ordering mark.
+                                instanceRoster.forgetOrder()
+                            }
                             coldHydration: while true {
                                 let outcome = try await hydrateSnapshot(using: client)
                                 guard isCurrentTranscriptRoute(route) else { continue streamAttempts }
                                 switch outcome {
                                 case .applied:
-                                    state.resetCursor(cursor)
+                                    if !resumed { state.resetCursor(cursor) }
                                     break coldHydration
                                 case .newerState:
                                     // A local action changed state while the
@@ -4802,7 +4801,7 @@ final class Session: ObservableObject {
     }
 
     private func retryNotificationOnReadyRoute(_ route: Int) {
-        guard route == notificationRouteGeneration, let retry = notificationRetry,
+        guard route == chatRouteGeneration, let retry = notificationRetry,
               retry.context.route != route, isSameNotificationOpen(retry.context), let client else { return }
         let context = notificationOpenContext
         Task { [weak self] in

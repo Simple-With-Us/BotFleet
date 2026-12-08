@@ -31,9 +31,13 @@ final class ChatFirstKeystrokeProbe {
     private weak var editor: UITextView?
     private weak var marker: UIView?
 
-    static func startIfRequested(session: Session, threadID: String, arguments: [String]) -> Bool {
+    static func isRequested(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
         let required = ["-store-preview", "-chat-fixture", "-chat-fixture-settled", "-chat-first-keystroke-probe"]
-        guard required.allSatisfy(arguments.contains) else { return false }
+        return !arguments.contains("-chat-fixture-code") && required.allSatisfy(arguments.contains)
+    }
+
+    static func startIfRequested(session: Session, threadID: String, arguments: [String]) -> Bool {
+        guard isRequested(arguments: arguments) else { return false }
         if active == nil {
             active = ChatFirstKeystrokeProbe(session: session, threadID: threadID)
         }

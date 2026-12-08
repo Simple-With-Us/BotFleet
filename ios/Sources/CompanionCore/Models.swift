@@ -528,6 +528,8 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
     public var maxToolRounds: Int? = nil
     public var createdAt: Double
     public var busy: Bool?
+    /// The conversation of the running turn, when the host reports it.
+    public var inflightThreadId: String? = nil
     public var pinned: Bool?
     public var hidden: Bool?
     /// The bot's On/Off switch (`shared/bot-power.ts`).  True means Off:
@@ -671,7 +673,6 @@ private struct Lossy<Element: Decodable>: Decodable {
 public struct Fleet: Decodable, Sendable {
     public var bots: [Bot]
     public var groups: [Room]
-
     /// Native history and live replies are chronological even when imported rows have parents.
     public private(set) var usesChronologicalTranscript = false
     public private(set) var supportsDirectConversationSend = false
@@ -681,9 +682,10 @@ public struct Fleet: Decodable, Sendable {
         case bots, groups, usesChronologicalTranscript, supportsDirectConversationSend, nativeChatTextOnly
     }
 
-    public init(bots: [Bot], groups: [Room]) {
+    public init(bots: [Bot], groups: [Room], supportsDirectConversationSend: Bool = false) {
         self.bots = bots
         self.groups = groups
+        self.supportsDirectConversationSend = supportsDirectConversationSend
     }
 
     public init(from decoder: Decoder) throws {

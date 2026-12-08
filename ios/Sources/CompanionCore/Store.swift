@@ -105,7 +105,8 @@ public struct CompanionState: Sendable {
     /// The active branch of a bot conversation. Rooms and legacy linear
     /// threads return their full transcript.
     public func visibleTranscript(forThread threadId: String) -> [Message] {
-        visibleTranscript(forThread: threadId, activeLeafId: bot(forThread: threadId)?.activeLeafId)
+        let leaf = supportsConversationBranches ? bot(forThread: threadId)?.activeLeafId : nil
+        return visibleTranscript(forThread: threadId, activeLeafId: leaf)
     }
 
     /// `visibleTranscript(forThread:)` with the owning bot's leaf already

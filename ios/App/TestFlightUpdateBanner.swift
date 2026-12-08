@@ -69,6 +69,11 @@ final class TestFlightUpdateMonitor: ObservableObject {
     /// about, and a failed check today does not block one at the next
     /// opportunity.
     func checkIfDue(now: Date = Date()) async {
+#if DEBUG
+        // Keep the keyboard fixture's layout independent of the live manifest
+        // and any offer persisted by an earlier run.
+        guard !ChatFirstKeystrokeProbe.isRequested() else { return }
+#endif
         // Before the guard, not after: a throttled launch has to render the
         // offer it already knows about rather than silently showing nothing.
         restorePersistedCandidate()
