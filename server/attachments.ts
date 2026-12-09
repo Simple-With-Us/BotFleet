@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, un
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import { DATA_DIR } from "./config.ts";
+import { CODE_FILE_CONTENT_TYPE, CODE_FILE_STORED_EXTENSION } from "../shared/code-file.ts";
 
 export const ATTACHMENTS_DIR = join(DATA_DIR, "attachments");
 
@@ -118,6 +119,37 @@ export interface SavedAttachment {
  * the format the sender claimed. */
 export function saveImage(bytes: Buffer, mime: string): SavedAttachment {
   return saveAttachment(bytes, mime);
+}
+
+/**
+ * Persist a source file.
+ *
+ * The bytes are stored under a generated `.txt` name and are served as
+ * `text/plain; charset=utf-8`, so the extension the file had never reaches
+ * anything that could act on it.  The size ceiling is the ordinary file one:
+ * a source file is not an image, so the smaller picture cap does not apply.
+ */
+export function saveCodeFile(bytes: Buffer): SavedAttachment {
+  if (bytes.byteLength === 0) throw Object.assign(new Error("empty file"), { status: 400 });
+  if (bytes.byteLength > FILE_MAX_BYTES) {
+    throw Object.assign(new Error(`file exceeds ${FILE_MAX_BYTES} bytes`), { status: 413 });
+  }
+  ensureAttachmentsDir();
+  const name = `${randomUUID()}${CODE_FILE_STORED_EXTENSION}`;
+  const path = join(ATTACHMENTS_DIR, name);
+  writeFileSync(path, bytes, { mode: 0o600, flag: "wx" });
+  return { path, mime: "text/plain", bytes: bytes.byteLength };
+}
+
+/**
+ * How a stored attachment is served.
+ *
+ * Text carries an explicit charset so a browser never guesses at the bytes
+ * it is reading.  Everything else keeps the mime it was stored with — the
+ * SVG sandbox policy is decided on that mime, not on this string.
+ */
+export function servedContentType(mime: string): string {
+  return mime === "text/plain" ? CODE_FILE_CONTENT_TYPE : mime;
 }
 
 /** Persist a chat file (image or otherwise) under a generated name. */
