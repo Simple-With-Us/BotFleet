@@ -98,7 +98,7 @@ import { checkWriteTargets } from "./path-containment.ts";
 import { cwdConfinementError, protectedCwdDirs, realOrResolved, validateBotCwd, type CwdConfinement } from "./bot-cwd.ts";
 import { captureTaskWorkspaceContext, TaskWorkspaceContextError, taskWorkspaceExecutionError } from "./task-workspace-context.ts";
 import type { TaskWorkspaceContext } from "../shared/task-workspace-context.ts";
-import { resolveStaticFile } from "./static-files.ts";
+import { resolveStaticFile, staticFileHeaders } from "./static-files.ts";
 import {
   attachmentExists,
   DEFAULT_AUDIO_RETENTION_DAYS,
@@ -3530,15 +3530,22 @@ const storedAvatarExists = (avatarUrl: string): boolean => {
   return attachmentExists(parsed.data.slice("/api/attachments/".length));
 };
 
-const publicBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
+const publicBotHead = (
+  bot: NonNullable<ReturnType<typeof store.bot>>,
+  activeLeafId: string | null,
+) => {
   const wired = wireBot(bot);
   return {
     ...wired,
-    messages: store.messagesFor(bot.threadId),
-    activeLeafId: store.activeLeaf(bot.threadId),
+    activeLeafId,
     tasks: wired.tasks ?? store.tasks(bot.id).map(wireTask),
   };
 };
+
+const publicBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => ({
+  ...publicBotHead(bot, store.activeLeaf(bot.threadId)),
+  messages: store.messagesFor(bot.threadId),
+});
 
 type GroupTurnOperation = {
   id: string;
@@ -14877,9 +14884,45 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (method === "GET" && path === "/api/bots") {
       const limit = pageSize(url.searchParams.get("messages"));
       if (limit === null) return json(res, 400, { error: "messages must be a non-negative whole number" });
+      if (limit !== undefined) {
+        // Batch-read only the newest `limit` messages across every bot & group
+        // in one SQL query without hydrating full transcripts through publicBot().
+        const allThreadIds = [
+          ...store.bots.map((bot) => bot.threadId),
+          ...store.groups.map((g) => g.threadId),
+        ];
+        const tails = store.messagesTails(allThreadIds, limit);
+        return json(res, 200, {
+          bots: store.bots.map((bot) => {
+            const tail = tails.get(bot.threadId) ?? store.messagesTail(bot.threadId, limit);
+            return {
+              ...publicBotHead(bot, tail.activeLeafId),
+              messages: tail.messages.map(slimMessage),
+              hasMore: tail.hasMore,
+            };
+          }),
+          groups: store.groups.map((g) => {
+            const tail = tails.get(g.threadId) ?? store.messagesTail(g.threadId, limit);
+            return {
+              ...publicGroupState(g),
+              messages: tail.messages.map(slimMessage),
+              hasMore: tail.hasMore,
+            };
+          }),
+          computerControl: Object.fromEntries(
+            store.bots.map((bot) => {
+              const snapshot = computerControl.snapshot(bot.id);
+              return [bot.id, { held: snapshot.held, helpReason: snapshot.helpReason }];
+            }),
+          ),
+        });
+      }
       return json(res, 200, {
-        bots: store.bots.map((bot) => ({ ...publicBot(bot), ...messagePage(bot.threadId, limit) })),
-        groups: store.groups.map((g) => ({ ...publicGroupState(g), ...messagePage(g.threadId, limit) })),
+        bots: store.bots.map((bot) => ({
+          ...publicBotHead(bot, store.activeLeafTransient(bot.threadId)),
+          ...messagePage(bot.threadId, undefined),
+        })),
+        groups: store.groups.map((g) => ({ ...publicGroupState(g), ...messagePage(g.threadId, undefined) })),
         computerControl: Object.fromEntries(
           store.bots.map((bot) => {
             const snapshot = computerControl.snapshot(bot.id);
@@ -14908,7 +14951,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       // An unknown cursor must not silently answer with the newest page —
       // the client would paginate in a circle and never reach the top.
-      if (before && !store.messagesFor(threadId).some((msg) => msg.id === before)) {
+      if (before && !store.hasMessage(threadId, before)) {
         return json(res, 404, { error: "no such message" });
       }
       return json(res, 200, messagePage(threadId, limit ?? DEFAULT_PAGE, before));
@@ -14919,7 +14962,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     m = path.match(/^\/api\/threads\/([\w-]+)\/messages\/([\w-]+)\/recording-review$/);
     if (m && method === "PATCH") {
       if (!store.botByThread(m[1]) && !store.groupByThread(m[1])) return json(res, 404, { error: "no such conversation" });
-      const message = store.messagesFor(m[1]).find((row) => row.id === m![2]);
+      const message = store.messageById(m[1], m[2]);
       if (message?.role !== "user" || !message.recording) return json(res, 404, { error: "no such recording" });
       const body = await readBody(req);
       const review = recordingReview(message.recordingReview, body);
@@ -14930,7 +14973,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     m = path.match(/^\/api\/threads\/([\w-]+)\/messages\/([\w-]+)\/recording$/);
     if (m && method === "GET") {
       if (!store.botByThread(m[1]) && !store.groupByThread(m[1])) return json(res, 404, { error: "no such conversation" });
-      const message = store.messagesFor(m[1]).find((row) => row.id === m![2]);
+      const message = store.messageById(m[1], m[2]);
       const file = message?.role === "user" ? message.recording?.path.match(/^\/api\/attachments\/([\w-]+\.wav)$/)?.[1] : undefined;
       const stored = file ? readAttachment(file) : null;
       if (!stored || stored.mime !== "audio/wav") return json(res, 404, { error: "no such recording" });
@@ -14943,13 +14986,12 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "GET") {
       // Same guard as the page route above, and for the same reason twice
       // over: an unknown id should 404 deliberately rather than by accident,
-      // and `messagesFor` materialises and caches a ThreadState for whatever
-      // it is handed. Without this, a client asking for images on ids that
-      // do not exist grows the thread map for as long as it keeps asking.
+      // and single-row lookup avoids materializing a whole thread into LRU
+      // cache just to serve one image.
       if (!store.botByThread(m[1]) && !store.groupByThread(m[1])) {
         return json(res, 404, { error: "no such conversation" });
       }
-      const message = store.messagesFor(m[1]).find((msg) => msg.id === m![2]);
+      const message = store.messageById(m[1], m[2]);
       if (!message?.png) return json(res, 404, { error: "no image on that message" });
       const bytes = Buffer.from(message.png, "base64");
       res.writeHead(200, {
@@ -18609,6 +18651,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       return json(res, 200, {
         app: "botfleet", pid: process.pid, static: Boolean(STATIC_DIR),
         hostId, version: runtimeBuildIdentity.version,
+        uptimeSec: Math.floor(process.uptime()),
+        rssBytes: process.memoryUsage().rss,
+        tee: bus.teeStats(),
         ownerProof: harnessOwnerProof(harnessOwner, req.headers["x-botfleet-owner-challenge"]),
         ...healthReadiness({ booting, webhookIngressError }),
       });
@@ -21454,7 +21499,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (file) {
         try {
           const data = readFileSync(file);
-          res.writeHead(200, { "content-type": MIME[extname(file)] ?? "application/octet-stream" });
+          res.writeHead(200, {
+            ...staticFileHeaders(path),
+            "content-type": MIME[extname(file)] ?? "application/octet-stream",
+          });
           return res.end(data);
         } catch {
           /* a folder, or a file that vanished: SPA fallback below */
@@ -21463,7 +21511,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // SPA fallback
       try {
         const data = readFileSync(join(STATIC_DIR, "index.html"));
-        res.writeHead(200, { "content-type": "text/html" });
+        res.writeHead(200, {
+          ...staticFileHeaders("/index.html"),
+          "content-type": "text/html",
+        });
         return res.end(data);
       } catch {
         /* fall through to 404 */
