@@ -50,6 +50,42 @@ public enum ComposerSendRecovery {
         return "/" + draft
     }
 
+    /// The draft to show after a queued message is taken back to the composer.
+    ///
+    /// The phone replaces an empty draft with the message that was taken
+    /// back. The desktop app puts the restored text first and keeps
+    /// what was typed since after it, so nothing the person wrote while the
+    /// message waited is lost. The Mac follows the desktop's order.
+    public static func restoredQueuedDraft(current: String, restored: String) -> String {
+        if restored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return current }
+        if current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return restored }
+        return trimmingTrailingWhitespace(restored) + "\n\n" + current
+    }
+
+    /// The attachment shelf after a queued message is taken back to the composer.
+    ///
+    /// The message's own files come back first, in the order they were sent,
+    /// and a file already on the shelf is not added twice.  Anything
+    /// the person picked while the message waited stays after them.
+    public static func restoredQueuedAttachments(
+        current: [PendingChatAttachment],
+        restored: [PendingChatAttachment]
+    ) -> [PendingChatAttachment] {
+        guard !restored.isEmpty else { return current }
+        let returning = Set(restored.map(\.id))
+        return restored + current.filter { !returning.contains($0.id) }
+    }
+
+    /// The text without the whitespace that ends it, the way the desktop
+    /// app trims a restored draft before it joins two of them.
+    private static func trimmingTrailingWhitespace(_ text: String) -> String {
+        var result = text
+        while let last = result.last, last == " " || last == "\n" || last == "\t" || last == "\r" {
+            result.removeLast()
+        }
+        return result
+    }
+
     /// Whether + sheet dismissal should return focus to the composer field.
     public static func shouldReassertComposerFocusAfterPlusDismisses(
         wasShowingPlus: Bool,

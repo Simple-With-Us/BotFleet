@@ -868,6 +868,98 @@ struct MacViewingThreadBanner: View {
     }
 }
 
+/// The queued lines of the conversation on screen.
+///
+/// A busy bot holds a message in its queue until its turn ends, and the
+/// window shows that queue here so the message can be steered, edited or
+/// taken back.
+struct MacQueuedSendsView: View {
+    @EnvironmentObject private var session: MacSession
+
+    private var sends: [QueuedSend] { session.onScreenQueuedSends }
+
+    var body: some View {
+        if sends.isEmpty == false {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(sends, id: \.queueId) { entry in
+                    MacQueuedSendRow(entry: entry)
+                }
+            }
+        }
+    }
+}
+
+/// One queued line, with the three labeled actions a queued line offers.
+///
+/// Labeled actions, not bare glyphs: three 28pt icons in a row were easy to
+/// mis-tap, and "Steer" beside "Cancel" says which one ends the wait. The
+/// order is Steer, Edit, Cancel -- Edit sits in the middle so neither
+/// neighbour reads as its default, and the accessibility labels stay the ones
+/// the screen readers already use.
+struct MacQueuedSendRow: View {
+    @EnvironmentObject private var session: MacSession
+    let entry: QueuedSend
+
+    private var isBot: Bool {
+        guard let target = session.composerTarget else { return false }
+        if case .bot = target.destination { return true }
+        return false
+    }
+
+    private var actions: MacQueuedSendActionContext {
+        MacQueuedSendActionContext(
+            isBot: isBot,
+            hasHarness: session.canActOnQueuedSends
+        )
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "clock")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(entry.text)
+                .font(.caption)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel("Waiting in this conversation: \(entry.text)")
+
+            ForEach(actions.availableActions, id: \.rawValue) { action in
+                Button(action.title) {
+                    let session = session
+                    let entry = entry
+                    Task { await MacQueuedSendRow.run(action, session: session, entry: entry) }
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .help(action.help)
+                .accessibilityLabel(action.accessibilityLabel)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+    }
+
+    private static func run(
+        _ action: MacQueuedSendAction,
+        session: MacSession,
+        entry: QueuedSend
+    ) async {
+        guard let target = session.composerTarget else { return }
+        switch action {
+        case .steer:
+            await session.steerQueuedSend(target: target)
+        case .edit:
+            await session.editQueuedSend(entry, target: target)
+        case .cancel:
+            await session.cancelQueuedSend(entry.queueId, target: target)
+        }
+    }
+}
+
 // MARK: - Detail Chat View
 
 struct MacDetailChatView: View {
@@ -932,34 +1024,7 @@ struct MacDetailChatView: View {
                 if let task = session.viewedThread {
                     // This conversation keeps its own transcript and send route.
                     MacViewingThreadBanner(task: task)
-                    if session.viewedThreadQueuedSends.isEmpty == false {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(session.viewedThreadQueuedSends, id: \.queueId) { entry in
-                                HStack(spacing: 8) {
-                                    Image(systemName: "clock")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .accessibilityHidden(true)
-                                    Text(entry.text)
-                                        .font(.caption)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    Button("Take Back") {
-                                        guard let target = session.composerTarget else { return }
-                                        Task { await session.cancelQueuedInViewedThread(entry.queueId, target: target) }
-                                    }
-                                    .buttonStyle(.plain)
-                                    .font(.caption)
-                                    .help("Remove this message from the send queue")
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 4)
-                                .accessibilityElement(children: .combine)
-                                .accessibilityLabel("Waiting in this conversation: \(entry.text)")
-                            }
-                        }
-                    }
+                    MacQueuedSendsView()
                     if session.isViewingNativeThread
                         || session.viewedThreadSendRoute == .perContext
                         || session.viewedThreadSendRoute == .switchThenSend {
@@ -970,6 +1035,7 @@ struct MacDetailChatView: View {
                         MacContextMeterStrip(bot: bot, threadId: bot.threadId)
                     }
 
+                    MacQueuedSendsView()
                     MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
                 }
             } else {

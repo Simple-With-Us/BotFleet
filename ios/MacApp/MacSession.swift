@@ -2210,6 +2210,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         routines = []
         routinesGeneration = nil
         routineActionErrorMessage = nil
+        //  A queue lives in the host's memory, so its ids mean nothing to the
+        //  host the window comes back on;  the rows go with the connection.
+        state.pendingQueued.removeAll()
+        state.consumedQueueIds.removeAll()
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()
@@ -2742,16 +2746,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard !prompt.isEmpty else { return false }
 
         do {
+            let result: SendMessageResult
             switch target.destination {
             case .bot(let botId):
-                _ = try await client.send(
+                result = try await client.send(
                     text: prompt,
                     toBot: botId,
                     threadId: target.threadId,
                     idempotencyKey: UUID().uuidString
                 )
             case .room(let roomId):
-                _ = try await client.send(
+                result = try await client.send(
                     text: prompt,
                     toRoom: roomId,
                     threadId: target.threadId,
@@ -2759,6 +2764,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 )
             }
             guard connectionGeneration == target.generation else { return false }
+            //  The queue entry belongs to the host that answered;  a window
+            //  that moved while the send was in flight must not adopt it.
+            //  The row keeps the text the person typed and leaves rawText
+            //  empty, so an Edit puts back what was typed and the attachment
+            //  chips come back beside it rather than inside it.
+            rememberQueuedSend(result, threadId: target.threadId, text: text, attachments: attachments)
             fleetActionErrorMessage = nil
             attachmentErrorMessage = nil
             if hasAttachments { pendingAttachments.removeAll() }
@@ -2768,6 +2779,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
         }
+    }
+
+    /// Records a message the host answered with a 202.
+    ///
+    /// A busy bot holds the message in its queue and answers 202 with the
+    /// queue id of the message it is holding. Without this the window
+    /// never hears about the queue, so the conversation the message was sent
+    /// to shows no queued line and the person cannot steer it, edit it or
+    /// take it back.
+    private func rememberQueuedSend(
+        _ result: SendMessageResult,
+        threadId: String,
+        text: String,
+        attachments: [PendingChatAttachment]
+    ) {
+        guard result.queued == true, let queueId = result.queueId, !queueId.isEmpty else { return }
+        state.rememberPendingQueued(
+            threadId: result.threadId ?? threadId,
+            queueId: queueId,
+            text: text,
+            attachments: attachments
+        )
     }
 
     // MARK: - Side Question (BF-2769)
@@ -3121,9 +3154,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 idempotencyKey: UUID().uuidString
             )
             guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
-            if result.queued == true, let queueId = result.queueId {
-                state.rememberPendingQueued(threadId: target.threadId, queueId: queueId, text: text)
-            }
+            //  The row keeps the text the person typed and the files that went
+            //  with it,  so an Edit puts both back the way the ordinary send
+            //  does;  without the files an Edit would send the words alone.
+            rememberQueuedSend(result, threadId: target.threadId, text: text, attachments: attachments)
             if !attachments.isEmpty { pendingAttachments.removeAll() }
             return true
         } catch {
@@ -3135,15 +3169,68 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// The messages queued on the conversation on screen, waiting for the
     /// bot's turn to end.
-    public var viewedThreadQueuedSends: [QueuedSend] {
-        guard let viewedId = viewedThread?.threadId else { return [] }
-        return state.pendingQueued[viewedId] ?? []
+    ///
+    /// This is the bot's own conversation when the window shows that one,
+    /// and one of its others when the window is reading one.
+    public var onScreenQueuedSends: [QueuedSend] {
+        if let viewedId = viewedThread?.threadId {
+            return (state.pendingQueued[viewedId] ?? []).filter(\.queued)
+        }
+        guard let threadId = activeThreadId else { return [] }
+        return (state.pendingQueued[threadId] ?? []).filter(\.queued)
     }
 
-    /// Takes a queued message back from the conversation on screen.
+    /// Whether the window can act on a queued message at all: a harness is
+    /// connected, so the host can be told about the queue.
+    public var canActOnQueuedSends: Bool {
+        client != nil && status.isConnected
+    }
+
+    /// Steers a queued message.
+    ///
+    /// The running turn is interrupted so the queue drains, and the queued
+    /// message is what runs next. The queued text is what the host
+    /// sends, so nothing canned goes with it (BF-2225). The host
+    /// refuses the interrupt when the bot has left the thread the message
+    /// was queued for, so a queued message in a conversation the window is
+    /// only reading cannot stop another conversation's turn.
     @discardableResult
-    func cancelQueuedInViewedThread(_ queueId: String, target: ComposerTarget) async -> Bool {
-        guard composerTarget == target, viewedThread != nil, let client,
+    func steerQueuedSend(target: ComposerTarget) async -> Bool {
+        guard composerTarget == target, let client else { return false }
+        let generation = target.generation
+        do {
+            switch target.destination {
+            case .bot(let botId):
+                if viewedThread != nil {
+                    //  The turn is running in the bot's own conversation, not
+                    //  the one the window is reading, so a thread-scoped
+                    //  interrupt is refused;  the desktop app asks without a
+                    //  thread and the queue drains.
+                    try await client.interrupt(botId: botId)
+                } else {
+                    try await client.interrupt(botId: botId, threadId: target.threadId)
+                }
+            case .room(let roomId):
+                try await client.interrupt(groupId: roomId, threadId: target.threadId)
+            }
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            return true
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            fleetActionErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Takes a queued message out of the queue.
+    ///
+    /// The host owns a bot's queue, so the row is only dropped once the
+    /// host confirms the cancellation. A refusal leaves the row on
+    /// screen and says so, because a row that was only dropped here would
+    /// still send.
+    @discardableResult
+    func cancelQueuedSend(_ queueId: String, target: ComposerTarget) async -> Bool {
+        guard composerTarget == target, let client,
               case .bot(let botId) = target.destination else { return false }
         let generation = target.generation
         do {
@@ -3156,6 +3243,27 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
+    }
+
+    /// Takes a queued message back to the composer so it can be edited.
+    ///
+    /// The message leaves the queue first -- the host owns the queue, so a
+    /// row that was only dropped here would still send -- and the text it
+    /// carried comes back to the composer.
+    @discardableResult
+    func editQueuedSend(_ entry: QueuedSend, target: ComposerTarget) async -> Bool {
+        guard await cancelQueuedSend(entry.queueId, target: target) else { return false }
+        guard composerTarget == target else { return false }
+        composerDraft = ComposerSendRecovery.restoredQueuedDraft(
+            current: composerDraft,
+            restored: entry.rawText ?? entry.text
+        )
+        pendingAttachments = ComposerSendRecovery.restoredQueuedAttachments(
+            current: pendingAttachments,
+            restored: entry.attachments
+        )
+        focusComposer()
+        return true
     }
 
     /// Reads a conversation's first page from whichever host the window is
