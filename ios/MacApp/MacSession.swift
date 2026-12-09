@@ -1502,11 +1502,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Reads whether the harness has a cloud desktop a routine can run on.
     func loadRoutineRunAvailability() async {
         guard let client = harnessClient else { return }
+        let generation = connectionGeneration
         do {
             async let config = client.config()
             async let instances = client.instances()
-            routineRunAvailability = try await RoutineRunAvailability(config: config, instances: instances)
+            let availability = try await RoutineRunAvailability(config: config, instances: instances)
+            //  The answer belongs to the host the request went to;  a window
+            //  that moved while it was in flight must not adopt it.
+            guard connectionGeneration == generation else { return }
+            routineRunAvailability = availability
         } catch {
+            guard connectionGeneration == generation else { return }
             routineRunAvailability = nil
         }
     }
@@ -1531,16 +1537,24 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Reads the routines of the host the window shows.
     func loadRoutines() async {
         guard let client = harnessClient else { return }
+        let generation = connectionGeneration
         isLoadingRoutines = true
-        defer { isLoadingRoutines = false }
+        //  A load the window has moved past must not clear the spinner a
+        //  newer host's load is still showing.
+        defer { if connectionGeneration == generation { isLoadingRoutines = false } }
         do {
             let loaded = try await client.routines()
+            //  The list belongs to the host the request went to.  A window
+            //  that moved while it was in flight must not adopt it, or its
+            //  rows would be sent to a fleet that never heard of them.
+            guard connectionGeneration == generation else { return }
             routines = loaded.routines.sorted {
                 ($0.nextRunAt ?? .greatestFiniteMagnitude) < ($1.nextRunAt ?? .greatestFiniteMagnitude)
             }
-            routinesGeneration = connectionGeneration
+            routinesGeneration = generation
             routineActionErrorMessage = nil
         } catch {
+            guard connectionGeneration == generation else { return }
             routineActionErrorMessage = error.localizedDescription
         }
     }
@@ -1555,6 +1569,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         } else {
             saved = try await client.createRoutine(input)
         }
+        //  The answer is the sheet's host's;  a window that moved while the
+        //  save was in flight must not put it into another host's list.
+        guard connectionGeneration == target.generation else {
+            throw MacRoutineActionError.connectionChanged
+        }
         applyRoutine(saved)
     }
 
@@ -1562,14 +1581,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     func setRoutineEnabled(_ routine: Routine, enabled: Bool) async throws {
         try requireRoutineHost()
         guard let client = harnessClient else { throw MacRoutineActionError.unavailable }
-        applyRoutine(try await client.setRoutineEnabled(id: routine.id, enabled: enabled))
+        let generation = connectionGeneration
+        let saved = try await client.setRoutineEnabled(id: routine.id, enabled: enabled)
+        guard connectionGeneration == generation else {
+            throw MacRoutineActionError.connectionChanged
+        }
+        applyRoutine(saved)
     }
 
     /// Deletes a routine.  Its past run receipts stay in the harness.
     func deleteRoutine(_ routine: Routine) async throws {
         try requireRoutineHost()
         guard let client = harnessClient else { throw MacRoutineActionError.unavailable }
+        let generation = connectionGeneration
         try await client.deleteRoutine(id: routine.id)
+        guard connectionGeneration == generation else {
+            throw MacRoutineActionError.connectionChanged
+        }
         routines.removeAll { $0.id == routine.id }
     }
 
@@ -2156,6 +2184,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        routineRunAvailability = nil
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()
