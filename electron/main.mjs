@@ -2302,6 +2302,16 @@ ipcMain.handle("perm:status", () => ({
       ? systemPreferences.getMediaAccessStatus?.("microphone") ?? "unknown"
       : "unsupported",
 }));
+
+// A macOS screenshot copy can live only in the native pasteboard, with no
+// File on the DOM paste event, so the composer asks here when a paste
+// carried no files (BF-2426).  PNG bytes cross IPC as base64; null when the
+// clipboard holds no image.
+ipcMain.handle("clipboard:read-image", () => {
+  const image = clipboard.readImage();
+  if (image.isEmpty()) return null;
+  return { pngBase64: image.toPNG().toString("base64") };
+});
 ipcMain.handle("perm:request-mic", async () => {
   if (!nativeActions.appleMediaPermissions) return false;
   try {
