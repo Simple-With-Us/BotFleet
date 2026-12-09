@@ -1805,6 +1805,171 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         try Task.checkCancellation()
     }
 
+    // MARK: - Webhooks
+
+    /// The webhooks of the host the window shows.
+    ///
+    /// A webhook receives another tool's events and starts a bot's work for
+    /// each one.  The harness owns the definitions, the deliveries and the
+    /// running;  the window reads them, changes them, pauses them, removes
+    /// them and sends a test request.
+    @Published public private(set) var webhooks: [MacWebhook] = []
+    /// The deliveries the harness has seen for those webhooks.
+    @Published public private(set) var webhookAttempts: [MacWebhookAttempt] = []
+    /// Whether the webhook receiver is up, and the base it answers on.
+    @Published public private(set) var webhookIngress: MacWebhookIngress?
+    @Published public private(set) var isLoadingWebhooks = false
+    @Published public private(set) var webhookActionErrorMessage: String?
+    /// True while the webhook list is open.
+    @Published public var isPresentingWebhooks = false
+    /// The webhook the editor sheet is editing.
+    @Published var webhookEditor: MacWebhookEditorTarget?
+
+    /// The host the webhooks on screen belong to.  A webhook written for
+    /// one host is refused after the window moves to another, rather than
+    /// sent to a fleet that never heard of it.
+    private var webhooksGeneration: UUID?
+    /// Which load owns the spinner on screen.
+    private var webhooksLoadId: UUID?
+
+    /// Whether the window can ask the harness about webhooks.  The native
+    /// engine has no harness routes, so the row is off there.
+    public var canManageWebhooks: Bool { harnessClient != nil }
+
+    func presentWebhooks() {
+        guard canManageWebhooks else { return }
+        isPresentingWebhooks = true
+    }
+
+    func presentWebhookEditor(_ webhook: MacWebhook) {
+        //  The row came out of the list, so the sheet belongs to the host
+        //  that list was read from -- not to whatever host the window shows
+        //  now.
+        guard canManageWebhooks, let generation = webhooksGeneration else { return }
+        webhookEditor = MacWebhookEditorTarget(generation: generation, webhook: webhook)
+    }
+
+    /// Reads the webhooks of the host the window shows.
+    func loadWebhooks() async {
+        guard let client = harnessClient else { return }
+        let generation = connectionGeneration
+        let load = UUID()
+        webhooksLoadId = load
+        isLoadingWebhooks = true
+        //  Only the load that still owns the spinner may clear it, so an
+        //  older answer never cuts a newer host's load short.
+        defer { if webhooksLoadId == load { isLoadingWebhooks = false } }
+        do {
+            let loaded = try await client.webhooks()
+            //  The list belongs to the host the request went to.  A window
+            //  that moved while it was in flight must not adopt it, or its
+            //  rows would be sent to a fleet that never heard of them;  it
+            //  reads the host it shows now instead of spinning on nothing.
+            guard connectionGeneration == generation else {
+                if canManageWebhooks { await loadWebhooks() }
+                return
+            }
+            webhooks = loaded.webhooks
+            webhookAttempts = loaded.attempts
+            webhookIngress = loaded.ingress
+            webhooksGeneration = generation
+            webhookActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else {
+                if canManageWebhooks { await loadWebhooks() }
+                return
+            }
+            webhookActionErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Saves the changes to one webhook.
+    func saveWebhook(_ input: MacWebhookInput, target: MacWebhookEditorTarget) async throws {
+        try requireWebhookConnection(target.generation)
+        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
+        let saved = try await client.updateWebhook(id: target.webhook.id, input: input)
+        //  The answer is the sheet's host's;  a window that moved while the
+        //  save was in flight must not put it into another host's list.
+        guard connectionGeneration == target.generation else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        webhooksGeneration = target.generation
+        applyWebhook(saved)
+    }
+
+    /// Pauses a webhook, or lets it run again.
+    func setWebhookEnabled(_ webhook: MacWebhook, enabled: Bool) async throws {
+        //  A webhook the harness has not seen a request from yet waits for
+        //  one:  the harness captures the first authenticated request and
+        //  shows what arrived before the webhook runs anything.  The
+        //  desktop app refuses the same way, and says the same thing.
+        if enabled && !webhook.canBeEnabled {
+            throw MacWebhookActionError.waitingForARequest
+        }
+        try requireWebhookHost()
+        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
+        let generation = connectionGeneration
+        let saved = try await client.setWebhookEnabled(id: webhook.id, enabled: enabled)
+        guard connectionGeneration == generation else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        applyWebhook(saved)
+    }
+
+    /// Removes a webhook.  Its delivery log goes with it.
+    func deleteWebhook(_ webhook: MacWebhook) async throws {
+        try requireWebhookHost()
+        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
+        let generation = connectionGeneration
+        try await client.deleteWebhook(id: webhook.id)
+        guard connectionGeneration == generation else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        webhooks.removeAll { $0.id == webhook.id }
+        webhookAttempts.removeAll { $0.webhookId == webhook.id }
+    }
+
+    /// Sends a test request to one webhook.
+    func testWebhook(_ webhook: MacWebhook) async throws -> MacWebhookTestResult {
+        try requireWebhookHost()
+        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
+        let generation = connectionGeneration
+        let result = try await client.testWebhook(id: webhook.id)
+        guard connectionGeneration == generation else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        //  The harness keeps the test as a delivery, so the list is read
+        //  again to show it.
+        if canManageWebhooks { await loadWebhooks() }
+        return result
+    }
+
+    /// Puts a webhook the harness answered with into the list on screen.
+    private func applyWebhook(_ webhook: MacWebhook) {
+        if let index = webhooks.firstIndex(where: { $0.id == webhook.id }) {
+            webhooks[index] = webhook
+        } else {
+            webhooks.append(webhook)
+        }
+    }
+
+    /// The editor sheet belongs to the connection it was opened on.
+    private func requireWebhookConnection(_ generation: UUID) throws {
+        guard connectionGeneration == generation, status.isConnected, harnessClient != nil else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
+    /// The list on screen belongs to the host it was read from.
+    private func requireWebhookHost() throws {
+        guard let generation = webhooksGeneration, connectionGeneration == generation,
+              status.isConnected, harnessClient != nil else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
     // MARK: - Notifications
 
     private var notificationSource: MacNotificationSource? {
@@ -2368,6 +2533,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         resourceTriggers = []
         resourceTriggersGeneration = nil
         resourceTriggerActionErrorMessage = nil
+        //  The webhook list belongs to the host being left as well;  a
+        //  window that comes back on another host must not show that
+        //  fleet's webhooks, or offer to change them.
+        webhooks = []
+        webhookAttempts = []
+        webhookIngress = nil
+        webhooksGeneration = nil
+        webhookActionErrorMessage = nil
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()

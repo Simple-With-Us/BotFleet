@@ -248,6 +248,17 @@ struct BotFleetMacApp: App {
                     ? "List, make and change this fleet's resource triggers"
                     : "Connect to a BotFleet Server to manage resource triggers.")
 
+                //  The window lists the fleet's webhooks here.  A webhook
+                //  receives another tool's events and starts a bot's work,
+                //  so the row is off where there is no harness to ask.
+                Button("Webhooks…") {
+                    session.presentWebhooks()
+                }
+                .disabled(!session.canManageWebhooks)
+                .help(session.canManageWebhooks
+                    ? "List and change this fleet's webhooks"
+                    : "Connect to a BotFleet Server to manage webhooks.")
+
                 //  The window shows one host at a time (BF-2721).  This is the
                 //  way back from a server, and the menu under it moves the
                 //  window to another tested server without a trip through
