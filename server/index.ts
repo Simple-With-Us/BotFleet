@@ -115,7 +115,7 @@ import {
   type SavedAttachment,
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
-import { fileCommentBlock, referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
+import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
 import { openBotFleetDesktop } from "./desktop-open.ts";
@@ -457,7 +457,7 @@ import { fetchProviderModels, providerModelIds } from "./drivers/model-discovery
 import { flushNativeTee } from "./drivers/native.ts";
 import { mirrorActivity, mirrorReply, type CommsBus } from "./comms-visibility.ts";
 import { clipTaskLastMessage, DEFAULT_MAX_DEAD_SHARE, pruneDeadThreads, searchMessages } from "./message-db.ts";
-import { exportMessageSpeaker, promptWithReply, transcriptText } from "./replies.ts";
+import { buildTurnPrompt, exportMessageSpeaker, promptWithReply, transcriptText } from "./replies.ts";
 import { lastInterruptedChatStarter, resumedDelegationChannel } from "./update-turn-starter.ts";
 import { createJobHost, type JobHost, type JobHostBody } from "./job-host.ts";
 import {
@@ -533,7 +533,6 @@ import type { ContextInjectionRef } from "../shared/context-injection.ts";
 import {
   addInjectionRef,
   draftFromReplay,
-  draftFromReply,
   draftsFromPromptSections,
   dropRecorded,
   injectionTarget,
@@ -7717,14 +7716,18 @@ async function startTurn(
     opts?.ephemeralDispatch === true ||
     (!rewound &&
       engineIsFresh({ instanceId, lastInstanceId: task.lastInstanceId, resumeCursors: task.resumeCursors, transcript }));
-  // the message with a reply's framing and quoted excerpt, as the model gets it
-  const replyBase = promptWithReply(text, opts?.replyTo, cfg.profile?.name?.trim() || "User");
-  // The comments ride with the message: the quotes as data inside a records
-  // block, the notes as the person's own words outside it.  A turn without
-  // comments reads exactly as it always did.
-  const turnBase = opts?.fileComments?.length
-    ? `${replyBase}\n\n${fileCommentBlock(opts.fileComments)}`
-    : replyBase;
+  // The message with a reply's framing and quoted excerpt, and the turn the
+  // model actually gets: the comments ride with the message, the quotes as
+  // data inside a records block and the notes as the person's own words
+  // outside it.  A turn without comments reads exactly as it always did, and
+  // the quoted message's injection is read from the right string because
+  // both are built together in `buildTurnPrompt`.
+  const { turnBase, quoted: quotedReply } = buildTurnPrompt(
+    text,
+    opts?.replyTo,
+    cfg.profile?.name?.trim() || "User",
+    opts?.fileComments,
+  );
   // A command is written bare, so the conversation is never replayed in front
   // of it.  Whether the native session continues is decided the same way.
   const { turnText, resume } = opts?.command ? { turnText: text, resume: !rewound && !fresh } : buildTurnContext({
@@ -8636,12 +8639,10 @@ async function startTurn(
         const replay = draftFromReplay(turnText, turnBase, rewound ? "rewind" : "handoff");
         if (replay) drafts.push(replay);
         // The reply draft is what promptWithReply added in front of the text
-        // the person typed.  It is read from replyBase, not from the text the
-        // turn was built from: the comments block is appended after the typed
-        // text, so a draft read from turnBase would never end with `text` and
-        // the quoted message would silently stop being recorded.
-        const quoted = draftFromReply(replyBase, text);
-        if (quoted) drafts.push(quoted);
+        // the person typed; `buildTurnPrompt` read it from replyBase, never
+        // from turnBase, because the comments block is appended after the
+        // typed text.
+        if (quotedReply) drafts.push(quotedReply);
         // the card continuation's whole prompt is the harness's own note
         if (opts?.cardContinuation && text.trim()) drafts.push({ source: "continuation", text });
         // the running-jobs reminder and any job notices it carried

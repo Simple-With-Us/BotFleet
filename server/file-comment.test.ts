@@ -190,14 +190,17 @@ describe("file comments and source files over HTTP", () => {
       });
   };
 
-  /** The prompt that carries a marker, once it has arrived. */
+  /** The prompt that carries a marker, once it has arrived.  The wait is a
+   * bounded retry — 100 attempts, 200 ms apart, so 20 seconds — and a marker
+   * that never arrives fails as a timeout naming the marker, rather than as an
+   * empty string that makes a later assertion read as a content mismatch. */
   const promptWith = async (marker: string): Promise<string> => {
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const found = prompts().find((prompt) => prompt.includes(marker));
       if (found) return found;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
-    return "";
+    throw new Error(`no prompt carried ${marker} within 20s; the engine was sent ${prompts().length} prompt(s)`);
   };
 
   beforeAll(async () => {
