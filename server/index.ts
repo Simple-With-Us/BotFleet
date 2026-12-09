@@ -17908,6 +17908,37 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         broadcast({ kind: "bot", bot: fresh });
         return json(res, 200, { task: wireTask(snoozed) });
       }
+      // Put one thread away, or bring it back.  Archiving hides a
+      // conversation from the active list and never stops it: the
+      // transcript, the provider session and the automation keys stay, so a
+      // routine or a webhook that fires into it still appends to it.  It is
+      // reversible, and nothing unarchives a thread on its own — only a
+      // person does.
+      if (Object.prototype.hasOwnProperty.call(body, "archived")) {
+        const raw = body.archived;
+        if (typeof raw !== "boolean") {
+          return json(res, 400, {
+            error: "archived must be true to put a thread away, or false to bring it back",
+          });
+        }
+        // A thread that is running right now may not be put away: the live
+        // turn would keep working behind a hidden row.  The same gate the
+        // delete route uses, and the same wording.
+        // Unarchiving is ALWAYS allowed, busy or not — bringing a
+        // conversation back into sight must never be the thing that needs
+        // permission.
+        if (raw) {
+          const bot = store.bot(m[1]);
+          if (bot?.busy && (bot.threadId === m[2] || routines!.isActiveThread(m[2]))) {
+            return json(res, 409, { error: "this task is running — stop it first" });
+          }
+        }
+        const archived = store.patchTask(m[1], m[2], { archived: raw });
+        if (!archived) return json(res, 404, { error: "no such task" });
+        const fresh = botWithThread(store.bot(m[1])!);
+        broadcast({ kind: "bot", bot: fresh });
+        return json(res, 200, { task: wireTask(archived) });
+      }
       const task = store.renameTask(m[1], m[2], String(body.title ?? ""));
       if (!task) return json(res, 404, { error: "no such task" });
       const fresh = botWithThread(store.bot(m[1])!);
