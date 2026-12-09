@@ -1657,6 +1657,154 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         try Task.checkCancellation()
     }
 
+    // MARK: - Resource triggers
+
+    /// The resource triggers of the host the window shows.
+    ///
+    /// A resource trigger watches one number on that computer and starts a
+    /// bot's work when the number crosses the line the person set.  The
+    /// harness owns the definitions and the running;  the window reads them,
+    /// changes them, pauses them and removes them.
+    @Published public private(set) var resourceTriggers: [MacResourceTrigger] = []
+    @Published public private(set) var isLoadingResourceTriggers = false
+    @Published public private(set) var resourceTriggerActionErrorMessage: String?
+    /// True while the resource trigger list is open.
+    @Published public var isPresentingResourceTriggers = false
+    /// The resource trigger the editor sheet is editing.
+    @Published var resourceTriggerEditor: MacResourceTriggerEditorTarget?
+
+    /// The host the triggers on screen belong to.  A trigger written for
+    /// one host is refused after the window moves to another, rather than
+    /// sent to a fleet that never heard of it.
+    private var resourceTriggersGeneration: UUID?
+    /// Which load owns the spinner on screen.
+    private var resourceTriggersLoadId: UUID?
+
+    /// Whether the window can ask the harness about resource triggers.  The
+    /// native engine has no harness routes, so the row is off there.
+    public var canManageResourceTriggers: Bool { harnessClient != nil }
+
+    func presentResourceTriggers() {
+        guard canManageResourceTriggers else { return }
+        isPresentingResourceTriggers = true
+    }
+
+    func presentNewResourceTrigger() {
+        guard canManageResourceTriggers else { return }
+        resourceTriggerEditor = MacResourceTriggerEditorTarget(generation: connectionGeneration, trigger: nil)
+    }
+
+    func presentResourceTriggerEditor(_ trigger: MacResourceTrigger) {
+        //  The row came out of the list, so the sheet belongs to the host
+        //  that list was read from -- not to whatever host the window shows
+        //  now.
+        guard canManageResourceTriggers, let generation = resourceTriggersGeneration else { return }
+        resourceTriggerEditor = MacResourceTriggerEditorTarget(generation: generation, trigger: trigger)
+    }
+
+    /// Reads the resource triggers of the host the window shows.
+    func loadResourceTriggers() async {
+        guard let client = harnessClient else { return }
+        let generation = connectionGeneration
+        let load = UUID()
+        resourceTriggersLoadId = load
+        isLoadingResourceTriggers = true
+        //  Only the load that still owns the spinner may clear it, so an
+        //  older answer never cuts a newer host's load short.
+        defer { if resourceTriggersLoadId == load { isLoadingResourceTriggers = false } }
+        do {
+            let loaded = try await client.resourceTriggers()
+            //  The list belongs to the host the request went to.  A window
+            //  that moved while it was in flight must not adopt it, or its
+            //  rows would be sent to a fleet that never heard of them;  it
+            //  reads the host it shows now instead of spinning on nothing.
+            guard connectionGeneration == generation else {
+                if canManageResourceTriggers { await loadResourceTriggers() }
+                return
+            }
+            resourceTriggers = loaded
+            resourceTriggersGeneration = generation
+            resourceTriggerActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else {
+                if canManageResourceTriggers { await loadResourceTriggers() }
+                return
+            }
+            resourceTriggerActionErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Makes a resource trigger, or saves the changes to one.
+    func saveResourceTrigger(_ input: MacResourceTriggerInput, target: MacResourceTriggerEditorTarget) async throws {
+        try requireResourceTriggerConnection(target.generation)
+        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
+        let saved: MacResourceTrigger
+        if let id = target.trigger?.id {
+            saved = try await client.updateResourceTrigger(id: id, input: input)
+        } else {
+            saved = try await client.createResourceTrigger(input)
+        }
+        //  The answer is the sheet's host's;  a window that moved while the
+        //  save was in flight must not put it into another host's list.
+        guard connectionGeneration == target.generation else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        resourceTriggersGeneration = target.generation
+        applyResourceTrigger(saved)
+    }
+
+    /// Pauses a resource trigger, or lets it fire again.
+    func setResourceTriggerEnabled(_ trigger: MacResourceTrigger, enabled: Bool) async throws {
+        try requireResourceTriggerHost()
+        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
+        let generation = connectionGeneration
+        let saved = try await client.setResourceTriggerEnabled(id: trigger.id, enabled: enabled)
+        guard connectionGeneration == generation else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        applyResourceTrigger(saved)
+    }
+
+    /// Deletes a resource trigger.  Its past run receipts stay in the
+    /// harness.
+    func deleteResourceTrigger(_ trigger: MacResourceTrigger) async throws {
+        try requireResourceTriggerHost()
+        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
+        let generation = connectionGeneration
+        try await client.deleteResourceTrigger(id: trigger.id)
+        guard connectionGeneration == generation else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        resourceTriggers.removeAll { $0.id == trigger.id }
+    }
+
+    /// Puts a resource trigger the harness answered with into the list on
+    /// screen.
+    private func applyResourceTrigger(_ trigger: MacResourceTrigger) {
+        if let index = resourceTriggers.firstIndex(where: { $0.id == trigger.id }) {
+            resourceTriggers[index] = trigger
+        } else {
+            resourceTriggers.append(trigger)
+        }
+    }
+
+    /// The editor sheet belongs to the connection it was opened on.
+    private func requireResourceTriggerConnection(_ generation: UUID) throws {
+        guard connectionGeneration == generation, status.isConnected, harnessClient != nil else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
+    /// The list on screen belongs to the host it was read from.
+    private func requireResourceTriggerHost() throws {
+        guard let generation = resourceTriggersGeneration, connectionGeneration == generation,
+              status.isConnected, harnessClient != nil else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
     // MARK: - Notifications
 
     private var notificationSource: MacNotificationSource? {
@@ -2214,6 +2362,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         //  host the window comes back on;  the rows go with the connection.
         state.pendingQueued.removeAll()
         state.consumedQueueIds.removeAll()
+        //  The trigger list belongs to the host being left as well;  a window
+        //  that comes back on another host must not show that fleet's
+        //  triggers, or offer to change them.
+        resourceTriggers = []
+        resourceTriggersGeneration = nil
+        resourceTriggerActionErrorMessage = nil
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()
