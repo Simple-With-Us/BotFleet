@@ -3258,10 +3258,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             current: composerDraft,
             restored: entry.rawText ?? entry.text
         )
-        if !entry.attachments.isEmpty {
-            let restored = Set(entry.attachments.map(\.id))
-            pendingAttachments = entry.attachments + pendingAttachments.filter { !restored.contains($0.id) }
-        }
+        pendingAttachments = ComposerSendRecovery.restoredQueuedAttachments(
+            current: pendingAttachments,
+            restored: entry.attachments
+        )
         focusComposer()
         return true
     }

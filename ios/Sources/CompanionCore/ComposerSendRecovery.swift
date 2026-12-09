@@ -62,6 +62,20 @@ public enum ComposerSendRecovery {
         return trimmingTrailingWhitespace(restored) + "\n\n" + current
     }
 
+    /// The attachment shelf after a queued message is taken back to the composer.
+    ///
+    /// The message's own files come back first, in the order they were sent,
+    /// and a file already on the shelf is not added twice.  Anything
+    /// the person picked while the message waited stays after them.
+    public static func restoredQueuedAttachments(
+        current: [PendingChatAttachment],
+        restored: [PendingChatAttachment]
+    ) -> [PendingChatAttachment] {
+        guard !restored.isEmpty else { return current }
+        let returning = Set(restored.map(\.id))
+        return restored + current.filter { !returning.contains($0.id) }
+    }
+
     /// The text without the whitespace that ends it, the way the desktop
     /// app trims a restored draft before it joins two of them.
     private static func trimmingTrailingWhitespace(_ text: String) -> String {
