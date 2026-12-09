@@ -66,7 +66,9 @@ struct MacRoutinesView: View {
         }
         .padding(20)
         .frame(width: 560)
-        .task { await session.loadRoutines() }
+        //  A window that moves to another host reads that host's routines,
+        //  so an open sheet never keeps showing the fleet it left.
+        .task(id: session.shownHost) { await session.loadRoutines() }
         .sheet(item: $session.routineEditor) { target in
             MacRoutineEditorSheet(target: target)
         }
@@ -131,9 +133,10 @@ struct MacRoutinesView: View {
         }
     }
 
-    /// Where a routine runs, in the harness's own words.
+    /// Where a routine runs:  a cloud desktop, or the computer the window
+    /// shows -- which is a server's own setup when a server is shown.
     private func runLocation(for routine: Routine) -> String {
-        routine.runOn == MacRoutineEditorModel.cloudRunOn ? "Cloud desktop" : "This computer"
+        routine.runOn == MacRoutineEditorModel.cloudRunOn ? "Cloud desktop" : session.routineHostLabel
     }
 
     private func toggle(_ routine: Routine) async {
