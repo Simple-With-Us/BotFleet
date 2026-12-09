@@ -100,6 +100,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published private var isDeletingBot = false
     @Published var botEditor: MacBotEditorTarget?
     @Published var botToDelete: MacBotDeletionTarget?
+    /// Workspace busy-send default from `/api/config` (`"steer"` or `"queue"`).
+    /// Unset workspaces default to `.steer` per the Dec 8, 2026 owner ruling (`BF-2444`).
+    @Published public private(set) var busySendDefault: String?
+    private var busySendConfigLoaded: Bool = false
+
+    /// Effective busy-send mode for the native Mac composer.
+    public var busySendMode: BusySendMode {
+        BusySendPolicy.resolveMode(configured: busySendDefault)
+    }
+
     /// The last fleet-action failure in the owner's words, shown in the
     /// sidebar.  Nil after any successful fleet action.
     @Published public var fleetActionErrorMessage: String? {
@@ -2204,6 +2214,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        busySendDefault = nil
+        busySendConfigLoaded = false
         routineRunAvailability = nil
         //  The list on screen belongs to the host being left;  a window that
         //  comes back on another host must not show that fleet's routines.
@@ -2699,7 +2711,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return ChatAttachments.composeMessage(text: text, attachments: uploaded)
     }
 
-    func sendMessage(_ text: String, to target: ComposerTarget) async -> Bool {
+    func sendMessage(
+        _ text: String,
+        to target: ComposerTarget,
+        busyDelivery: BusySendMode? = nil
+    ) async -> Bool {
         let attachments = pendingAttachments
         let hasAttachments = !attachments.isEmpty
         guard composerTarget == target, !isSending, !Task.isCancelled,
@@ -2747,15 +2763,34 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
         do {
             let result: SendMessageResult
+            let resolvedDelivery: BusySendMode?
+            var interruptBotId: String?
             switch target.destination {
             case .bot(let botId):
+                let targetBotIsBusy = state.bots.first(where: { $0.id == botId })?.busy == true
+                resolvedDelivery = BusySendPolicy.resolveDelivery(
+                    explicit: busyDelivery,
+                    configured: busySendDefault,
+                    isBusy: targetBotIsBusy,
+                    isViewingOtherThread: false,
+                    configLoaded: busySendConfigLoaded
+                )
                 result = try await client.send(
                     text: prompt,
                     toBot: botId,
                     threadId: target.threadId,
-                    idempotencyKey: UUID().uuidString
+                    idempotencyKey: UUID().uuidString,
+                    busyDelivery: resolvedDelivery?.rawValue
                 )
+                if BusySendPolicy.shouldInterruptAfterQueuedSend(
+                    resolvedDelivery: resolvedDelivery,
+                    serverQueued: result.queued == true,
+                    isViewingOtherThread: false
+                ) {
+                    interruptBotId = botId
+                }
             case .room(let roomId):
+                resolvedDelivery = nil
                 result = try await client.send(
                     text: prompt,
                     toRoom: roomId,
@@ -2764,6 +2799,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 )
             }
             guard connectionGeneration == target.generation else { return false }
+            if let interruptBotId {
+                try? await client.interrupt(botId: interruptBotId, threadId: target.threadId)
+            }
             //  The queue entry belongs to the host that answered;  a window
             //  that moved while the send was in flight must not adopt it.
             //  The row keeps the text the person typed and leaves rawText
@@ -3420,8 +3458,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// falls back to the names, which is what it showed before.
     func refreshSidebarSectionOrder() async {
         guard let client else { return }
+        let generation = connectionGeneration
         do {
-            sidebarSectionOrder = (try await client.config()).sidebarSectionOrder ?? []
+            let config = try await client.config()
+            guard connectionGeneration == generation else { return }
+            sidebarSectionOrder = config.sidebarSectionOrder ?? []
+            busySendDefault = config.busySendDefault
+            busySendConfigLoaded = true
         } catch {
             // The order is a convenience, and the names are a fine order.
         }
