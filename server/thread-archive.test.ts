@@ -76,7 +76,7 @@ describe("per-thread archive in the store", () => {
 
     store.patchTask(bot.id, second.threadId, { archived: true });
 
-    expect(typeof store.taskByThread(bot.id, second.threadId)?.archivedAt).toBe("number");
+    expect(store.taskByThread(bot.id, second.threadId)?.archivedAt).toEqual(expect.any(Number));
     expect(store.taskByThread(bot.id, first.threadId)?.archivedAt).toBeUndefined();
   });
 
@@ -127,15 +127,17 @@ describe("thread archive over HTTP", () => {
   let portBase = 0;
 
   const base = () => `http://127.0.0.1:${portBase}`;
+  /** The body travels as JSON text, so the helper takes exactly what the
+   *  route receives and never an unparsed value. */
   const api = async (
     method: string,
     path: string,
-    body?: unknown,
+    json?: string,
   ): Promise<{ status: number; body: any }> => {
     const res = await fetch(`${base()}${path}`, {
       method,
-      headers: body === undefined ? undefined : { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: json === undefined ? undefined : { "content-type": "application/json" },
+      body: json,
     });
     return { status: res.status, body: await res.json().catch(() => null) };
   };
@@ -213,14 +215,14 @@ describe("thread archive over HTTP", () => {
   it("puts a thread away, brings it back, and says which it is on the wire", async () => {
     const bot = (await api("POST", "/api/bots")).body.bot;
 
-    const archived = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, { archived: true });
+    const archived = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, JSON.stringify({ archived: true }));
     expect(archived.status).toBe(200);
     expect(archived.body.task.archivedAt).toEqual(expect.any(Number));
 
     // The roster carries it too, so a client sees the same answer there.
     expect((await taskOf(bot.id, bot.threadId)).archivedAt).toEqual(expect.any(Number));
 
-    const back = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, { archived: false });
+    const back = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, JSON.stringify({ archived: false }));
     expect(back.status).toBe(200);
     expect(back.body.task.archivedAt).toBeUndefined();
     expect((await taskOf(bot.id, bot.threadId)).archivedAt).toBeUndefined();
@@ -231,12 +233,12 @@ describe("thread archive over HTTP", () => {
   it("refuses anything that is not a boolean, and 404s a thread that does not exist", async () => {
     const bot = (await api("POST", "/api/bots")).body.bot;
     for (const archived of ["yes", 1, null, {}]) {
-      const res = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, { archived });
+      const res = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, JSON.stringify({ archived }));
       expect(res.status).toBe(400);
       expect(res.body.error).toMatch(/archived/);
     }
     expect(
-      (await api("PATCH", `/api/bots/${bot.id}/tasks/missing-thread`, { archived: true })).status,
+      (await api("PATCH", `/api/bots/${bot.id}/tasks/missing-thread`, JSON.stringify({ archived: true }))).status,
     ).toBe(404);
     await api("DELETE", `/api/bots/${bot.id}`);
   }, 30_000);
@@ -246,31 +248,33 @@ describe("thread archive over HTTP", () => {
     const claude = (await api("GET", "/api/instances")).body.instances.find(
       (i: { instanceId: string }) => i.instanceId === "claude",
     );
-    await api("PATCH", `/api/bots/${bot.id}`, {
-      modelSelection: { instanceId: "claude", model: claude.models.default },
-    });
+    await api(
+      "PATCH",
+      `/api/bots/${bot.id}`,
+      JSON.stringify({ modelSelection: { instanceId: "claude", model: claude.models.default } }),
+    );
 
     // The thread is put away first, while it is idle.
     expect(
-      (await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, { archived: true })).status,
+      (await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, JSON.stringify({ archived: true }))).status,
     ).toBe(200);
 
     // Then a turn starts on it and stays in flight: the fake Claude CLI hangs.
-    await api("POST", `/api/bots/${bot.id}/messages`, { text: "keep working" });
+    await api("POST", `/api/bots/${bot.id}/messages`, JSON.stringify({ text: "keep working" }));
     await expect
       .poll(async () => Boolean((await botOf(bot.id))?.busy), { timeout: 60_000, interval: 250 })
       .toBe(true);
 
-    const refused = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, { archived: true });
+    const refused = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, JSON.stringify({ archived: true }));
     expect(refused.status).toBe(409);
     expect(refused.body.error).toMatch(/running/i);
 
     // Unarchiving is always allowed, even while the thread works.
-    const back = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, { archived: false });
+    const back = await api("PATCH", `/api/bots/${bot.id}/tasks/${bot.threadId}`, JSON.stringify({ archived: false }));
     expect(back.status).toBe(200);
     expect(back.body.task.archivedAt).toBeUndefined();
 
-    await api("POST", `/api/bots/${bot.id}/interrupt`, { threadId: bot.threadId });
+    await api("POST", `/api/bots/${bot.id}/interrupt`, JSON.stringify({ threadId: bot.threadId }));
     await api("DELETE", `/api/bots/${bot.id}`);
   }, 120_000);
 });
