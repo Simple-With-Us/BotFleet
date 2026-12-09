@@ -2210,6 +2210,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         routines = []
         routinesGeneration = nil
         routineActionErrorMessage = nil
+        //  A queue lives in the host's memory, so its ids mean nothing to the
+        //  host the window comes back on;  the rows go with the connection.
+        state.pendingQueued.removeAll()
+        state.consumedQueueIds.removeAll()
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()
@@ -2742,25 +2746,27 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard !prompt.isEmpty else { return false }
 
         do {
+            let result: SendMessageResult
             switch target.destination {
             case .bot(let botId):
-                let result = try await client.send(
+                result = try await client.send(
                     text: prompt,
                     toBot: botId,
                     threadId: target.threadId,
                     idempotencyKey: UUID().uuidString
                 )
-                rememberQueuedSend(result, threadId: target.threadId, text: text, attachments: attachments)
             case .room(let roomId):
-                let result = try await client.send(
+                result = try await client.send(
                     text: prompt,
                     toRoom: roomId,
                     threadId: target.threadId,
                     idempotencyKey: UUID().uuidString
                 )
-                rememberQueuedSend(result, threadId: target.threadId, text: text, attachments: attachments)
             }
             guard connectionGeneration == target.generation else { return false }
+            //  The queue entry belongs to the host that answered;  a window
+            //  that moved while the send was in flight must not adopt it.
+            rememberQueuedSend(result, threadId: target.threadId, text: text, attachments: attachments)
             fleetActionErrorMessage = nil
             attachmentErrorMessage = nil
             if hasAttachments { pendingAttachments.removeAll() }
