@@ -9,6 +9,27 @@ final class ComposerSendRecoveryTests: XCTestCase {
         return message
     }
 
+    func testRestoredQueuedDraftReplacesAnEmptyDraft() {
+        XCTAssertEqual(
+            ComposerSendRecovery.restoredQueuedDraft(current: "", restored: "ship it"),
+            "ship it"
+        )
+    }
+
+    func testRestoredQueuedDraftPutsTheRestoredTextFirst() {
+        XCTAssertEqual(
+            ComposerSendRecovery.restoredQueuedDraft(current: "and this", restored: "ship it"),
+            "ship it\n\nand this"
+        )
+    }
+
+    func testRestoredQueuedDraftKeepsTheDraftWhenNothingWasRestored() {
+        XCTAssertEqual(
+            ComposerSendRecovery.restoredQueuedDraft(current: "and this", restored: "   "),
+            "and this"
+        )
+    }
+
     func testDoesNotRestoreWhenSendSucceeded() {
         XCTAssertFalse(
             ComposerSendRecovery.shouldRestoreClearedDraft(
