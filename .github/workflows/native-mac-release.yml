@@ -203,7 +203,7 @@ jobs:
           done
   prepare:
     name: Pin the release commit
-    needs: gate
+    needs: [gate]
     if: ${{ !inputs.promote-tag }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
