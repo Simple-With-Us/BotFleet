@@ -3159,31 +3159,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// The messages queued on the conversation on screen, waiting for the
     /// bot's turn to end.
-    public var viewedThreadQueuedSends: [QueuedSend] {
-        guard let viewedId = viewedThread?.threadId else { return [] }
-        return state.pendingQueued[viewedId] ?? []
-    }
-
-    /// Takes a queued message back from the conversation on screen.
-    @discardableResult
-    func cancelQueuedInViewedThread(_ queueId: String, target: ComposerTarget) async -> Bool {
-        guard composerTarget == target, viewedThread != nil, let client,
-              case .bot(let botId) = target.destination else { return false }
-        let generation = target.generation
-        do {
-            try await client.cancelQueued(botId: botId, queueId: queueId)
-            guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            state.cancelPendingQueued(threadId: target.threadId, queueId: queueId)
-            return true
-        } catch {
-            guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            fleetActionErrorMessage = error.localizedDescription
-            return false
-        }
-    }
-
-    /// The messages queued on the conversation on screen, waiting for the
-    /// bot's turn to end.
     ///
     /// This is the bot's own conversation when the window shows that one,
     /// and one of its others when the window is reading one.
