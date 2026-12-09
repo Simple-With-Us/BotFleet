@@ -17916,7 +17916,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // person does.
       if (Object.prototype.hasOwnProperty.call(body, "archived")) {
         const raw = body.archived;
-        if (typeof raw !== "boolean") {
+        // Only the two booleans mean anything here:  a string, a number or
+        // null is a client mistake, not a way to put a thread away.
+        if (raw !== true && raw !== false) {
           return json(res, 400, {
             error: "archived must be true to put a thread away, or false to bring it back",
           });
