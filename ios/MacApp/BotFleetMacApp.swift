@@ -237,6 +237,17 @@ struct BotFleetMacApp: App {
                     ? "List, make and change this fleet's routines"
                     : "Connect to a BotFleet Server to manage routines.")
 
+                //  The window lists the fleet's resource triggers here.  A
+                //  trigger watches this computer and starts a bot's work,
+                //  so the row is off where there is no harness to ask.
+                Button("Resource Triggers…") {
+                    session.presentResourceTriggers()
+                }
+                .disabled(!session.canManageResourceTriggers)
+                .help(session.canManageResourceTriggers
+                    ? "List, make and change this fleet's resource triggers"
+                    : "Connect to a BotFleet Server to manage resource triggers.")
+
                 //  The window shows one host at a time (BF-2721).  This is the
                 //  way back from a server, and the menu under it moves the
                 //  window to another tested server without a trip through
