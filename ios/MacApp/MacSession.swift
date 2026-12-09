@@ -2098,6 +2098,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 self.reconnectAttempt = 0
                 self.syncViewedThreadPin()
                 self.syncSystemSurfaces(force: true)
+                // The order of the sidebar's sections belongs to the harness,
+                // so the window reads it once it is connected.
+                await self.refreshSidebarSectionOrder()
 
                 let stream = try client.events(since: state.cursor, screens: plan.wantsScreenFrames)
                 for try await frame in stream {
@@ -2230,6 +2233,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         reconnectAttempt = 0
         syncViewedThreadPin()
         syncSystemSurfaces(force: true)
+        // The order of the sidebar's sections belongs to the harness, so the
+        // window reads it once it is connected.
+        await refreshSidebarSectionOrder()
     }
 
     private var activeNativeTurnThreadId: String? {
@@ -2922,6 +2928,110 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard connectionGeneration == target.generation else { return }
             fleetActionErrorMessage = "Could not delete \(target.bot.name).\u{00A0} \(error.localizedDescription)"
         }
+    }
+
+    /// The order of the sidebar's sections, as the harness holds it.  Every
+    /// surface reads this one list, so the Mac window and the phone agree.
+    @Published public private(set) var sidebarSectionOrder: [String] = []
+
+    /// The groups the sidebar shows.  The rules live in CompanionCore beside
+    /// the phone's own, so both surfaces agree on what a section is and on
+    /// where it sits.
+    var sidebarGroups: [MacSidebarGroup] {
+        MacSidebarOrganization.groups(
+            bots: state.bots,
+            rooms: state.rooms,
+            order: sidebarSectionOrder,
+            activity: { threadId in (state.messages[threadId]?.first?.at) ?? 0 }
+        )
+    }
+
+    /// The sections the roster has, in the order they are shown.
+    var sidebarSectionNames: [String] {
+        BotOrganize.sectionNames(bots: state.bots, rooms: state.rooms, order: sidebarSectionOrder)
+    }
+
+    /// Read the saved order of the sections.  A window that cannot read it
+    /// falls back to the names, which is what it showed before.
+    func refreshSidebarSectionOrder() async {
+        guard let client else { return }
+        do {
+            sidebarSectionOrder = (try await client.config()).sidebarSectionOrder ?? []
+        } catch {
+            // The order is a convenience, and the names are a fine order.
+        }
+    }
+
+    /// Pin, unpin, archive, restore, mark unread, chief of staff and move to
+    /// a section.  The desktop app and the phone both offer these on the
+    /// roster, and the Mac window offers them now.
+    func organizeBot(_ bot: Bot, _ patch: BotOrganizePatch, notice: String) async {
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            guard state.bots.contains(where: { $0.id == bot.id }) else { throw MacBotActionError.botUnavailable }
+            guard let client else { throw MacBotActionError.connectionChanged }
+            let updated = try await client.organizeBot(id: bot.id, patch: patch)
+            try requireBotConnection(generation)
+            // A new Chief of Staff demotes the old one in its section, and
+            // the harness sends that bot as its own frame too.
+            for folded in BotOrganize.botsToApply(after: updated, in: state.bots) {
+                state.apply(.bot(folded))
+            }
+            fleetActionErrorMessage = nil
+            fleetActionNotice = notice
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not update \(bot.name).\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// Move a room to a section, or take it out of the one it is in.  A room
+    /// cannot be pinned or archived, so this is all a room offers.
+    func organizeRoom(_ room: Room, section: String?, notice: String) async {
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            guard state.rooms.contains(where: { $0.id == room.id }) else { throw MacBotActionError.roomUnavailable }
+            guard let client else { throw MacBotActionError.connectionChanged }
+            let patch = RoomPatch(section: section.map { BotProfilePatch.SectionString.set($0) } ?? .clear)
+            let updated = try await client.updateRoom(id: room.id, patch: patch)
+            try requireBotConnection(generation)
+            state.apply(.room(updated))
+            fleetActionErrorMessage = nil
+            fleetActionNotice = notice
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not update \(room.name).\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// Save the order of the sidebar's sections.  The harness holds it, so the
+    /// phone and the Mac window read the same one.
+    func saveSidebarSectionOrder(_ order: [String]) async {
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            guard let client else { throw MacBotActionError.connectionChanged }
+            let status = try await client.updateSidebarSectionOrder(order)
+            try requireBotConnection(generation)
+            sidebarSectionOrder = status.sidebarSectionOrder ?? order
+            fleetActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not save the section order.\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// Move a section up or down the list and save the new order.  The saved
+    /// order may be empty:  the names come from the roster.
+    func moveSidebarSection(_ name: String, up: Bool) async {
+        var order = sidebarSectionNames
+        guard let index = order.firstIndex(of: name) else { return }
+        let target = up ? index - 1 : index + 1
+        guard order.indices.contains(target) else { return }
+        order.swapAt(index, target)
+        await saveSidebarSectionOrder(order)
     }
 
     private func requireBotConnection(_ generation: UUID) throws {

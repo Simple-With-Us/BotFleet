@@ -212,12 +212,13 @@ struct MacBotDeletionTarget {
 }
 
 enum MacBotActionError: LocalizedError {
-    case connectionChanged, botUnavailable, creationInProgress
+    case connectionChanged, botUnavailable, roomUnavailable, creationInProgress
 
     var errorDescription: String? {
         switch self {
         case .connectionChanged: return "The connection changed.\u{00A0} Open the bot controls again."
         case .botUnavailable: return "This bot is no longer on the selected fleet."
+        case .roomUnavailable: return "This room is no longer on the selected fleet."
         case .creationInProgress: return "A bot is already being created."
         }
     }

@@ -155,14 +155,21 @@ struct MacSidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             List(selection: $session.selection) {
-                Section("Bots") {
-                    if session.state.bots.isEmpty {
+                if session.sidebarGroups.isEmpty {
+                    Section("Bots") {
                         Text("No bots loaded")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .padding(.vertical, 8)
-                    } else {
-                        ForEach(session.state.bots) { bot in
+                    }
+                }
+
+                // The groups are the shared ones:  the phone and the desktop
+                // app put bots and rooms in sections too, and the rules that
+                // decide it live in CompanionCore, so every surface agrees.
+                ForEach(session.sidebarGroups) { group in
+                    Section {
+                        ForEach(group.bots) { bot in
                             // The pill and the mascot expression come from ONE
                             // scan of the bot's thread, not two.
                             let pill = MacSidebarStatusPill.forBot(
@@ -189,12 +196,7 @@ struct MacSidebarView: View {
                                 }
                             }
                         }
-                    }
-                }
-
-                if !session.state.rooms.isEmpty {
-                    Section("Rooms") {
-                        ForEach(session.state.rooms) { room in
+                        ForEach(group.rooms) { room in
                             HStack {
                                 Image(systemName: "person.3.fill")
                                     .foregroundColor(.accentColor)
@@ -208,7 +210,12 @@ struct MacSidebarView: View {
                                 }
                             }
                             .tag(SidebarSelection.room(room.id))
+                            .contextMenu {
+                                MacRoomMenuActions(room: room)
+                            }
                         }
+                    } header: {
+                        MacSectionHeader(group: group)
                     }
                 }
             }
@@ -276,10 +283,171 @@ struct MacBotMenuActions: View {
         }
         .help("Edit this bot’s profile and notifications")
         Divider()
+        Button(bot.pinned == true ? "Unpin" : "Pin", systemImage: "pin") {
+            Task {
+                await session.organizeBot(
+                    bot,
+                    .pin(bot.pinned != true),
+                    notice: bot.pinned == true ? "Unpinned \(bot.name)." : "Pinned \(bot.name)."
+                )
+            }
+        }
+        .help(bot.pinned == true ? "Unpin this bot" : "Keep this bot at the top")
+        chiefItem
+        Button("Mark As Unread", systemImage: "circlebadge") {
+            Task { await session.organizeBot(bot, .markUnread, notice: "Marked \(bot.name) unread.") }
+        }
+        .help("Show an unread badge for this bot")
+        sectionItem
+        Divider()
+        archiveItem
+        Divider()
         Button(role: .destructive, action: { session.confirmDeleteBot(bot) }) {
             Label("Delete Bot…", systemImage: "trash")
         }
         .help("Review the permanent deletion of this bot")
+    }
+
+    /// Removing the role is always allowed.  Making a bot Chief of Staff
+    /// needs an engine that can coordinate the others;  when it cannot, the
+    /// item stays, off, with the reason under it.
+    @ViewBuilder
+    private var chiefItem: some View {
+        if bot.chiefOfStaff == true {
+            Button("Remove Chief Of Staff", systemImage: "crown") {
+                Task {
+                    await session.organizeBot(
+                        bot,
+                        .chiefOfStaff(false),
+                        notice: "Took \(bot.name) off as Chief of Staff."
+                    )
+                }
+            }
+        } else if let reason = BotOrganize.makeChiefBlockReason(for: bot, instances: session.modelInstances) {
+            Button("Make Chief Of Staff", systemImage: "crown") {}
+                .disabled(true)
+                .accessibilityHint(reason)
+        } else {
+            Button("Make Chief Of Staff", systemImage: "crown") {
+                Task {
+                    await session.organizeBot(
+                        bot,
+                        .chiefOfStaff(true),
+                        notice: "Made \(bot.name) Chief of Staff."
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var archiveItem: some View {
+        if let reason = BotOrganize.archiveBlockReason(for: bot, among: session.state.bots) {
+            Button("Archive", systemImage: "archivebox") {}
+                .disabled(true)
+                .accessibilityHint(reason)
+        } else {
+            Button("Archive", systemImage: "archivebox") {
+                Task { await session.organizeBot(bot, .archive, notice: "Archived \(bot.name).") }
+            }
+        }
+    }
+
+    /// The sections the roster already has, so the list is the one the phone
+    /// and the desktop app show.
+    private var sectionItem: some View {
+        let current = BotOrganize.normalizedSection(bot.section)
+        return Menu {
+            Button("No Section") {
+                Task {
+                    await session.organizeBot(
+                        bot,
+                        .moveToSection(nil),
+                        notice: "Took \(bot.name) out of its section."
+                    )
+                }
+            }
+            .disabled(current == nil)
+            ForEach(session.sidebarSectionNames, id: \.self) { name in
+                Button(name) {
+                    Task {
+                        await session.organizeBot(
+                            bot,
+                            .moveToSection(name),
+                            notice: "Moved \(bot.name) to \(name)."
+                        )
+                    }
+                }
+                .disabled(current == name)
+            }
+        } label: {
+            Label("Move To Section", systemImage: "folder")
+        }
+    }
+}
+
+/// A room's section, and nothing else:  a room cannot be pinned or archived.
+struct MacRoomMenuActions: View {
+    @EnvironmentObject private var session: MacSession
+    let room: Room
+
+    var body: some View {
+        let current = BotOrganize.normalizedSection(room.section)
+        Menu {
+            Button("No Section") {
+                Task {
+                    await session.organizeRoom(
+                        room,
+                        section: nil,
+                        notice: "Took \(room.name) out of its section."
+                    )
+                }
+            }
+            .disabled(current == nil)
+            ForEach(session.sidebarSectionNames, id: \.self) { name in
+                Button(name) {
+                    Task {
+                        await session.organizeRoom(
+                            room,
+                            section: name,
+                            notice: "Moved \(room.name) to \(name)."
+                        )
+                    }
+                }
+                .disabled(current == name)
+            }
+        } label: {
+            Label("Move To Section", systemImage: "folder")
+        }
+    }
+}
+
+/// The name of a section, and the one thing a person can do to it here:  move
+/// it up or down the list.  The order belongs to the harness, so the phone
+/// follows the same one.
+struct MacSectionHeader: View {
+    @EnvironmentObject private var session: MacSession
+    let group: MacSidebarGroup
+
+    var body: some View {
+        HStack {
+            Text(group.title)
+            Spacer()
+            if group.id.hasPrefix("section:") {
+                Menu {
+                    Button("Move Up", systemImage: "arrow.up") {
+                        Task { await session.moveSidebarSection(group.title, up: true) }
+                    }
+                    Button("Move Down", systemImage: "arrow.down") {
+                        Task { await session.moveSidebarSection(group.title, up: false) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+        }
     }
 }
 
