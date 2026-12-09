@@ -147,6 +147,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var localVmActionMessage: String?
     @Published public var isRefreshingLocalVm = false
     @Published public var isControllingLocalVm = false
+    /// Live Remote / Cloud VM (VPS) state from `GET /api/vps-computer` on whichever host is currently shown.
+    @Published public var remoteVmStatus: RemoteVmStatus?
+    @Published public var remoteVmError: String?
+    @Published public var remoteVmActionMessage: String?
+    @Published public var isRefreshingRemoteVm = false
+    @Published public var isControllingRemoteVm = false
     /// The harness startup policy as the data directory's markers state it.
     @Published public var startupPolicy: MacServerLoginPolicy = .legacy
     /// Whether the installed wrapper honours the policy markers at all.  A
@@ -1872,6 +1878,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             localVmStatus = nil
             localVmError = nil
             localVmActionMessage = nil
+            remoteVmStatus = nil
+            remoteVmError = nil
+            remoteVmActionMessage = nil
         }
         shownHost = route
     }
@@ -2287,6 +2296,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                             guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
                             await self.refreshControlStatus()
                             await self.refreshLocalVmStatus()
+                            await self.refreshRemoteVmStatus()
                         }
                     }
                 )
@@ -3707,6 +3717,72 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Stops every Local VM the harness manages.
     public func stopLocalVMs() async {
         await runVMAction { try await $0.stopLocalVMs() }
+    }
+
+    /// Starts the shared Remote / Cloud VM from Settings or the menu.
+    public func startSharedRemoteVM() async {
+        await runVMAction { try await $0.startSharedRemoteVM() }
+    }
+
+    /// Restarts the shared Remote / Cloud VM from Settings or the menu.
+    public func restartSharedRemoteVM() async {
+        await runVMAction { try await $0.restartSharedRemoteVM() }
+    }
+
+    /// Stops every Remote / Cloud VM the harness manages.
+    public func stopRemoteVMs() async {
+        await runVMAction { try await $0.stopRemoteVMs() }
+    }
+
+    /// Fetches `/api/vps-computer` for the currently shown host (local Mac or remote server).
+    public func refreshRemoteVmStatus() async {
+        guard let client, !isRefreshingRemoteVm else { return }
+        isRefreshingRemoteVm = true
+        defer { isRefreshingRemoteVm = false }
+        let generation = connectionGeneration
+        do {
+            let status = try await client.fetchRemoteVmStatus()
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            remoteVmStatus = status
+            remoteVmError = nil
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            remoteVmError = error.localizedDescription
+        }
+    }
+
+    /// Runs `provision`, `start`, `restart`, `stop`, or `remove` on `/api/vps-computer/:action`
+    /// on whichever host is currently shown.
+    public func runRemoteVmAction(_ action: String) async {
+        guard let client, !isControllingRemoteVm else { return }
+        isControllingRemoteVm = true
+        defer { isControllingRemoteVm = false }
+        remoteVmError = nil
+        remoteVmActionMessage = nil
+        let generation = connectionGeneration
+        do {
+            let status = try await client.performRemoteVmAction(action)
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            remoteVmStatus = status
+            switch action {
+            case "provision":
+                remoteVmActionMessage = status.ready == true ? "Remote VM created and started." : "Remote VM provisioned."
+            case "start":
+                remoteVmActionMessage = status.ready == true ? "Remote VM started." : "Start requested."
+            case "restart":
+                remoteVmActionMessage = status.ready == true ? "Remote VM restarted." : "Restart requested."
+            case "stop":
+                remoteVmActionMessage = "Remote VM stopped."
+            case "remove":
+                remoteVmActionMessage = "Remote VM removed."
+            default:
+                remoteVmActionMessage = nil
+            }
+            await refreshControlStatus()
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            remoteVmError = error.localizedDescription
+        }
     }
 
     /// Fetches `/api/local-computer` for the currently shown host (local Mac or remote server).

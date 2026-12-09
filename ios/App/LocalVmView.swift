@@ -8,11 +8,15 @@ struct LocalVmView: View {
     @State private var confirmingRestart = false
     @State private var confirmingStop = false
     @State private var confirmingRemove = false
+    @State private var confirmingRemoteRestart = false
+    @State private var confirmingRemoteStop = false
+    @State private var confirmingRemoteRemove = false
     @State private var macSshSaveOutcome: PhoneWriteOutcome<ConfigStatus>?
     @State private var aliasDraft = ""
     @State private var initializedAlias = false
 
     private var status: LocalVmStatus? { session.localVmStatus }
+    private var remoteStatus: RemoteVmStatus? { session.remoteVmStatus }
 
     private var macSshEnabled: Bool {
         session.config?.localVm?.allowMacSsh
@@ -77,7 +81,7 @@ struct LocalVmView: View {
                 Text("Local VM")
             }
 
-            Section("Controls") {
+            Section("Local VM Controls") {
                 if let startAction = status?.startActionName {
                     Button {
                         Task { await session.runLocalVmAction(startAction) }
@@ -107,6 +111,81 @@ struct LocalVmView: View {
                     Label("Delete VM", systemImage: "trash")
                 }
                 .disabled(session.isControllingLocalVm || !(status?.canRemove ?? false))
+            }
+
+            Section {
+                if let remoteStatus {
+                    LabeledContent("Status", value: remoteStatus.statusSummary)
+                    if let container = remoteStatus.container {
+                        LabeledContent("Container State", value: container.capitalized)
+                    }
+                    if let name = remoteStatus.containerName, !name.isEmpty {
+                        LabeledContent("Container Name", value: name)
+                    }
+                    if let desktopReady = remoteStatus.desktopReady {
+                        LabeledContent("Desktop", value: desktopReady ? "ready" : "not ready")
+                    }
+                    if let problem = remoteStatus.problem, !problem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(problem)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                } else if session.isRefreshingRemoteVm {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Checking Remote / Cloud VM status…")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Pull down or tap Refresh to inspect the Remote / Cloud VM on the connected host.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let error = session.remoteVmError {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+                if let message = session.remoteVmActionMessage {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Remote / Cloud VM")
+            }
+
+            Section("Remote / Cloud VM Controls") {
+                if let startAction = remoteStatus?.startActionName {
+                    Button {
+                        Task { await session.runRemoteVmAction(startAction) }
+                    } label: {
+                        Label(startAction == "provision" ? "Create & Start Remote VM" : "Start Remote VM", systemImage: "play.fill")
+                    }
+                    .disabled(session.isControllingRemoteVm)
+                }
+
+                Button {
+                    confirmingRemoteRestart = true
+                } label: {
+                    Label("Restart Remote VM", systemImage: "arrow.clockwise")
+                }
+                .disabled(session.isControllingRemoteVm || !(remoteStatus?.canRestart ?? false))
+
+                Button {
+                    confirmingRemoteStop = true
+                } label: {
+                    Label("Stop Remote VM", systemImage: "stop.fill")
+                }
+                .disabled(session.isControllingRemoteVm || !(remoteStatus?.canStop ?? false))
+
+                Button(role: .destructive) {
+                    confirmingRemoteRemove = true
+                } label: {
+                    Label("Delete Remote VM", systemImage: "trash")
+                }
+                .disabled(session.isControllingRemoteVm || !(remoteStatus?.canRemove ?? false))
             }
 
             Section {
@@ -151,31 +230,39 @@ struct LocalVmView: View {
                 Text("When enabled, bots are told they can run non-interactive `ssh \(currentAlias)` commands to reach your Mac whenever needed for macOS-only tasks.")
             }
         }
-        .navigationTitle("Local VM")
+        .navigationTitle("Virtual Machines")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    Task { await session.refreshLocalVmStatus() }
+                    Task {
+                        async let local: Void = session.refreshLocalVmStatus()
+                        async let remote: Void = session.refreshRemoteVmStatus()
+                        _ = await (local, remote)
+                    }
                 } label: {
-                    if session.isRefreshingLocalVm || session.isControllingLocalVm {
+                    if session.isRefreshingLocalVm || session.isControllingLocalVm || session.isRefreshingRemoteVm || session.isControllingRemoteVm {
                         ProgressView()
                     } else {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
-                .disabled(session.isRefreshingLocalVm || session.isControllingLocalVm)
-                .accessibilityLabel("Refresh Local VM Status")
+                .disabled(session.isRefreshingLocalVm || session.isControllingLocalVm || session.isRefreshingRemoteVm || session.isControllingRemoteVm)
+                .accessibilityLabel("Refresh VM Status")
             }
         }
         .refreshable {
-            await session.refreshLocalVmStatus()
+            async let local: Void = session.refreshLocalVmStatus()
+            async let remote: Void = session.refreshRemoteVmStatus()
+            _ = await (local, remote)
         }
         .task {
             if !initializedAlias {
                 aliasDraft = currentAlias
                 initializedAlias = true
             }
-            await session.refreshLocalVmStatus()
+            async let local: Void = session.refreshLocalVmStatus()
+            async let remote: Void = session.refreshRemoteVmStatus()
+            _ = await (local, remote)
         }
         .confirmationDialog("Restart Local VM?", isPresented: $confirmingRestart, titleVisibility: .visible) {
             Button("Restart VM", role: .destructive) {
@@ -200,6 +287,30 @@ struct LocalVmView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Files and browser sign-ins in the durable workspace will remain.")
+        }
+        .confirmationDialog("Restart Remote VM?", isPresented: $confirmingRemoteRestart, titleVisibility: .visible) {
+            Button("Restart Remote VM", role: .destructive) {
+                Task { await session.runRemoteVmAction("restart") }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Active desktop work in the Remote / Cloud VM may be interrupted.")
+        }
+        .confirmationDialog("Stop Remote VM?", isPresented: $confirmingRemoteStop, titleVisibility: .visible) {
+            Button("Stop Remote VM", role: .destructive) {
+                Task { await session.runRemoteVmAction("stop") }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Bots will pause Remote / Cloud VM actions until it is started again.")
+        }
+        .confirmationDialog("Delete Remote VM?", isPresented: $confirmingRemoteRemove, titleVisibility: .visible) {
+            Button("Delete Remote VM", role: .destructive) {
+                Task { await session.runRemoteVmAction("remove") }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The managed VPS container will be removed and can be recreated later.")
         }
     }
 }

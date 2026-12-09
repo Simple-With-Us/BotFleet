@@ -252,4 +252,57 @@ describe("system control", () => {
     expect(status).toHaveBeenCalledTimes(1);
     expect(status).toHaveBeenCalledWith(targets[1]);
   });
+
+  it("supports Remote VM targets with host metadata and custom kindLabel wording", async () => {
+    const actions: string[] = [];
+    const remoteTargets = [{ key: "shared", label: "Shared Remote VM" }];
+    const remote = createSystemControl({
+      kindLabel: "Remote VM",
+      targets: () => remoteTargets,
+      status: async () => ({
+        container: "stopped",
+        ready: false,
+        desktopReady: false,
+        container_name: "botfleet-vps-shared",
+        runtime: "vps",
+        host: "fleet-vps",
+      }),
+      owner: () => undefined,
+      busy: () => false,
+      action: async (verb, target) => { actions.push(`${verb}:${target.key}`); },
+      afterStop: () => {},
+    });
+
+    await expect(remote.list()).resolves.toEqual([
+      {
+        key: "shared",
+        name: "Shared Remote VM",
+        running: false,
+        state: "stopped",
+        ready: false,
+        desktopReady: false,
+        containerName: "botfleet-vps-shared",
+        runtime: "vps",
+        host: "fleet-vps",
+      },
+    ]);
+    await expect(remote.startShared()).resolves.toEqual({
+      key: "shared",
+      name: "Shared Remote VM",
+      running: true,
+      state: "running",
+    });
+    expect(actions).toEqual(["restart:shared"]);
+
+    const busyRemote = createSystemControl({
+      kindLabel: "Remote VM",
+      targets: () => remoteTargets,
+      status: async () => ({ container: "running" }),
+      owner: () => "bot-1",
+      busy: () => false,
+      action: async () => {},
+      afterStop: () => {},
+    });
+    await expect(busyRemote.stopAll()).rejects.toThrow("the Remote VM Shared Remote VM is being used by a bot");
+  });
 });

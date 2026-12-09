@@ -303,6 +303,24 @@ struct BotFleetMacApp: App {
                 .disabled((session.controlStatus?.runningVMCount ?? 0) == 0 || session.isControllingVM)
                 .help("Stop the Local VMs managed by BotFleet")
 
+                Button("Start Remote VM") {
+                    Task { await session.startSharedRemoteVM() }
+                }
+                .disabled(!(session.controlStatus?.canStartSharedRemoteVM ?? false) || session.isControllingVM)
+                .help("Start the shared Remote / Cloud VM")
+
+                Button("Restart Remote VM") {
+                    Task { await session.restartSharedRemoteVM() }
+                }
+                .disabled(!(session.controlStatus?.canRestartSharedRemoteVM ?? false) || session.isControllingVM)
+                .help("Restart the shared Remote / Cloud VM")
+
+                Button("Stop Remote VMs") {
+                    Task { await session.stopRemoteVMs() }
+                }
+                .disabled((session.controlStatus?.runningRemoteVMCount ?? 0) == 0 || session.isControllingVM)
+                .help("Stop the Remote / Cloud VMs managed by BotFleet")
+
                 //  The installed harness is started through launchd on request
                 //  (BF-2700).  The sentence that says why this row is greyed
                 //  out lives in Settings › Lifecycle, which always shows it.
