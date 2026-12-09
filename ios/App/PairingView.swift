@@ -7,14 +7,19 @@ import UIKit
 #endif
 
 struct PairingView: View {
+    enum Mode {
+        case primary
+        case attachServer
+    }
+
     @EnvironmentObject private var session: Session
     @StateObject private var discovery = Discovery()
 
     @State private var manualAddress = ""
     @State private var code = ""
     @State private var scannedCredential: String?
-    /// Stable across Retry. If the Mac committed a device but the response
-    /// was lost, repeating this same logical request recovers its token.
+    /// Stable across Retry. If the Mac or server committed a device but the
+    /// response was lost, repeating this same logical request recovers its token.
     @State private var pairRequestId: String?
     @State private var chosen: Connection?
     @State private var submission = CompanionPairingSubmissionState()
@@ -24,13 +29,22 @@ struct PairingView: View {
     @State private var showingManualInput = false
     @State private var choiceGeneration = 0
 
+    private let mode: Mode
     private let onCancel: () -> Void
+    private let onComplete: (() -> Void)?
 
-    init(onCancel: @escaping () -> Void = {}) {
+    init(
+        mode: Mode = .primary,
+        onCancel: @escaping () -> Void = {},
+        onComplete: (() -> Void)? = nil
+    ) {
+        self.mode = mode
         self.onCancel = onCancel
+        self.onComplete = onComplete
     }
 
     private var pairing: Bool { submission.isInFlight }
+    private var isAttachServer: Bool { mode == .attachServer }
 
     var body: some View {
         NavigationStack {
@@ -54,24 +68,31 @@ struct PairingView: View {
                 .frame(maxWidth: .infinity)
             }
             .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("Connect Computer")
+            .navigationTitle(isAttachServer ? "Connect Server" : "Connect Computer or Server")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Not Now", action: onCancel)
+                    Button(isAttachServer ? "Cancel" : "Not Now", action: onCancel)
                         .disabled(!submission.allowsNavigation)
                 }
             }
             .onAppear {
-                accept(session.pairingInvite)
+                if !isAttachServer {
+                    accept(session.pairingInvite)
+                } else {
+                    showingOtherWays = true
+                    showingManualInput = true
+                }
             }
             .onDisappear {
                 choiceGeneration += 1
                 discovery.stop()
             }
-            .onChange(of: session.pairingInvite) { _, invite in accept(invite) }
+            .onChange(of: session.pairingInvite) { _, invite in
+                if !isAttachServer { accept(invite) }
+            }
             .onChange(of: showingOtherWays) { _, isShowing in
-                if isShowing {
+                if isShowing && !isAttachServer {
                     discovery.start()
                 } else {
                     discovery.stop()
@@ -96,17 +117,21 @@ struct PairingView: View {
                 RoundedRectangle(cornerRadius: 28, style: .continuous)
                     .fill(BotPalette.color("blue").opacity(0.12))
                     .frame(width: 124, height: 124)
-                Image(systemName: "laptopcomputer.and.iphone")
+                Image(systemName: isAttachServer ? "server.rack" : "laptopcomputer.and.iphone")
                     .font(.system(size: 46, weight: .medium))
                     .foregroundStyle(BotPalette.color("blue"))
             }
             .accessibilityHidden(true)
 
             VStack(spacing: 8) {
-                Text("Connect to Your Computer")
+                Text(isAttachServer ? "Connect Directly to Your Server" : "Connect to Your Computer or Server")
                     .font(.title.bold())
                     .multilineTextAlignment(.center)
-                Text("Scan the QR code in BotFleet.\u{00A0} We'll securely choose the best way to connect.")
+                Text(
+                    isAttachServer
+                        ? "Pair directly with your BotFleet server so this iPhone stays connected even when your Mac is asleep."
+                        : "Scan the QR code in BotFleet on your Mac or connect directly to a BotFleet server."
+                )
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -129,7 +154,11 @@ struct PairingView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
 
-            Text("On your computer, open Settings → Phone → Set up a phone.")
+            Text(
+                isAttachServer
+                    ? "Scan your server's pairing QR code or enter its Tailscale/HTTPS address and 6-digit code below."
+                    : "In BotFleet, open Settings → Phone → Set up a phone, or enter a server address below."
+            )
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -140,9 +169,11 @@ struct PairingView: View {
         VStack(alignment: .leading, spacing: 0) {
             DisclosureGroup(isExpanded: $showingOtherWays) {
                 VStack(alignment: .leading, spacing: 18) {
-                    discoveredComputers
+                    if !isAttachServer {
+                        discoveredComputers
 
-                    Divider()
+                        Divider()
+                    }
 
                     DisclosureGroup(isExpanded: $showingManualInput) {
                         manualEntry
@@ -215,7 +246,7 @@ struct PairingView: View {
 
     private var manualEntry: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField("Computer address", text: $manualAddress)
+            TextField(isAttachServer ? "Server address (e.g. https://host:8800)" : "Computer or server address", text: $manualAddress)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
@@ -224,7 +255,11 @@ struct PairingView: View {
                 .background(Color(uiColor: .tertiarySystemGroupedBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-            Text("Use the address shown in Phone settings on your computer.")
+            Text(
+                isAttachServer
+                    ? "Enter your BotFleet server's Tailscale or HTTPS address (for example https://server.ts.net:8800)."
+                    : "Use the address shown in Phone settings on your Mac or your BotFleet server's HTTPS/Tailscale address."
+            )
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
@@ -404,23 +439,36 @@ struct PairingView: View {
             // A deep link received during the commit cannot replace the
             // consent screen. If this request failed, present it only after
             // the in-flight request has fully settled.
-            if session.connection == nil {
-                accept(session.pairingInvite)
-            } else {
-                session.consumePairingInvite()
+            if !isAttachServer {
+                if session.connection == nil {
+                    accept(session.pairingInvite)
+                } else {
+                    session.consumePairingInvite()
+                }
             }
         }
         let cameFromScanner = scannedCredential != nil
         let requestId = pairRequestId ?? UUID().uuidString
         pairRequestId = requestId
         do {
-            try await session.pair(
-                with: connection,
-                credential: credential,
-                deviceName: Self.deviceName(),
-                pairRequestId: requestId
-            )
-            pairRequestId = nil
+            if isAttachServer {
+                try await session.pairServerDirectly(
+                    with: connection,
+                    credential: credential,
+                    deviceName: Self.deviceName(),
+                    pairRequestId: requestId
+                )
+                pairRequestId = nil
+                onComplete?()
+            } else {
+                try await session.pair(
+                    with: connection,
+                    credential: credential,
+                    deviceName: Self.deviceName(),
+                    pairRequestId: requestId
+                )
+                pairRequestId = nil
+            }
         } catch {
             if cameFromScanner {
                 if error is PairingRouteError {

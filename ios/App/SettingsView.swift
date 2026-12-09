@@ -50,14 +50,14 @@ struct SettingsView: View {
             if Self.voiceSectionFirst, session.connection != nil {
                 WorkspaceVoiceSection()
             }
-            Section("Computer") {
+            Section("Computer or Server") {
                 if let connection = session.connection {
                     NavigationLink {
                         ConnectionSecurityView()
                     } label: {
                         ComputerSettingsRow(
-                            name: connection.name,
-                            status: statusText,
+                            name: session.isUsingDirectServerRoute ? (connection.bridgeConnection?.name ?? connection.name) : connection.name,
+                            status: session.isUsingDirectServerRoute && session.status == .live ? "Connected directly to server" : statusText,
                             connected: session.status == .live
                         )
                     }
@@ -66,7 +66,7 @@ struct SettingsView: View {
                         onConnect?()
                     } label: {
                         ComputerSettingsRow(
-                            name: "Connect a computer",
+                            name: "Connect a computer or server",
                             status: "Not connected",
                             connected: false
                         )
@@ -738,7 +738,9 @@ struct SettingsView: View {
         return "Pull down to refresh.\u{00A0} The status reflects what your computer last reported."
     }
 
-    private var statusText: String { session.status.settingsText }
+    private var statusText: String {
+        session.status.settingsText(directServer: session.isUsingDirectServerRoute)
+    }
 }
 
 private struct ComputerSettingsRow: View {
@@ -802,6 +804,7 @@ struct ConnectionSecurityView: View {
     @State private var copiedAddress = false
     @State private var refreshing = false
     @State private var confirmingServerRemoval = false
+    @State private var showingDirectServerPairing = false
 
     var body: some View {
         Form {
@@ -812,7 +815,7 @@ struct ConnectionSecurityView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(connection.name)
                                 .font(.headline)
-                            Label(session.status.settingsText,
+                            Label(session.status.settingsText(directServer: session.isUsingDirectServerRoute),
                                   systemImage: session.status == .live ? "checkmark.circle.fill" : "circle.dotted")
                                 .font(.subheadline)
                                 .foregroundStyle(session.status == .live ? Color.green : Color.secondary)
@@ -862,24 +865,54 @@ struct ConnectionSecurityView: View {
                     }
                 }
 
-                Section("Server") {
+                Section("Direct Server Connection") {
                     if let server = connection.bridgeConnection {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(server.name)
-                                .font(.headline)
-                            Text(connection.prefersBridge
-                                 ? "This iPhone follows the server and falls back to \(connection.name) when the server does not answer."
-                                 : "Paired, and waiting: \(connection.name) is not running server-first.")
+                            HStack(spacing: 6) {
+                                Text(server.name)
+                                    .font(.headline)
+                                if session.isUsingDirectServerRoute && session.status == .live {
+                                    Text("Active")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.14), in: Capsule())
+                                }
+                            }
+                            Text(server.displayAddress)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(.secondary)
+                            Text(
+                                connection.prefersBridge
+                                    ? "This iPhone connects directly to \(server.name) and falls back to \(connection.name) if the server does not answer."
+                                    : "Paired, waiting for server-first mode. Turn on Connect Directly to Server below to reach the server even when your Mac is asleep."
+                            )
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                        }
+                        Toggle(
+                            "Connect Directly to Server",
+                            isOn: Binding(
+                                get: { connection.preferDirectServer == true },
+                                set: { session.setPreferDirectServer($0) }
+                            )
+                        )
+                        Button("Replace server pairing") {
+                            showingDirectServerPairing = true
                         }
                         Button("Remove server pairing from this iPhone", role: .destructive) {
                             confirmingServerRemoval = true
                         }
                     } else {
-                        Text("Pair with the server too, from BotFleet → Settings → Phone on the Mac.\u{00A0} This iPhone then follows it whenever \(connection.name) runs server-first.")
+                        Text("Pair directly with your BotFleet server so this iPhone works independently without going through your Mac.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                        Button {
+                            showingDirectServerPairing = true
+                        } label: {
+                            Label("Connect Server Directly", systemImage: "server.rack")
+                        }
                     }
                 }
 
@@ -955,22 +988,34 @@ struct ConnectionSecurityView: View {
         } message: {
             Text("This removes the server from this iPhone only, and your Mac pairing stays.\u{00A0} The server keeps this phone listed until you remove it there.")
         }
+        .sheet(isPresented: $showingDirectServerPairing) {
+            PairingView(
+                mode: .attachServer,
+                onCancel: { showingDirectServerPairing = false },
+                onComplete: { showingDirectServerPairing = false }
+            )
+            .environmentObject(session)
+        }
     }
 
     private var troubleshootingText: String {
         switch session.status {
         case .live:
-            return "This computer is connected and responding normally."
+            return session.isUsingDirectServerRoute
+                ? "Connected directly to the BotFleet server and responding normally."
+                : "This computer is connected and responding normally."
         case .connecting:
             return "BotFleet is trying the saved connection automatically."
         case let .offline(reason):
             return reason
         case .macOffline:
-            return "Your Mac is not running BotFleet.\u{00A0} Open the app on your computer, then retry."
+            return session.isUsingDirectServerRoute
+                ? "The BotFleet server is not answering right now.\u{00A0} Check that the server is reachable, then retry."
+                : "Your Mac is not running BotFleet.\u{00A0} Open the app on your computer, or connect directly to a server above, then retry."
         case .unauthorized:
-            return "This phone was removed from the computer. Pair it again to reconnect."
+            return "This phone was removed from the computer or server. Pair it again to reconnect."
         case .unpaired:
-            return "This phone is not paired with a computer."
+            return "This phone is not paired with a computer or server."
         }
     }
 
@@ -982,14 +1027,14 @@ struct ConnectionSecurityView: View {
 }
 
 private extension Session.Status {
-    var settingsText: String {
+    func settingsText(directServer: Bool) -> String {
         switch self {
-        case .live: return "Connected"
+        case .live: return directServer ? "Connected directly to server" : "Connected"
         case .connecting: return "Connecting…"
         case .unpaired: return "Not paired"
         case .unauthorized: return "Needs pairing"
         case .offline: return "Offline"
-        case .macOffline: return "Mac offline"
+        case .macOffline: return directServer ? "Server offline" : "Mac offline"
         }
     }
 }

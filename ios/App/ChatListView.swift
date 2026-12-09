@@ -1391,8 +1391,14 @@ struct StatusBanner: View {
                 // connection on a default tap; this second one asks the Mac to
                 // come up.
                 VStack(spacing: 6) {
-                    banner("Your Mac is not running BotFleet", systemImage: "wifi.slash", tint: .orange)
-                    openMacBanner
+                    banner(
+                        session.isUsingDirectServerRoute ? "BotFleet server is not reachable" : "Your Mac is not running BotFleet",
+                        systemImage: "wifi.slash",
+                        tint: .orange
+                    )
+                    if !session.isUsingDirectServerRoute {
+                        openMacBanner
+                    }
                 }
             case .unauthorized:
                 banner("This phone was unpaired on the computer.", systemImage: "lock.slash", tint: .red)

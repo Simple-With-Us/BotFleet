@@ -50,6 +50,9 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
     /// bridge invite is scanned. Read and write it through
     /// `bridgeConnection`.
     public var bridge: CompanionBridgePairing?
+    /// Owner override on iPhone to prefer the direct server connection even
+    /// when the paired Mac is asleep or not advertising `serverFirst`.
+    public var preferDirectServer: Bool?
 
     public init(
         id: String = UUID().uuidString,
@@ -62,7 +65,8 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
         allowedRouteKinds: Set<CompanionEndpointKind>? = nil,
         allowedLocalRouteURLs: Set<String>? = nil,
         placement: NativePlacementMode? = nil,
-        bridge: Connection? = nil
+        bridge: Connection? = nil,
+        preferDirectServer: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -75,6 +79,7 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
         self.allowedLocalRouteURLs = allowedLocalRouteURLs
         self.placement = placement
         self.bridge = CompanionBridgePairing.holding(bridge)
+        self.preferDirectServer = preferDirectServer
     }
 
     /// The representation `URLComponents.host` accepts for a literal IPv6

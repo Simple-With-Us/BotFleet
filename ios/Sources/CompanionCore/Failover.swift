@@ -451,11 +451,10 @@ extension Connection {
     }
 
     /// Whether the server's bridge leads the walk: there is a bridge
-    /// pairing, and the Mac last said it runs `serverFirst`. In any other
-    /// mode the Mac owns the work, and the bridge pairing is kept but not
-    /// followed.
+    /// pairing, and either the user explicitly prefers direct server
+    /// connections on this iPhone or the Mac last said it runs `serverFirst`.
     public var prefersBridge: Bool {
-        bridgeConnection != nil && placement == .serverFirst
+        bridgeConnection != nil && (preferDirectServer == true || placement == .serverFirst)
     }
 
     /// The routes a reconnect walks, best first: this computer's, with the
