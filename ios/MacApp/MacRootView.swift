@@ -43,6 +43,9 @@ public struct MacRootView: View {
         .sheet(item: $session.botEditor) { target in
             MacBotEditorSheet(target: target)
         }
+        .sheet(isPresented: $session.isPresentingRoutines) {
+            MacRoutinesView()
+        }
         .alert(
             session.botToDelete.map { "Delete \($0.bot.name)?" } ?? "Delete Bot?",
             isPresented: Binding(

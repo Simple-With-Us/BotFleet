@@ -226,6 +226,17 @@ struct BotFleetMacApp: App {
                 .keyboardShortcut("r", modifiers: [.command])
                 .help("Refresh the connection to the fleet shown in this window")
 
+                //  The window lists the fleet's routines here (BF-2769).  A
+                //  routine is a schedule the harness keeps, so the row is off
+                //  where there is no harness to ask.
+                Button("Routines…") {
+                    session.presentRoutines()
+                }
+                .disabled(!session.canManageRoutines)
+                .help(session.canManageRoutines
+                    ? "List, make and change this fleet's routines"
+                    : "Connect to a BotFleet Server to manage routines.")
+
                 //  The window shows one host at a time (BF-2721).  This is the
                 //  way back from a server, and the menu under it moves the
                 //  window to another tested server without a trip through

@@ -1534,7 +1534,9 @@ public struct CompanionClient: Sendable {
         try await send(try makeRequest("POST", "/api/routine-runs/seen"), as: MarkedRoutineRunsResponse.self).runs
     }
 
-    private static func routineBody(_ input: RoutineInput) -> [String: Any] {
+    /// The body of a routine save.  It is internal rather than private so the
+    /// editor's own tests can hold the form to the bytes the harness reads.
+    static func routineBody(_ input: RoutineInput) -> [String: Any] {
         var schedule: [String: Any] = ["type": input.schedule.type.rawValue]
         if let at = input.schedule.at { schedule["at"] = at }
         if let time = input.schedule.time { schedule["time"] = time }
