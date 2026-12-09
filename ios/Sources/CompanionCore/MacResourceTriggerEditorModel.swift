@@ -32,6 +32,11 @@ public struct MacResourceTriggerEditorModel {
     /// How long the harness waits before it fires the trigger again, as the
     /// person typed it.
     public var cooldownMinutesText: String
+    /// The name this form filled in for itself.  While `name` still
+    /// equals it the person has not typed over it, so a bot change may
+    /// replace it;  a name that came from the harness or from the person
+    /// leaves this empty and is never replaced.
+    public var autoFilledName: String?
 
     public init(
         name: String = "",
@@ -41,7 +46,8 @@ public struct MacResourceTriggerEditorModel {
         metric: String = MacResourceTriggerEditorModel.defaultMetric,
         cmp: String = MacResourceTriggerEditorModel.defaultCmp,
         thresholdText: String = MacResourceTriggerEditorModel.defaultThresholdText,
-        cooldownMinutesText: String = MacResourceTriggerEditorModel.defaultCooldownMinutesText
+        cooldownMinutesText: String = MacResourceTriggerEditorModel.defaultCooldownMinutesText,
+        autoFilledName: String? = nil
     ) {
         self.name = name
         self.prompt = prompt
@@ -51,6 +57,7 @@ public struct MacResourceTriggerEditorModel {
         self.cmp = cmp
         self.thresholdText = thresholdText
         self.cooldownMinutesText = cooldownMinutesText
+        self.autoFilledName = autoFilledName
     }
 
     // MARK: - The harness's limits
@@ -131,15 +138,19 @@ public struct MacResourceTriggerEditorModel {
     }
 
     /// The form with the suggested name filled in, unless the person has
-    /// already written one.
+    /// written one.
     ///
     /// The window names a new trigger after the bot it starts, the way the
-    /// desktop does, and never replaces a name the person typed.  A
-    /// name of only spaces counts as not written yet.
+    /// desktop does, and follows the bot when the person picks another one.  It
+    /// never replaces a name the person typed:  a name of only spaces counts
+    /// as not written yet, and a name the form filled in for itself counts
+    /// as still the form's own.
     public func withSuggestedName(botName: String) -> MacResourceTriggerEditorModel {
-        guard name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return self }
+        let blank = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard blank || name == autoFilledName else { return self }
         var filled = self
         filled.name = suggestedName(botName: botName)
+        filled.autoFilledName = filled.name
         return filled
     }
 

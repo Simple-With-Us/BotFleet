@@ -174,6 +174,37 @@ final class MacResourceTriggerEditorTests: XCTestCase {
         XCTAssertEqual(model.withSuggestedName(botName: "Housekeeper").name, "Disk Rescue")
     }
 
+    func testTheSuggestedNameFollowsTheBotUntilThePersonTypesOne() {
+        let filled = MacResourceTriggerEditorModel.blank().withSuggestedName(botName: "Housekeeper")
+        XCTAssertEqual(filled.name, "Housekeeper Resource Watch")
+        let moved = filled.withSuggestedName(botName: "Builder")
+        XCTAssertEqual(moved.name, "Builder Resource Watch")
+    }
+
+    func testANameThePersonTypedOverTheSuggestionStaysWhenTheBotChanges() {
+        var typed = MacResourceTriggerEditorModel.blank().withSuggestedName(botName: "Housekeeper")
+        typed.name = "Disk Rescue"
+        XCTAssertEqual(typed.withSuggestedName(botName: "Builder").name, "Disk Rescue")
+    }
+
+    func testANameFromTheHarnessIsNeverReplaced() {
+        let editing = MacResourceTriggerEditorModel.editing(
+            MacResourceTrigger(
+                id: "t-1", name: "Nightly Watch", prompt: "check", botId: "b-1", runOn: "bot",
+                enabled: true, metric: "disk_free_gb", cmp: "below", threshold: 80,
+                cooldownMinutes: 45, sustainSamples: 3, lastFiredAt: nil, lastSample: nil,
+                lastValue: nil, fireCount: 0, createdAt: 1, updatedAt: 1
+            )
+        )
+        XCTAssertEqual(editing.withSuggestedName(botName: "Builder").name, "Nightly Watch")
+    }
+
+    func testClearingTheNameBackToNothingFillsItAgain() {
+        var cleared = MacResourceTriggerEditorModel.blank().withSuggestedName(botName: "Housekeeper")
+        cleared.name = "   "
+        XCTAssertEqual(cleared.withSuggestedName(botName: "Builder").name, "Builder Resource Watch")
+    }
+
     // MARK: - The request
 
     func testTheRequestBodyIsWhatTheClientSends() {
