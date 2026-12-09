@@ -17915,27 +17915,36 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // reversible, and nothing unarchives a thread on its own — only a
       // person does.
       if (Object.prototype.hasOwnProperty.call(body, "archived")) {
-        const raw = body.archived;
-        // Only the two booleans mean anything here:  a string, a number or
-        // null is a client mistake, not a way to put a thread away.
-        if (raw !== true && raw !== false) {
+        // The body is untrusted input, so the schema decides what an archive
+        // request may say:  only the two booleans mean anything here, and a
+        // string, a number or null is a client mistake rather than a way to
+        // put a thread away.
+        const parsed = z.object({ archived: z.boolean() }).safeParse(body);
+        if (!parsed.success) {
           return json(res, 400, {
             error: "archived must be true to put a thread away, or false to bring it back",
           });
         }
-        // A thread that is running right now may not be put away: the live
-        // turn would keep working behind a hidden row.  The same gate the
-        // delete route uses, and the same wording.
+        const wantArchived = parsed.data.archived;
+        // A thread that is working right now may not be put away:  the live
+        // turn would keep going behind a hidden row.  A routine that is
+        // running OR waiting on a request card holds its thread open too —
+        // the card would be hidden with it — so that check stands on its own
+        // rather than behind the bot-wide busy flag, which a waiting routine
+        // does not raise.
         // Unarchiving is ALWAYS allowed, busy or not — bringing a
         // conversation back into sight must never be the thing that needs
         // permission.
-        if (raw) {
+        if (wantArchived) {
           const bot = store.bot(m[1]);
-          if (bot?.busy && (bot.threadId === m[2] || routines!.isActiveThread(m[2]))) {
-            return json(res, 409, { error: "this task is running — stop it first" });
+          const liveTurn = bot?.busy === true && bot.threadId === m[2];
+          if (liveTurn || routines!.isActiveThread(m[2]!)) {
+            return json(res, 409, {
+              error: "this task is running or waiting on a request — finish that first",
+            });
           }
         }
-        const archived = store.patchTask(m[1], m[2], { archived: raw });
+        const archived = store.patchTask(m[1], m[2], { archived: wantArchived });
         if (!archived) return json(res, 404, { error: "no such task" });
         const fresh = botWithThread(store.bot(m[1])!);
         broadcast({ kind: "bot", bot: fresh });
