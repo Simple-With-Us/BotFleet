@@ -19,6 +19,7 @@ import { LocalComputerAutoWarning } from "./LocalComputerAutoWarning";
 import {
   appendPastedText,
   composeMessage,
+  fileFromNativeClipboardImage,
   filesFromClipboard,
   imageAttachmentFromFile,
   intakeFiles,
@@ -818,17 +819,36 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
       ) {
         return;
       }
+      const intake = async (files: File[]) => {
+        const { attachments: added, notice } = await intakeFiles(files, {
+          allowImages: engineSupportsImages,
+          getPath: pathForFile,
+          uploadImage: imageAttachmentFromFile,
+        });
+        if (added.length) addAttachments(added);
+        if (notice) setAttachmentNotice(notice);
+      };
       const files = filesFromClipboard(e.clipboardData);
       if (files.length > 0) {
         e.preventDefault();
+        void intake(files);
+        return;
+      }
+      // A macOS screenshot copy can live only in the native pasteboard:
+      // the DOM event then carries no file, and filesFromClipboard has
+      // nothing to return.  Ask Electron for the native image instead --
+      // but only when the paste carried no text, so a text paste is never
+      // shadowed by a stale image still sitting in the pasteboard.
+      const pastedText =
+        e.clipboardData?.getData("text/plain") ||
+        e.clipboardData?.getData("text") ||
+        e.clipboardData?.getData("text/html") ||
+        "";
+      const readNativeImage = window.ogb?.readClipboardImage;
+      if (!pastedText && readNativeImage) {
         void (async () => {
-          const { attachments: added, notice } = await intakeFiles(files, {
-            allowImages: engineSupportsImages,
-            getPath: pathForFile,
-            uploadImage: imageAttachmentFromFile,
-          });
-          if (added.length) addAttachments(added);
-          if (notice) setAttachmentNotice(notice);
+          const file = fileFromNativeClipboardImage(await readNativeImage().catch(() => null));
+          if (file) await intake([file]);
         })();
       }
     };
