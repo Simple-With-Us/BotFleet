@@ -2027,6 +2027,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         isCreatingThread = false
         isCreatingBot = false
         isDeletingBot = false
+        isAskingSideQuestion = false
+        sideConversation = nil
         botToDelete = nil
         streamTask?.cancel()
         streamTask = nil
@@ -2572,6 +2574,120 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
             fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
+        }
+    }
+
+    // MARK: - Side Question (BF-2769)
+
+    /// The side conversation beside the one on screen.  Its answers are kept
+    /// apart from that conversation, so the transcript never changes.
+    @Published public private(set) var sideConversation: MacSideConversation?
+    /// True while a side question is being answered.
+    @Published public private(set) var isAskingSideQuestion: Bool = false
+
+    /// Whether a question can be asked beside the conversation on screen.  The
+    /// route belongs to the harness and to a bot's own conversation, so the
+    /// native engine and a room cannot answer one.
+    public var canAskSideQuestion: Bool {
+        guard status.isConnected, client != nil, nativeChat == nil else { return false }
+        guard let target = composerTarget, case .bot = target.destination else { return false }
+        return true
+    }
+
+    /// Asks a question beside the conversation on screen.  The bot answers it
+    /// on its own engine and the answer never reaches that conversation.
+    @discardableResult
+    func askSideQuestion(_ question: String, to target: ComposerTarget) async -> Bool {
+        guard case .bot(let botId) = target.destination else {
+            fleetActionErrorMessage = "A side question needs a bot conversation."
+            return false
+        }
+        return await performSideQuestion(
+            question,
+            botId: botId,
+            threadId: target.threadId,
+            generation: target.generation
+        )
+    }
+
+    /// Asks a follow-up in the side conversation already open.  It goes to the
+    /// bot and the conversation that one was asked beside, whether or not the
+    /// window has moved since.
+    @discardableResult
+    func askSideQuestionFollowUp(_ question: String) async -> Bool {
+        guard let conversation = sideConversation else { return false }
+        return await performSideQuestion(
+            question,
+            botId: conversation.botId,
+            threadId: conversation.threadId,
+            generation: connectionGeneration
+        )
+    }
+
+    private func performSideQuestion(
+        _ question: String,
+        botId: String,
+        threadId: String,
+        generation: UUID
+    ) async -> Bool {
+        guard let client, !Task.isCancelled, status.isConnected else { return false }
+        guard !isAskingSideQuestion else {
+            fleetActionErrorMessage = "That side question is still being answered."
+            return false
+        }
+        isAskingSideQuestion = true
+        defer {
+            if connectionGeneration == generation { isAskingSideQuestion = false }
+        }
+        // A follow-up belongs to the side conversation already open, and only
+        // when it was asked beside this same conversation.
+        let open = sideConversation
+        let sideId = (open?.botId == botId && open?.threadId == threadId) ? open?.sideId : nil
+        do {
+            let answer = try await client.askSideQuestion(
+                botId: botId,
+                threadId: threadId,
+                text: question,
+                sideId: sideId
+            )
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            // A follow-up is answered from the turns before it; a first
+            // question starts a side conversation of its own.
+            let earlier = sideConversation?.sideId == answer.sideId ? sideConversation?.turns ?? [] : []
+            sideConversation = MacSideConversation(
+                sideId: answer.sideId,
+                botId: botId,
+                threadId: threadId,
+                turns: earlier + [
+                    SideTurn(role: .user, text: question),
+                    SideTurn(role: .bot, text: answer.text),
+                ]
+            )
+            fleetActionErrorMessage = nil
+            fleetActionNotice = "Answered beside the conversation."
+            return true
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            fleetActionErrorMessage = "Could not ask that side question.\u{00A0} \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Ends the side conversation and closes its drawer.  Its answers go with
+    /// it, and the conversation it was asked beside is left as it was.
+    func dismissSideQuestion() async {
+        guard let conversation = sideConversation else { return }
+        sideConversation = nil
+        guard let client else { return }
+        do {
+            try await client.dropSideQuestion(
+                botId: conversation.botId,
+                threadId: conversation.threadId,
+                sideId: conversation.sideId
+            )
+            fleetActionErrorMessage = nil
+        } catch {
+            fleetActionErrorMessage = "Could not end that side question.\u{00A0} \(error.localizedDescription)"
         }
     }
 

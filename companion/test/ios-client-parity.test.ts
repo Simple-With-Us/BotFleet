@@ -73,9 +73,10 @@ describe("the native client against the allowlist", () => {
 });
 
 describe("the routes only the Mac window builds", () => {
-  // The team library and file exports remain computer-only. The shared
-  // transport takes a path but the paired phone builds none of these calls.
-  const macFiles = ["MacFileExports.swift", "MacTeamImport.swift"];
+  // The team library, the file exports and the side question remain
+  // computer-only. The shared transport takes a path but the paired phone
+  // builds none of these calls.
+  const macFiles = ["MacFileExports.swift", "MacTeamImport.swift", "SideQuestion.swift"];
 
   /** Whether a Swift source is wrapped, whole, in a macOS-only condition. */
   const compiledOnMacOnly = (source: string) =>
