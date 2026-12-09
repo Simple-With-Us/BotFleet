@@ -1,4 +1,6 @@
 import type { Message } from "./store.ts";
+import { draftFromReply, type InjectionDraft } from "./context-injection.ts";
+import { fileCommentBlock, type FileComment } from "../shared/file-comment.ts";
 
 const MAX_REPLY_EXCERPT = 900;
 
@@ -40,10 +42,52 @@ export function promptWithReply(text: string, target: Message | undefined, userN
   ].join("\n");
 }
 
+/** A turn's prompt, and the injection that records what a reply quoted. */
+export interface TurnPrompt {
+  /** the message with a reply's framing and quoted excerpt, as the model gets it */
+  replyBase: string;
+  /** what the turn is actually built from: replyBase plus the comments block */
+  turnBase: string;
+  /** the reply injection, or null when this turn quoted nothing */
+  quoted: InjectionDraft | null;
+}
+
+/**
+ * Build a turn's prompt and the injection that records what a reply quoted.
+ *
+ * Both strings are produced here, together, so the injection can never be
+ * read from the wrong one: the comments block is appended AFTER the text the
+ * person typed, so a draft read from `turnBase` would never end with that
+ * text and the quoted message would silently stop being recorded.  A turn
+ * with no comments reads exactly as it always did.
+ */
+export function buildTurnPrompt(
+  text: string,
+  target: Message | undefined,
+  userName: string,
+  fileComments: readonly FileComment[] | undefined,
+): TurnPrompt {
+  const replyBase = promptWithReply(text, target, userName);
+  const turnBase = fileComments?.length ? `${replyBase}\n\n${fileCommentBlock([...fileComments])}` : replyBase;
+  return { replyBase, turnBase, quoted: draftFromReply(replyBase, text) };
+}
+
+/**
+ * The comments a message carried, as the prompt block that carries them.
+ *
+ * The quotes are data and the notes are the person's words; the block keeps
+ * that boundary, so a replayed conversation reads the way the turn did.
+ */
+function commentsBlock(message: Message): string {
+  return message.fileComments?.length ? fileCommentBlock(message.fileComments) : "";
+}
+
 /** Compact relationship marker used while replaying room/direct history. */
 export function transcriptText(message: Message, messagesById: ReadonlyMap<string, Message>, userName = "User"): string {
-  if (!message.text || !message.replyToId) return message.text ?? "";
+  const block = commentsBlock(message);
+  const withBlock = (text: string): string => (block ? `${text}\n\n${block}` : text);
+  if (!message.text || !message.replyToId) return withBlock(message.text ?? "");
   const target = messagesById.get(message.replyToId);
-  if (!target?.text) return message.text;
-  return `[replying to ${replySpeaker(target, userName)}: “${replyExcerpt(target.text, 220)}”]\n${message.text}`;
+  if (!target?.text) return withBlock(message.text);
+  return withBlock(`[replying to ${replySpeaker(target, userName)}: “${replyExcerpt(target.text, 220)}”]\n${message.text}`);
 }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { exportMessageSpeaker, promptWithReply, replyExcerpt, transcriptText } from "./replies.ts";
+import { draftFromReply } from "./context-injection.ts";
+import { buildTurnPrompt, exportMessageSpeaker, promptWithReply, replyExcerpt, transcriptText } from "./replies.ts";
+import type { FileComment } from "../shared/file-comment.ts";
 import type { Message } from "./store.ts";
 
 const message = (patch: Partial<Message> = {}): Message => ({
@@ -42,5 +44,41 @@ describe("flat replies", () => {
     expect(transcriptText(reply, new Map([[target.id, target]]), "Milind")).toBe(
       "[replying to Assistant: “Original answer”]\nWhy?",
     );
+  });
+});
+
+describe("a turn that carries file comments", () => {
+  const quoted = message({ role: "user", text: "the launch is on Friday" });
+  const comments: FileComment[] = [
+    {
+      kind: "file",
+      path: "/tmp/notes.md",
+      name: "notes.md",
+      anchor: { kind: "lines", start: 12, end: 18 },
+      quote: "the exact selected text",
+      note: "say what this means",
+    },
+  ];
+
+  it("still records the message the reply quotes", () => {
+    const turn = buildTurnPrompt("are you sure?", quoted, "Jay", comments);
+    expect(turn.turnBase).toContain("<file-comments>");
+    expect(turn.quoted).not.toBeNull();
+    expect(turn.quoted!.source).toBe("reply");
+    expect(turn.quoted!.text).toContain("the launch is on Friday");
+    // The comments block is appended after the typed text, so a draft read
+    // from the turn's own text would end with nothing and vanish.
+    expect(draftFromReply(turn.turnBase, "are you sure?")).toBeNull();
+  });
+
+  it("reads exactly as before when no comments ride along", () => {
+    const turn = buildTurnPrompt("are you sure?", quoted, "Jay", undefined);
+    expect(turn.turnBase).toBe(turn.replyBase);
+    expect(turn.turnBase).toBe(promptWithReply("are you sure?", quoted, "Jay"));
+    expect(turn.quoted).not.toBeNull();
+  });
+
+  it("records nothing when the turn quoted no earlier message", () => {
+    expect(buildTurnPrompt("are you sure?", undefined, "Jay", comments).quoted).toBeNull();
   });
 });
