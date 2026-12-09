@@ -1,5 +1,6 @@
 import type { Message } from "./store.ts";
-import { fileCommentBlock } from "../shared/file-comment.ts";
+import { draftFromReply, type InjectionDraft } from "./context-injection.ts";
+import { fileCommentBlock, type FileComment } from "../shared/file-comment.ts";
 
 const MAX_REPLY_EXCERPT = 900;
 
@@ -39,6 +40,36 @@ export function promptWithReply(text: string, target: Message | undefined, userN
     "Current message:",
     text,
   ].join("\n");
+}
+
+/** A turn's prompt, and the injection that records what a reply quoted. */
+export interface TurnPrompt {
+  /** the message with a reply's framing and quoted excerpt, as the model gets it */
+  replyBase: string;
+  /** what the turn is actually built from: replyBase plus the comments block */
+  turnBase: string;
+  /** the reply injection, or null when this turn quoted nothing */
+  quoted: InjectionDraft | null;
+}
+
+/**
+ * Build a turn's prompt and the injection that records what a reply quoted.
+ *
+ * Both strings are produced here, together, so the injection can never be
+ * read from the wrong one: the comments block is appended AFTER the text the
+ * person typed, so a draft read from `turnBase` would never end with that
+ * text and the quoted message would silently stop being recorded.  A turn
+ * with no comments reads exactly as it always did.
+ */
+export function buildTurnPrompt(
+  text: string,
+  target: Message | undefined,
+  userName: string,
+  fileComments: readonly FileComment[] | undefined,
+): TurnPrompt {
+  const replyBase = promptWithReply(text, target, userName);
+  const turnBase = fileComments?.length ? `${replyBase}\n\n${fileCommentBlock([...fileComments])}` : replyBase;
+  return { replyBase, turnBase, quoted: draftFromReply(replyBase, text) };
 }
 
 /**
