@@ -179,13 +179,20 @@ test("ci.yml compiles the Mac app composition out of the required gate (BF-2628)
 test("the native workflow starts on gated main merges and publishes in the same run", () => {
   assert.match(workflow, /workflow_dispatch:/);
   // BF-2716:  the gated main-merge path.  The push trigger fires only on
-  // main and only for the native release inputs (the C-86 path set), and
-  // prepare waits for the gate job, which holds a push run until the
-  // pinned merge commit's required checks pass on that exact SHA.
+  // main and only for the native release inputs (the C-86 path set plus
+  // the remaining BotFleetMac composition inputs the Mac CI classifier
+  // tracks), and prepare waits for the gate job, which holds a push run
+  // until the pinned merge commit's required checks pass on that exact
+  // SHA.
   assert.deepEqual(validatedWorkflow.on.push.branches, ["main"]);
   assert.deepEqual(validatedWorkflow.on.push.paths, [
     "ios/MacApp/**",
+    "ios/MacUpdater/**",
+    "ios/Assets.xcassets/**",
     "ios/Sources/**",
+    "ios/App/ThreadFactsStrip.swift",
+    "ios/Package.swift",
+    "ios/**/Package.resolved",
     "ios/project.yml",
     ".github/workflows/native-mac-release.yml",
   ]);
@@ -208,6 +215,83 @@ test("the native workflow starts on gated main merges and publishes in the same 
   assert.match(publish.if, /needs\.native-host-draft\.result == 'skipped' && !inputs\.native-host/);
   const flip = publish.steps.find((step) => step.name === "Publish the assembled draft and verify it is live");
   assert.match(flip.run, /gh release edit "\$tag" --repo "\$RELEASES_REPO" --draft=false/);
+});
+
+// GitHub path-filter glob semantics, reduced to what the trigger's own
+// patterns use:  `*` stays inside one path segment, `**/` crosses zero
+// or more directories, and a trailing `**` crosses everything below.
+function githubPathGlobToRegExp(glob) {
+  let source = "^";
+  for (let i = 0; i < glob.length; i += 1) {
+    const ch = glob[i];
+    if (ch === "*" && glob[i + 1] === "*" && glob[i + 2] === "/") {
+      source += "(?:.*/)?";
+      i += 2;
+    } else if (ch === "*" && glob[i + 1] === "*") {
+      source += ".*";
+      i += 1;
+    } else if (ch === "*") {
+      source += "[^/]*";
+    } else if (ch === "?") {
+      source += "[^/]";
+    } else if ("+|()^${}.[]\\".includes(ch)) {
+      source += `\\${ch}`;
+    } else {
+      source += ch;
+    }
+  }
+  return new RegExp(`${source}$`);
+}
+
+test("both native release matchers cover the full Mac composition input set", () => {
+  // The push trigger decides which main merges start a release, and the
+  // gate's range matcher decides which newer merges supersede one.  The
+  // two must agree exactly:  a path that starts a release but never
+  // supersedes strands the older run, and the reverse cancels a run for
+  // a change that could never have started one.  Both are pinned here
+  // against the BotFleetMac composition inputs the Mac CI classifier
+  // (scripts/ci-change-scope.mjs, isMacAppPath) tracks.
+  const pushMatchers = validatedWorkflow.on.push.paths.map(githubPathGlobToRegExp);
+  const parsed = parseYaml(workflow);
+  const gateWait = parsed.jobs.gate.steps.find((step) => step.name === "Wait for the pinned commit to pass and for newer merges to settle");
+  const gatePattern = gateWait.run.match(/grep -Eq '([^']+)'/)?.[1];
+  assert.ok(gatePattern, "the gate's range matcher must stay a single grep -Eq pattern");
+  const gateMatcher = new RegExp(gatePattern);
+  const cases = [
+    // The C-86 set the trigger shipped with.
+    ["ios/MacApp/BotFleetMacApp.swift", true],
+    ["ios/Sources/CompanionCore/Models.swift", true],
+    ["ios/project.yml", true],
+    [".github/workflows/native-mac-release.yml", true],
+    // Updater-only:  MacUpdater is a BotFleetMac source in project.yml.
+    ["ios/MacUpdater/NativeMacUpdater.swift", true],
+    // Asset-only:  the shared catalog project.yml compiles into
+    // BotFleetMac, not the iOS app's own catalog under App/.
+    ["ios/Assets.xcassets/AppIcon.appiconset/Contents.json", true],
+    ["ios/App/Assets.xcassets/Contents.json", false],
+    // Shared-file-only:  the one App file compiled into BotFleetMac.
+    // Every other App file is iPhone-only.
+    ["ios/App/ThreadFactsStrip.swift", true],
+    ["ios/App/ThreadTabBar.swift", false],
+    // Package-only:  the local CompanionCore package manifest and its
+    // resolution files, at the package root or nested under ios/.
+    ["ios/Package.swift", true],
+    ["ios/Package.resolved", true],
+    ["ios/BotFleet.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved", true],
+    ["ios/App/Package.swift", false],
+    ["other/Package.resolved", false],
+    // iPhone-only areas of the ios tree.
+    ["ios/Widgets/BotFleetWidgets.swift", false],
+    ["ios/Shared/CompanionSettings.swift", false],
+    // Docs-only changes never start or supersede a release.
+    ["README.md", false],
+    ["docs/architecture.md", false],
+    ["ios/README.md", false],
+  ];
+  for (const [path, expected] of cases) {
+    assert.equal(pushMatchers.some((matcher) => matcher.test(path)), expected, `push paths matcher for ${path}`);
+    assert.equal(gateMatcher.test(path), expected, `gate range matcher for ${path}`);
+  }
 });
 
 test("only the guarded promotion job advances Latest", () => {
