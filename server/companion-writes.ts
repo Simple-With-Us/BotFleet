@@ -101,9 +101,9 @@ export const macSshBodySchema = z
   )
   .strip();
 
-export type MacSshBody =
-  | { ok: true; allowMacSsh: boolean; macSshAlias?: string }
-  | { ok: false; error: string };
+export type MacSshBody = z.infer<typeof macSshBodySchema> extends infer Parsed
+  ? (Parsed & { ok: true }) | { ok: false; error: string }
+  : never;
 
 export function parseMacSshBody(body: JsonInput): MacSshBody {
   const parsed = macSshBodySchema.safeParse(body);
