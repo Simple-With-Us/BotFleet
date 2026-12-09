@@ -1470,6 +1470,193 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return room
     }
 
+    // MARK: - Routines
+
+    /// The routines of the host the window shows (BF-2769).
+    ///
+    /// A routine is a schedule the harness keeps:  it runs a bot's work on a
+    /// clock.  The window lists them and can make one, change one, pause one,
+    /// delete one and start one now;  the harness owns the definitions and
+    /// the running.
+    @Published public private(set) var routines: [Routine] = []
+    @Published public private(set) var isLoadingRoutines = false
+    @Published public private(set) var routineActionErrorMessage: String?
+    /// True while the routine list is open.
+    @Published public var isPresentingRoutines = false
+    /// The routine the editor sheet is editing.
+    @Published var routineEditor: MacRoutineEditorTarget?
+
+    /// The host the routines on screen belong to.  A routine written for one
+    /// host is refused after the window moves to another, rather than sent to
+    /// a fleet that never heard of it.
+    private var routinesGeneration: UUID?
+    /// Which load owns the spinner on screen.
+    private var routinesLoadId: UUID?
+
+    /// Whether the window can ask the harness about routines.  The native
+    /// engine has no harness routes, so the row is off there.
+    public var canManageRoutines: Bool { harnessClient != nil }
+
+    /// The computer a routine that is not on a cloud desktop runs on, named
+    /// the way the window names the host it shows.  A routine read from a
+    /// server runs on that server's own setup, not on this Mac.
+    public var routineHostLabel: String { shownHost.endpointLabel(thisMacLabel: "This Mac") }
+
+    /// Whether a routine may run on a bot's cloud desktop, decided the way
+    /// the phone decides it.  `nil` until it has been read.
+    @Published public private(set) var routineRunAvailability: RoutineRunAvailability?
+
+    /// Reads whether the harness has a cloud desktop a routine can run on.
+    func loadRoutineRunAvailability() async {
+        guard let client = harnessClient else { return }
+        let generation = connectionGeneration
+        do {
+            async let config = client.config()
+            async let instances = client.instances()
+            let availability = try await RoutineRunAvailability(config: config, instances: instances)
+            //  The answer belongs to the host the request went to;  a window
+            //  that moved while it was in flight must not adopt it.
+            guard connectionGeneration == generation else { return }
+            routineRunAvailability = availability
+        } catch {
+            guard connectionGeneration == generation else { return }
+            routineRunAvailability = nil
+        }
+    }
+
+    func presentRoutines() {
+        guard canManageRoutines else { return }
+        isPresentingRoutines = true
+    }
+
+    func presentNewRoutine() {
+        guard canManageRoutines else { return }
+        routineEditor = MacRoutineEditorTarget(generation: connectionGeneration, routine: nil)
+    }
+
+    func presentRoutineEditor(_ routine: Routine) {
+        //  The row came out of the list, so the sheet belongs to the host that
+        //  list was read from -- not to whatever host the window shows now.
+        guard canManageRoutines, let generation = routinesGeneration else { return }
+        routineEditor = MacRoutineEditorTarget(generation: generation, routine: routine)
+    }
+
+    /// Reads the routines of the host the window shows.
+    func loadRoutines() async {
+        guard let client = harnessClient else { return }
+        let generation = connectionGeneration
+        let load = UUID()
+        routinesLoadId = load
+        isLoadingRoutines = true
+        //  Only the load that still owns the spinner may clear it, so an
+        //  older answer never cuts a newer host's load short.
+        defer { if routinesLoadId == load { isLoadingRoutines = false } }
+        do {
+            let loaded = try await client.routines()
+            //  The list belongs to the host the request went to.  A window
+            //  that moved while it was in flight must not adopt it, or its
+            //  rows would be sent to a fleet that never heard of them;  it
+            //  reads the host it shows now instead of spinning on nothing.
+            guard connectionGeneration == generation else {
+                if canManageRoutines { await loadRoutines() }
+                return
+            }
+            routines = loaded.routines.sorted {
+                ($0.nextRunAt ?? .greatestFiniteMagnitude) < ($1.nextRunAt ?? .greatestFiniteMagnitude)
+            }
+            routinesGeneration = generation
+            routineActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else {
+                if canManageRoutines { await loadRoutines() }
+                return
+            }
+            routineActionErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Makes a routine, or saves the changes to one.
+    func saveRoutine(_ input: RoutineInput, target: MacRoutineEditorTarget) async throws {
+        try requireRoutineConnection(target.generation)
+        guard let client = harnessClient else { throw MacRoutineActionError.unavailable }
+        let saved: Routine
+        if let id = target.routine?.id {
+            saved = try await client.updateRoutine(id: id, input: input)
+        } else {
+            saved = try await client.createRoutine(input)
+        }
+        //  The answer is the sheet's host's;  a window that moved while the
+        //  save was in flight must not put it into another host's list.
+        guard connectionGeneration == target.generation else {
+            throw MacRoutineActionError.connectionChanged
+        }
+        //  A routine the harness just answered belongs to this host's list,
+        //  even when that list had never loaded, or its row would be listed
+        //  with every action refused.
+        routinesGeneration = target.generation
+        applyRoutine(saved)
+    }
+
+    /// Pauses a routine, or lets it run again.
+    func setRoutineEnabled(_ routine: Routine, enabled: Bool) async throws {
+        try requireRoutineHost()
+        guard let client = harnessClient else { throw MacRoutineActionError.unavailable }
+        let generation = connectionGeneration
+        let saved = try await client.setRoutineEnabled(id: routine.id, enabled: enabled)
+        guard connectionGeneration == generation else {
+            throw MacRoutineActionError.connectionChanged
+        }
+        applyRoutine(saved)
+    }
+
+    /// Deletes a routine.  Its past run receipts stay in the harness.
+    func deleteRoutine(_ routine: Routine) async throws {
+        try requireRoutineHost()
+        guard let client = harnessClient else { throw MacRoutineActionError.unavailable }
+        let generation = connectionGeneration
+        try await client.deleteRoutine(id: routine.id)
+        guard connectionGeneration == generation else {
+            throw MacRoutineActionError.connectionChanged
+        }
+        routines.removeAll { $0.id == routine.id }
+    }
+
+    /// Starts a routine now, without waiting for its schedule.
+    func runRoutineNow(_ routine: Routine) async throws {
+        try requireRoutineHost()
+        guard let client = harnessClient else { throw MacRoutineActionError.unavailable }
+        _ = try await client.runRoutine(id: routine.id)
+    }
+
+    /// Puts a routine the harness answered with into the list on screen.
+    private func applyRoutine(_ routine: Routine) {
+        if let index = routines.firstIndex(where: { $0.id == routine.id }) {
+            routines[index] = routine
+        } else {
+            routines.append(routine)
+        }
+        routines.sort {
+            ($0.nextRunAt ?? .greatestFiniteMagnitude) < ($1.nextRunAt ?? .greatestFiniteMagnitude)
+        }
+    }
+
+    /// The editor sheet belongs to the connection it was opened on.
+    private func requireRoutineConnection(_ generation: UUID) throws {
+        guard connectionGeneration == generation, status.isConnected, harnessClient != nil else {
+            throw MacRoutineActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
+    /// The list on screen belongs to the host it was read from.
+    private func requireRoutineHost() throws {
+        guard let generation = routinesGeneration, connectionGeneration == generation,
+              status.isConnected, harnessClient != nil else {
+            throw MacRoutineActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
     // MARK: - Notifications
 
     private var notificationSource: MacNotificationSource? {
@@ -2017,6 +2204,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        routineRunAvailability = nil
+        //  The list on screen belongs to the host being left;  a window that
+        //  comes back on another host must not show that fleet's routines.
+        routines = []
+        routinesGeneration = nil
+        routineActionErrorMessage = nil
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()
