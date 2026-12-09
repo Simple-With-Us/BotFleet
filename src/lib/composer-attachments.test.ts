@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   appendPastedText,
+  fileFromNativeClipboardImage,
   filesFromClipboard,
   attachmentBasename,
   attachmentImageUrl,
@@ -144,5 +145,26 @@ describe("filesFromClipboard", () => {
     });
     expect(out).toHaveLength(1);
     expect(out[0]?.name).toMatch(/^image\.(heic|tiff)$/i);
+  });
+});
+
+/** The Electron-clipboard case: a screenshot copy that never became a DOM
+ * File arrives as base64 PNG bytes from the main process (BF-2426). */
+describe("fileFromNativeClipboardImage", () => {
+  it("turns the Electron clipboard payload into a PNG File", async () => {
+    const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const file = fileFromNativeClipboardImage({ pngBase64: Buffer.from(png).toString("base64") });
+    expect(file).not.toBeNull();
+    expect(file?.type).toBe("image/png");
+    expect(file?.name).toBe("image.png");
+    expect(new Uint8Array(await file!.arrayBuffer())).toEqual(png);
+  });
+
+  it("returns null for an empty or malformed payload", () => {
+    expect(fileFromNativeClipboardImage(null)).toBeNull();
+    expect(fileFromNativeClipboardImage(undefined)).toBeNull();
+    expect(fileFromNativeClipboardImage({})).toBeNull();
+    expect(fileFromNativeClipboardImage({ pngBase64: "" })).toBeNull();
+    expect(fileFromNativeClipboardImage({ pngBase64: "!!!not-base64!!!" })).toBeNull();
   });
 });
