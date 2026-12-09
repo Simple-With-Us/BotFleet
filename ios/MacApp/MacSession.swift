@@ -2736,6 +2736,54 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         selectMainThread()
     }
 
+    // MARK: - Thread Archive (BF-2769)
+    //
+    // Archiving puts ONE conversation away from the active list and never
+    // stops it: the transcript stays, the bot keeps working it, and
+    // nothing brings it back on its own.  Only a harness can do it -- the
+    // native engine has no archive route and its conversations carry
+    // no archive stamp -- so the action is off there.
+
+    /// Whether a conversation can be put away or brought back.  Only
+    /// a harness can: the native engine has no thread archive route.
+    public var canArchiveThreads: Bool { harnessClient != nil }
+
+    /// The bot's other conversations the window lists under Conversations:
+    /// the live ones.  The conversation on screen stays where it
+    /// is while it is archived, so putting it away never moves it out
+    /// from under the person reading it.
+    public var activeThreads: [BotTask] {
+        guard let bot = activeBot else { return [] }
+        return MacThreadArchive.activeThreads(of: bot, keepInPlace: viewedOtherThreadId)
+    }
+
+    /// The bot's other conversations the window lists under Archived.
+    public var archivedThreads: [BotTask] {
+        guard let bot = activeBot else { return [] }
+        return MacThreadArchive.archivedThreads(of: bot, keepInPlace: viewedOtherThreadId)
+    }
+
+    /// The bot's own conversation when the harness has put it away and the
+    /// window lists it under Archived: it stays under Conversations while it
+    /// is the conversation on screen.
+    public var archivedMainThread: BotTask? {
+        guard let bot = activeBot else { return nil }
+        return MacThreadArchive.archivedMainThread(of: bot, onScreen: !isViewingOtherThread)
+    }
+
+    /// Whether the bot's own conversation has been put away, wherever the
+    /// window lists it.  The row's own action is Unarchive
+    /// when it has.
+    public var isMainThreadArchived: Bool {
+        guard let bot = activeBot else { return false }
+        return MacThreadArchive.archivedMainThreadTask(of: bot) != nil
+    }
+
+    /// The conversation the window is reading among the bot's others.
+    private var viewedOtherThreadId: String? {
+        isViewingOtherThread ? selectedThreadId : nil
+    }
+
     /// Makes the conversation on screen the bot's active one.  Only a
     /// harness can move it, and only while the bot is idle; on the native
     /// engine the window can read other conversations but not move the
@@ -3100,6 +3148,37 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard connectionGeneration == generation else { return }
             fleetActionErrorMessage = "Could not update \(bot.name).\u{00A0} \(error.localizedDescription)"
         }
+    }
+
+    /// Put one conversation away, or bring it back.  The harness's
+    /// answer is folded into the roster at once, so the row moves without
+    /// waiting for the bot frame that follows it.  A refusal -- a thread
+    /// that is running right now -- is shown in the harness's own words.
+    func archiveThread(bot: Bot, threadId: String, archived: Bool, notice: String) async {
+        guard let client = harnessClient else { return }
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            let updated = try await client.archiveTask(botId: bot.id, threadId: threadId, archived: archived)
+            try requireBotConnection(generation)
+            applyArchivedTask(updated, of: bot.id)
+            fleetActionErrorMessage = nil
+            fleetActionNotice = notice
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// The harness's answer for one conversation, folded into the roster so
+    /// the row moves at once.  Only the archive stamp changes
+    /// here; the harness's own bot frame follows with the rest.
+    private func applyArchivedTask(_ task: BotTask, of botId: String) {
+        guard let index = state.bots.firstIndex(where: { $0.id == botId }),
+              var tasks = state.bots[index].tasks,
+              let taskIndex = tasks.firstIndex(where: { $0.threadId == task.threadId }) else { return }
+        tasks[taskIndex].archivedAt = task.archivedAt
+        state.bots[index].tasks = tasks
     }
 
     /// Move a room to a section, or take it out of the one it is in.  A room

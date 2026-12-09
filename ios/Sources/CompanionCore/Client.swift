@@ -1833,6 +1833,18 @@ public struct CompanionClient: Sendable {
         ))
     }
 
+    /// Put one thread away, or bring it back: `archived: true` hides the
+    /// conversation from the active list and `archived: false` brings it
+    /// back.  Archiving never stops a thread, and a thread that is
+    /// running right now refuses with the harness's own sentence.
+    /// Unarchiving is always allowed.
+    public func archiveTask(botId: String, threadId: String, archived: Bool) async throws -> BotTask {
+        try await send(
+            try makeRequest("PATCH", "/api/bots/\(botId)/tasks/\(threadId)", body: ["archived": archived]),
+            as: TaskResponse.self
+        ).task
+    }
+
     public func deleteTask(botId: String, threadId: String) async throws -> Bot {
         try await send(try makeRequest("DELETE", "/api/bots/\(botId)/tasks/\(threadId)"), as: BotResponse.self).bot
     }
