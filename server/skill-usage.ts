@@ -21,15 +21,10 @@ import { homedir } from "node:os";
 
 import {
   matchSkillRead,
-  type SkillUsage,
   type SkillUsageContext,
   type SkillUsageSkill,
 } from "../shared/skill-usage.ts";
 
-/** The counts for one bot, keyed by skill name. */
-export interface SkillUsageCounts {
-  [name: string]: SkillUsage;
-}
 import { isSkillName, listSkills, readSkillManifest, skillsDir, writeSkillManifest } from "./skills.ts";
 import { workspaceDir } from "./workspace.ts";
 
@@ -75,26 +70,6 @@ export function recordSkillUse(botId: string, name: string, now: Date): boolean 
   entry.lastBotId = botId;
   writeSkillManifest(botId, manifest);
   return true;
-}
-
-/** The counts for one bot, keyed by skill name.  A bot with no skills, or a
- *  manifest that cannot be read, has no counts -- never a throw. */
-export function skillUsageFor(botId: string): SkillUsageCounts {
-  const { manifest, status } = readSkillManifest(botId);
-  if (status !== "ok") {
-    warnManifestOnce(botId, status);
-    return {};
-  }
-  const usage: SkillUsageCounts = {};
-  for (const [name, entry] of Object.entries(manifest)) {
-    const count: SkillUsage = { uses: 0 };
-    const uses = entry.uses;
-    if (uses !== undefined && Number.isFinite(uses)) count.uses = uses;
-    if (entry.lastUsedAt) count.lastUsedAt = entry.lastUsedAt;
-    if (entry.lastBotId) count.lastBotId = entry.lastBotId;
-    usage[name] = count;
-  }
-  return usage;
 }
 
 /**

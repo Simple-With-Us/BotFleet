@@ -11,11 +11,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { matchSkillRead, skillFilePaths, type SkillUsageContext } from "../shared/skill-usage.ts";
-import {
-  countSkillUsesForTurn,
-  recordSkillUse,
-  skillUsageFor,
-} from "./skill-usage.ts";
+import { countSkillUsesForTurn, recordSkillUse } from "./skill-usage.ts";
 import {
   buildSkillsIndex,
   installSkill,
@@ -61,6 +57,12 @@ function contextFor(botId: string, cwd?: string): SkillUsageContext {
     home: homedir(),
   };
 }
+
+/** The row the skills route carries for one skill -- the shape a client
+ *  reads, so a test asserts on the wire and not on an internal map. */
+const row = (botId: string, name: string): SkillListing | undefined =>
+  listSkills(botId).find((skill) => skill.name === name);
+const usesOf = (botId: string, name: string): number => row(botId, name)?.uses ?? 0;
 
 /** The three fields a count writes. */
 const USAGE_FIELDS = new Set(["uses", "lastUsedAt", "lastBotId"]);
@@ -180,8 +182,7 @@ describe("recordSkillUse", () => {
     withSkill(bot, "code-review");
     const now = new Date("2026-12-09T08:00:00.000Z");
     expect(recordSkillUse(bot, "code-review", now)).toBe(true);
-    const usage = skillUsageFor(bot);
-    expect(usage["code-review"]).toEqual({
+    expect(row(bot, "code-review")).toMatchObject({
       uses: 1,
       lastUsedAt: "2026-12-09T08:00:00.000Z",
       lastBotId: bot,
@@ -192,7 +193,7 @@ describe("recordSkillUse", () => {
     withSkill(bot, "code-review");
     recordSkillUse(bot, "code-review", new Date());
     recordSkillUse(bot, "code-review", new Date());
-    expect(skillUsageFor(bot)["code-review"]?.uses).toBe(2);
+    expect(usesOf(bot, "code-review")).toBe(2);
   });
 
   it("never counts a disabled skill, and never counts a skill the bot does not have", () => {
@@ -201,7 +202,7 @@ describe("recordSkillUse", () => {
     ]);
     expect(recordSkillUse(bot, "code-review", new Date())).toBe(false);
     expect(recordSkillUse(bot, "not-imported", new Date())).toBe(false);
-    expect(skillUsageFor(bot)["code-review"]?.uses ?? 0).toBe(0);
+    expect(usesOf(bot, "code-review")).toBe(0);
   });
 
   it("skips a corrupt manifest instead of breaking the turn, and says so once", () => {
@@ -218,7 +219,7 @@ describe("recordSkillUse", () => {
   it("skips a missing manifest quietly", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(recordSkillUse(bot, "code-review", new Date())).toBe(false);
-    expect(skillUsageFor(bot)).toEqual({});
+    expect(listSkills(bot)).toEqual([]);
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
   });
@@ -229,7 +230,7 @@ describe("countSkillUsesForTurn", () => {
     withSkill(bot, "code-review");
     const target = join(skillsDir(bot), "code-review", "SKILL.md");
     expect(countSkillUsesForTurn(bot, [target, target], undefined, new Date())).toBe(1);
-    expect(skillUsageFor(bot)["code-review"]?.uses).toBe(1);
+    expect(usesOf(bot, "code-review")).toBe(1);
   });
 
   it("counts two turns as two uses", () => {
@@ -237,7 +238,7 @@ describe("countSkillUsesForTurn", () => {
     const target = join(skillsDir(bot), "code-review", "SKILL.md");
     countSkillUsesForTurn(bot, [target], undefined, new Date());
     countSkillUsesForTurn(bot, [target], undefined, new Date());
-    expect(skillUsageFor(bot)["code-review"]?.uses).toBe(2);
+    expect(usesOf(bot, "code-review")).toBe(2);
   });
 
   it("counts a read the engine made through the native discovery link", () => {
@@ -258,8 +259,8 @@ describe("countSkillUsesForTurn", () => {
     withSkill(other, "code-review");
     const target = join(skillsDir(other), "code-review", "SKILL.md");
     expect(countSkillUsesForTurn(bot, [target], undefined, new Date())).toBe(0);
-    expect(skillUsageFor(bot)["code-review"]?.uses ?? 0).toBe(0);
-    expect(skillUsageFor(other)["code-review"]?.uses ?? 0).toBe(0);
+    expect(usesOf(bot, "code-review")).toBe(0);
+    expect(usesOf(other, "code-review")).toBe(0);
   });
 
   it("counts nothing for a disabled skill", () => {

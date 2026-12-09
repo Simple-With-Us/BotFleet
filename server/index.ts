@@ -625,12 +625,7 @@ import {
   setSkillEnabled,
   skillsSystemPrompt,
 } from "./skills.ts";
-import {
-  countSkillUsesForTurn,
-  noteSkillTarget,
-  skillUsageFor,
-  takeSkillTargets,
-} from "./skill-usage.ts";
+import { countSkillUsesForTurn, noteSkillTarget, takeSkillTargets } from "./skill-usage.ts";
 import { fetchSkillFromSource } from "./skill-fetch.ts";
 import { readSkillFolder } from "./skill-folder.ts";
 import { readCuaConnection } from "./local-computer.ts";
@@ -17029,14 +17024,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // notIndexed: enabled skills the index budget left out (Finding 2) —
       // still enabled, just not named in the prompt line, so the panel can
       // warn instead of the drop staying invisible.
-      // usage: how often this bot actually used each skill.  The counts ride
-      // the same route as the skills they belong to, so a client never has
-      // to join two answers together.
-      return json(res, 200, {
-        skills: listSkills(m[1]),
-        notIndexed: buildSkillsIndex(m[1]).omitted,
-        usage: skillUsageFor(m[1]),
-      });
+      // Each skill row carries its own counts (uses, lastUsedAt, lastBotId),
+      // so a client reads them off the skill it is drawing and never joins
+      // two answers together.
+      return json(res, 200, { skills: listSkills(m[1]), notIndexed: buildSkillsIndex(m[1]).omitted });
     }
     if (m && method === "POST") {
       if (!store.bot(m[1])) return json(res, 404, { error: "no such bot" });

