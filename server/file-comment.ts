@@ -93,8 +93,9 @@ export type PreparedFileComments =
 
 /** One plain sentence for each way a comment can be refused.  The shape of
  *  the failure is never echoed back: a caller learns that its comment was
- *  wrong, not how the contract is spelled. */
-function refusalFor(error: z.ZodError): string {
+ *  wrong, not how the contract is spelled.  Exported so a route that parses
+ *  the field itself answers with these same words. */
+export function fileCommentsRefusal(error: z.ZodError): string {
   for (const issue of error.issues) {
     if (issue.code === "invalid_type" && issue.path.length === 0) {
       return "fileComments must be an array of file comments";
@@ -118,6 +119,12 @@ function refusalFor(error: z.ZodError): string {
 /**
  * Parse and check the comments one message carries.
  *
+ * The value is untrusted until the schema below has parsed it, which is
+ * what this does first.  A route whose body schema keeps the field
+ * untyped parses it with `fileCommentsSchema` and answers
+ * `fileCommentsRefusal` before calling here, so both routes refuse in
+ * the same words.
+ *
  * A comment may only name a file this conversation already referenced.  The
  * refusal is a 400 and says nothing about whether the file exists anywhere
  * else: the conversation's own attachments are the whole world here.
@@ -131,7 +138,7 @@ export function prepareFileComments(
   // to check, nothing to refuse.
   if (value === undefined) return { ok: true, comments: [], block: "" };
   const parsed = fileCommentsSchema.safeParse(value);
-  if (!parsed.success) return { ok: false, status: 400, error: refusalFor(parsed.error) };
+  if (!parsed.success) return { ok: false, status: 400, error: fileCommentsRefusal(parsed.error) };
   for (const comment of parsed.data) {
     if (comment.anchor.kind === "lines" && comment.anchor.end < comment.anchor.start) {
       return { ok: false, status: 400, error: "a file comment's line range must end at or after it starts" };

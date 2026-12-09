@@ -116,7 +116,7 @@ import {
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
-import { prepareFileComments, type FileCommentsInput } from "./file-comment.ts";
+import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
 import { openBotFleetDesktop } from "./desktop-open.ts";
 import { IdempotencyCache } from "./idempotency.ts";
@@ -17519,16 +17519,21 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // conversation itself referenced.  This route's body schema strips
       // every field it does not name, so a comment sent here used to be
       // dropped without a word and the bot saw a message with no comment.
+      // The field stays untyped in this route's body schema, so the parse
+      // and its refusal come from the shared module: a malformed comment
+      // is refused in the same words the active thread's send uses rather
+      // than with this schema's generic answer.
+      const parsedComments = body.fileComments === undefined ? undefined : fileCommentsSchema.safeParse(body.fileComments);
+      if (parsedComments && !parsedComments.success) {
+        return json(res, 400, { error: fileCommentsRefusal(parsedComments.error) });
+      }
       const comments = prepareFileComments(
         {
           referencedPaths: (id) =>
             referencedFilePaths([...store.messagesFor(id).map((message) => message.text ?? ""), text]),
         },
         targetThreadId,
-        // SAFETY: the body schema keeps this field untyped on purpose, so the
-        // shared parser is the only place that reads it; it validates the value
-        // with fileCommentsSchema before anything is stored.
-        body.fileComments as FileCommentsInput,
+        parsedComments?.data,
       );
       if (!comments.ok) return json(res, comments.status, { error: comments.error });
       const recentBotMessages = store.messagesFor(targetThreadId).slice(-5).filter((msg) => msg.role === "bot" && msg.text && !msg.command);

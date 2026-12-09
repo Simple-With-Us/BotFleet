@@ -527,4 +527,41 @@ describe("file comments and source files over HTTP", () => {
     await request("DELETE", `/api/bots/${bot.id}`);
   }, 60_000);
 
+  it("refuses a malformed comment in a side thread the way the active thread does", async () => {
+    const bot = await createBot();
+    const sideThreadId = await openSideThread(bot.id);
+    // The wire value is spelled as JSON text, the way the active thread's
+    // refusal case does: the shapes under test are deliberately not the one a
+    // well-formed client sends.
+    const send = async (fileCommentsJson: string) =>
+      request(
+        "POST",
+        `/api/bots/${bot.id}/threads/${sideThreadId}/messages`,
+        `{"text":${JSON.stringify(`look at this\n\n<attached-file path="${NOTE_PATH}" />`)},"fileComments":${fileCommentsJson}}`,
+      );
+
+    // not an array
+    const notArray = await send('{"kind":"file"}');
+    expect(notArray.status).toBe(400);
+    expect(RefusalSchema.parse(await notArray.json()).error).toMatch(/array/i);
+
+    // a malformed comment
+    const malformed = await send(`[{"kind":"file","path":${JSON.stringify(NOTE_PATH)},"name":"notes.md"}]`);
+    expect(malformed.status).toBe(400);
+    expect(RefusalSchema.parse(await malformed.json()).error).toMatch(/comment/i);
+
+    // an anchor kind the harness does not know
+    const unknownAnchor = await send(
+      `[{"kind":"file","path":${JSON.stringify(NOTE_PATH)},"name":"notes.md","anchor":{"kind":"chapter","chapter":2},"quote":"x","note":"y"}]`,
+    );
+    expect(unknownAnchor.status).toBe(400);
+    expect(RefusalSchema.parse(await unknownAnchor.json()).error).toMatch(/anchor/i);
+
+    // nothing was stored
+    const stored = await messagesOf(sideThreadId);
+    expect(stored.filter((message) => message.role === "user")).toHaveLength(0);
+
+    await request("DELETE", `/api/bots/${bot.id}`);
+  }, 60_000);
+
 });
