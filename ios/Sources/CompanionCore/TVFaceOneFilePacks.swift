@@ -1,0 +1,117 @@
+// One-file TV-Face pack registry — mirrors src/components/tv-face/packs.ts.
+//
+// When a color + bot state maps to a shipped pack, native surfaces play that
+// WebP through the AVAT player.  Colors / states without a pack keep the
+// multi-GIF (iOS) or SF-Symbol (Mac) fallback.
+
+import Foundation
+
+/// Color key for pack lookup (includes default alias).
+public typealias TVFacePackSkin = String
+
+public enum TVFaceOneFilePacks {
+    /// Basenames under public/tv-face/packs/ that ship.
+    public static let shipped: Set<String> = [
+        "tvface-default.webp",
+        "tvface-thinking.webp",
+        "tvface-blue.webp",
+        "tvface-green.webp",
+        "tvface-purple.webp",
+        "tvface-pink.webp",
+        "tvface-red.webp",
+        "tvface-cyan.webp",
+        "tvface-yellow.webp",
+        "tvface-teal.webp",
+        "tvface-coral.webp",
+        "tvface-white.webp",
+        "tvface-black.webp",
+    ]
+
+    private static let primary: [String: String] = [
+        "orange": "tvface-default.webp",
+        "default": "tvface-default.webp",
+        "blue": "tvface-blue.webp",
+        "green": "tvface-green.webp",
+        "purple": "tvface-purple.webp",
+        "pink": "tvface-pink.webp",
+        "red": "tvface-red.webp",
+        "cyan": "tvface-cyan.webp",
+        "yellow": "tvface-yellow.webp",
+        "teal": "tvface-teal.webp",
+        "coral": "tvface-coral.webp",
+        "white": "tvface-white.webp",
+        "black": "tvface-black.webp",
+    ]
+
+    private static let thinking: [String: String] = [
+        "orange": "tvface-thinking.webp",
+        "default": "tvface-thinking.webp",
+    ]
+
+    /// States only the expanded default pack embeds today.
+    private static let expandedDefaultOnly: Set<String> = [
+        "listening", "tools", "computer", "memory",
+        "fleet", "routine", "screen", "git", "webhook",
+    ]
+
+    /// Relative public path prefix (web + companion host).
+    public static let packBasePath = "/tv-face/packs"
+
+    /// Basename for this color + bot state, or nil when multi-GIF / symbol fallback.
+    public static func packBasename(color: String, state: String) -> String? {
+        let key = color == "default" ? "default" : color
+        let isDefaultFamily = key == "orange" || key == "default"
+
+        if state == "thinking" {
+            if isDefaultFamily, let name = thinking[key], shipped.contains(name) {
+                return name
+            }
+            return nil
+        }
+
+        if expandedDefaultOnly.contains(state), !isDefaultFamily {
+            return nil
+        }
+
+        guard let name = primary[key], shipped.contains(name) else { return nil }
+        return name
+    }
+
+    /// Absolute URL helpers for CDN / raw / local companion.
+    public enum AssetHost: Sendable {
+        /// GitHub raw main (dev / fallback).
+        case githubRaw
+        /// Paired companion or Vite public path on the host.
+        case companion(base: URL)
+        /// Custom root that already ends at …/packs or the packs parent.
+        case custom(URL)
+
+        public func url(forBasename name: String) -> URL {
+            switch self {
+            case .githubRaw:
+                return URL(string:
+                    "https://raw.githubusercontent.com/Simple-With-Us/BotFleet/main/public/tv-face/packs/\(name)"
+                )!
+            case .companion(let base):
+                return base
+                    .appendingPathComponent("tv-face")
+                    .appendingPathComponent("packs")
+                    .appendingPathComponent(name)
+            case .custom(let root):
+                return root.appendingPathComponent(name)
+            }
+        }
+    }
+
+    public static func packURL(color: String, state: String, host: AssetHost) -> URL? {
+        guard let name = packBasename(color: color, state: state) else { return nil }
+        return host.url(forBasename: name)
+    }
+
+    /// Bot state wire name used in AVAT state keys (idle → idle, etc.).
+    /// The pack mostly keys on working / speaking / thinking / *; the player
+    /// passes the live bot state string so `*` covers the rest.
+    public static func packStateKey(botState: String) -> String {
+        botState
+    }
+}

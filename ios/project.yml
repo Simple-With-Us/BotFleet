@@ -189,6 +189,7 @@ targets:
     sources:
     - path: MacApp
     - path: MacUpdater
+    - path: Shared
     - path: Assets.xcassets
     - path: App/ThreadFactsStrip.swift
     dependencies:

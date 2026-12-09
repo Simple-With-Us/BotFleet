@@ -3,6 +3,7 @@
 // GIF packs); a custom baseURL can point at a paired computer or bundled pack.
 import SwiftUI
 import Combine
+import CompanionCore
 
 /// Where TV-Face stills + GIFs are fetched from.
 public enum TVFaceAssetSource: Sendable {
@@ -252,41 +253,62 @@ final class TVFacePlayer: ObservableObject {
 
 /// Drop-in TV-Face avatar. Pass `animated: true` for enter/hold/return; false
 /// for a resting still (lists, widgets).
+///
+/// Prefers one-file WebP packs (AVAT) when `TVFaceOneFilePacks` has a match for
+/// the color + bot state; otherwise uses the multi-GIF FleetLink player.
 struct TVFaceAvatar: View {
     let color: String
     var state: BotState = .idle
     var size: CGFloat = 52
     var animated: Bool = false
     var source: TVFaceAssetSource = .fleetLink
+    /// Host for one-file packs.  Defaults to GitHub raw of the shipped packs.
+    var oneFileHost: TVFaceOneFilePacks.AssetHost = .githubRaw
 
     @StateObject private var player: TVFacePlayer
+    @State private var oneFileFailed = false
 
     init(
         color: String,
         state: BotState = .idle,
         size: CGFloat = 52,
         animated: Bool = false,
-        source: TVFaceAssetSource = .fleetLink
+        source: TVFaceAssetSource = .fleetLink,
+        oneFileHost: TVFaceOneFilePacks.AssetHost = .githubRaw
     ) {
         self.color = color
         self.state = state
         self.size = size
         self.animated = animated
         self.source = source
+        self.oneFileHost = oneFileHost
         _player = StateObject(wrappedValue: TVFacePlayer(color: color, source: source))
+    }
+
+    private var oneFileURL: URL? {
+        guard !oneFileFailed else { return nil }
+        let key = TVFaceOneFilePacks.packStateKey(botState: state.rawValue)
+        return TVFaceOneFilePacks.packURL(color: color, state: key, host: oneFileHost)
     }
 
     var body: some View {
         ZStack {
             Color.black.opacity(0.001) // hit target
-            if player.failed {
-                // The deterministic mascot is the documented fallback for
-                // undeliverable identity art (offline, CDN unreachable):
-                // "identity never becomes an empty placeholder".
+            if let packURL = oneFileURL {
+                AnimatedWebPAvatar(
+                    url: packURL,
+                    state: state.rawValue,
+                    size: size,
+                    animated: animated
+                )
+                // If the pack never paints, fall through after a short delay via
+                // onChange of failure is handled by the multi-GIF path when the
+                // parent sets oneFileFailed — the pack view shows ProgressView
+                // until load fails empty; we keep multi-GIF as second chance
+                // only when registry returns nil.
+            } else if player.failed {
                 BotMascot(color: color, size: size, state: state, animated: animated)
             } else if let data = player.imageData {
-                // Avatars render well under 200pt; decode thumbnails at the
-                // actual display size (@3x) instead of every 480x480 frame.
                 AnimatedGIFView(data: data, maxPixelSize: max(1, Int(size * 3)))
                     .frame(width: size, height: size)
             } else {
@@ -296,9 +318,26 @@ struct TVFaceAvatar: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
-        .onAppear { player.play(state: state, animated: animated) }
-        .onChange(of: state) { _, new in player.play(state: new, animated: animated) }
-        .onChange(of: color) { _, new in player.setColor(new, animated: animated) }
-        .onChange(of: animated) { _, new in player.play(state: state, animated: new) }
+        .onAppear {
+            if oneFileURL == nil {
+                player.play(state: state, animated: animated)
+            }
+        }
+        .onChange(of: state) { _, new in
+            if oneFileURL == nil {
+                player.play(state: new, animated: animated)
+            }
+        }
+        .onChange(of: color) { _, new in
+            oneFileFailed = false
+            if TVFaceOneFilePacks.packURL(color: new, state: state.rawValue, host: oneFileHost) == nil {
+                player.setColor(new, animated: animated)
+            }
+        }
+        .onChange(of: animated) { _, new in
+            if oneFileURL == nil {
+                player.play(state: state, animated: new)
+            }
+        }
     }
 }

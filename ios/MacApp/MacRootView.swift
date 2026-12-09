@@ -508,15 +508,27 @@ struct MacBotRowView: View {
     var body: some View {
         HStack(spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
-                Image(systemName: mascotExpression.symbolName)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 24, height: 24)
-                    .foregroundColor(.accentColor)
-                    .padding(4)
-                    .background(Color.accentColor.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                // TV-Face crop plays the one-file pack; other crops keep the
+                // lightweight SF Symbol mascot so the sidebar stays cheap.
+                if bot.avatarCrop == .tvface {
+                    MacTVFaceAvatar(
+                        color: bot.color,
+                        state: mascotExpression.rawValue,
+                        size: 28,
+                        animated: true
+                    )
                     .help(mascotExpression.displayLabel)
+                } else {
+                    Image(systemName: mascotExpression.symbolName)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 24, height: 24)
+                        .foregroundColor(.accentColor)
+                        .padding(4)
+                        .background(Color.accentColor.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .help(mascotExpression.displayLabel)
+                }
 
                 Circle()
                     .fill(statusDotColor)
