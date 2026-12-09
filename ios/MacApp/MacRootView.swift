@@ -391,6 +391,46 @@ struct MacBotMenuActions: View {
     }
 }
 
+/// What one conversation in the thread column offers.  Archiving
+/// puts a conversation away from the active list and never stops it; a
+/// thread that is running right now refuses, and the harness says so in
+/// its own words.
+struct MacThreadMenuActions: View {
+    @EnvironmentObject private var session: MacSession
+    let bot: Bot
+    let threadId: String
+    let title: String
+    let archived: Bool
+
+    var body: some View {
+        if archived {
+            Button("Unarchive", systemImage: "archivebox.fill") {
+                Task {
+                    await session.archiveThread(
+                        bot: bot,
+                        threadId: threadId,
+                        archived: false,
+                        notice: "Unarchived \(title)."
+                    )
+                }
+            }
+            .help("Bring this conversation back into the list")
+        } else {
+            Button("Archive", systemImage: "archivebox") {
+                Task {
+                    await session.archiveThread(
+                        bot: bot,
+                        threadId: threadId,
+                        archived: true,
+                        notice: "Archived \(title)."
+                    )
+                }
+            }
+            .help("Hide this conversation from the list")
+        }
+    }
+}
+
 /// A room's section, and nothing else:  a room cannot be pinned or archived.
 struct MacRoomMenuActions: View {
     @EnvironmentObject private var session: MacSession
@@ -589,7 +629,7 @@ struct MacThreadListView: View {
 
                 List {
                     Section("Conversations") {
-                        if session.activeMainThreadId != nil {
+                        if session.activeMainThreadId != nil, session.archivedMainThread == nil {
                             Button(action: { session.selectMainThread() }) {
                                 HStack {
                                     Label("Main Thread", systemImage: "bubble.left.and.bubble.right.fill")
@@ -604,7 +644,17 @@ struct MacThreadListView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Main Thread")
                             .help("Open the primary conversation")
-                        } else {
+                            .contextMenu {
+                                if session.canArchiveThreads, let bot = session.activeBot {
+                                    MacThreadMenuActions(
+                                        bot: bot,
+                                        threadId: bot.threadId,
+                                        title: "Main Thread",
+                                        archived: session.isMainThreadArchived
+                                    )
+                                }
+                            }
+                        } else if session.activeMainThreadId == nil {
                             HStack {
                                 Label("Main Thread", systemImage: "bubble.left.and.bubble.right.fill")
                                 Spacer()
@@ -615,8 +665,10 @@ struct MacThreadListView: View {
                         }
                         // A bot's other conversations, opened on the phone or
                         // the web, are listed beside its Main Thread and read
-                        // without moving the bot's active one (BF-2727).
-                        ForEach(session.activeBot.map(MacThreadList.otherThreads(of:)) ?? [], id: \.threadId) { task in
+                        // without moving the bot's active one (BF-2727), and
+                        // an archived one is not here: it is under Archived,
+                        // unless it is the conversation on screen (BF-2769).
+                        ForEach(session.activeThreads, id: \.threadId) { task in
                             Button {
                                 session.viewThread(task)
                             } label: {
@@ -634,6 +686,78 @@ struct MacThreadListView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(MacThreadList.title(task))
                             .help("Open \(MacThreadList.title(task))")
+                            .contextMenu {
+                                if session.canArchiveThreads, let bot = session.activeBot {
+                                    MacThreadMenuActions(
+                                        bot: bot,
+                                        threadId: task.threadId,
+                                        title: MacThreadList.title(task),
+                                        archived: task.archivedAt != nil
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // The conversations the person put away: they keep
+                    // working, and only the list changed (BF-2769).
+                    if !session.archivedThreads.isEmpty || session.archivedMainThread != nil {
+                        Section("Archived") {
+                            if let main = session.archivedMainThread {
+                                Button(action: { session.selectMainThread() }) {
+                                    HStack {
+                                        Label("Main Thread", systemImage: "bubble.left.and.bubble.right.fill")
+                                        Spacer()
+                                        if session.activeThreadId == session.activeMainThreadId {
+                                            Image(systemName: "checkmark")
+                                                .font(.caption)
+                                                .foregroundColor(.accentColor)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Main Thread")
+                                .help("Open the primary conversation")
+                                .contextMenu {
+                                    if session.canArchiveThreads, let bot = session.activeBot {
+                                        MacThreadMenuActions(
+                                            bot: bot,
+                                            threadId: main.threadId,
+                                            title: "Main Thread",
+                                            archived: true
+                                        )
+                                    }
+                                }
+                            }
+                            ForEach(session.archivedThreads, id: \.threadId) { task in
+                                Button {
+                                    session.viewThread(task)
+                                } label: {
+                                    HStack {
+                                        Label(MacThreadList.title(task), systemImage: "bubble")
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if session.selectedThreadId == task.threadId {
+                                            Image(systemName: "checkmark")
+                                                .font(.caption)
+                                                .foregroundColor(.accentColor)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(MacThreadList.title(task))
+                                .help("Open \(MacThreadList.title(task))")
+                                .contextMenu {
+                                    if session.canArchiveThreads, let bot = session.activeBot {
+                                        MacThreadMenuActions(
+                                            bot: bot,
+                                            threadId: task.threadId,
+                                            title: MacThreadList.title(task),
+                                            archived: true
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 

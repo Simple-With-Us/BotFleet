@@ -513,6 +513,11 @@ public struct BotTask: Codable, Hashable, Sendable {
     /// afterwards, which is why `isSnoozed` reads a clock too.  See
     /// `shared/thread-snooze.ts`.
     public var snoozedUntil: Double?
+    /// Put away by a person: the moment the conversation was put away, in
+    /// epoch milliseconds, and absent while the thread is live.  Archiving
+    /// hides ONE conversation from the active list and never stops it.
+    /// See `shared/thread-archive.ts` and BF-2769.
+    public var archivedAt: Double? = nil
 
     /// Asleep right now.  Narrower than the bot-wide snooze: the bot keeps
     /// working its other threads while this one is quiet.
@@ -1949,6 +1954,12 @@ struct ActiveBranchResponse: Codable, Sendable {
 
 struct BotResponse: Codable, Sendable {
     var bot: Bot
+}
+
+/// `PATCH /api/bots/:id/tasks/:tid` with `{"archived": true}` -- the harness
+/// answers with the thread as it now stands.
+struct TaskResponse: Codable, Sendable {
+    var task: BotTask
 }
 struct VoiceListResponse: Codable, Sendable {
     var voices: [Voice]
