@@ -284,6 +284,20 @@ describe("thread archive over HTTP", () => {
       expect(res.status).toBe(400);
       expect(RefusalSchema.parse(await res.json()).error).toMatch(/archived/);
     }
+    // A field the route does not know is a client mistake as well:  the
+    // schema is strict, so it is refused rather than silently ignored, and
+    // nothing in the refused request reached the store.
+    for (const extra of [{ title: "Renamed" }, { snoozedUntil: 0 }, { unknown: 1 }]) {
+      const res = await request(
+        "PATCH",
+        `/api/bots/${bot.id}/tasks/${bot.threadId}`,
+        JSON.stringify({ archived: true, ...extra }),
+      );
+      expect(res.status).toBe(400);
+      expect(RefusalSchema.parse(await res.json()).error).toMatch(/archived/);
+    }
+    expect((await taskOf(bot.id, bot.threadId))?.archivedAt).toBeUndefined();
+
     expect(
       (await request("PATCH", `/api/bots/${bot.id}/tasks/missing-thread`, JSON.stringify({ archived: true })))
         .status,
