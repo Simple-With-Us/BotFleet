@@ -133,6 +133,12 @@ struct MacResourceTriggerEditorSheet: View {
         return session.routineRunAvailability?.canSelect(.cloud, preserving: current) ?? (current == .cloud)
     }
 
+    /// The name the empty field shows as its placeholder.  The rule that
+    /// decides whether to fill it in lives in the model.
+    private var suggestedName: String {
+        model.suggestedName(botName: session.state.bot(model.botId)?.name ?? "")
+    }
+
     /// The window names the trigger after the bot it starts, the way the
     /// desktop does, but only while the person has not written a name.
     private func fillSuggestedName() {
