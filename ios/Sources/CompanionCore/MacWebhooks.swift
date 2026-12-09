@@ -417,6 +417,19 @@ extension MacWebhook {
     }
 }
 
+extension MacWebhookVerificationSample {
+    /// When the harness captured this request, in the window's words.
+    public func receivedText(now: Date = Date()) -> String {
+        macAgoText(at: receivedAt, now: now)
+    }
+
+    /// The event the captured request carried, or what it was instead.
+    public var eventText: String {
+        if let eventName, !eventName.isEmpty { return eventName }
+        return "Webhook Event"
+    }
+}
+
 extension MacWebhookAttempt {
     /// What the window calls this delivery.
     public var outcomeText: String {

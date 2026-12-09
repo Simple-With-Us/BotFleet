@@ -326,6 +326,22 @@ final class MacWebhookRuleTests: XCTestCase {
         XCTAssertFalse(webhook.canSendTest)
     }
 
+    func testTheCapturedRequestReadsInTheWindowWords() {
+        let now = Date(timeIntervalSince1970: 1_767_225_600)
+        let sample = MacWebhookVerificationSample(
+            receivedAt: (now.timeIntervalSince1970 * 1_000) - 180_000,
+            eventName: "push",
+            contentType: "application/json",
+            preview: "\"ref\":\"main\""
+        )
+        XCTAssertEqual(sample.eventText, "push")
+        XCTAssertEqual(sample.receivedText(now: now), "3m Ago")
+
+        //  A request the harness could not name an event for still reads.
+        let unnamed = MacWebhookVerificationSample(receivedAt: 0)
+        XCTAssertEqual(unnamed.eventText, "Webhook Event")
+    }
+
     private func makeWebhook() -> MacWebhook {
         MacWebhook(
             id: "webhook-1",

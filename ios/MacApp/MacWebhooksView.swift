@@ -165,6 +165,20 @@ struct MacWebhooksView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                //  The harness keeps the first authenticated request it
+                //  captured while it waited, and the desktop app shows it.
+                //  A webhook that is already running has nothing to show.
+                if let sample = webhook.verificationSample, !webhook.enabled {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Request Received · \(sample.eventText) · \(sample.receivedText())")
+                            .font(.caption.weight(.medium))
+                        Text(sample.preview.isEmpty ? "No message text" : sample.preview)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             Spacer(minLength: 8)
             if webhook.verificationPending == true {
