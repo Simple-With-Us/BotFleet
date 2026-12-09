@@ -839,7 +839,11 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
       // nothing to return.  Ask Electron for the native image instead --
       // but only when the paste carried no text, so a text paste is never
       // shadowed by a stale image still sitting in the pasteboard.
-      const pastedText = e.clipboardData?.getData("text/plain") ?? "";
+      const pastedText =
+        e.clipboardData?.getData("text/plain") ||
+        e.clipboardData?.getData("text") ||
+        e.clipboardData?.getData("text/html") ||
+        "";
       const readNativeImage = window.ogb?.readClipboardImage;
       if (!pastedText && readNativeImage) {
         void (async () => {
