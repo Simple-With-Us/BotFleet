@@ -522,4 +522,37 @@ describe("message-db", () => {
     setActiveLeaf("branch-test", "old-leaf");
     expect(Array.from(activePathIds("branch-test")).sort()).toEqual(["old-leaf", "root"]);
   });
+
+  it("store.messagesTails and store.messageById stay bounded without hydrating large cold threads", () => {
+    const store = new Store(selection);
+    const botA = store.createBot({}, { seedMessages: false });
+    const botB = store.createBot({}, { seedMessages: false });
+    let targetId = "";
+    for (let i = 0; i < 40; i++) {
+      const m = store.appendMessage(botA.threadId, { role: "user", kind: "text", text: `A-${i}` });
+      if (i === 12) targetId = m.id;
+    }
+    for (let i = 0; i < 30; i++) {
+      store.appendMessage(botB.threadId, { role: "user", kind: "text", text: `B-${i}` });
+    }
+    store.flushBotsNow();
+
+    const cold = new Store(selection);
+    expect(cold.threadIsCachedForTests(botA.threadId)).toBe(false);
+    expect(cold.threadIsCachedForTests(botB.threadId)).toBe(false);
+
+    const tails = cold.messagesTails([botA.threadId, botB.threadId], 5);
+    expect(tails.get(botA.threadId)?.messages.map((m) => m.text)).toEqual(["A-35", "A-36", "A-37", "A-38", "A-39"]);
+    expect(tails.get(botA.threadId)?.hasMore).toBe(true);
+    expect(tails.get(botB.threadId)?.messages.map((m) => m.text)).toEqual(["B-25", "B-26", "B-27", "B-28", "B-29"]);
+    expect(tails.get(botB.threadId)?.hasMore).toBe(true);
+    // Neither large thread was pulled into the LRU cache
+    expect(cold.threadIsCachedForTests(botA.threadId)).toBe(false);
+    expect(cold.threadIsCachedForTests(botB.threadId)).toBe(false);
+
+    // Single-message lookup stays bounded too
+    expect(cold.messageById(botA.threadId, targetId)?.text).toBe("A-12");
+    expect(cold.messageById(botA.threadId, "does-not-exist")).toBeNull();
+    expect(cold.threadIsCachedForTests(botA.threadId)).toBe(false);
+  });
 });

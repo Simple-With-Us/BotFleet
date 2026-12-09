@@ -200,4 +200,35 @@ describe("preparing a harness response for a device", () => {
     expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(response.headers.get("cdn-cache-control")).toBe("no-store");
   });
+
+  it("times out a stalled non-streaming JSON body with 504", async () => {
+    const stalled: ServerResponse[] = [];
+    // SAFETY: `harness` is already listening on a TCP loopback address with a numeric port.
+    const harnessAddr = harness.address() as { port: number };
+    const shortSidecar = createServer(
+      createProxyHandler({
+        harnessPort: harnessAddr.port,
+        authenticate: (t) => (t === TOKEN ? { cloudDesktopAccess: true } : null),
+        redeem: () => ({ error: "not used here" }),
+        serverName: () => "Test computer",
+        bodyTimeoutMs: 80,
+      }),
+    );
+    const shortPort = await listen(shortSidecar);
+    respond = (res) => {
+      stalled.push(res);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"partial":');
+      // Never call res.end()
+    };
+    try {
+      const res = await fetch(`http://127.0.0.1:${shortPort}/api/bots`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(res.status).toBe(504);
+    } finally {
+      for (const res of stalled) res.destroy();
+      await close(shortSidecar);
+    }
+  });
 });

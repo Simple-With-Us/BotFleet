@@ -69,7 +69,7 @@ public enum ProviderMarkRouting {
         case "openai-compat", "openai": return "OpenAI"
         case "gemini", "geminiAgent": return "Gemini"
         case "antigravity", "antigravityAgent": return "Antigravity"
-        case "cursor", "cursorAgent": return "Cursor"
+        case "cursor", "cursorAgent": return "Cursor / Grok Build"
         case "minimax", "minimaxAgent": return "MiniMax"
         // mcode is the same subscription read as a coding CLI, so it keeps the
         // MiniMax mark but announces as its own product name.

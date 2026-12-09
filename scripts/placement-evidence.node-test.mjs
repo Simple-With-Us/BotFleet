@@ -3,7 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } 
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { HAND_RUN_PLACEMENT_EVIDENCE, REQUIRED_PLACEMENT_EVIDENCE, PlacementEvidenceSchema, checkPlacementEvidenceFile, evaluatePlacementEvidence } from "./check-placement-evidence.mjs";
+import { HAND_RUN_PLACEMENT_EVIDENCE, REQUIRED_PLACEMENT_EVIDENCE, RETIRED_PLACEMENT_EVIDENCE, PlacementEvidenceSchema, checkPlacementEvidenceFile, evaluatePlacementEvidence } from "./check-placement-evidence.mjs";
 
 function complete() {
   return {
@@ -13,9 +13,14 @@ function complete() {
   };
 }
 
-test("all seventeen recipes require explicit assertions", () => {
-  assert.equal(REQUIRED_PLACEMENT_EVIDENCE.length, 17);
+test("all five active recipes require explicit assertions while retired Mac-Node keys stay optional", () => {
+  assert.equal(REQUIRED_PLACEMENT_EVIDENCE.length, 5);
+  assert.equal(RETIRED_PLACEMENT_EVIDENCE.length, 12);
   assert.equal(evaluatePlacementEvidence(complete()).ok, true);
+  // Historical manifests keeping retired Mac-Node keys set to false still pass when active keys hold.
+  const withRetiredFalse = complete();
+  for (const retiredKey of RETIRED_PLACEMENT_EVIDENCE) withRetiredFalse.evidence[retiredKey] = false;
+  assert.equal(evaluatePlacementEvidence(withRetiredFalse).ok, true);
   for (const key of REQUIRED_PLACEMENT_EVIDENCE) {
     const state = complete();
     delete state.evidence[key];

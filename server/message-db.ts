@@ -77,7 +77,15 @@ function open(): DatabaseSync {
     );
   `);
   ensureSearchColumns(db);
-  backfillRunningHelpers(db);
+  // Gate the legacy running_helpers backfill behind PRAGMA user_version so a
+  // clean boot (where 0 helpers are running) never re-runs a full-table LIKE
+  // scan across `messages`.
+  // SAFETY: `PRAGMA user_version` always returns one row with numeric `user_version`.
+  const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  if (version < 1) {
+    backfillRunningHelpers(db);
+    db.exec("PRAGMA user_version = 1");
+  }
   return db;
 }
 
@@ -298,6 +306,31 @@ export function readThreadSummary(threadId: string, legacyFile?: string): Thread
     messageCount: countRow.n,
     startedAt: firstRow?.at,
   });
+}
+
+/** Read `active_leaf_id` for one thread without hydrating its messages. */
+export function readActiveLeaf(threadId: string): string | null {
+  // SAFETY: selects nullable TEXT `active_leaf_id` from `thread_state`.
+  const row = db()
+    .prepare("SELECT active_leaf_id FROM thread_state WHERE thread_id = ?")
+    .get(threadId) as { active_leaf_id: string | null } | undefined;
+  return row?.active_leaf_id ?? null;
+}
+
+/** Batch read `active_leaf_id` for multiple threads in one SQL query. */
+export function readActiveLeaves(threadIds: readonly string[]): Map<string, string | null> {
+  const result = new Map<string, string | null>();
+  const uniqueIds = Array.from(new Set(threadIds));
+  if (uniqueIds.length === 0) return result;
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  // SAFETY: selects TEXT `thread_id` and nullable TEXT `active_leaf_id` from `thread_state`.
+  const rows = db()
+    .prepare(`SELECT thread_id, active_leaf_id FROM thread_state WHERE thread_id IN (${placeholders})`)
+    .all(...uniqueIds) as Array<{ thread_id: string; active_leaf_id: string | null }>;
+  for (const row of rows) {
+    result.set(row.thread_id, row.active_leaf_id ?? null);
+  }
+  return result;
 }
 
 /** One message by id, without hydrating its thread — the boot helper sweep
