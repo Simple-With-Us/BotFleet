@@ -9,9 +9,11 @@ import {
   clearPromptSplitReceipt,
   EMPTY_FINGERPRINT,
   joinedSystemPrompt,
+  planSessionPrompt,
   promptHalves,
   promptSplitFingerprints,
   readPromptSplitReceipt,
+  recordSessionPromptDelivered,
   splitSessionPrompt,
   sweepPromptSplitReceipts,
   VOLATILE_CONTEXT_CLEARED_NOTE,
@@ -163,5 +165,56 @@ describe("splitSessionPrompt", () => {
     const first = splitSessionPrompt("old rules.", "memory", null, fullSystem, "first");
     const second = splitSessionPrompt("new rules.", "memory", first.receipt, "new rules.\n\nmemory", "second");
     expect(second.text).toBe("new rules.\n\nmemory\n\nsecond");
+  });
+});
+describe("planSessionPrompt", () => {
+  const turn = {
+    system: "stable rules.\n\nmemory",
+    systemStable: "stable rules.",
+    systemVolatile: "memory",
+    text: "hello",
+  };
+
+  it("is null on a turn without split halves, so pre-split callers keep their composition", () => {
+    expect(planSessionPrompt("test-driver", randomUUID(), { system: "all", text: "hi" })).toBeNull();
+  });
+
+  it("delivers the full prompt to an untracked session, then sends later turns bare once committed", () => {
+    const key = randomUUID();
+    const first = planSessionPrompt("test-driver", key, turn);
+    expect(first?.text).toBe("stable rules.\n\nmemory\n\nhello");
+    // an uncommitted plan delivers nothing: the next plan still sees an
+    // untracked session and sends the full prompt again
+    expect(planSessionPrompt("test-driver", key, turn)?.text).toBe(first?.text);
+    first?.commit();
+    const second = planSessionPrompt("test-driver", key, { ...turn, text: "again" });
+    expect(second?.text).toBe("again");
+  });
+
+  it("rides only a changed volatile half after the first delivery", () => {
+    const key = randomUUID();
+    planSessionPrompt("test-driver", key, turn)?.commit();
+    const changed = planSessionPrompt("test-driver", key, { ...turn, systemVolatile: "moved", text: "next" });
+    expect(changed?.text).toBe(`${VOLATILE_CONTEXT_NOTE_PREFIX}\n\nmoved\n\nnext`);
+  });
+});
+
+describe("recordSessionPromptDelivered", () => {
+  it("records the receipt a fresh session's full-prompt turn carried", () => {
+    const key = randomUUID();
+    recordSessionPromptDelivered("test-driver", key, {
+      system: "stable rules.\n\nmemory",
+      systemStable: "stable rules.",
+      systemVolatile: "memory",
+    });
+    expect(readPromptSplitReceipt("test-driver", key)).toEqual(
+      promptSplitFingerprints("stable rules.", "memory"),
+    );
+  });
+
+  it("is a no-op on a turn without split halves", () => {
+    const key = randomUUID();
+    recordSessionPromptDelivered("test-driver", key, { system: "all" });
+    expect(readPromptSplitReceipt("test-driver", key)).toBeNull();
   });
 });
