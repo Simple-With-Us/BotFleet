@@ -8635,7 +8635,12 @@ async function startTurn(
         );
         const replay = draftFromReplay(turnText, turnBase, rewound ? "rewind" : "handoff");
         if (replay) drafts.push(replay);
-        const quoted = draftFromReply(turnBase, text);
+        // The reply draft is what promptWithReply added in front of the text
+        // the person typed.  It is read from replyBase, not from the text the
+        // turn was built from: the comments block is appended after the typed
+        // text, so a draft read from turnBase would never end with `text` and
+        // the quoted message would silently stop being recorded.
+        const quoted = draftFromReply(replyBase, text);
         if (quoted) drafts.push(quoted);
         // the card continuation's whole prompt is the harness's own note
         if (opts?.cardContinuation && text.trim()) drafts.push({ source: "continuation", text });
@@ -13930,7 +13935,8 @@ const messageAudio = new MessageAudio({
  * The header carries a percent-encoded name, so a name with a non-ASCII
  * character survives the trip, and a name that is not percent-encoded at all
  * is read as it stands.  A header that is absent or empty means the upload
- * brought no name, and the upload is judged on its mime instead.
+ * brought no name.  Only a name in the source set changes what the upload
+ * becomes; any other name leaves the mime rules exactly as they were.
  */
 function requestedFileName(req: IncomingMessage): string | undefined {
   const raw = Array.isArray(req.headers["x-file-name"]) ? req.headers["x-file-name"][0] : req.headers["x-file-name"];
@@ -14921,15 +14927,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (method === "POST" && path === "/api/attachments") {
       const rawType = Array.isArray(req.headers["content-type"]) ? req.headers["content-type"][0] : req.headers["content-type"];
       const mime = rawType?.split(";")[0]?.trim().toLowerCase() ?? "";
-      // A NAMED upload is a source file: the client sends the name the file
-      // had, the harness keeps only the bytes, and the name decides what the
-      // upload is.  A name the source set does not hold is refused — the
-      // mime rules below are for every upload that arrives without one.
+      // A source file is NAMED: the client sends the name the file had, and a
+      // name in the source set makes the upload plain text whatever the
+      // browser called it.  Every other upload keeps exactly the rules it
+      // always had, named or not — so a client may send the header for all of
+      // its attachments without an image or a PDF becoming something else,
+      // and a type the harness does not hold is refused as it always was.
       const fileName = requestedFileName(req);
-      const codeFile = fileName !== undefined;
-      if (codeFile && !isCodeFile(fileName)) {
-        return json(res, 400, { error: "that file type cannot be attached" });
-      }
+      const codeFile = fileName !== undefined && isCodeFile(fileName);
       if (!codeFile && !extensionForMime(mime)) {
         return json(res, 400, { error: "content-type must be a supported file type" });
       }

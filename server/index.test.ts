@@ -10645,6 +10645,38 @@ describe("a step's full input and output, and injected context, over HTTP", () =
     }
   }, 60_000);
 
+  it("records the quoted message a reply adds to the prompt when the reply also carries file comments", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    try {
+      await selectToolIoEngine(bot.id);
+      await runTurn("the launch is on Friday", bot);
+      const earlier = (await transcript(bot.threadId)).find((m) => m.role === "user")!;
+      await runTurn('are you sure?\n\n<attached-file path="/tmp/notes.md" />', bot, {
+        replyToId: earlier.id,
+        fileComments: [{
+          kind: "file",
+          path: "/tmp/notes.md",
+          name: "notes.md",
+          anchor: { kind: "lines", start: 12, end: 18 },
+          quote: "the exact selected text",
+          note: "say what this means",
+        }],
+      });
+      const reply = (await transcript(bot.threadId)).filter((m) => m.role === "user")[1]!;
+      const quote = reply.contextInjections?.find((c) => c.source === "reply");
+      // The comments block is appended after the typed text, so a reply draft
+      // read from the wrong string would end with nothing and vanish.
+      expect(quote).toBeDefined();
+      const io = await api("GET", `/api/threads/${bot.threadId}/items/${quote!.id}/io`);
+      expect(io.body.text.text).toContain("the launch is on Friday");
+      expect(io.body.text.text).not.toContain("are you sure?");
+      expect(io.body.text.text).not.toContain("<file-comments>");
+    } finally {
+      await api("DELETE", `/api/bots/${bot.id}`);
+      await api("PATCH", "/api/instances/toolIo", { enabled: false });
+    }
+  }, 60_000);
+
   it("records a message's injections once when a model fallback dispatches it again", async () => {
     const bot = (await api("POST", "/api/bots")).body.bot;
     try {

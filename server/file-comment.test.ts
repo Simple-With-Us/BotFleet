@@ -393,30 +393,43 @@ describe("file comments and source files over HTTP", () => {
     await request("DELETE", `/api/bots/${bot.id}`);
   }, 60_000);
 
-  it("attaches a source file as plain text and refuses the ones it must", async () => {
-    const uploaded = await fetch(`${base()}/api/attachments`, {
-      method: "POST",
-      headers: { "content-type": "text/x-python", "x-file-name": encodeURIComponent("main.py") },
-      body: "print('hello')\n",
-    });
-    expect(uploaded.status).toBe(201);
-    const saved = SavedAttachmentSchema.parse(await uploaded.json());
-    // stored as a .txt, so nothing that can reach it can run it
-    expect(saved.path.endsWith(".txt")).toBe(true);
-
-    const name = saved.path.split(/[\\/]/).pop()!;
-    const served = await fetch(`${base()}/api/attachments/${name}`);
-    expect(served.status).toBe(200);
-    expect(served.headers.get("content-type")).toBe("text/plain; charset=utf-8");
-    expect(await served.text()).toBe("print('hello')\n");
-
-    // active content and executables stay refused
-    for (const fileName of ["page.html", "logo.svg", "tool.exe", "run.ps1", "start.bat"]) {
-      const refused = await fetch(`${base()}/api/attachments`, {
+  it("attaches a source file as plain text and leaves every other upload as it was", async () => {
+    // A source file is plain text whatever the browser called it, so nothing
+    // that reaches it can run it.
+    for (const contentType of ["text/x-python", "text/plain", "application/octet-stream"]) {
+      const uploaded = await fetch(`${base()}/api/attachments`, {
         method: "POST",
-        headers: { "content-type": "application/octet-stream", "x-file-name": encodeURIComponent(fileName) },
-        body: "x",
+        headers: { "content-type": contentType, "x-file-name": encodeURIComponent("main.py") },
+        body: "print('hello')\n",
       });
+      expect(uploaded.status).toBe(201);
+      const saved = SavedAttachmentSchema.parse(await uploaded.json());
+      expect(saved.path.endsWith(".txt")).toBe(true);
+
+      const name = saved.path.split(/[\\/]/).pop()!;
+      const served = await fetch(`${base()}/api/attachments/${name}`);
+      expect(served.status).toBe(200);
+      expect(served.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+      expect(await served.text()).toBe("print('hello')\n");
+    }
+
+    // A name that is not a source file changes nothing: the mime still
+    // decides, so a client may send the header for every attachment.
+    const image = await fetch(`${base()}/api/attachments`, {
+      method: "POST",
+      headers: { "content-type": "image/png", "x-file-name": encodeURIComponent("photo.png") },
+      body: "x",
+    });
+    expect(image.status).toBe(201);
+    expect(SavedAttachmentSchema.parse(await image.json()).path.endsWith(".png")).toBe(true);
+
+    // A type the harness does not hold is still refused, named or not.
+    for (const headers of [
+      { "content-type": "text/html" },
+      { "content-type": "text/html", "x-file-name": encodeURIComponent("page.html") },
+      { "content-type": "application/x-msdownload", "x-file-name": encodeURIComponent("tool.exe") },
+    ]) {
+      const refused = await fetch(`${base()}/api/attachments`, { method: "POST", headers, body: "x" });
       expect(refused.status).toBe(400);
     }
   }, 60_000);
