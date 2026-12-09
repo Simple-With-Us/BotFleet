@@ -286,6 +286,11 @@ export interface GroupTaskRecord {
   threadId: ThreadId;
   title: string;
   createdAt: number;
+  /** Carried over when an archived conversation moves into a channel, so a
+   * move never puts a thread back in the active list on its own.  A channel
+   * has no way to unarchive yet;  the stamp waits for the thread to come back
+   * to a bot, or for the channel half of this feature. */
+  archivedAt?: number;
   pinnedCwd?: string | null;
   pinnedMessageId?: string;
   /** Explicit App binding preserved when a private task moves into a room. */
@@ -1902,6 +1907,8 @@ export class Store {
       title: task.title,
       createdAt: task.createdAt,
     };
+    // A move is not a person unarchiving a thread:  the stamp travels with it.
+    if (task.archivedAt !== undefined) moved.archivedAt = task.archivedAt;
     if (task.cwd !== undefined) moved.pinnedCwd = task.cwd;
     if (task.workspaceContext) moved.workspaceContext = structuredClone(task.workspaceContext);
     group.tasks = [moved, ...(group.tasks ?? [])];
@@ -1937,6 +1944,9 @@ export class Store {
       createdAt: task.createdAt,
       resumeCursors: {},
     };
+    // The same rule on the way back:  a conversation that was put away stays
+    // put away until a person asks for it.
+    if (task.archivedAt !== undefined) moved.archivedAt = task.archivedAt;
     if (task.pinnedCwd !== undefined) moved.cwd = task.pinnedCwd;
     if (task.workspaceContext) moved.workspaceContext = structuredClone(task.workspaceContext);
     bot.tasks = [moved, ...(bot.tasks ?? [])];
