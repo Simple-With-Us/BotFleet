@@ -142,6 +142,11 @@ contextBridge.exposeInMainWorld("ogb", {
       return "";
     }
   },
+  /** PNG bytes of a native-clipboard image (base64), or null when the
+   * clipboard holds no image.  A screenshot copy on macOS can exist only in
+   * the native pasteboard, with no File on the DOM paste event; the
+   * composer asks here as its fallback (BF-2426). */
+  readClipboardImage: () => ipcRenderer.invoke("clipboard:read-image"),
   /** {mic} TCC status strings: granted|denied|not-determined|unknown.
    * No screen field — macOS 15+ caches that status per-process, so any
    * value here would lie for the whole session after a grant. */
