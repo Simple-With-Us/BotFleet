@@ -3154,9 +3154,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 idempotencyKey: UUID().uuidString
             )
             guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
-            if result.queued == true, let queueId = result.queueId {
-                state.rememberPendingQueued(threadId: target.threadId, queueId: queueId, text: text)
-            }
+            //  The row keeps the text the person typed and the files that went
+            //  with it,  so an Edit puts both back the way the ordinary send
+            //  does;  without the files an Edit would send the words alone.
+            rememberQueuedSend(result, threadId: target.threadId, text: text, attachments: attachments)
             if !attachments.isEmpty { pendingAttachments.removeAll() }
             return true
         } catch {
