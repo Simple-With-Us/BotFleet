@@ -16210,6 +16210,49 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         },
         afterStop: (target) => localVmIdleFor(target).cancel(),
       });
+      let ownRemoteControlLock = false;
+      const remoteControl = createSystemControl<{ key: string; label: string; botId: string }>({
+        kindLabel: "Remote VM",
+        targets: () => {
+          if (!vpsSshAlias(cfg)) return [];
+          if (isSharedVpsMode(cfg)) {
+            return [{ key: vps.SHARED_VPS_TARGET.key, label: "Shared Remote VM", botId: "workspace" }];
+          }
+          const botTargets = store.bots.map((bot) => ({
+            key: vps.perBotVpsTarget(bot.id).key,
+            label: bot.name || bot.id,
+            botId: bot.id,
+          }));
+          return botTargets.length > 0
+            ? botTargets
+            : [{ key: vps.SHARED_VPS_TARGET.key, label: "Workspace Remote VM", botId: "workspace" }];
+        },
+        status: async (target) => {
+          const s = await vps.vpsComputerStatus(cfg, target.botId);
+          return {
+            container: s.container,
+            ready: s.ready,
+            desktopReady: s.desktopReady,
+            problem: s.problem,
+            container_name: s.container_name,
+            runtime: "vps",
+            host: s.sshAlias,
+          };
+        },
+        owner: () => (activeVpsThreads.size > 0 ? "active-vps-turn" : undefined),
+        busy: () => runtimeFencing || updateDrain.active || (runtimeQuiescing && !controlShutdownPending)
+          || (vpsModeChangeBusy && !ownRemoteControlLock) || activeVpsThreads.size > 0,
+        action: async (action, target) => {
+          const vpsAction: vps.VpsLifecycleAction = action === "run" ? "provision" : action;
+          await vps.vpsComputerAction(vpsAction, cfg, target.botId);
+        },
+        afterStop: (target) => vps.closeVpsDesktopTunnelForTarget(target.key),
+      });
+      const reserveRemoteControl = () => {
+        remoteControl.guard();
+        vpsModeChangeBusy = true;
+        ownRemoteControlLock = true;
+      };
       const reserveControl = () => {
         control.guard();
         // The existing VM routes and turn admission respect this fence.
@@ -16219,6 +16262,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       };
       try {
         if (method === "GET" && path === "/api/system/control") {
+          const [localVms, remoteVms] = await Promise.all([
+            control.list(),
+            remoteControl.list().catch(() => []),
+          ]);
           return json(res, 200, {
             serverBuild: {
               version: runtimeBuildIdentity.version,
@@ -16226,7 +16273,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
               sourceCommit: runtimeBuildIdentity.sourceDirty ? null : runtimeBuildIdentity.sourceCommit,
             },
             activeBotCount: store.bots.filter((bot) => bot.busy).length,
-            localVms: await control.list(),
+            localVms,
+            remoteVms,
             persistOnExit: cfg.server?.persistOnExit !== false,
             // What would block a stop right now, per kind.  The Control app's
             // confirmation says "N bot turn(s) are active", which counts only
@@ -16258,6 +16306,33 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           try {
             return json(res, 200, { ok: true, vm: await control.restartShared() });
           } finally { localVmModeChangeBusy = false; }
+        }
+        if (method === "POST" && path === "/api/system/control/remote-vms/stop") {
+          if (!vpsSshAlias(cfg)) {
+            return json(res, 409, { error: "Configure a Remote/Cloud VPS SSH alias in Computer settings first" });
+          }
+          reserveRemoteControl();
+          try {
+            return json(res, 200, { ok: true, detail: await remoteControl.stopAll() });
+          } finally { vpsModeChangeBusy = false; }
+        }
+        if (method === "POST" && path === "/api/system/control/remote-vms/start") {
+          if (!vpsSshAlias(cfg) || computerProviderOff(cfg, "selfHostedVps")) {
+            return json(res, 409, { error: "Enable and configure the Remote/Cloud VPS in Computer settings first" });
+          }
+          reserveRemoteControl();
+          try {
+            return json(res, 200, { ok: true, vm: await remoteControl.startShared() });
+          } finally { vpsModeChangeBusy = false; }
+        }
+        if (method === "POST" && path === "/api/system/control/remote-vms/restart") {
+          if (!vpsSshAlias(cfg) || computerProviderOff(cfg, "selfHostedVps")) {
+            return json(res, 409, { error: "Enable and configure the Remote/Cloud VPS in Computer settings first" });
+          }
+          reserveRemoteControl();
+          try {
+            return json(res, 200, { ok: true, vm: await remoteControl.restartShared() });
+          } finally { vpsModeChangeBusy = false; }
         }
         if (method === "POST" && path === "/api/system/control/stop") {
           // The owner confirmed this in the app, so the bots that are working
@@ -18178,7 +18253,45 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }));
     }
     if (method === "GET" && path === "/api/vps-computer") {
-      return json(res, 200, await vps.vpsComputerStatus(cfg, "workspace"));
+      const fromCompanion = req.headers["x-botfleet-companion"] === "1";
+      const status = await vps.vpsComputerStatus(cfg, "workspace");
+      return json(res, 200, fromCompanion ? { ...status, sshAlias: null } : status);
+    }
+    m = path.match(/^\/api\/vps-computer\/(provision|start|restart|stop|remove)$/);
+    if (m && method === "POST") {
+      if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
+        return json(res, 415, { error: UNSUPPORTED_JSON_BODY });
+      }
+      const action = z.enum(["provision", "start", "restart", "stop", "remove"]).parse(m[1]);
+      if ((action === "provision" || action === "start" || action === "restart") && computerProviderOff(cfg, "selfHostedVps")) {
+        return json(res, 409, { error: `${COMPUTER_PROVIDER_LABEL.selfHostedVps} is turned off in Computer settings` });
+      }
+      if (!vpsSshAlias(cfg)) {
+        return json(res, 409, { error: "VPS is not configured — add an SSH config alias in App Settings → Connections" });
+      }
+      if (vpsModeChangeBusy) {
+        return json(res, 409, { error: "another Remote VM lifecycle action is still running" });
+      }
+      if (
+        (action === "stop" || action === "restart" || action === "remove") &&
+        vps.sharedVpsContainerLifecycleBlocked(cfg, "workspace", activeVpsThreads.size, false, false)
+      ) {
+        return json(res, 409, { error: "the shared VPS is in use by a bot — wait for its turn to finish first" });
+      }
+      vpsModeChangeBusy = true;
+      try {
+        const status = await vps.vpsComputerAction(action, cfg, "workspace");
+        const fromCompanion = req.headers["x-botfleet-companion"] === "1";
+        return json(res, 200, fromCompanion ? { ...status, sshAlias: null } : status);
+      } catch (error) {
+        // SAFETY: vpsComputerAction attaches numeric HTTP `status` to Error instances on 409 conflicts.
+        const maybeStatus = (error as { status?: number } | null)?.status;
+        const statusCode = Number.isInteger(maybeStatus) ? maybeStatus! : 500;
+        const message = error instanceof Error ? error.message : String(error);
+        return json(res, statusCode, { error: message });
+      } finally {
+        vpsModeChangeBusy = false;
+      }
     }
     if (method === "POST" && path === "/api/vps-computer/sync-credentials") {
       if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
