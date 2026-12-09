@@ -24,6 +24,8 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { NATIVE_SKILL_DIRS } from "../shared/skill-usage.ts";
+import { writeFileAtomic } from "./atomic.ts";
 import { workspaceDir } from "./workspace.ts";
 
 /** Spec rule: lowercase alphanumerics with single hyphens, 1-64 chars,
@@ -113,11 +115,28 @@ interface SkillManifestEntry {
   compatibility?: string;
   warnings: string[];
   skippedFiles: string[];
+  /** How many times this bot has actually used the skill.  Absent until the
+   *  first use: the manifest has no runtime schema, so a manifest written
+   *  before this field existed still reads, and a skill that was never used
+   *  needs no row.  See server/skill-usage.ts for what counts as a use. */
+  uses?: number;
+  /** ISO-8601 stamp of the last use. */
+  lastUsedAt?: string;
+  /** The bot that used it last -- this bot, because the manifest is per bot. */
+  lastBotId?: string;
 }
 
-type SkillManifest = Record<string, SkillManifestEntry>;
+export type SkillManifest = Record<string, SkillManifestEntry>;
 
-function skillsDir(botId: string): string {
+/** What happened when the manifest was read. */
+export interface SkillManifestRead {
+  manifest: SkillManifest;
+  status: "ok" | "missing" | "corrupt";
+}
+
+/** Where this bot's imported skills live.  Public because the use counter
+ *  has to name the same folder the engine reads. */
+export function skillsDir(botId: string): string {
   return join(workspaceDir(botId), "skills");
 }
 
@@ -125,26 +144,51 @@ function manifestPath(botId: string): string {
   return join(skillsDir(botId), "skills.json");
 }
 
-function readManifest(botId: string): SkillManifest {
+/** The manifest as it stands, and what happened when it was read: "ok" for a
+ *  readable manifest, "missing" for a bot that has no skills yet, "corrupt"
+ *  for a file that is there but no longer parses.  The distinction matters
+ *  to the use counter, which warns about a corrupt manifest and stays quiet
+ *  about a bot that simply has none. */
+export function readSkillManifest(botId: string): SkillManifestRead {
+  let raw: string;
   try {
-    const parsed = JSON.parse(readFileSync(manifestPath(botId), "utf8")) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as SkillManifest;
-  } catch {
-    // no skills yet, or a hand-edited file that no longer parses
+    raw = readFileSync(manifestPath(botId), "utf8");
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? String(error.code) : "";
+    return { manifest: {}, status: code === "ENOENT" ? "missing" : "corrupt" };
   }
-  return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { manifest: parsed as SkillManifest, status: "ok" };
+    }
+  } catch {
+    // a hand-edited file that no longer parses
+  }
+  return { manifest: {}, status: "corrupt" };
+}
+
+/** Write the manifest atomically: a crash mid-write must not leave half a
+ *  file behind, because the reader treats an unreadable manifest as "this
+ *  bot has no skills" and the next write would then drop what was there. */
+export function writeSkillManifest(botId: string, manifest: SkillManifest): void {
+  mkdirSync(skillsDir(botId), { recursive: true, mode: 0o700 });
+  writeFileAtomic(manifestPath(botId), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+}
+
+function readManifest(botId: string): SkillManifest {
+  return readSkillManifest(botId).manifest;
 }
 
 function writeManifest(botId: string, manifest: SkillManifest): void {
-  mkdirSync(skillsDir(botId), { recursive: true, mode: 0o700 });
-  writeFileSync(manifestPath(botId), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+  writeSkillManifest(botId, manifest);
 }
 
 /** The native discovery dirs of the CLIs bots run. A skill enabled here is
  * linked into each, inside the workspace, so engines with first-class skill
- * support load it themselves with their own progressive disclosure. */
-const NATIVE_SKILL_DIRS = [".claude/skills", ".agents/skills", ".grok/skills"];
-
+ * support load it themselves with their own progressive disclosure.  The
+ * list lives in shared/skill-usage.ts because the use counter has to know
+ * the same names the engine reads under. */
 /** Recreate the native-discovery links from the manifest. Links, not copies,
  * so disable/remove has exactly one source of truth; junctions on Windows
  * because directory symlinks there need privileges junctions do not. */
@@ -182,12 +226,34 @@ export interface SkillListing {
   compatibility?: string;
   warnings: string[];
   skippedFiles: string[];
+  /** How many times this bot used the skill.  Always a number on the wire:
+   *  a count of zero is the honest answer for a skill nobody used yet. */
+  uses: number;
+  /** ISO-8601 stamp of the last use, absent until the skill is used. */
+  lastUsedAt?: string;
+  /** The bot that used it last -- this bot, because the manifest is per bot. */
+  lastBotId?: string;
+}
+
+/** The listing row for one manifest entry.  The count is filled in rather
+ *  than left undefined: a client showing "used N times" needs a number, and
+ *  zero is what a skill nobody used has. */
+function skillListing(name: string, entry: SkillManifestEntry): SkillListing {
+  return { name, ...entry, uses: skillUseCount(entry) };
+}
+
+/** How many times the skill was used.  A count that is not a number (a
+ *  hand-edited manifest) reads as zero rather than as a broken page. */
+function skillUseCount(entry: SkillManifestEntry): number {
+  const uses = entry.uses;
+  if (uses === undefined) return 0;
+  return Number.isFinite(uses) ? uses : 0;
 }
 
 export function listSkills(botId: string): SkillListing[] {
   const manifest = readManifest(botId);
   return Object.entries(manifest)
-    .map(([name, entry]) => ({ name, ...entry }))
+    .map(([name, entry]) => skillListing(name, entry))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -259,7 +325,7 @@ export function installSkill(
   };
   manifest[parsed.name] = entry;
   writeManifest(botId, manifest);
-  return { name: parsed.name, ...entry };
+  return skillListing(parsed.name, entry);
 }
 
 export function setSkillEnabled(botId: string, name: string, enabled: boolean): SkillListing | { error: string } {
@@ -270,7 +336,7 @@ export function setSkillEnabled(botId: string, name: string, enabled: boolean): 
   entry.enabled = enabled;
   writeManifest(botId, manifest);
   syncSkillLinks(botId);
-  return { name, ...entry };
+  return skillListing(name, entry);
 }
 
 export function removeSkill(botId: string, name: string): { removed: true } | { error: string } {

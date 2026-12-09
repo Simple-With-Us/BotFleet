@@ -625,6 +625,12 @@ import {
   setSkillEnabled,
   skillsSystemPrompt,
 } from "./skills.ts";
+import {
+  countSkillUsesForTurn,
+  noteSkillTarget,
+  skillUsageFor,
+  takeSkillTargets,
+} from "./skill-usage.ts";
 import { fetchSkillFromSource } from "./skill-fetch.ts";
 import { readSkillFolder } from "./skill-folder.ts";
 import { readCuaConnection } from "./local-computer.ts";
@@ -5259,6 +5265,26 @@ async function applyTurnWorktreeAdmission(
   return admitted.cwd ?? cwd ?? undefined;
 }
 
+/** The folder a turn ran in, as the engine saw it.  The skill matcher needs
+ *  it because the engine shortens a path against that folder: a target of
+ *  `skills/<name>/SKILL.md` names this bot's skill only when the turn ran in
+ *  this bot's own workspace.  A room's folder is shared, so the room's pin
+ *  wins; otherwise the bot's own workspace is the answer. */
+function turnCwdFor(botId: string, threadId: string): string | undefined {
+  const group = store.groupByThread(threadId);
+  if (group) {
+    const task = store.groupTaskByThread(group.id, threadId);
+    if (task?.pinnedCwd !== undefined) return task.pinnedCwd ?? undefined;
+    if (group.pinnedCwd !== undefined) return group.pinnedCwd ?? undefined;
+    if (group.cwd) return group.cwd;
+    return workspaceDir(botId);
+  }
+  const bot = store.bot(botId);
+  const pinned = store.taskByThread(botId, threadId)?.cwd;
+  if (pinned !== undefined) return pinned ?? undefined;
+  return bot?.cwd ?? undefined;
+}
+
 function releaseRoomComputerLease(threadId: string, botId?: string): void {
   const lease =
     botId === undefined
@@ -5679,6 +5705,10 @@ bus.subscribe((event: RuntimeEvent) => {
         // unclocked it would all be billed to the model.
         if (bot && event.itemId) turnStats.toolStarted(event.threadId, event.itemId);
         const name = event.title ?? "tool";
+        // What the step acted on, kept for the turn: when the turn ends, the
+        // skills it used are counted from these.  Reading only -- nothing
+        // here changes the step, the prompt or the transcript.
+        if (event.target) noteSkillTarget(event.threadId, event.turnId, event.target);
         // Auto-review on an engine that can run steps without asking: the
         // step watch reviews each one as it starts (server/review-watch.ts).
         // That includes a full-auto turn held in its asking mode for review,
@@ -6187,6 +6217,22 @@ bus.subscribe((event: RuntimeEvent) => {
       const completionToken = Symbol(event.turnId);
       const completionFold = (async () => {
       const settledOwner = activeTurnOwners.settle(event.threadId, event.providerInstanceId);
+      // A skill the bot actually used counts once for this bot in this turn.
+      // The targets were collected as the steps arrived; matching them here
+      // keeps the count out of the turn's own path, so nothing about the
+      // turn, its prompt or its transcript changes.
+      const skillOwnerId = settledOwner?.botId ?? bot?.id;
+      if (skillOwnerId) {
+        const targets = takeSkillTargets(event.threadId, event.turnId);
+        if (targets.length) {
+          countSkillUsesForTurn(
+            skillOwnerId,
+            targets,
+            turnCwdFor(skillOwnerId, event.threadId),
+            new Date(),
+          );
+        }
+      }
       const worktreeBotId = bot?.id ?? groupSpeakers.get(event.threadId)?.botId;
       if (worktreeBotId && settledOwner) {
         releaseTurnWorktreeLease(event.threadId, worktreeBotId, settledOwner.dispatchId);
@@ -16983,7 +17029,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // notIndexed: enabled skills the index budget left out (Finding 2) —
       // still enabled, just not named in the prompt line, so the panel can
       // warn instead of the drop staying invisible.
-      return json(res, 200, { skills: listSkills(m[1]), notIndexed: buildSkillsIndex(m[1]).omitted });
+      // usage: how often this bot actually used each skill.  The counts ride
+      // the same route as the skills they belong to, so a client never has
+      // to join two answers together.
+      return json(res, 200, {
+        skills: listSkills(m[1]),
+        notIndexed: buildSkillsIndex(m[1]).omitted,
+        usage: skillUsageFor(m[1]),
+      });
     }
     if (m && method === "POST") {
       if (!store.bot(m[1])) return json(res, 404, { error: "no such bot" });
