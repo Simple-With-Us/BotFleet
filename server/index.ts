@@ -17814,6 +17814,57 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
     if (m && method === "PATCH") {
       const body = await readBody(req);
+      // Put one thread away, or bring it back.  Archiving hides a
+      // conversation from the active list and never stops it: the
+      // transcript, the provider session and the automation keys stay, so a
+      // routine or a webhook that fires into it still appends to it.  It is
+      // reversible, and nothing unarchives a thread on its own — only a
+      // person does.
+      //
+      // This branch is checked BEFORE the route's other fields, because a
+      // body that says `archived` says nothing else:  a snooze or a rename
+      // sent beside it would otherwise win the route's field order and drop
+      // the archive without a word, so the schema refuses the whole body
+      // instead.
+      if (Object.prototype.hasOwnProperty.call(body, "archived")) {
+        // The body is untrusted input, so the schema decides what an archive
+        // request may say:  only the two booleans mean anything here, and a
+        // string, a number or null is a client mistake rather than a way to
+        // put a thread away.  The schema is strict, so a field this route
+        // does not know is refused too rather than quietly ignored -- this
+        // branch is the whole request, and a rename or a snooze sent beside
+        // it would otherwise be dropped without a word.
+        const parsed = z.object({ archived: z.boolean() }).strict().safeParse(body);
+        if (!parsed.success) {
+          return json(res, 400, {
+            error: "archived must be true to put a thread away, or false to bring it back, and nothing else may travel with it",
+          });
+        }
+        const wantArchived = parsed.data.archived;
+        // A thread that is working right now may not be put away:  the live
+        // turn would keep going behind a hidden row.  A routine that is
+        // running OR waiting on a request card holds its thread open too —
+        // the card would be hidden with it — so that check stands on its own
+        // rather than behind the bot-wide busy flag, which a waiting routine
+        // does not raise.
+        // Unarchiving is ALWAYS allowed, busy or not — bringing a
+        // conversation back into sight must never be the thing that needs
+        // permission.
+        if (wantArchived) {
+          const bot = store.bot(m[1]);
+          const liveTurn = bot?.busy === true && bot.threadId === m[2];
+          if (liveTurn || routines!.isActiveThread(m[2]!)) {
+            return json(res, 409, {
+              error: "this task is running or waiting on a request — finish that first",
+            });
+          }
+        }
+        const archived = store.patchTask(m[1], m[2], { archived: wantArchived });
+        if (!archived) return json(res, 404, { error: "no such task" });
+        const fresh = botWithThread(store.bot(m[1])!);
+        broadcast({ kind: "bot", bot: fresh });
+        return json(res, 200, { task: wireTask(archived) });
+      }
       // Reassigning a conversation to another bot, or into a channel. The
       // thread keeps its id, so the transcript moves rather than being copied.
       if (body.mergeInto !== undefined) {

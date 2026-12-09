@@ -21,6 +21,7 @@ import { pickBotName } from "./names.ts";
 import { redactSecretsInText } from "./redact.ts";
 import { botAvatarProfile, type BotAvatarCrop, type BotAvatarRecolorable } from "../shared/bot-avatar.ts";
 import { isSnoozeExpired, SNOOZE_UNTIL_ACTIVITY } from "../shared/thread-snooze.ts";
+import { applyArchive } from "../shared/thread-archive.ts";
 import { withoutNestedFallbacks } from "../shared/model-limits.ts";
 import type { BotVoices } from "../shared/bot-voice.ts";
 import type { SignInRequestCardData } from "../shared/sign-in-request.ts";
@@ -285,6 +286,11 @@ export interface GroupTaskRecord {
   threadId: ThreadId;
   title: string;
   createdAt: number;
+  /** Carried over when an archived conversation moves into a channel, so a
+   * move never puts a thread back in the active list on its own.  A channel
+   * has no way to unarchive yet;  the stamp waits for the thread to come back
+   * to a bot, or for the channel half of this feature. */
+  archivedAt?: number;
   pinnedCwd?: string | null;
   pinnedMessageId?: string;
   /** Explicit App binding preserved when a private task moves into a room. */
@@ -393,6 +399,13 @@ export interface TaskRecord {
    * than the bot-wide snooze in `server/routines.ts` — the bot keeps working
    * its other threads.  See `shared/thread-snooze.ts`. */
   snoozedUntil?: number;
+  /** This thread is archived: a timestamp is when it was put away, and
+   * absent means it is not archived.  Archiving hides ONE conversation from
+   * the active list and never stops it — the transcript, the provider
+   * session and the automation keys all stay, so a routine or a webhook
+   * that fires into it still appends to it.  It is reversible, and nothing
+   * unarchives a thread on its own.  See `shared/thread-archive.ts`. */
+  archivedAt?: number;
 }
 
 export interface TaskUsage {
@@ -1894,6 +1907,8 @@ export class Store {
       title: task.title,
       createdAt: task.createdAt,
     };
+    // A move is not a person unarchiving a thread:  the stamp travels with it.
+    if (task.archivedAt !== undefined) moved.archivedAt = task.archivedAt;
     if (task.cwd !== undefined) moved.pinnedCwd = task.cwd;
     if (task.workspaceContext) moved.workspaceContext = structuredClone(task.workspaceContext);
     group.tasks = [moved, ...(group.tasks ?? [])];
@@ -1929,6 +1944,9 @@ export class Store {
       createdAt: task.createdAt,
       resumeCursors: {},
     };
+    // The same rule on the way back:  a conversation that was put away stays
+    // put away until a person asks for it.
+    if (task.archivedAt !== undefined) moved.archivedAt = task.archivedAt;
     if (task.pinnedCwd !== undefined) moved.cwd = task.pinnedCwd;
     if (task.workspaceContext) moved.workspaceContext = structuredClone(task.workspaceContext);
     bot.tasks = [moved, ...(bot.tasks ?? [])];
@@ -2931,12 +2949,17 @@ export class Store {
     return this.patchTask(botId, threadId, { title });
   }
 
-  /** Rename, set a per-thread model, or put the thread to sleep.
+  /** Rename, set a per-thread model, put the thread to sleep, or put it
+   * away.
    *
    * `modelSelection: null` clears the override so the bot's engine is used
    * again; `snoozedUntil: null` wakes the thread now.  An omitted field
    * always means "leave it alone", which is why waking travels as an
-   * explicit null rather than as an absent key. */
+   * explicit null rather than as an absent key.
+   *
+   * `archived: true` puts the thread away and `archived: false` brings it
+   * back.  An omitted `archived` leaves the thread exactly where it was,
+   * and archiving never stops the thread — it only hides it. */
   patchTask(
     botId: string,
     threadId: string,
@@ -2945,6 +2968,7 @@ export class Store {
       modelSelection?: ModelSelection | null;
       activeModelSelection?: ModelSelection | null;
       snoozedUntil?: number | null;
+      archived?: boolean;
     },
   ): TaskRecord | null {
     const task = this.bot(botId)?.tasks?.find((t) => t.threadId === threadId);
@@ -2965,6 +2989,14 @@ export class Store {
       else task.snoozedUntil = patch.snoozedUntil;
       if (task.snoozedUntil === SNOOZE_UNTIL_ACTIVITY) this.threadsAwaitingActivity.add(threadId);
       else this.threadsAwaitingActivity.delete(threadId);
+    }
+    if (patch.archived !== undefined) {
+      // Archiving is a decision, not a runtime flag: the stamp is what the
+      // thread carries until a person takes it back.  Nothing here stops the
+      // thread — it only hides it from the active list.
+      const archivedAt = applyArchive(task, patch.archived);
+      if (archivedAt === undefined) delete task.archivedAt;
+      else task.archivedAt = archivedAt;
     }
     this.saveBots();
     this.emit({ type: "bot", botId });
