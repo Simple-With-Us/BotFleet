@@ -144,6 +144,12 @@ export function countSkillUsesForTurn(
 // drivers, not of this counter, and changing them is out of scope here.
 const turnTargets = new Map<string, Set<string>>();
 
+/** How many turns are tracked at once.  A turn that never reports completion
+ *  (a crash, a kill) would otherwise leave its targets behind for the life
+ *  of the process, so the oldest entry is dropped when the map grows past
+ *  this.  The bound is generous: a turn in flight is a handful of entries. */
+const MAX_TRACKED_TURNS = 512;
+
 function turnKey(threadId: string, turnId: string | undefined): string {
   return `${threadId} ${turnId ?? ""}`;
 }
@@ -155,6 +161,11 @@ export function noteSkillTarget(threadId: string, turnId: string | undefined, ta
   if (!targets) {
     targets = new Set<string>();
     turnTargets.set(key, targets);
+    while (turnTargets.size > MAX_TRACKED_TURNS) {
+      const oldest = turnTargets.keys().next();
+      if (oldest.done) break;
+      turnTargets.delete(oldest.value);
+    }
   }
   targets.add(target);
 }
