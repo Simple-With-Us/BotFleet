@@ -108,10 +108,15 @@ import {
   isImageMime,
   readAttachment,
   saveAttachment,
+  saveCodeFile,
   saveImage,
+  servedContentType,
   sweepExpiredAudioAttachments,
   type SavedAttachment,
 } from "./attachments.ts";
+import { isCodeFile } from "../shared/code-file.ts";
+import { fileCommentBlock, referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
+import { prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
 import { openBotFleetDesktop } from "./desktop-open.ts";
 import { IdempotencyCache } from "./idempotency.ts";
@@ -7368,6 +7373,10 @@ async function startTurn(
      *  turn's prompt message, so every re-dispatch of that message (a model
      *  fail-over, a credential card, a boot resume) keeps it. */
     toolPolicy?: ToolPolicy;
+    /** Comments the person left on a file this message referenced.  Stored
+     *  on the message and folded into the prompt: the quotes as data, the
+     *  notes as the person's own words. */
+    fileComments?: FileComment[];
     /** Run one of the engine's own slash commands as this turn (`/compact`).
      * The turn is the bare command: no persona, memory note, replayed
      * conversation or quoted reply.  It runs on the task's configured engine
@@ -7651,6 +7660,7 @@ async function startTurn(
       toolPolicy: turnToolPolicy,
     };
     if (message.role === "user" && opts?.clientNonce) message.clientNonce = opts.clientNonce;
+    if (opts?.fileComments?.length) message.fileComments = opts.fileComments;
     userMessage = store.appendMessage(threadId, message);
   }
   if (capabilityWarn) {
@@ -7709,10 +7719,16 @@ async function startTurn(
       engineIsFresh({ instanceId, lastInstanceId: task.lastInstanceId, resumeCursors: task.resumeCursors, transcript }));
   // the message with a reply's framing and quoted excerpt, as the model gets it
   const replyBase = promptWithReply(text, opts?.replyTo, cfg.profile?.name?.trim() || "User");
+  // The comments ride with the message: the quotes as data inside a records
+  // block, the notes as the person's own words outside it.  A turn without
+  // comments reads exactly as it always did.
+  const turnBase = opts?.fileComments?.length
+    ? `${replyBase}\n\n${fileCommentBlock(opts.fileComments)}`
+    : replyBase;
   // A command is written bare, so the conversation is never replayed in front
   // of it.  Whether the native session continues is decided the same way.
   const { turnText, resume } = opts?.command ? { turnText: text, resume: !rewound && !fresh } : buildTurnContext({
-    text: replyBase,
+    text: turnBase,
     transcript,
     rewound,
     fresh,
@@ -7734,7 +7750,7 @@ async function startTurn(
   // classifyResumeFailure / mayReplay before using it — never error-text regexes.
   const recoveryText = resume && !opts?.command
     ? buildTurnContext({
-        text: replyBase,
+        text: turnBase,
         transcript,
         rewound: false,
         fresh: true,
@@ -8462,7 +8478,7 @@ async function startTurn(
         // of the turn: the replay it adds in front of the message is a handoff
         // the person never typed, and only the driver knows it happened.
         onReplayRecovered: () => {
-          const replay = recoveryText === undefined ? null : draftFromReplay(recoveryText, replyBase, "handoff");
+          const replay = recoveryText === undefined ? null : draftFromReplay(recoveryText, turnBase, "handoff");
           if (replay) recordInjections([replay]);
         },
         // A driver that cut older context to fit the prompt budget has already
@@ -8617,8 +8633,13 @@ async function startTurn(
         const drafts: InjectionDraft[] = draftsFromPromptSections(prompt.sections).filter(
           (draft) => draft.source !== "memory" || memoryChangeGate.changed(threadId, draft.text),
         );
-        const replay = draftFromReplay(turnText, replyBase, rewound ? "rewind" : "handoff");
+        const replay = draftFromReplay(turnText, turnBase, rewound ? "rewind" : "handoff");
         if (replay) drafts.push(replay);
+        // The reply draft is what promptWithReply added in front of the text
+        // the person typed.  It is read from replyBase, not from the text the
+        // turn was built from: the comments block is appended after the typed
+        // text, so a draft read from turnBase would never end with `text` and
+        // the quoted message would silently stop being recorded.
         const quoted = draftFromReply(replyBase, text);
         if (quoted) drafts.push(quoted);
         // the card continuation's whole prompt is the harness's own note
@@ -11035,7 +11056,19 @@ async function runGroupMemberTurn(
 
 function startGroupTurn(
   groupId: string, text: string,
-  { replyTo, recording, clientNonce }: { replyTo?: Message; recording?: Message["recording"]; clientNonce?: string },
+  {
+    replyTo,
+    recording,
+    clientNonce,
+    fileComments,
+  }: {
+    replyTo?: Message;
+    recording?: Message["recording"];
+    clientNonce?: string;
+    /** Comments the person left on a file this message referenced.  They
+     *  ride on the room message, so every member that answers sees them. */
+    fileComments?: FileComment[];
+  },
 ) {
   const group = store.group(groupId);
   if (!group) throw Object.assign(new Error("no such group"), { status: 404 });
@@ -11049,6 +11082,7 @@ function startGroupTurn(
     role: "user", kind: "text", text, replyToId: replyTo?.id, recording,
   };
   if (clientNonce) message.clientNonce = clientNonce;
+  if (fileComments?.length) message.fileComments = fileComments;
   store.appendMessage(threadId, message);
   if (!group.dm) store.titleGroupTaskFromFirstMessage(group.id, text, threadId);
 
@@ -13894,6 +13928,26 @@ const messageAudio = new MessageAudio({
   isNoVoiceConfigured: (error) => error instanceof tts.NoVoiceConfigured,
 });
 
+/**
+ * The name a client offered for the file it is uploading, when it offered
+ * one.
+ *
+ * The header carries a percent-encoded name, so a name with a non-ASCII
+ * character survives the trip, and a name that is not percent-encoded at all
+ * is read as it stands.  A header that is absent or empty means the upload
+ * brought no name.  Only a name in the source set changes what the upload
+ * becomes; any other name leaves the mime rules exactly as they were.
+ */
+function requestedFileName(req: IncomingMessage): string | undefined {
+  const raw = Array.isArray(req.headers["x-file-name"]) ? req.headers["x-file-name"][0] : req.headers["x-file-name"];
+  if (!raw) return undefined;
+  try {
+    return decodeURIComponent(raw).trim();
+  } catch {
+    return raw.trim();
+  }
+}
+
 handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
   let url: URL;
   try {
@@ -14872,11 +14926,19 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // payload), so it needs its own reader rather than readBody.
     if (method === "POST" && path === "/api/attachments") {
       const rawType = Array.isArray(req.headers["content-type"]) ? req.headers["content-type"][0] : req.headers["content-type"];
-      const mime = rawType?.split(";")[0]?.trim().toLowerCase();
-      if (!mime || !extensionForMime(mime)) {
+      const mime = rawType?.split(";")[0]?.trim().toLowerCase() ?? "";
+      // A source file is NAMED: the client sends the name the file had, and a
+      // name in the source set makes the upload plain text whatever the
+      // browser called it.  Every other upload keeps exactly the rules it
+      // always had, named or not — so a client may send the header for all of
+      // its attachments without an image or a PDF becoming something else,
+      // and a type the harness does not hold is refused as it always was.
+      const fileName = requestedFileName(req);
+      const codeFile = fileName !== undefined && isCodeFile(fileName);
+      if (!codeFile && !extensionForMime(mime)) {
         return json(res, 400, { error: "content-type must be a supported file type" });
       }
-      const ceiling = isImageMime(mime) ? IMAGE_MAX_BYTES : FILE_MAX_BYTES;
+      const ceiling = codeFile || !isImageMime(mime) ? FILE_MAX_BYTES : IMAGE_MAX_BYTES;
       const saved = await new Promise<SavedAttachment>((resolve, reject) => {
         const chunks: Buffer[] = [];
         let received = 0;
@@ -14896,7 +14958,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           if (settled) return;
           settled = true;
           try {
-            resolve(saveAttachment(Buffer.concat(chunks), mime));
+            const bytes = Buffer.concat(chunks);
+            resolve(codeFile ? saveCodeFile(bytes) : saveAttachment(bytes, mime));
           } catch (e) {
             reject(Object.assign(e instanceof Error ? e : new Error(String(e)), { status: 400 }));
           }
@@ -14913,7 +14976,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const attachment = readAttachment(m[1]!);
       if (!attachment) return json(res, 404, { error: "no such attachment" });
       res.writeHead(200, {
-        "content-type": attachment.mime,
+        "content-type": servedContentType(attachment.mime),
         "content-length": String(attachment.bytes.byteLength),
         "cache-control": "private, max-age=31536000, immutable",
         "x-content-type-options": "nosniff",
@@ -15859,6 +15922,21 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const origin = req.headers.origin ?? "direct";
       console.log(`[inbound-message] channel=${group.name} (${group.id}) thread=${group.threadId} origin=${origin} ua=${userAgent} len=${text.length}`);
 
+      // File comments: the person may point at a file this conversation
+      // already referenced and say what they want said about it.  They are
+      // checked here, before anything is stored, so a refused comment never
+      // reaches the transcript — and a comment may only name a file the
+      // conversation itself referenced.
+      const comments = prepareFileComments(
+        {
+          referencedPaths: (id) =>
+            referencedFilePaths([...store.messagesFor(id).map((message) => message.text ?? ""), text]),
+        },
+        group.threadId,
+        body.fileComments,
+      );
+      if (!comments.ok) return json(res, comments.status, { error: comments.error });
+
       // Server-side loop breaker for channels
       const recentGroupMessages = store.messagesFor(group.threadId).slice(-5).filter((msg) => msg.role === "bot" && msg.text);
       const isSelfEcho = recentGroupMessages.some(
@@ -15873,7 +15951,12 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
 
       const replyTo = resolveReplyTarget(group.threadId, body.replyToId);
       const reply = await replyOnce(scopedIdempotencyKey, async () => {
-        startGroupTurn(group.id, text, { replyTo, recording, clientNonce: nonce.data });
+        startGroupTurn(group.id, text, {
+          replyTo,
+          recording,
+          clientNonce: nonce.data,
+          fileComments: comments.comments.length ? comments.comments : undefined,
+        });
         return { status: 202, body: { ok: true } };
       });
       return json(res, reply.status, reply.body);
@@ -17178,6 +17261,21 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const text = fromImessage ? wrapImessageInbound(rawText) : rawText;
       console.log(`[inbound-message] bot=${bot.name} (${bot.id}) thread=${bot.threadId} origin=${origin} ua=${userAgent} imessage=${fromImessage} len=${text.length}`);
 
+      // File comments: the person may point at a file this conversation
+      // already referenced and say what they want said about it.  They are
+      // checked here, before anything is stored, so a refused comment never
+      // reaches the transcript — and a comment may only name a file the
+      // conversation itself referenced.
+      const comments = prepareFileComments(
+        {
+          referencedPaths: (id) =>
+            referencedFilePaths([...store.messagesFor(id).map((message) => message.text ?? ""), text]),
+        },
+        expectedThreadId,
+        body.fileComments,
+      );
+      if (!comments.ok) return json(res, comments.status, { error: comments.error });
+
       // Server-side loop breaker: drop duplicate echoes of the bot's own recent output
       const recentBotMessages = store.messagesFor(bot.threadId).slice(-5).filter((msg) => msg.role === "bot" && msg.text && !msg.command);
       const isSelfEcho = recentBotMessages.some((msg) => {
@@ -17192,6 +17290,11 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
 
       const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
+      // The comments ride with the message: the quotes as data, the notes as
+      // the person's own words.  A message with none reads exactly as it
+      // always did.
+      const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
+      const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
       // Text that arrived over iMessage or Linq came from somewhere the
       // harness did not choose: a stranger's phone, not the owner's
       // keyboard.  Running it as an ATTENDED turn let Auto mode and
@@ -17229,7 +17332,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             instance.adapter.steer
           ) {
             const steered = await instance.adapter
-              .steer(expectedThreadId, promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User"))
+              .steer(expectedThreadId, turnPrompt)
               .catch(() => false);
             const ownsThread = queuedThreadStillOwned({ botId: bot.id, threadId: expectedThreadId });
             if (steered) {
@@ -17247,6 +17350,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
                   ...(fromImessage ? { automationSource: "imessage" as const } : {}),
                 };
                 if (clientNonce) message.clientNonce = clientNonce;
+                if (comments.comments.length) message.fileComments = comments.comments;
                 store.appendMessage(expectedThreadId, message);
               }
               return { status: 202, body: { ok: true, steered: true } };
@@ -17259,7 +17363,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             threadId: expectedThreadId,
             clientNonce,
             replyToId: replyTo?.id,
-            prompt: promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User"),
+            prompt: turnPrompt,
+            fileComments: comments.comments.length ? comments.comments : undefined,
             linqChatId,
             ...(fromImessage ? { automationSource: "imessage" as const } : {}),
             relayed: relaySourced,
@@ -17288,6 +17393,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           replyTo,
           linqChatId,
           recording,
+          fileComments: comments.comments.length ? comments.comments : undefined,
           ...(fromImessage ? { automationSource: "imessage" as const } : {}),
           unattended: relaySourced || undefined,
         });
