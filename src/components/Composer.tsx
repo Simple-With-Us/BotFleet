@@ -1228,6 +1228,18 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
             <span>Steer Now</span>
           </button>
         )}
+        {hasContent && !locked && busy && !group && busySendDefault === "steer" && (
+          <button
+            type="button"
+            onClick={() => send({ queueOnly: true })}
+            aria-label="Queue Message (wait until current turn finishes)"
+            title="Queue — wait until the current turn finishes before sending (Alt+Enter)"
+            className="flex h-8 items-center gap-1 rounded-full bg-raised px-2.5 text-[12px] font-medium text-ink-secondary hover:bg-raised-hover hover:text-ink"
+          >
+            <Clock size={13} aria-hidden="true" />
+            <span>Queue</span>
+          </button>
+        )}
         {hasContent && !locked && (
           <button
             type="button"
