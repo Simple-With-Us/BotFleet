@@ -62,6 +62,7 @@ import {
   describeAcpPromptTrim,
   resolveAcpPromptBudget,
 } from "./prompt-budget.ts";
+import { planSessionPrompt, recordSessionPromptDelivered, type SessionPromptPlan } from "../prompt-split.ts";
 
 /**
  * A `host::model` pick talks to a loopback server with its own key.
@@ -2593,11 +2594,26 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             // A poisoned-session rebuild replaces the turn's own text with
             // the harness replay, which already carries this message once.
             const promptTurn = poisonedRebuild?.replayed ? { ...turn, text: poisonedRebuild.text } : turn;
-            const composed = support.buildPromptText
-              ? support.buildPromptText(promptTurn)
-              : promptTurn.system
-                ? `${promptTurn.system}\n\n${promptTurn.text}`
-                : promptTurn.text;
+            // BF-1411: a loaded session already carries the system prompt
+            // from its first turn, so composing it again re-inlines the
+            // whole prompt on every resumed turn.  When the turn carries
+            // the prompt split, plan the composition against the receipt
+            // this session last carried instead: the full prompt rides
+            // only until a receipt exists, and after that only a changed
+            // volatile half rides, as a labelled note.  The plan commits
+            // once session/prompt answers (below).  A command turn never
+            // plans — it sends the bare command, not the composed prompt.
+            const promptPlan: SessionPromptPlan | null =
+              !openedNewSession && sessionId && !turn.command
+                ? planSessionPrompt(`acp:${DRIVER_KIND}`, sessionId, promptTurn)
+                : null;
+            const composed = promptPlan
+              ? promptPlan.text
+              : support.buildPromptText
+                ? support.buildPromptText(promptTurn)
+                : promptTurn.system
+                  ? `${promptTurn.system}\n\n${promptTurn.text}`
+                  : promptTurn.text;
             let text: string;
             if (turn.command) {
               // A command turn is the bare "/name args" the agent parses.  It
@@ -2794,6 +2810,10 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             );
             // The agent answered, so this session has had its first prompt.
             if (markerRecordedFor) firstReplyLedger.answered(markerRecordedFor);
+            if (promptPlan) promptPlan.commit();
+            else if (openedNewSession && sessionId && !turn.command) {
+              recordSessionPromptDelivered(`acp:${DRIVER_KIND}`, sessionId, promptTurn);
+            }
             // opencode 1.18.18 reports usage at the result root; grok and
             // gemini put it under _meta. Read both rather than lose the count.
             const usage = result?.usage ?? result?._meta ?? {};
