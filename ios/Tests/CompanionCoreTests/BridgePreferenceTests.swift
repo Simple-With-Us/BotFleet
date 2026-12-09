@@ -115,6 +115,28 @@ struct BridgePreferenceTests {
         #expect(first.syncEndpoints.map(\.url) == [Routes.server.url] + Routes.mac)
     }
 
+    @Test("Explicit preferDirectServer puts the server bridge first regardless of Mac placement")
+    func preferDirectServerOverridesMacPlacement() throws {
+        for mode in [NativePlacementMode.localOnly, .macFirst, nil] {
+            var mac = pairedMac(placement: mode)
+            mac.bridgeConnection = pairedBridge()
+            mac.preferDirectServer = true
+            #expect(mac.prefersBridge)
+            #expect(mac.syncEndpoints.map(\.url) == [Routes.server.url] + Routes.mac)
+
+            let encoded = try JSONEncoder().encode(mac)
+            let decoded = try JSONDecoder().decode(Connection.self, from: encoded)
+            #expect(decoded.preferDirectServer == true)
+            #expect(decoded.prefersBridge)
+        }
+
+        // Without a paired bridge, preferDirectServer stays inert.
+        var noBridge = pairedMac(placement: .macFirst)
+        noBridge.preferDirectServer = true
+        #expect(!noBridge.prefersBridge)
+        #expect(noBridge.syncEndpoints.map(\.url) == Routes.mac)
+    }
+
     @Test("With no bridge pairing the walk is the Mac's, whatever the mode")
     func noBridgePairingMeansTheMacsRoutes() {
         let mac = pairedMac(placement: .serverFirst)
