@@ -9,6 +9,10 @@ final class ComposerSendRecoveryTests: XCTestCase {
         return message
     }
 
+    private func attachment(_ name: String) -> PendingChatAttachment {
+        PendingChatAttachment(name: name, mime: "text/plain", data: Data(name.utf8))
+    }
+
     func testRestoredQueuedDraftReplacesAnEmptyDraft() {
         XCTAssertEqual(
             ComposerSendRecovery.restoredQueuedDraft(current: "", restored: "ship it"),
@@ -27,6 +31,32 @@ final class ComposerSendRecoveryTests: XCTestCase {
         XCTAssertEqual(
             ComposerSendRecovery.restoredQueuedDraft(current: "and this", restored: "   "),
             "and this"
+        )
+    }
+
+    func testRestoredQueuedAttachmentsReturnEveryFileTheMessageCarried() {
+        let first = attachment("first")
+        let second = attachment("second")
+        XCTAssertEqual(
+            ComposerSendRecovery.restoredQueuedAttachments(current: [], restored: [first, second]),
+            [first, second]
+        )
+    }
+
+    func testRestoredQueuedAttachmentsPutTheMessageFilesFirstWithoutDuplicates() {
+        let sent = attachment("sent")
+        let picked = attachment("picked")
+        XCTAssertEqual(
+            ComposerSendRecovery.restoredQueuedAttachments(current: [picked, sent], restored: [sent]),
+            [sent, picked]
+        )
+    }
+
+    func testRestoredQueuedAttachmentsKeepTheShelfWhenTheMessageHadNoFiles() {
+        let picked = attachment("picked")
+        XCTAssertEqual(
+            ComposerSendRecovery.restoredQueuedAttachments(current: [picked], restored: []),
+            [picked]
         )
     }
 
