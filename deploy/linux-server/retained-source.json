@@ -1721,6 +1721,7 @@
     {"path":"shared/task-workspace-context.ts","category":"runtime","reason":"Import from server/store.ts"},
     {"path":"shared/terminology.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"shared/text-format.ts","category":"runtime","reason":"Import from shared/context-injection.ts"},
+    {"path":"shared/thread-archive.ts","category":"runtime","reason":"Import from server/store.ts"},
     {"path":"shared/thread-snooze.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"shared/time-zone.ts","category":"runtime","reason":"Import from server/bot-package.ts"},
     {"path":"shared/tool-activity.ts","category":"runtime","reason":"Import from server/context-injection.ts"},
