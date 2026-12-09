@@ -232,6 +232,24 @@ export function filesFromClipboard(data: ClipboardFileSource | null | undefined)
   return out;
 }
 
+/** The Electron main process reads a native-clipboard image the DOM paste
+ * event never exposed (a macOS screenshot copy) and hands over its PNG
+ * bytes as base64.  Turn that payload into the same File a DOM paste would
+ * have produced, so it runs through the one intake path.  Null when the
+ * payload is empty or undecodable. */
+export function fileFromNativeClipboardImage(payload: { pngBase64?: unknown } | null | undefined): File | null {
+  if (!payload || typeof payload.pngBase64 !== "string" || payload.pngBase64.length === 0) return null;
+  try {
+    const binary = atob(payload.pngBase64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    if (bytes.length === 0) return null;
+    return new File([bytes], "image.png", { type: "image/png" });
+  } catch {
+    return null;
+  }
+}
+
 /** Decode HEIC/TIFF/AVIF via the OS image stack and re-encode JPEG so the
  * transcript preview (png|jpg|gif|webp only) and most engines can open it. */
 export async function previewableImageFile(file: {
