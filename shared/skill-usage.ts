@@ -115,9 +115,11 @@ export function matchSkillRead(
 function resolveTarget(target: string, context: SkillUsageContext): string | null {
   const raw = target.trim();
   if (!raw) return null;
-  // A clipped target is a headline, not a path: the tail is gone, so what it
-  // named cannot be recovered.  Refuse it rather than count a guess.
-  if (raw.endsWith("…")) return null;
+  // A clipped target is a headline, not a path: `clip` in
+  // shared/tool-activity.ts cuts the tail and marks the cut with a trailing
+  // ellipsis, so the string can never equal a whole skill path and the
+  // comparison below refuses it without a rule of its own.  If matching ever
+  // stops being exact equality, this needs an explicit refusal again.
   const normalized = normalizePath(raw);
   if (!normalized) return null;
   if (normalized.startsWith("~")) {

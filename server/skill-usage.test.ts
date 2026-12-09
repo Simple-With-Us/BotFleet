@@ -147,6 +147,8 @@ describe("matchSkillRead", () => {
     expect(matchSkillRead(join(skillsDir(bot), "skills.json"), context, listSkills(bot))).toBeNull();
   });
 
+  // The outcome, not a rule: a headline whose tail was clipped can never
+  // equal a whole skill path, so it must never count.
   it("refuses a clipped target rather than guessing what it named", () => {
     withSkill(bot, "code-review");
     const context = contextFor(bot);
