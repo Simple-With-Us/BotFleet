@@ -197,7 +197,49 @@ public enum GrokAcpAuthMethod {
     }
 }
 
-/// Pure-Swift JSON-RPC 2.0 ACP runner for Grok, MiniMax Code, Muse, Cursor, Gemini CLI, DSH, and Opencode; it enforces session replay gates, config-option round trips, and fail-closed permission handling.
+/// Bounded RPC and turn deadlines for `AcpProcessRunner` (`BF-2771`).
+///
+/// Without explicit deadlines, an ACP subprocess that never answers `initialize`,
+/// `session/new`, `session/load`, `session/set_config_option`, or `session/prompt`
+/// suspends the Swift task forever and stalls live turns or replay suites.
+public struct AcpRpcDeadlines: Equatable, Sendable {
+    /// Maximum wait for the initial `initialize` JSON-RPC handshake (matches `INIT_TIMEOUT` = 60 s).
+    public let initializeSeconds: TimeInterval
+    /// Maximum wait for each post-init handshake RPC (`authenticate`, `session/new`,
+    /// `session/load`, `session/set_model`, `session/set_config_option`).
+    public let sessionHandshakeSeconds: TimeInterval
+    /// Renewable idle silence bound during `session/prompt`.  Any inbound JSON-RPC frame
+    /// refreshes this timer, and waiting on a user permission callback pauses it.
+    public let promptIdleSeconds: TimeInterval
+    /// Hard wall-clock ceiling for `session/prompt` (matches `MAX_PROMPT_TIMEOUT_MS` = 20 min).
+    public let promptWallSeconds: TimeInterval
+
+    public init(
+        initializeSeconds: TimeInterval = 60,
+        sessionHandshakeSeconds: TimeInterval = 60,
+        promptIdleSeconds: TimeInterval = 300,
+        promptWallSeconds: TimeInterval = 1200
+    ) {
+        self.initializeSeconds = max(0.01, initializeSeconds)
+        self.sessionHandshakeSeconds = max(0.01, sessionHandshakeSeconds)
+        self.promptIdleSeconds = max(0.01, promptIdleSeconds)
+        self.promptWallSeconds = max(0.01, promptWallSeconds)
+    }
+
+    /// Production defaults aligned with `server/drivers/acp/core.ts`.
+    public static let `default` = AcpRpcDeadlines()
+
+    /// Tighter defaults for deterministic in-memory replay fixtures (`EngineReplayHarness`),
+    /// so a silent or broken fixture fails in seconds instead of hanging a test suite.
+    public static let replay = AcpRpcDeadlines(
+        initializeSeconds: 15,
+        sessionHandshakeSeconds: 15,
+        promptIdleSeconds: 15,
+        promptWallSeconds: 30
+    )
+}
+
+/// Pure-Swift JSON-RPC 2.0 ACP runner for Grok, MiniMax Code, Muse, Cursor, Gemini CLI, DSH, and Opencode; it enforces session replay gates, config-option round trips, bounded RPC deadlines, and fail-closed permission handling.
 public actor AcpProcessRunner: EngineQuietActivityReporting {
     public typealias PermissionHandler = @Sendable (
         _ requestId: String,
@@ -214,6 +256,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     private let activitySampler: any NativeEngineActivitySampling
     private let quietClock: any NativeEngineQuietClock
     private let launchPlanResolver: (any EngineLaunchPlanResolving)?
+    private let deadlines: AcpRpcDeadlines
     /// The plan this runner resolved once, kept for the turns that follow.
     private var resolvedLaunchPlan: EngineLaunchPlan?
     private var quietEvidenceByThread: [String: NativeEngineQuietEvidence] = [:]
@@ -236,7 +279,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         ownFileReadPolicy: NativeOwnFileReadPolicy? = nil,
         activitySampler: any NativeEngineActivitySampling = NativeMacEngineActivitySampler(),
         quietClock: any NativeEngineQuietClock = NativeMonotonicQuietClock(),
-        launchPlanResolver: (any EngineLaunchPlanResolving)? = nil
+        launchPlanResolver: (any EngineLaunchPlanResolving)? = nil,
+        deadlines: AcpRpcDeadlines = .default
     ) {
         self.harnessKind = harnessKind
         self.engineId = engineId ?? harnessKind.rawValue
@@ -247,6 +291,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         self.activitySampler = activitySampler
         self.quietClock = quietClock
         self.launchPlanResolver = launchPlanResolver
+        self.deadlines = deadlines
     }
 
     public static func buildSpawnSpec(
@@ -332,6 +377,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         let (stream, continuation) = AsyncStream<TurnEvent>.makeStream()
         let threadId = input.threadId
         let kind = harnessKind
+        let turnEngineId = engineId
+        let turnDeadlines = deadlines
         let permHandler = permissionHandler
         let ownFilePolicy = ownFileReadPolicy
         let turnBotId = input.botId
@@ -346,6 +393,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
             let coordinator = AcpRpcSessionCoordinator(
                 session: session,
                 harnessKind: kind,
+                engineId: turnEngineId,
+                deadlines: turnDeadlines,
                 continuation: continuation,
                 permissionHandler: permHandler,
                 ownFileReadPolicy: ownFilePolicy,
@@ -360,6 +409,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                 await coordinator.handleStdoutEOF()
             }
 
+            var turnFailed = false
             do {
                 // 1. Handshake: initialize
                 let initializeReply = try await coordinator.sendRequest(
@@ -372,7 +422,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                                 "writeTextFile": false
                             ]
                         ]
-                    ]
+                    ],
+                    timeoutSeconds: turnDeadlines.initializeSeconds
                 )
 
                 if kind == .grok, let advertisedAuthMethods = initializeReply["authMethods"] {
@@ -392,7 +443,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                         // Auth is CLI-managed; select an advertised id without synthesizing credentials or starting login flows.
                         _ = try await coordinator.sendRequest(
                             method: "authenticate",
-                            params: ["methodId": methodId]
+                            params: ["methodId": methodId],
+                            timeoutSeconds: turnDeadlines.sessionHandshakeSeconds
                         )
                     }
                 }
@@ -411,7 +463,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                             "sessionId": resumeId,
                             "cwd": cwd,
                             "mcpServers": acpServers
-                        ]
+                        ],
+                        timeoutSeconds: turnDeadlines.sessionHandshakeSeconds
                     )
                     sessionId = (sessionReply["sessionId"] as? String) ?? resumeId
                 } else {
@@ -420,7 +473,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                         params: [
                             "cwd": cwd,
                             "mcpServers": acpServers
-                        ]
+                        ],
+                        timeoutSeconds: turnDeadlines.sessionHandshakeSeconds
                     )
                     guard let createdId = sessionReply["sessionId"] as? String, !createdId.isEmpty else {
                         throw EngineDriverError.protocolError(code: "missing_session_id", message: "session/new returned no sessionId")
@@ -502,7 +556,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                         }
                         _ = try await coordinator.sendRequest(
                             method: "session/set_model",
-                            params: ["sessionId": sessionId, "modelId": modelId]
+                            params: ["sessionId": sessionId, "modelId": modelId],
+                            timeoutSeconds: turnDeadlines.sessionHandshakeSeconds
                         )
                     }
                 }
@@ -558,11 +613,14 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                                 "text": input.prompt
                             ]
                         ]
-                    ]
+                    ],
+                    timeoutSeconds: turnDeadlines.promptWallSeconds,
+                    idleTimeoutSeconds: turnDeadlines.promptIdleSeconds
                 )
 
                 await coordinator.completeWithPromptResult(promptResult)
             } catch let error as EngineDriverError {
+                turnFailed = true
                 // The turn is over: release the thread before the terminal event, so a consumer that
                 // retries the moment it sees the failure is not told a turn is still active.
                 await self?.clearSession(threadId: threadId, token: sessionToken)
@@ -571,15 +629,27 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                     await coordinator.emitTerminalError(code: code, message: message)
                 case .cancelled:
                     await coordinator.emitTerminalError(code: "cancelled", message: "ACP turn was cancelled")
+                case .stallTimedOut(_, let seconds):
+                    await coordinator.emitTerminalError(
+                        code: "stall_timeout",
+                        message: "ACP engine '\(turnEngineId)' stalled for more than \(seconds)s"
+                    )
                 default:
                     await coordinator.emitTerminalError(code: "acp_error", message: error.localizedDescription)
                 }
             } catch {
+                turnFailed = true
                 await self?.clearSession(threadId: threadId, token: sessionToken)
                 await coordinator.emitTerminalError(code: "acp_error", message: error.localizedDescription)
             }
 
+            await coordinator.cancelAllTimers()
             await session.closeStdin()
+            if turnFailed {
+                // Actively cancel a failed/timed-out subprocess before waiting for exit so a hung
+                // CLI that ignores stdin EOF cannot block stream teardown forever.
+                await session.cancel()
+            }
             readerTask.cancel()
             stderrTask.cancel()
             _ = await session.waitForExit()
@@ -882,6 +952,8 @@ public struct MuseModelWireValue: Equatable, Sendable {
 private actor AcpRpcSessionCoordinator {
     private let session: EngineProcessSession
     private let harnessKind: AcpHarnessKind
+    private let engineId: String
+    private let deadlines: AcpRpcDeadlines
     private let continuation: AsyncStream<TurnEvent>.Continuation
     private let permissionHandler: AcpProcessRunner.PermissionHandler?
     private let ownFileReadPolicy: NativeOwnFileReadPolicy?
@@ -890,6 +962,11 @@ private actor AcpRpcSessionCoordinator {
 
     private var nextId: Int = 1
     private var pendingRequests: [Int: CheckedContinuation<[String: Any], Error>] = [:]
+    private var pendingTimeoutTasks: [Int: Task<Void, Never>] = [:]
+    private var activePromptRequestId: Int?
+    private var activePromptIdleSeconds: TimeInterval?
+    private var activePromptIdleTask: Task<Void, Never>?
+    private var permissionWaitDepth: Int = 0
     private var promptSent: Bool = false
     private var settled: Bool = false
     private var lastUsageUpdateInputTokens: Int?
@@ -898,6 +975,8 @@ private actor AcpRpcSessionCoordinator {
     init(
         session: EngineProcessSession,
         harnessKind: AcpHarnessKind,
+        engineId: String,
+        deadlines: AcpRpcDeadlines,
         continuation: AsyncStream<TurnEvent>.Continuation,
         permissionHandler: AcpProcessRunner.PermissionHandler?,
         ownFileReadPolicy: NativeOwnFileReadPolicy? = nil,
@@ -906,6 +985,8 @@ private actor AcpRpcSessionCoordinator {
     ) {
         self.session = session
         self.harnessKind = harnessKind
+        self.engineId = engineId
+        self.deadlines = deadlines
         self.continuation = continuation
         self.permissionHandler = permissionHandler
         self.ownFileReadPolicy = ownFileReadPolicy
@@ -917,7 +998,96 @@ private actor AcpRpcSessionCoordinator {
         promptSent = true
     }
 
-    func sendRequest(method: String, params: [String: Any]) async throws -> [String: Any] {
+    func cancelAllTimers() {
+        for (_, task) in pendingTimeoutTasks {
+            task.cancel()
+        }
+        pendingTimeoutTasks.removeAll()
+        activePromptIdleTask?.cancel()
+        activePromptIdleTask = nil
+        activePromptRequestId = nil
+        activePromptIdleSeconds = nil
+    }
+
+    private func clearTimers(for id: Int) {
+        pendingTimeoutTasks.removeValue(forKey: id)?.cancel()
+        if activePromptRequestId == id {
+            activePromptIdleTask?.cancel()
+            activePromptIdleTask = nil
+            activePromptRequestId = nil
+            activePromptIdleSeconds = nil
+        }
+    }
+
+    private func armPromptIdleTimer() {
+        activePromptIdleTask?.cancel()
+        activePromptIdleTask = nil
+        guard permissionWaitDepth == 0,
+              let requestId = activePromptRequestId,
+              let idleSeconds = activePromptIdleSeconds,
+              pendingRequests[requestId] != nil else {
+            return
+        }
+        let idleNs = Self.nanoseconds(for: idleSeconds)
+        activePromptIdleTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: idleNs)
+            } catch {
+                return
+            }
+            await self?.expirePendingRequest(
+                id: requestId,
+                method: "session/prompt",
+                timeoutSeconds: idleSeconds,
+                isIdle: true
+            )
+        }
+    }
+
+    private static func nanoseconds(for seconds: TimeInterval) -> UInt64 {
+        let clamped = max(0.01, seconds)
+        let scaled = clamped * 1_000_000_000.0
+        guard scaled.isFinite, scaled < Double(UInt64.max) else {
+            return UInt64.max
+        }
+        return UInt64(scaled.rounded())
+    }
+
+    private static func formatSeconds(_ seconds: TimeInterval) -> String {
+        if seconds >= 10 {
+            return "\(Int(seconds.rounded()))s"
+        }
+        return String(format: "%.2gs", seconds)
+    }
+
+    private func expirePendingRequest(
+        id: Int,
+        method: String,
+        timeoutSeconds: TimeInterval,
+        isIdle: Bool
+    ) {
+        guard let cont = pendingRequests.removeValue(forKey: id) else {
+            clearTimers(for: id)
+            return
+        }
+        clearTimers(for: id)
+        let code = isIdle ? "stall_timeout" : "acp_timeout"
+        let formatted = Self.formatSeconds(timeoutSeconds)
+        let message: String
+        if isIdle {
+            message = "ACP engine '\(engineId)' produced no output during '\(method)' for \(formatted)"
+        } else {
+            message = "ACP engine '\(engineId)' did not answer '\(method)' within \(formatted)"
+        }
+        cont.resume(throwing: EngineDriverError.protocolError(code: code, message: message))
+    }
+
+    func sendRequest(
+        method: String,
+        params: [String: Any],
+        timeoutSeconds: TimeInterval,
+        idleTimeoutSeconds: TimeInterval? = nil
+    ) async throws -> [String: Any] {
         let requestId = nextId
         nextId += 1
 
@@ -934,6 +1104,25 @@ private actor AcpRpcSessionCoordinator {
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String: Any], Error>) in
             pendingRequests[requestId] = cont
+            let wallNs = Self.nanoseconds(for: timeoutSeconds)
+            pendingTimeoutTasks[requestId] = Task { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: wallNs)
+                } catch {
+                    return
+                }
+                await self?.expirePendingRequest(
+                    id: requestId,
+                    method: method,
+                    timeoutSeconds: timeoutSeconds,
+                    isIdle: false
+                )
+            }
+            if let idleTimeoutSeconds {
+                activePromptRequestId = requestId
+                activePromptIdleSeconds = idleTimeoutSeconds
+                armPromptIdleTimer()
+            }
             Task {
                 do {
                     try await session.writeStdinLine(line)
@@ -951,7 +1140,8 @@ private actor AcpRpcSessionCoordinator {
                 "sessionId": sessionId,
                 "configId": configId,
                 "value": requestedValue
-            ]
+            ],
+            timeoutSeconds: deadlines.sessionHandshakeSeconds
         )
 
         // Verify round-trip config option ACK when the agent returns `configOptions`.
@@ -993,7 +1183,8 @@ private actor AcpRpcSessionCoordinator {
                 "sessionId": sessionId,
                 "configId": configId,
                 "value": requestedValue
-            ]
+            ],
+            timeoutSeconds: deadlines.sessionHandshakeSeconds
         )
         guard let options = reply["configOptions"] as? [[String: Any]] else {
             throw EngineDriverError.protocolError(
@@ -1040,6 +1231,7 @@ private actor AcpRpcSessionCoordinator {
     }
 
     func handleStdoutEOF() {
+        cancelAllTimers()
         let remaining = pendingRequests
         pendingRequests.removeAll()
         for (_, cont) in remaining {
@@ -1048,6 +1240,7 @@ private actor AcpRpcSessionCoordinator {
     }
 
     private func failPendingRequest(id: Int, error: Error) {
+        clearTimers(for: id)
         if let cont = pendingRequests.removeValue(forKey: id) {
             cont.resume(throwing: error)
         }
@@ -1068,6 +1261,7 @@ private actor AcpRpcSessionCoordinator {
 
         if let id = idValue, (hasResult || hasError) {
             // JSON-RPC 2.0 Response
+            clearTimers(for: id)
             guard let cont = pendingRequests.removeValue(forKey: id) else { return }
             if let errObj = msg["error"] as? [String: Any] {
                 let codeNum = errObj["code"] as? Int
@@ -1086,9 +1280,15 @@ private actor AcpRpcSessionCoordinator {
                 cont.resume(returning: resultDict)
             }
         } else if msg["id"] != nil, let method {
+            if activePromptRequestId != nil {
+                armPromptIdleTimer()
+            }
             // Server -> Client JSON-RPC 2.0 Request
             await handleServerRequest(msg: msg, method: method)
         } else if let method {
+            if activePromptRequestId != nil {
+                armPromptIdleTimer()
+            }
             // Server -> Client Notification
             handleNotification(msg: msg, method: method)
         }
@@ -1144,7 +1344,12 @@ private actor AcpRpcSessionCoordinator {
         if isOwnFileRead {
             decision = .allow
         } else if let permissionHandler {
+            permissionWaitDepth += 1
+            activePromptIdleTask?.cancel()
+            activePromptIdleTask = nil
             decision = await permissionHandler(reqId, toolName, description)
+            permissionWaitDepth = max(0, permissionWaitDepth - 1)
+            armPromptIdleTimer()
         } else {
             decision = .cancel
         }

@@ -192,12 +192,15 @@ public enum EngineReplayCatalog {
     ///
     /// The three comparisons the harness makes are recomputed here, so a
     /// report says which one failed rather than only that something did.
-    public static func measure(_ fixture: EngineReplayFixture) async -> EngineReplayOutcome {
+    public static func measure(
+        _ fixture: EngineReplayFixture,
+        acpDeadlines: AcpRpcDeadlines = .replay
+    ) async -> EngineReplayOutcome {
         if expectsRefusal(fixture) {
             return await measureRefusal(fixture)
         }
         do {
-            let result = try await EngineReplayHarness.runFixture(fixture)
+            let result = try await EngineReplayHarness.runFixture(fixture, acpDeadlines: acpDeadlines)
             let specMatches = result.recordedSpawnSpec == fixture.expectedSpawnSpec
             let eventsMatch = result.actualEvents == fixture.expectedEvents
             // The one stdin guard the harness applies:  the Antigravity
@@ -210,7 +213,14 @@ public enum EngineReplayCatalog {
             let passed = specMatches && eventsMatch && stdinGuardHeld
             var reasons: [String] = []
             if !specMatches { reasons.append("the spawn spec did not match the recorded one") }
-            if !eventsMatch { reasons.append("the event sequence did not match the recorded one") }
+            if !eventsMatch {
+                if case .error(let code, let message)? = result.actualEvents.last,
+                   !fixture.expectedEvents.contains(.error(code: code, message: message)) {
+                    reasons.append("\(code): \(message)")
+                } else {
+                    reasons.append("the event sequence did not match the recorded one")
+                }
+            }
             if !stdinGuardHeld { reasons.append("the oversized prompt did not travel over stdin") }
             return EngineReplayOutcome(
                 fixtureId: fixture.id,
