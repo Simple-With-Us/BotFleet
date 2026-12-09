@@ -71,6 +71,8 @@ public struct EngineReplayResult: Equatable, Sendable {
     public let actualEvents: [TurnEvent]
     public let recordedClientStdinLines: [String]
     public let passed: Bool
+    /// Human-readable reason when `passed` is false, including any ACP timeout message naming the stalled engine.
+    public let failureReason: String?
 
     public init(
         fixtureId: String,
@@ -78,7 +80,8 @@ public struct EngineReplayResult: Equatable, Sendable {
         recordedSpawnSpec: EngineSpawnSpec?,
         actualEvents: [TurnEvent],
         recordedClientStdinLines: [String],
-        passed: Bool
+        passed: Bool,
+        failureReason: String? = nil
     ) {
         self.fixtureId = fixtureId
         self.family = family
@@ -86,6 +89,7 @@ public struct EngineReplayResult: Equatable, Sendable {
         self.actualEvents = actualEvents
         self.recordedClientStdinLines = recordedClientStdinLines
         self.passed = passed
+        self.failureReason = failureReason
     }
 }
 
@@ -289,7 +293,10 @@ public actor ScriptedProcessLauncher: EngineProcessLauncher {
 /// `CodexAppServerRunner`, and `AcpProcessRunner` (Grok, MiniMax `mcode`, Muse, Cursor) and verifies exact `TurnEvent` parity.
 public enum EngineReplayHarness {
     /// Executes a single `EngineReplayFixture` against its corresponding native Swift `EngineDriver`.
-    public static func runFixture(_ fixture: EngineReplayFixture) async throws -> EngineReplayResult {
+    public static func runFixture(
+        _ fixture: EngineReplayFixture,
+        acpDeadlines: AcpRpcDeadlines = .replay
+    ) async throws -> EngineReplayResult {
         let launcher = ScriptedProcessLauncher(fixture: fixture)
         let driver: any EngineDriver
 
@@ -301,19 +308,19 @@ public enum EngineReplayHarness {
         case .codex:
             driver = CodexAppServerRunner(launcher: launcher)
         case .grok:
-            driver = AcpProcessRunner(harnessKind: .grok, launcher: launcher)
+            driver = AcpProcessRunner(harnessKind: .grok, launcher: launcher, deadlines: acpDeadlines)
         case .mcode:
-            driver = AcpProcessRunner(harnessKind: .mcode, launcher: launcher)
+            driver = AcpProcessRunner(harnessKind: .mcode, launcher: launcher, deadlines: acpDeadlines)
         case .muse:
-            driver = AcpProcessRunner(harnessKind: .muse, launcher: launcher)
+            driver = AcpProcessRunner(harnessKind: .muse, launcher: launcher, deadlines: acpDeadlines)
         case .cursor:
-            driver = AcpProcessRunner(harnessKind: .cursor, launcher: launcher)
+            driver = AcpProcessRunner(harnessKind: .cursor, launcher: launcher, deadlines: acpDeadlines)
         case .gemini:
-            driver = AcpProcessRunner(harnessKind: .gemini, launcher: launcher)
+            driver = AcpProcessRunner(harnessKind: .gemini, launcher: launcher, deadlines: acpDeadlines)
         case .dsh:
-            driver = AcpProcessRunner(harnessKind: .dsh, launcher: launcher)
+            driver = AcpProcessRunner(harnessKind: .dsh, launcher: launcher, deadlines: acpDeadlines)
         case .opencode:
-            driver = AcpProcessRunner(harnessKind: .opencode, launcher: launcher)
+            driver = AcpProcessRunner(harnessKind: .opencode, launcher: launcher, deadlines: acpDeadlines)
         }
 
         let stream = try await driver.sendTurn(input: fixture.input)
@@ -327,6 +334,21 @@ public enum EngineReplayHarness {
         let specMatches = (recordedSpec == fixture.expectedSpawnSpec)
         let eventsMatch = (actualEvents == fixture.expectedEvents)
         let stdinMatches = (fixture.family != .antigravity || fixture.id != "agy-turn-16" || recordedStdin.contains(where: { $0.utf8.count > AntigravityStreamRunner.maxArgvPromptUTF8Bytes }))
+        let passed = specMatches && eventsMatch && stdinMatches
+        let failureReason: String?
+        if passed {
+            failureReason = nil
+        } else if !eventsMatch,
+                  case .error(let code, let message)? = actualEvents.last,
+                  !fixture.expectedEvents.contains(.error(code: code, message: message)) {
+            failureReason = "[\(fixture.family.rawValue)/\(fixture.id)] \(code): \(message)"
+        } else {
+            var reasons: [String] = []
+            if !specMatches { reasons.append("spawn spec mismatch") }
+            if !eventsMatch { reasons.append("event sequence mismatch") }
+            if !stdinMatches { reasons.append("oversized prompt stdin guard failed") }
+            failureReason = "[\(fixture.family.rawValue)/\(fixture.id)] \(reasons.joined(separator: "; "))"
+        }
 
         return EngineReplayResult(
             fixtureId: fixture.id,
@@ -334,7 +356,8 @@ public enum EngineReplayHarness {
             recordedSpawnSpec: recordedSpec,
             actualEvents: actualEvents,
             recordedClientStdinLines: recordedStdin,
-            passed: specMatches && eventsMatch && stdinMatches
+            passed: passed,
+            failureReason: failureReason
         )
     }
 

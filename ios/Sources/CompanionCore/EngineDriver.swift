@@ -384,6 +384,7 @@ public enum TurnRetryClassifier {
 
         if lowerCode == "rate_limited" || lowerCode == "overloaded" || lowerCode == "server_error" ||
             lowerCode == "connection_reset" || lowerCode == "stall_timeout" ||
+            lowerCode == "acp_timeout" ||
             lowerMsg.contains("429") || lowerMsg.contains("rate limit") ||
             lowerMsg.contains("overloaded") || lowerMsg.contains("econnreset") ||
             lowerMsg.contains("503") || lowerMsg.contains("502") {
