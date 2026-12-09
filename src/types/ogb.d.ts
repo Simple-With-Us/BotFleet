@@ -222,6 +222,9 @@ type SkillRecordingPayload = {
       /** Absolute path of a dropped File ("" when the drag carried no
        * file on disk). Absent in older builds of the shell. */
       getPathForFile?(file: File): string;
+      /** PNG bytes of a native-clipboard image (base64), or null when the
+       * clipboard holds no image.  Absent in older builds of the shell. */
+      readClipboardImage?(): Promise<{ pngBase64: string } | null>;
       /** {mic} TCC status: granted|denied|not-determined|unknown. Screen
        * status is deliberately absent — macOS 15+ caches it per-process,
        * so it lies for the whole session after a grant. */
