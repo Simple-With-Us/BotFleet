@@ -22,6 +22,7 @@ const deeplyNested = (() => {
 })();
 
 let harness: Server;
+let harnessPort = 0;
 let sidecar: Server;
 let sidecarPort = 0;
 let cloudDesktopAccess = true;
@@ -53,7 +54,7 @@ beforeAll(async () => {
     companionMarker = String(req.headers["x-botfleet-companion"] ?? "");
     respond(res);
   });
-  const harnessPort = await listen(harness);
+  harnessPort = await listen(harness);
 
   sidecar = createServer(
     createProxyHandler({
@@ -203,11 +204,9 @@ describe("preparing a harness response for a device", () => {
 
   it("times out a stalled non-streaming JSON body with 504", async () => {
     const stalled: ServerResponse[] = [];
-    // SAFETY: `harness` is already listening on a TCP loopback address with a numeric port.
-    const harnessAddr = harness.address() as { port: number };
     const shortSidecar = createServer(
       createProxyHandler({
-        harnessPort: harnessAddr.port,
+        harnessPort,
         authenticate: (t) => (t === TOKEN ? { cloudDesktopAccess: true } : null),
         redeem: () => ({ error: "not used here" }),
         serverName: () => "Test computer",

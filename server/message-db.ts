@@ -13,9 +13,12 @@
 import { chmodSync, closeSync, existsSync, openSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 
 import { DATA_DIR } from "./config.ts";
 import type { Message } from "./store.ts";
+
+const UserVersionRow = z.object({ user_version: z.number().int() });
 
 const DB_FILE = () => join(DATA_DIR, "messages.db");
 
@@ -80,8 +83,8 @@ function open(): DatabaseSync {
   // Gate the legacy running_helpers backfill behind PRAGMA user_version so a
   // clean boot (where 0 helpers are running) never re-runs a full-table LIKE
   // scan across `messages`.
-  // SAFETY: `PRAGMA user_version` always returns one row with numeric `user_version`.
-  const version = (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+  const parsedVersion = UserVersionRow.safeParse(db.prepare("PRAGMA user_version").get());
+  const version = parsedVersion.success ? parsedVersion.data.user_version : 0;
   if (version < 1) {
     backfillRunningHelpers(db);
     db.exec("PRAGMA user_version = 1");
