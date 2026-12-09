@@ -3,7 +3,7 @@ import XCTest
 
 final class MacQueuedSendActionsTests: XCTestCase {
     func testAQueuedLineOffersSteerEditAndCancelInThatOrder() {
-        let context = MacQueuedSendActionContext(text: "ship it", isBot: true, hasHarness: true)
+        let context = MacQueuedSendActionContext(isBot: true, hasHarness: true)
         XCTAssertEqual(context.availableActions, [.steer, .edit, .cancel])
     }
 
@@ -19,17 +19,13 @@ final class MacQueuedSendActionsTests: XCTestCase {
     func testARoomQueueOffersSteerOnly() {
         // Only a bot's queue lives on the host, so a room's queued line
         // cannot be taken back.
-        let context = MacQueuedSendActionContext(text: "ship it", isBot: false, hasHarness: true)
+        let context = MacQueuedSendActionContext(isBot: false, hasHarness: true)
         XCTAssertEqual(context.availableActions, [.steer])
     }
 
     func testAWindowWithNoHarnessOffersNothing() {
-        let context = MacQueuedSendActionContext(text: "ship it", isBot: true, hasHarness: false)
+        let context = MacQueuedSendActionContext(isBot: true, hasHarness: false)
         XCTAssertTrue(context.availableActions.isEmpty)
     }
 
-    func testTheQueuedTextIsCarriedOnTheContext() {
-        let context = MacQueuedSendActionContext(text: "ship it", isBot: true, hasHarness: true)
-        XCTAssertEqual(context.text, "ship it")
-    }
 }

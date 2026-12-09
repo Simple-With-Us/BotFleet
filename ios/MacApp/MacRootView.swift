@@ -908,7 +908,6 @@ struct MacQueuedSendRow: View {
 
     private var actions: MacQueuedSendActionContext {
         MacQueuedSendActionContext(
-            text: entry.text,
             isBot: isBot,
             hasHarness: session.canActOnQueuedSends
         )

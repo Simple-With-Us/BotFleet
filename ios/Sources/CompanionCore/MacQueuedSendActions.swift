@@ -59,16 +59,13 @@ public enum MacQueuedSendAction: String, CaseIterable, Equatable, Sendable {
 
 /// Everything the rules need to decide what one queued line offers.
 public struct MacQueuedSendActionContext: Equatable, Sendable {
-    /// The text the person queued.
-    public var text: String
     /// The queue belongs to a bot. Only a bot's queue lives on the
     /// host, so a room's queued line can be steered but not taken back.
     public var isBot: Bool
     /// A harness is connected, so the host can be told about the queue.
     public var hasHarness: Bool
 
-    public init(text: String, isBot: Bool, hasHarness: Bool) {
-        self.text = text
+    public init(isBot: Bool, hasHarness: Bool) {
         self.isBot = isBot
         self.hasHarness = hasHarness
     }

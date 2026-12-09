@@ -1883,6 +1883,16 @@ public struct CompanionClient: Sendable {
         ).group
     }
 
+    /// Stops whatever the bot is doing, without naming a conversation.
+    ///
+    /// The host refuses a thread-scoped interrupt while the bot's turn is
+    /// running in another conversation, so a queued message waiting in a
+    /// conversation the window is only reading cannot drain its queue that
+    /// way;  the desktop app asks without a thread and the queue drains.
+    public func interrupt(botId: String) async throws {
+        try await send(try makeRequest("POST", "/api/bots/\(botId)/interrupt"))
+    }
+
     public func interrupt(botId: String, threadId: String) async throws {
         try await send(try makeRequest(
             "POST",
