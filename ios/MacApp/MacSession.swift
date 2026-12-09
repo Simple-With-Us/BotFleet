@@ -1490,10 +1490,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// host is refused after the window moves to another, rather than sent to
     /// a fleet that never heard of it.
     private var routinesGeneration: UUID?
+    /// Which load owns the spinner on screen.
+    private var routinesLoadId: UUID?
 
     /// Whether the window can ask the harness about routines.  The native
     /// engine has no harness routes, so the row is off there.
     public var canManageRoutines: Bool { harnessClient != nil }
+
+    /// The computer a routine that is not on a cloud desktop runs on, named
+    /// the way the window names the host it shows.  A routine read from a
+    /// server runs on that server's own setup, not on this Mac.
+    public var routineHostLabel: String { shownHost.endpointLabel(thisMacLabel: "This Mac") }
 
     /// Whether a routine may run on a bot's cloud desktop, decided the way
     /// the phone decides it.  `nil` until it has been read.
@@ -1538,23 +1545,32 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     func loadRoutines() async {
         guard let client = harnessClient else { return }
         let generation = connectionGeneration
+        let load = UUID()
+        routinesLoadId = load
         isLoadingRoutines = true
-        //  A load the window has moved past must not clear the spinner a
-        //  newer host's load is still showing.
-        defer { if connectionGeneration == generation { isLoadingRoutines = false } }
+        //  Only the load that still owns the spinner may clear it, so an
+        //  older answer never cuts a newer host's load short.
+        defer { if routinesLoadId == load { isLoadingRoutines = false } }
         do {
             let loaded = try await client.routines()
             //  The list belongs to the host the request went to.  A window
             //  that moved while it was in flight must not adopt it, or its
-            //  rows would be sent to a fleet that never heard of them.
-            guard connectionGeneration == generation else { return }
+            //  rows would be sent to a fleet that never heard of them;  it
+            //  reads the host it shows now instead of spinning on nothing.
+            guard connectionGeneration == generation else {
+                if canManageRoutines { await loadRoutines() }
+                return
+            }
             routines = loaded.routines.sorted {
                 ($0.nextRunAt ?? .greatestFiniteMagnitude) < ($1.nextRunAt ?? .greatestFiniteMagnitude)
             }
             routinesGeneration = generation
             routineActionErrorMessage = nil
         } catch {
-            guard connectionGeneration == generation else { return }
+            guard connectionGeneration == generation else {
+                if canManageRoutines { await loadRoutines() }
+                return
+            }
             routineActionErrorMessage = error.localizedDescription
         }
     }
@@ -1574,6 +1590,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard connectionGeneration == target.generation else {
             throw MacRoutineActionError.connectionChanged
         }
+        //  A routine the harness just answered belongs to this host's list,
+        //  even when that list had never loaded, or its row would be listed
+        //  with every action refused.
+        routinesGeneration = target.generation
         applyRoutine(saved)
     }
 
@@ -2185,6 +2205,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public func disconnect() {
         connectionGeneration = UUID()
         routineRunAvailability = nil
+        //  The list on screen belongs to the host being left;  a window that
+        //  comes back on another host must not show that fleet's routines.
+        routines = []
+        routinesGeneration = nil
+        routineActionErrorMessage = nil
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()

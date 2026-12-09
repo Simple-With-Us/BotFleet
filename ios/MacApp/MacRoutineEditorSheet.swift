@@ -56,7 +56,7 @@ struct MacRoutineEditorSheet: View {
 
                 Section("Where does it run?") {
                     Picker("Run location", selection: $model.runOn) {
-                        Text("This computer").tag(MacRoutineEditorModel.botRunOn)
+                        Text(session.routineHostLabel).tag(MacRoutineEditorModel.botRunOn)
                         //  The cloud desktop is offered only where the harness
                         //  has one, the way the phone decides it;  a routine
                         //  that already runs there keeps its choice.
@@ -65,7 +65,7 @@ struct MacRoutineEditorSheet: View {
                         }
                         if model.runOn != MacRoutineEditorModel.botRunOn
                             && model.runOn != MacRoutineEditorModel.cloudRunOn {
-                            Text("This computer").tag(model.runOn)
+                            Text(session.routineHostLabel).tag(model.runOn)
                         }
                     }
                     .help("Where the bot's work runs")
