@@ -65,6 +65,7 @@ import {
   mergeLocalInject,
 } from "./local-inject.ts";
 import { appendNative } from "./native.ts";
+import { planSessionPrompt, recordSessionPromptDelivered } from "./prompt-split.ts";
 
 const DRIVER_KIND = "piAgent";
 const PI_ARGS = ["--mode", "rpc", "--no-session"];
@@ -958,8 +959,18 @@ export const PiDriver: ProviderDriver<PiConfig> = {
         }
         if (settled) return { turnId };
 
-        const message = turn.system ? `${turn.system}\n\n${turn.text}` : turn.text;
+        // BF-1411: a resumed session already carries the system prompt
+        // from its first turn.  Plan against the receipt this session last
+        // carried — the full prompt rides only until a receipt exists, and
+        // after that only a changed volatile half rides, as a labelled
+        // note.  A fresh session keeps the full composition and records its
+        // receipt, so its own resumes can plan against it.
+        const receiptKey = sessionFile ?? sessionPath;
+        const promptPlan = sessionPath && receiptKey ? planSessionPrompt("pi", receiptKey, turn) : null;
+        const message = promptPlan ? promptPlan.text : turn.system ? `${turn.system}\n\n${turn.text}` : turn.text;
         send({ type: "prompt", message });
+        if (promptPlan) promptPlan.commit();
+        else if (!sessionPath && receiptKey) recordSessionPromptDelivered("pi", receiptKey, turn);
       } catch (error) {
         fail("failed", `pi turn setup failed: ${error instanceof Error ? error.message : String(error)}`);
       }

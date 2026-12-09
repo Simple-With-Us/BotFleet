@@ -78,6 +78,7 @@ import type {
 import { newEventId, newId } from "../contracts.ts";
 import { awaitSeatCredentials, launchedChildCredentials, primeSeatCredentials, seatCredentialsReady } from "../child-credentials.ts";
 import { appendNative } from "./native.ts";
+import { planSessionPrompt, recordSessionPromptDelivered } from "./prompt-split.ts";
 
 const DRIVER_KIND = "antigravityAgent";
 
@@ -838,8 +839,15 @@ export const AntigravityDriver: ProviderDriver<AntigravityConfig> = {
       // output (verified against agy 1.1.12). Combine persona + text.
       // Trade-off: a very large prompt could exceed argv limits (E2BIG),
       // guarded below since stdin is not an option.
-      const prompt = turn.system ? `${turn.system}\n\n${turn.text}` : turn.text;
+      // BF-1411: a resumed conversation already carries the system prompt
+      // from its first turn.  Plan against the receipt this conversation
+      // last carried — the full prompt rides only until a receipt exists,
+      // and after that only a changed volatile half rides, as a labelled
+      // note.  The plan commits when the init event proves the prompt
+      // reached a live session (see handleLine below).
       const resumeCursor = typeof turn.resumeCursor === "string" ? turn.resumeCursor : null;
+      const promptPlan = resumeCursor ? planSessionPrompt("antigravity", resumeCursor, turn) : null;
+      const prompt = promptPlan ? promptPlan.text : turn.system ? `${turn.system}\n\n${turn.text}` : turn.text;
 
       let settled = false;
       // Set once a relaunch is scheduled: the failed child is still dying and
@@ -1156,6 +1164,10 @@ export const AntigravityDriver: ProviderDriver<AntigravityConfig> = {
         switch (o.event) {
           case "init": {
             conversationId = o.conversation_id ?? null;
+            if (conversationId) {
+              if (promptPlan) promptPlan.commit();
+              else if (!resumeCursor) recordSessionPromptDelivered("antigravity", conversationId, turn);
+            }
             emit({
               ...base(threadId, turnId),
               type: "session.started",

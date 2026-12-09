@@ -12,8 +12,10 @@
 //   - the HTTP chat-completions drivers (Grok, MiniMax, OpenAI-compatible)
 //     send the stable half as the system message and carry the volatile
 //     half on the newest user message every request;
-//   - Codex and the ACP engines still send the whole prompt (see
-//     joinedSystemPrompt) until a later package moves them to receipts.
+//   - Codex, Pi, Antigravity and the ACP engines compose a resumed
+//     session's turn through planSessionPrompt (BF-1411): the full prompt
+//     rides only until the session's receipt is recorded, and after that
+//     only a changed volatile half rides, as a labelled note.
 // Ported from OpenMausBot `server/drivers/prompt-split.ts` (upstream PR
 // #1758, building on #1031).
 import { createHash } from "node:crypto";
@@ -207,4 +209,49 @@ export function splitSessionPrompt(
     ? ""
     : volatileContextNote(volatile, previous.volatile !== EMPTY_FINGERPRINT);
   return { text: withContextNote(note, text), receipt };
+}
+/** Plan one turn of a session that persists its own history (Codex, Pi,
+ * Antigravity, the ACP engines): the composition splitSessionPrompt makes
+ * against the receipt this native session last carried.  Null when the turn
+ * carries no split halves — a caller on a pre-split path keeps its current
+ * composition untouched.  The caller sends `text`, then calls `commit()`
+ * once the provider has accepted the turn, so a turn that never reached
+ * the session does not mark its prompt as delivered. */
+export interface SessionPromptPlan {
+  text: string;
+  commit: () => void;
+}
+
+export function planSessionPrompt(
+  scope: string,
+  key: string,
+  turn: SplitTurn & Pick<SendTurnInput, "text">,
+): SessionPromptPlan | null {
+  const halves = promptHalves(turn);
+  if (halves.stable === null) return null;
+  const composed = splitSessionPrompt(
+    halves.stable,
+    halves.volatile,
+    readPromptSplitReceipt(scope, key),
+    joinedSystemPrompt(turn),
+    turn.text,
+  );
+  return {
+    text: composed.text,
+    commit: () => writePromptSplitReceipt(scope, key, composed.receipt),
+  };
+}
+
+/** Record that a session's first turn carried the full prompt (the legacy
+ * composition every driver still uses on a fresh session), so the next
+ * resumed turn can plan against the receipt instead of re-inlining the
+ * prompt.  A no-op on a turn without split halves. */
+export function recordSessionPromptDelivered(
+  scope: string,
+  key: string,
+  turn: SplitTurn,
+): void {
+  const halves = promptHalves(turn);
+  if (halves.stable === null) return;
+  writePromptSplitReceipt(scope, key, promptSplitFingerprints(halves.stable, halves.volatile));
 }

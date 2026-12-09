@@ -55,6 +55,7 @@ import { captureInput, captureOutput } from "../../shared/item-io.ts";
 import { classifyError, computeBackoff, RETRY_MAX_ATTEMPTS } from "./retry.ts";
 import { classifyResumeFailure, mayReplay, recoveryPromptFor } from "../resume-recovery.ts";
 import { appendNative } from "./native.ts";
+import { planSessionPrompt, recordSessionPromptDelivered, type SessionPromptPlan } from "./prompt-split.ts";
 
 export { decodeCodexSelection, readCodexModelCatalog, STATIC_CODEX_MODELS } from "./codex-catalog.ts";
 
@@ -931,6 +932,18 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
           model: startedModel ?? turn.model ?? null,
           ...(rebuiltFromReplay ? { rebuilt: true } : {}),
         });
+        // BF-1411: a resumed thread already carries the system prompt from
+        // its first turn, so re-inlining it every turn is pure token waste.
+        // Plan the turn against the receipt this thread last carried: the
+        // full prompt rides only until a receipt exists, and after that
+        // only a changed volatile half rides, as a labelled note.  A fresh
+        // thread keeps the full composition and records its receipt once
+        // the turn is accepted, so its own resumes can plan against it.
+        let promptPlan: SessionPromptPlan | null = null;
+        if (state.resumed && codexThreadId) {
+          promptPlan = planSessionPrompt("codex", codexThreadId, turn);
+          if (promptPlan) promptText = promptPlan.text;
+        }
         promptSubmitted = true;
         await request("turn/start", {
           threadId: codexThreadId,
@@ -947,6 +960,8 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
           ...(turn.effort ? { effort: turn.effort } : {}),
         });
         promptAccepted = true;
+        if (promptPlan) promptPlan.commit();
+        else if (!state.resumed && codexThreadId) recordSessionPromptDelivered("codex", codexThreadId, turn);
       } catch (e) {
         const resumeFailure = e instanceof CodexResumeError;
         const failure = resumeFailure && e.cause !== undefined
