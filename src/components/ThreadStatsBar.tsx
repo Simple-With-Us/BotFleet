@@ -88,7 +88,7 @@ export function ThreadStatsBar({ stats, usage }: { stats?: TaskStats; usage?: Ta
                 {tokens.cacheHit ? (
                   <span className="hidden @min-[14rem]/statsbar:inline">
                     <span aria-hidden="true">{" · "}</span>
-                    {`Cache hit ${tokens.cacheHit}`}
+                    {`Cache Hit: ${tokens.cacheHit}`}
                   </span>
                 ) : null}
               </>

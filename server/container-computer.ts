@@ -153,7 +153,16 @@ export const CUA_EXECUTABLE = "/usr/local/libexec/botfleet/cua-driver";
 
 const RUNTIMES = CONTAINER_RUNTIME_IDS;
 export type Runtime = ContainerRuntimeId;
-export type LifecycleAction = "pull" | "run" | "start" | "stop" | "remove";
+export type LifecycleAction = "pull" | "run" | "start" | "restart" | "stop" | "remove";
+
+export interface DesktopReadyWaitOptions {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const DESKTOP_READY_WAIT_MS = 30_000;
+const DESKTOP_READY_POLL_MS = 1_000;
 
 const INTERNAL_VIEWER_PORT = 6901;
 const HOST_VIEWER_PORT = 6080;
@@ -1608,6 +1617,12 @@ export async function ensureVmWorkspace(platform: NodeJS.Platform, target: Local
   await migrateVmWorkspace(target);
   await mkdir(target.workspaceDir, { recursive: true, mode: 0o700 });
   if (platform !== "win32") await chmod(target.workspaceDir, 0o700);
+  // On Linux the container desktop runs as `cua` (UID 1000) without userns
+  // remapping, so when the harness runs as another UID (for example UID 1001)
+  // the 0700 host directory would otherwise deny `/home/cua/workspace`.
+  if (platform === "linux" && process.getuid?.() !== 1000) {
+    await run("setfacl", ["-m", "u:1000:rwx,d:u:1000:rwx", target.workspaceDir]).catch(() => undefined);
+  }
 }
 
 /** Provision the shared desktop without starting it.  This is for a deliberate
@@ -1707,11 +1722,31 @@ function shareGpgPrivateKeysConfigured(): boolean {
   }
 }
 
+export async function waitForDesktopReady(
+  runner: CommandRunner = sh,
+  platform: NodeJS.Platform = process.platform,
+  target: LocalVmTarget = SHARED_LOCAL_VM_TARGET,
+  options: DesktopReadyWaitOptions = {},
+): Promise<ContainerComputerStatus> {
+  const timeoutMs = options.timeoutMs ?? (runner === sh ? DESKTOP_READY_WAIT_MS : 0);
+  const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? DESKTOP_READY_POLL_MS);
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  for (;;) {
+    const status = await containerComputerStatus(runner, platform, target);
+    if (status.ready || status.container !== "running" || Date.now() >= deadline) {
+      return status;
+    }
+    if (pollIntervalMs > 0) await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+  }
+}
+
 export async function containerComputerAction(
   action: LifecycleAction,
   runner: CommandRunner = sh,
   platform: NodeJS.Platform = process.platform,
   target: LocalVmTarget = SHARED_LOCAL_VM_TARGET,
+  waitOptions?: DesktopReadyWaitOptions,
 ): Promise<ContainerComputerStatus> {
   if (runner === sh && platform === process.platform) screenshotStatusCache.delete(target.key);
   const before = await containerComputerStatus(runner, platform, target);
@@ -1722,10 +1757,10 @@ export async function containerComputerAction(
   if (action === "run" && before.container !== "missing") {
     throw Object.assign(new Error("A Local VM already exists; remove it before creating a replacement"), { status: 409 });
   }
-  if (action === "run" && !before.image) {
+  if ((action === "run" || action === "restart") && !before.image) {
     throw Object.assign(new Error("Prepare the CUA desktop image before creating the Local VM"), { status: 409 });
   }
-  if (action === "run" && !before.create_supported) {
+  if ((action === "run" || action === "restart") && !before.create_supported) {
     throw Object.assign(new Error(before.problem ?? "This runtime cannot create a per-bot Local VM"), { status: 409 });
   }
   if (action === "start") {
@@ -1744,11 +1779,11 @@ export async function containerComputerAction(
   if (action === "pull") {
     await prepareManagedImage(runtime, runner);
   } else {
-    if (action === "run") await ensureVmWorkspace(platform, target);
+    const createsNewContainer = action === "run" || action === "restart";
     const shareCliCredentials = shareCliCredentialsConfigured();
     const shareGpgPrivateKeys = shareGpgPrivateKeysConfigured();
     let limits: ContainerLimits | undefined;
-    if (action === "run") {
+    if (createsNewContainer) {
       const host = await readRuntimeHost(runtime, runner);
       const runtimeLabel = await resolveRuntimeHostLabel(runtime, runner);
       const capacityError = localVmHostCapacityError(host, runtimeLabel);
@@ -1757,17 +1792,22 @@ export async function containerComputerAction(
       }
       limits = await resolveContainerLimits(runtime, runner, configuredContainerLimits());
     }
+    if (action === "restart" && before.container !== "missing") {
+      await runner(runtime, ["rm", runtime === "container" ? "--force" : "-f", target.containerName], 2 * 60_000);
+      forgetLocalVmGhToken(target.containerName);
+    }
+    if (createsNewContainer) await ensureVmWorkspace(platform, target);
     // The historical shared target asks for host port 6080.  A second OS user
     // on the same Mac (or anything else already on 6080) must not make the
     // Local VM fail to start, so a busy port falls back to an ephemeral
     // loopback one — status reads the port the runtime really bound.  Apple
     // `container` cannot publish an ephemeral port, so it keeps the fixed one.
     const runTarget =
-      action === "run" && runtime !== "container" && target.viewerPort && !(await loopbackPortFree(target.viewerPort))
+      createsNewContainer && runtime !== "container" && target.viewerPort && !(await loopbackPortFree(target.viewerPort))
         ? { ...target, viewerPort: null }
         : target;
     const args =
-      action === "run"
+      createsNewContainer
         ? containerRunArgs(runtime, randomBytes(6).toString("base64url"), runTarget, platform, {
             shareCliCredentials,
             shareGpgPrivateKeys,
@@ -1777,19 +1817,22 @@ export async function containerComputerAction(
           ? ["rm", runtime === "container" ? "--force" : "-f", target.containerName]
           : [action, target.containerName];
     await runner(runtime, args, 2 * 60_000);
-    if (action === "run" || action === "stop" || action === "remove") {
+    if (createsNewContainer || action === "stop" || action === "remove") {
       // Whatever login the old container held is gone with it; a remembered
       // token hash would make the next sync skip the one login a new
       // container needs.
       forgetLocalVmGhToken(target.containerName);
     }
-    if (action === "run" && shareCliCredentials && !(runner === sh && containerRuntimeDisabled())) {
+    if (createsNewContainer && shareCliCredentials && !(runner === sh && containerRuntimeDisabled())) {
       // Right after create, so a human opening the viewer finds gh signed in
       // before any bot turn.  Best-effort: the sync never throws, and the wake
       // path runs inside a bot's turn, so a slow login finishes behind it.  Not
       // under the container-runtime kill switch: the real runner refuses docker.
       await syncLocalVmGhTokenWithin({ runtime, containerName: target.containerName, runner }, CREATE_GH_SYNC_MAX_WAIT_MS);
     }
+  }
+  if (action === "run" || action === "start" || action === "restart") {
+    return waitForDesktopReady(runner, platform, target, waitOptions);
   }
   return containerComputerStatus(runner, platform, target);
 }
@@ -1846,6 +1889,7 @@ export async function wakeContainerComputer(
   runner: CommandRunner = sh,
   platform: NodeJS.Platform = process.platform,
   target: LocalVmTarget = SHARED_LOCAL_VM_TARGET,
+  waitOptions?: DesktopReadyWaitOptions,
 ): Promise<ContainerComputerStatus> {
   const canWake =
     Boolean(status.image && status.runtime && status.daemonUp && status.create_supported) &&
@@ -1855,12 +1899,12 @@ export async function wakeContainerComputer(
   }
   try {
     if (status.container === "created") {
-      return await containerComputerAction("start", runner, platform, target);
+      return await containerComputerAction("start", runner, platform, target, waitOptions);
     }
     if (status.container === "stopped") {
-      await containerComputerAction("remove", runner, platform, target);
+      await containerComputerAction("remove", runner, platform, target, waitOptions);
     }
-    return await containerComputerAction("run", runner, platform, target);
+    return await containerComputerAction("run", runner, platform, target, waitOptions);
   } catch (error) {
     let fresh = status;
     try {

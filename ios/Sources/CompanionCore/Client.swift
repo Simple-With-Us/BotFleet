@@ -1058,6 +1058,65 @@ public struct CompanionClient: Sendable {
         )
     }
 
+    /// Reads the shared Local VM status (`GET /api/local-computer`).
+    public func fetchLocalVmStatus() async throws -> LocalVmStatus {
+        try await send(try makeRequest("GET", "/api/local-computer"), as: LocalVmStatus.self)
+    }
+
+    /// Runs a Local VM lifecycle action (`run`, `start`, `stop`, `restart`, or `remove`).
+    ///
+    /// Each action builds its route from a literal path, so the companion
+    /// parity check can match every route this client builds against the
+    /// sidecar's allowlist.  An action outside the five the sidecar allows
+    /// is refused here instead of building a route nothing answers.
+    @discardableResult
+    public func performLocalVmAction(_ action: String) async throws -> LocalVmStatus {
+        switch action {
+        case "run":
+            return try await send(try makeRequest("POST", "/api/local-computer/run", body: [:]), as: LocalVmStatus.self)
+        case "start":
+            return try await send(try makeRequest("POST", "/api/local-computer/start", body: [:]), as: LocalVmStatus.self)
+        case "stop":
+            return try await send(try makeRequest("POST", "/api/local-computer/stop", body: [:]), as: LocalVmStatus.self)
+        case "restart":
+            return try await send(try makeRequest("POST", "/api/local-computer/restart", body: [:]), as: LocalVmStatus.self)
+        case "remove":
+            return try await send(try makeRequest("POST", "/api/local-computer/remove", body: [:]), as: LocalVmStatus.self)
+        default:
+            throw APIError.transport("That Local VM action is not available from this app.")
+        }
+    }
+
+    /// Updates `localVm.allowMacSsh` (and optional host alias) through the narrow
+    /// companion-safe route without opening `/api/config`.
+    public func setMacSsh(enabled: Bool, alias: String? = nil) async throws -> ConfigStatus {
+        struct Body: Encodable {
+            let allowMacSsh: Bool
+            let macSshAlias: String?
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(allowMacSsh, forKey: .allowMacSsh)
+                if let macSshAlias {
+                    try container.encode(macSshAlias, forKey: .macSshAlias)
+                }
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case allowMacSsh
+                case macSshAlias
+            }
+        }
+        return try await send(
+            try makeRequest(
+                "PATCH",
+                "/api/local-computer/mac-ssh",
+                encodedBody: Body(allowMacSsh: enabled, macSshAlias: alias)
+            ),
+            as: ConfigStatus.self
+        )
+    }
+
     /// Set All Bots To Default on the Models screen: one call that writes
     /// the chosen places to every bot.  Nothing is stored as a default.  A
     /// bot that cannot take the change (busy, or an empty place before a

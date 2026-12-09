@@ -27,7 +27,8 @@ struct ContextMeterStrip: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .padding(.top, 2)
+        .padding(.bottom, 4)
         .task(id: reloadKey) {
             let fresh = await session.contextCommands(botId: bot.id, threadId: threadId)
             if !Task.isCancelled {

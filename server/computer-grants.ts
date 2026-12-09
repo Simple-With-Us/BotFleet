@@ -257,6 +257,20 @@ export function hostToolPrefix(mounts: ComputerMount[]): string | null {
   return host ? `mcp__${host.name}` : null;
 }
 
+/** System-prompt fragment advertising owner-Mac SSH access when enabled in
+ * `localVm.allowMacSsh`.  Returns an empty string when disabled so the prompt
+ * builder omits the section completely. */
+export function macSshSystemPrompt(localVm?: { allowMacSsh?: boolean; macSshAlias?: string }): string {
+  if (!localVm?.allowMacSsh) return "";
+  const raw = localVm.macSshAlias?.trim();
+  const alias = raw && /^[A-Za-z0-9._-]+$/.test(raw) ? raw : "mac";
+  return (
+    ` You also have passwordless SSH access to the owner's Mac whenever needed via \`ssh -o BatchMode=yes ${alias} "<command>"\`.` +
+    " Use it for macOS-only tasks (Xcode, Apple SDKs/simulators, macOS UI/apps, or files that only live on the owner's Mac) instead of claiming you cannot reach the Mac." +
+    " Never print, dump, or exfiltrate private SSH keys, tokens, or secrets."
+  );
+}
+
 
 /** What the `auto` path can actually mount when nobody named a destination:
  * the cloud computer (a hosted box or the operator's own VPS) and host

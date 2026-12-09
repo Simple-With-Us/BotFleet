@@ -1156,6 +1156,16 @@ public struct ConfigRooms: Codable, Hashable, Sendable {
     public var turnTimeoutMinutes: Int?
 }
 
+public struct ConfigLocalVm: Codable, Hashable, Sendable {
+    public var mode: String?
+    public var maxInstances: Int?
+    public var shareCliCredentials: Bool?
+    public var shareGpgPrivateKeys: Bool?
+    public var allowHostTerminal: Bool?
+    public var allowMacSsh: Bool?
+    public var macSshAlias: String?
+}
+
 /// Which speech-to-speech providers a computer can reach.
 ///
 /// Booleans and a choice, never a key: the permanent provider credentials
@@ -1236,6 +1246,7 @@ public struct ConfigStatus: Codable, Sendable {
     /// Enable Automatic Update Checks.  Absent on a harness that predates
     /// the desktop updater, which is not the same as off.
     public var autoUpdate: ConfigAutoUpdate?
+    public var localVm: ConfigLocalVm?
 
     public var isProjectsMode: Bool {
         let raw = conversationMode?.lowercased()

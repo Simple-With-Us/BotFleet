@@ -406,4 +406,23 @@ describe("antigravityQuotaCatalogId legacy aliases", () => {
   it("still resolves active catalog ids", () => {
     expect(antigravityQuotaCatalogId({ modelId: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" })).toBe("gemini-3.8-flash-low");
   });
+
+  it("logs missing antigravity-usage CLI only once across repeated polls", async () => {
+    let clock = 1_000_000;
+    const logs: string[] = [];
+    const poller = createAntigravityQuotaPoller({
+      exec: async () => {
+        const err = new Error("spawn antigravity-usage ENOENT");
+        throw err;
+      },
+      now: () => clock,
+      log: (msg) => logs.push(msg),
+    });
+    await poller.tick(true);
+    clock += 60 * 60_000;
+    await poller.tick(true);
+    clock += 60 * 60_000;
+    await poller.tick(true);
+    expect(logs).toEqual(["antigravity-usage CLI not on PATH; leaving existing cooldowns alone"]);
+  });
 });

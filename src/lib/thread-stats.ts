@@ -71,19 +71,19 @@ export function deriveSessionStats(
   const addRow = (label: string, value: string | undefined) => {
     if (value !== undefined) rows.push({ label, value });
   };
-  if (positive(stats.modelMs)) addRow("Model time", formatDuration(stats.modelMs));
+  if (positive(stats.modelMs)) addRow("Model Time", formatDuration(stats.modelMs));
   // a tool that ran for under a millisecond is still a step worth a row
-  if (positive(stats.steps) || positive(stats.toolMs)) addRow("Tool time", formatDuration(stats.toolMs));
+  if (positive(stats.steps) || positive(stats.toolMs)) addRow("Tool Time", formatDuration(stats.toolMs));
   const samples = stats.ttftSamples;
   if (positive(samples) && Number.isSafeInteger(samples) && typeof stats.ttftMsSum === "number") {
     const duration = formatDuration(stats.ttftMsSum / samples);
     if (duration !== undefined) {
       const value = samples < stats.turns ? `${duration} · ${plural(samples, "sample")}` : duration;
-      addRow("Average time to first model output", value);
+      addRow("Average Time to First Output", value);
     }
   }
   const rateText = formatRate(rate);
-  addRow("Tokens per second", rateText?.replace(/ tok\/s$/, ""));
+  addRow("Tokens per Second", rateText?.replace(/ tok\/s$/, ""));
   return {
     turns: plural(turns, "turn"),
     ...(covers && positive(stats.steps) ? { steps: plural(stats.steps, "step") } : {}),
@@ -121,9 +121,9 @@ export function deriveTokenUsage(usage: TaskUsage | undefined): TokenUsageView |
   const rows: TokenUsageView["rows"] = [];
   if (pct !== undefined) {
     const cached = cachedInput(usage);
-    rows.push({ label: "Cache hit", value: `${pct}%` });
-    rows.push({ label: "Uncached input", value: formatTokens(usage.input - cached) });
-    rows.push({ label: "Cached input", value: formatTokens(cached) });
+    rows.push({ label: "Cache Hit", value: `${pct}%` });
+    rows.push({ label: "Uncached Input", value: formatTokens(usage.input - cached) });
+    rows.push({ label: "Cached Input", value: formatTokens(cached) });
   } else if (positive(usage.input)) {
     rows.push({ label: "Input", value: formatTokens(usage.input) });
   }

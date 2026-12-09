@@ -1,9 +1,27 @@
 /** Small, injected controller so lifecycle decisions can be exercised without a VM. */
 export interface ControlTarget { key: string; label: string }
-export interface ControlVm { key: string; name: string; running: boolean; state: string }
+export interface ControlVm {
+  key: string;
+  name: string;
+  running: boolean;
+  state: string;
+  ready?: boolean;
+  desktopReady?: boolean;
+  problem?: string | null;
+  containerName?: string;
+  runtime?: string | null;
+}
+export interface ControlVmState {
+  container: string;
+  ready?: boolean;
+  desktopReady?: boolean;
+  problem?: string | null;
+  container_name?: string;
+  runtime?: string | null;
+}
 export interface ControlDeps<T extends ControlTarget> {
   targets(): T[];
-  status(target: T): Promise<{ container: string }>;
+  status(target: T): Promise<ControlVmState>;
   /** Optional: read every target's state in one pass, keyed by target key.
    *
    *  `status` is called once per target, and each call repeats the probes
@@ -12,10 +30,10 @@ export interface ControlDeps<T extends ControlTarget> {
    *  probes and N image probes for the same answers.  A caller that can share
    *  those probes passes `statusAll` and gets one shared pass instead.  A
    *  target the batch does not answer falls back to `status`. */
-  statusAll?(targets: T[]): Promise<Map<string, { container: string }>>;
+  statusAll?(targets: T[]): Promise<Map<string, ControlVmState>>;
   owner(target: T): string | undefined;
   busy(): boolean;
-  action(action: "stop" | "run" | "start", target: T): Promise<void>;
+  action(action: "stop" | "run" | "start" | "restart", target: T): Promise<void>;
   afterStop(target: T): void;
 }
 
@@ -111,9 +129,20 @@ export function createSystemControl<T extends ControlTarget>(deps: ControlDeps<T
   return {
     guard: () => guard(deps.targets()),
     async list(): Promise<ControlVm[]> {
-      return (await inspect(deps.targets())).map(({ target, state }) => ({
-        key: target.key, name: target.label, running: state.container === "running", state: state.container,
-      }));
+      return (await inspect(deps.targets())).map(({ target, state }) => {
+        const vm: ControlVm = {
+          key: target.key,
+          name: target.label,
+          running: state.container === "running",
+          state: state.container,
+        };
+        if (state.ready !== undefined) vm.ready = state.ready;
+        if (state.desktopReady !== undefined) vm.desktopReady = state.desktopReady;
+        if (state.problem !== undefined) vm.problem = state.problem;
+        if (state.container_name !== undefined) vm.containerName = state.container_name;
+        if (state.runtime !== undefined) vm.runtime = state.runtime;
+        return vm;
+      });
     },
     async stopAll(): Promise<{ stopped: boolean; note?: string }> {
       const targets = deps.targets();
@@ -144,11 +173,25 @@ export function createSystemControl<T extends ControlTarget>(deps: ControlDeps<T
       if (!shared) throw new ControlConflict("the shared Local VM is unavailable");
       const state = await deps.status(shared);
       if (state.container === "running") return { key: shared.key, name: shared.label, running: true, state: "running" };
+      if (state.container === "stopped") {
+        guard(targets);
+        await deps.action("restart", shared);
+        return { key: shared.key, name: shared.label, running: true, state: "running" };
+      }
       if (state.container !== "missing" && state.container !== "created") {
         throw new ControlConflict("This Local VM cannot safely resume.  Recreate it in Computer settings; its disk has been preserved.");
       }
       guard(targets);
       await deps.action(state.container === "created" ? "start" : "run", shared);
+      return { key: shared.key, name: shared.label, running: true, state: "running" };
+    },
+    async restartShared(): Promise<ControlVm> {
+      const targets = deps.targets();
+      guard(targets);
+      const shared = targets.find((target) => target.key === "shared");
+      if (!shared) throw new ControlConflict("the shared Local VM is unavailable");
+      guard(targets);
+      await deps.action("restart", shared);
       return { key: shared.key, name: shared.label, running: true, state: "running" };
     },
   };

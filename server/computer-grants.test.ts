@@ -7,6 +7,7 @@ import {
   resolveGrants,
   resolveTurnComputerMounts,
   computerSystemPrompt,
+  macSshSystemPrompt,
   vpsUnavailableHint,
   autoVpsOutageFailsTurn,
   hostToolPrefix,
@@ -1093,6 +1094,20 @@ describe("routine failure resiliency and unattended safety", () => {
       expect(hostShellGranted({ computers: ["cloud"], cloudBackend: "vps" }, cfg, null)).toBe(true);
       expect(hostShellGranted({ computers: ["cloud"], cloudBackend: "box" }, cfg, null)).toBe(false);
       expect(hostShellGranted({ computers: ["cloud"], cloudBackend: "vps" }, {}, null)).toBe(false);
+    });
+  });
+
+  describe("macSshSystemPrompt", () => {
+    it("is empty unless allowMacSsh is enabled", () => {
+      expect(macSshSystemPrompt()).toBe("");
+      expect(macSshSystemPrompt({ allowMacSsh: false })).toBe("");
+    });
+
+    it("instructs bots how to SSH into the owner's Mac using the configured alias", () => {
+      const prompt = macSshSystemPrompt({ allowMacSsh: true });
+      expect(prompt).toContain('ssh -o BatchMode=yes mac "<command>"');
+      const custom = macSshSystemPrompt({ allowMacSsh: true, macSshAlias: "jay-mac" });
+      expect(custom).toContain('ssh -o BatchMode=yes jay-mac "<command>"');
     });
   });
 });

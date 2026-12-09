@@ -1316,6 +1316,43 @@ describe("wakeContainerComputer", () => {
     expect(fake.calls.some((call) => call.startsWith("docker run "))).toBe(true);
   });
 
+  it("polls past initial CUA Driver startup delay when waking a Local VM", async () => {
+    const fake = wakeFake();
+    let driverAttempts = 0;
+    const delayedRun: CommandRunner = async (command, args) => {
+      const key = [command, ...args].join(" ");
+      if (key === statusProbe) {
+        driverAttempts += 1;
+        if (driverAttempts < 3) {
+          throw new Error(`Command failed: ${key}`);
+        }
+      }
+      return fake.run(command, args);
+    };
+    const stopped = await containerComputerStatus(fake.run, "linux");
+    const woken = await wakeContainerComputer(stopped, delayedRun, "linux", undefined, {
+      timeoutMs: 5_000,
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+    });
+    expect(driverAttempts).toBe(3);
+    expect(woken.ready).toBe(true);
+    expect(woken.desktopReady).toBe(true);
+  });
+
+  it("restarts a running Local VM by removing it and starting a fresh container", async () => {
+    const fake = wakeFake({ initialPhase: "running" });
+    const restarted = await containerComputerAction("restart", fake.run, "linux", undefined, {
+      timeoutMs: 1_000,
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+    });
+    expect(restarted.container).toBe("running");
+    expect(restarted.ready).toBe(true);
+    expect(fake.calls).toContain(`docker rm -f ${CONTAINER}`);
+    expect(fake.calls.some((call) => call.startsWith("docker run "))).toBe(true);
+  });
+
   it("reports a remove failure without attempting a run", async () => {
     const fake = wakeFake({ removeResult: new Error("rm refused") });
     const stopped = await containerComputerStatus(fake.run, "linux");

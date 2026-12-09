@@ -82,16 +82,16 @@ export type QuotaWindowsPayload = {
 const remoteQuotaWindowSchema = z.object({
   id: z.string(),
   provider: z.string(),
-  providerKey: z.string().optional(),
-  providerLabel: z.string().optional(),
-  via: z.string().optional(),
-  occurredAt: z.string().optional(),
-  source: z.string().optional(),
-  sourceApp: z.string(),
+  providerKey: z.string().nullable().optional().transform((v) => v ?? undefined),
+  providerLabel: z.string().nullable().optional().transform((v) => v ?? undefined),
+  via: z.string().nullable().optional().transform((v) => v ?? undefined),
+  occurredAt: z.string().nullable().optional().transform((v) => v ?? undefined),
+  source: z.string().nullable().optional().transform((v) => v ?? undefined),
+  sourceApp: z.string().nullable().transform((v) => v ?? ""),
   label: z.string(),
   modelId: z.string().nullable(),
-  modelType: z.string(),
-  window: z.string(),
+  modelType: z.string().nullable().transform((v) => v ?? ""),
+  window: z.string().nullable().transform((v) => v ?? ""),
   remainingPercent: z.number().nullable(),
   resetAt: z.string().nullable(),
   status: z.string(),
@@ -254,6 +254,7 @@ export class UsageQuotaPoller {
   /** The last local-path failure already reported, so a handoff that is
    *  broken — and stays broken — is logged once instead of every 30 s. */
   private localError: string | null = null;
+  private malformedWarn: string | null = null;
   private inFlight = false;
 
   private readonly readNativeQuota: typeof readLocalQuotaSnapshot;
@@ -437,6 +438,8 @@ export class UsageQuotaPoller {
           return;
         }
         const windows: RemoteQuotaWindow[] = [];
+        let dropped = 0;
+        let firstIssue = "";
         for (const row of parsed.data.windows) {
           const window = remoteQuotaWindowSchema.safeParse(row);
           if (window.success) {
@@ -444,8 +447,18 @@ export class UsageQuotaPoller {
             // unknown here and is zod-parsed per window in applyPayload.
             windows.push(window.data as RemoteQuotaWindow);
           } else {
-            console.warn("usage-quota: dropping a malformed /api/quota-windows row:", window.error.issues[0]?.message);
+            dropped += 1;
+            if (!firstIssue) firstIssue = window.error.issues[0]?.message ?? "invalid row";
           }
+        }
+        if (dropped > 0) {
+          const summary = `${dropped} row(s): ${firstIssue}`;
+          if (summary !== this.malformedWarn) {
+            this.malformedWarn = summary;
+            console.warn(`usage-quota: dropping ${dropped} malformed /api/quota-windows row(s): ${firstIssue}`);
+          }
+        } else {
+          this.malformedWarn = null;
         }
         this.applyPayload({ ...parsed.data, windows }, this.instancesProvider?.() ?? []);
         this.lastError = null;

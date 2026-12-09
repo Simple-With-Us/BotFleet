@@ -28,7 +28,7 @@ describe("ThreadStatsBar", () => {
     const html = render({ stats: stats(), usage: usage() });
     const t = text(html);
     expect(t).toContain("2 turns · 27 steps · 92 tok/s");
-    expect(t).toContain("645k tok · Cache hit 91%");
+    expect(t).toContain("645k tok · Cache Hit: 91%");
     expect(html).toContain('aria-label="Session Summary"');
     expect(html.match(/aria-haspopup="dialog"/g)).toHaveLength(2);
   });
@@ -71,7 +71,7 @@ describe("ThreadStatsBar", () => {
   it("leaves the cache hit out for an engine that reports none", () => {
     const t = text(render({ usage: usage({ cachedInput: undefined }) }));
     expect(t).toContain("645k tok");
-    expect(t).not.toContain("Cache hit");
+    expect(t).not.toContain("Cache Hit");
   });
 
   it("sheds tok/s first, then steps, then the cache hit as the footer narrows", () => {
@@ -86,7 +86,7 @@ describe("ThreadStatsBar", () => {
     };
     const rate = threshold("92 tok/s");
     const steps = threshold("27 steps");
-    const cache = threshold("Cache hit 91%");
+    const cache = threshold("Cache Hit: 91%");
     expect(rate).toBeDefined();
     expect(steps).toBeDefined();
     expect(cache).toBeDefined();

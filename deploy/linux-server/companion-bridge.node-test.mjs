@@ -153,6 +153,9 @@ test("the harness routes the bridge forwards are the sidecar's allowlist, patter
       "POST /^\\/api\\/update\\/check$/",
       "POST /^\\/api\\/update\\/run$/",
       "POST /^\\/api\\/companion\\/push-token$/",
+      "GET /^\\/api\\/local-computer$/",
+      "PATCH /^\\/api\\/local-computer\\/mac-ssh$/",
+      "POST /^\\/api\\/local-computer\\/(run|start|stop|restart|remove)$/",
     ].sort(),
   );
   for (const [method, path] of [
@@ -178,6 +181,22 @@ test("the harness routes the bridge forwards are the sidecar's allowlist, patter
     assert.equal(decision.status, 404);
   }
   assert.equal(bridgeRouteDecision("GET", "/api/update/status").ok, true);
+  // The Local VM rows stay closed here for the same reason in kind.  On the
+  // Mac the sidecar lets a paired phone monitor and control the owner's VM
+  // and toggle SSH access to the Mac itself; that is a grant over the
+  // owner's own machine, made to a device paired with that machine.  The
+  // bridge pairs a phone with a hosted harness instead, and it has no
+  // per-device grant for host control, so VM lifecycle actions and the Mac
+  // SSH toggle are not open for every paired phone through it.
+  for (const [method, path] of [
+    ["GET", "/api/local-computer"],
+    ["POST", "/api/local-computer/restart"],
+    ["PATCH", "/api/local-computer/mac-ssh"],
+  ]) {
+    const decision = bridgeRouteDecision(method, path);
+    assert.equal(decision.ok, false, `${method} ${path} is not a bridge route`);
+    assert.equal(decision.status, 404);
+  }
 });
 
 test("the two checked bodies use the sidecar's own routes and field lists", () => {

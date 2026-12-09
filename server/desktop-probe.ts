@@ -101,11 +101,17 @@ export interface DesktopProbeVerdict {
   unreachable: boolean;
 }
 
+/** Strip Node's `Command failed: <argv>` preamble from an `execFile` error
+ *  message so raw `docker exec -u cua -e ...` lines never leak into UI copy. */
+function stripCommandFailedLine(message: string): string {
+  return message.replace(/^Command failed:[^\n]*(?:\r?\n|$)/, "");
+}
+
 /** Decide what a failed desktop probe means.  `supervisorLog` is the tail of
  * the Driver's stderr log, or null when it could not be read. */
 export function judgeDesktopProbeFailure(error: ExecFailure, supervisorLog: string | null): DesktopProbeVerdict {
   const fromLog = supervisorLog ? realDriverProblems(supervisorLog) : "";
   if (fromLog) return { desktopError: fromLog, unreachable: false };
   if (isTransientProbeFailure(error)) return { desktopError: null, unreachable: true };
-  return { desktopError: realDriverProblems(error.message) || null, unreachable: false };
+  return { desktopError: realDriverProblems(stripCommandFailedLine(error.message)) || null, unreachable: false };
 }

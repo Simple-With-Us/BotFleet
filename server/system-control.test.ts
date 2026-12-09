@@ -6,7 +6,7 @@ function fixture() {
   const states = new Map([["shared", "running"], ["bot:a", "running"]]);
   let busy = false;
   let owner: string | undefined;
-  const action = vi.fn(async (kind: "stop" | "run" | "start", target: (typeof targets)[number]) => {
+  const action = vi.fn(async (kind: "stop" | "run" | "start" | "restart", target: (typeof targets)[number]) => {
     states.set(target.key, kind === "stop" ? "stopped" : "running");
   });
   const control = createSystemControl({
@@ -171,11 +171,18 @@ describe("system control", () => {
     ]);
   });
 
-  it("does not resume an existing stopped desktop", async () => {
+  it("recreates a stopped shared desktop via restart when startShared is called", async () => {
     const f = fixture();
     f.states.set("shared", "stopped");
-    await expect(f.control.startShared()).rejects.toThrow(/Recreate it in Computer settings/);
-    expect(f.action).not.toHaveBeenCalled();
+    await expect(f.control.startShared()).resolves.toMatchObject({ key: "shared", running: true, state: "running" });
+    expect(f.action.mock.calls.map(([kind, target]) => [kind, target.key])).toEqual([["restart", "shared"]]);
+  });
+
+  it("restarts the shared VM via restartShared", async () => {
+    const f = fixture();
+    f.states.set("shared", "running");
+    await expect(f.control.restartShared()).resolves.toMatchObject({ key: "shared", running: true, state: "running" });
+    expect(f.action.mock.calls.map(([kind, target]) => [kind, target.key])).toEqual([["restart", "shared"]]);
   });
 
   it("starts a never-started shared VM without recreating it", async () => {

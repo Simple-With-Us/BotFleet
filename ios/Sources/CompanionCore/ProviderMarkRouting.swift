@@ -74,6 +74,8 @@ public enum ProviderMarkRouting {
         // mcode is the same subscription read as a coding CLI, so it keeps the
         // MiniMax mark but announces as its own product name.
         case "mcode", "mcodeAgent": return "MiniMax Code"
+        case "muse", "museAgent": return "Muse"
+        case "zcode", "zcodeAgent", "zcodeAcp": return "ZCode"
         case "boxAgent": return "ASCII.dev Box"
         case "kimi", "kimiAgent": return "Kimi"
         case "droid", "droidAgent": return "Droid"

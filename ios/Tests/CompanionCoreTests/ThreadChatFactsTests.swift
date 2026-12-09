@@ -78,7 +78,7 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertNil(ThreadChatFacts.formatRate(-3))
         let slow = ThreadChatFacts.deriveSessionStats(stats(turns: 1, tpsTokens: 10, tpsMs: 300_000), usage: usage(turns: 1))
         XCTAssertNil(slow?.rate)
-        XCTAssertFalse(slow?.rows.map(\.label).contains("Tokens per second") ?? true)
+        XCTAssertFalse(slow?.rows.map(\.label).contains("Tokens per Second") ?? true)
     }
 
     func testSessionStatsBuildsTheChipAndLeavesUnknownRowsOut() {
@@ -89,7 +89,7 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(view?.turns, "2 turns")
         XCTAssertEqual(view?.steps, "27 steps")
         XCTAssertEqual(view?.rate, "92 tok/s")
-        XCTAssertEqual(view?.rows.map(\.label), ["Model time", "Tool time", "Average time to first model output", "Tokens per second"])
+        XCTAssertEqual(view?.rows.map(\.label), ["Model Time", "Tool Time", "Average Time to First Output", "Tokens per Second"])
         XCTAssertEqual(view?.rows.map(\.value), ["4m40s", "22m16s", "1.5s", "92"])
         XCTAssertNil(view?.note)
 
@@ -105,10 +105,10 @@ final class ThreadChatFactsTests: XCTestCase {
             stats(modelMs: 1_000, ttftMsSum: 500, ttftSamples: 0, tpsTokens: 100, tpsMs: 0),
             usage: usage(turns: 1)
         )
-        XCTAssertEqual(untimed?.rows.map(\.label), ["Model time"])
+        XCTAssertEqual(untimed?.rows.map(\.label), ["Model Time"])
 
         let quick = ThreadChatFacts.deriveSessionStats(stats(steps: 1, modelMs: 900), usage: usage(turns: 1))
-        XCTAssertEqual(quick?.rows, [ThreadChatFacts.Row(label: "Model time", value: "900ms"), ThreadChatFacts.Row(label: "Tool time", value: "0ms")])
+        XCTAssertEqual(quick?.rows, [ThreadChatFacts.Row(label: "Model Time", value: "900ms"), ThreadChatFacts.Row(label: "Tool Time", value: "0ms")])
         XCTAssertEqual(quick?.steps, "1 step")
         XCTAssertEqual(ThreadChatFacts.deriveSessionStats(stats(turns: 1, modelMs: 10), usage: usage(turns: 1))?.turns, "1 turn")
 
@@ -119,11 +119,11 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(partial?.turns, "7 turns")
         XCTAssertNil(partial?.steps)
         XCTAssertEqual(partial?.note, "Timing covers 2 of 7 turns")
-        XCTAssertTrue(partial?.rows.contains(.init(label: "Average time to first model output", value: "1.5s")) ?? false)
+        XCTAssertTrue(partial?.rows.contains(.init(label: "Average Time to First Output", value: "1.5s")) ?? false)
     }
 
     func testFirstModelOutputShowsOnlyPartialSampleCoverage() {
-        let label = "Average time to first model output"
+        let label = "Average Time to First Output"
         for (samples, value) in [(1, "750ms · 1 sample"), (2, "750ms · 2 samples")] {
             let view = ThreadChatFacts.deriveSessionStats(
                 stats(turns: 3, ttftMsSum: 750 * Double(samples), ttftSamples: samples),
@@ -151,7 +151,7 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(full?.total, "645k tok")
         XCTAssertEqual(full?.cacheHit, "91%")
         XCTAssertEqual(full?.headline, "645k tokens")
-        XCTAssertEqual(full?.rows.map(\.label), ["Cache hit", "Uncached input", "Cached input", "Output", "Cost"])
+        XCTAssertEqual(full?.rows.map(\.label), ["Cache Hit", "Uncached Input", "Cached Input", "Output", "Cost"])
         XCTAssertEqual(full?.rows.map(\.value), ["91%", "54k", "546k", "45k", "$1.23"])
 
         XCTAssertNil(ThreadChatFacts.deriveTokenUsage(nil))
@@ -162,7 +162,7 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(plain?.rows.map(\.label), ["Input", "Output"])
 
         let dsh = ThreadChatFacts.deriveTokenUsage(usage(input: 5_000, output: 0, cachedInput: 0, costUsd: nil, turns: 1))
-        XCTAssertEqual(dsh?.rows.map(\.label), ["Cache hit", "Uncached input", "Cached input"])
+        XCTAssertEqual(dsh?.rows.map(\.label), ["Cache Hit", "Uncached Input", "Cached Input"])
         XCTAssertEqual(dsh?.rows.first?.value, "0%")
 
         let free = ThreadChatFacts.deriveTokenUsage(usage(input: 100, output: 10, costUsd: 0, turns: 1))
@@ -185,12 +185,16 @@ final class ThreadChatFactsTests: XCTestCase {
             ),
             startedText: "Nov 14, 4:13 PM"
         )
-        XCTAssertEqual(full.headline, "Replying · Claude · claude-opus")
-        XCTAssertEqual(full.context, "Started Nov 14, 4:13 PM · 12 messages")
+        XCTAssertEqual(full.headline, "Replying · claude-opus")
+        XCTAssertEqual(full.summaryLine, "645k tok · Cache Hit: 91% · $1.23 · 2 turns · 27 steps · 92 tok/s")
+        XCTAssertEqual(full.context, "Started: Nov 14, 4:13 PM · 12 messages")
         XCTAssertEqual(full.sessionLine, "2 turns · 27 steps · 92 tok/s")
         XCTAssertEqual(full.sessionAccessibility, "Session Statistics: 2 turns, 27 steps, 92 tok/s")
-        XCTAssertEqual(full.tokenLine, "645k tok · Cache hit 91% · $1.23")
+        XCTAssertEqual(full.tokenLine, "645k tok · Cache Hit: 91% · $1.23")
         XCTAssertEqual(full.tokenAccessibility, "Token Usage: 645k tok, cache hit 91%, cost $1.23")
+        XCTAssertTrue(full.details.contains(.init(label: "Engine", value: "Claude")))
+        XCTAssertTrue(full.details.contains(.init(label: "Started", value: "Nov 14, 4:13 PM")))
+        XCTAssertTrue(full.details.contains(.init(label: "Messages", value: "12")))
         XCTAssertTrue(full.hasContent)
 
         let idle = ThreadChatFacts.make(
@@ -200,13 +204,15 @@ final class ThreadChatFactsTests: XCTestCase {
             task: nil,
             startedText: nil
         )
-        XCTAssertEqual(idle.headline, "Idle · gpt")
+        XCTAssertEqual(idle.headline, "gpt")
+        XCTAssertNil(idle.summaryLine)
         XCTAssertNil(idle.sessionLine)
         XCTAssertNil(idle.tokenLine)
         XCTAssertNil(idle.context)
 
         let older = ThreadChatFacts.make(status: nil, model: nil, engine: nil, task: task(usage: usage(input: 100, output: 10, turns: 1)), startedText: nil)
         XCTAssertNil(older.headline)
+        XCTAssertEqual(older.summaryLine, "110 tok")
         XCTAssertNil(older.sessionLine)
         XCTAssertEqual(older.tokenLine, "110 tok")
         XCTAssertFalse(older.details.contains { $0.label == "Cost" })

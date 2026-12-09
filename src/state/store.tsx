@@ -594,6 +594,8 @@ export interface ConfigStatus {
     shareCliCredentials?: boolean;
     shareGpgPrivateKeys?: boolean;
     allowHostTerminal?: boolean;
+    allowMacSsh?: boolean;
+    macSshAlias?: string;
   };
   opencodeGo?: { configured: boolean };
   /** Voice (MiniMax). `configured` = a key is saved; `ready` = a key AND

@@ -22,12 +22,32 @@ public struct MacControlVm: Codable, Equatable, Sendable, Identifiable {
     public let name: String
     public let running: Bool
     public let state: String
+    public let ready: Bool?
+    public let desktopReady: Bool?
+    public let problem: String?
+    public let containerName: String?
+    public let runtime: String?
 
-    public init(key: String, name: String, running: Bool, state: String) {
+    public init(
+        key: String,
+        name: String,
+        running: Bool,
+        state: String,
+        ready: Bool? = nil,
+        desktopReady: Bool? = nil,
+        problem: String? = nil,
+        containerName: String? = nil,
+        runtime: String? = nil
+    ) {
         self.key = key
         self.name = name
         self.running = running
         self.state = state
+        self.ready = ready
+        self.desktopReady = desktopReady
+        self.problem = problem
+        self.containerName = containerName
+        self.runtime = runtime
     }
 
     public var id: String { key }
@@ -80,10 +100,12 @@ public struct MacControlStatus: Codable, Equatable, Sendable {
     /// A shared VM the harness has not created yet, or one that is stopped,
     /// can be started.  Anything else is in a state the route would refuse.
     public var canStartSharedVM: Bool {
-        ["missing", "created"].contains(sharedVM?.state ?? "")
+        ["missing", "created", "stopped"].contains(sharedVM?.state ?? "")
     }
 
     public var canStopSharedVM: Bool { isSharedVMRunning }
+
+    public var canRestartSharedVM: Bool { sharedVM != nil }
 
     /// The blocking work as one sentence, or `nil` when nothing is in flight.
     ///
@@ -139,6 +161,7 @@ public enum MacControlStatusError: LocalizedError, Equatable, Sendable {
 public final class MacControlStatusClient: @unchecked Sendable {
     public static let statusPath = "/api/system/control"
     public static let startSharedVMPath = "/api/system/control/vms/start"
+    public static let restartSharedVMPath = "/api/system/control/vms/restart"
     public static let stopLocalVMsPath = "/api/system/control/vms/stop"
 
     /// A status read can take a while:  the harness asks its container
@@ -176,6 +199,12 @@ public final class MacControlStatusClient: @unchecked Sendable {
     @discardableResult
     public func startSharedVM() async throws -> String {
         try await postVMAction(Self.startSharedVMPath, started: true)
+    }
+
+    /// Recreates and starts the shared Local VM with current workspace ACLs and config.
+    @discardableResult
+    public func restartSharedVM() async throws -> String {
+        try await postVMAction(Self.restartSharedVMPath, started: true)
     }
 
     /// Stops every Local VM the harness manages.
