@@ -1,4 +1,5 @@
 import type { Message } from "./store.ts";
+import { fileCommentBlock } from "../shared/file-comment.ts";
 
 const MAX_REPLY_EXCERPT = 900;
 
@@ -40,10 +41,22 @@ export function promptWithReply(text: string, target: Message | undefined, userN
   ].join("\n");
 }
 
+/**
+ * The comments a message carried, as the prompt block that carries them.
+ *
+ * The quotes are data and the notes are the person's words; the block keeps
+ * that boundary, so a replayed conversation reads the way the turn did.
+ */
+function commentsBlock(message: Message): string {
+  return message.fileComments?.length ? fileCommentBlock(message.fileComments) : "";
+}
+
 /** Compact relationship marker used while replaying room/direct history. */
 export function transcriptText(message: Message, messagesById: ReadonlyMap<string, Message>, userName = "User"): string {
-  if (!message.text || !message.replyToId) return message.text ?? "";
+  const block = commentsBlock(message);
+  const withBlock = (text: string): string => (block ? `${text}\n\n${block}` : text);
+  if (!message.text || !message.replyToId) return withBlock(message.text ?? "");
   const target = messagesById.get(message.replyToId);
-  if (!target?.text) return message.text;
-  return `[replying to ${replySpeaker(target, userName)}: “${replyExcerpt(target.text, 220)}”]\n${message.text}`;
+  if (!target?.text) return withBlock(message.text);
+  return withBlock(`[replying to ${replySpeaker(target, userName)}: “${replyExcerpt(target.text, 220)}”]\n${message.text}`);
 }

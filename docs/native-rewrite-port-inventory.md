@@ -65,6 +65,7 @@ cutover (BF-2498), signing/TCC (BF-2499).
 | `server/index.ts` (composition root: routes, boot wiring, harness entry) | Wiring collapses into `LifecycleService` BF-2497 and the Phase 5 actors; the file itself retires BF-2515 |
 | `server/cli-failure.ts`, `server/cli-probe-env.ts`, `server/stderr-excerpt.ts`, `server/host-dispatch-hot.ts` | Engine support (failure wording, credential-free probe env, shared host probe) → `EngineDriver` BF-2504 |
 | `server/attachments.ts` | Composer attachment staging → `EngineDriver` tool lane BF-2504 |
+| `server/file-comment.ts` | The file-comment request boundary: the schemas that parse one comment and the check that it names a file the conversation referenced → `EngineDriver` tool lane BF-2504 |
 | `server/bot-desktop-session.ts` | Shared-desktop identity → `CUAEngine` BF-2509, beside the `local-vm-*` rows |
 | `server/cloud-backend.ts` | Cloud-backend switch guard → per-bot switch BF-2508 |
 | `server/data-dir.ts`, `server/harness-ports.ts` | Data-root and port-ladder rules → app startup BF-2497 (twins of `electron/app-paths.mjs` and the `main.mjs` ladder) |

@@ -53,6 +53,10 @@ interface QueuedItem {
   messageId: string;
   text: string;
   prompt: string;
+  /** Comments the person left on a file this line referenced.  They wait with
+   *  the line, so a message that had to queue behind a running turn keeps
+   *  its comments when it is finally answered. */
+  fileComments?: Message["fileComments"];
   clientNonce?: string;
   replyToId?: string;
   linqChatId?: string;
@@ -147,6 +151,7 @@ export function queueSteeredMessage(
   text: string,
   options: {
     prompt?: string;
+    fileComments?: Message["fileComments"];
     clientNonce?: string;
     replyToId?: string;
     linqChatId?: string;
@@ -171,6 +176,7 @@ export function queueSteeredMessage(
     replyToId: options.replyToId,
     linqChatId: options.linqChatId,
   };
+  if (options.fileComments?.length) item.fileComments = options.fileComments;
   if (options.clientNonce) item.clientNonce = options.clientNonce;
   if (options.relayed) item.relayed = true;
   items.push(item);
@@ -282,6 +288,7 @@ function drainSteeredMessagesPass(
         replyToId: item.replyToId,
         queueId: item.messageId,
         automationSource: item.automationSource,
+        fileComments: item.fileComments,
       };
       if (item.clientNonce) message.clientNonce = item.clientNonce;
       appended.push(store.appendMessage(threadId, message));

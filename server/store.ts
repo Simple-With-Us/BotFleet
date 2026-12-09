@@ -30,6 +30,7 @@ import type { RoutineRequestCardData } from "../shared/routine-request.ts";
 import { interruptedHelper, type HelperTranscript } from "../shared/helpers.ts";
 import type { ToolKind } from "../shared/tool-activity.ts";
 import type { ContextInjectionRef } from "../shared/context-injection.ts";
+import type { FileComment } from "../shared/file-comment.ts";
 import {
   simpleMergeConflicts,
   simpleMergeRefusal,
@@ -170,6 +171,12 @@ export interface Message {
   recording?: { path: string; mime: "audio/wav"; transcript: string; engine: "apple-on-device" };
   /** Corrections are annotations, not edits to the audio or original transcript. */
   recordingReview?: { correction?: string; comment?: string; updatedAt: number };
+  /** Comments the person left on a file this message referenced: where in
+   *  the file the selection sits, the exact quoted text, and what the person
+   *  wrote about it.  Stored beside the message rather than inside its text,
+   *  so the bubble stays the person's words and the prompt can fold the
+   *  quotes in as data (shared/file-comment.ts). */
+  fileComments?: FileComment[];
   /** Reserved for a later configured translator; never implies a translation ran. */
   translation?: { language: string; text: string; provider: string };
   card?: OptionCardData;
