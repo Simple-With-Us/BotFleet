@@ -207,6 +207,27 @@ describe("classifyVersionProbeFailure", () => {
     expect(failed).toEqual({ kind: "failed", reason: "`mcode --version` failed (exit 1)" });
     expect(classifyVersionProbeFailure(null, "mcode", "MiniMax Code", 40, 20_000).kind).toBe("failed");
   });
+
+  it("classifies read-only filesystem errors (EROFS) on version probes as setup problems", () => {
+    expect(classifyVersionProbeFailure(errno("EROFS"), "mcode", "MiniMax Code", 40, 20_000)).toEqual({
+      kind: "setup",
+      reason: "`mcode` cannot write to its runtime directory (read-only filesystem)",
+    });
+    const exit1 = Object.assign(new Error("Command failed"), { code: 1 });
+    expect(
+      classifyVersionProbeFailure(
+        exit1,
+        "mcode",
+        "MiniMax Code",
+        40,
+        20_000,
+        "Error: EROFS: read-only file system, mkdir '/home/user/.minimax-code/.mcode-active'",
+      ),
+    ).toEqual({
+      kind: "setup",
+      reason: "`mcode` cannot write to its runtime directory (read-only filesystem)",
+    });
+  });
 });
 
 describe("LastKnownAnswer", () => {

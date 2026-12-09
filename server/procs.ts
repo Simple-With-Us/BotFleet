@@ -360,20 +360,32 @@ export type VersionProbeFailure =
   /** The CLI ran and failed on its own: report it, do not retry blindly. */
   | { kind: "failed"; reason: string };
 
+function isReadOnlyFilesystemError(err: Error | null, stderr?: string): boolean {
+  // SAFETY: execFile errno exceptions attach optional string `code` and `stderr` properties.
+  const e = err as (NodeJS.ErrnoException & { stderr?: string }) | null;
+  if (e?.code === "EROFS") return true;
+  const text = `${stderr ?? ""} ${e?.stderr ?? ""} ${e?.message ?? ""}`;
+  return /\bEROFS\b|read-only file system/i.test(text);
+}
+
 /** Classify a `--version` probe that produced no version.
  *
- * Only a spawn failure the user must fix (ENOENT, EACCES, a shebang whose
- * interpreter is missing) reads as "CLI not found".  A probe that ran out of
- * time — or printed nothing by the time its deadline passed — is transient:
- * the CLI is there, the Mac was just too busy to hear back. */
+ * Only a spawn failure the user must fix (ENOENT, EACCES, EROFS, a shebang whose
+ * interpreter is missing) reads as "CLI not found" or a setup problem.  A probe
+ * that ran out of time — or printed nothing by the time its deadline passed — is
+ * transient: the CLI is there, the host was just too busy to hear back. */
 export function classifyVersionProbeFailure(
   err: Error | null,
   cli: string,
   engine: string,
   elapsedMs: number,
   timeoutMs: number,
+  stderr?: string,
 ): VersionProbeFailure {
   const e = err as (NodeJS.ErrnoException & { status?: unknown; signal?: unknown }) | null;
+  if (isReadOnlyFilesystemError(err, stderr)) {
+    return { kind: "setup", reason: `\`${cli}\` cannot write to its runtime directory (read-only filesystem)` };
+  }
   if (e && typeof e.code === "string") {
     const spawn = describeSpawnFailure(e, cli);
     if (spawn.setup) {
@@ -402,11 +414,18 @@ export function classifyVersionProbeFailure(
 /** One log line per failed engine probe: which engine, which command, why,
  * and how long it took.  Never stdout or stderr — those can carry account
  * details — only the error's shape. */
-export function logProbeFailure(engine: string, command: string, err: Error | null, elapsedMs: number): void {
+export function logProbeFailure(
+  engine: string,
+  command: string,
+  err: Error | null,
+  elapsedMs: number,
+  stderr?: string,
+): void {
   const e = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string | null; timedOut?: boolean }) | null;
   const parts: string[] = [];
   if (e?.timedOut) parts.push("timed out");
   if (e?.code !== undefined && e?.code !== null) parts.push(`code=${String(e.code)}`);
+  if (isReadOnlyFilesystemError(err, stderr)) parts.push("erofs");
   if (e?.killed) parts.push("killed");
   if (e?.signal) parts.push(`signal=${e.signal}`);
   if (!e) parts.push("no output");
