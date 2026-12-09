@@ -25,6 +25,11 @@ public struct MacRootView: View {
                 MacDetailChatView(inputText: $session.composerDraft)
                     .frame(minWidth: 400)
 
+                if session.sideConversation != nil {
+                    MacSideQuestionView()
+                        .frame(minWidth: 280, idealWidth: 340)
+                }
+
                 if session.showCuaViewer {
                     MacCuaInspectorView()
                         .frame(minWidth: 320, idealWidth: 380)
@@ -1055,15 +1060,34 @@ struct MacComposerBar: View {
     let inputFocus: FocusState<MacConversationInput?>.Binding
 
     private var canSend: Bool {
-        session.canSubmitMessage && (
+        session.canSubmitMessage && !emptySideQuestion && (
             !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !session.pendingAttachments.isEmpty
         )
     }
 
+    /// The question a `/btw ` line carries, when the window can ask one.
+    private var sideQuestion: String? {
+        guard session.canAskSideQuestion else { return nil }
+        return SideQuestionCommand.question(in: inputText)
+    }
+
+    /// A `/btw` line with no question in it.  The command is recognised, so
+    /// the line must not go out as a message, and the caption says what is missing.
+    private var emptySideQuestion: Bool {
+        guard session.canAskSideQuestion, sideQuestion == nil else { return false }
+        return inputText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == SideQuestionCommand.word
+    }
+
+    private var sendLabel: String {
+        sideQuestion == nil ? "Send Message" : "Ask Side Question"
+    }
+
     private var sendHelp: String {
         if !session.status.isConnected { return "Reconnect to send messages" }
         if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
+        if emptySideQuestion { return "Add a question after /btw" }
+        if sideQuestion != nil { return "Ask Side Question (⌘Return)" }
         return "Send message (⌘Return)"
     }
 
@@ -1071,6 +1095,20 @@ struct MacComposerBar: View {
         VStack(alignment: .leading, spacing: 6) {
             if let routeBanner = session.voiceRouteBanner {
                 Text(routeBanner)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 12)
+            }
+
+            if session.isAskingSideQuestion, session.sideConversation == nil {
+                Text("Asking beside the conversation…")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 12)
+            }
+
+            if emptySideQuestion {
+                Text("Add a question after /btw to ask beside the conversation.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 12)
@@ -1153,6 +1191,15 @@ struct MacComposerBar: View {
                     Button(action: {
                         guard let target = session.composerTarget else { return }
                         let text = inputText
+                        if let question = sideQuestion {
+                            Task {
+                                let asked = await session.askSideQuestion(question, to: target)
+                                if asked, session.composerTarget == target, inputText == text {
+                                    inputText = ""
+                                }
+                            }
+                            return
+                        }
                         Task {
                             let sent = await session.sendMessage(text, to: target)
                             if sent, session.composerTarget == target, inputText == text {
@@ -1168,7 +1215,7 @@ struct MacComposerBar: View {
                     .buttonStyle(.plain)
                     .disabled(!canSend)
                     .keyboardShortcut(.return, modifiers: [.command])
-                    .accessibilityLabel("Send Message")
+                    .accessibilityLabel(sendLabel)
                     .help(sendHelp)
                 }
             }
