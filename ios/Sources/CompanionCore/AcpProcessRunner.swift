@@ -966,6 +966,7 @@ private actor AcpRpcSessionCoordinator {
     private var activePromptRequestId: Int?
     private var activePromptIdleSeconds: TimeInterval?
     private var activePromptIdleTask: Task<Void, Never>?
+    private var promptIdleGeneration: UInt64 = 0
     private var permissionWaitDepth: Int = 0
     private var promptSent: Bool = false
     private var settled: Bool = false
@@ -1003,6 +1004,7 @@ private actor AcpRpcSessionCoordinator {
             task.cancel()
         }
         pendingTimeoutTasks.removeAll()
+        promptIdleGeneration &+= 1
         activePromptIdleTask?.cancel()
         activePromptIdleTask = nil
         activePromptRequestId = nil
@@ -1012,6 +1014,7 @@ private actor AcpRpcSessionCoordinator {
     private func clearTimers(for id: Int) {
         pendingTimeoutTasks.removeValue(forKey: id)?.cancel()
         if activePromptRequestId == id {
+            promptIdleGeneration &+= 1
             activePromptIdleTask?.cancel()
             activePromptIdleTask = nil
             activePromptRequestId = nil
@@ -1020,6 +1023,7 @@ private actor AcpRpcSessionCoordinator {
     }
 
     private func armPromptIdleTimer() {
+        promptIdleGeneration &+= 1
         activePromptIdleTask?.cancel()
         activePromptIdleTask = nil
         guard permissionWaitDepth == 0,
@@ -1028,6 +1032,7 @@ private actor AcpRpcSessionCoordinator {
               pendingRequests[requestId] != nil else {
             return
         }
+        let generation = promptIdleGeneration
         let idleNs = Self.nanoseconds(for: idleSeconds)
         activePromptIdleTask = Task { [weak self] in
             do {
@@ -1035,11 +1040,13 @@ private actor AcpRpcSessionCoordinator {
             } catch {
                 return
             }
+            guard !Task.isCancelled else { return }
             await self?.expirePendingRequest(
                 id: requestId,
                 method: "session/prompt",
                 timeoutSeconds: idleSeconds,
-                isIdle: true
+                isIdle: true,
+                idleGeneration: generation
             )
         }
     }
@@ -1064,8 +1071,17 @@ private actor AcpRpcSessionCoordinator {
         id: Int,
         method: String,
         timeoutSeconds: TimeInterval,
-        isIdle: Bool
+        isIdle: Bool,
+        idleGeneration: UInt64? = nil
     ) {
+        guard !Task.isCancelled else { return }
+        if isIdle {
+            guard permissionWaitDepth == 0,
+                  activePromptRequestId == id,
+                  idleGeneration == promptIdleGeneration else {
+                return
+            }
+        }
         guard let cont = pendingRequests.removeValue(forKey: id) else {
             clearTimers(for: id)
             return
@@ -1345,6 +1361,7 @@ private actor AcpRpcSessionCoordinator {
             decision = .allow
         } else if let permissionHandler {
             permissionWaitDepth += 1
+            promptIdleGeneration &+= 1
             activePromptIdleTask?.cancel()
             activePromptIdleTask = nil
             decision = await permissionHandler(reqId, toolName, description)
