@@ -238,7 +238,7 @@ export function filesFromClipboard(data: ClipboardFileSource | null | undefined)
  * have produced, so it runs through the one intake path.  Null when the
  * payload is empty or undecodable. */
 export function fileFromNativeClipboardImage(payload: { pngBase64?: unknown } | null | undefined): File | null {
-  if (!payload || typeof payload.pngBase64 !== "string" || payload.pngBase64.length === 0) return null;
+  if (!payload || !isJsonString(payload.pngBase64) || payload.pngBase64.length === 0) return null;
   try {
     const binary = atob(payload.pngBase64);
     const bytes = new Uint8Array(binary.length);
