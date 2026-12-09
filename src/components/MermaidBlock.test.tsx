@@ -18,7 +18,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
-import { MermaidBlock } from "./MermaidBlock";
+import { MermaidBlock, diagramIsSaveable } from "./MermaidBlock";
 
 const SRC = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "MermaidBlock.tsx"), "utf8");
 
@@ -73,5 +73,26 @@ describe("MermaidBlock", () => {
     const settleEffect = SRC.slice(SRC.indexOf("useEffect(() => {"), SRC.indexOf("if (streaming) {"));
     expect(settleEffect).toContain("setSvg(null)");
     expect(settleEffect).toContain("setError(null)");
+  });
+
+  it("offers the diagram as a file, disabled until an SVG exists for the source on screen", () => {
+    const html = renderToStaticMarkup(
+      createElement(MermaidBlock, { code: "flowchart LR\n  Ship-->Sea", streaming: false }),
+    );
+    expect(html).toContain('aria-label="Save Diagram as SVG"');
+    expect(html).toContain("disabled");
+  });
+
+  it("saves only the SVG that was rendered from the source on screen", () => {
+    expect(diagramIsSaveable("<svg/>", "graph TD", "graph TD")).toBe(true);
+    expect(diagramIsSaveable("<svg/>", "graph TD", "graph LR")).toBe(false);
+    expect(diagramIsSaveable(null, "graph TD", "graph TD")).toBe(false);
+    expect(diagramIsSaveable("<svg/>", null, "graph TD")).toBe(false);
+  });
+
+  it("saves the rendered SVG, never the fence source", () => {
+    expect(SRC).toContain('downloadTextFile("diagram.svg", svg, "image/svg+xml;charset=utf-8")');
+    expect(SRC).toContain("if (canSave && svg)");
+    expect(SRC).not.toContain("writeText(svg)");
   });
 });

@@ -1959,6 +1959,7 @@
     {"path":"src/lib/data-faults.ts","category":"ui-build","reason":"Import from src/components/DataFaultBanner.tsx"},
     {"path":"src/lib/default-model-slots.ts","category":"ui-build","reason":"Import from src/components/FleetModelsSection.tsx"},
     {"path":"src/lib/desktop.ts","category":"ui-build","reason":"Import from src/components/DesktopCapabilities.tsx"},
+    {"path":"src/lib/download-file.ts","category":"ui-build","reason":"Import from src/components/MermaidBlock.tsx"},
     {"path":"src/lib/drafts.ts","category":"ui-build","reason":"Import from src/components/Sidebar.tsx"},
     {"path":"src/lib/engine-capabilities.tsx","category":"ui-build","reason":"Import from src/components/EngineCallout.tsx"},
     {"path":"src/lib/engine-key-config.ts","category":"ui-build","reason":"Import from src/components/ApiKeys.tsx"},
