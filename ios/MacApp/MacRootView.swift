@@ -49,6 +49,9 @@ public struct MacRootView: View {
         .sheet(isPresented: $session.isPresentingResourceTriggers) {
             MacResourceTriggersView()
         }
+        .sheet(isPresented: $session.isPresentingWebhooks) {
+            MacWebhooksView()
+        }
         .alert(
             session.botToDelete.map { "Delete \($0.bot.name)?" } ?? "Delete Bot?",
             isPresented: Binding(
