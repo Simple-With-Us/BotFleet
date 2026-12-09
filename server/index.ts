@@ -323,6 +323,7 @@ import {
 import { waitForComputerCall } from "./computer-call-gate.ts";
 import { shouldMountLocalComputer } from "./local-routing.ts";
 import {
+  sidebarSectionOrderSchema,
   applyAgentProxyEnv,
   ensureDirs,
   instanceConfigs,
@@ -11990,6 +11991,7 @@ function configStatus() {
       lastAppFingerprint: cfg.autoUpdate?.lastAppFingerprint ?? null,
     },
     terminology: cfg.terminology ?? DEFAULT_ROOM_TERMINOLOGY,
+    sidebarSectionOrder: cfg.sidebarSectionOrder ?? [],
     // Resolved here so the Mac app and the phone render the same words
     // without each re-deriving them from the key and drifting apart.
     roomLabels: resolveRoomLabels(cfg.terminology, cfg.terminologyCustom),
@@ -19435,6 +19437,22 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
     // Same reason as terminology: a layout word is not a credential, so the
     // phone gets its own route rather than write access to /api/config.
+    // The order of the sidebar's sections.  Every surface that shows
+    // sections reads this one list, so the Mac and the phone agree on the
+    // order.  It has its own narrow route, because /api/config carries the
+    // API keys and stays write-closed to a paired device.
+    if (method === "PATCH" && path === "/api/sidebar-section-order") {
+      const body = await readBody(req);
+      const parsed = sidebarSectionOrderSchema.safeParse(body?.order);
+      if (!parsed.success) {
+        return json(res, 400, { error: "Send the section order as a list of names." });
+      }
+      cfg.sidebarSectionOrder = parsed.data;
+      saveConfig({ sidebarSectionOrder: parsed.data });
+      const status = configStatus();
+      broadcast({ kind: "config", ...status });
+      return json(res, 200, status);
+    }
     if (method === "PATCH" && path === "/api/conversation-mode") {
       const body = await readBody(req);
       const patch = parseConfigPatch({ conversationMode: body.conversationMode });

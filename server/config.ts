@@ -439,6 +439,21 @@ export const ttsConfigSchema = z.object({
 
 export type TtsConfig = z.infer<typeof ttsConfigSchema>;
 
+/** A section name is at most this long:  the phone and the Mac both refuse a
+ *  longer one, and the harness stores what it is given. */
+export const SECTION_NAME_MAX_LENGTH = 60;
+
+/** The saved order of the sidebar's sections.  An empty list is the same as
+ *  no list:  the sections are ordered by name.
+ *
+ *  Every surface compares the saved names with the trimmed names of the bots
+ *  and rooms that sit in them, so a name with a space at either end would
+ *  never match and would silently do nothing.  The names are trimmed here,
+ *  and a name that is blank once trimmed is refused:  it names no section. */
+export const sidebarSectionOrderSchema = z
+  .array(z.string().trim().min(1).max(SECTION_NAME_MAX_LENGTH))
+  .max(200);
+
 const appConfigSchema = z.object({
   deleteInstance: optionalText,
   xai: z.object({ key: optionalText, url: optionalText, credentialStorage: externalCredentialStorage }).optional(),
@@ -755,6 +770,10 @@ const appConfigSchema = z.object({
   }).strict().optional(),
   features: featureConfigSchema.optional(),
   conversationMode: z.enum(STORED_CONVERSATION_MODES).optional(),
+  // The order of the sidebar's sections.  Every surface that shows sections
+  // reads this one list, so the Mac and the phone agree on the order.
+  // Absent means the sections are ordered by name.
+  sidebarSectionOrder: sidebarSectionOrderSchema.optional(),
   busySendDefault: z.enum(BUSY_SEND_DEFAULTS).optional(),
   terminology: z
     .enum(["channels", "groups", "projects", "apps", "topics", "repos", "custom"])
@@ -1041,6 +1060,8 @@ export interface AppConfig {
   };
   /** How the roster and threads are laid out.  Absent means simple. */
   conversationMode?: ConversationMode;
+  /** The order of the sidebar's sections, shared by every surface. */
+  sidebarSectionOrder?: string[];
   /** Default delivery while a bot turn is busy.  Absent means steer-first. */
   busySendDefault?: BusySendDefault;
   /** What this person calls a room: one of the presets, or "custom" with a
@@ -2691,6 +2712,7 @@ function mergeConfigPatch(raw: Record<string, unknown>, checkedPatch: CheckedCon
   if (checkedPatch.conversationMode !== undefined) disk.conversationMode = checkedPatch.conversationMode;
   if (checkedPatch.busySendDefault !== undefined) disk.busySendDefault = checkedPatch.busySendDefault;
   if (checkedPatch.terminology !== undefined) disk.terminology = checkedPatch.terminology;
+  if (checkedPatch.sidebarSectionOrder !== undefined) disk.sidebarSectionOrder = checkedPatch.sidebarSectionOrder;
   if (checkedPatch.terminologyCustom !== undefined) disk.terminologyCustom = checkedPatch.terminologyCustom;
   if (checkedPatch.deleteInstance) {
     const currentInstances = jsonObjectSchema.safeParse(disk.instances);
