@@ -32,6 +32,10 @@ const concurrencySchema = z.object({ group: z.string(), "cancel-in-progress": z.
 const releaseWorkflowSchema = z.object({
   concurrency: concurrencySchema,
   on: z.object({
+    push: z.object({
+      branches: z.array(z.string()),
+      paths: z.array(z.string()),
+    }),
     workflow_dispatch: z.object({
       inputs: z.object({ "promote-tag": z.object({ type: z.string() }) }),
     }),
@@ -86,7 +90,7 @@ test("the archive consumes only canonical exports after the dedicated read-only 
 test("trusted native assets are cryptographically verified with the canonical public key after packaging", () => {
   const parsed = parseYaml(workflow);
   assert.equal(parsed.on.workflow_dispatch.inputs["unsigned-draft"].default, false);
-  assert.equal(parsed.jobs.draft.if, "${{ inputs.draft && !inputs.unsigned-draft }}");
+  assert.equal(parsed.jobs.draft.if, "${{ (inputs.draft || github.event_name == 'push') && !inputs.unsigned-draft }}");
   const steps = parsed.jobs["mac-native"].steps;
   const signing = steps.find((step) => step.name === "Generate and verify the appcast over the final bytes");
   assert.equal(signing.env.BOTFLEET_NATIVE_UPDATE_PUBLIC_KEY, "${{ env.BOTFLEET_NATIVE_UPDATE_PUBLIC_KEY }}");
@@ -172,9 +176,25 @@ test("ci.yml compiles the Mac app composition out of the required gate (BF-2628)
   assert.doesNotMatch(ci, /needs:[^\n]*mac-native-build/);
 });
 
-test("the native workflow is dispatch-only and publishes in the same run", () => {
+test("the native workflow starts on gated main merges and publishes in the same run", () => {
   assert.match(workflow, /workflow_dispatch:/);
-  assert.doesNotMatch(workflow, /^\s+push:/m);
+  // BF-2716:  the gated main-merge path.  The push trigger fires only on
+  // main and only for the native release inputs (the C-86 path set), and
+  // prepare waits for the gate job, which holds a push run until the
+  // pinned merge commit's required checks pass on that exact SHA.
+  assert.deepEqual(validatedWorkflow.on.push.branches, ["main"]);
+  assert.deepEqual(validatedWorkflow.on.push.paths, [
+    "ios/MacApp/**",
+    "ios/Sources/**",
+    "ios/project.yml",
+    ".github/workflows/native-mac-release.yml",
+  ]);
+  const parsed = parseYaml(workflow);
+  assert.deepEqual(parsed.jobs.prepare.needs, ["gate"]);
+  const gateWait = parsed.jobs.gate.steps.find((step) => step.name === "Wait for the pinned commit to pass and for newer merges to settle");
+  assert.equal(gateWait.if, "${{ github.event_name == 'push' }}");
+  assert.match(gateWait.run, /rules\/branches\/main/);
+  assert.match(gateWait.run, /commits\/\$1\/check-runs/);
   // Owner ruling 2026-12-02:  Mac app publishing is automatic and never
   // waits on a manual publish.  The publish job runs after the asset
   // jobs, flips the assembled draft live, and the flip step is the one
@@ -209,7 +229,7 @@ test("only the guarded promotion job advances Latest", () => {
   assert.equal(step.env.INPUT_BUILD, "${{ inputs.build }}");
   assert.equal(step.env.INFISICAL_NATIVE_RELEASE_READ_TOKEN, "${{ secrets.INFISICAL_NATIVE_RELEASE_READ_TOKEN }}");
   assert.deepEqual(validatedWorkflow.concurrency, {
-    group: "native-mac-release-${{ inputs.draft && 'published' || github.run_id }}",
+    group: "native-mac-release-${{ (inputs.draft || github.event_name == 'push') && 'published' || github.run_id }}",
     "cancel-in-progress": false,
     queue: "max",
   });
