@@ -1859,7 +1859,11 @@ struct MacComposerBar: View {
     }
 
     private var sendLabel: String {
-        sideQuestion == nil ? "Send Message" : "Ask Side Question"
+        if sideQuestion != nil { return "Ask Side Question" }
+        if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
+            return session.busySendMode == .steer ? "Steer Turn" : "Queue Message"
+        }
+        return "Send Message"
     }
 
     /// What Return does in this composer, from the setting.  It is read on
@@ -1875,13 +1879,16 @@ struct MacComposerBar: View {
         if sideQuestion != nil {
             return returnKey == .sendsMessage ? "Ask Side Question (Return)" : "Ask Side Question (⌘Return)"
         }
+        if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
+            let key = returnKey == .sendsMessage ? "Return" : "⌘Return"
+            return session.busySendMode == .steer
+                ? "Steer current turn (\(key); right-click to Queue)"
+                : "Queue message for next turn (\(key); right-click to Steer Now)"
+        }
         return returnKey == .sendsMessage ? "Send message (Return)" : "Send message (⌘Return)"
     }
 
-    /// Send what the composer holds: a side question when the draft is a
-    /// `/btw` line, the message otherwise.  The Send button, ⌘Return and,
-    /// when the setting chooses it, Return itself all run this one action.
-    private func sendCurrentDraft() {
+    private func submitComposer(busyDelivery: BusySendMode? = nil) {
         guard let target = session.composerTarget else { return }
         let text = inputText
         if let question = sideQuestion {
@@ -1894,7 +1901,7 @@ struct MacComposerBar: View {
             return
         }
         Task {
-            let sent = await session.sendMessage(text, to: target)
+            let sent = await session.sendMessage(text, to: target, busyDelivery: busyDelivery)
             if sent, session.composerTarget == target, inputText == text {
                 inputText = ""
             }
@@ -1997,19 +2004,35 @@ struct MacComposerBar: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop Turn")
                     .help("Stop turn")
-                } else {
-                    Button(action: sendCurrentDraft) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .resizable()
-                            .frame(width: 28, height: 28)
-                            .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .keyboardShortcut(.return, modifiers: [.command])
-                    .accessibilityLabel(sendLabel)
-                    .help(sendHelp)
                 }
+
+                Button(action: { submitComposer() }) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .resizable()
+                        .frame(width: 28, height: 28)
+                        .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: [.command])
+                .contextMenu {
+                    if canSend, session.canActOnQueuedSends, session.activeRoom == nil {
+                        if session.viewedThread == nil {
+                            Button {
+                                submitComposer(busyDelivery: .steer)
+                            } label: {
+                                Label("Steer Now", systemImage: "bolt.fill")
+                            }
+                        }
+                        Button {
+                            submitComposer(busyDelivery: .queue)
+                        } label: {
+                            Label("Queue Message", systemImage: "clock")
+                        }
+                    }
+                }
+                .accessibilityLabel(sendLabel)
+                .help(sendHelp)
             }
             .padding(12)
         }
@@ -2041,7 +2064,7 @@ struct MacComposerBar: View {
                             guard press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
                             guard returnKey.sendsOnReturn(shiftHeld: press.modifiers.contains(.shift)) else { return .ignored }
                             guard canSend else { return .ignored }
-                            sendCurrentDraft()
+                            submitComposer()
                             return .handled
                         }
                         .onChange(of: session.composerFocusToken) { _, _ in
