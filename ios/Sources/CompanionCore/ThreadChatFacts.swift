@@ -28,6 +28,7 @@ public enum ThreadChatFacts {
     public struct TokenUsage: Equatable, Sendable {
         public var total: String
         public var cacheHit: String?
+        public var cost: String?
         public var headline: String
         public var rows: [Row]
     }
@@ -36,6 +37,10 @@ public enum ThreadChatFacts {
     public struct Strip: Equatable, Sendable {
         public var headline: String?
         public var summaryLine: String?
+        /// The always-visible facts, in the decided order: total tokens,
+        /// context fill, messages, turns, steps, rate, cost, cache hit.
+        /// Each fact appears here or in `details`, never in both.
+        public var factsLine: String?
         public var context: String?
         public var sessionLine: String?
         public var sessionAccessibility: String?
@@ -43,6 +48,15 @@ public enum ThreadChatFacts {
         public var tokenLine: String?
         public var tokenAccessibility: String?
         public var details: [Row]
+        /// The turn state alone ("Working", "Replying"), without the model:
+        /// a surface that hosts the model somewhere else reads this instead
+        /// of splitting `headline`. Nil when the state is Idle or absent.
+        public var statusText: String?
+        /// The model (or engine) the headline names, on its own.
+        public var modelText: String?
+        /// The started text on its own, for a surface that places the date
+        /// beside the model rather than in the details.
+        public var startedText: String?
 
         public var hasContent: Bool {
             headline != nil || summaryLine != nil || context != nil || sessionLine != nil || tokenLine != nil || timingNote != nil || !details.isEmpty
@@ -111,15 +125,19 @@ public enum ThreadChatFacts {
         model: String?,
         engine: String?,
         task: BotTask?,
-        startedText: String?
+        startedText: String?,
+        startedFullText: String? = nil,
+        contextText: String? = nil
     ) -> Strip {
         let session = deriveSessionStats(task?.stats, usage: task?.usage)
         let tokens = deriveTokenUsage(task?.usage)
-        var headlineParts: [String] = []
-        if let status = cleaned(status), status.caseInsensitiveCompare("Idle") != .orderedSame {
-            headlineParts.append(status)
+        let statusText = cleaned(status).flatMap {
+            $0.caseInsensitiveCompare("Idle") == .orderedSame ? nil : $0
         }
-        if let identity = identity(model: model, engine: engine) { headlineParts.append(identity) }
+        let modelText = identity(model: model, engine: engine)
+        var headlineParts: [String] = []
+        if let statusText { headlineParts.append(statusText) }
+        if let modelText { headlineParts.append(modelText) }
         var contextParts: [String] = []
         if let startedText = cleaned(startedText) { contextParts.append("Started: \(startedText)") }
         if let count = task?.messageCount, count >= 0 {
@@ -134,11 +152,8 @@ public enum ThreadChatFacts {
            cleanedModel.caseInsensitiveCompare(cleanedEngine) != .orderedSame {
             detailRows.append(Row(label: "Engine", value: cleanedEngine))
         }
-        if let startedText = cleaned(startedText) {
-            detailRows.append(Row(label: "Started", value: startedText))
-        }
-        if let count = task?.messageCount, count >= 0 {
-            detailRows.append(Row(label: "Messages", value: "\(count)"))
+        if let started = cleaned(startedFullText) ?? cleaned(startedText) {
+            detailRows.append(Row(label: "Started", value: started))
         }
         if let note = session?.note {
             let timingValue = note.hasPrefix("Timing covers ") ? String(note.dropFirst("Timing covers ".count)) : note
@@ -147,16 +162,34 @@ public enum ThreadChatFacts {
         detailRows.append(contentsOf: session?.rows ?? [])
         detailRows.append(contentsOf: tokens?.rows ?? [])
 
+        var factsParts: [String] = []
+        if let tokens { factsParts.append(tokens.total) }
+        if let contextText = cleaned(contextText) { factsParts.append(contextText) }
+        if let count = task?.messageCount, count >= 0 {
+            factsParts.append(plural(count, "message"))
+        }
+        if let session {
+            factsParts.append(session.turns)
+            if let steps = session.steps { factsParts.append(steps) }
+            if let rate = session.rate { factsParts.append(rate) }
+        }
+        if let cost = tokens?.cost { factsParts.append(cost) }
+        if let cacheHit = tokens?.cacheHit { factsParts.append("\(cacheHit) cache hit") }
+
         return Strip(
             headline: headlineParts.isEmpty ? nil : headlineParts.joined(separator: " · "),
             summaryLine: summaryParts.isEmpty ? nil : summaryParts.joined(separator: " · "),
+            factsLine: factsParts.isEmpty ? nil : factsParts.joined(separator: " · "),
             context: contextParts.isEmpty ? nil : contextParts.joined(separator: " · "),
             sessionLine: sessionBits.isEmpty ? nil : sessionBits.joined(separator: " · "),
             sessionAccessibility: sessionBits.isEmpty ? nil : "Session Statistics: \(sessionBits.joined(separator: ", "))",
             timingNote: session?.note,
             tokenLine: tokenPart,
             tokenAccessibility: tokens.map(tokenAccessibility),
-            details: detailRows
+            details: detailRows,
+            statusText: statusText,
+            modelText: modelText,
+            startedText: cleaned(startedText)
         )
     }
 
@@ -204,13 +237,9 @@ public enum ThreadChatFacts {
         if stats.steps > 0 || stats.toolMs > 0 { add("Tool Time", formatDuration(stats.toolMs)) }
         if let samples = stats.ttftSamples, samples > 0, let sum = stats.ttftMsSum,
            let duration = formatDuration(sum / Double(samples)) {
-            let value = samples < stats.turns ? "\(duration) · \(plural(samples, "sample"))" : duration
-            add("Average Time to First Output", value)
+            add("First Output", "\(duration) avg · \(plural(samples, "sample"))")
         }
         let rateText = formatRate(rate)
-        if let rateText {
-            add("Tokens per Second", rateText.replacingOccurrences(of: " tok/s", with: ""))
-        }
         return SessionStats(
             turns: plural(turns, "turn"),
             steps: covers && stats.steps > 0 ? plural(stats.steps, "step") : nil,
@@ -241,21 +270,18 @@ public enum ThreadChatFacts {
         var rows: [Row] = []
         if let pct {
             let cached = UsageMath.cachedInput(UsageTotals(usage))
-            rows.append(Row(label: "Cache Hit", value: "\(pct)%"))
-            rows.append(Row(label: "Uncached Input", value: UsageMath.formatTokens(Double(usage.input) - cached)))
-            rows.append(Row(label: "Cached Input", value: UsageMath.formatTokens(cached)))
+            rows.append(Row(label: "Uncached Input", value: "\(UsageMath.formatTokens(Double(usage.input) - cached)) tokens"))
+            rows.append(Row(label: "Cached Input", value: "\(UsageMath.formatTokens(cached)) tokens"))
         } else if usage.input > 0 {
-            rows.append(Row(label: "Input", value: UsageMath.formatTokens(Double(usage.input))))
+            rows.append(Row(label: "Input", value: "\(UsageMath.formatTokens(Double(usage.input))) tokens"))
         }
         if usage.output > 0 {
-            rows.append(Row(label: "Output", value: UsageMath.formatTokens(Double(usage.output))))
-        }
-        if UsageMath.hasFiniteCost(usage.costUsd) {
-            rows.append(Row(label: "Cost", value: UsageMath.formatUsd(usage.costUsd ?? 0)))
+            rows.append(Row(label: "Output", value: "\(UsageMath.formatTokens(Double(usage.output))) tokens"))
         }
         return TokenUsage(
-            total: "\(totalText) tok",
+            total: "\(totalText) tokens used",
             cacheHit: pct.map { "\($0)%" },
+            cost: UsageMath.hasFiniteCost(usage.costUsd) ? UsageMath.formatUsd(usage.costUsd ?? 0) : nil,
             headline: "\(totalText) tokens",
             rows: rows
         )
@@ -263,15 +289,15 @@ public enum ThreadChatFacts {
 
     private static func tokenLine(_ usage: TokenUsage) -> String {
         var parts = [usage.total]
-        if let cacheHit = usage.cacheHit { parts.append("Cache Hit: \(cacheHit)") }
-        if let cost = usage.rows.first(where: { $0.label == "Cost" })?.value { parts.append(cost) }
+        if let cacheHit = usage.cacheHit { parts.append("\(cacheHit) cache hit") }
+        if let cost = usage.cost { parts.append(cost) }
         return parts.joined(separator: " · ")
     }
 
     private static func tokenAccessibility(_ usage: TokenUsage) -> String {
         var parts = [usage.total]
         if let cacheHit = usage.cacheHit { parts.append("cache hit \(cacheHit)") }
-        if let cost = usage.rows.first(where: { $0.label == "Cost" })?.value { parts.append("cost \(cost)") }
+        if let cost = usage.cost { parts.append("cost \(cost)") }
         return "Token Usage: \(parts.joined(separator: ", "))"
     }
 
