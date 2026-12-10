@@ -9,6 +9,10 @@ struct MacContextMeterStrip: View {
     @EnvironmentObject private var session: MacSession
     let bot: Bot
     let threadId: String
+    /// Set when the strip is shown for a conversation the window is only
+    /// browsing: the meter still renders, and Compact is refused with this
+    /// reason, the way the phone's bar refuses it.
+    var compactReason: String? = nil
 
     @State private var commands: [ContextMeterMath.Command]?
     @State private var pending = false
@@ -120,6 +124,9 @@ struct MacContextMeterStrip: View {
     }
 
     private var offer: ContextMeterMath.CompactState {
+        if let compactReason {
+            return .disabled(reason: compactReason)
+        }
         let engine = ContextMeterMath.compact(commands)
         if bot.busy == true, case .ready = engine {
             return .disabled(reason: "Still working.\(ContextMeterMath.gap)Let this reply finish first.")
