@@ -555,6 +555,7 @@ test("a documentation-only change still runs the effort ledger guard", () => {
 test("Mac composition inputs include its package, resources and CI proof without iOS-only app views", () => {
   for (const path of [
     "ios/MacApp/BotFleetMacApp.swift", "ios/MacUpdater/NativeMacUpdater.swift",
+    "ios/Shared/AnimatedWebPAvatar.swift",
     "ios/Assets.xcassets/AppIcon.appiconset/Contents.json",
     "ios/Sources/CompanionCore/NativeHeadlessHostInstaller.swift",
     "ios/Package.swift", "ios/Package.resolved",

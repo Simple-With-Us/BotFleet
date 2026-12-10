@@ -92,6 +92,7 @@ export function isMacAppPath(path) {
   return (
     path.startsWith("ios/MacApp/") ||
     path.startsWith("ios/MacUpdater/") ||
+    path.startsWith("ios/Shared/") ||
     path.startsWith("ios/Assets.xcassets/") ||
     path.startsWith("ios/Sources/CompanionCore/") ||
     // ThreadFactsStrip lives under App/ but project.yml compiles it into
