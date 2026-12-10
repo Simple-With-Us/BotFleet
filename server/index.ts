@@ -116,7 +116,7 @@ import {
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
-import { prepareFileComments } from "./file-comment.ts";
+import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
 import { openBotFleetDesktop } from "./desktop-open.ts";
 import { IdempotencyCache } from "./idempotency.ts";
@@ -329,6 +329,7 @@ import { waitForComputerCall } from "./computer-call-gate.ts";
 import { shouldMountLocalComputer } from "./local-routing.ts";
 import {
   sidebarSectionOrderSchema,
+  botListOrderRequestSchema,
   applyAgentProxyEnv,
   ensureDirs,
   instanceConfigs,
@@ -1433,6 +1434,7 @@ const PER_CONTEXT_SEND_BODY = z.object({
   source: z.unknown().optional(),
   senderVerified: z.unknown().optional(),
   chatId: z.unknown().optional(),
+  fileComments: z.unknown().optional(),
 }).strip();
 
 pluginsModule.initPluginRuntime({
@@ -12068,6 +12070,8 @@ function configStatus() {
     },
     terminology: cfg.terminology ?? DEFAULT_ROOM_TERMINOLOGY,
     sidebarSectionOrder: cfg.sidebarSectionOrder ?? [],
+    botListSortMode: cfg.botListSortMode ?? "recent",
+    botListOrder: cfg.botListOrder ?? [],
     // Resolved here so the Mac app and the phone render the same words
     // without each re-deriving them from the key and drifting apart.
     roomLabels: resolveRoomLabels(cfg.terminology, cfg.terminologyCustom),
@@ -17510,6 +17514,31 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       const text = fromImessage ? wrapImessageInbound(rawText) : rawText;
       console.log(`[inbound-message] bot=${bot.name} (${bot.id}) thread=${targetThreadId} origin=${origin} ua=${userAgent} imessage=${fromImessage} len=${text.length}`);
+
+      // File comments: the person may point at a file this side thread
+      // already referenced and say what they want said about it.  They are
+      // checked here, before anything is stored, so a refused comment never
+      // reaches the transcript — and a comment may only name a file the
+      // conversation itself referenced.  This route's body schema strips
+      // every field it does not name, so a comment sent here used to be
+      // dropped without a word and the bot saw a message with no comment.
+      // The field stays untyped in this route's body schema, so the parse
+      // and its refusal come from the shared module: a malformed comment
+      // is refused in the same words the active thread's send uses rather
+      // than with this schema's generic answer.
+      const parsedComments = body.fileComments === undefined ? undefined : fileCommentsSchema.safeParse(body.fileComments);
+      if (parsedComments && !parsedComments.success) {
+        return json(res, 400, { error: fileCommentsRefusal(parsedComments.error) });
+      }
+      const comments = prepareFileComments(
+        {
+          referencedPaths: (id) =>
+            referencedFilePaths([...store.messagesFor(id).map((message) => message.text ?? ""), text]),
+        },
+        targetThreadId,
+        parsedComments?.data,
+      );
+      if (!comments.ok) return json(res, comments.status, { error: comments.error });
       const recentBotMessages = store.messagesFor(targetThreadId).slice(-5).filter((msg) => msg.role === "bot" && msg.text && !msg.command);
       const isSelfEcho = recentBotMessages.some((msg) => {
         const botText = outboundImessageText(msg.text ?? "") ?? msg.text?.trim() ?? "";
@@ -17522,6 +17551,11 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
       const replyTo = resolveReplyTarget(targetThreadId, body.replyToId);
+      // The comments ride with the message: the quotes as data, the notes as
+      // the person's own words.  A message with none reads exactly as it
+      // always did.
+      const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
+      const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
       const relaySourced = fromImessage || fromLinq;
       const clientNonce = relaySourced ? undefined : nonce.data;
       const deliver = async (): Promise<RouteReply> => {
@@ -17532,7 +17566,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             threadId: targetThreadId,
             clientNonce,
             replyToId: replyTo?.id,
-            prompt: promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User"),
+            prompt: turnPrompt,
+            fileComments: comments.comments.length ? comments.comments : undefined,
             linqChatId,
             automationSource: fromImessage ? "imessage" : undefined,
             relayed: relaySourced,
@@ -17552,6 +17587,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           replyTo,
           linqChatId,
           recording,
+          fileComments: comments.comments.length ? comments.comments : undefined,
           automationSource: fromImessage ? "imessage" : undefined,
           unattended: relaySourced || undefined,
         });
@@ -19651,6 +19687,26 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       cfg.sidebarSectionOrder = parsed.data;
       saveConfig({ sidebarSectionOrder: parsed.data });
+      const status = configStatus();
+      broadcast({ kind: "config", ...status });
+      return json(res, 200, status);
+    }
+    // Same reason as the section order: how the bot list is sorted is a
+    // layout choice, not a credential, so it gets its own narrow route.
+    // The mode and the manual order travel together because they are one
+    // preference: which order the list follows, and what that order is.
+    if (method === "PATCH" && path === "/api/bot-list-order") {
+      const parsed = botListOrderRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) {
+        return json(res, 400, { error: "Send the bot list mode as recent or manual, and the manual order as a list of bot ids." });
+      }
+      const { mode, order } = parsed.data;
+      if (mode === undefined && order === undefined) {
+        return json(res, 400, { error: "nothing to save" });
+      }
+      if (mode !== undefined) cfg.botListSortMode = mode;
+      if (order !== undefined) cfg.botListOrder = order;
+      saveConfig({ botListSortMode: cfg.botListSortMode, botListOrder: cfg.botListOrder });
       const status = configStatus();
       broadcast({ kind: "config", ...status });
       return json(res, 200, status);

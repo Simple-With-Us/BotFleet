@@ -16,12 +16,37 @@
 # signatures), hashes and lengths AFTER stapling (stapling rewrites bytes),
 # and the build timestamp captured once by the archive job.
 #
-# When this workflow gains push triggers, their paths must cover
-# ios/MacApp/**, ios/Sources/**, ios/project.yml and this file, or a
-# native-only change becomes unshippable (the C-86 lesson BF-2486 records).
+# The push trigger below (BF-2716) covers the paths the C-86 lesson
+# (BF-2486) recorded — ios/MacApp/**, ios/Sources/**, ios/project.yml and
+# this file — plus the remaining BotFleetMac composition inputs the Mac
+# CI classifier (scripts/ci-change-scope.mjs, isMacAppPath) tracks:
+# ios/MacUpdater/**, ios/Assets.xcassets/**, the one App file project.yml
+# compiles into BotFleetMac (ios/App/ThreadFactsStrip.swift), and the
+# local CompanionCore package inputs (ios/Package.swift and any
+# ios/**/Package.resolved).  A change to any of them changes the shipped
+# Mac app, so omitting one makes a native-only change unshippable.  A
+# main merge touching only those inputs starts the gated
+# release path: the gate job holds the run until the merge commit's own
+# required checks have passed on that exact SHA, coalesces rapid
+# successive merges into the newest passing one, and only then do the
+# unchanged sign, notarize, verify and promote jobs run, pinned to that
+# SHA by the prepare job.  The manual dispatch below remains the
+# backstop, with its existing inputs and meanings.
 name: Native Mac Release
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/MacApp/**'
+      - 'ios/MacUpdater/**'
+      - 'ios/Assets.xcassets/**'
+      - 'ios/Sources/**'
+      - 'ios/App/ThreadFactsStrip.swift'
+      - 'ios/Package.swift'
+      - 'ios/**/Package.resolved'
+      - 'ios/project.yml'
+      - '.github/workflows/native-mac-release.yml'
   workflow_dispatch:
     inputs:
       version:
@@ -57,7 +82,7 @@ on:
         type: string
 
 concurrency:
-  group: native-mac-release-${{ inputs.draft && 'published' || github.run_id }}
+  group: native-mac-release-${{ (inputs.draft || github.event_name == 'push') && 'published' || github.run_id }}
   cancel-in-progress: false
   queue: max
 
@@ -77,8 +102,119 @@ env:
   NATIVE_TAG_SUFFIX: "-native"
 
 jobs:
+  gate:
+    name: Release gate (required checks and coalescing)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 200
+    permissions:
+      contents: read
+      checks: read
+      actions: write
+    steps:
+      - name: Pass manual runs straight through
+        if: ${{ github.event_name != 'push' }}
+        run: |
+          echo "Not a push run: the required-checks gate applies only to the main-merge path, and the dispatch inputs carry this run."
+      - name: Wait for the pinned commit to pass and for newer merges to settle
+        if: ${{ github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED_SHA: ${{ github.sha }}
+          GATE_DEADLINE_SECONDS: "9000"
+          POLL_SECONDS: "60"
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+
+          # The required contexts are main's own contract: read them live
+          # from the branch rules (ruleset 21771270) when the run token
+          # can, and fall back to the set recorded from that ruleset on
+          # Dec 9, 2026 when it cannot.  The gate fails closed: a context
+          # that never reports keeps the gate waiting, never passing.
+          contexts_json=$(gh api "repos/$repo/rules/branches/main" \
+            --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | unique' 2>/dev/null || true)
+          if ! jq -e 'type == "array" and length > 0' >/dev/null <<< "$contexts_json"; then
+            contexts_json='["Classify CI scope","control-plane check + workerd tests + dry run","lint","Swift tests + iOS build","typecheck + test (macos-latest)","typecheck + test (ubuntu-latest)"]'
+            echo "Branch rules unreadable from this run; gating on the ruleset 21771270 contexts recorded on Dec 9, 2026."
+          fi
+          echo "Required contexts: $contexts_json"
+
+          # passing | failing | pending for the required set on one
+          # commit.  The newest run of each name decides, exactly as the
+          # ruleset matches its contexts by name.
+          checks_state() {
+            gh api --paginate --slurp "repos/$repo/commits/$1/check-runs?per_page=100" 2>/dev/null |
+              jq -r --argjson required "$contexts_json" '
+                ([.[] | .check_runs[]] | group_by(.name) | map(max_by(.id))) as $latest
+                | if any($required[]; . as $ctx | ([$latest[] | select(.name == $ctx)] | length) == 0) then "pending"
+                  elif any($required[]; . as $ctx | ([$latest[] | select(.name == $ctx and .status == "completed" and .conclusion != "success")] | length) > 0) then "failing"
+                  elif all($required[]; . as $ctx | ([$latest[] | select(.name == $ctx and .status == "completed" and .conclusion == "success")] | length) == 1) then "passing"
+                  else "pending" end' || echo pending
+          }
+
+          # A newer head supersedes this run only when the range from the
+          # pinned commit touches the same native release inputs the
+          # push trigger filters on; a compare the API cannot serve never
+          # supersedes.
+          range_touches_native() {
+            gh api "repos/$repo/compare/$1...$2" --jq '.files[].filename' 2>/dev/null |
+              grep -Eq '^(ios/(MacApp|MacUpdater|Assets\.xcassets|Sources)/|ios/App/ThreadFactsStrip\.swift$|ios/Package\.swift$|ios/(.*/)?Package\.resolved$|ios/project\.yml$|\.github/workflows/native-mac-release\.yml$)' || return 1
+          }
+
+          # The superseding head must have a release run of its own
+          # queued or running; without one, cancelling here would strand
+          # the newer native change with no release at all.
+          release_run_waiting() {
+            local count
+            count=$(gh api "repos/$repo/actions/workflows/native-mac-release.yml/runs?head_sha=$1&event=push&per_page=20" \
+              --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or .status == "pending" or .status == "waiting" or .status == "requested")] | length' 2>/dev/null || echo 0)
+            [[ "$count" =~ ^[0-9]+$ && "$count" -gt 0 ]]
+          }
+
+          deadline=$(( $(date +%s) + GATE_DEADLINE_SECONDS ))
+          echo "Gating the release of $PINNED_SHA on its required checks."
+          while :; do
+            own=$(checks_state "$PINNED_SHA")
+            if [[ "$own" == "failing" ]]; then
+              echo "::error::A required check on $PINNED_SHA completed without success; this commit never becomes a release."
+              exit 1
+            fi
+            head=$(gh api "repos/$repo/branches/main" --jq '.commit.sha' 2>/dev/null || echo "")
+            if [[ -z "$head" ]]; then
+              echo "Could not read the head of main; waiting."
+            elif [[ "$head" != "$PINNED_SHA" ]]; then
+              newer=$(checks_state "$head")
+              if [[ "$newer" == "passing" ]] && range_touches_native "$PINNED_SHA" "$head" && release_run_waiting "$head"; then
+                echo "Superseded by $head: its required checks passed, the range from $PINNED_SHA touches the native release inputs, and its own release run is queued or running.  Cancelling this run; the newer run releases the cumulative tree, which includes this commit's changes."
+                gh run cancel "$GITHUB_RUN_ID"
+                # The cancellation lands asynchronously; wait here so
+                # this job can never report success and let a superseded
+                # release proceed.
+                sleep 600
+                echo "::error::The supersede cancellation did not stop this run; failing the gate instead of releasing a superseded commit."
+                exit 1
+              fi
+              if [[ "$own" == "passing" && "$newer" != "pending" ]]; then
+                echo "Main has moved to $head, which does not supersede this release (its checks state: $newer); $PINNED_SHA remains the latest passing native candidate."
+                exit 0
+              fi
+              # The newer head is still being checked: keep waiting so
+              # the candidates coalesce into the newer release if it
+              # passes.
+            elif [[ "$own" == "passing" ]]; then
+              echo "Every required check passed on $PINNED_SHA, and it is still the head of main."
+              exit 0
+            fi
+            if (( $(date +%s) >= deadline )); then
+              echo "::error::The gate waited past its deadline without the required checks settling on a passing head; no release starts from this run.  The manual dispatch backstop remains available."
+              exit 1
+            fi
+            sleep "$POLL_SECONDS"
+          done
   prepare:
     name: Pin the release commit
+    needs: [gate]
     if: ${{ !inputs.promote-tag }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -102,7 +238,7 @@ jobs:
       - id: pin
         env:
           SOURCE_REF: ${{ inputs.ref || github.sha }}
-          PUBLISH_SIGNED: ${{ inputs.draft && !inputs.unsigned-draft }}
+          PUBLISH_SIGNED: ${{ (inputs.draft || github.event_name == 'push') && !inputs.unsigned-draft }}
         shell: bash
         run: |
           sha=$(git rev-parse HEAD)
@@ -202,7 +338,7 @@ jobs:
           node scripts/native-update-release-config.mjs --output "$RUNNER_TEMP/native-update.env"
           cat "$RUNNER_TEMP/native-update.env" >> "$GITHUB_ENV"
       - name: Read the current native release and Sparkle inventory
-        if: ${{ inputs.draft && !inputs.unsigned-draft }}
+        if: ${{ (inputs.draft || github.event_name == 'push') && !inputs.unsigned-draft }}
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -215,7 +351,7 @@ jobs:
         env:
           VERSION_OVERRIDE: ${{ inputs.version }}
           BUILD_OVERRIDE: ${{ inputs.build }}
-          CHECK_RELEASE_FLOOR: ${{ inputs.draft && !inputs.unsigned-draft }}
+          CHECK_RELEASE_FLOOR: ${{ (inputs.draft || github.event_name == 'push') && !inputs.unsigned-draft }}
         shell: bash
         run: |
           plan=$(node .release-workflow/scripts/native-mac-build-plan.mjs plan "$VERSION_OVERRIDE" "$BUILD_OVERRIDE")
@@ -517,7 +653,7 @@ jobs:
 
   draft:
     name: Attach the native assets to the draft release
-    if: ${{ inputs.draft && !inputs.unsigned-draft }}
+    if: ${{ (inputs.draft || github.event_name == 'push') && !inputs.unsigned-draft }}
     needs: [prepare, assemble]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -786,7 +922,7 @@ jobs:
     # artifact.  A failed job is never passed over in silence, and
     # neither is a draft that did not land.  Publishing flips the draft the earlier jobs assembled, so
     # the Sparkle feed only ever names a complete, verified asset set.
-    if: ${{ !cancelled() && inputs.draft && !inputs.unsigned-draft && needs.draft.result == 'success' && (needs.native-host-draft.result == 'success' || (needs.native-host-draft.result == 'skipped' && !inputs.native-host)) }}
+    if: ${{ !cancelled() && (inputs.draft || github.event_name == 'push') && !inputs.unsigned-draft && needs.draft.result == 'success' && (needs.native-host-draft.result == 'success' || (needs.native-host-draft.result == 'skipped' && !inputs.native-host)) }}
     needs: [prepare, draft, native-host-draft]
     runs-on: ubuntu-26.04
     timeout-minutes: 10

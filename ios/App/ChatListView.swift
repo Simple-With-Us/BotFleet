@@ -215,7 +215,7 @@ struct ChatListView: View {
             let waiting = waitingChats
             // Whole-fleet work: build the summaries once per render, never
             // per row (BOTFLEET-3R).
-            let all = session.state.chatSummaries
+            let all = orderedSummaries(session.state.chatSummaries)
             let roomRows = roomSummaries(in: all)
             let botRows = botSummaries(in: all)
             let botChatRows = botChatSummaries(in: all)
@@ -302,6 +302,13 @@ struct ChatListView: View {
                                     fill: fillLabel(for: summary.chat)
                                 )
                             }
+                            .modifier(BotDragModifier(
+                                chat: summary.chat,
+                                enabled: botDragEnabled,
+                                onDrop: { dragged in
+                                    Task { await session.dropBot(dragged, onto: summary.chat.id, inGroup: botIds(in: rows)) }
+                                }
+                            ))
                             if session.config?.allowsMultipleBotThreads == true {
                                 ForEach(nestedTasks(for: summary.chat), id: \.threadId) { task in
                                     Button {
@@ -324,6 +331,13 @@ struct ChatListView: View {
                                         count: sectionRows.count,
                                         expanded: isExpanded
                                     )
+                                    .modifier(SectionDragModifier(
+                                        name: section,
+                                        enabled: query.isEmpty,
+                                        onDrop: { dragged in
+                                            Task { await session.dropSection(dragged, onto: section) }
+                                        }
+                                    ))
                                     .padding(.top, 14)
 
                                     if isExpanded.wrappedValue {
@@ -339,6 +353,13 @@ struct ChatListView: View {
                                     fill: fillLabel(for: summary.chat)
                                                 )
                                             }
+                                            .modifier(BotDragModifier(
+                                                chat: summary.chat,
+                                                enabled: botDragEnabled,
+                                                onDrop: { dragged in
+                                                    Task { await session.dropBot(dragged, onto: summary.chat.id, inGroup: botIds(in: sectionRows)) }
+                                                }
+                                            ))
                                             if session.config?.allowsMultipleBotThreads == true {
                                                 ForEach(nestedTasks(for: summary.chat), id: \.threadId) { task in
                                                     Button {
@@ -654,6 +675,34 @@ struct ChatListView: View {
     private func isUnsectioned(_ chat: Chat) -> Bool {
         let section = chat.section?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return section.isEmpty
+    }
+
+    /// The summaries in the order the Bot List Order choice asks for:
+    /// recency as the state built them, or, in manual mode, the owner's
+    /// order applied to the bots.  Rooms are not bots, so they keep the
+    /// places recency gave them and the bot slots refill around them.
+    private func orderedSummaries(_ all: [ChatSummary]) -> [ChatSummary] {
+        guard BotListSortMode(configValue: session.config?.botListSortMode) == .manual else { return all }
+        let manualBots = BotListOrdering.manuallyOrdered(
+            all.filter { if case .bot = $0.chat { return true } else { return false } },
+            order: session.config?.botListOrder ?? []
+        ) { $0.chat.id }
+        var refill = manualBots.makeIterator()
+        return all.map { summary in
+            if case .bot = summary.chat { return refill.next() ?? summary }
+            return summary
+        }
+    }
+
+    private func botIds(in summaries: [ChatSummary]) -> [String] {
+        summaries.compactMap { summary in
+            if case .bot = summary.chat { return summary.chat.id }
+            return nil
+        }
+    }
+
+    private var botDragEnabled: Bool {
+        query.isEmpty && BotListSortMode(configValue: session.config?.botListSortMode) == .manual
     }
 
     private func botSummaries(in all: [ChatSummary]) -> [ChatSummary] {
@@ -1391,8 +1440,14 @@ struct StatusBanner: View {
                 // connection on a default tap; this second one asks the Mac to
                 // come up.
                 VStack(spacing: 6) {
-                    banner("Your Mac is not running BotFleet", systemImage: "wifi.slash", tint: .orange)
-                    openMacBanner
+                    banner(
+                        session.isUsingDirectServerRoute ? "BotFleet server is not reachable" : "Your Mac is not running BotFleet",
+                        systemImage: "wifi.slash",
+                        tint: .orange
+                    )
+                    if !session.isUsingDirectServerRoute {
+                        openMacBanner
+                    }
                 }
             case .unauthorized:
                 banner("This phone was unpaired on the computer.", systemImage: "lock.slash", tint: .red)
@@ -1476,7 +1531,7 @@ struct StatusBanner: View {
 /// which computer, and where the toggle that governs it lives.
 fileprivate func openMacConfirmationMessage(_ computerName: String?) -> String {
     let computer = computerName ?? "your Mac"
-    return "This will launch the BotFleet desktop window on your Mac (\(computer)).\u{00A0} Remote desktop launch can be managed in Mac settings."
+    return "This will launch the BotFleet desktop window on your Mac (\(computer)).\u{00A0} iOS Mac App Launch can be managed in Mac settings."
 }
 
 /// One failure string for both call sites, so the header and the offline
@@ -1551,5 +1606,51 @@ enum RelativeStamp {
         if calendar.isDateInToday(date) { return "Today \(time)" }
         if calendar.isDateInYesterday(date) { return "Yesterday \(time)" }
         return "\(date.formatted(.dateTime.day().month(.abbreviated))) \(time)"
+    }
+}
+
+/// Dragging a bot row onto another bot row, in manual order mode.  The
+/// list is a scroll stack rather than a `List`, so the drag is the
+/// platform's drag-and-drop: long-press a row, drop it on the row whose
+/// place it should take.  Rooms never drag and are never drop targets.
+private struct BotDragModifier: ViewModifier {
+    let chat: Chat
+    let enabled: Bool
+    let onDrop: (String) -> Void
+
+    func body(content: Content) -> some View {
+        if enabled, case .bot = chat {
+            content
+                .draggable(chat.id)
+                .dropDestination(for: String.self) { items, _ in
+                    guard let dragged = items.first, dragged != chat.id else { return false }
+                    onDrop(dragged)
+                    return true
+                }
+        } else {
+            content
+        }
+    }
+}
+
+/// Dragging a section header onto another section header reorders the
+/// sections; the order is the harness's, shared with the Mac.
+private struct SectionDragModifier: ViewModifier {
+    let name: String
+    let enabled: Bool
+    let onDrop: (String) -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .draggable(name)
+                .dropDestination(for: String.self) { items, _ in
+                    guard let dragged = items.first, dragged != name else { return false }
+                    onDrop(dragged)
+                    return true
+                }
+        } else {
+            content
+        }
     }
 }

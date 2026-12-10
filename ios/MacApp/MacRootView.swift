@@ -46,6 +46,12 @@ public struct MacRootView: View {
         .sheet(isPresented: $session.isPresentingRoutines) {
             MacRoutinesView()
         }
+        .sheet(isPresented: $session.isPresentingResourceTriggers) {
+            MacResourceTriggersView()
+        }
+        .sheet(isPresented: $session.isPresentingWebhooks) {
+            MacWebhooksView()
+        }
         .alert(
             session.botToDelete.map { "Delete \($0.bot.name)?" } ?? "Delete Bot?",
             isPresented: Binding(
@@ -204,6 +210,9 @@ struct MacSidebarView: View {
                                 }
                             }
                         }
+                        .onMove(perform: session.botListSortMode == .manual ? { source, destination in
+                            Task { await session.moveBotsInSidebar(group: group, from: source, to: destination) }
+                        } : nil)
                         ForEach(group.rooms) { room in
                             HStack {
                                 Image(systemName: "person.3.fill")
@@ -225,6 +234,9 @@ struct MacSidebarView: View {
                     } header: {
                         MacSectionHeader(group: group)
                     }
+                }
+                .onMove { source, destination in
+                    Task { await session.moveSidebarSections(from: source, to: destination) }
                 }
             }
             .listStyle(.sidebar)
@@ -978,6 +990,8 @@ struct MacDetailChatView: View {
             if let threadId = session.activeThreadId {
                 conversationHeader
                 Divider()
+                factsLine
+                Divider()
                 ZStack {
                     MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
                         .opacity(visibleFindTarget == nil ? 1 : 0)
@@ -999,10 +1013,6 @@ struct MacDetailChatView: View {
                     .id(card.question.id)
                 }
 
-                Divider()
-
-                factsStrip
-
                 if let conversationError = session.conversationActionErrorMessage {
                     Text(conversationError)
                         .font(.caption)
@@ -1016,6 +1026,13 @@ struct MacDetailChatView: View {
                 if let task = session.viewedThread {
                     // This conversation keeps its own transcript and send route.
                     MacViewingThreadBanner(task: task)
+                    if let bot = session.activeBot, session.activeRoom == nil {
+                        MacContextMeterStrip(
+                            bot: bot,
+                            threadId: task.threadId,
+                            compactReason: "Switch to this conversation before compacting it."
+                        )
+                    }
                     MacQueuedSendsView()
                     if session.isViewingNativeThread
                         || session.viewedThreadSendRoute == .perContext
@@ -1062,50 +1079,265 @@ struct MacDetailChatView: View {
 
     private var conversationHeader: some View {
         HStack(spacing: 10) {
-            if let bot = session.activeBot, session.activeRoom == nil {
-                let hasReasoning = (session.state.reasoning[bot.threadId]?.isEmpty == false)
-                let expression = MacMascotExpression.resolve(
-                    for: bot,
-                    hasPendingCard: false,
-                    hasReasoning: hasReasoning,
-                    isConnected: session.status.isConnected
-                )
-                MacBotAvatar(bot: bot, expression: expression, size: 36, animated: true)
-            } else {
-                Image(systemName: session.activeRoom == nil ? "bubble.left" : "person.2")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(conversationTitle)
-                    .font(.title3.weight(.semibold))
-                    .lineLimit(1)
-                    .accessibilityAddTraits(.isHeader)
-                if let bot = session.activeBot {
-                    Text(bot.name)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer()
-            Button("Find In Conversation", systemImage: "magnifyingglass", action: requestFind)
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-                .disabled(!session.canFindConversation)
-                .help("Find In Conversation (⌘F)")
+            headerIdentity
+            Spacer(minLength: 8)
+            headerCluster
         }
-        .frame(maxWidth: 760, alignment: .leading)
         .padding(.horizontal, 22)
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private var factsStrip: some View {
-        ThreadFactsStrip(facts: threadFacts)
+    /// The header's left side: the conversation's identity, the way the
+    /// phone's header shows it \— the avatar with its live state and
+    /// provider mark, the title with the Bypass badge beside it, and the
+    /// subtitle under it.  The title truncates last: everything to its
+    /// right yields first.
+    @ViewBuilder
+    private var headerIdentity: some View {
+        HStack(spacing: 10) {
+            headerAvatar
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(conversationTitle)
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .accessibilityAddTraits(.isHeader)
+                    if session.activeBot?.bypassPermissions == true {
+                        MacBypassBadge()
+                    }
+                }
+                if let subtitle = headerSubtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private var headerSubtitle: String? {
+        if let bot = session.activeBot {
+            let title = bot.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return title }
+            return conversationTitle != bot.name ? bot.name : nil
+        }
+        if let room = session.activeRoom {
+            return "\(room.memberIds.count) \(room.memberIds.count == 1 ? "bot" : "bots")"
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private var headerAvatar: some View {
+        if let bot = session.activeBot {
+            let pill = MacSidebarStatusPill.forBot(
+                bot,
+                in: session.state,
+                isConnected: session.status.isConnected
+            )
+            let expression = MacMascotExpression.resolve(
+                for: bot,
+                hasPendingCard: pill.kind == .waiting,
+                hasReasoning: (session.state.reasoning[bot.threadId]?.isEmpty == false),
+                isConnected: session.status.isConnected
+            )
+            ZStack(alignment: .bottomTrailing) {
+                // One-file TV-Face when crop is tvface; SF Symbol otherwise.
+                MacBotAvatar(bot: bot, expression: expression, size: 36, animated: true)
+                Circle()
+                    .fill(headerStatusDotColor(pill.kind))
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let driverKind = headerProviderDriverKind {
+                    MacProviderMarkBadge(
+                        driverKind: driverKind,
+                        model: BotConversationModelSelection.selection(for: bot, inThread: session.activeThreadId ?? "")?.model
+                    )
+                    .offset(x: -4, y: 4)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(bot.name), \(expression.displayLabel)")
+        } else if session.activeRoom != nil {
+            Image(systemName: "person.2.fill")
+                .font(.headline)
+                .foregroundStyle(.secondary)
+                .frame(width: 36, height: 36)
+                .background(Color.secondary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func headerStatusDotColor(_ kind: MacSidebarStatusPill.Kind) -> Color {
+        switch kind {
+        case .waiting: return .red
+        case .working: return .orange
+        case .thinking: return .purple
+        case .idle: return .green
+        case .off, .offline: return .gray
+        }
+    }
+
+    /// The provider driving the active selection, for the avatar's mark.
+    private var headerProviderDriverKind: String? {
+        guard let bot = session.activeBot,
+              let selection = BotConversationModelSelection.selection(for: bot, inThread: session.activeThreadId ?? "")
+        else { return nil }
+        return session.instanceDriverKinds[selection.instanceId]
+    }
+
+    /// The header's right side.  "Right" is the detail pane's right edge,
+    /// not the transcript column's: the header is chrome, and a cluster
+    /// floating at the column's edge reads as detached.  As the pane
+    /// narrows the cluster yields in a fixed order \— Started first,
+    /// then the status word (a small activity spinner stays) \— and
+    /// the model control and Find never drop.
+    private var headerCluster: some View {
+        ViewThatFits(in: .horizontal) {
+            headerClusterRow(showsStarted: true, statusAsWord: true)
+            headerClusterRow(showsStarted: false, statusAsWord: true)
+            headerClusterRow(showsStarted: false, statusAsWord: false)
+        }
+    }
+
+    private func headerClusterRow(showsStarted: Bool, statusAsWord: Bool) -> some View {
+        HStack(spacing: 10) {
+            if let status = threadFacts.statusText {
+                if statusAsWord {
+                    Text(status)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel(status)
+                }
+            }
+            if let bot = session.activeBot {
+                headerModelMenu(for: bot)
+            }
+            if showsStarted, let started = threadFacts.startedText {
+                Text("Started \(started)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Button("Find In Conversation", systemImage: "magnifyingglass", action: requestFind)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .disabled(!session.canFindConversation)
+                .help("Find In Conversation (⌘F)")
+        }
+    }
+
+    private var factsLine: some View {
+        MacThreadFactsLine(facts: threadFacts)
+    }
+
+    /// Why the model cannot change right now, when it cannot.  The control
+    /// stays visible and carries the reason rather than vanishing.
+    private var modelChangeBlock: String? {
+        guard let bot = session.activeBot else { return nil }
+        if !session.canManageBots { return "This session can't manage bots" }
+        if session.isViewingOtherThread { return "Switch to this conversation to change its model" }
+        if bot.busy == true { return "The model can't change while \(bot.name) is working" }
+        return nil
+    }
+
+    /// The model menu at the right of the header.  It shows the ACTIVE
+    /// selection \— what the thread is actually running, which is
+    /// what the facts show \— and choosing writes the thread's own
+    /// selection when it carries one, the bot's saved selection otherwise,
+    /// through the same save path and validation as the bot editor.
+    /// Switching engines stays in the editor.
+    @ViewBuilder
+    private func headerModelMenu(for bot: Bot) -> some View {
+        let threadId = session.activeThreadId ?? ""
+        let task = bot.tasks?.first { $0.threadId == threadId }
+        let effective = BotConversationModelSelection.selection(for: bot, inThread: threadId)
+        let base = task?.modelSelection ?? bot.modelSelection ?? effective
+        if let base, let instance = session.modelInstances.first(where: { $0.instanceId == base.instanceId }) {
+            Menu {
+                if task?.modelSelection != nil {
+                    Text("This Conversation Has Its Own Model")
+                    Divider()
+                } else if let effective, effective != bot.modelSelection {
+                    Text("Running \(effective.model) Now")
+                    Divider()
+                }
+                ForEach(ModelLineage.latestOptions(for: instance)) { option in
+                    modelChoiceButton(
+                        title: option.label,
+                        isCurrent: effective?.instanceId == instance.instanceId && effective?.latest == option.classKey
+                    ) {
+                        let next = MacModelSettings.choosingLatest(option.classKey, in: instance, from: base)
+                        Task { await session.changeModelSelection(next, for: bot, inThread: threadId) }
+                    }
+                }
+                ForEach(instance.models.options) { option in
+                    modelChoiceButton(
+                        title: option.label,
+                        isCurrent: effective?.instanceId == instance.instanceId && effective?.latest == nil && effective?.model == option.id
+                    ) {
+                        let next = MacModelSettings.choosingModel(option.id, in: instance, from: base)
+                        Task { await session.changeModelSelection(next, for: bot, inThread: threadId) }
+                    }
+                }
+                let levels = instance.effortLevels(for: base.model)
+                if !levels.isEmpty {
+                    Divider()
+                    Menu("Reasoning") {
+                        modelChoiceButton(title: "Engine Default", isCurrent: base.effort == nil) {
+                            let next = MacModelSettings.choosingEffort(nil, from: base)
+                            Task { await session.changeModelSelection(next, for: bot, inThread: threadId) }
+                        }
+                        ForEach(levels, id: \.self) { level in
+                            modelChoiceButton(title: level, isCurrent: base.effort == level) {
+                                let next = MacModelSettings.choosingEffort(level, from: base)
+                                Task { await session.changeModelSelection(next, for: bot, inThread: threadId) }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(threadFacts.modelText ?? "Model")
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                }
+                .font(.caption)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(modelChangeBlock != nil)
+            .help(modelChangeBlock ?? "Change the model \(bot.name) runs on")
+            .accessibilityLabel("Model for \(bot.name)")
+        } else if let modelText = threadFacts.modelText {
+            Text(modelText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func modelChoiceButton(title: String, isCurrent: Bool, choose: @escaping () -> Void) -> some View {
+        Button(action: choose) {
+            if isCurrent {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
     }
 
     /// Facts for the conversation on screen. A thread that is only being
@@ -1129,14 +1361,182 @@ struct MacDetailChatView: View {
         let status = (streaming || !session.isViewingOtherThread)
             ? ThreadChatFacts.turnLabel(streaming: streaming, busy: busy)
             : nil
-        let started = ThreadChatFacts.startedDate(of: task)?.formatted(date: .abbreviated, time: .shortened)
+        let startedDate = ThreadChatFacts.startedDate(of: task)
+        let started = startedDate?.formatted(date: .abbreviated, time: .shortened)
+        let startedFull = startedDate.map { date in
+            let formatter = DateFormatter()
+            formatter.dateFormat = "MMM d, yyyy, h:mm a"
+            return formatter.string(from: date)
+        }
+        let contextText: String? = {
+            guard let bot, let task else { return nil }
+            let meterSelection = task.modelSelection ?? bot.modelSelection
+            let reading = ContextMeterMath.meter(
+                used: task.usage?.lastInput,
+                reportedWindow: task.usage?.contextWindow,
+                catalogWindow: session.catalogWindow(instanceId: meterSelection.instanceId, model: meterSelection.model)
+            )
+            return reading.percent.map { "\($0)% context" }
+        }()
         return ThreadChatFacts.make(
             status: status,
             model: selection?.model,
             engine: engine,
             task: task,
-            startedText: started
+            startedText: started,
+            startedFullText: startedFull,
+            contextText: contextText
         )
+    }
+}
+
+/// The conversation's facts line, directly under the header: the
+/// always-visible facts in one compact line, each stated once, and a
+/// Details button whose popover holds the rest.  This replaces the old
+/// expandable strip outright \— the model, the status and the start
+/// date moved to the header, and no fact is shown in two places.
+private struct MacThreadFactsLine: View {
+    let facts: ThreadChatFacts.Strip
+    @State private var showDetails = false
+
+    var body: some View {
+        if facts.factsLine != nil || !facts.details.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if let line = facts.factsLine {
+                    Text(line)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                if !facts.details.isEmpty {
+                    Button("Details") { showDetails = true }
+                        .buttonStyle(.borderless)
+                        .help("Conversation Details")
+                        .popover(isPresented: $showDetails, arrowEdge: .top) {
+                            MacThreadDetailsPopover(facts: facts)
+                        }
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(Color.secondary)
+            .monospacedDigit()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(facts.accessibilityLabel)
+        }
+    }
+}
+
+/// The Details popover: the facts that are not on the facts line, each on
+/// its own compact row with the label and the value together.  The
+/// caveats live here permanently \— timing coverage, the first-output
+/// average with its sample count, and the input split.
+private struct MacThreadDetailsPopover: View {
+    let facts: ThreadChatFacts.Strip
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(facts.details.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(row.label):")
+                        .foregroundStyle(.secondary)
+                    Text(row.value)
+                        .foregroundStyle(.primary)
+                        .monospacedDigit()
+                }
+            }
+        }
+        .font(.caption)
+        .padding(12)
+        .frame(minWidth: 240, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(facts.accessibilityLabel)
+    }
+}
+
+/// The small mark on a bot that has Bypass Permissions on, beside its
+/// name in the header \— the Mac copy of the phone's `BypassBadge`
+/// (`App/BypassBadge.swift`), which the Mac target does not compile.
+private struct MacBypassBadge: View {
+    var body: some View {
+        Text("Bypass")
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(Color.orange)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.orange.opacity(0.16)))
+            .accessibilityHidden(true)
+    }
+}
+
+/// The provider's mark at the header avatar's corner, mirroring the
+/// phone's `ProviderMarkView` mapping (`App/ProviderMarkView.swift`) at
+/// badge size, over the same artwork \— the imagesets ship in the Mac
+/// target's asset catalog too.
+private struct MacProviderMarkBadge: View {
+    let driverKind: String
+    let model: String?
+
+    var body: some View {
+        let kind = ProviderMarkRouting.resolvedDriverKind(for: driverKind, model: model)
+        Group {
+            switch kind {
+            case "claude", "claudeAgent":
+                Image("ProviderMarkClaude").resizable().scaledToFit().padding(2)
+            case "grok", "grokAgent":
+                templateMark("ProviderMarkGrok")
+            case "grok-bot":
+                templateMark("ProviderMarkGrokBot")
+            case "deepseek", "deepseekAgent", "dsh", "dshAgent":
+                Image("ProviderMarkDeepSeek").resizable().scaledToFit().padding(2)
+            case "codex":
+                templateMark("ProviderMarkCodex")
+            case "openai-compat", "openai":
+                templateMark("ProviderMarkOpenAI")
+            case "gemini", "geminiAgent", "antigravity", "antigravityAgent":
+                Image("ProviderMarkGemini").resizable().scaledToFit().padding(2)
+            case "cursor", "cursorAgent":
+                templateMark("ProviderMarkCursor")
+            case "minimax", "minimaxAgent", "mcode", "mcodeAgent":
+                Image("ProviderMarkMiniMax").resizable().scaledToFit().padding(2)
+            case "boxAgent":
+                Image(systemName: "shippingbox")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.secondary)
+            default:
+                Text(monogram(kind))
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Color.secondary)
+            }
+        }
+        .frame(width: 16, height: 16)
+        .background(Circle().fill(Color(nsColor: .windowBackgroundColor)))
+        .clipShape(Circle())
+        .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(ProviderMarkRouting.displayName(for: driverKind, model: model))
+    }
+
+    private func templateMark(_ name: String) -> some View {
+        Image(name)
+            .renderingMode(.template)
+            .resizable()
+            .scaledToFit()
+            .padding(2.5)
+            .foregroundStyle(Color.primary)
+    }
+
+    /// Mirrors the phone's fallback: the driver kind without its Agent
+    /// suffix, first letter.
+    private func monogram(_ kind: String) -> String {
+        var stripped = kind
+        if stripped.lowercased().hasSuffix("agent") {
+            stripped = String(stripped.dropLast(5))
+        }
+        return stripped.first.map { String($0).uppercased() } ?? "?"
     }
 }
 
@@ -1420,6 +1820,7 @@ struct MacReasoningChamberView: View {
 
 struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
+    @AppStorage(ComposerReturnKey.defaultsKey) private var returnKeyRaw: String = ComposerReturnKey.defaultValue.rawValue
     @Binding var inputText: String
     let inputFocus: FocusState<MacConversationInput?>.Binding
 
@@ -1444,15 +1845,53 @@ struct MacComposerBar: View {
     }
 
     private var sendLabel: String {
-        sideQuestion == nil ? "Send Message" : "Ask Side Question"
+        if sideQuestion != nil { return "Ask Side Question" }
+        if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
+            return session.busySendMode == .steer ? "Steer Turn" : "Queue Message"
+        }
+        return "Send Message"
+    }
+
+    /// What Return does in this composer, from the setting.  It is read on
+    /// every key press, so changing it in Settings takes effect at once.
+    private var returnKey: ComposerReturnKey {
+        ComposerReturnKey(rawValue: returnKeyRaw) ?? ComposerReturnKey.defaultValue
     }
 
     private var sendHelp: String {
         if !session.status.isConnected { return "Reconnect to send messages" }
         if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
         if emptySideQuestion { return "Add a question after /btw" }
-        if sideQuestion != nil { return "Ask Side Question (⌘Return)" }
-        return "Send message (⌘Return)"
+        if sideQuestion != nil {
+            return returnKey == .sendsMessage ? "Ask Side Question (Return)" : "Ask Side Question (⌘Return)"
+        }
+        if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
+            let key = returnKey == .sendsMessage ? "Return" : "⌘Return"
+            return session.busySendMode == .steer
+                ? "Steer current turn (\(key); right-click to Queue)"
+                : "Queue message for next turn (\(key); right-click to Steer Now)"
+        }
+        return returnKey == .sendsMessage ? "Send message (Return)" : "Send message (⌘Return)"
+    }
+
+    private func submitComposer(busyDelivery: BusySendMode? = nil) {
+        guard let target = session.composerTarget else { return }
+        let text = inputText
+        if let question = sideQuestion {
+            Task {
+                let asked = await session.askSideQuestion(question, to: target)
+                if asked, session.composerTarget == target, inputText == text {
+                    inputText = ""
+                }
+            }
+            return
+        }
+        Task {
+            let sent = await session.sendMessage(text, to: target, busyDelivery: busyDelivery)
+            if sent, session.composerTarget == target, inputText == text {
+                inputText = ""
+            }
+        }
     }
 
     var body: some View {
@@ -1551,37 +1990,35 @@ struct MacComposerBar: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop Turn")
                     .help("Stop turn")
-                } else {
-                    Button(action: {
-                        guard let target = session.composerTarget else { return }
-                        let text = inputText
-                        if let question = sideQuestion {
-                            Task {
-                                let asked = await session.askSideQuestion(question, to: target)
-                                if asked, session.composerTarget == target, inputText == text {
-                                    inputText = ""
-                                }
-                            }
-                            return
-                        }
-                        Task {
-                            let sent = await session.sendMessage(text, to: target)
-                            if sent, session.composerTarget == target, inputText == text {
-                                inputText = ""
-                            }
-                        }
-                    }) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .resizable()
-                            .frame(width: 28, height: 28)
-                            .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .keyboardShortcut(.return, modifiers: [.command])
-                    .accessibilityLabel(sendLabel)
-                    .help(sendHelp)
                 }
+
+                Button(action: { submitComposer() }) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .resizable()
+                        .frame(width: 28, height: 28)
+                        .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: [.command])
+                .contextMenu {
+                    if canSend, session.canActOnQueuedSends, session.activeRoom == nil {
+                        if session.viewedThread == nil {
+                            Button {
+                                submitComposer(busyDelivery: .steer)
+                            } label: {
+                                Label("Steer Now", systemImage: "bolt.fill")
+                            }
+                        }
+                        Button {
+                            submitComposer(busyDelivery: .queue)
+                        } label: {
+                            Label("Queue Message", systemImage: "clock")
+                        }
+                    }
+                }
+                .accessibilityLabel(sendLabel)
+                .help(sendHelp)
             }
             .padding(12)
         }
@@ -1608,6 +2045,14 @@ struct MacComposerBar: View {
                         .scrollContentBackground(.hidden)
                         .accessibilityLabel("Message")
                         .focused(inputFocus, equals: .composer)
+                        .onKeyPress(phases: .down) { press in
+                            guard press.key == .return else { return .ignored }
+                            guard press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
+                            guard returnKey.sendsOnReturn(shiftHeld: press.modifiers.contains(.shift)) else { return .ignored }
+                            guard canSend else { return .ignored }
+                            submitComposer()
+                            return .handled
+                        }
                         .onChange(of: session.composerFocusToken) { _, _ in
                             inputFocus.wrappedValue = .composer
                         }

@@ -45,10 +45,9 @@ struct ThreadFactsStrip: View {
                 if showDetails && !facts.details.isEmpty {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(facts.details.enumerated()), id: \.offset) { _, row in
-                            HStack(alignment: .firstTextBaseline) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text("\(row.label):")
                                     .foregroundStyle(Color.secondary)
-                                Spacer(minLength: 8)
                                 Text(row.value)
                                     .foregroundStyle(Color.primary)
                                     .monospacedDigit()

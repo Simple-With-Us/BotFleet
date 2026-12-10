@@ -50,6 +50,9 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
     /// bridge invite is scanned. Read and write it through
     /// `bridgeConnection`.
     public var bridge: CompanionBridgePairing?
+    /// Owner override on iPhone to prefer the direct server connection even
+    /// when the paired Mac is asleep or not advertising `serverFirst`.
+    public var preferDirectServer: Bool?
 
     public init(
         id: String = UUID().uuidString,
@@ -62,7 +65,8 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
         allowedRouteKinds: Set<CompanionEndpointKind>? = nil,
         allowedLocalRouteURLs: Set<String>? = nil,
         placement: NativePlacementMode? = nil,
-        bridge: Connection? = nil
+        bridge: Connection? = nil,
+        preferDirectServer: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -75,6 +79,7 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
         self.allowedLocalRouteURLs = allowedLocalRouteURLs
         self.placement = placement
         self.bridge = CompanionBridgePairing.holding(bridge)
+        self.preferDirectServer = preferDirectServer
     }
 
     /// The representation `URLComponents.host` accepts for a literal IPv6
@@ -940,6 +945,29 @@ public struct CompanionClient: Sendable {
         struct Body: Encodable { let order: [String] }
         return try await send(
             try makeRequest("PATCH", "/api/sidebar-section-order", encodedBody: Body(order: order)),
+            as: ConfigStatus.self
+        )
+    }
+
+    /// How the bot list is ordered, shared with the Mac.  It has its own
+    /// narrow route, for the same reason as the section order: the mode
+    /// and the manual order are one preference, and neither is a
+    /// credential.  Either half may be sent alone.
+    public func updateBotListOrder(mode: BotListSortMode?, order: [String]?) async throws -> ConfigStatus {
+        struct Body: Encodable {
+            let mode: String?
+            let order: [String]?
+
+            enum CodingKeys: String, CodingKey { case mode, order }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encodeIfPresent(mode, forKey: .mode)
+                try container.encodeIfPresent(order, forKey: .order)
+            }
+        }
+        return try await send(
+            try makeRequest("PATCH", "/api/bot-list-order", encodedBody: Body(mode: mode?.rawValue, order: order)),
             as: ConfigStatus.self
         )
     }
@@ -1843,6 +1871,26 @@ public struct CompanionClient: Sendable {
     public func archiveTask(botId: String, threadId: String, archived: Bool) async throws -> BotTask {
         try await send(
             try makeRequest("PATCH", "/api/bots/\(botId)/tasks/\(threadId)", body: ["archived": archived]),
+            as: TaskResponse.self
+        ).task
+    }
+
+    /// Set one thread's own model selection, or clear it back to the bot's
+    /// with nil.  The harness validates the selection against the thread's
+    /// chain the same way it validates the bot editor's, and the change
+    /// applies from the thread's next turn.  Clearing travels as JSON
+    /// `null`, not as an omitted field, for the same reason waking a snooze
+    /// does.
+    public func updateTaskModelSelection(botId: String, threadId: String, selection: ModelSelection?) async throws -> BotTask {
+        let body: [String: Any]
+        if let selection {
+            let data = try JSONEncoder().encode(selection)
+            body = ["modelSelection": try JSONSerialization.jsonObject(with: data)]
+        } else {
+            body = ["modelSelection": NSNull()]
+        }
+        return try await send(
+            try makeRequest("PATCH", "/api/bots/\(botId)/tasks/\(threadId)", body: body),
             as: TaskResponse.self
         ).task
     }

@@ -982,7 +982,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           const order = lastKnownVersion.begin();
           const identityKey = cliIdentityKey(effective.cli);
           const startedAt = Date.now();
-          execCli(effective.cli, ["--version"], { timeout: 20000, env: cliProbeEnvironment(env) }, (err, stdout) => {
+          execCli(effective.cli, ["--version"], { timeout: 20000, env: cliProbeEnvironment(env) }, (err, stdout, stderr) => {
             const trimmed = err ? null : stdout.trim();
             const elapsedMs = Date.now() - startedAt;
             if (trimmed) {
@@ -993,7 +993,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               lastKnownVersion.record(trimmed, order);
               resolve({ version: trimmed, error: null, elapsedMs });
             } else {
-              logProbeFailure(input.instanceId, `${effective.cli} --version`, err, elapsedMs);
+              logProbeFailure(input.instanceId, `${effective.cli} --version`, err, elapsedMs, stderr);
               // The last good version stands in only for a probe that gave no
               // answer.  A missing or crashing binary is a verdict and also
               // retires the remembered version.
@@ -1003,6 +1003,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                 input.displayName || input.instanceId,
                 elapsedMs,
                 20000,
+                stderr,
               );
               if (failure.kind !== "transient") lastKnownVersion.forget(order);
               resolve({ version: failure.kind === "transient" ? lastKnownVersion.get() : null, error: err, elapsedMs });

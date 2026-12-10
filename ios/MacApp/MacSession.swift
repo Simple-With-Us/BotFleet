@@ -100,6 +100,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published private var isDeletingBot = false
     @Published var botEditor: MacBotEditorTarget?
     @Published var botToDelete: MacBotDeletionTarget?
+    /// Workspace busy-send default from `/api/config` (`"steer"` or `"queue"`).
+    /// Unset workspaces default to `.steer` per the Dec 8, 2026 owner ruling (`BF-2444`).
+    @Published public private(set) var busySendDefault: String?
+    private var busySendConfigLoaded: Bool = false
+
+    /// Effective busy-send mode for the native Mac composer.
+    public var busySendMode: BusySendMode {
+        BusySendPolicy.resolveMode(configured: busySendDefault)
+    }
+
     /// The last fleet-action failure in the owner's words, shown in the
     /// sidebar.  Nil after any successful fleet action.
     @Published public var fleetActionErrorMessage: String? {
@@ -1657,6 +1667,319 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         try Task.checkCancellation()
     }
 
+    // MARK: - Resource triggers
+
+    /// The resource triggers of the host the window shows.
+    ///
+    /// A resource trigger watches one number on that computer and starts a
+    /// bot's work when the number crosses the line the person set.  The
+    /// harness owns the definitions and the running;  the window reads them,
+    /// changes them, pauses them and removes them.
+    @Published public private(set) var resourceTriggers: [MacResourceTrigger] = []
+    @Published public private(set) var isLoadingResourceTriggers = false
+    @Published public private(set) var resourceTriggerActionErrorMessage: String?
+    /// True while the resource trigger list is open.
+    @Published public var isPresentingResourceTriggers = false
+    /// The resource trigger the editor sheet is editing.
+    @Published var resourceTriggerEditor: MacResourceTriggerEditorTarget?
+
+    /// The host the triggers on screen belong to.  A trigger written for
+    /// one host is refused after the window moves to another, rather than
+    /// sent to a fleet that never heard of it.
+    private var resourceTriggersGeneration: UUID?
+    /// Which load owns the spinner on screen.
+    private var resourceTriggersLoadId: UUID?
+
+    /// Whether the window can ask the harness about resource triggers.  The
+    /// native engine has no harness routes, so the row is off there.
+    public var canManageResourceTriggers: Bool { harnessClient != nil }
+
+    func presentResourceTriggers() {
+        guard canManageResourceTriggers else { return }
+        isPresentingResourceTriggers = true
+    }
+
+    func presentNewResourceTrigger() {
+        guard canManageResourceTriggers else { return }
+        resourceTriggerEditor = MacResourceTriggerEditorTarget(generation: connectionGeneration, trigger: nil)
+    }
+
+    func presentResourceTriggerEditor(_ trigger: MacResourceTrigger) {
+        //  The row came out of the list, so the sheet belongs to the host
+        //  that list was read from -- not to whatever host the window shows
+        //  now.
+        guard canManageResourceTriggers, let generation = resourceTriggersGeneration else { return }
+        resourceTriggerEditor = MacResourceTriggerEditorTarget(generation: generation, trigger: trigger)
+    }
+
+    /// Reads the resource triggers of the host the window shows.
+    func loadResourceTriggers() async {
+        guard let client = harnessClient else { return }
+        let generation = connectionGeneration
+        let load = UUID()
+        resourceTriggersLoadId = load
+        isLoadingResourceTriggers = true
+        //  Only the load that still owns the spinner may clear it, so an
+        //  older answer never cuts a newer host's load short.
+        defer { if resourceTriggersLoadId == load { isLoadingResourceTriggers = false } }
+        do {
+            let loaded = try await client.resourceTriggers()
+            //  The list belongs to the host the request went to.  A window
+            //  that moved while it was in flight must not adopt it, or its
+            //  rows would be sent to a fleet that never heard of them;  it
+            //  reads the host it shows now instead of spinning on nothing.
+            guard connectionGeneration == generation else {
+                if canManageResourceTriggers { await loadResourceTriggers() }
+                return
+            }
+            resourceTriggers = loaded
+            resourceTriggersGeneration = generation
+            resourceTriggerActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else {
+                if canManageResourceTriggers { await loadResourceTriggers() }
+                return
+            }
+            resourceTriggerActionErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Makes a resource trigger, or saves the changes to one.
+    func saveResourceTrigger(_ input: MacResourceTriggerInput, target: MacResourceTriggerEditorTarget) async throws {
+        try requireResourceTriggerConnection(target.generation)
+        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
+        let saved: MacResourceTrigger
+        if let id = target.trigger?.id {
+            saved = try await client.updateResourceTrigger(id: id, input: input)
+        } else {
+            saved = try await client.createResourceTrigger(input)
+        }
+        //  The answer is the sheet's host's;  a window that moved while the
+        //  save was in flight must not put it into another host's list.
+        guard connectionGeneration == target.generation else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        resourceTriggersGeneration = target.generation
+        applyResourceTrigger(saved)
+    }
+
+    /// Pauses a resource trigger, or lets it fire again.
+    func setResourceTriggerEnabled(_ trigger: MacResourceTrigger, enabled: Bool) async throws {
+        try requireResourceTriggerHost()
+        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
+        let generation = connectionGeneration
+        let saved = try await client.setResourceTriggerEnabled(id: trigger.id, enabled: enabled)
+        guard connectionGeneration == generation else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        applyResourceTrigger(saved)
+    }
+
+    /// Deletes a resource trigger.  Its past run receipts stay in the
+    /// harness.
+    func deleteResourceTrigger(_ trigger: MacResourceTrigger) async throws {
+        try requireResourceTriggerHost()
+        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
+        let generation = connectionGeneration
+        try await client.deleteResourceTrigger(id: trigger.id)
+        guard connectionGeneration == generation else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        resourceTriggers.removeAll { $0.id == trigger.id }
+    }
+
+    /// Puts a resource trigger the harness answered with into the list on
+    /// screen.
+    private func applyResourceTrigger(_ trigger: MacResourceTrigger) {
+        if let index = resourceTriggers.firstIndex(where: { $0.id == trigger.id }) {
+            resourceTriggers[index] = trigger
+        } else {
+            resourceTriggers.append(trigger)
+        }
+    }
+
+    /// The editor sheet belongs to the connection it was opened on.
+    private func requireResourceTriggerConnection(_ generation: UUID) throws {
+        guard connectionGeneration == generation, status.isConnected, harnessClient != nil else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
+    /// The list on screen belongs to the host it was read from.
+    private func requireResourceTriggerHost() throws {
+        guard let generation = resourceTriggersGeneration, connectionGeneration == generation,
+              status.isConnected, harnessClient != nil else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
+    // MARK: - Webhooks
+
+    /// The webhooks of the host the window shows.
+    ///
+    /// A webhook receives another tool's events and starts a bot's work for
+    /// each one.  The harness owns the definitions, the deliveries and the
+    /// running;  the window reads them, changes them, pauses them, removes
+    /// them and sends a test request.
+    @Published public private(set) var webhooks: [MacWebhook] = []
+    /// The deliveries the harness has seen for those webhooks.
+    @Published public private(set) var webhookAttempts: [MacWebhookAttempt] = []
+    /// Whether the webhook receiver is up, and the base it answers on.
+    @Published public private(set) var webhookIngress: MacWebhookIngress?
+    @Published public private(set) var isLoadingWebhooks = false
+    @Published public private(set) var webhookActionErrorMessage: String?
+    /// True while the webhook list is open.
+    @Published public var isPresentingWebhooks = false
+    /// The webhook the editor sheet is editing.
+    @Published var webhookEditor: MacWebhookEditorTarget?
+
+    /// The host the webhooks on screen belong to.  A webhook written for
+    /// one host is refused after the window moves to another, rather than
+    /// sent to a fleet that never heard of it.
+    private var webhooksGeneration: UUID?
+    /// Which load owns the spinner on screen.
+    private var webhooksLoadId: UUID?
+
+    /// Whether the window can ask the harness about webhooks.  The native
+    /// engine has no harness routes, so the row is off there.
+    public var canManageWebhooks: Bool { harnessClient != nil }
+
+    func presentWebhooks() {
+        guard canManageWebhooks else { return }
+        isPresentingWebhooks = true
+    }
+
+    func presentWebhookEditor(_ webhook: MacWebhook) {
+        //  The row came out of the list, so the sheet belongs to the host
+        //  that list was read from -- not to whatever host the window shows
+        //  now.
+        guard canManageWebhooks, let generation = webhooksGeneration else { return }
+        webhookEditor = MacWebhookEditorTarget(generation: generation, webhook: webhook)
+    }
+
+    /// Reads the webhooks of the host the window shows.
+    func loadWebhooks() async {
+        guard let client = harnessClient else { return }
+        let generation = connectionGeneration
+        let load = UUID()
+        webhooksLoadId = load
+        isLoadingWebhooks = true
+        //  Only the load that still owns the spinner may clear it, so an
+        //  older answer never cuts a newer host's load short.
+        defer { if webhooksLoadId == load { isLoadingWebhooks = false } }
+        do {
+            let loaded = try await client.webhooks()
+            //  The list belongs to the host the request went to.  A window
+            //  that moved while it was in flight must not adopt it, or its
+            //  rows would be sent to a fleet that never heard of them;  it
+            //  reads the host it shows now instead of spinning on nothing.
+            guard connectionGeneration == generation else {
+                if canManageWebhooks { await loadWebhooks() }
+                return
+            }
+            webhooks = loaded.webhooks
+            webhookAttempts = loaded.attempts
+            webhookIngress = loaded.ingress
+            webhooksGeneration = generation
+            webhookActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else {
+                if canManageWebhooks { await loadWebhooks() }
+                return
+            }
+            webhookActionErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Saves the changes to one webhook.
+    func saveWebhook(_ input: MacWebhookInput, target: MacWebhookEditorTarget) async throws {
+        try requireWebhookConnection(target.generation)
+        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
+        let saved = try await client.updateWebhook(id: target.webhook.id, input: input)
+        //  The answer is the sheet's host's;  a window that moved while the
+        //  save was in flight must not put it into another host's list.
+        guard connectionGeneration == target.generation else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        webhooksGeneration = target.generation
+        applyWebhook(saved)
+    }
+
+    /// Pauses a webhook, or lets it run again.
+    func setWebhookEnabled(_ webhook: MacWebhook, enabled: Bool) async throws {
+        //  A webhook the harness has not seen a request from yet waits for
+        //  one:  the harness captures the first authenticated request and
+        //  shows what arrived before the webhook runs anything.  The
+        //  desktop app refuses the same way, and says the same thing.
+        if enabled && !webhook.canBeEnabled {
+            throw MacWebhookActionError.waitingForARequest
+        }
+        try requireWebhookHost()
+        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
+        let generation = connectionGeneration
+        let saved = try await client.setWebhookEnabled(id: webhook.id, enabled: enabled)
+        guard connectionGeneration == generation else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        applyWebhook(saved)
+    }
+
+    /// Removes a webhook.  Its delivery log goes with it.
+    func deleteWebhook(_ webhook: MacWebhook) async throws {
+        try requireWebhookHost()
+        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
+        let generation = connectionGeneration
+        try await client.deleteWebhook(id: webhook.id)
+        guard connectionGeneration == generation else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        webhooks.removeAll { $0.id == webhook.id }
+        webhookAttempts.removeAll { $0.webhookId == webhook.id }
+    }
+
+    /// Sends a test request to one webhook.
+    func testWebhook(_ webhook: MacWebhook) async throws -> MacWebhookTestResult {
+        try requireWebhookHost()
+        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
+        let generation = connectionGeneration
+        let result = try await client.testWebhook(id: webhook.id)
+        guard connectionGeneration == generation else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        //  The harness keeps the test as a delivery, so the list is read
+        //  again to show it.
+        if canManageWebhooks { await loadWebhooks() }
+        return result
+    }
+
+    /// Puts a webhook the harness answered with into the list on screen.
+    private func applyWebhook(_ webhook: MacWebhook) {
+        if let index = webhooks.firstIndex(where: { $0.id == webhook.id }) {
+            webhooks[index] = webhook
+        } else {
+            webhooks.append(webhook)
+        }
+    }
+
+    /// The editor sheet belongs to the connection it was opened on.
+    private func requireWebhookConnection(_ generation: UUID) throws {
+        guard connectionGeneration == generation, status.isConnected, harnessClient != nil else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
+    /// The list on screen belongs to the host it was read from.
+    private func requireWebhookHost() throws {
+        guard let generation = webhooksGeneration, connectionGeneration == generation,
+              status.isConnected, harnessClient != nil else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        try Task.checkCancellation()
+    }
+
     // MARK: - Notifications
 
     private var notificationSource: MacNotificationSource? {
@@ -2204,6 +2527,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        busySendDefault = nil
+        busySendConfigLoaded = false
         routineRunAvailability = nil
         //  The list on screen belongs to the host being left;  a window that
         //  comes back on another host must not show that fleet's routines.
@@ -2214,6 +2539,20 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         //  host the window comes back on;  the rows go with the connection.
         state.pendingQueued.removeAll()
         state.consumedQueueIds.removeAll()
+        //  The trigger list belongs to the host being left as well;  a window
+        //  that comes back on another host must not show that fleet's
+        //  triggers, or offer to change them.
+        resourceTriggers = []
+        resourceTriggersGeneration = nil
+        resourceTriggerActionErrorMessage = nil
+        //  The webhook list belongs to the host being left as well;  a
+        //  window that comes back on another host must not show that
+        //  fleet's webhooks, or offer to change them.
+        webhooks = []
+        webhookAttempts = []
+        webhookIngress = nil
+        webhooksGeneration = nil
+        webhookActionErrorMessage = nil
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()
@@ -2699,7 +3038,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return ChatAttachments.composeMessage(text: text, attachments: uploaded)
     }
 
-    func sendMessage(_ text: String, to target: ComposerTarget) async -> Bool {
+    func sendMessage(
+        _ text: String,
+        to target: ComposerTarget,
+        busyDelivery: BusySendMode? = nil
+    ) async -> Bool {
         let attachments = pendingAttachments
         let hasAttachments = !attachments.isEmpty
         guard composerTarget == target, !isSending, !Task.isCancelled,
@@ -2747,15 +3090,34 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
         do {
             let result: SendMessageResult
+            let resolvedDelivery: BusySendMode?
+            var interruptBotId: String?
             switch target.destination {
             case .bot(let botId):
+                let targetBotIsBusy = state.bots.first(where: { $0.id == botId })?.busy == true
+                resolvedDelivery = BusySendPolicy.resolveDelivery(
+                    explicit: busyDelivery,
+                    configured: busySendDefault,
+                    isBusy: targetBotIsBusy,
+                    isViewingOtherThread: false,
+                    configLoaded: busySendConfigLoaded
+                )
                 result = try await client.send(
                     text: prompt,
                     toBot: botId,
                     threadId: target.threadId,
-                    idempotencyKey: UUID().uuidString
+                    idempotencyKey: UUID().uuidString,
+                    busyDelivery: resolvedDelivery?.rawValue
                 )
+                if BusySendPolicy.shouldInterruptAfterQueuedSend(
+                    resolvedDelivery: resolvedDelivery,
+                    serverQueued: result.queued == true,
+                    isViewingOtherThread: false
+                ) {
+                    interruptBotId = botId
+                }
             case .room(let roomId):
+                resolvedDelivery = nil
                 result = try await client.send(
                     text: prompt,
                     toRoom: roomId,
@@ -2764,6 +3126,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 )
             }
             guard connectionGeneration == target.generation else { return false }
+            if let interruptBotId {
+                try? await client.interrupt(botId: interruptBotId, threadId: target.threadId)
+            }
             //  The queue entry belongs to the host that answered;  a window
             //  that moved while the send was in flight must not adopt it.
             //  The row keeps the text the person typed and leaves rawText
@@ -3360,6 +3725,66 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         fleetActionErrorMessage = nil
     }
 
+    /// Change the model for the conversation on screen, from its header.
+    /// When the thread carries its own selection, the choice rewrites that
+    /// override through the task route; otherwise it writes the bot's saved
+    /// selection through the same profile patch the bot editor sends.  The
+    /// choice is validated by the editor's own rule first, so a change here
+    /// and a change in the editor are one mechanism with one effect.
+    func changeModelSelection(_ selection: ModelSelection, for bot: Bot, inThread threadId: String) async {
+        guard canManageBots else { return }
+        let task = bot.tasks?.first { $0.threadId == threadId }
+        let stored = task?.modelSelection ?? bot.modelSelection
+        if let problem = MacModelSettings.problem(
+            selection: selection,
+            roster: modelInstances,
+            storedFallbacks: stored.fallbacks?.count ?? 0
+        ) {
+            fleetActionErrorMessage = problem
+            return
+        }
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            if let task, task.modelSelection != nil {
+                guard task.modelSelection != selection else { return }
+                guard let client = harnessClient else { throw MacBotActionError.connectionChanged }
+                let updated = try await client.updateTaskModelSelection(botId: bot.id, threadId: threadId, selection: selection)
+                try requireBotConnection(generation)
+                applyTaskSelection(updated, of: bot.id)
+            } else {
+                guard bot.modelSelection != selection else { return }
+                let patch = BotProfilePatch(modelSelection: selection)
+                let updated: Bot
+                if let nativeChat {
+                    updated = try await nativeChat.updateProfile(botId: bot.id, patch: patch)
+                } else if let client {
+                    updated = try await client.updateProfile(botId: bot.id, patch: patch)
+                } else {
+                    throw MacBotActionError.connectionChanged
+                }
+                try requireBotConnection(generation)
+                state.apply(.bot(updated))
+            }
+            fleetActionErrorMessage = nil
+            fleetActionNotice = "\(bot.name) now runs on \(selection.model)."
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not change \(bot.name)'s model.\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// The harness's answer for one thread's model selection, folded into
+    /// the roster at once, the way the archive stamp is.
+    private func applyTaskSelection(_ task: BotTask, of botId: String) {
+        guard let index = state.bots.firstIndex(where: { $0.id == botId }),
+              var tasks = state.bots[index].tasks,
+              let taskIndex = tasks.firstIndex(where: { $0.threadId == task.threadId }) else { return }
+        tasks[taskIndex].modelSelection = task.modelSelection
+        tasks[taskIndex].activeModelSelection = task.activeModelSelection
+        state.bots[index].tasks = tasks
+    }
+
     func deleteBot(_ target: MacBotDeletionTarget) async {
         guard !isDeletingBot else { return }
         let id = target.bot.id
@@ -3399,15 +3824,35 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// surface reads this one list, so the Mac window and the phone agree.
     @Published public private(set) var sidebarSectionOrder: [String] = []
 
+    /// How the sidebar's bots are ordered, and the owner's manual order
+    /// when that is the choice.  The harness holds both, so the phone and
+    /// the Mac window agree.
+    @Published public private(set) var botListSortMode: BotListSortMode = .recent
+    @Published public private(set) var botListOrder: [String] = []
+
     /// The groups the sidebar shows.  The rules live in CompanionCore beside
     /// the phone's own, so both surfaces agree on what a section is and on
     /// where it sits.
     var sidebarGroups: [MacSidebarGroup] {
-        MacSidebarOrganization.groups(
+        var activityByThread: [String: Double] = [:]
+        for bot in state.bots {
+            let loaded = ([bot.threadId] + (bot.tasks ?? []).map { $0.threadId })
+                .compactMap { state.messages[$0]?.last?.at }
+                .max()
+            let activity = ChatListOrder.activity(
+                createdAt: bot.createdAt,
+                taskActivities: (bot.tasks ?? []).map { $0.lastActivity ?? $0.createdAt },
+                loadedMessageAt: loaded
+            )
+            activityByThread[bot.threadId] = activity
+            for task in bot.tasks ?? [] { activityByThread[task.threadId] = activity }
+        }
+        return MacSidebarOrganization.groups(
             bots: state.bots,
             rooms: state.rooms,
             order: sidebarSectionOrder,
-            activity: { threadId in (state.messages[threadId]?.first?.at) ?? 0 }
+            manualBotOrder: botListSortMode == .manual ? botListOrder : nil,
+            activity: { threadId in activityByThread[threadId] ?? 0 }
         )
     }
 
@@ -3420,8 +3865,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// falls back to the names, which is what it showed before.
     func refreshSidebarSectionOrder() async {
         guard let client else { return }
+        let generation = connectionGeneration
         do {
-            sidebarSectionOrder = (try await client.config()).sidebarSectionOrder ?? []
+            let config = try await client.config()
+            guard connectionGeneration == generation else { return }
+            sidebarSectionOrder = config.sidebarSectionOrder ?? []
+            botListSortMode = BotListSortMode(configValue: config.botListSortMode)
+            botListOrder = config.botListOrder ?? []
+            busySendDefault = config.busySendDefault
+            busySendConfigLoaded = true
         } catch {
             // The order is a convenience, and the names are a fine order.
         }
@@ -3528,6 +3980,66 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard order.indices.contains(target) else { return }
         order.swapAt(index, target)
         await saveSidebarSectionOrder(order)
+    }
+
+    /// Drag the sidebar's sections into a new order and save it.  Only the
+    /// named sections move: the plain Bots and Rooms groups keep their
+    /// places after them, so a drag that starts or ends there is refused.
+    func moveSidebarSections(from source: IndexSet, to destination: Int) async {
+        let sectionCount = sidebarSectionNames.count
+        guard source.allSatisfy({ $0 < sectionCount }), destination <= sectionCount else { return }
+        var names = sidebarSectionNames
+        names.move(fromOffsets: source, toOffset: destination)
+        await saveSidebarSectionOrder(names)
+    }
+
+    /// Save which order the bot list follows.  The harness holds it, so
+    /// the phone reads the same choice.
+    func saveBotListSortMode(_ mode: BotListSortMode) async {
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            guard let client else { throw MacBotActionError.connectionChanged }
+            let status = try await client.updateBotListOrder(mode: mode, order: nil)
+            try requireBotConnection(generation)
+            botListSortMode = BotListSortMode(configValue: status.botListSortMode)
+            fleetActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not save the bot list order.\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// Save the owner's manual bot order.
+    func saveBotListOrder(_ order: [String]) async {
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            guard let client else { throw MacBotActionError.connectionChanged }
+            let status = try await client.updateBotListOrder(mode: nil, order: order)
+            try requireBotConnection(generation)
+            botListOrder = status.botListOrder ?? order
+            fleetActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not save the bot order.\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// Drag bots inside one sidebar group into a new order (manual mode)
+    /// and save the whole manual order.  The saved list is built from the
+    /// groups as shown, so what the owner sees is what is saved; the
+    /// groups themselves do not move.
+    func moveBotsInSidebar(group: MacSidebarGroup, from source: IndexSet, to destination: Int) async {
+        let displayed = sidebarGroups.flatMap { $0.bots.map { $0.id } }
+        let next = BotListOrdering.orderAfterMove(
+            displayedIds: displayed,
+            groupIds: group.bots.map { $0.id },
+            from: source,
+            to: destination
+        )
+        guard next != displayed else { return }
+        await saveBotListOrder(next)
     }
 
     private func requireBotConnection(_ generation: UUID) throws {

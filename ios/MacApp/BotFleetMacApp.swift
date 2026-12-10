@@ -237,6 +237,28 @@ struct BotFleetMacApp: App {
                     ? "List, make and change this fleet's routines"
                     : "Connect to a BotFleet Server to manage routines.")
 
+                //  The window lists the fleet's resource triggers here.  A
+                //  trigger watches this computer and starts a bot's work,
+                //  so the row is off where there is no harness to ask.
+                Button("Resource Triggers…") {
+                    session.presentResourceTriggers()
+                }
+                .disabled(!session.canManageResourceTriggers)
+                .help(session.canManageResourceTriggers
+                    ? "List, make and change this fleet's resource triggers"
+                    : "Connect to a BotFleet Server to manage resource triggers.")
+
+                //  The window lists the fleet's webhooks here.  A webhook
+                //  receives another tool's events and starts a bot's work,
+                //  so the row is off where there is no harness to ask.
+                Button("Webhooks…") {
+                    session.presentWebhooks()
+                }
+                .disabled(!session.canManageWebhooks)
+                .help(session.canManageWebhooks
+                    ? "List and change this fleet's webhooks"
+                    : "Connect to a BotFleet Server to manage webhooks.")
+
                 //  The window shows one host at a time (BF-2721).  This is the
                 //  way back from a server, and the menu under it moves the
                 //  window to another tested server without a trip through
@@ -342,7 +364,7 @@ struct BotFleetMacApp: App {
                             GroupBox("Remote Wake & Lifecycle") {
                                 VStack(alignment: .leading, spacing: 12) {
                                     Toggle(
-                                        "Allow iOS Remote Desktop Launch",
+                                        "Allow iOS Mac App Launch",
                                         isOn: Binding(
                                             get: { session.lifecycleSettings.allowRemoteDesktopLaunch ?? false },
                                             set: { newValue in
@@ -407,6 +429,34 @@ struct BotFleetMacApp: App {
                             GroupBox("Appearance") {
                                 VStack(alignment: .leading, spacing: 12) {
                                     MacChatTextSizeSetting()
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            GroupBox("Bot List") {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    Picker("Sort Bots", selection: Binding(
+                                        get: { session.botListSortMode },
+                                        set: { newMode in
+                                            Task { await session.saveBotListSortMode(newMode) }
+                                        }
+                                    )) {
+                                        ForEach(BotListSortMode.allCases, id: \.rawValue) { mode in
+                                            Text(mode.displayTitle).tag(mode)
+                                        }
+                                    }
+                                    Text("Manual Order lets you drag bots in the sidebar into your own order.\u{00A0} Most Recent Message puts the bot whose thread was active last on top.\u{00A0} The choice is shared with the phone.")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            GroupBox("Composer") {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    MacComposerReturnKeySetting()
                                 }
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)

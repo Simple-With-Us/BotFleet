@@ -172,6 +172,22 @@ describe("file comments and source files over HTTP", () => {
         )
       ).json(),
     ).group;
+  /** A conversation under the bot that is not the one it is running: the
+   *  per-context send route answers for a thread the bot owns and is not
+   *  active on.  A new task becomes the active thread, so the first of two
+   *  is the parked one. */
+  const openSideThread = async (botId: string): Promise<string> => {
+    const open = async (): Promise<string> => {
+      const created = await request("POST", `/api/bots/${botId}/tasks`, JSON.stringify({ title: "Side" }));
+      if (created.status !== 201) {
+        throw new Error(`could not open a side thread: ${created.status} ${await created.text()}`);
+      }
+      return z.object({ task: z.object({ threadId: z.string() }) }).parse(await created.json()).task.threadId;
+    };
+    const parked = await open();
+    await open();
+    return parked;
+  };
   const messagesOf = async (threadId: string) =>
     MessagesSchema.parse(await (await request("GET", `/api/threads/${threadId}/messages`)).json()).messages;
 
@@ -214,6 +230,10 @@ describe("file comments and source files over HTTP", () => {
     writeFileSync(
       join(data, "config.json"),
       JSON.stringify({
+        // A side thread exists only where the workspace allows extra
+        // conversations per bot, which is what the per-context send route
+        // answers for.
+        conversationMode: "projects",
         instances: {
           claude: { driver: "claudeAgent", displayName: "Fixture Claude", config: { cli: FAKE_CLAUDE_CLI } },
         },
@@ -436,4 +456,112 @@ describe("file comments and source files over HTTP", () => {
       expect(refused.status).toBe(400);
     }
   }, 60_000);
+  it("carries a comment into a side thread as well", async () => {
+    // The per-context send route strips every body field it does not name,
+    // so a comment posted into a side thread used to be dropped without a
+    // word and the bot saw a message with no comment at all.
+    const bot = await createBot();
+    const sideThreadId = await openSideThread(bot.id);
+    const sent = await request(
+      "POST",
+      `/api/bots/${bot.id}/threads/${sideThreadId}/messages`,
+      JSON.stringify({
+        text: `look at this\n\n<attached-file path="${NOTE_PATH}" />`,
+        fileComments: [comment({ note: "side thread note" })],
+      }),
+    );
+    expect(sent.status).toBe(202);
+
+    const stored = await messagesOf(sideThreadId);
+    const mine = stored.find((message) => message.role === "user" && message.fileComments?.length);
+    expect(mine?.fileComments?.[0]?.path).toBe(NOTE_PATH);
+    expect(mine?.fileComments?.[0]?.note).toBe("side thread note");
+
+    const prompt = await promptWith("side thread note");
+    expect(prompt).toContain("<file-comments>");
+    expect(prompt).toContain("<record file=\"notes.md\"");
+    expect(prompt).toContain("place=\"lines 12-18\"");
+    expect(prompt.indexOf("</file-comments>")).toBeLessThan(prompt.indexOf("side thread note"));
+
+    await request("DELETE", `/api/bots/${bot.id}`);
+  }, 60_000);
+
+  it("refuses a comment the side thread never attached, and stores nothing", async () => {
+    const bot = await createBot();
+    const sideThreadId = await openSideThread(bot.id);
+    const sent = await request(
+      "POST",
+      `/api/bots/${bot.id}/threads/${sideThreadId}/messages`,
+      JSON.stringify({
+        text: `look at this\n\n<attached-file path="${NOTE_PATH}" />`,
+        fileComments: [comment({ path: "/tmp/secret.md", name: "secret.md", note: "side thread refusal" })],
+      }),
+    );
+    expect(sent.status).toBe(400);
+    expect(RefusalSchema.parse(await sent.json()).error).toMatch(/attached/i);
+
+    const stored = await messagesOf(sideThreadId);
+    expect(stored.filter((message) => message.role === "user")).toHaveLength(0);
+
+    await request("DELETE", `/api/bots/${bot.id}`);
+  }, 60_000);
+
+  it("leaves a side-thread message without comments exactly as it was", async () => {
+    const bot = await createBot();
+    const sideThreadId = await openSideThread(bot.id);
+    const sent = await request(
+      "POST",
+      `/api/bots/${bot.id}/threads/${sideThreadId}/messages`,
+      JSON.stringify({ text: "side thread words only" }),
+    );
+    expect(sent.status).toBe(202);
+
+    const stored = await messagesOf(sideThreadId);
+    const mine = stored.find((message) => message.role === "user" && message.text === "side thread words only");
+    expect(mine).toBeDefined();
+    expect(mine?.fileComments).toBeUndefined();
+
+    const prompt = await promptWith("side thread words only");
+    expect(prompt).not.toContain("<file-comments>");
+
+    await request("DELETE", `/api/bots/${bot.id}`);
+  }, 60_000);
+
+  it("refuses a malformed comment in a side thread the way the active thread does", async () => {
+    const bot = await createBot();
+    const sideThreadId = await openSideThread(bot.id);
+    // The wire value is spelled as JSON text, the way the active thread's
+    // refusal case does: the shapes under test are deliberately not the one a
+    // well-formed client sends.
+    const send = async (fileCommentsJson: string) =>
+      request(
+        "POST",
+        `/api/bots/${bot.id}/threads/${sideThreadId}/messages`,
+        `{"text":${JSON.stringify(`look at this\n\n<attached-file path="${NOTE_PATH}" />`)},"fileComments":${fileCommentsJson}}`,
+      );
+
+    // not an array
+    const notArray = await send('{"kind":"file"}');
+    expect(notArray.status).toBe(400);
+    expect(RefusalSchema.parse(await notArray.json()).error).toMatch(/array/i);
+
+    // a malformed comment
+    const malformed = await send(`[{"kind":"file","path":${JSON.stringify(NOTE_PATH)},"name":"notes.md"}]`);
+    expect(malformed.status).toBe(400);
+    expect(RefusalSchema.parse(await malformed.json()).error).toMatch(/comment/i);
+
+    // an anchor kind the harness does not know
+    const unknownAnchor = await send(
+      `[{"kind":"file","path":${JSON.stringify(NOTE_PATH)},"name":"notes.md","anchor":{"kind":"chapter","chapter":2},"quote":"x","note":"y"}]`,
+    );
+    expect(unknownAnchor.status).toBe(400);
+    expect(RefusalSchema.parse(await unknownAnchor.json()).error).toMatch(/anchor/i);
+
+    // nothing was stored
+    const stored = await messagesOf(sideThreadId);
+    expect(stored.filter((message) => message.role === "user")).toHaveLength(0);
+
+    await request("DELETE", `/api/bots/${bot.id}`);
+  }, 60_000);
+
 });

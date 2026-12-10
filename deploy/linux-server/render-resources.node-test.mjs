@@ -103,6 +103,7 @@ test("unit guards the mount, pins the namespace and moves literal temporary path
   assert.match(unit, /BindPaths=\/fixture-volume/);
   assert.match(unit, /MountFlags=private/);
   assert.match(unit, /BindPaths=\/fixture-volume\/runtime\/tmp:\/tmp \/fixture-volume\/runtime\/var-tmp:\/var\/tmp/);
+  assert.match(unit, /Environment="MINIMAX_DATA_DIR=\/fixture-volume\/runtime\/home\/\.minimax"/);
   assert.match(unit, /ExecStartPre=.*check-storage.mjs/);
   assert.match(unit, /ExecStart=.*start.sh/);
   assert.match(unit, /ExecStart=\/fixture-volume\/runtime\/bin\/start.sh/);

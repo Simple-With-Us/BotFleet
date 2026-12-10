@@ -152,6 +152,7 @@ final class Session: ObservableObject {
     private var chatCapabilityRefreshTask: Task<Void, Never>?
 
     @Published private var dialedHostName: String?
+    var hasHarnessClient: Bool { client != nil }
     private var client: CompanionClient? {
         didSet {
             let previousPairing = oldValue?.connection.id
@@ -808,6 +809,12 @@ final class Session: ObservableObject {
         PairingOrigin(id: connection?.id, generation: pairingGeneration)
     }
 
+    private enum PairingTarget {
+        case primary
+        case offeredServer(OfferedServerPairing)
+        case directServer
+    }
+
     /// Redeem a one-time pairing credential. On success the device token goes
     /// to the keychain and the connection to defaults — deliberately apart,
     /// so the thing that gets backed up is never the credential.
@@ -818,7 +825,29 @@ final class Session: ObservableObject {
         pairRequestId: String
     ) async throws {
         try await redeemPairing(
-            with: connection, credential: credential, deviceName: deviceName, pairRequestId: pairRequestId
+            with: connection,
+            credential: credential,
+            deviceName: deviceName,
+            pairRequestId: pairRequestId,
+            target: .primary
+        )
+    }
+
+    /// Pairs directly with a BotFleet server alongside an existing Mac pairing
+    /// without needing to trigger an offer from the Mac, and switches iOS to
+    /// prefer the direct server connection immediately.
+    func pairServerDirectly(
+        with serverConnection: Connection,
+        credential: String,
+        deviceName: String,
+        pairRequestId: String
+    ) async throws {
+        try await redeemPairing(
+            with: serverConnection,
+            credential: credential,
+            deviceName: deviceName,
+            pairRequestId: pairRequestId,
+            target: .directServer
         )
     }
 
@@ -827,15 +856,20 @@ final class Session: ObservableObject {
         credential: String,
         deviceName: String,
         pairRequestId: String,
-        attaching offer: OfferedServerPairing? = nil
+        target: PairingTarget
     ) async throws {
         try Task.checkCancellation()
         let origin = pairingOrigin
-        if let offer {
+        switch target {
+        case let .offeredServer(offer):
             guard origin.id != nil, offer.origin == origin, offer == newestServerOffer else {
                 throw CancellationError()
             }
-        } else {
+        case .directServer:
+            guard origin.id != nil else { throw CancellationError() }
+            serverPairingOffer = nil
+            newestServerOffer = nil
+        case .primary:
             serverPairingOffer = nil
             newestServerOffer = nil
         }
@@ -843,8 +877,13 @@ final class Session: ObservableObject {
         pairingAttemptGeneration &+= 1
         let attempt = pairingAttemptGeneration
         func isCurrentAttempt() -> Bool {
-            !Task.isCancelled && attempt == pairingAttemptGeneration && origin == pairingOrigin
-                && (offer == nil || offer == newestServerOffer)
+            guard !Task.isCancelled && attempt == pairingAttemptGeneration && origin == pairingOrigin else {
+                return false
+            }
+            if case let .offeredServer(offer) = target {
+                return offer == newestServerOffer
+            }
+            return true
         }
         var invited = connection
         // QR invites already carry this policy. Manual entry reaches the
@@ -884,12 +923,20 @@ final class Session: ObservableObject {
             stored.hosts = Array(stored.orderedHosts.prefix(8))
         }
 
-        // A code the server opened pairs this phone with the server beside
-        // the Mac it is already paired with. The Mac's pairing stays.
-        if offer != nil {
+        // A code the server opened, or a direct server pairing initiated from
+        // Settings, pairs this phone with the server beside the Mac it is
+        // already paired with. The Mac's pairing stays.
+        switch target {
+        case .offeredServer:
             stored.bridge = nil
-            try adoptServerPairing(stored, token: paired.token)
+            try adoptServerPairing(stored, token: paired.token, preferDirectServer: nil)
             return
+        case .directServer:
+            stored.bridge = nil
+            try adoptServerPairing(stored, token: paired.token, preferDirectServer: true)
+            return
+        case .primary:
+            break
         }
 
         try Keychain.save(paired.token, for: stored.id)
@@ -1512,6 +1559,28 @@ final class Session: ObservableObject {
         dialedHostName ?? connection?.name
     }
 
+    /// True when the active stream route is a direct server bridge route.
+    var isUsingDirectServerRoute: Bool {
+        guard let connection, let current = rotation.currentEndpoint else { return false }
+        return connection.isBridgeRoute(current)
+    }
+
+    /// Lets the user switch between connecting directly to the paired server
+    /// first (falling back to the Mac) vs letting the Mac's placement decide.
+    func setPreferDirectServer(_ prefer: Bool) {
+        guard var mac = connection, mac.bridgeConnection != nil else { return }
+        let nextValue: Bool? = prefer ? true : nil
+        guard mac.preferDirectServer != nextValue else { return }
+        let followedBefore = mac.prefersBridge
+        mac.preferDirectServer = nextValue
+        connection = mac
+        CompanionConnectionStore.saveConnectionData(try? JSONEncoder().encode(mac))
+        guard mac.prefersBridge != followedBefore else { return }
+        adoptWalk()
+        restartStream()
+        connect()
+    }
+
     /// The client for one route of the walk: the pairing that owns the route
     /// and the token that belongs to that pairing and to nothing else. Nil
     /// when that token is not in hand.
@@ -1548,13 +1617,15 @@ final class Session: ObservableObject {
         forgetPushTokenReceipt(for: server.id)
         bridgeToken = nil
         mac.bridgeConnection = nil
+        mac.preferDirectServer = nil
         connection = mac
         CompanionConnectionStore.saveConnectionData(try? JSONEncoder().encode(mac))
     }
 
     /// Holds a fresh pairing with the server's bridge beside the Mac's. The
-    /// walk follows the server from now on when the Mac runs `serverFirst`.
-    private func adoptServerPairing(_ server: Connection, token: String) throws {
+    /// walk follows the server from now on when the Mac runs `serverFirst` or
+    /// when `preferDirectServer` is enabled on this iPhone.
+    private func adoptServerPairing(_ server: Connection, token: String, preferDirectServer: Bool?) throws {
         guard var mac = connection else { return }
         try Keychain.save(token, for: server.id)
         if let previousID = mac.bridgeConnection?.id {
@@ -1563,6 +1634,9 @@ final class Session: ObservableObject {
         }
         bridgeToken = token
         mac.bridgeConnection = server
+        if let preferDirectServer {
+            mac.preferDirectServer = preferDirectServer ? true : nil
+        }
         connection = mac
         CompanionConnectionStore.saveConnectionData(try? JSONEncoder().encode(mac))
         pairingInvite = CompanionPairingInvitePolicy.nextInvite(
@@ -1604,7 +1678,7 @@ final class Session: ObservableObject {
                 credential: offer.credential,
                 deviceName: PairingView.deviceName(),
                 pairRequestId: UUID().uuidString,
-                attaching: offeredPairing
+                target: .offeredServer(offeredPairing)
             )
         } catch is CancellationError {
             return
@@ -1889,6 +1963,13 @@ final class Session: ObservableObject {
     struct MessageSendOutcome: Sendable {
         let ok: Bool
         let clientNonce: String
+        let queued: Bool
+
+        init(ok: Bool, clientNonce: String, queued: Bool = false) {
+            self.ok = ok
+            self.clientNonce = clientNonce
+            self.queued = queued
+        }
     }
 
     struct RejectedSendDraft: Identifiable {
@@ -2128,6 +2209,7 @@ final class Session: ObservableObject {
                 attachments: attachments
             )
             do {
+                var wasQueued = false
                 switch chat {
                 case let .bot(bot):
                     let result = try await client.send(
@@ -2139,8 +2221,9 @@ final class Session: ObservableObject {
                         busyDelivery: busyDelivery,
                         retryOnTransportFailure: false
                     )
+                    wasQueued = result.queued == true
                     guard chatRouteGeneration == routeGeneration else {
-                        return MessageSendOutcome(ok: true, clientNonce: localId)
+                        return MessageSendOutcome(ok: true, clientNonce: localId, queued: wasQueued)
                     }
                     if let messageId = result.messageId, !messageId.isEmpty, messageId != localId {
                         state.rekeyPendingSend(threadId: threadId, from: localId, to: messageId)
@@ -2170,7 +2253,7 @@ final class Session: ObservableObject {
                         retryOnTransportFailure: false
                     )
                 }
-                return MessageSendOutcome(ok: true, clientNonce: localId)
+                return MessageSendOutcome(ok: true, clientNonce: localId, queued: wasQueued)
             } catch {
                 guard chatRouteGeneration == routeGeneration else {
                     return MessageSendOutcome(ok: false, clientNonce: localId)
@@ -4048,6 +4131,77 @@ final class Session: ObservableObject {
     }
 
     @MainActor
+    func updateBotListSortMode(_ mode: BotListSortMode) async -> ConfigStatus? {
+        guard let client else { return nil }
+        do {
+            let status = try await client.updateBotListOrder(mode: mode, order: nil)
+            config = status
+            return status
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+            return nil
+        } catch {
+            recordActionError(error)
+            return nil
+        }
+    }
+
+    func saveBotListOrder(_ order: [String]) async {
+        guard let client else { return }
+        do {
+            config = try await client.updateBotListOrder(mode: nil, order: order)
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+        } catch {
+            recordActionError(error)
+        }
+    }
+
+    /// A bot dropped onto another in the list takes the target's place in
+    /// the manual order.  Only bots move: rooms and sections keep their
+    /// places, and the order is built from the bots as displayed.
+    func dropBot(_ draggedId: String, onto targetId: String, inGroup groupBotIds: [String]) async {
+        guard BotListSortMode(configValue: config?.botListSortMode) == .manual else { return }
+        let bots = state.chatSummaries.filter {
+            if case .bot = $0.chat { return true } else { return false }
+        }
+        let displayed = BotListOrdering.manuallyOrdered(bots, order: config?.botListOrder ?? []) { $0.chat.id }
+            .map { $0.chat.id }
+        let next = BotListOrdering.orderAfterDrop(
+            displayedIds: displayed,
+            groupIds: groupBotIds,
+            draggedId: draggedId,
+            targetId: targetId
+        )
+        guard next != displayed else { return }
+        await saveBotListOrder(next)
+    }
+
+    /// Save the order of the sections after a drag.  The harness holds
+    /// it, so the Mac reads the same order.
+    func saveSidebarSectionOrder(_ order: [String]) async {
+        guard let client else { return }
+        do {
+            config = try await client.updateSidebarSectionOrder(order)
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+        } catch {
+            recordActionError(error)
+        }
+    }
+
+    func dropSection(_ dragged: String, onto target: String) async {
+        var names = BotOrganize.sectionNames(
+            bots: state.bots,
+            rooms: state.rooms,
+            order: config?.sidebarSectionOrder ?? []
+        )
+        guard let from = names.firstIndex(of: dragged), let to = names.firstIndex(of: target), from != to else { return }
+        names.remove(at: from)
+        names.insert(dragged, at: to)
+        await saveSidebarSectionOrder(names)
+    }
+
     func updateBusySendDefault(_ busySendDefault: String) async -> ConfigStatus? {
         guard let client else { return nil }
         do {
