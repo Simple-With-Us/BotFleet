@@ -229,6 +229,24 @@ struct SettingsView: View {
                     .disabled(!settingsLoaded)
 
                     Picker(selection: Binding(
+                        get: { BotListSortMode(configValue: session.config?.botListSortMode) },
+                        set: { mode in
+                            Task { _ = await session.updateBotListSortMode(mode) }
+                        }
+                    )) {
+                        ForEach(BotListSortMode.allCases, id: \.rawValue) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    } label: {
+                        Label {
+                            Text("Bot List Order")
+                        } icon: {
+                            SettingsIcon(symbol: "arrow.up.arrow.down", color: .blue)
+                        }
+                    }
+                    .disabled(!settingsLoaded)
+
+                    Picker(selection: Binding(
                         get: { session.config?.terminology ?? "channels" },
                         set: { newTerm in
                             Task {

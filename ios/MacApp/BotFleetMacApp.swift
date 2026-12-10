@@ -364,7 +364,7 @@ struct BotFleetMacApp: App {
                             GroupBox("Remote Wake & Lifecycle") {
                                 VStack(alignment: .leading, spacing: 12) {
                                     Toggle(
-                                        "Allow iOS Remote Desktop Launch",
+                                        "Allow iOS Mac App Launch",
                                         isOn: Binding(
                                             get: { session.lifecycleSettings.allowRemoteDesktopLaunch ?? false },
                                             set: { newValue in
@@ -429,6 +429,34 @@ struct BotFleetMacApp: App {
                             GroupBox("Appearance") {
                                 VStack(alignment: .leading, spacing: 12) {
                                     MacChatTextSizeSetting()
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            GroupBox("Bot List") {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    Picker("Sort Bots", selection: Binding(
+                                        get: { session.botListSortMode },
+                                        set: { newMode in
+                                            Task { await session.saveBotListSortMode(newMode) }
+                                        }
+                                    )) {
+                                        ForEach(BotListSortMode.allCases, id: \.rawValue) { mode in
+                                            Text(mode.displayTitle).tag(mode)
+                                        }
+                                    }
+                                    Text("Manual Order lets you drag bots in the sidebar into your own order.\u{00A0} Most Recent Message puts the bot whose thread was active last on top.\u{00A0} The choice is shared with the phone.")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            GroupBox("Composer") {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    MacComposerReturnKeySetting()
                                 }
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)

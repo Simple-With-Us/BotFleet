@@ -4131,6 +4131,77 @@ final class Session: ObservableObject {
     }
 
     @MainActor
+    func updateBotListSortMode(_ mode: BotListSortMode) async -> ConfigStatus? {
+        guard let client else { return nil }
+        do {
+            let status = try await client.updateBotListOrder(mode: mode, order: nil)
+            config = status
+            return status
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+            return nil
+        } catch {
+            recordActionError(error)
+            return nil
+        }
+    }
+
+    func saveBotListOrder(_ order: [String]) async {
+        guard let client else { return }
+        do {
+            config = try await client.updateBotListOrder(mode: nil, order: order)
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+        } catch {
+            recordActionError(error)
+        }
+    }
+
+    /// A bot dropped onto another in the list takes the target's place in
+    /// the manual order.  Only bots move: rooms and sections keep their
+    /// places, and the order is built from the bots as displayed.
+    func dropBot(_ draggedId: String, onto targetId: String, inGroup groupBotIds: [String]) async {
+        guard BotListSortMode(configValue: config?.botListSortMode) == .manual else { return }
+        let bots = state.chatSummaries.filter {
+            if case .bot = $0.chat { return true } else { return false }
+        }
+        let displayed = BotListOrdering.manuallyOrdered(bots, order: config?.botListOrder ?? []) { $0.chat.id }
+            .map { $0.chat.id }
+        let next = BotListOrdering.orderAfterDrop(
+            displayedIds: displayed,
+            groupIds: groupBotIds,
+            draggedId: draggedId,
+            targetId: targetId
+        )
+        guard next != displayed else { return }
+        await saveBotListOrder(next)
+    }
+
+    /// Save the order of the sections after a drag.  The harness holds
+    /// it, so the Mac reads the same order.
+    func saveSidebarSectionOrder(_ order: [String]) async {
+        guard let client else { return }
+        do {
+            config = try await client.updateSidebarSectionOrder(order)
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+        } catch {
+            recordActionError(error)
+        }
+    }
+
+    func dropSection(_ dragged: String, onto target: String) async {
+        var names = BotOrganize.sectionNames(
+            bots: state.bots,
+            rooms: state.rooms,
+            order: config?.sidebarSectionOrder ?? []
+        )
+        guard let from = names.firstIndex(of: dragged), let to = names.firstIndex(of: target), from != to else { return }
+        names.remove(at: from)
+        names.insert(dragged, at: to)
+        await saveSidebarSectionOrder(names)
+    }
+
     func updateBusySendDefault(_ busySendDefault: String) async -> ConfigStatus? {
         guard let client else { return nil }
         do {
