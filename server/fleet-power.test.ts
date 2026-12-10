@@ -1,4 +1,4 @@
-// Fleet power: Power All Down snapshots the running set and turns it off;
+// Fleet power: Power All Down snapshots the powered-on set and turns it off;
 // Power All Up restores exactly that set — never a bot that was already off.
 // The snapshot persists beside the roster, so it survives a server restart
 // between the down and the up.
@@ -77,7 +77,7 @@ describe("fleet power copy", () => {
 });
 
 describe("Store fleet power", () => {
-  it("power-down snapshots exactly the running set and turns it off", () => {
+  it("power-down snapshots exactly the powered-on set and turns it off", () => {
     const store = new Store(selection);
     const { alpha, bravo, charlie } = seedMixedRoster(store);
     const before = onIds(store);
@@ -93,7 +93,7 @@ describe("Store fleet power", () => {
     expect(JSON.parse(readFileSync(SNAPSHOT_FILE, "utf8"))).toEqual(snapshot);
   });
 
-  it("the snapshot survives a restart, and power-up restores the identical running set", () => {
+  it("the snapshot survives a restart, and power-up restores the identical powered-on set", () => {
     const store = new Store(selection);
     const { bravo } = seedMixedRoster(store);
     const before = onIds(store);
