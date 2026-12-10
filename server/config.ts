@@ -465,6 +465,16 @@ export type BotListSortMode = z.infer<typeof botListSortModeSchema>;
  *  list does not name keeps its roster place after the named ones. */
 export const botListOrderSchema = z.array(z.string().trim().min(1).max(128)).max(500);
 
+/// The whole PATCH /api/bot-list-order body, validated at the owned API
+/// boundary: unknown keys fail closed instead of being silently ignored.
+export const botListOrderRequestSchema = z
+  .object({
+    mode: botListSortModeSchema.optional(),
+    order: botListOrderSchema.optional(),
+  })
+  .strict();
+export type BotListOrderRequest = z.infer<typeof botListOrderRequestSchema>;
+
 const appConfigSchema = z.object({
   deleteInstance: optionalText,
   xai: z.object({ key: optionalText, url: optionalText, credentialStorage: externalCredentialStorage }).optional(),
