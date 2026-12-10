@@ -433,6 +433,20 @@ struct BotFleetMacApp: App {
                                 .padding(8)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
+
+                            GroupBox("Diagnostics") {
+                                HStack {
+                                    Button("Export Redacted Diagnostics Report…") {
+                                        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+                                            ?? FileManager.default.temporaryDirectory
+                                        let dest = desktop.appendingPathComponent(DiagnosticsReporter.diagnosticsFileName())
+                                        _ = try? session.exportDiagnosticsReport(to: dest)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         } else if section == .servers {
                             MacServersSettings(
                                 coordinator: session.servers,
@@ -446,6 +460,12 @@ struct BotFleetMacApp: App {
                             MacResourcesSettings(coordinator: session.resources)
                         } else if section == .secrets {
                             MacSecretsSettings(servers: session.servers)
+                        } else if section == .models {
+                            MacModelsSettingsView(session: session)
+                        } else if section == .voice {
+                            MacVoiceSettingsView(session: session)
+                        } else if section == .shortcuts {
+                            MacShortcutsSettingsView(session: session)
                         } else if section == .permissions,
                                   let banner = session.notificationCoordinator.settingsStatusBanner {
                             Text(banner)

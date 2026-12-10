@@ -587,13 +587,8 @@ public enum MacSettingsSection: String, CaseIterable, Codable, Hashable, Identif
     /// available yet instead of showing a stamp in its place.
     public var isImplemented: Bool {
         switch self {
-        // BF-2688 gave `.lifecycle` a screen:  the harness status, the Local
-        // VM controls and the startup policy, the product half of the
-        // Decision 1 Option C split.
-        case .general, .servers, .resources, .secrets, .permissions, .phone, .lifecycle:
+        case .general, .servers, .resources, .secrets, .models, .voice, .shortcuts, .permissions, .phone, .lifecycle:
             return true
-        case .models, .voice, .shortcuts:
-            return false
         }
     }
 
@@ -602,13 +597,7 @@ public enum MacSettingsSection: String, CaseIterable, Codable, Hashable, Identif
     /// It names the section and says the truth.  It is not placeholder
     /// content and it does not promise a date.
     public var unavailableCopy: String {
-        switch self {
-        case .models: return "Model settings are not available yet."
-        case .voice: return "Voice settings are not available yet."
-        case .shortcuts: return "Shortcuts are not available yet."
-        case .general, .servers, .resources, .secrets, .permissions, .phone, .lifecycle:
-            return ""
-        }
+        ""
     }
 
     public var displayTitle: String {

@@ -12,6 +12,13 @@ struct MacBotEditorSheet: View {
     /// The model this bot runs on, with the fallbacks it falls over to.
     @State private var primaryModel: ModelSelection
     @State private var modelFallbacks: [ModelSelection]
+    @State private var autoApprove: Bool
+    @State private var autoReview: AutoReviewMode
+    @State private var approvePeerComms: Bool
+    @State private var bypassPermissions: Bool
+    @State private var speakReplies: Bool
+    @State private var computers: Set<String>
+    @State private var cwd: String
     @State private var isSaving = false
     @State private var failure: String?
 
@@ -26,6 +33,13 @@ struct MacBotEditorSheet: View {
         let saved = target.bot?.modelSelection
         _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
         _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
+        _autoApprove = State(initialValue: target.bot?.autoApprove ?? false)
+        _autoReview = State(initialValue: AutoReviewMode(stored: target.bot?.autoReview))
+        _approvePeerComms = State(initialValue: target.bot?.approvePeerComms ?? false)
+        _bypassPermissions = State(initialValue: target.bot?.bypassPermissions ?? false)
+        _speakReplies = State(initialValue: target.bot?.speakReplies ?? false)
+        _computers = State(initialValue: Set(target.bot?.computers ?? []))
+        _cwd = State(initialValue: target.bot?.cwd ?? "")
     }
 
     var body: some View {
@@ -92,6 +106,30 @@ struct MacBotEditorSheet: View {
                             Button("Add Fallback", systemImage: "plus.circle") {
                                 modelFallbacks.append(defaultFallback())
                             }
+                        }
+                    }
+                    Section("Execution & Safety") {
+                        Toggle("Auto Approve", isOn: $autoApprove)
+                        Picker("Auto Review", selection: $autoReview) {
+                            ForEach(AutoReviewMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue.capitalized).tag(mode)
+                            }
+                        }
+                        Toggle("Approve Peer Comms", isOn: $approvePeerComms)
+                        Toggle("Bypass Permissions", isOn: $bypassPermissions)
+                    }
+                    Section("Computers & Workspace") {
+                        Toggle("This Mac (local)", isOn: computerBinding("local"))
+                        Toggle("Cloud Computer (cloud)", isOn: computerBinding("cloud"))
+                        Toggle("Local VM (vm)", isOn: computerBinding("vm"))
+                        TextField("Working Directory", text: $cwd, prompt: Text("/path/to/workspace"))
+                    }
+                    Section("Voice & Skills") {
+                        Toggle("Speak Replies", isOn: $speakReplies)
+                        if let bot = target.bot {
+                            Text("Composio & Skills: \(bot.composio == true ? "Enabled" : "Manage in Settings › Resources")")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
                     }
                 }
@@ -169,6 +207,15 @@ struct MacBotEditorSheet: View {
         return nil
     }
 
+    private func computerBinding(_ id: String) -> Binding<Bool> {
+        Binding(
+            get: { computers.contains(id) },
+            set: { enabled in
+                if enabled { computers.insert(id) } else { computers.remove(id) }
+            }
+        )
+    }
+
     private func save() {
         guard !isSaving, !trimmedName.isEmpty, validationMessage == nil else { return }
         failure = nil
@@ -178,15 +225,30 @@ struct MacBotEditorSheet: View {
             do {
                 if let bot = target.bot {
                     let model = modelSelection
+                    let baseComputers = Set(bot.computers ?? [])
+                    let baseCwd = bot.cwd ?? ""
+                    let baseAutoReview = AutoReviewMode(stored: bot.autoReview)
+                    let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
                     let patch = BotProfilePatch(
                         name: name == bot.name ? nil : trimmedName,
                         title: title == bot.title ? nil : title,
                         description: description == bot.description ? nil : description,
                         notifications: notifications == bot.notifications ? nil : notifications,
-                        modelSelection: model == bot.modelSelection ? nil : model
+                        speakReplies: speakReplies == (bot.speakReplies ?? false) ? nil : speakReplies,
+                        modelSelection: model == bot.modelSelection ? nil : model,
+                        autoApprove: autoApprove == (bot.autoApprove ?? false) ? nil : autoApprove,
+                        autoReview: autoReview == baseAutoReview ? nil : autoReview,
+                        approvePeerComms: approvePeerComms == (bot.approvePeerComms ?? false) ? nil : approvePeerComms,
+                        bypassPermissions: bypassPermissions == (bot.bypassPermissions ?? false) ? nil : bypassPermissions,
+                        computers: computers == baseComputers ? nil : Array(computers).sorted(),
+                        cwd: trimmedCwd == baseCwd ? nil : (trimmedCwd.isEmpty ? .clear : .set(trimmedCwd))
                     )
                     if patch.name != nil || patch.title != nil || patch.description != nil
-                        || patch.notifications != nil || patch.modelSelection != nil {
+                        || patch.notifications != nil || patch.speakReplies != nil
+                        || patch.modelSelection != nil || patch.autoApprove != nil
+                        || patch.autoReview != nil || patch.approvePeerComms != nil
+                        || patch.bypassPermissions != nil || patch.computers != nil
+                        || patch.cwd != nil {
                         try await session.saveBotSettings(patch, target: target)
                     }
                 } else {
