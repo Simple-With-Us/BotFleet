@@ -199,7 +199,17 @@ import { ThreadWedgeGuard, type ThreadWedgeFailureInput } from "./thread-wedge-g
 import { effectiveFallbackTiers } from "./model-fallback.ts";
 import { resolvePlaybookInstall } from "./playbook-install.ts";
 import { spendCeilingDecision } from "./rolling-spend.ts";
-import { effectiveToolRounds, toolBudgetPrompt, type DispatchHold, type MaxHistoryTurns, maxHistoryTurnsSchema } from "../shared/bot-profile.ts";
+import {
+  DEFAULT_CONTEXT_POLICY,
+  DEFAULT_HYBRID_EXCHANGES,
+  effectiveToolRounds,
+  toolBudgetPrompt,
+  type ContextPolicy,
+  type DispatchHold,
+  type MaxHistoryTurns,
+  maxHistoryTurnsSchema,
+} from "../shared/bot-profile.ts";
+import { buildExtractiveHistoryNote } from "./drivers/acp/prompt-budget.ts";
 import { groupTurnCwd } from "./room-cwd.ts";
 import {
   activeTurnWorktreeLeases,
@@ -590,7 +600,7 @@ import { deterministicSpokenText, summarizeForVoiceDetailed, voiceSummaryWorthSt
 import { isWrittenScript, MessageAudio, type SummarizedSpeech } from "./tts/message-audio.ts";
 import { narrateTool, toUtterances } from "./tts/speech-text.ts";
 import { fitListToBudget, serializedPreview } from "./serialized-preview.ts";
-import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, engineIsFresh, ROOM_REPLY_PREFIX } from "./turn-context.ts";
+import { boundNativeTranscript, boundRoomContextLines, buildTurnContext, engineIsFresh, ROOM_REPLY_PREFIX, sliceTailExchanges } from "./turn-context.ts";
 import { TurnWatchdog } from "./turn-watchdog.ts";
 import {
   ensureWorkspace,
@@ -3494,6 +3504,65 @@ const botMcpServersBodySchema = z
   })
   .strict();
 
+type BotRecordForCompaction = NonNullable<ReturnType<typeof store.bot>>;
+
+function resolveBotCompactionSettings(bot: BotRecordForCompaction) {
+  const contextPolicy: ContextPolicy = bot.contextPolicy ?? DEFAULT_CONTEXT_POLICY;
+  let keepExchanges: number | undefined;
+  if (bot.contextBudgetKind === "off") {
+    keepExchanges = undefined;
+  } else if (bot.contextBudgetKind === "exchanges") {
+    keepExchanges = bot.contextBudgetValue ?? DEFAULT_HYBRID_EXCHANGES;
+  } else if (bot.contextBudgetKind === "tokens") {
+    keepExchanges = bot.maxHistoryTurns ?? DEFAULT_HYBRID_EXCHANGES;
+  } else {
+    keepExchanges = bot.maxHistoryTurns ?? DEFAULT_HYBRID_EXCHANGES;
+  }
+  return { contextPolicy, keepExchanges };
+}
+
+function applyBotCompaction(bot: BotRecordForCompaction, manual = false) {
+  const { contextPolicy, keepExchanges } = resolveBotCompactionSettings(bot);
+  const keep = keepExchanges ?? DEFAULT_HYBRID_EXCHANGES;
+  const activeMessages = store.activePath(bot.threadId);
+  const transcript = activeMessages
+    .filter((m) => m.kind === "text" && m.text && !m.command)
+    .map((m) => ({
+      role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
+      text: m.text ?? "",
+    }));
+  const { dropped } = sliceTailExchanges(transcript, keep);
+  if (dropped.length === 0) {
+    if (bot.pendingManualCompaction) {
+      const cleared = store.patchBot(bot.id, { pendingManualCompaction: undefined });
+      if (cleared) broadcast({ kind: "bot", bot: wireBot(cleared) });
+    }
+    return { compacted: false };
+  }
+  const summaryNote =
+    contextPolicy === "cutoff"
+      ? undefined
+      : buildExtractiveHistoryNote(
+          dropped.map((m) => m.text),
+          dropped.length,
+        );
+  const updated = store.patchBot(bot.id, {
+    contextSummary: summaryNote
+      ? {
+          threadId: bot.threadId,
+          text: summaryNote,
+          coveredMessages: dropped.length,
+          method: contextPolicy,
+          updatedAt: Date.now(),
+          manual,
+        }
+      : undefined,
+    pendingManualCompaction: undefined,
+  });
+  if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
+  return { compacted: true };
+}
+
 const wireBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
   // `ownMcpServers` never goes out on the wire:  a server's env and header
   // values are its credentials, and a bot frame reaches every client and
@@ -3507,6 +3576,8 @@ const wireBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
     ...rest,
     avatarUrl: rest.avatarUrl ?? null,
     voices: rest.voices ?? null,
+    contextSummary: rest.contextSummary ?? null,
+    pendingManualCompaction: rest.pendingManualCompaction ?? null,
     // Which cloud computer this bot really uses, after the workspace default
     // fills in for a bot that was never pinned.  `cloudBackend` stays the raw
     // stored value: the desktop compares it with the workspace default to say
@@ -6642,6 +6713,10 @@ bus.subscribe((event: RuntimeEvent) => {
         // settled → idle; a setup failure already marked it dead, keep that
         if (store.bot(bot.id)?.activity !== "dead") store.setActivity(bot.id, "idle");
         store.patchBot(bot.id, { unread: true, inflightThreadId: undefined });
+        const settledForCompact = store.bot(bot.id);
+        if (settledForCompact?.pendingManualCompaction) {
+          applyBotCompaction(settledForCompact, true);
+        }
         if (!group && fallbackPick && fallbackUserMessage && typeof fallbackUserMessage.text === "string") {
           void launchFallbackTurn({
             botId: bot.id,
@@ -7769,6 +7844,8 @@ async function startTurn(
     cfg.profile?.name?.trim() || "User",
     opts?.fileComments,
   );
+  const compaction = resolveBotCompactionSettings(bot);
+  const activeSummaryNote = bot.contextSummary?.threadId === threadId ? bot.contextSummary.text : undefined;
   // A command is written bare, so the conversation is never replayed in front
   // of it.  Whether the native session continues is decided the same way.
   const { turnText, resume } = opts?.command ? { turnText: text, resume: !rewound && !fresh } : buildTurnContext({
@@ -7783,9 +7860,16 @@ async function startTurn(
     // capability rather than a driverKind string so a new chat-completions
     // driver gets this for free by declaring it.
     replaysNatively: instance.adapter.capabilities.replaysTranscript === true,
+    keepExchanges: compaction.keepExchanges,
+    contextPolicy: compaction.contextPolicy,
+    summaryNote: activeSummaryNote,
   });
   const driverTranscript = instance.adapter.capabilities.replaysTranscript === true
-    ? boundNativeTranscript(transcript)
+    ? boundNativeTranscript(transcript, {
+        keepExchanges: compaction.keepExchanges,
+        policy: compaction.contextPolicy,
+        summaryNote: activeSummaryNote,
+      })
     : transcript;
 
   // When a native cursor is attached, also carry the rebuild the driver would
@@ -7799,6 +7883,9 @@ async function startTurn(
         rewound: false,
         fresh: true,
         replaysNatively: instance.adapter.capabilities.replaysTranscript === true,
+        keepExchanges: compaction.keepExchanges,
+        contextPolicy: compaction.contextPolicy,
+        summaryNote: activeSummaryNote,
       }).turnText
     : undefined;
 
@@ -8480,7 +8567,11 @@ async function startTurn(
       }
       const historySettings: HistoryTurnSettings = {};
       const savedMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
-      if (savedMaxHistoryTurns.success) historySettings.maxHistoryTurns = savedMaxHistoryTurns.data;
+      if (savedMaxHistoryTurns.success) {
+        historySettings.maxHistoryTurns = savedMaxHistoryTurns.data;
+      } else if (compaction.keepExchanges !== undefined) {
+        historySettings.maxHistoryTurns = compaction.keepExchanges;
+      }
       if (bot.historySummaryModel === true) historySettings.historySummaryModel = true;
       // The advisor this turn runs under.  The property is absent when the
       // bot has none, so a turn without an advisor carries no advisor key.
@@ -8763,6 +8854,10 @@ async function startTurn(
       });
       store.setActivity(bot.id, "idle");
       store.patchBot(bot.id, { inflightThreadId: undefined });
+      const failedForCompact = store.bot(bot.id);
+      if (failedForCompact?.pendingManualCompaction) {
+        applyBotCompaction(failedForCompact, true);
+      }
       opts?.onDispatchError?.(message);
       restoreJobNotices(threadId, jobNoticeItems);
       setImmediate(() => jobWakes.botSettled(bot.id));
@@ -10963,8 +11058,13 @@ async function runGroupMemberTurn(
         historySummaryModel?: true;
       }
       const roomHistorySettings: HistoryTurnSettings = {};
+      const roomCompaction = resolveBotCompactionSettings(bot);
       const roomMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
-      if (roomMaxHistoryTurns.success) roomHistorySettings.maxHistoryTurns = roomMaxHistoryTurns.data;
+      if (roomMaxHistoryTurns.success) {
+        roomHistorySettings.maxHistoryTurns = roomMaxHistoryTurns.data;
+      } else if (roomCompaction.keepExchanges !== undefined) {
+        roomHistorySettings.maxHistoryTurns = roomCompaction.keepExchanges;
+      }
       if (bot.historySummaryModel === true) roomHistorySettings.historySummaryModel = true;
       return instance.adapter.sendTurn({
         threadId,
@@ -17836,6 +17936,27 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // refused only matters when nothing stopped: a driver that threw while another
       // owner succeeded is not something to put in front of the user.
       return json(res, 200, { ok: true, stopped: outcome.stopped, refused: outcome.refused && !outcome.stopped });
+    }
+    m = path.match(/^\/api\/bots\/([\w-]+)\/compact$/);
+    if (m && method === "POST") {
+      const bot = store.bot(m[1]);
+      if (!bot) return json(res, 404, { error: "no such bot" });
+      if (bot.activity === "working") {
+        const updated = store.patchBot(bot.id, { pendingManualCompaction: true });
+        if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
+        return json(res, 202, { ok: true, staged: true, bot: updated ? wireBot(updated) : wireBot(bot) });
+      }
+      const outcome = applyBotCompaction(bot, true);
+      const latest = store.bot(bot.id) ?? bot;
+      return json(res, 200, { ok: true, staged: false, compacted: outcome.compacted, bot: wireBot(latest) });
+    }
+    m = path.match(/^\/api\/bots\/([\w-]+)\/compact\/clear$/);
+    if (m && method === "POST") {
+      const bot = store.bot(m[1]);
+      if (!bot) return json(res, 404, { error: "no such bot" });
+      const updated = store.patchBot(bot.id, { contextSummary: undefined, pendingManualCompaction: undefined });
+      if (updated) broadcast({ kind: "bot", bot: wireBot(updated) });
+      return json(res, 200, { ok: true, bot: updated ? wireBot(updated) : wireBot(bot) });
     }
 
     // ── slash commands: the menu, and the structured way to run one ─────────
