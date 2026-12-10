@@ -294,6 +294,7 @@ import {
   applyComputerMounts,
   autoDestinations,
   computerSystemPrompt,
+  fleetSshSystemPrompt,
   macSshSystemPrompt,
   resolveCloudBackend,
   cloudRunUsesBoxAgent,
@@ -8310,6 +8311,7 @@ async function startTurn(
           }) + turnComputers.unavailableNote,
         },
         { id: "mac-ssh", label: "Mac SSH", text: macSshSystemPrompt(cfg.localVm) },
+        { id: "fleet-ssh", label: "Fleet SSH", text: fleetSshSystemPrompt() },
         // `integrations.composio` exists only when the selected driver
         // declared and mounted that capability above.
         {
@@ -10816,6 +10818,7 @@ async function runGroupMemberTurn(
       }) + turnComputers.unavailableNote,
     },
     { id: "mac-ssh", label: "Mac SSH", text: macSshSystemPrompt(cfg.localVm) },
+    { id: "fleet-ssh", label: "Fleet SSH", text: fleetSshSystemPrompt() },
     // The room lane mounts the same recall proxy the 1:1 lane does (see the
     // `integrations.qdrant` assignment above), so it owes the bot the same
     // sentences about it.  Both sentences belong here, in the same order the
