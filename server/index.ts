@@ -329,6 +329,7 @@ import { waitForComputerCall } from "./computer-call-gate.ts";
 import { shouldMountLocalComputer } from "./local-routing.ts";
 import {
   sidebarSectionOrderSchema,
+  botListOrderRequestSchema,
   applyAgentProxyEnv,
   ensureDirs,
   instanceConfigs,
@@ -12069,6 +12070,8 @@ function configStatus() {
     },
     terminology: cfg.terminology ?? DEFAULT_ROOM_TERMINOLOGY,
     sidebarSectionOrder: cfg.sidebarSectionOrder ?? [],
+    botListSortMode: cfg.botListSortMode ?? "recent",
+    botListOrder: cfg.botListOrder ?? [],
     // Resolved here so the Mac app and the phone render the same words
     // without each re-deriving them from the key and drifting apart.
     roomLabels: resolveRoomLabels(cfg.terminology, cfg.terminologyCustom),
@@ -19684,6 +19687,26 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       cfg.sidebarSectionOrder = parsed.data;
       saveConfig({ sidebarSectionOrder: parsed.data });
+      const status = configStatus();
+      broadcast({ kind: "config", ...status });
+      return json(res, 200, status);
+    }
+    // Same reason as the section order: how the bot list is sorted is a
+    // layout choice, not a credential, so it gets its own narrow route.
+    // The mode and the manual order travel together because they are one
+    // preference: which order the list follows, and what that order is.
+    if (method === "PATCH" && path === "/api/bot-list-order") {
+      const parsed = botListOrderRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) {
+        return json(res, 400, { error: "Send the bot list mode as recent or manual, and the manual order as a list of bot ids." });
+      }
+      const { mode, order } = parsed.data;
+      if (mode === undefined && order === undefined) {
+        return json(res, 400, { error: "nothing to save" });
+      }
+      if (mode !== undefined) cfg.botListSortMode = mode;
+      if (order !== undefined) cfg.botListOrder = order;
+      saveConfig({ botListSortMode: cfg.botListSortMode, botListOrder: cfg.botListOrder });
       const status = configStatus();
       broadcast({ kind: "config", ...status });
       return json(res, 200, status);
