@@ -114,4 +114,22 @@ public enum TVFaceOneFilePacks {
     public static func packStateKey(botState: String) -> String {
         botState
     }
+
+    /// Prefer the paired companion when it can serve public packs; otherwise
+    /// GitHub raw of main.  Callers may still fall back multi-GIF on load fail.
+    public static func resolveHost(companionBase: URL?) -> AssetHost {
+        guard let base = companionBase else { return .githubRaw }
+        return .companion(base: base)
+    }
+
+    /// Build a companion base URL from a Connection-style host/port pair.
+    public static func companionBase(host: String, port: Int) -> URL? {
+        var c = URLComponents()
+        c.scheme = (port == 443) ? "https" : "http"
+        c.host = host
+        if port != 80 && port != 443 {
+            c.port = port
+        }
+        return c.url
+    }
 }

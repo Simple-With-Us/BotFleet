@@ -60,7 +60,11 @@ struct MacBotEditorSheet: View {
                                     color: bot.color,
                                     state: "idle",
                                     size: 48,
-                                    animated: avatarCrop == .tvface
+                                    animated: avatarCrop == .tvface,
+                                    companionBase: TVFaceOneFilePacks.companionBase(
+                                        host: session.host,
+                                        port: session.port
+                                    )
                                 )
                                 .opacity(avatarCrop == .tvface ? 1 : 0.35)
                                 VStack(alignment: .leading, spacing: 4) {

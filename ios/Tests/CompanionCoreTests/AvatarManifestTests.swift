@@ -65,4 +65,23 @@ final class AvatarManifestTests: XCTestCase {
         let plain = Data([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
         XCTAssertNil(AvatarWebP.extractManifest(from: plain))
     }
+
+    func testResolveHostCompanionAndGitHub() {
+        XCTAssertEqual(
+            {
+                if case .githubRaw = TVFaceOneFilePacks.resolveHost(companionBase: nil) { return true }
+                return false
+            }(),
+            true
+        )
+        let base = URL(string: "http://127.0.0.1:8799")!
+        let host = TVFaceOneFilePacks.resolveHost(companionBase: base)
+        if case .companion(let url) = host {
+            XCTAssertEqual(url, base)
+        } else {
+            XCTFail("expected companion host")
+        }
+        let built = TVFaceOneFilePacks.companionBase(host: "127.0.0.1", port: 8799)
+        XCTAssertEqual(built?.absoluteString, "http://127.0.0.1:8799")
+    }
 }

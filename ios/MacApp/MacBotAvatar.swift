@@ -11,9 +11,14 @@ struct MacBotAvatar: View {
     let expression: MacMascotExpression
     var size: CGFloat = 28
     var animated: Bool = true
+    @EnvironmentObject private var session: MacSession
 
     private var usesTVFace: Bool {
         bot.avatarCrop == .tvface
+    }
+
+    private var companionBase: URL? {
+        TVFaceOneFilePacks.companionBase(host: session.host, port: session.port)
     }
 
     var body: some View {
@@ -23,7 +28,8 @@ struct MacBotAvatar: View {
                     color: bot.color,
                     state: expression.rawValue,
                     size: size,
-                    animated: animated
+                    animated: animated,
+                    companionBase: companionBase
                 )
             } else {
                 Image(systemName: expression.symbolName)

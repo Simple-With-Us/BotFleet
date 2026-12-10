@@ -43,7 +43,13 @@ struct BotAvatarView: View {
     var body: some View {
         Group {
             if usesTVFace {
-                TVFaceAvatar(color: bot.color, state: state, size: size, animated: animated)
+                TVFaceAvatar(
+                    color: bot.color,
+                    state: state,
+                    size: size,
+                    animated: animated,
+                    oneFileHost: Self.oneFileHost(for: session)
+                )
             } else if usesImage, let image {
                 Image(uiImage: image)
                     .resizable()
@@ -86,6 +92,14 @@ struct BotAvatarView: View {
         return decoded
     }
 
+    private static func oneFileHost(for session: Session) -> TVFaceOneFilePacks.AssetHost {
+        if let connection = session.connection,
+           let base = TVFaceOneFilePacks.companionBase(host: connection.host, port: connection.port) {
+            return TVFaceOneFilePacks.resolveHost(companionBase: base)
+        }
+        return .githubRaw
+    }
+
     private var mask: AnyShape {
         switch crop {
         case .circle: AnyShape(Circle())
@@ -108,6 +122,14 @@ struct RoomAvatarView: View {
 
     private var crop: AvatarCrop { room.avatarCrop ?? .rounded }
     
+    private static func oneFileHost(for session: Session) -> TVFaceOneFilePacks.AssetHost {
+        if let connection = session.connection,
+           let base = TVFaceOneFilePacks.companionBase(host: connection.host, port: connection.port) {
+            return TVFaceOneFilePacks.resolveHost(companionBase: base)
+        }
+        return .githubRaw
+    }
+
     private var mask: AnyShape {
         switch crop {
         case .circle: AnyShape(Circle())

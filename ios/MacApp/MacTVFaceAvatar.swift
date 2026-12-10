@@ -12,7 +12,12 @@ struct MacTVFaceAvatar: View {
     var state: String = "idle"
     var size: CGFloat = 28
     var animated: Bool = true
-    var host: TVFaceOneFilePacks.AssetHost = .githubRaw
+    /// Paired harness base when available; otherwise GitHub raw.
+    var companionBase: URL? = nil
+
+    private var host: TVFaceOneFilePacks.AssetHost {
+        TVFaceOneFilePacks.resolveHost(companionBase: companionBase)
+    }
 
     private var packURL: URL? {
         TVFaceOneFilePacks.packURL(color: color, state: state, host: host)
@@ -27,10 +32,8 @@ struct MacTVFaceAvatar: View {
                 state: "idle",
                 host: host
             ) {
-                // Expanded-only states on thin color shells: idle pack with *
                 AnimatedWebPAvatar(url: fallback, state: state, size: size, animated: animated)
             } else {
-                // Ultimate fallback: orange default pack
                 AnimatedWebPAvatar(
                     url: TVFaceOneFilePacks.AssetHost.githubRaw.url(forBasename: "tvface-default.webp"),
                     state: state,
