@@ -19954,7 +19954,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // ── fleet power: all down / all up with a snapshot ─────────────
     // The owner's one-action fleet switch, on the same auth as every other
     // bot edit (this dispatch runs behind it).  Power All Down records the
-    // exact running set on the server — persisted, so it survives a server
+    // exact powered-on set on the server — persisted, so it survives a server
     // restart — and turns those bots off through the same Off semantics as
     // the per-bot switch (a running turn finishes; queued work settles via
     // settleWorkForOffBot).  Power All Up restores exactly that set and
@@ -19963,8 +19963,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (method === "GET" && path === "/api/fleet/power") {
       return json(res, 200, {
         snapshot: store.fleetPowerSnapshot(),
-        running: store.bots.filter((b) => !botIsOff(b)).length,
-        off: store.bots.filter((b) => botIsOff(b)).length,
+        poweredOn: store.bots.filter((b) => !botIsOff(b)).length,
+        poweredOff: store.bots.filter((b) => botIsOff(b)).length,
       });
     }
     if (method === "POST" && path === "/api/fleet/power-down") {
