@@ -136,7 +136,7 @@ struct ChatView: View {
     private var viewedThreadSendRoute: ConversationSendRoute? {
         guard case .bot = current, viewedThreadId != nil else { return nil }
         return ConversationSendRoute.route(
-            hasHarness: session.client != nil,
+            hasHarness: session.hasHarnessClient,
             busy: current.busy,
             supportsDirectConversationSend: session.supportsDirectConversationSend,
             requiresActiveConversation: dictation.recordedWAV != nil

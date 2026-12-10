@@ -152,6 +152,7 @@ final class Session: ObservableObject {
     private var chatCapabilityRefreshTask: Task<Void, Never>?
 
     @Published private var dialedHostName: String?
+    var hasHarnessClient: Bool { client != nil }
     private var client: CompanionClient? {
         didSet {
             let previousPairing = oldValue?.connection.id
