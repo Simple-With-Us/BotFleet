@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { z } from "zod";
 
 import { isDelegationMessage } from "../shared/delegation-message.ts";
+import { botIsOff, parseFleetPowerSnapshot, type FleetPowerSnapshot } from "../shared/bot-power.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { peerAllowKey, type PeerAction } from "./peer-approval-key.ts";
 import { DATA_DIR } from "./config.ts";
@@ -896,6 +897,20 @@ const BOTS_FILE = join(DATA_DIR, "bots.json");
 /** Which one-time model-lineage migrations this data dir has had. */
 const MODEL_LINEAGE_MARKER = "model-lineage.json";
 const GROUPS_FILE = join(DATA_DIR, "groups.json");
+/** The recorded Power All Down snapshot (shared/bot-power.ts).  Its own
+ * file, not a field on a bot: it is a decision about the whole fleet, and
+ * it must survive a server restart between the down and the up. */
+const FLEET_POWER_FILE = join(DATA_DIR, "fleet-power.json");
+/** Read the persisted snapshot, tolerantly: a missing or corrupt file is
+ * simply "no snapshot recorded" — never a boot failure, and never a reason
+ * to refuse roster saves the way a corrupt bots.json is. */
+function loadFleetPowerSnapshot(): FleetPowerSnapshot | null {
+  try {
+    return parseFleetPowerSnapshot(JSON.parse(readFileSync(FLEET_POWER_FILE, "utf8")));
+  } catch {
+    return null;
+  }
+}
 /** The least a bots.json entry must be before the Store's own migrations can run on it.  Anything
  * else in the entry is left to those migrations, as it always was: a stricter test here would set
  * aside a roster an older build wrote. */
@@ -1153,6 +1168,9 @@ export class Store {
    * could not be moved aside.  The only case in which a store stops saving; logged and shown. */
   private botsWritesRefused = false;
   private groupsWritesRefused = false;
+  /** The recorded Power All Down snapshot, loaded from FLEET_POWER_FILE at
+   * boot so a Power All Up after a server restart restores the same set. */
+  private fleetPower: FleetPowerSnapshot | null = null;
   /** Coalesces bursts of saveBots() calls — a single startTurn used to fire
    * at least three full-roster fsynced rewrites — into one atomic write.
    * Fires a fixed delay after the first dirty call in a burst rather than
@@ -1199,6 +1217,7 @@ export class Store {
     );
     this.groups = groupsLoad.value ?? [];
     this.groupsWritesRefused = groupsLoad.writesRefused;
+    this.fleetPower = loadFleetPowerSnapshot();
     // busy never survives a restart — no turn does either. Rooms saved
     // before default responders existed adopt their first member as lead.
     let botsMigrated = false;
@@ -2480,6 +2499,67 @@ export class Store {
     this.saveBots();
     this.emit({ type: "bot.deleted", botId: id });
     return true;
+  }
+
+  /** The recorded Power All Down snapshot, or null when none is recorded
+   * (never powered down, or already restored).  A copy, so a caller cannot
+   * mutate the store's record. */
+  fleetPowerSnapshot(): FleetPowerSnapshot | null {
+    return this.fleetPower ? { ...this.fleetPower, botIds: [...this.fleetPower.botIds] } : null;
+  }
+
+  /** Power All Down: record the exact set of bots that are on right now,
+   * then turn them off.  The snapshot file is written FIRST and atomically —
+   * if the process dies mid-operation, the worst case is a snapshot naming
+   * bots that are still on (a later Power All Up restores them to on, which
+   * they already are), never bots off with no record of why.  The roster
+   * write is flushed synchronously for the same reason: a restart must not
+   * resurrect a fleet the owner powered down.  Bots already off are not in
+   * the snapshot and are not touched. */
+  powerDownFleet(takenAt: string): { snapshot: FleetPowerSnapshot; turnedOff: BotRecord[] } {
+    const running = this.bots.filter((b) => !botIsOff(b));
+    const snapshot: FleetPowerSnapshot = { version: 1, takenAt, botIds: running.map((b) => b.id) };
+    writeFileAtomic(FLEET_POWER_FILE, JSON.stringify(snapshot, null, 2));
+    this.fleetPower = snapshot;
+    for (const bot of running) bot.off = true;
+    if (running.length) {
+      this.saveBots();
+      this.flushBotsNow();
+      for (const bot of running) this.emit({ type: "bot", botId: bot.id });
+    }
+    return { snapshot: this.fleetPowerSnapshot()!, turnedOff: running };
+  }
+
+  /** Power All Up: turn back on exactly the bots the recorded Power All
+   * Down turned off, then consume the snapshot.  Only ever turns bots ON —
+   * a bot turned on by hand while the fleet was down stays on, a bot that
+   * was off before the power-down stays off, and a bot deleted in between
+   * is reported in skippedIds rather than resurrected.  Null when no
+   * snapshot is recorded. */
+  powerUpFleet(): { snapshot: FleetPowerSnapshot; restored: BotRecord[]; skippedIds: string[] } | null {
+    const snapshot = this.fleetPower;
+    if (!snapshot) return null;
+    const restored: BotRecord[] = [];
+    const skippedIds: string[] = [];
+    for (const id of snapshot.botIds) {
+      const bot = this.bot(id);
+      if (!bot) {
+        skippedIds.push(id);
+        continue;
+      }
+      if (bot.off === true) {
+        bot.off = false;
+        restored.push(bot);
+      }
+    }
+    this.fleetPower = null;
+    rmSync(FLEET_POWER_FILE, { force: true });
+    if (restored.length) {
+      this.saveBots();
+      this.flushBotsNow();
+      for (const bot of restored) this.emit({ type: "bot", botId: bot.id });
+    }
+    return { snapshot: { ...snapshot, botIds: [...snapshot.botIds] }, restored, skippedIds };
   }
 
   patchBot(id: string, patch: Partial<BotRecord>): BotRecord | null {
