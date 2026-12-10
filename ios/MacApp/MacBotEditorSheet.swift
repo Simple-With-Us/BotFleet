@@ -9,6 +9,7 @@ struct MacBotEditorSheet: View {
     @State private var title: String
     @State private var description: String
     @State private var notifications: Bool
+    @State private var avatarCrop: AvatarCrop
     /// The model this bot runs on, with the fallbacks it falls over to.
     @State private var primaryModel: ModelSelection
     @State private var modelFallbacks: [ModelSelection]
@@ -23,6 +24,7 @@ struct MacBotEditorSheet: View {
         _title = State(initialValue: target.bot?.title ?? "")
         _description = State(initialValue: target.bot?.description ?? "")
         _notifications = State(initialValue: target.bot?.notifications ?? false)
+        _avatarCrop = State(initialValue: target.bot?.avatarCrop ?? .mascot)
         let saved = target.bot?.modelSelection
         _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
         _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
@@ -51,6 +53,32 @@ struct MacBotEditorSheet: View {
                     }
                     Toggle("Notifications", isOn: $notifications)
                         .help("Allow notifications for this bot")
+                    Section("Avatar") {
+                        if let bot = target.bot {
+                            HStack(spacing: 12) {
+                                MacTVFaceAvatar(
+                                    color: bot.color,
+                                    state: "idle",
+                                    size: 48,
+                                    animated: avatarCrop == .tvface
+                                )
+                                .opacity(avatarCrop == .tvface ? 1 : 0.35)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Picker("Face", selection: $avatarCrop) {
+                                        Text("Mascot").tag(AvatarCrop.mascot)
+                                        Text("TV-Face").tag(AvatarCrop.tvface)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .help("TV-Face plays the one-file WebP pack; Mascot keeps the SF Symbol")
+                                    Text(avatarCrop == .tvface
+                                          ? "Uses the same one-file packs as the web and iOS apps."
+                                          : "Uses the lightweight symbol in the sidebar.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
                     Section("Model") {
                         if let active = target.bot?.activeModelSelection,
                            active != target.bot?.modelSelection {
@@ -178,15 +206,18 @@ struct MacBotEditorSheet: View {
             do {
                 if let bot = target.bot {
                     let model = modelSelection
+                    let cropChanged = avatarCrop != (bot.avatarCrop ?? .mascot)
                     let patch = BotProfilePatch(
                         name: name == bot.name ? nil : trimmedName,
                         title: title == bot.title ? nil : title,
                         description: description == bot.description ? nil : description,
                         notifications: notifications == bot.notifications ? nil : notifications,
+                        avatarCrop: cropChanged ? avatarCrop : nil,
                         modelSelection: model == bot.modelSelection ? nil : model
                     )
                     if patch.name != nil || patch.title != nil || patch.description != nil
-                        || patch.notifications != nil || patch.modelSelection != nil {
+                        || patch.notifications != nil || patch.avatarCrop != nil
+                        || patch.modelSelection != nil {
                         try await session.saveBotSettings(patch, target: target)
                     }
                 } else {

@@ -60,3 +60,15 @@ iOS `TVFaceAvatar` prefers one-file packs (default host: GitHub raw of `public/t
 BotFleetMac sidebar shows `MacTVFaceAvatar` when `bot.avatarCrop == .tvface`.  `project.yml` includes `Shared` on the Mac target.
 
 Tests: `ios/Tests/CompanionCoreTests/AvatarManifestTests.swift` (manifest extract + pack registry).  Full Xcode / Simulator verification is a Mac-seat step.
+
+### Native integration map (rewrite)
+
+| Surface | Behavior |
+|---|---|
+| iOS `BotAvatarView` | TV-Face crop → one-file packs |
+| iOS chat live reply | Animated working/speaking face while streaming |
+| iOS Agent Profile | Existing crop picker (mascot / tvface / shapes) |
+| Mac sidebar row | `MacBotAvatar` (TV-Face or SF Symbol) |
+| Mac conversation header | Live `MacBotAvatar` for the active bot |
+| Mac bot settings | Crop picker + TV-Face preview; saves `avatarCrop` |
+| Widgets | Shared AVAT player excluded (stays on BotMascot) |

@@ -508,27 +508,7 @@ struct MacBotRowView: View {
     var body: some View {
         HStack(spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
-                // TV-Face crop plays the one-file pack; other crops keep the
-                // lightweight SF Symbol mascot so the sidebar stays cheap.
-                if bot.avatarCrop == .tvface {
-                    MacTVFaceAvatar(
-                        color: bot.color,
-                        state: mascotExpression.rawValue,
-                        size: 28,
-                        animated: true
-                    )
-                    .help(mascotExpression.displayLabel)
-                } else {
-                    Image(systemName: mascotExpression.symbolName)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 24, height: 24)
-                        .foregroundColor(.accentColor)
-                        .padding(4)
-                        .background(Color.accentColor.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .help(mascotExpression.displayLabel)
-                }
+                MacBotAvatar(bot: bot, expression: mascotExpression, size: 28, animated: true)
 
                 Circle()
                     .fill(statusDotColor)
@@ -1082,10 +1062,21 @@ struct MacDetailChatView: View {
 
     private var conversationHeader: some View {
         HStack(spacing: 10) {
-            Image(systemName: session.activeRoom == nil ? "bubble.left" : "person.2")
-                .font(.headline)
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
+            if let bot = session.activeBot, session.activeRoom == nil {
+                let hasReasoning = (session.state.reasoning[bot.threadId]?.isEmpty == false)
+                let expression = MacMascotExpression.resolve(
+                    for: bot,
+                    hasPendingCard: false,
+                    hasReasoning: hasReasoning,
+                    isConnected: session.status.isConnected
+                )
+                MacBotAvatar(bot: bot, expression: expression, size: 36, animated: true)
+            } else {
+                Image(systemName: session.activeRoom == nil ? "bubble.left" : "person.2")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(conversationTitle)
