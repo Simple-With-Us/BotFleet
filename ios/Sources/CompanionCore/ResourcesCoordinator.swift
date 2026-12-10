@@ -411,6 +411,12 @@ public final class ResourcesCoordinator: ObservableObject {
             }
             return known.localizedDescription
         }
+        if host.isLocal, let urlError = error as? URLError, urlError.code == .cannotConnectToHost {
+            // Nothing answers on this Mac's harness port: the server is not
+            // running here, which the generic line would misreport as this
+            // Mac being unreachable.
+            return "The BotFleet server isn't running on this Mac, so its resources can't load."
+        }
         return "Couldn't load host resources.\u{00A0} Check that \(host.name) is reachable and try again."
     }
 }
