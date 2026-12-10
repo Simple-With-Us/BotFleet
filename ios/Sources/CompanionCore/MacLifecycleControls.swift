@@ -488,8 +488,19 @@ public final class MacLifecycleClient: @unchecked Sendable {
             return .saved(settings)
         } catch {
             try? policyStore.writePersistOnExit(settings.persistOnExit)
-            return .failed(previous: previous, message: error.localizedDescription)
+            return .failed(previous: previous, message: Self.saveFailureMessage(for: error))
         }
+    }
+
+    /// Why a save failed, in the owner's words. A harness that is not
+    /// running answers nothing at all, and the raw transport error ("Could
+    /// not connect to the server.") names neither the server nor what it
+    /// means, so that one failure gets a sentence of its own.
+    public static func saveFailureMessage(for error: Error) -> String {
+        if let urlError = error as? URLError, urlError.code == .cannotConnectToHost {
+            return "The BotFleet server isn't running on this Mac, so these settings couldn't be saved."
+        }
+        return error.localizedDescription
     }
 
     /// The route a shutdown asks first, and the one it falls back to.
