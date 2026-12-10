@@ -123,6 +123,7 @@ struct MacLifecycleSettingsView: View {
 
     // MARK: - Local VM
 
+    @ViewBuilder
     private var vmGroup: some View {
         GroupBox("Local VM (\(session.shownHost.isServer ? "Connected Server" : "This Mac"))") {
             VStack(alignment: .leading, spacing: 8) {
