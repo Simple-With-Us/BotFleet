@@ -4,9 +4,7 @@ import { test, expect, type Page } from '@playwright/test';
 // engine that budgets its prompt, and the read-only card with the reason on
 // one that keeps its own history.  The fixture mounts the real
 // HistoryCompressionField via /?fixture=history-compression&state=editable|readonly
-// (see src/main.tsx).  Regenerate baselines with
-// `pnpm run e2e:update tests/e2e/history-compression.visual.spec.ts`, no `--`.
-const stableShot = { animations: 'disabled' as const, caret: 'hide' as const };
+// (see src/main.tsx).
 
 const LINUX_CHROME_UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
