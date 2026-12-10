@@ -27,6 +27,7 @@ import type { BotVoices } from "../shared/bot-voice.ts";
 import type { SignInRequestCardData } from "../shared/sign-in-request.ts";
 import type { ConnectorToolGrant } from "../shared/connector-tools.ts";
 import type { RoutineRequestCardData } from "../shared/routine-request.ts";
+import type { ContextBudgetKind, ContextPolicy } from "../shared/bot-profile.ts";
 import { interruptedHelper, type HelperTranscript } from "../shared/helpers.ts";
 import type { ToolKind } from "../shared/tool-activity.ts";
 import type { ContextInjectionRef } from "../shared/context-injection.ts";
@@ -792,6 +793,29 @@ export interface BotRecord {
    * (cached and rolled forward), falling back to the extractive note on
    * error.  Absent or false is the extractive default. */
   historySummaryModel?: boolean;
+  /** Context compaction method (BF-2444): "hybrid" (default, keeps recent
+   * complete exchanges verbatim and summarizes older turns), "summarize",
+   * or "cutoff". */
+  contextPolicy?: ContextPolicy;
+  /** How the per-bot context budget is measured: "off" (unbounded),
+   * "exchanges" (complete prompt/reply exchanges), or "tokens". */
+  contextBudgetKind?: ContextBudgetKind;
+  /** Numeric limit for `contextBudgetKind` (exchange count or token cap). */
+  contextBudgetValue?: number;
+  /** Reversible manual or rolling compaction watermark + summary for the
+   * active thread; clearing it restores full retained history replay without
+   * mutating stored messages. */
+  contextSummary?: {
+    threadId: string;
+    text: string;
+    coveredMessages: number;
+    method: ContextPolicy;
+    updatedAt: number;
+    manual: boolean;
+  };
+  /** Staged manual compaction requested while the bot is busy; applied at
+   * the next safe turn settle boundary. */
+  pendingManualCompaction?: boolean;
   /** Speak this bot's replies aloud as they settle, without being asked.
    * Off by default: a hosted voice costs money per character, so speaking
    * is something you turn on, never something that happens to you. */

@@ -551,6 +551,16 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
     /// HTTP tool-loop ceiling. Nil uses `DEFAULT_MAX_TOOL_ROUNDS` (shared/bot-profile.ts).
     /// Only a toolLoop engine honors it.
     public var maxToolRounds: Int? = nil
+    /// Context compaction policy: "hybrid" (default), "summarize", or "cutoff".
+    public var contextPolicy: String? = nil
+    /// Context budget kind: "exchanges", "tokens", or "off".
+    public var contextBudgetKind: String? = nil
+    /// Context budget value (complete prompt/reply exchanges or token cap).
+    public var contextBudgetValue: Int? = nil
+    /// Active compaction summary note for older omitted turns (nil when cleared).
+    public var contextSummary: BotContextSummary? = nil
+    /// True when a manual Compact Now was staged while a turn was busy.
+    public var pendingManualCompaction: Bool? = nil
     public var createdAt: Double
     public var busy: Bool?
     /// The conversation of the running turn, when the host reports it.
@@ -620,6 +630,15 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
     /// Whether this bot is switched Off.  Total over a missing field, so a
     /// payload from an older harness reads as on.
     public var isOff: Bool { off == true }
+}
+
+public struct BotContextSummary: Codable, Hashable, Sendable {
+    public var threadId: String
+    public var text: String
+    public var coveredMessages: Int
+    public var method: String
+    public var updatedAt: Double
+    public var manual: Bool
 }
 
 public enum AvatarCrop: String, Codable, CaseIterable, Hashable, Sendable {
@@ -1372,6 +1391,9 @@ public struct BotProfilePatch: Encodable, Sendable {
     /// `nil` leaves the stored ceiling alone. `.clear` sends JSON null so the
     /// harness drops it and the turn uses the shared default.
     public var maxToolRounds: MaxToolRounds?
+    public var contextPolicy: String?
+    public var contextBudgetKind: String?
+    public var contextBudgetValue: Int?
 
     public enum MaxToolRounds: Equatable, Sendable {
         case set(Int)
@@ -1469,6 +1491,9 @@ public struct BotProfilePatch: Encodable, Sendable {
         modelSelection: ModelSelection? = nil,
         section: SectionString? = nil,
         maxToolRounds: MaxToolRounds? = nil,
+        contextPolicy: String? = nil,
+        contextBudgetKind: String? = nil,
+        contextBudgetValue: Int? = nil,
         autoApprove: Bool? = nil,
         autoReview: AutoReviewMode? = nil,
         approvePeerComms: Bool? = nil,
@@ -1491,6 +1516,9 @@ public struct BotProfilePatch: Encodable, Sendable {
         self.modelSelection = modelSelection
         self.section = section
         self.maxToolRounds = maxToolRounds
+        self.contextPolicy = contextPolicy
+        self.contextBudgetKind = contextBudgetKind
+        self.contextBudgetValue = contextBudgetValue
         self.autoApprove = autoApprove
         self.autoReview = autoReview
         self.approvePeerComms = approvePeerComms
@@ -1502,7 +1530,7 @@ public struct BotProfilePatch: Encodable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case name, title, description, notifications, avatarUrl, avatarCrop, voice, voices, speakReplies, speechDevices, modelSelection, section, maxToolRounds, autoApprove, autoReview, approvePeerComms, bypassPermissions, bypassLocalComputer, computers, cwd, off
+        case name, title, description, notifications, avatarUrl, avatarCrop, voice, voices, speakReplies, speechDevices, modelSelection, section, maxToolRounds, contextPolicy, contextBudgetKind, contextBudgetValue, autoApprove, autoReview, approvePeerComms, bypassPermissions, bypassLocalComputer, computers, cwd, off
     }
 
     private enum DeviceKeys: String, CodingKey { case mac, iphone }
@@ -1546,6 +1574,9 @@ public struct BotProfilePatch: Encodable, Sendable {
             case .clear: try values.encodeNil(forKey: .maxToolRounds)
             }
         }
+        try values.encodeIfPresent(contextPolicy, forKey: .contextPolicy)
+        try values.encodeIfPresent(contextBudgetKind, forKey: .contextBudgetKind)
+        try values.encodeIfPresent(contextBudgetValue, forKey: .contextBudgetValue)
         try values.encodeIfPresent(autoApprove, forKey: .autoApprove)
         try values.encodeIfPresent(autoReview?.rawValue, forKey: .autoReview)
         try values.encodeIfPresent(approvePeerComms, forKey: .approvePeerComms)

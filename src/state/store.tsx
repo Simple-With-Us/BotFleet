@@ -16,6 +16,7 @@ import {
 } from "react";
 import { z } from "zod";
 import type { SignInRequestCardData } from "../../shared/sign-in-request.ts";
+import type { ContextBudgetKind, ContextPolicy } from "../../shared/bot-profile.ts";
 import type { CloudBackend, EffortLevel } from "../../server/contracts.ts";
 import type { AccessTokenState } from "../../server/recall-access.ts";
 import type { ComputerReach } from "../../server/computer-capability.ts";
@@ -430,6 +431,18 @@ export interface Bot {
   /** Let the bot's model write the dropped-history summary (cached and
    *  rolled forward), falling back to the extractive note on error. */
   historySummaryModel?: boolean;
+  contextPolicy?: ContextPolicy | null;
+  contextBudgetKind?: ContextBudgetKind | null;
+  contextBudgetValue?: number | null;
+  contextSummary?: {
+    threadId: string;
+    text: string;
+    coveredMessages: number;
+    method: ContextPolicy;
+    updatedAt: number;
+    manual: boolean;
+  } | null;
+  pendingManualCompaction?: boolean;
   /** speak this bot's replies aloud as they settle */
   speakReplies?: boolean;
   speechDevices?: Array<"mac" | "iphone">;

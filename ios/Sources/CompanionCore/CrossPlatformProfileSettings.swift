@@ -91,7 +91,7 @@ public enum CrossPlatformProfileSettings {
     public static let companionPatchFields: Set<String> = [
         "name", "title", "description", "notifications", "avatarUrl", "avatarCrop",
         "voice", "voices", "speakReplies", "speechDevices", "modelSelection",
-        "computers", "maxToolRounds", "cwd",
+        "computers", "maxToolRounds", "contextPolicy", "contextBudgetKind", "contextBudgetValue", "cwd",
         "autoApprove", "autoReview", "approvePeerComms", "bypassPermissions",
         "off",
     ]

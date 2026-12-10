@@ -773,8 +773,21 @@ export function SettingsPanel({ bot }: { bot: Bot }) {
             <HistoryCompressionField
               maxHistoryTurns={bot.maxHistoryTurns}
               historySummaryModel={bot.historySummaryModel}
+              contextPolicy={bot.contextPolicy}
+              contextBudgetKind={bot.contextBudgetKind}
+              contextBudgetValue={bot.contextBudgetValue}
+              contextSummary={bot.contextSummary}
+              pendingManualCompaction={bot.pendingManualCompaction}
+              busy={Boolean(bot.busy)}
               onMaxHistoryTurns={(maxHistoryTurns) => patch({ maxHistoryTurns })}
               onHistorySummaryModel={(historySummaryModel) => patch({ historySummaryModel })}
+              onContextConfig={(next) => patch(next)}
+              onCompactNow={() => {
+                void api(`/api/bots/${encodeURIComponent(bot.id)}/compact`, { method: "POST" });
+              }}
+              onRevertCompaction={() => {
+                void api(`/api/bots/${encodeURIComponent(bot.id)}/compact/clear`, { method: "POST" });
+              }}
               gate={historyGate}
             />
           )}

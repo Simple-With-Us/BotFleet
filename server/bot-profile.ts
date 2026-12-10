@@ -1,7 +1,14 @@
 import { z } from "zod";
 
 import { BOT_AVATAR_CROPS, botAvatarCropSchema, botAvatarUrlSchema } from "../shared/bot-avatar.ts";
-import { BOT_PROFILE_LIMITS, MAX_TOOL_ROUNDS, maxHistoryTurnsSchema } from "../shared/bot-profile.ts";
+import {
+  BOT_PROFILE_LIMITS,
+  contextBudgetKindSchema,
+  contextBudgetTokensSchema,
+  contextPolicySchema,
+  MAX_TOOL_ROUNDS,
+  maxHistoryTurnsSchema,
+} from "../shared/bot-profile.ts";
 import { mergeBotVoices, type BotVoices } from "../shared/bot-voice.ts";
 import {
   CONNECTOR_SLUGS_MAX,
@@ -45,6 +52,9 @@ export const BOT_PROFILE_PATCH_FIELDS = [
   "maxToolRounds",
   "maxHistoryTurns",
   "historySummaryModel",
+  "contextPolicy",
+  "contextBudgetKind",
+  "contextBudgetValue",
   "ownMcpServers",
   "mcpServers",
 ] as const;
@@ -224,6 +234,9 @@ const profilePatchSchema = z.object({
   // path instead of being accepted and silently clearing the setting.
   maxHistoryTurns: z.union([z.string().max(64), z.number(), z.boolean(), z.null()]).optional(),
   historySummaryModel: z.boolean({ error: "historySummaryModel must be true or false" }).optional(),
+  contextPolicy: z.union([contextPolicySchema, z.null()]).optional(),
+  contextBudgetKind: z.union([contextBudgetKindSchema, z.null()]).optional(),
+  contextBudgetValue: z.union([z.string().max(64), z.number(), z.null()]).optional(),
   // The workspace's shared MCP servers this bot may mount.  Absent means
   // every enabled shared server;  a list narrows it to those names.  The
   // list is bounded by the same per-bot limit the bot's own servers are, so
@@ -318,6 +331,9 @@ export type BotProfilePatch = Partial<
     | "maxToolRounds"
     | "maxHistoryTurns"
     | "historySummaryModel"
+    | "contextPolicy"
+    | "contextBudgetKind"
+    | "contextBudgetValue"
     | "ownMcpServers"
     | "mcpServers"
   >
@@ -385,6 +401,9 @@ export function parseBotProfilePatch(
     voices,
     maxToolRounds: _maxToolRounds,
     maxHistoryTurns: _maxHistoryTurns,
+    contextPolicy: _contextPolicy,
+    contextBudgetKind: _contextBudgetKind,
+    contextBudgetValue: _contextBudgetValue,
     ownMcpServers: _ownMcpServers,
     mcpServers: _mcpServers,
     ...fields
@@ -407,6 +426,19 @@ export function parseBotProfilePatch(
   // clear), key absent leaves the stored cap alone.
   if (Object.prototype.hasOwnProperty.call(parsed.data, "maxHistoryTurns")) {
     patch.maxHistoryTurns = resolveMaxHistoryTurns(parsed.data.maxHistoryTurns);
+  }
+  if (parsed.data.contextPolicy !== undefined) {
+    patch.contextPolicy = parsed.data.contextPolicy === null ? undefined : parsed.data.contextPolicy;
+  }
+  if (parsed.data.contextBudgetKind !== undefined) {
+    patch.contextBudgetKind = parsed.data.contextBudgetKind === null ? undefined : parsed.data.contextBudgetKind;
+  }
+  if (Object.prototype.hasOwnProperty.call(parsed.data, "contextBudgetValue")) {
+    const raw = parsed.data.contextBudgetValue;
+    const coerced = z.coerce.number().int().safeParse(raw);
+    const maxCap = patch.contextBudgetKind === "tokens" ? contextBudgetTokensSchema : maxHistoryTurnsSchema;
+    const valid = coerced.success && raw !== null && raw !== "" ? maxCap.safeParse(coerced.data) : null;
+    patch.contextBudgetValue = valid?.success ? valid.data : undefined;
   }
   // The stored form carries exactly the fields a kind of server has, so a
   // reader never has to guess which half of the entry is present.

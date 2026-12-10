@@ -28,6 +28,10 @@ struct AgentProfileView: View {
     @State private var latest: String?
     @State private var fallbacks: [ModelSelection]
     @State private var maxToolRoundsText: String
+    @State private var contextPolicy: String
+    @State private var contextBudgetKind: String
+    @State private var contextBudgetValueText: String
+    @State private var compacting = false
     @State private var photo: PhotosPickerItem?
     @State private var prompt = ""
     @State private var voices: [Voice] = []
@@ -80,6 +84,9 @@ struct AgentProfileView: View {
         _latest = State(initialValue: bot.modelSelection.latest ?? ModelLineage.detectAlias(from: bot.modelSelection.model))
         _fallbacks = State(initialValue: bot.modelSelection.fallbacks ?? [])
         _maxToolRoundsText = State(initialValue: Self.roundsText(bot.maxToolRounds))
+        _contextPolicy = State(initialValue: bot.contextPolicy ?? "hybrid")
+        _contextBudgetKind = State(initialValue: bot.contextBudgetKind ?? "exchanges")
+        _contextBudgetValueText = State(initialValue: String(bot.contextBudgetValue ?? 8))
         _isOff = State(initialValue: bot.isOff)
         _computers = State(initialValue: Set(bot.computers ?? []))
         _cwd = State(initialValue: bot.cwd ?? "")
@@ -389,6 +396,8 @@ struct AgentProfileView: View {
                             Text(toolRoundsCaption)
                         }
                     }
+
+                    contextCompactionSection
                 }
 
                 automationAndApprovalsSection
@@ -705,6 +714,9 @@ struct AgentProfileView: View {
             speechDevices: savedDevices == baseline.speechDevices ? nil : ["mac", "iphone"].filter { savedDevices.contains($0) },
             modelSelection: newModelSelection == baseline.modelSelection ? nil : newModelSelection,
             maxToolRounds: maxToolRoundsPatch,
+            contextPolicy: contextPolicy == baseline.contextPolicy ? nil : contextPolicy,
+            contextBudgetKind: contextBudgetKind == baseline.contextBudgetKind ? nil : contextBudgetKind,
+            contextBudgetValue: contextBudgetValuePatch,
             autoApprove: autoApprove == baseline.autoApprove ? nil : autoApprove,
             autoReview: autoReview == baseline.autoReview ? nil : autoReview,
             approvePeerComms: approvePeerComms == baseline.approvePeerComms ? nil : approvePeerComms,
@@ -1258,6 +1270,71 @@ struct AgentProfileView: View {
         return .set(rounds)
     }
 
+    private var contextBudgetValuePatch: Int? {
+        guard contextBudgetValueText != baseline.contextBudgetValueText else { return nil }
+        guard let val = Int(contextBudgetValueText), val >= 0 else { return nil }
+        return val
+    }
+
+    @ViewBuilder
+    private var contextCompactionSection: some View {
+        Section {
+            Picker("Method", selection: $contextPolicy) {
+                Text("Hybrid (Recommended)").tag("hybrid")
+                Text("Summarize").tag("summarize")
+                Text("Cutoff").tag("cutoff")
+            }
+            Picker("Budget", selection: $contextBudgetKind) {
+                Text("Complete Exchanges").tag("exchanges")
+                Text("Off").tag("off")
+            }
+            if contextBudgetKind == "exchanges" {
+                HStack {
+                    Text("Kept Exchanges")
+                    Spacer()
+                    TextField("8", text: $contextBudgetValueText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 72)
+                }
+            }
+            HStack {
+                Button {
+                    Task {
+                        compacting = true
+                        await session.compactBot(current)
+                        compacting = false
+                    }
+                } label: {
+                    if compacting {
+                        ProgressView()
+                    } else if current.busy == true {
+                        Text(current.pendingManualCompaction == true ? "Compaction Staged" : "Stage Compact Now")
+                    } else {
+                        Text("Compact Now")
+                    }
+                }
+                .disabled(compacting || current.pendingManualCompaction == true)
+
+                if current.contextSummary != nil || current.pendingManualCompaction == true {
+                    Spacer()
+                    Button("Revert", role: .destructive) {
+                        Task {
+                            compacting = true
+                            await session.clearBotCompaction(current)
+                            compacting = false
+                        }
+                    }
+                    .disabled(compacting)
+                }
+            }
+        } header: {
+            Text("Context & Compaction")
+        } footer: {
+            Text("Hybrid keeps the newest complete exchanges verbatim and summarizes older turns without deleting history.")
+        }
+    }
+
     private func save() async -> Bool {
         busy = true
         defer { busy = false }
@@ -1461,6 +1538,9 @@ struct AgentProfileView: View {
         effort = bot.modelSelection.effort
         fallbacks = bot.modelSelection.fallbacks ?? []
         maxToolRoundsText = Self.roundsText(bot.maxToolRounds)
+        contextPolicy = bot.contextPolicy ?? "hybrid"
+        contextBudgetKind = bot.contextBudgetKind ?? "exchanges"
+        contextBudgetValueText = String(bot.contextBudgetValue ?? 8)
         isOff = bot.isOff
         computers = Set(bot.computers ?? [])
         cwd = bot.cwd ?? ""
@@ -1527,6 +1607,9 @@ private struct ProfileFormSnapshot {
     var speechDevices: Set<String>
     var modelSelection: ModelSelection
     var maxToolRoundsText: String
+    var contextPolicy: String
+    var contextBudgetKind: String
+    var contextBudgetValueText: String
     var isOff: Bool
     var computers: Set<String>
     var cwd: String
@@ -1547,6 +1630,9 @@ private struct ProfileFormSnapshot {
         speechDevices = Set(bot.speechDevices ?? (bot.speakReplies == true ? ["mac"] : []))
         modelSelection = bot.modelSelection
         maxToolRoundsText = bot.maxToolRounds.map(String.init) ?? ""
+        contextPolicy = bot.contextPolicy ?? "hybrid"
+        contextBudgetKind = bot.contextBudgetKind ?? "exchanges"
+        contextBudgetValueText = String(bot.contextBudgetValue ?? 8)
         isOff = bot.isOff
         computers = Set(bot.computers ?? [])
         cwd = bot.cwd ?? ""
