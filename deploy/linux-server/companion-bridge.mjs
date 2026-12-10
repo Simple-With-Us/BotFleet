@@ -63,6 +63,9 @@ const PAIRED_PHONE_HARNESS_ROUTE_GROUPS = [
       // nothing else, so it gets the same narrow route the other display
       // preferences get and /api/config stays write-closed to a phone.
       ['PATCH', '/api/sidebar-section-order', /^\/api\/sidebar-section-order$/],
+      // How the bot list is sorted, and the manual order when it is sorted
+      // by hand.  Bot ids and a mode word, so it travels the same way.
+      ['PATCH', '/api/bot-list-order', /^\/api\/bot-list-order$/],
       ['PATCH', '/api/features', /^\/api\/features$/],
       ['PATCH', '/api/room-turn-timeout', /^\/api\/room-turn-timeout$/],
       ['PATCH', '/api/auto-update', /^\/api\/auto-update$/],
