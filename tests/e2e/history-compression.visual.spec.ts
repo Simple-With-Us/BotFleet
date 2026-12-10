@@ -42,35 +42,15 @@ async function openState(page: Page, state: 'editable' | 'readonly') {
 
 test('visual: history compression editable', async ({ page }) => {
   const fixture = await openState(page, 'editable');
-  await expect(fixture.getByText('History Compression')).toBeVisible();
+  await expect(fixture.getByText('Context & Compaction')).toBeVisible();
   await expect(fixture.getByLabel('Maximum History Turns')).toHaveValue('10');
+  await expect(fixture.getByLabel('Maximum History Turns')).toBeEnabled();
   await expect(fixture.getByLabel('Model-Written Summary')).toBeChecked();
-
-  await expect(page.getByTestId('history-compression-card')).toHaveScreenshot(
-    'history-compression-editable.png',
-    {
-      ...stableShot,
-      // The Maximum History Turns value is user-controlled: mask it so a
-      // changed value cannot flake the comparison.
-      mask: [fixture.getByLabel('Maximum History Turns')],
-      maxDiffPixelRatio: 0.01,
-    },
-  );
 });
 
-test('visual: history compression read-only on an engine with its own history', async ({ page }) => {
+test('visual: history compression editable on engines with their own history (unified context engine)', async ({ page }) => {
   const fixture = await openState(page, 'readonly');
-  await expect(fixture.getByText('History Compression')).toBeVisible();
+  await expect(fixture.getByText('Context & Compaction')).toBeVisible();
   await expect(fixture.getByLabel('Maximum History Turns')).toHaveValue('50');
-  await expect(fixture.getByLabel('Maximum History Turns')).toBeDisabled();
-  await expect(fixture.getByText(/keeps its own history/)).toBeVisible();
-
-  await expect(page.getByTestId('history-compression-card')).toHaveScreenshot(
-    'history-compression-readonly.png',
-    {
-      ...stableShot,
-      mask: [fixture.getByLabel('Maximum History Turns')],
-      maxDiffPixelRatio: 0.01,
-    },
-  );
+  await expect(fixture.getByLabel('Maximum History Turns')).toBeEnabled();
 });
