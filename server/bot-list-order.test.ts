@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  botListOrderRequestSchema,
   botListOrderSchema,
   botListSortModeSchema,
   parseConfigPatch,
@@ -54,5 +55,19 @@ describe("parseConfigPatch", () => {
 
   it("refuses a patch whose mode is not a mode", () => {
     expect(() => parseConfigPatch({ botListSortMode: "alphabetical" })).toThrow();
+  });
+});
+
+
+describe("botListOrderRequestSchema", () => {
+  it("accepts either field alone or both", () => {
+    expect(botListOrderRequestSchema.parse({ mode: "manual" })).toEqual({ mode: "manual" });
+    expect(botListOrderRequestSchema.parse({ order: ["a"] })).toEqual({ order: ["a"] });
+    expect(botListOrderRequestSchema.parse({ mode: "recent", order: [] })).toEqual({ mode: "recent", order: [] });
+  });
+
+  it("refuses unknown keys so the PATCH contract fails closed", () => {
+    expect(botListOrderRequestSchema.safeParse({ mode: "manual", bogus: true }).success).toBe(false);
+    expect(botListOrderRequestSchema.safeParse({ bots: ["a"] }).success).toBe(false);
   });
 });
