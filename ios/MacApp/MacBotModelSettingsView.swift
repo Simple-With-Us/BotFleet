@@ -66,17 +66,9 @@ struct MacModelSelectionFields: View {
             set: { newTag in
                 if newTag.hasPrefix("latest:") {
                     let classKey = String(newTag.dropFirst("latest:".count))
-                    selection.latest = classKey
-                    if let resolved = ModelLineage.resolveClass(classKey, in: instance) {
-                        selection.model = resolved.resolvedId
-                    }
+                    selection = MacModelSettings.choosingLatest(classKey, in: instance, from: selection)
                 } else {
-                    selection.latest = nil
-                    selection.model = newTag
-                }
-                if let effort = selection.effort,
-                   !instance.effortLevels(for: selection.model).contains(effort) {
-                    selection.effort = nil
+                    selection = MacModelSettings.choosingModel(newTag, in: instance, from: selection)
                 }
             }
         )
