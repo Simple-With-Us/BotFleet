@@ -282,7 +282,7 @@ export function fleetSshSystemPrompt(): string {
   return (
     " The fleet runs on three hosts \u2014 the Hetzner server (jay-server), the owner's Mac, and the Muse VM \u2014 and you may SSH from any of them to any other whenever the work needs it.\u00a0 " +
     "Use your own access only: never borrow another seat's key, token, or session, and being able to reach a host does not widen what you may do there.\u00a0 " +
-    "The hosts, routes, and rules are in the Fleet-OPS handbook's Infrastructure and SSH page; a host's current address resolves with `tailscale status` on any tailnet device."
+    "The hosts, routes, and rules are in the Fleet-OPS handbook's Infrastructure and SSH page, linked from the fleet guide at fl/fleet-tools; a host's current address resolves with `tailscale status` on any tailnet device."
   );
 }
 
