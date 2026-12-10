@@ -2517,17 +2517,17 @@ export class Store {
    * resurrect a fleet the owner powered down.  Bots already off are not in
    * the snapshot and are not touched. */
   powerDownFleet(takenAt: string): { snapshot: FleetPowerSnapshot; turnedOff: BotRecord[] } {
-    const running = this.bots.filter((b) => !botIsOff(b));
-    const snapshot: FleetPowerSnapshot = { version: 1, takenAt, botIds: running.map((b) => b.id) };
+    const poweredOn = this.bots.filter((b) => !botIsOff(b));
+    const snapshot: FleetPowerSnapshot = { version: 1, takenAt, botIds: poweredOn.map((b) => b.id) };
     writeFileAtomic(FLEET_POWER_FILE, JSON.stringify(snapshot, null, 2));
     this.fleetPower = snapshot;
-    for (const bot of running) bot.off = true;
-    if (running.length) {
+    for (const bot of poweredOn) bot.off = true;
+    if (poweredOn.length) {
       this.saveBots();
       this.flushBotsNow();
-      for (const bot of running) this.emit({ type: "bot", botId: bot.id });
+      for (const bot of poweredOn) this.emit({ type: "bot", botId: bot.id });
     }
-    return { snapshot: this.fleetPowerSnapshot()!, turnedOff: running };
+    return { snapshot: this.fleetPowerSnapshot()!, turnedOff: poweredOn };
   }
 
   /** Power All Up: turn back on exactly the bots the recorded Power All
