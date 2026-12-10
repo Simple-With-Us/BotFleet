@@ -1447,7 +1447,11 @@ struct MacComposerBar: View {
     }
 
     private var sendLabel: String {
-        sideQuestion == nil ? "Send Message" : "Ask Side Question"
+        if sideQuestion != nil { return "Ask Side Question" }
+        if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
+            return session.busySendMode == .steer ? "Steer Turn" : "Queue Message"
+        }
+        return "Send Message"
     }
 
     private var sendHelp: String {
@@ -1455,7 +1459,32 @@ struct MacComposerBar: View {
         if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
         if emptySideQuestion { return "Add a question after /btw" }
         if sideQuestion != nil { return "Ask Side Question (⌘Return)" }
+        if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
+            return session.busySendMode == .steer
+                ? "Steer current turn (⌘Return; right-click to Queue)"
+                : "Queue message for next turn (⌘Return; right-click to Steer Now)"
+        }
         return "Send message (⌘Return)"
+    }
+
+    private func submitComposer(busyDelivery: BusySendMode? = nil) {
+        guard let target = session.composerTarget else { return }
+        let text = inputText
+        if let question = sideQuestion {
+            Task {
+                let asked = await session.askSideQuestion(question, to: target)
+                if asked, session.composerTarget == target, inputText == text {
+                    inputText = ""
+                }
+            }
+            return
+        }
+        Task {
+            let sent = await session.sendMessage(text, to: target, busyDelivery: busyDelivery)
+            if sent, session.composerTarget == target, inputText == text {
+                inputText = ""
+            }
+        }
     }
 
     var body: some View {
@@ -1554,37 +1583,35 @@ struct MacComposerBar: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop Turn")
                     .help("Stop turn")
-                } else {
-                    Button(action: {
-                        guard let target = session.composerTarget else { return }
-                        let text = inputText
-                        if let question = sideQuestion {
-                            Task {
-                                let asked = await session.askSideQuestion(question, to: target)
-                                if asked, session.composerTarget == target, inputText == text {
-                                    inputText = ""
-                                }
-                            }
-                            return
-                        }
-                        Task {
-                            let sent = await session.sendMessage(text, to: target)
-                            if sent, session.composerTarget == target, inputText == text {
-                                inputText = ""
-                            }
-                        }
-                    }) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .resizable()
-                            .frame(width: 28, height: 28)
-                            .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .keyboardShortcut(.return, modifiers: [.command])
-                    .accessibilityLabel(sendLabel)
-                    .help(sendHelp)
                 }
+
+                Button(action: { submitComposer() }) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .resizable()
+                        .frame(width: 28, height: 28)
+                        .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: [.command])
+                .contextMenu {
+                    if canSend, session.canActOnQueuedSends, session.activeRoom == nil {
+                        if session.viewedThread == nil {
+                            Button {
+                                submitComposer(busyDelivery: .steer)
+                            } label: {
+                                Label("Steer Now", systemImage: "bolt.fill")
+                            }
+                        }
+                        Button {
+                            submitComposer(busyDelivery: .queue)
+                        } label: {
+                            Label("Queue Message", systemImage: "clock")
+                        }
+                    }
+                }
+                .accessibilityLabel(sendLabel)
+                .help(sendHelp)
             }
             .padding(12)
         }
