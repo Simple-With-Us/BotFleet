@@ -1129,6 +1129,7 @@ describe("routine failure resiliency and unattended safety", () => {
       const prompt = fleetSshSystemPrompt();
       expect(prompt).toContain("never borrow another seat's key, token, or session");
       expect(prompt).toContain("Infrastructure and SSH");
+      expect(prompt).toContain("fl/fleet-tools");
       expect(prompt).toContain("tailscale status");
     });
 
