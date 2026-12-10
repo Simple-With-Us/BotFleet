@@ -152,6 +152,7 @@ final class Session: ObservableObject {
     private var chatCapabilityRefreshTask: Task<Void, Never>?
 
     @Published private var dialedHostName: String?
+    var hasHarnessClient: Bool { client != nil }
     private var client: CompanionClient? {
         didSet {
             let previousPairing = oldValue?.connection.id
@@ -1962,6 +1963,13 @@ final class Session: ObservableObject {
     struct MessageSendOutcome: Sendable {
         let ok: Bool
         let clientNonce: String
+        let queued: Bool
+
+        init(ok: Bool, clientNonce: String, queued: Bool = false) {
+            self.ok = ok
+            self.clientNonce = clientNonce
+            self.queued = queued
+        }
     }
 
     struct RejectedSendDraft: Identifiable {
@@ -2201,6 +2209,7 @@ final class Session: ObservableObject {
                 attachments: attachments
             )
             do {
+                var wasQueued = false
                 switch chat {
                 case let .bot(bot):
                     let result = try await client.send(
@@ -2212,8 +2221,9 @@ final class Session: ObservableObject {
                         busyDelivery: busyDelivery,
                         retryOnTransportFailure: false
                     )
+                    wasQueued = result.queued == true
                     guard chatRouteGeneration == routeGeneration else {
-                        return MessageSendOutcome(ok: true, clientNonce: localId)
+                        return MessageSendOutcome(ok: true, clientNonce: localId, queued: wasQueued)
                     }
                     if let messageId = result.messageId, !messageId.isEmpty, messageId != localId {
                         state.rekeyPendingSend(threadId: threadId, from: localId, to: messageId)
@@ -2243,7 +2253,7 @@ final class Session: ObservableObject {
                         retryOnTransportFailure: false
                     )
                 }
-                return MessageSendOutcome(ok: true, clientNonce: localId)
+                return MessageSendOutcome(ok: true, clientNonce: localId, queued: wasQueued)
             } catch {
                 guard chatRouteGeneration == routeGeneration else {
                     return MessageSendOutcome(ok: false, clientNonce: localId)
