@@ -329,8 +329,7 @@ import { waitForComputerCall } from "./computer-call-gate.ts";
 import { shouldMountLocalComputer } from "./local-routing.ts";
 import {
   sidebarSectionOrderSchema,
-  botListSortModeSchema,
-  botListOrderSchema,
+  botListOrderRequestSchema,
   applyAgentProxyEnv,
   ensureDirs,
   instanceConfigs,
@@ -19697,17 +19696,16 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // The mode and the manual order travel together because they are one
     // preference: which order the list follows, and what that order is.
     if (method === "PATCH" && path === "/api/bot-list-order") {
-      const body = await readBody(req);
-      const mode = body?.mode === undefined ? undefined : botListSortModeSchema.safeParse(body.mode);
-      const order = body?.order === undefined ? undefined : botListOrderSchema.safeParse(body.order);
-      if ((mode !== undefined && !mode.success) || (order !== undefined && !order.success)) {
+      const parsed = botListOrderRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) {
         return json(res, 400, { error: "Send the bot list mode as recent or manual, and the manual order as a list of bot ids." });
       }
+      const { mode, order } = parsed.data;
       if (mode === undefined && order === undefined) {
         return json(res, 400, { error: "nothing to save" });
       }
-      if (mode !== undefined && mode.success) cfg.botListSortMode = mode.data;
-      if (order !== undefined && order.success) cfg.botListOrder = order.data;
+      if (mode !== undefined) cfg.botListSortMode = mode;
+      if (order !== undefined) cfg.botListOrder = order;
       saveConfig({ botListSortMode: cfg.botListSortMode, botListOrder: cfg.botListOrder });
       const status = configStatus();
       broadcast({ kind: "config", ...status });
