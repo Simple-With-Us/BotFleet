@@ -19,6 +19,11 @@ import { DATA_DIR } from "./config.ts";
 import type { Message } from "./store.ts";
 
 const UserVersionRow = z.object({ user_version: z.number().int() });
+const ActiveLeafRow = z.object({ active_leaf_id: z.string().nullable() });
+const ActiveLeafBatchRow = z.object({
+  thread_id: z.string(),
+  active_leaf_id: z.string().nullable(),
+});
 
 const DB_FILE = () => join(DATA_DIR, "messages.db");
 
@@ -313,11 +318,10 @@ export function readThreadSummary(threadId: string, legacyFile?: string): Thread
 
 /** Read `active_leaf_id` for one thread without hydrating its messages. */
 export function readActiveLeaf(threadId: string): string | null {
-  // SAFETY: selects nullable TEXT `active_leaf_id` from `thread_state`.
-  const row = db()
-    .prepare("SELECT active_leaf_id FROM thread_state WHERE thread_id = ?")
-    .get(threadId) as { active_leaf_id: string | null } | undefined;
-  return row?.active_leaf_id ?? null;
+  const parsed = ActiveLeafRow.safeParse(
+    db().prepare("SELECT active_leaf_id FROM thread_state WHERE thread_id = ?").get(threadId),
+  );
+  return parsed.success ? parsed.data.active_leaf_id : null;
 }
 
 /** Batch read `active_leaf_id` for multiple threads in one SQL query. */
@@ -326,12 +330,14 @@ export function readActiveLeaves(threadIds: readonly string[]): Map<string, stri
   const uniqueIds = Array.from(new Set(threadIds));
   if (uniqueIds.length === 0) return result;
   const placeholders = uniqueIds.map(() => "?").join(", ");
-  // SAFETY: selects TEXT `thread_id` and nullable TEXT `active_leaf_id` from `thread_state`.
-  const rows = db()
+  const rawRows = db()
     .prepare(`SELECT thread_id, active_leaf_id FROM thread_state WHERE thread_id IN (${placeholders})`)
-    .all(...uniqueIds) as Array<{ thread_id: string; active_leaf_id: string | null }>;
-  for (const row of rows) {
-    result.set(row.thread_id, row.active_leaf_id ?? null);
+    .all(...uniqueIds);
+  for (const raw of rawRows) {
+    const parsed = ActiveLeafBatchRow.safeParse(raw);
+    if (parsed.success) {
+      result.set(parsed.data.thread_id, parsed.data.active_leaf_id);
+    }
   }
   return result;
 }
