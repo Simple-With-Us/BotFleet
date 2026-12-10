@@ -104,3 +104,54 @@ export function botOffQueuedNotSent(count: number): string {
 export function botOffRoomNotice(name: string): string {
   return `${name} is off and can't respond.${GAP}Turn it on, or mention another room member.`;
 }
+
+// ── fleet power: every bot down, then exactly that set back up ─────
+//
+// The per-bot switch above is one bot at a time.  The fleet switch is the
+// owner's "everything off for now" — and its whole point is the return trip:
+// Power All Up must restore exactly the bots Power All Down turned off, and
+// never a bot that was already off before it.  That takes a snapshot: the
+// ids of the bots that were on, recorded at the moment of the power-down.
+//
+// The snapshot is a decision about the FLEET, not about any one bot, so it
+// does not live on a bot record.  The server persists it beside the roster
+// (server/store.ts, fleet-power.json in the data dir), so it survives a
+// server restart between the down and the up — the server stays up while
+// the fleet is down, and may itself restart in between.
+
+/** One recorded Power All Down: the bots that were on when it happened. */
+export interface FleetPowerSnapshot {
+  version: 1;
+  /** ISO timestamp of the power-down. */
+  takenAt: string;
+  /** Ids of the bots that were on, in roster order.  Bots not listed were
+   *  already off and stay off through a Power All Up. */
+  botIds: string[];
+}
+
+/** Validate an untrusted value (the persisted file, a request body) as a
+ *  snapshot.  Total: anything malformed is null, never a throw — a corrupt
+ *  snapshot file must cost the owner one Power All Down, not the server. */
+export function parseFleetPowerSnapshot(value: unknown): FleetPowerSnapshot | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.version !== 1) return null;
+  if (typeof record.takenAt !== "string" || Number.isNaN(Date.parse(record.takenAt))) return null;
+  if (!Array.isArray(record.botIds)) return null;
+  const botIds: string[] = [];
+  for (const id of record.botIds) {
+    if (typeof id !== "string" || id.length === 0) return null;
+    if (!botIds.includes(id)) botIds.push(id);
+  }
+  return { version: 1, takenAt: record.takenAt, botIds };
+}
+
+/** The two fleet switch labels.  Buttons are Title Case. */
+export const FLEET_POWER_DOWN_LABEL = "Power All Down";
+export const FLEET_POWER_UP_LABEL = "Power All Up";
+
+/** Why a Power All Up with nothing recorded is refused. */
+export const FLEET_POWER_NO_SNAPSHOT = `No fleet power-down is recorded.${GAP}Power All Up restores the bots a Power All Down turned off, and there is none recorded.`;
+
+/** Stable machine-readable code carried on that refusal's HTTP body. */
+export const FLEET_POWER_NO_SNAPSHOT_CODE = "no_fleet_power_snapshot";
