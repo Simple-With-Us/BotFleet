@@ -16274,7 +16274,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             },
             activeBotCount: store.bots.filter((bot) => bot.busy).length,
             localVms,
-            ...(remoteVms.length > 0 ? { remoteVms } : {}),
+            remoteVms: remoteVms.length > 0 ? remoteVms : undefined,
             persistOnExit: cfg.server?.persistOnExit !== false,
             // What would block a stop right now, per kind.  The Control app's
             // confirmation says "N bot turn(s) are active", which counts only
