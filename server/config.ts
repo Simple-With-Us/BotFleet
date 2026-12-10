@@ -454,6 +454,17 @@ export const sidebarSectionOrderSchema = z
   .array(z.string().trim().min(1).max(SECTION_NAME_MAX_LENGTH))
   .max(200);
 
+/** How the bot list is ordered on every surface: by the newest message in
+ *  each bot's thread, or by the manual order the owner dragged the bots
+ *  into.  One shared value, so the Mac and the phone agree. */
+export const botListSortModeSchema = z.enum(["recent", "manual"]);
+export type BotListSortMode = z.infer<typeof botListSortModeSchema>;
+
+/** The owner's own order of the bots, as bot ids.  Read only in manual
+ *  mode.  An id that names no bot is ignored by the clients, and a bot the
+ *  list does not name keeps its roster place after the named ones. */
+export const botListOrderSchema = z.array(z.string().trim().min(1).max(128)).max(500);
+
 const appConfigSchema = z.object({
   deleteInstance: optionalText,
   xai: z.object({ key: optionalText, url: optionalText, credentialStorage: externalCredentialStorage }).optional(),
@@ -774,6 +785,8 @@ const appConfigSchema = z.object({
   // reads this one list, so the Mac and the phone agree on the order.
   // Absent means the sections are ordered by name.
   sidebarSectionOrder: sidebarSectionOrderSchema.optional(),
+  botListSortMode: botListSortModeSchema.optional(),
+  botListOrder: botListOrderSchema.optional(),
   busySendDefault: z.enum(BUSY_SEND_DEFAULTS).optional(),
   terminology: z
     .enum(["channels", "groups", "projects", "apps", "topics", "repos", "custom"])
@@ -1062,6 +1075,10 @@ export interface AppConfig {
   conversationMode?: ConversationMode;
   /** The order of the sidebar's sections, shared by every surface. */
   sidebarSectionOrder?: string[];
+  /** How the bot list is ordered, shared by every surface. */
+  botListSortMode?: BotListSortMode;
+  /** The owner's manual bot order, as bot ids. */
+  botListOrder?: string[];
   /** Default delivery while a bot turn is busy.  Absent means steer-first. */
   busySendDefault?: BusySendDefault;
   /** What this person calls a room: one of the presets, or "custom" with a
@@ -2713,6 +2730,8 @@ function mergeConfigPatch(raw: Record<string, unknown>, checkedPatch: CheckedCon
   if (checkedPatch.busySendDefault !== undefined) disk.busySendDefault = checkedPatch.busySendDefault;
   if (checkedPatch.terminology !== undefined) disk.terminology = checkedPatch.terminology;
   if (checkedPatch.sidebarSectionOrder !== undefined) disk.sidebarSectionOrder = checkedPatch.sidebarSectionOrder;
+  if (checkedPatch.botListSortMode !== undefined) disk.botListSortMode = checkedPatch.botListSortMode;
+  if (checkedPatch.botListOrder !== undefined) disk.botListOrder = checkedPatch.botListOrder;
   if (checkedPatch.terminologyCustom !== undefined) disk.terminologyCustom = checkedPatch.terminologyCustom;
   if (checkedPatch.deleteInstance) {
     const currentInstances = jsonObjectSchema.safeParse(disk.instances);
