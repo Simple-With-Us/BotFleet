@@ -3725,6 +3725,66 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         fleetActionErrorMessage = nil
     }
 
+    /// Change the model for the conversation on screen, from its header.
+    /// When the thread carries its own selection, the choice rewrites that
+    /// override through the task route; otherwise it writes the bot's saved
+    /// selection through the same profile patch the bot editor sends.  The
+    /// choice is validated by the editor's own rule first, so a change here
+    /// and a change in the editor are one mechanism with one effect.
+    func changeModelSelection(_ selection: ModelSelection, for bot: Bot, inThread threadId: String) async {
+        guard canManageBots else { return }
+        let task = bot.tasks?.first { $0.threadId == threadId }
+        let stored = task?.modelSelection ?? bot.modelSelection
+        if let problem = MacModelSettings.problem(
+            selection: selection,
+            roster: modelInstances,
+            storedFallbacks: stored.fallbacks?.count ?? 0
+        ) {
+            fleetActionErrorMessage = problem
+            return
+        }
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            if let task, task.modelSelection != nil {
+                guard task.modelSelection != selection else { return }
+                guard let client = harnessClient else { throw MacBotActionError.connectionChanged }
+                let updated = try await client.updateTaskModelSelection(botId: bot.id, threadId: threadId, selection: selection)
+                try requireBotConnection(generation)
+                applyTaskSelection(updated, of: bot.id)
+            } else {
+                guard bot.modelSelection != selection else { return }
+                let patch = BotProfilePatch(modelSelection: selection)
+                let updated: Bot
+                if let nativeChat {
+                    updated = try await nativeChat.updateProfile(botId: bot.id, patch: patch)
+                } else if let client {
+                    updated = try await client.updateProfile(botId: bot.id, patch: patch)
+                } else {
+                    throw MacBotActionError.connectionChanged
+                }
+                try requireBotConnection(generation)
+                state.apply(.bot(updated))
+            }
+            fleetActionErrorMessage = nil
+            fleetActionNotice = "\(bot.name) now runs on \(selection.model)."
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not change \(bot.name)'s model.\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// The harness's answer for one thread's model selection, folded into
+    /// the roster at once, the way the archive stamp is.
+    private func applyTaskSelection(_ task: BotTask, of botId: String) {
+        guard let index = state.bots.firstIndex(where: { $0.id == botId }),
+              var tasks = state.bots[index].tasks,
+              let taskIndex = tasks.firstIndex(where: { $0.threadId == task.threadId }) else { return }
+        tasks[taskIndex].modelSelection = task.modelSelection
+        tasks[taskIndex].activeModelSelection = task.activeModelSelection
+        state.bots[index].tasks = tasks
+    }
+
     func deleteBot(_ target: MacBotDeletionTarget) async {
         guard !isDeletingBot else { return }
         let id = target.bot.id
@@ -3764,15 +3824,35 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// surface reads this one list, so the Mac window and the phone agree.
     @Published public private(set) var sidebarSectionOrder: [String] = []
 
+    /// How the sidebar's bots are ordered, and the owner's manual order
+    /// when that is the choice.  The harness holds both, so the phone and
+    /// the Mac window agree.
+    @Published public private(set) var botListSortMode: BotListSortMode = .recent
+    @Published public private(set) var botListOrder: [String] = []
+
     /// The groups the sidebar shows.  The rules live in CompanionCore beside
     /// the phone's own, so both surfaces agree on what a section is and on
     /// where it sits.
     var sidebarGroups: [MacSidebarGroup] {
-        MacSidebarOrganization.groups(
+        var activityByThread: [String: Double] = [:]
+        for bot in state.bots {
+            let loaded = ([bot.threadId] + (bot.tasks ?? []).map { $0.threadId })
+                .compactMap { state.messages[$0]?.last?.at }
+                .max()
+            let activity = ChatListOrder.activity(
+                createdAt: bot.createdAt,
+                taskActivities: (bot.tasks ?? []).map { $0.lastActivity ?? $0.createdAt },
+                loadedMessageAt: loaded
+            )
+            activityByThread[bot.threadId] = activity
+            for task in bot.tasks ?? [] { activityByThread[task.threadId] = activity }
+        }
+        return MacSidebarOrganization.groups(
             bots: state.bots,
             rooms: state.rooms,
             order: sidebarSectionOrder,
-            activity: { threadId in (state.messages[threadId]?.first?.at) ?? 0 }
+            manualBotOrder: botListSortMode == .manual ? botListOrder : nil,
+            activity: { threadId in activityByThread[threadId] ?? 0 }
         )
     }
 
@@ -3790,6 +3870,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             let config = try await client.config()
             guard connectionGeneration == generation else { return }
             sidebarSectionOrder = config.sidebarSectionOrder ?? []
+            botListSortMode = BotListSortMode(configValue: config.botListSortMode)
+            botListOrder = config.botListOrder ?? []
             busySendDefault = config.busySendDefault
             busySendConfigLoaded = true
         } catch {
@@ -3898,6 +3980,66 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard order.indices.contains(target) else { return }
         order.swapAt(index, target)
         await saveSidebarSectionOrder(order)
+    }
+
+    /// Drag the sidebar's sections into a new order and save it.  Only the
+    /// named sections move: the plain Bots and Rooms groups keep their
+    /// places after them, so a drag that starts or ends there is refused.
+    func moveSidebarSections(from source: IndexSet, to destination: Int) async {
+        let sectionCount = sidebarSectionNames.count
+        guard source.allSatisfy({ $0 < sectionCount }), destination <= sectionCount else { return }
+        var names = sidebarSectionNames
+        names.move(fromOffsets: source, toOffset: destination)
+        await saveSidebarSectionOrder(names)
+    }
+
+    /// Save which order the bot list follows.  The harness holds it, so
+    /// the phone reads the same choice.
+    func saveBotListSortMode(_ mode: BotListSortMode) async {
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            guard let client else { throw MacBotActionError.connectionChanged }
+            let status = try await client.updateBotListOrder(mode: mode, order: nil)
+            try requireBotConnection(generation)
+            botListSortMode = BotListSortMode(configValue: status.botListSortMode)
+            fleetActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not save the bot list order.\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// Save the owner's manual bot order.
+    func saveBotListOrder(_ order: [String]) async {
+        let generation = connectionGeneration
+        do {
+            try requireBotConnection(generation)
+            guard let client else { throw MacBotActionError.connectionChanged }
+            let status = try await client.updateBotListOrder(mode: nil, order: order)
+            try requireBotConnection(generation)
+            botListOrder = status.botListOrder ?? order
+            fleetActionErrorMessage = nil
+        } catch {
+            guard connectionGeneration == generation else { return }
+            fleetActionErrorMessage = "Could not save the bot order.\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
+    /// Drag bots inside one sidebar group into a new order (manual mode)
+    /// and save the whole manual order.  The saved list is built from the
+    /// groups as shown, so what the owner sees is what is saved; the
+    /// groups themselves do not move.
+    func moveBotsInSidebar(group: MacSidebarGroup, from source: IndexSet, to destination: Int) async {
+        let displayed = sidebarGroups.flatMap { $0.bots.map { $0.id } }
+        let next = BotListOrdering.orderAfterMove(
+            displayedIds: displayed,
+            groupIds: group.bots.map { $0.id },
+            from: source,
+            to: destination
+        )
+        guard next != displayed else { return }
+        await saveBotListOrder(next)
     }
 
     private func requireBotConnection(_ generation: UUID) throws {
