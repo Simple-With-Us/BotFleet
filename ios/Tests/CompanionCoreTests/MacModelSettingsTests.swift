@@ -138,4 +138,52 @@ final class MacModelSettingsTests: XCTestCase {
             storedFallbacks: 4
         ))
     }
+    // MARK: - Choosing a model
+
+    func testChoosingEffortSetsAndClears() {
+        let base = ModelSelection(instanceId: "claude", model: "claude-opus-4-1", effort: nil, latest: nil)
+        let set = MacModelSettings.choosingEffort("high", from: base)
+        XCTAssertEqual(set.effort, "high")
+        XCTAssertEqual(set.model, base.model)
+        XCTAssertNil(MacModelSettings.choosingEffort(nil, from: set).effort)
+    }
+
+    func testChoosingModelClearsTheClassFloatAndPrunesAnUnofferedEffort() throws {
+        let inst = try instance()
+        var start = ModelSelection(instanceId: "claude", model: "claude-opus-4-1", effort: "high", latest: "opus")
+        start = MacModelSettings.choosingModel("claude-sonnet-4-5", in: inst, from: start)
+        XCTAssertEqual(start.model, "claude-sonnet-4-5")
+        XCTAssertNil(start.latest)
+        // The fixture offers no effort levels, so the effort cannot stand.
+        XCTAssertNil(start.effort)
+    }
+
+    func testChoosingLatestResolvesToTheNewestModelInTheClass() throws {
+        let inst = try instance()
+        let start = ModelSelection(instanceId: "claude", model: "claude-opus-4-1")
+        let chosen = MacModelSettings.choosingLatest("sonnet", in: inst, from: start)
+        XCTAssertEqual(chosen.latest, "sonnet")
+        XCTAssertEqual(chosen.model, "claude-sonnet-4-5")
+    }
+
+    func testChoosingKeepsAnEffortTheNewModelOffers() throws {
+        let object: [String: Any] = [
+            "instanceId": "claude",
+            "driverKind": "claude",
+            "displayName": "Claude",
+            "snapshot": ["state": "available"],
+            "models": [
+                "default": "claude-opus-4-1",
+                "options": [
+                    ["id": "claude-opus-4-1", "label": "claude-opus-4-1"] as [String: Any],
+                    ["id": "claude-sonnet-4-5", "label": "claude-sonnet-4-5"] as [String: Any],
+                ],
+            ],
+            "capabilities": ["effortLevels": ["low", "high"]],
+        ]
+        let inst = try JSONDecoder().decode(Instance.self, from: JSONSerialization.data(withJSONObject: object))
+        let start = ModelSelection(instanceId: "claude", model: "claude-opus-4-1", effort: "high")
+        let chosen = MacModelSettings.choosingModel("claude-sonnet-4-5", in: inst, from: start)
+        XCTAssertEqual(chosen.effort, "high")
+    }
 }
