@@ -38,12 +38,21 @@ public enum MacSidebarOrganization {
         bots: [Bot],
         rooms: [Room],
         order: [String],
+        manualBotOrder: [String]? = nil,
         activity: (String) -> Double = { _ in 0 }
     ) -> [MacSidebarGroup] {
         let visibleBots = bots.filter { $0.hidden != true }
         let visibleRooms = rooms.filter { !$0.isBotToBot }
-        let placed = ChatListOrder.stableOrder(visibleBots) { bot in
-            (pinned: bot.pinned == true, activity: activity(bot.threadId))
+        // In manual mode the owner's order places the bots as it stands:
+        // no pin and no activity outranks a drag.  The groups themselves
+        // follow the section order either way.
+        let placed: [Bot]
+        if let manualBotOrder {
+            placed = BotListOrdering.manuallyOrdered(visibleBots, order: manualBotOrder)
+        } else {
+            placed = ChatListOrder.stableOrder(visibleBots) { bot in
+                (pinned: bot.pinned == true, activity: activity(bot.threadId))
+            }
         }
         let names = BotOrganize.sectionNames(bots: visibleBots, rooms: visibleRooms, order: order)
 
