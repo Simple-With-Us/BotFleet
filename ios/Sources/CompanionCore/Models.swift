@@ -1248,6 +1248,10 @@ public struct ConfigStatus: Codable, Sendable {
     /// `queue` or `steer`.  Absent means steer-first (legacy harness behavior).
     public var busySendDefault: String?
     public var sidebarSectionOrder: [String]?
+    /// `recent` or `manual`.  Absent means recent.
+    public var botListSortMode: String?
+    /// The owner's manual bot order, as bot ids.
+    public var botListOrder: [String]?
     /// Enable Automatic Update Checks.  Absent on a harness that predates
     /// the desktop updater, which is not the same as off.
     public var autoUpdate: ConfigAutoUpdate?
