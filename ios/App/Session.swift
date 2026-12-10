@@ -4248,59 +4248,6 @@ final class Session: ObservableObject {
     }
 
     @MainActor
-    func refreshRemoteVmStatus() async {
-        guard let client, !isRefreshingRemoteVm else { return }
-        isRefreshingRemoteVm = true
-        defer { isRefreshingRemoteVm = false }
-        let pairing = pairingGeneration
-        do {
-            let status = try await client.fetchRemoteVmStatus()
-            guard pairingGeneration == pairing else { return }
-            self.remoteVmStatus = status
-            self.remoteVmError = nil
-        } catch let error as APIError where error.isUnauthorized {
-            self.status = .unauthorized
-        } catch {
-            if isCancellation(error) { return }
-            self.remoteVmError = error.localizedDescription
-        }
-    }
-
-    @MainActor
-    func runRemoteVmAction(_ action: String) async {
-        guard let client, !isControllingRemoteVm else { return }
-        isControllingRemoteVm = true
-        defer { isControllingRemoteVm = false }
-        remoteVmError = nil
-        remoteVmActionMessage = nil
-        let pairing = pairingGeneration
-        do {
-            let status = try await client.performRemoteVmAction(action)
-            guard pairingGeneration == pairing else { return }
-            self.remoteVmStatus = status
-            switch action {
-            case "provision":
-                self.remoteVmActionMessage = status.ready == true ? "Remote VM created and started." : "Remote VM provisioned."
-            case "start":
-                self.remoteVmActionMessage = status.ready == true ? "Remote VM started." : "Start requested."
-            case "restart":
-                self.remoteVmActionMessage = status.ready == true ? "Remote VM restarted." : "Restart requested."
-            case "stop":
-                self.remoteVmActionMessage = "Remote VM stopped."
-            case "remove":
-                self.remoteVmActionMessage = "Remote VM removed."
-            default:
-                self.remoteVmActionMessage = nil
-            }
-        } catch let error as APIError where error.isUnauthorized {
-            self.status = .unauthorized
-        } catch {
-            if isCancellation(error) { return }
-            self.remoteVmError = error.localizedDescription
-        }
-    }
-
-    @MainActor
     func setMacSshEnabled(_ enabled: Bool, alias: String? = nil) async -> PhoneWriteOutcome<ConfigStatus> {
         guard let client else { return .failed(nil) }
         let pairing = pairingGeneration
