@@ -18,14 +18,20 @@ import CompanionCore
 struct ChatTextFonts {
     let size: ChatTextSize
 
-    init(size: ChatTextSize) {
+    /// The reader's legibility weight, so the scaled paths can carry the
+    /// weight the platform would give a semantic font.
+    let legibility: ChatTextLegibilityWeight
+
+    init(size: ChatTextSize, legibility: ChatTextLegibilityWeight) {
         self.size = size
+        self.legibility = legibility
     }
 
     /// The fonts for a stored raw value.  A missing or unknown value is the
     /// default size, which is the size the transcript had before.
-    init(rawValue: String) {
+    init(rawValue: String, legibility: ChatTextLegibilityWeight) {
         self.size = ChatTextSize.resolve(rawValue)
+        self.legibility = legibility
     }
 
     /// The bot's reply body.
@@ -43,10 +49,13 @@ struct ChatTextFonts {
     /// this setting existed, so the Bold Text accessibility setting keeps
     /// working for a reader who never chooses a size.  A chosen size uses
     /// the same concrete font the bot's reply uses, because SwiftUI cannot
-    /// multiply a semantic font.
+    /// multiply a semantic font, and it carries the reader's Bold Text
+    /// weight, because the platform cannot bolden a concrete font.
     var messageBody: Font {
-        guard size != .medium else { return .body }
-        return .scaled(size.points(ChatTextSize.PhoneMetrics.body), relativeTo: .body)
+        switch size.plan(for: .messageBody, legibility: legibility) {
+        case .semantic: return .body
+        case .scaled(let points, let weight): return .scaled(points, weight: weight.fontWeight, relativeTo: .body)
+        }
     }
 
     /// A secondary line of transcript text.
@@ -54,10 +63,13 @@ struct ChatTextFonts {
     /// Medium keeps the semantic font the recorded-message lines used
     /// before this setting existed, for the same reason as the message
     /// body:  the Bold Text accessibility setting reaches a semantic font
-    /// and cannot reach a concrete one.
+    /// and cannot reach a concrete one.  Every other size asks for the
+    /// reader's weight by hand, so the setting reaches those too.
     var transcriptCaption: Font {
-        guard size != .medium else { return .caption }
-        return .scaled(size.points(ChatTextSize.PhoneMetrics.transcriptCaption), relativeTo: .caption)
+        switch size.plan(for: .transcriptCaption, legibility: legibility) {
+        case .semantic: return .caption
+        case .scaled(let points, let weight): return .scaled(points, weight: weight.fontWeight, relativeTo: .caption)
+        }
     }
 
     /// A Markdown heading.  The ladder keeps its three steps, so a heading
@@ -106,14 +118,27 @@ struct ChatTextFonts {
     /// A step in the bot's reasoning trace.
     ///
     /// Medium keeps the semantic font the trace used before this setting
-    /// existed, for the same reason as the message body.
+    /// existed, for the same reason as the message body, and every other
+    /// size asks for the reader's weight by hand.
     var thoughtStep: Font {
-        guard size != .medium else { return .caption2 }
-        return .scaled(size.points(ChatTextSize.PhoneMetrics.thoughtStep), relativeTo: .caption2)
+        switch size.plan(for: .thoughtStep, legibility: legibility) {
+        case .semantic: return .caption2
+        case .scaled(let points, let weight): return .scaled(points, weight: weight.fontWeight, relativeTo: .caption2)
+        }
     }
 
     /// The number beside a step in the bot's reasoning trace.
     var thoughtMarker: Font {
         .scaled(size.points(ChatTextSize.PhoneMetrics.thoughtMarker), weight: .bold, design: .monospaced, relativeTo: .caption2)
+    }
+}
+
+private extension ChatTextFontWeight {
+    /// The SwiftUI weight for a core weight.
+    var fontWeight: Font.Weight {
+        switch self {
+        case .regular: return .regular
+        case .semibold: return .semibold
+        }
     }
 }
