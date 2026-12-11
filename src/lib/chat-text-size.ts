@@ -60,7 +60,7 @@ let unsavedSize: ChatTextSizeId | null = null;
 
 export function readChatTextSize(): ChatTextSizeId {
   try {
-    const stored = getStore()?.getItem(CHAT_TEXT_SIZE_KEY);
+    const stored = getStore()?.getItem(CHAT_TEXT_SIZE_KEY) ?? null;
     if (isChatTextSizeId(stored)) return stored;
   } catch {
     // A store that refuses to answer still has the size picked in this session.
