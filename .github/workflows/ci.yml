@@ -279,6 +279,20 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Upload chat text legibility capture
+        # BF-2785:  the three scaled transcript roles drawn at Medium and
+        # Extra Large with the reader's Bold Text setting off and on.  The
+        # script above asserts on the measured ink, so this artifact is the
+        # picture behind a check that already passed.
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.ios_changed == 'true' && always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-chat-text-legibility-capture
+          path: |
+            artifacts/ios-chat-text-legibility.png
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Upload full-chat keyboard evidence
         if: ${{ inputs.verify_chat_keyboard && always() && !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
