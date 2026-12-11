@@ -19,7 +19,10 @@ export type DataFaultKind =
   /** Some sections of config.json were unusable and left out; the rest were kept. */
   | "config-partial"
   /** A set-aside copy from an earlier run is still in the data folder. */
-  | "left-over";
+  | "left-over"
+  /** The file holds fields this build does not know about.  They were kept,
+   *  and their names are listed, so the drift is visible instead of silent. */
+  | "unknown-fields";
 
 export const DATA_FAULT_KINDS: readonly DataFaultKind[] = [
   "set-aside",
@@ -28,6 +31,7 @@ export const DATA_FAULT_KINDS: readonly DataFaultKind[] = [
   "config-ignored",
   "config-partial",
   "left-over",
+  "unknown-fields",
 ];
 
 export interface DataFault {
@@ -38,9 +42,11 @@ export interface DataFault {
   reason: string;
   /** Base name of the preserved file, when there is one. */
   setAsideAs: string | null;
-  /** How many entries were left out (kind "partial"). */
+  /** How many entries were left out (kind "partial"), or how many records
+   *  carried a field this build does not know (kind "unknown-fields"). */
   omitted: number;
-  /** Which config.json sections were left out (kind "config-partial"). */
+  /** Which config.json sections were left out (kind "config-partial"), or
+   *  which unknown fields were found (kind "unknown-fields"). */
   sections: string[];
   /** True when BotFleet is deliberately not saving to this file. */
   writesRefused: boolean;
