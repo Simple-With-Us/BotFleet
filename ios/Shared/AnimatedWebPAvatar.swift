@@ -17,7 +17,7 @@ import AppKit
 /// Plays a one-file pack from bytes already on device.
 @MainActor
 public final class OneFileAvatarPlayer: ObservableObject {
-    @Published public private(set) var currentImage: PlatformImage?
+    @Published public private(set) var currentImage: AvatarPlatformImage?
     @Published public private(set) var failed = false
     @Published public private(set) var hasManifest = false
 
@@ -28,7 +28,7 @@ public final class OneFileAvatarPlayer: ObservableObject {
     private var delayMs = 83
     private var task: Task<Void, Never>?
     private var previousState: String?
-    private var frameCache: [Int: PlatformImage] = [:]
+    private var frameCache: [Int: AvatarPlatformImage] = [:]
 
     public init() {}
 
@@ -130,12 +130,12 @@ public final class OneFileAvatarPlayer: ObservableObject {
 }
 
 #if canImport(UIKit)
-public typealias PlatformImage = UIImage
+private typealias AvatarPlatformImage = UIImage
 #elseif canImport(AppKit)
-public typealias PlatformImage = NSImage
+private typealias AvatarPlatformImage = NSImage
 #endif
 
-private func platformImage(from cg: CGImage) -> PlatformImage {
+private func platformImage(from cg: CGImage) -> AvatarPlatformImage {
     #if canImport(UIKit)
     return UIImage(cgImage: cg, scale: 1, orientation: .up)
     #elseif canImport(AppKit)
