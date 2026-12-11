@@ -2337,6 +2337,8 @@ struct MessageRow: View {
     /// The thread every lookup and action in this row uses.
     private var tid: String { threadId ?? chat.threadId }
     @EnvironmentObject private var session: Session
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw) }
     @State private var editingText = ""
     @State private var showingEdit = false
     @State private var showingRecordingReview = false
@@ -2531,12 +2533,12 @@ struct MessageRow: View {
                     .buttonStyle(.bordered)
                     .buttonBorderShape(.capsule)
                     Text("Original transcript: \(recording.transcript.isEmpty ? "(no speech recognized)" : recording.transcript)")
-                        .font(.caption)
+                        .font(fonts.transcriptCaption)
                     if let correction = message.recordingReview?.correction, !correction.isEmpty {
-                        Text("Correction: \(correction)").font(.caption)
+                        Text("Correction: \(correction)").font(fonts.transcriptCaption)
                     }
                     if let comment = message.recordingReview?.comment, !comment.isEmpty {
-                        Text("Note: \(comment)").font(.caption)
+                        Text("Note: \(comment)").font(fonts.transcriptCaption)
                     }
                     // Recording reviews are filed against the thread on
                     // screen, which a viewed thread is not allowed to be.
@@ -2549,7 +2551,7 @@ struct MessageRow: View {
                         .font(.caption)
                     }
                     if let translation = message.translation {
-                        Text("Translation (\(translation.language)): \(translation.text)").font(.caption)
+                        Text("Translation (\(translation.language)): \(translation.text)").font(fonts.transcriptCaption)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2878,6 +2880,8 @@ struct TextBubble: View {
     var tailed = true
     var showsSpeaker = true
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw) }
 
     private var parsedDiff: (filename: String, diff: String)? {
         guard message.role != .user, let source = message.text else { return nil }
@@ -2979,7 +2983,7 @@ struct TextBubble: View {
                     if mine {
                         if !split.display.isEmpty {
                             Text(split.display)
-                                .font(.body)
+                                .font(fonts.messageBody)
                                 .foregroundStyle(BubbleColor.mineText)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)

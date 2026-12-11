@@ -1,6 +1,10 @@
 import SwiftUI
+import CompanionCore
 
 public struct GitPRDiffCardView: View {
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw) }
+
     public let filename: String
     public let diffText: String
     public let additions: Int
@@ -156,7 +160,7 @@ public struct GitPRDiffCardView: View {
         let isHeader = line.hasPrefix("@@") || line.hasPrefix("diff")
         
         Text(line)
-            .font(.scaled(10, design: .monospaced, relativeTo: .caption2))
+            .font(fonts.diffLine)
             .foregroundColor(
                 isAddition ? Color(hex: "#4ADE80") :
                 isDeletion ? Color(hex: "#F87171") :

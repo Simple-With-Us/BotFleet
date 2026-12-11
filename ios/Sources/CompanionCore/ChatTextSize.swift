@@ -62,6 +62,53 @@ public enum ChatTextSize: String, CaseIterable, Sendable, Codable {
         }
     }
 
+    /// A transcript point size at this size.
+    ///
+    /// The phone multiplies a base point size rather than a semantic font,
+    /// because SwiftUI cannot multiply a semantic font and the phone has
+    /// to keep Dynamic Type on top of the chosen size.
+    public func points(_ base: CGFloat) -> CGFloat {
+        base * scale
+    }
+
+    /// The iPhone transcript's base point sizes:  the sizes the transcript
+    /// used before this setting existed, and the ones Medium renders.
+    ///
+    /// The Mac's bases live in this file for the same reason.  A base size
+    /// belongs next to the factor that multiplies it, so the two cannot
+    /// drift apart.
+    public enum PhoneMetrics {
+        /// The bot's reply body and the human message bubble.
+        public static let body: CGFloat = 17
+        /// A Markdown table cell.
+        public static let tableCell: CGFloat = 15
+        /// A fenced code line.
+        public static let code: CGFloat = 14
+        /// One line of the bot's diff card.
+        public static let diffLine: CGFloat = 10
+        /// A column name in the bot's result card.
+        public static let resultHeader: CGFloat = 9.5
+        /// A cell value in the bot's result card.
+        public static let resultCell: CGFloat = 10
+        /// A step in the bot's reasoning trace.
+        public static let thoughtStep: CGFloat = 11
+        /// The number beside a step in the bot's reasoning trace.
+        public static let thoughtMarker: CGFloat = 10
+        /// A secondary line of transcript text, the words a recorded
+        /// message carries.
+        public static let transcriptCaption: CGFloat = 12
+
+        /// The Markdown heading ladder:  level 1, level 2, then level 3 and
+        /// below, which share the body size.
+        public static func heading(level: Int) -> CGFloat {
+            switch level {
+            case ...1: return 21
+            case 2: return 19
+            default: return 17
+            }
+        }
+    }
+
     public var displayTitle: String {
         switch self {
         case .small: return "Small"
