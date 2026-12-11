@@ -140,5 +140,16 @@ test("composer capture reuses the isolated simulator and requires exact successf
   assert.match(SCRIPT, /value is not True/);
   assert.match(SCRIPT, /ios-join-preview-captures\.swift/);
   assert.equal((SCRIPT.match(/  capture_composer_regression\n/g) ?? []).length, 1);
-  assert.ok(SCRIPT.endsWith("capture_composer_regression\ncapture_chat_keyboard_regression\n"));
+  assert.ok(SCRIPT.endsWith("capture_composer_regression\ncapture_chat_text_legibility\ncapture_chat_keyboard_regression\n"));
+});
+
+// The legibility proof is a build gate, not a picture to look at:  the three
+// scaled roles must render heavier when the reader's Bold Text setting is
+// on, and the JSON report is what the hosted step asserts on.
+test("the legibility capture proves the scaled path honors the reader's weight", () => {
+  assert.match(SCRIPT, /-chat-text-legibility-preview/);
+  assert.match(SCRIPT, /chat-text-legibility\.json/);
+  assert.match(SCRIPT, /chat-text-legibility\.png/);
+  assert.match(SCRIPT, /the scaled chat text path renders heavier/);
+  assert.ok(SCRIPT.includes("capture_chat_text_legibility\ncapture_chat_keyboard_regression"));
 });
