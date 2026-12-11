@@ -31,6 +31,8 @@ struct MarkdownText: View {
     @State private var fileLink: URL?
     @State private var showingFileAlert = false
     @Environment(\.openURL) private var openURL
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw) }
 
     var body: some View {
         let blocks = Markdown.blocks(source)
@@ -61,18 +63,14 @@ struct MarkdownText: View {
         switch block {
         case let .paragraph(text):
             inline(text, tail: tail)
-                .font(.scaled(17, relativeTo: .body))
+                .font(fonts.replyBody)
                 .fixedSize(horizontal: false, vertical: true)
 
         case let .heading(level, text):
             // Three sizes, not six. A chat bubble is not a document, and an
             // h4 that looks exactly like body text is a heading that failed.
             inline(text, tail: tail)
-                .font(.scaled(
-                    level <= 1 ? 21 : level == 2 ? 19 : 17,
-                    weight: .semibold,
-                    relativeTo: level <= 1 ? .title2 : level == 2 ? .title3 : .headline
-                ))
+                .font(fonts.heading(level: level))
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 2)
 
@@ -88,16 +86,16 @@ struct MarkdownText: View {
                     .fill(Color.secondary.opacity(0.4))
                     .frame(width: 3)
                 inline(text, tail: tail)
-                    .font(.scaled(17, relativeTo: .body))
+                    .font(fonts.replyBody)
                     .foregroundStyle(Color.secondary)
             }
             .fixedSize(horizontal: false, vertical: true)
 
         case let .code(language, text):
-            CodeBlockView(language: language, text: text, tail: tail)
+            CodeBlockView(language: language, text: text, tail: tail, fonts: fonts)
 
         case let .table(header, alignments, rows):
-            MarkdownTableView(header: header, alignments: alignments, rows: rows, tail: tail)
+            MarkdownTableView(header: header, alignments: alignments, rows: rows, tail: tail, fonts: fonts)
 
         case .rule:
             Divider().padding(.vertical, 2)
@@ -107,10 +105,10 @@ struct MarkdownText: View {
     private func marker(_ symbol: String, indent: Int, text: String, tail: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(symbol)
-                .font(.scaled(17, relativeTo: .body))
+                .font(fonts.replyBody)
                 .foregroundStyle(Color.secondary)
                 .frame(minWidth: 16, alignment: .trailing)
-            inline(text, tail: tail).font(.scaled(17, relativeTo: .body))
+            inline(text, tail: tail).font(fonts.replyBody)
         }
         .padding(.leading, CGFloat(indent) * 14)
         .fixedSize(horizontal: false, vertical: true)
@@ -145,6 +143,7 @@ private struct CodeBlockView: View {
     let language: String?
     let text: String
     let tail: Bool
+    let fonts: ChatTextFonts
     @State private var showingFullCode = false
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -178,7 +177,7 @@ private struct CodeBlockView: View {
             // Horizontal scroll rather than wrapping: wrapped code is
             // harder to read than code you have to push sideways, and
             // indentation is most of what a snippet is saying.
-            codeScroll(preview.text, showCaret: tail && !preview.hasLater)
+            codeScroll(preview.text, showCaret: tail && !preview.hasLater, fonts: fonts)
             if isMermaid {
                 Text("Diagrams show as source on iPhone.\u{00A0} Open this chat on your Mac to see the drawing.")
                     .font(.scaled(12, relativeTo: .caption))
@@ -200,7 +199,7 @@ private struct CodeBlockView: View {
                 .fill(Color.secondary.opacity(0.14))
         )
         .sheet(isPresented: $showingFullCode) {
-            CodeBlockReader(source: text, anchorToEnd: tail)
+            CodeBlockReader(source: text, anchorToEnd: tail, fonts: fonts)
         }
     }
 
@@ -239,9 +238,9 @@ private struct CodeBlockView: View {
         .accessibilityHint("Copies this whole code block to the clipboard")
     }
 
-    private func codeScroll(_ source: String, showCaret: Bool) -> some View {
+    private func codeScroll(_ source: String, showCaret: Bool, fonts: ChatTextFonts) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            codeLine(source, showCaret: showCaret)
+            codeLine(source, showCaret: showCaret, fonts: fonts)
         }
     }
 }
@@ -262,6 +261,7 @@ private struct MarkdownTableView: View {
     let alignments: [TableAlignment]
     let rows: [[String]]
     let tail: Bool
+    let fonts: ChatTextFonts
 
     private static let rowLimit = 200
 
@@ -330,7 +330,7 @@ private struct MarkdownTableView: View {
     private func cell(_ text: String, column: Int, isHeader: Bool, caret: Bool) -> some View {
         let alignment = column < alignments.count ? alignments[column] : .leading
         return InlineMarkdown(text: text, caret: streamingCaret(caret))
-            .font(.scaled(15, weight: isHeader ? .semibold : .regular, relativeTo: .subheadline))
+            .font(isHeader ? fonts.boldTableCell : fonts.tableCell)
             .multilineTextAlignment(alignment.textAlignment)
             .frame(minWidth: 16, maxWidth: 240, alignment: alignment.frameAlignment)
             .gridColumnAlignment(alignment.horizontalAlignment)
@@ -381,12 +381,14 @@ private extension TableAlignment {
 /// full block cannot reintroduce the unbounded measure.
 private struct CodeBlockReader: View {
     let source: String
+    let fonts: ChatTextFonts
     @Environment(\.dismiss) private var dismiss
     @State private var pageIndex = 0
     @State private var followsEnd: Bool
 
-    init(source: String, anchorToEnd: Bool) {
+    init(source: String, anchorToEnd: Bool, fonts: ChatTextFonts) {
         self.source = source
+        self.fonts = fonts
         _followsEnd = State(initialValue: anchorToEnd)
     }
 
@@ -400,7 +402,7 @@ private struct CodeBlockReader: View {
             VStack(alignment: .leading, spacing: 12) {
                 ScrollView {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        codeLine(page.text, showCaret: false)
+                        codeLine(page.text, showCaret: false, fonts: fonts)
                     }
                 }
                 Text(page.caption)
@@ -441,9 +443,9 @@ private struct CodeBlockReader: View {
 /// bubble's foreground style, so an unset color stays black and disappears
 /// on a dark bubble.  `Color.primary` is the semantic label, and it
 /// tracks Light, Dark, and Increase Contrast.
-private func codeLine(_ source: String, showCaret: Bool) -> some View {
+private func codeLine(_ source: String, showCaret: Bool, fonts: ChatTextFonts) -> some View {
     (Text(source) + streamingCaret(showCaret))
-        .font(.scaled(14, design: .monospaced, relativeTo: .footnote))
+        .font(fonts.code)
         .foregroundStyle(Color.primary)
         .textSelection(.enabled)
 }

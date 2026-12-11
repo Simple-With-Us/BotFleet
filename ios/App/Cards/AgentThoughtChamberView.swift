@@ -2,6 +2,9 @@ import SwiftUI
 import CompanionCore
 
 public struct AgentThoughtChamberView: View {
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw) }
+
     public let reasoning: String
     public let botName: String
     public let mascotColor: Color
@@ -125,11 +128,11 @@ public struct AgentThoughtChamberView: View {
     private func stepRow(index: Int, step: String, isDark: Bool) -> some View {
         HStack(alignment: .top, spacing: 6) {
             Text(String(index + 1) + ".")
-                .font(.scaled(10, weight: .bold, design: .monospaced, relativeTo: .caption2))
+                .font(fonts.thoughtMarker)
                 .foregroundColor(mascotColor)
             
             Text(step)
-                .font(.caption2)
+                .font(fonts.thoughtStep)
                 .foregroundColor(isDark ? Color(hex: "#E2E8F0") : Color(hex: "#1E293B"))
                 .fixedSize(horizontal: false, vertical: true)
         }
