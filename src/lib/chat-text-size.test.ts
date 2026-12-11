@@ -123,6 +123,13 @@ describe("chat text size", () => {
     }
   });
 
+  it("keeps the native Mac app's display titles", () => {
+    for (const size of CHAT_TEXT_SIZES) {
+      const swiftCase = size.id === "extra-large" ? "extraLarge" : size.id;
+      expect(swift).toContain('case .' + swiftCase + ': return "' + size.name + '"');
+    }
+  });
+
   it("keeps every transcript role at the size it had at Medium", () => {
     for (const [role, base] of ROLES) {
       expect(css).toContain("--chat-text-" + role + ": calc(" + base + " * var(--chat-text-scale))");
