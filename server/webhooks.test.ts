@@ -3,9 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { listDataFaults, resetDataFaults } from "./data-faults.ts";
 import { InfisicalError } from "./infisical-client.ts";
 import { INFISICAL_NAME_PATTERN } from "./secret-map.ts";
-import type { JsonValue } from "./schema.ts";
+import { isJsonObject, type JsonObject, type JsonValue } from "./schema.ts";
 import {
   githubHeadStateKey,
   githubPrStateKey,
@@ -117,11 +118,24 @@ async function createWith(manager: WebhookManager, input: JsonValue) {
   return created(await manager.create(input));
 }
 
+/** The file the manager wrote, read as a JSON object. */
+function readJsonFile(file: string): JsonObject {
+  // SAFETY: the manager writes this file with JSON.stringify, so it holds a JSON object.
+  return JSON.parse(readFileSync(file, "utf8")) as JsonObject;
+}
+
+/** The records of a JSON array in a file the manager wrote. */
+function recordsOf(value: JsonValue): JsonObject[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is JsonObject => isJsonObject(entry));
+}
+
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   vaultValues.clear();
   vaultAvailable = true;
   vaultFailure = null;
+  resetDataFaults();
 });
 
 describe("WebhookManager", () => {
@@ -155,16 +169,93 @@ describe("WebhookManager", () => {
     if (process.platform !== "win32") expect(statSync(h.file).mode & 0o777).toBe(0o600);
   });
 
-  it("removes duration metadata saved by an earlier webhook build", async () => {
+  it("removes duration metadata saved by an earlier webhook build, and keeps a field it does not know", async () => {
     const h = harness();
-    await create(h.manager);
+    const { webhook } = await create(h.manager);
     h.manager.flushNow();
-    const disk = JSON.parse(readFileSync(h.file, "utf8")) as { webhooks: Array<Record<string, unknown>> };
-    disk.webhooks[0].durationMinutes = 120;
+    const disk = readJsonFile(h.file);
+    const stored = recordsOf(disk.webhooks)[0];
+    stored.durationMinutes = 120;
+    stored.routingPolicy = { mode: "team" };
     writeFileSync(h.file, JSON.stringify(disk));
 
     const reloaded = new WebhookManager(h.options);
     expect(reloaded.list()[0]).not.toHaveProperty("durationMinutes");
+    expect(reloaded.list()[0]).not.toHaveProperty("routingPolicy");
+
+    reloaded.update(webhook.id, { name: "Renamed" });
+    reloaded.flushNow();
+    const after = recordsOf(readJsonFile(h.file).webhooks)[0];
+    expect(after).not.toHaveProperty("durationMinutes");
+    expect(after.routingPolicy).toEqual({ mode: "team" });
+  });
+
+  it("keeps a field another build wrote through a load and save round trip", async () => {
+    const h = harness();
+    const { webhook } = await create(h.manager);
+    h.manager.flushNow();
+    const disk = readJsonFile(h.file);
+    recordsOf(disk.webhooks)[0].routingPolicy = { mode: "team" };
+    disk.telemetryHints = { region: "eu-west" };
+    writeFileSync(h.file, JSON.stringify(disk));
+
+    const reloaded = new WebhookManager(h.options);
+    expect(reloaded.update(webhook.id, { name: "Renamed" })).not.toBeNull();
+    reloaded.flushNow();
+
+    const after = readJsonFile(h.file);
+    expect(recordsOf(after.webhooks)[0].routingPolicy).toEqual({ mode: "team" });
+    expect(after.telemetryHints).toEqual({ region: "eu-west" });
+    //  The field is kept on disk, never handed to the app.
+    expect(reloaded.list()[0]).not.toHaveProperty("routingPolicy");
+  });
+
+  it("keeps an unknown field on a delivery receipt and on an attempt through a round trip", async () => {
+    const h = harness();
+    writeFileSync(
+      h.file,
+      JSON.stringify({
+        version: 1,
+        webhooks: [],
+        deliveries: [{ key: "ep-1:evt-1", runId: "run-1", at: 1, throttle: "slow" }],
+        attempts: [{ id: "att-1", webhookId: "wh-1", receivedAt: 1, outcome: "accepted", statusCode: 202, locale: "de" }],
+      }),
+    );
+
+    const reloaded = new WebhookManager(h.options);
+    await create(reloaded);
+    reloaded.flushNow();
+
+    const after = readJsonFile(h.file);
+    expect(recordsOf(after.deliveries)[0].throttle).toBe("slow");
+    expect(recordsOf(after.attempts)[0].locale).toBe("de");
+  });
+
+  it("reports the fields it does not know, and never a fragment of the file", async () => {
+    const h = harness();
+    await create(h.manager);
+    h.manager.flushNow();
+    const disk = readJsonFile(h.file);
+    recordsOf(disk.webhooks)[0].routingPolicy = { region: "eu-west" };
+    writeFileSync(h.file, JSON.stringify(disk));
+
+    new WebhookManager(h.options);
+    const notice = listDataFaults().find((fault) => fault.file === "webhooks.json");
+    expect(notice).toMatchObject({
+      kind: "unknown-fields",
+      sections: ["webhooks.routingPolicy"],
+      omitted: 1,
+    });
+    expect(JSON.stringify(notice)).not.toContain("eu-west");
+  });
+
+  it("says nothing about the fields it knows", async () => {
+    const h = harness();
+    await create(h.manager);
+    h.manager.flushNow();
+
+    new WebhookManager(h.options);
+    expect(listDataFaults().filter((fault) => fault.file === "webhooks.json")).toEqual([]);
   });
 
   it("turns an authenticated delivery into a queued, untrusted-data task", async () => {

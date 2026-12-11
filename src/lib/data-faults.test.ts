@@ -72,6 +72,15 @@ describe("the words", () => {
     fault({ file: "config.json", kind: "config-partial", sections: ["autoUpdate", "instances.broken"], setAsideAs: null, holdsCleanup: false }),
     fault({ file: "config.json", kind: "set-aside", setAsideAs: "config.json.corrupt-1790000000002", holdsCleanup: false }),
     fault({ kind: "left-over", reason: "an earlier problem with it" }),
+    fault({
+      file: "webhooks.json",
+      kind: "unknown-fields",
+      reason: "1 field this build does not know about",
+      setAsideAs: null,
+      omitted: 1,
+      sections: ["webhooks.routingPolicy"],
+      holdsCleanup: false,
+    }),
   ];
 
   it("covers every kind the server can raise", () => {

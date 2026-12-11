@@ -7,10 +7,11 @@ import { z } from "zod";
 import { writeFileAtomic } from "./atomic.ts";
 import { extractRequestMetadata, type WebhookRequestMetadata } from "./request-log.ts";
 import { DATA_DIR } from "./config.ts";
+import { clearDataFault, recordDataFault } from "./data-faults.ts";
 import { InfisicalError } from "./infisical-client.ts";
 import { isClassifyOrUiPassWake, isCompileGatesWake, isUiPassWake } from "./ephemeral-dispatch.ts";
 import type { RoutineRunOn } from "./routines.ts";
-import { parseJson, schemaIssue, type JsonValue } from "./schema.ts";
+import { isJsonObject, parseJson, schemaIssue, type JsonObject, type JsonValue } from "./schema.ts";
 import { getSentry, isSentryActive } from "./sentry.ts";
 import {
   DEFAULT_WEBHOOK_PAYLOAD_DEDUPE_MS,
@@ -168,12 +169,31 @@ interface DeliveryReceipt {
   payloadDedupe?: WebhookPayloadDedupeIdentity;
 }
 
+/** The file as it is kept on disk.
+ *
+ *  A record may carry a field this build does not know about -- one a newer
+ *  build wrote -- and it is kept:  the file is written back with that field
+ *  under its own name, so a load and save round trip does not drop it.  The
+ *  fields are held beside the record rather than inside it, so they never
+ *  reach the API and never change what the rest of the code sees. */
 interface WebhookFile {
   version: 1;
   webhooks: StoredWebhookTrigger[];
   deliveries: DeliveryReceipt[];
   attempts?: WebhookAttempt[];
   payloadDedupeSkips?: number;
+}
+
+/** A field this build does not know about, kept verbatim so a load and save
+ *  round trip does not drop what another build wrote. */
+interface UnknownField {
+  /** The field's name, as it appears in the file. */
+  name: string;
+  /** The field's value, exactly as it was read. */
+  value: JsonValue;
+  /** Where the field was found:  "webhooks", "deliveries", "attempts", or an
+   *  empty string for a field at the top of the file. */
+  location: string;
 }
 
 /** Where a webhook's signing secret lives.  Only the location rides here:
@@ -429,6 +449,57 @@ const webhookFileSchema = z.object({
   attempts: z.array(webhookAttemptSchema).optional(),
   payloadDedupeSkips: z.number().int().nonnegative().optional().catch(undefined),
 });
+/** Fields an earlier build wrote that this build has dropped on purpose.  The
+ *  feature behind them is gone, so they are removed rather than kept:  a
+ *  newer build does not want them either.  Every other unknown field is kept
+ *  and reported instead. */
+const DROPPED_WEBHOOK_FIELDS: ReadonlySet<string> = new Set(["durationMinutes"]);
+
+/** Nothing is dropped on purpose in this record. */
+const NO_DROPPED_FIELDS: ReadonlySet<string> = new Set();
+
+/** The file the manager keeps its webhooks in, as the app names it. */
+const WEBHOOKS_FILE = "webhooks.json";
+
+/** The owner a kept field belongs to:  the file itself, or one record in it. */
+const FILE_OWNER = "file";
+
+function webhookOwner(id: string): string {
+  return `webhook:${id}`;
+}
+
+function deliveryOwner(key: string): string {
+  return `delivery:${key}`;
+}
+
+function attemptOwner(id: string): string {
+  return `attempt:${id}`;
+}
+
+/** The file as the schema reads it. */
+type ParsedWebhookFile = z.infer<typeof webhookFileSchema>;
+
+/** The fields of one record that this build does not know about.  The fields it
+ *  does know are the ones the schema kept, so the two can never drift apart. */
+function unknownFieldsIn(
+  record: JsonObject,
+  known: ReadonlySet<string>,
+  location: string,
+  dropped: ReadonlySet<string> = NO_DROPPED_FIELDS,
+): UnknownField[] {
+  const fields: UnknownField[] = [];
+  for (const [name, value] of Object.entries(record)) {
+    if (known.has(name) || dropped.has(name)) continue;
+    fields.push({ name, value, location });
+  }
+  return fields;
+}
+
+/** The records of a JSON array, or none when the value is not an array. */
+function jsonArray(value: JsonValue): JsonValue[] {
+  return Array.isArray(value) ? value : [];
+}
+
 const taskPayloadSchema = z.object({ task: z.string().optional(), message: z.string().optional() });
 const statusErrorSchema = z.object({ status: z.number().int().optional() });
 
@@ -1660,6 +1731,11 @@ export class WebhookManager {
   private payloadDedupeSkips = 0;
   /** Webhook ids whose secret is being replaced right now. */
   private readonly rotating = new Set<string>();
+  /** The fields this build does not know about, kept so a load and save round
+   *  trip does not drop what another build wrote.  Keyed by the record they
+   *  belong to, so a record that is edited keeps them and a record that is
+   *  deleted loses them. */
+  private preservedFields = new Map<string, UnknownField[]>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
 
@@ -1669,18 +1745,124 @@ export class WebhookManager {
     this.now = options.now ?? Date.now;
     try {
       const rawText = readFileSync(this.file, "utf8");
-      const parsed = webhookFileSchema.safeParse(parseJson(rawText));
+      const raw = parseJson(rawText);
+      const parsed = webhookFileSchema.safeParse(raw);
       if (!parsed.success) throw parsed.error;
       this.webhooks = parsed.data.webhooks;
       this.deliveries = parsed.data.deliveries.slice(-MAX_DELIVERIES);
       this.attempts = (parsed.data.attempts ?? []).slice(-MAX_ATTEMPTS);
       this.payloadDedupeSkips = parsed.data.payloadDedupeSkips ?? 0;
+      this.captureUnknownFields(raw, parsed.data);
       // One-shot: rewrite legacy runOn "maus" → "bot" on disk.
       if (/"runOn"\s*:\s*"maus"/.test(rawText)) this.save();
     } catch {
       this.webhooks = [];
       this.deliveries = [];
       this.attempts = [];
+      this.reportUnknownFields();
+    }
+  }
+
+  /** Read the fields this build does not know about out of the file as it was
+   *  written, and keep them:  a load and save round trip must not drop what
+   *  another build wrote. */
+  private captureUnknownFields(raw: JsonValue, kept: ParsedWebhookFile): void {
+    const preserved = new Map<string, UnknownField[]>();
+    if (isJsonObject(raw)) {
+      const fileFields = unknownFieldsIn(raw, new Set(Object.keys(kept)), "");
+      if (fileFields.length > 0) preserved.set(FILE_OWNER, fileFields);
+
+      const rawWebhooks = jsonArray(raw.webhooks);
+      for (const [index, entry] of rawWebhooks.entries()) {
+        if (!isJsonObject(entry)) continue;
+        const keptRecord = kept.webhooks[index];
+        if (!keptRecord) continue;
+        if (typeof entry.id !== "string") continue;
+        const fields = unknownFieldsIn(entry, new Set(Object.keys(keptRecord)), "webhooks", DROPPED_WEBHOOK_FIELDS);
+        if (fields.length > 0) preserved.set(webhookOwner(entry.id), fields);
+      }
+
+      const rawDeliveries = jsonArray(raw.deliveries);
+      for (const [index, entry] of rawDeliveries.entries()) {
+        if (!isJsonObject(entry)) continue;
+        const keptRecord = kept.deliveries[index];
+        if (!keptRecord) continue;
+        if (typeof entry.key !== "string") continue;
+        const fields = unknownFieldsIn(entry, new Set(Object.keys(keptRecord)), "deliveries");
+        if (fields.length > 0) preserved.set(deliveryOwner(entry.key), fields);
+      }
+
+      const rawAttempts = jsonArray(raw.attempts);
+      for (const [index, entry] of rawAttempts.entries()) {
+        if (!isJsonObject(entry)) continue;
+        const keptRecord = kept.attempts?.[index];
+        if (!keptRecord) continue;
+        if (typeof entry.id !== "string") continue;
+        const fields = unknownFieldsIn(entry, new Set(Object.keys(keptRecord)), "attempts");
+        if (fields.length > 0) preserved.set(attemptOwner(entry.id), fields);
+      }
+    }
+    this.preservedFields = preserved;
+    this.reportUnknownFields();
+  }
+
+  /** Say what this build did not understand, so the drift is visible instead
+   *  of silent.  Field names only:  a notice never carries a fragment of a
+   *  file. */
+  private reportUnknownFields(): void {
+    const paths = new Set<string>();
+    let records = 0;
+    for (const fields of this.preservedFields.values()) {
+      if (fields.length === 0) continue;
+      records += 1;
+      for (const field of fields) {
+        paths.add(field.location ? `${field.location}.${field.name}` : field.name);
+      }
+    }
+    if (paths.size === 0) {
+      clearDataFault(WEBHOOKS_FILE, ["unknown-fields"]);
+      return;
+    }
+    recordDataFault({
+      file: WEBHOOKS_FILE,
+      kind: "unknown-fields",
+      reason: `${paths.size} field${paths.size === 1 ? "" : "s"} this build does not know about`,
+      setAsideAs: null,
+      omitted: records,
+      sections: [...paths].sort(),
+      writesRefused: false,
+      holdsCleanup: false,
+      at: this.now(),
+    });
+  }
+
+  /** One record with the fields this build does not know about put back
+   *  where they were found. */
+  private withUnknownFields<T extends object>(record: T, owner: string): T {
+    const fields = this.preservedFields.get(owner);
+    if (!fields || fields.length === 0) return record;
+    const merged: T = { ...record };
+    for (const field of fields) {
+      if (Object.hasOwn(merged, field.name)) continue;
+      Object.defineProperty(merged, field.name, {
+        value: field.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return merged;
+  }
+
+  /** Drop the kept fields of records that are gone, so the map does not grow
+   *  for the life of the process. */
+  private prunePreservedFields(): void {
+    const live = new Set<string>();
+    for (const webhook of this.webhooks) live.add(webhookOwner(webhook.id));
+    for (const receipt of this.deliveries) live.add(deliveryOwner(receipt.key));
+    for (const attempt of this.attempts) live.add(attemptOwner(attempt.id));
+    for (const owner of Array.from(this.preservedFields.keys())) {
+      if (owner !== FILE_OWNER && !live.has(owner)) this.preservedFields.delete(owner);
     }
   }
 
@@ -2391,12 +2573,26 @@ export class WebhookManager {
     mkdirSync(dirname(this.file), { recursive: true });
     const stored: WebhookFile = {
       version: 1,
-      webhooks: this.webhooks,
-      deliveries: this.deliveries,
-      attempts: this.attempts,
+      webhooks: this.webhooks.map((webhook) => this.withUnknownFields(webhook, webhookOwner(webhook.id))),
+      deliveries: this.deliveries.map((receipt) => this.withUnknownFields(receipt, deliveryOwner(receipt.key))),
+      attempts: this.attempts.map((attempt) => this.withUnknownFields(attempt, attemptOwner(attempt.id))),
     };
     if (this.payloadDedupeSkips > 0) stored.payloadDedupeSkips = this.payloadDedupeSkips;
+    const fileFields = this.preservedFields.get(FILE_OWNER);
+    if (fileFields) {
+      for (const field of fileFields) {
+        if (Object.hasOwn(stored, field.name)) continue;
+        Object.defineProperty(stored, field.name, {
+          value: field.value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
     writeFileAtomic(this.file, JSON.stringify(stored), { mode: 0o600 });
+    this.prunePreservedFields();
+    this.reportUnknownFields();
     this.dirty = false;
   }
 }

@@ -63,6 +63,8 @@ function subject(file: string): string {
       return "your routines";
     case "config.json":
       return "your settings";
+    case "webhooks.json":
+      return "your webhooks";
     default:
       return "some saved data";
   }
@@ -91,6 +93,8 @@ export function dataFaultLead(fault: DataFault): string {
       return "Some of your settings could not be used.";
     case "left-over":
       return `A copy of ${subject(fault.file)} from an earlier problem is still set aside.`;
+    case "unknown-fields":
+      return `${what} carry fields this build does not know.`;
   }
 }
 
@@ -156,6 +160,15 @@ export function dataFaultSentences(fault: DataFault): string[] {
         "When you have restored it, or no longer need it, move it out of that folder and this notice goes away.",
         ...(fault.holdsCleanup ? [cleanupPaused("while it is there")] : []),
       ];
+    case "unknown-fields": {
+      const count = fault.sections.length;
+      const fields = count === 1 ? "field" : "fields";
+      return [
+        `BotFleet kept ${count} ${fields} in ${file} that this build does not know about: ${fault.sections.join(", ")}.`,
+        `${fault.omitted} of the entries in ${file} carried one of them.`,
+        "They are still in the file, so a newer build of BotFleet can use them, and nothing was deleted.",
+      ];
+    }
   }
 }
 
