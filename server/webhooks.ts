@@ -7,6 +7,7 @@ import { z } from "zod";
 import { writeFileAtomic } from "./atomic.ts";
 import { extractRequestMetadata, type WebhookRequestMetadata } from "./request-log.ts";
 import { DATA_DIR } from "./config.ts";
+import { InfisicalError } from "./infisical-client.ts";
 import { isClassifyOrUiPassWake, isCompileGatesWake, isUiPassWake } from "./ephemeral-dispatch.ts";
 import type { RoutineRunOn } from "./routines.ts";
 import { parseJson, schemaIssue, type JsonValue } from "./schema.ts";
@@ -148,6 +149,14 @@ export interface WebhookAttempt {
 
 interface StoredWebhookTrigger extends WebhookTrigger {
   secretHash: string;
+  /** The vault name that holds the current secret.  Absent for a webhook
+   *  created before its secret moved into the vault: that one still verifies
+   *  against its stored hash, and nothing else about it changed. */
+  secretVaultName?: string;
+  /** Which vault entry is current.  Bumped on every rotate, so a new value
+   *  lands under a fresh name and never overwrites the entry the stored hash
+   *  still describes. */
+  secretVersion?: number;
 }
 
 interface DeliveryReceipt {
@@ -167,9 +176,73 @@ interface WebhookFile {
   payloadDedupeSkips?: number;
 }
 
+/** Where a webhook's signing secret lives.  Only the location rides here:
+ *  the value itself never leaves the vault. */
+export interface WebhookSecretLocation {
+  provider: "infisical";
+  projectId: string;
+  environment: string;
+  path: string;
+  name: string;
+}
+
+/** The vault that holds a webhook's signing secret.  The manager mints a
+ *  value, hands it straight to the vault, and keeps only its hash. */
+export interface WebhookSecretVault {
+  /** Whether the vault can take a write right now. */
+  available(): boolean;
+  /** Write the plaintext secret under `name`.  Rejects when the write fails. */
+  write(name: string, value: string): Promise<void>;
+  /** Where the value under `name` lives, so an operator can read it there. */
+  location(name: string): WebhookSecretLocation;
+}
+
+/** The slice of the Infisical manager a webhook secret needs.  Only these
+ *  two calls, so the vault adapter can be exercised without a live vault. */
+export interface InfisicalVaultClient {
+  getStatus(): {
+    enabled: boolean;
+    writeThrough: boolean;
+    projectId: string | null;
+    environment: string;
+    secretPath: string;
+  };
+  /** Write one value into the vault under `name` and prove it landed. */
+  writeVaultSecret(name: string, value: string): Promise<void>;
+}
+
+/** The Infisical-backed vault a webhook's secret goes into.
+ *
+ *  The write goes through `writeVaultSecret()`, the manager's own path for a
+ *  name the app owns:  it applies the guards a normal write-through applies,
+ *  refuses a name Infisical would not accept, and then reads the value back
+ *  out of the vault to prove the upsert landed.  Nothing here catches an
+ *  error to turn it into a success. */
+export function infisicalSecretVault(manager: InfisicalVaultClient): WebhookSecretVault {
+  return {
+    available: () => {
+      const status = manager.getStatus();
+      return status.enabled && status.writeThrough;
+    },
+    write: async (name, value) => {
+      await manager.writeVaultSecret(name, value);
+    },
+    location: (name) => {
+      const status = manager.getStatus();
+      return {
+        provider: "infisical",
+        projectId: status.projectId ?? "",
+        environment: status.environment,
+        path: status.secretPath,
+        name,
+      };
+    },
+  };
+}
+
 interface CreatedWebhook {
   webhook: WebhookTrigger;
-  secret: string;
+  secretLocation: WebhookSecretLocation;
 }
 
 export interface WebhookEvent {
@@ -217,6 +290,10 @@ export interface WebhookManagerOptions {
   runStatus?: (runId: string) => string | undefined;
   /** Quiet period for an identical normalized payload.  Absent means 120 seconds.  0 disables. */
   payloadDedupeWindowMs?: () => number;
+  /** The vault that holds a webhook's signing secret.  There is no fallback:
+   *  a webhook without a usable vault is refused rather than answered with a
+   *  plaintext this process would then have to keep. */
+  secretVault?: WebhookSecretVault;
 }
 
 /** Run statuses that mean the PR state was not handled. */
@@ -318,6 +395,8 @@ const storedWebhookSchema = z.object({
   minGapMinutes: minGapSchema,
   oneShotWake: z.boolean().optional(),
   secretHash: z.string().regex(/^[a-f0-9]{64}$/),
+  secretVaultName: z.string().min(1).optional(),
+  secretVersion: z.number().int().positive().optional(),
 });
 const payloadDedupeIdentitySchema = z.object({
   botId: z.string().min(1),
@@ -378,6 +457,23 @@ function newEndpointId(): string {
 
 function newSecret(): string {
   return `whsec_${randomBytes(32).toString("base64url")}`;
+}
+
+/** The vault name one webhook secret lives under.
+ *
+ *  The name is built from the webhook's OWN id — a `randomUUID()` — and not
+ *  from its endpoint id:  an endpoint id carries lowercase letters and a
+ *  dash, and Infisical only accepts a name that starts with a capital letter
+ *  and holds nothing but capitals, digits and underscores.  Uppercasing the
+ *  uuid and turning its dashes into underscores keeps the name inside that
+ *  shape, and it stays one-to-one:  a uuid is lowercase hex, so no two of
+ *  them can fold onto the same name.
+ *
+ *  The version suffix is what makes a rotate safe: the new value lands under
+ *  a fresh name, so the entry the stored hash still describes is never
+ *  overwritten and the two can never disagree about which value is current. */
+function secretVaultName(webhookId: string, version: number): string {
+  return `WEBHOOK_SECRET_${webhookId.toUpperCase().replace(/-/g, "_")}_V${version}`;
 }
 
 const MAX_FILTER_LIST = 20;
@@ -451,7 +547,12 @@ function parseTriggerPatch(value: JsonValue): Partial<WebhookTriggerInput> {
 }
 
 function publicTrigger(trigger: StoredWebhookTrigger): WebhookTrigger {
-  const { secretHash: _secretHash, ...safe } = trigger;
+  const {
+    secretHash: _secretHash,
+    secretVaultName: _secretVaultName,
+    secretVersion: _secretVersion,
+    ...safe
+  } = trigger;
   return { ...safe };
 }
 
@@ -1594,23 +1695,46 @@ export class WebhookManager {
     return this.payloadDedupeSkips;
   }
 
-  create(input: JsonValue): CreatedWebhook {
+  /** Create a webhook and mint its signing secret.
+   *
+   *  The secret goes to the vault FIRST and the local record second, so the
+   *  stored hash never describes a value the vault does not hold.  A failed
+   *  vault write leaves nothing anywhere; a failed local write leaves an
+   *  unused vault entry and no webhook at all.  The plaintext is never
+   *  returned, logged or kept — the caller gets the vault location instead. */
+  async create(input: JsonValue): Promise<CreatedWebhook> {
     const clean = cleanInput(parseTriggerInput(input));
     if (this.options.botState(clean.botId) === "missing") fail(400, "That Bot no longer exists");
+    const vault = this.requireVault();
     const now = this.now();
+    // The id is minted before the vault write:  the vault name is derived
+    // from it, so the name and the record can never disagree.
+    const id = randomUUID();
+    const endpointId = newEndpointId();
     const secret = newSecret();
+    const version = 1;
+    const vaultName = secretVaultName(id, version);
+    await this.writeSecret(
+      vault,
+      vaultName,
+      secret,
+      "Nothing was stored on this computer.",
+      "The webhook was not created, and the vault keeps one entry the app never points at.  Remove it by hand.",
+    );
     const trigger: StoredWebhookTrigger = {
-      id: randomUUID(),
-      endpointId: newEndpointId(),
+      id,
+      endpointId,
       ...clean,
       secretHash: hashSecret(secret),
+      secretVaultName: vaultName,
+      secretVersion: version,
       createdAt: now,
       updatedAt: now,
       deliveryCount: 0,
     };
     this.webhooks.unshift(trigger);
-    // The caller is about to receive the only copy of this secret, so its
-    // hash must be on disk before we return — a crash inside a debounce
+    // The caller is about to be told where this secret lives, so its hash
+    // must be on disk before we return — a crash inside a debounce
     // window would otherwise hand out a secret no restarted harness accepts.
     // If the write fails, undo the insert so memory never runs ahead of disk.
     try {
@@ -1621,7 +1745,7 @@ export class WebhookManager {
       throw error;
     }
     this.emit(trigger);
-    return { webhook: publicTrigger(trigger), secret };
+    return { webhook: publicTrigger(trigger), secretLocation: vault.location(vaultName) };
   }
 
   update(id: string, value: JsonValue): WebhookTrigger | null {
@@ -1683,17 +1807,43 @@ export class WebhookManager {
     return true;
   }
 
-  rotateSecret(id: string): { webhook: WebhookTrigger; secret: string } | null {
+  /** Replace a webhook's signing secret.
+   *
+   *  The new value is written to the vault under a FRESH versioned name
+   *  first, and only then do the stored hash and the pointer to that name
+   *  move together.  So the app accepts the previous secret until the new
+   *  one is in place, and the vault never holds a value the app does not
+   *  accept.  A failed local write restores the old hash and the old
+   *  pointer: the previous secret keeps working and the new vault entry is
+   *  left unused. */
+  async rotateSecret(id: string): Promise<{ webhook: WebhookTrigger; secretLocation: WebhookSecretLocation } | null> {
     const trigger = this.webhooks.find((candidate) => candidate.id === id);
     if (!trigger) return null;
+    const vault = this.requireVault();
     const secret = newSecret();
-    const previous = { secretHash: trigger.secretHash, updatedAt: trigger.updatedAt };
+    const version = (trigger.secretVersion ?? 0) + 1;
+    const vaultName = secretVaultName(trigger.id, version);
+    const previous = {
+      secretHash: trigger.secretHash,
+      updatedAt: trigger.updatedAt,
+      secretVaultName: trigger.secretVaultName,
+      secretVersion: trigger.secretVersion,
+    };
+    await this.writeSecret(
+      vault,
+      vaultName,
+      secret,
+      "The previous secret still works.",
+      "The previous secret still works, and the new vault entry is left unused.  Remove it by hand.",
+    );
     trigger.secretHash = hashSecret(secret);
+    trigger.secretVaultName = vaultName;
+    trigger.secretVersion = version;
     trigger.updatedAt = this.now();
-    // Same contract as create(): the new hash is durable before the secret is
-    // returned, so a crash cannot leave the rotated-out secret valid on disk
-    // after the caller was told it was replaced.  A failed write restores the
-    // old hash and throws instead of returning a secret that never landed.
+    // Same contract as create(): the new hash is durable before the caller is
+    // told where to read the new secret, so a crash cannot leave the
+    // rotated-out secret valid on disk after the caller was told it was
+    // replaced.  A failed write restores the old hash and throws instead.
     try {
       this.saveNow();
     } catch (error) {
@@ -1701,7 +1851,51 @@ export class WebhookManager {
       throw error;
     }
     this.emit(trigger);
-    return { webhook: publicTrigger(trigger), secret };
+    return { webhook: publicTrigger(trigger), secretLocation: vault.location(vaultName) };
+  }
+
+  /** The vault is not optional.  A webhook's secret belongs in Infisical and
+   *  nowhere else, so a create or a rotate without a usable vault is refused
+   *  instead of answered with a plaintext this process would have to keep. */
+  private requireVault(): WebhookSecretVault {
+    const vault = this.options.secretVault;
+    if (!vault || !vault.available()) {
+      fail(409, "Webhooks keep their secret in Infisical, and Infisical is not ready here.\u00A0 Turn on Infisical and Write Through in Settings > Secrets, then try again.");
+    }
+    return vault;
+  }
+
+  /** Write a minted secret to the vault.  A refusal is a 409 and a store
+   *  failure is a 502, and neither carries the value:  the message names the
+   *  failure, the status code the vault answered with, and what it left
+   *  alone — never the secret. */
+  private async writeSecret(
+    vault: WebhookSecretVault,
+    name: string,
+    value: string,
+    nothingChanged: string,
+    landedUnverified: string,
+  ): Promise<void> {
+    try {
+      await vault.write(name, value);
+    } catch (error) {
+      // Only an Infisical error carries a status code and the landed flag,
+      // so nothing here has to assert the shape of an unknown value.
+      const failure = error instanceof InfisicalError ? error : null;
+      const status = failure?.statusCode;
+      const code = typeof status === "number" ? ` (HTTP ${status})` : "";
+      // A landed write that could not be verified is not a refusal, and it
+      // is not "nothing changed" either:  the entry is in the vault.
+      const landed = failure?.writeLanded === true;
+      const refused = status === 409;
+      const reason = landed
+        ? `The webhook secret was written to Infisical, but the write could not be verified${code}.`
+        : `${refused ? "Infisical refused the webhook secret" : "The webhook secret could not be written to Infisical"}${code}.`;
+      fail(
+        landed ? 502 : refused ? 409 : 502,
+        `${reason}\u00A0 ${landed ? landedUnverified : nothingChanged}`,
+      );
+    }
   }
 
   disableForBot(botId: string): void {

@@ -5,6 +5,7 @@ import {
   Cloud,
   Copy,
   ExternalLink,
+  KeyRound,
   Laptop,
   Loader2,
   MoreHorizontal,
@@ -23,13 +24,7 @@ import { TriggerErrorBadge } from "@/components/TriggerErrorBadge";
 import { stateForBot } from "@/lib/mascot";
 import { cn } from "@/lib/cn";
 import type { RoutineRun, RoutineRunOn } from "@/lib/routines";
-import {
-  loadWebhookCredentials,
-  removeWebhookCredential,
-  saveWebhookCredential,
-  webhookCredentialStore,
-} from "@/lib/webhook-credentials";
-import { webhookActivationDefaults, type WebhookAttempt, type WebhookCredential, type WebhookTrigger, type WebhookTriggerInput } from "@/lib/webhooks";
+import { webhookActivationDefaults, type WebhookAttempt, type WebhookSecretLocation, type WebhookTrigger, type WebhookTriggerInput } from "@/lib/webhooks";
 import { api, useStore, type Bot } from "@/state/store";
 
 function relativeTime(at?: number) {
@@ -77,11 +72,14 @@ function outcomeLabel(outcome: WebhookAttempt["outcome"], run?: RoutineRun) {
   return "Accepted";
 }
 
-function terminalCommand(credential: WebhookCredential) {
-  return `curl -sS '${credential.url}' --json '{"task":"A customer wrote: This app saved me hours. Write a short thank-you reply."}'`;
+/** The command an operator runs.  It names the endpoint and leaves the
+ *  secret as a placeholder: the value itself lives in Infisical and never
+ *  reaches the browser. */
+function terminalCommand(endpointUrl: string) {
+  return `curl -sS '${endpointUrl}' -H 'x-botfleet-secret: <the secret from Infisical>' --json '{"task":"A customer wrote: This app saved me hours. Write a short thank-you reply."}'`;
 }
 
-function WebhookEditor({ webhook, bots, onClose, onCredential }: { webhook?: WebhookTrigger; bots: Bot[]; onClose: () => void; onCredential: (credential: WebhookCredential, webhookId: string) => void }) {
+function WebhookEditor({ webhook, bots, onClose, onCreated }: { webhook?: WebhookTrigger; bots: Bot[]; onClose: () => void; onCreated: (location: WebhookSecretLocation, webhookId: string) => void }) {
   const { state, dispatch } = useStore();
   const [botId, setBotId] = useState(webhook?.botId ?? bots[0]?.id ?? "");
   const [name, setName] = useState(webhook?.name ?? "");
@@ -103,7 +101,7 @@ function WebhookEditor({ webhook, bots, onClose, onCredential }: { webhook?: Web
       const response = await api(webhook ? `/api/webhooks/${webhook.id}` : "/api/webhooks", { method: webhook ? "PATCH" : "POST", body: JSON.stringify(input) });
       dispatch({ type: "webhookPatched", webhook: response.webhook });
       onClose();
-      if (response.credential) onCredential(response.credential, response.webhook.id);
+      if (response.credential) onCreated(response.credential.secretLocation, response.webhook.id);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -143,9 +141,9 @@ interface ActivityItem { id: string; at: number; outcome: WebhookAttempt["outcom
 export function WebhooksPanel({ bots }: { bots: Bot[] }) {
   const { state, dispatch } = useStore();
   const [editor, setEditor] = useState<WebhookTrigger | "new" | null>(null);
-  const [credentials, setCredentials] = useState<Record<string, WebhookCredential>>(() =>
-    loadWebhookCredentials(webhookCredentialStore()),
-  );
+  /** Where each webhook's secret lives.  Session memory only: the secret is
+   *  in Infisical, and nothing about it is written to browser storage. */
+  const [secretLocations, setSecretLocations] = useState<Record<string, WebhookSecretLocation>>({});
   const [selectedId, setSelectedId] = useState<string | null>(state.webhooks[0]?.id ?? null);
   const [tab, setTab] = useState<"setup" | "activity">("setup");
   const [working, setWorking] = useState<string | null>(null);
@@ -188,11 +186,10 @@ export function WebhooksPanel({ bots }: { bots: Bot[] }) {
     setError("");
     try {
       if (action === "delete") {
-        if (!window.confirm(`Delete “${webhook.name}”? Existing task history will stay available.`)) return;
+        if (!window.confirm(`Delete “${webhook.name}”? Existing task history will stay available.\u00A0 Its secret stays in Infisical until you remove it by hand.`)) return;
         await api(`/api/webhooks/${webhook.id}`, { method: "DELETE" });
         dispatch({ type: "webhookDeleted", webhookId: webhook.id });
-        removeWebhookCredential(webhookCredentialStore(), webhook.id);
-        setCredentials((current) => {
+        setSecretLocations((current) => {
           const next = { ...current };
           delete next[webhook.id];
           return next;
@@ -210,23 +207,33 @@ export function WebhooksPanel({ bots }: { bots: Bot[] }) {
     }
   };
 
-  const createAndCopyCommand = async (webhook: WebhookTrigger, replace = false) => {
-    if (replace && !window.confirm("Replace this private URL? Every previously copied command will stop working.")) return;
-    setWorking(`${webhook.id}:command`);
+  const copyCommand = async () => {
+    if (!selected || !command) return;
+    setWorking(`${selected.id}:command`);
     setError("");
     try {
-      let credential = replace ? undefined : credentials[webhook.id];
-      if (!credential) {
-        const response = await api(`/api/webhooks/${webhook.id}/rotate`, { method: "POST" });
-        credential = response.credential;
-        dispatch({ type: "webhookPatched", webhook: response.webhook });
-        setCredentials((current) => ({ ...current, [webhook.id]: credential! }));
-        saveWebhookCredential(webhookCredentialStore(), webhook.id, credential!);
+      await navigator.clipboard.writeText(command);
+      setCopiedId(selected.id);
+      setTimeout(() => setCopiedId((current) => current === selected.id ? null : current), 1_800);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  /** Rotate writes a new secret into Infisical and leaves the old one dead.
+   *  The panel never sees either value. */
+  const rotateSecret = async (webhook: WebhookTrigger) => {
+    if (!window.confirm("Replace this webhook's secret? The current secret stops working right away, and the new one is written to Infisical.\u00A0 The old entry stays in Infisical until you remove it by hand.")) return;
+    setWorking(`${webhook.id}:rotate`);
+    setError("");
+    try {
+      const response = await api(`/api/webhooks/${webhook.id}/rotate`, { method: "POST" });
+      dispatch({ type: "webhookPatched", webhook: response.webhook });
+      if (response.credential) {
+        setSecretLocations((current) => ({ ...current, [webhook.id]: response.credential.secretLocation }));
       }
-      if (!credential) throw new Error("Could not create a terminal command");
-      await navigator.clipboard.writeText(terminalCommand(credential));
-      setCopiedId(webhook.id);
-      setTimeout(() => setCopiedId((current) => current === webhook.id ? null : current), 1_800);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -235,8 +242,11 @@ export function WebhooksPanel({ bots }: { bots: Bot[] }) {
   };
 
   const ingress = state.webhookIngress;
-  const credential = selected ? credentials[selected.id] : undefined;
-  const command = credential ? terminalCommand(credential) : "";
+  const location = selected ? secretLocations[selected.id] : undefined;
+  const endpointUrl = selected && ingress?.baseUrl
+    ? `${ingress.baseUrl.replace(/\/$/, "")}/hooks/${selected.endpointId}`
+    : "";
+  const command = endpointUrl ? terminalCommand(endpointUrl) : "";
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto border-t border-hairline/40 p-4 md:p-6">
@@ -323,17 +333,12 @@ export function WebhooksPanel({ bots }: { bots: Bot[] }) {
                   <div className="max-w-[720px]">
                     <h4 className="text-[14px] font-semibold text-ink">Send a Task</h4>
                     <p className="mt-1 text-[11.5px] leading-relaxed text-ink-secondary">Copy this command into Terminal and press Return. It starts a real task in {selectedBot?.name ?? "this bot"}&apos;s chat; edit the task text for whatever you want done.</p>
-                    {credential ? (
-                      <div className="mt-4 overflow-hidden rounded-xl border border-hairline/45 bg-inset">
-                        <div className="flex items-center justify-between border-b border-hairline/45 px-3.5 py-2"><span className="text-[9.5px] font-medium uppercase tracking-wider text-ink-secondary">Terminal</span><div className="flex items-center gap-1"><button onClick={() => void createAndCopyCommand(selected)} className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[10.5px] font-medium text-ink-secondary hover:bg-raised hover:text-ink">{copiedId === selected.id ? <Check size={12} className="text-success" /> : <Copy size={12} />}{copiedId === selected.id ? "Copied" : "Copy Command"}</button><button type="button" onClick={() => void createAndCopyCommand(selected, true)} className="inline-flex size-11 items-center justify-center rounded-lg text-ink-secondary hover:bg-raised hover:text-ink" aria-label="Replace Private URL"><RotateCw size={16} /></button></div></div>
-                        <pre className="overflow-x-auto p-4 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-ink-secondary">{command}</pre>
-                      </div>
-                    ) : (
-                      <div className="mt-4">
-                        <p className="max-w-[560px] text-[10.5px] leading-relaxed text-ink-secondary">The private URL is shown once.{"\u00a0 "}Generate a replacement to copy your webhook command; any older command for this webhook will stop working.</p>
-                        <button disabled={Boolean(working) || !ingress?.available} onClick={() => void createAndCopyCommand(selected)} className="mt-3 flex items-center gap-2 rounded-xl bg-accent px-3.5 py-2.5 text-[12px] font-medium text-white hover:brightness-110 disabled:opacity-40">{working === `${selected.id}:command` ? <Loader2 size={14} className="animate-spin" /> : <RotateCw size={14} />}Generate New Private URL</button>
-                      </div>
-                    )}
+                    <div className="mt-4 overflow-hidden rounded-xl border border-hairline/45 bg-inset">
+                      <div className="flex items-center justify-between border-b border-hairline/45 px-3.5 py-2"><span className="text-[9.5px] font-medium uppercase tracking-wider text-ink-secondary">Terminal</span><div className="flex items-center gap-1"><button onClick={() => void copyCommand()} className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[10.5px] font-medium text-ink-secondary hover:bg-raised hover:text-ink">{copiedId === selected.id ? <Check size={12} className="text-success" /> : <Copy size={12} />}{copiedId === selected.id ? "Copied" : "Copy Command"}</button></div></div>
+                      <pre className="overflow-x-auto p-4 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-ink-secondary">{command}</pre>
+                    </div>
+                    <div className="mt-3 flex items-start gap-2 text-[10.5px] leading-relaxed text-ink-secondary"><KeyRound size={12} className="mt-0.5 shrink-0" /><span>The signing secret lives in Infisical{location ? ` (${location.projectId} / ${location.environment} ${location.path} / ${location.name})` : ""} and is not shown again.{"\u00a0 "}Read it there and paste it into the command as the bearer token.{"\u00a0 "}Rotating or deleting a webhook leaves its entry in the vault for you to remove.</span></div>
+                    <div className="mt-3 flex flex-wrap items-center gap-2"><button disabled={Boolean(working) || !ingress?.available} onClick={() => void rotateSecret(selected)} className="flex items-center gap-2 rounded-xl border border-hairline/50 px-3.5 py-2.5 text-[12px] font-medium text-ink hover:bg-raised disabled:opacity-40">{working === `${selected.id}:rotate` ? <Loader2 size={14} className="animate-spin" /> : <RotateCw size={14} />}Rotate Secret</button><span className="text-[10.5px] text-ink-secondary">The current secret stops working right away, and the old entry stays in the vault until you remove it.</span></div>
                     <div className="mt-3 flex items-start gap-2 text-[10.5px] leading-relaxed text-ink-secondary"><Laptop size={12} className="mt-0.5 shrink-0" /><span>Local only for now.{"\u00a0 "}Keep BotFleet open while sending the request.</span></div>
 
                     {selected.verificationSample && !selected.enabled && <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-y border-success/20 bg-success/5 px-3.5 py-3"><div><div className="flex items-center gap-2 text-[11.5px] font-medium text-success"><Check size={13} />Request received</div><p className="mt-1 max-w-[520px] truncate font-mono text-[10px] text-ink-secondary" title={selected.verificationSample.preview || "No message text"}>{selected.verificationSample.preview || "No message text"}</p></div><button disabled={Boolean(working)} onClick={() => void invoke(selected, "toggle")} className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-[11px] font-medium text-white hover:brightness-110"><Play size={12} />Turn On</button></div>}
@@ -364,7 +369,7 @@ export function WebhooksPanel({ bots }: { bots: Bot[] }) {
           </div>
         )}
       </div>
-      {editor && <WebhookEditor webhook={editor === "new" ? undefined : editor} bots={bots} onClose={() => setEditor(null)} onCredential={(newCredential, webhookId) => { saveWebhookCredential(webhookCredentialStore(), webhookId, newCredential); setCredentials((current) => ({ ...current, [webhookId]: newCredential })); setSelectedId(webhookId); setTab("setup"); }} />}
+      {editor && <WebhookEditor webhook={editor === "new" ? undefined : editor} bots={bots} onClose={() => setEditor(null)} onCreated={(location, webhookId) => { setSecretLocations((current) => ({ ...current, [webhookId]: location })); setSelectedId(webhookId); setTab("setup"); }} />}
     </div>
   );
 }

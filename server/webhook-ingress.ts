@@ -3,7 +3,7 @@ import { z } from "zod";
 
 import { parseJson, type JsonValue } from "./schema.ts";
 import { getSentry, isSentryActive } from "./sentry.ts";
-import type { WebhookManager } from "./webhooks.ts";
+import type { WebhookManager, WebhookSecretLocation } from "./webhooks.ts";
 
 export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
 const statusErrorSchema = z.object({ status: z.number().int().optional() });
@@ -108,7 +108,11 @@ function eventName(req: IncomingMessage): string | undefined {
 /** A fixed-path POST receiver mounted on the webhook-only listener, for
  * partners (e.g. Linq) that sign their own deliveries instead of using a
  * `/hooks/<endpoint>/<secret>` capability URL.  The handler owns body
- * reading, signature checks, and the response. */
+ * reading, signature checks, and the response.
+ *
+ *  The secret still travels in the path or in a header for the senders that
+ *  were built against it, and this module still accepts both.  Only the
+ *  management API stopped handing the secret out. */
 export type WebhookIngressRoute = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 
 /** A fixed route that authenticates before it wants update admission.
@@ -304,11 +308,13 @@ export async function listenWebhookIngress(
   return { server, host, port: address.data.port, baseUrl: `http://${host}:${address.data.port}` };
 }
 
-export function webhookCredential(baseUrl: string, endpointId: string, secret: string) {
+/** What a caller gets for a new or rotated webhook: the endpoint to post
+ *  to, and where its secret lives.  The secret itself never rides here — it
+ *  is in the vault, and an operator reads it there. */
+export function webhookCredential(baseUrl: string, endpointId: string, secretLocation: WebhookSecretLocation) {
   const endpointUrl = `${baseUrl.replace(/\/$/, "")}/hooks/${endpointId}`;
   return {
     endpointUrl,
-    secret,
-    url: `${endpointUrl}/${encodeURIComponent(secret)}`,
+    secretLocation,
   };
 }

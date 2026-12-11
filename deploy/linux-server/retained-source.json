@@ -2077,7 +2077,6 @@
     {"path":"src/lib/use-transcription-availability.ts","category":"ui-build","reason":"Import from src/components/CallView.tsx"},
     {"path":"src/lib/voice-clone-recording.ts","category":"ui-build","reason":"Import from src/components/VoiceSettings.tsx"},
     {"path":"src/lib/vps-computer.ts","category":"ui-build","reason":"Import from src/components/ComputerPanel.tsx"},
-    {"path":"src/lib/webhook-credentials.ts","category":"ui-build","reason":"Import from src/components/WebhooksPanel.tsx"},
     {"path":"src/lib/webhook-message.ts","category":"ui-build","reason":"Import from src/components/ChatView.tsx"},
     {"path":"src/lib/webhooks.ts","category":"ui-build","reason":"Import from src/components/WebhooksPanel.tsx"},
     {"path":"src/lib/workspace-providers.ts","category":"ui-build","reason":"Import from src/components/LocalComputerSection.tsx"},
