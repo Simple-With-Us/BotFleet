@@ -122,11 +122,11 @@ function CodeBlock({ code, lang, streaming }: { code: string; lang: string; stre
       </div>
       {html ? (
         <div
-          className="overflow-x-auto text-[13px] leading-relaxed [&_pre]:!bg-transparent [&_pre]:m-0 [&_pre]:p-3"
+          className="overflow-x-auto text-[length:var(--chat-text-code)] leading-relaxed [&_pre]:!bg-transparent [&_pre]:m-0 [&_pre]:p-3"
           dangerouslySetInnerHTML={{ __html: html }}
         />
       ) : (
-        <pre className="overflow-x-auto p-3 text-[13px] leading-relaxed text-ink">{code}</pre>
+        <pre className="overflow-x-auto p-3 text-[length:var(--chat-text-code)] leading-relaxed text-ink">{code}</pre>
       )}
     </div>
   );
@@ -209,7 +209,7 @@ function LocalFileLink({ filePath, children }: { filePath: string; children?: Re
           setShowMenu(true);
         }}
         title={`Click to open · Alt/Cmd-click to reveal in Finder (${filePath})`}
-        className="break-words text-left font-mono text-[12.5px] text-accent underline decoration-accent/40 hover:decoration-accent hover:text-accent-hover cursor-pointer"
+        className="break-words text-left font-mono text-[length:var(--chat-text-file)] text-accent underline decoration-accent/40 hover:decoration-accent hover:text-accent-hover cursor-pointer"
       >
         {children}
       </button>
@@ -279,7 +279,7 @@ function Spoiler({ children }: { children?: ReactNode }) {
     );
   }
   return (
-    <span className="mx-px inline rounded px-1 py-px text-[13px] leading-relaxed text-ink underline decoration-dotted decoration-hairline underline-offset-2">
+    <span className="mx-px inline rounded px-1 py-px text-[length:var(--chat-text-inline)] leading-relaxed text-ink underline decoration-dotted decoration-hairline underline-offset-2">
       {children}
       <button
         type="button"
@@ -331,7 +331,7 @@ const STATIC_MARKDOWN_COMPONENTS = {
   },
   code({ children }: { children?: ReactNode }) {
     return (
-      <code className="rounded bg-inset px-1 py-px text-[13px]">{children}</code>
+      <code className="rounded bg-inset px-1 py-px text-[length:var(--chat-text-code)]">{children}</code>
     );
   },
   a({ href, children }: { href?: string; children?: ReactNode }) {
@@ -358,7 +358,7 @@ const STATIC_MARKDOWN_COMPONENTS = {
   table({ children }: { children?: ReactNode }) {
     return (
       <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-[13.5px]">{children}</table>
+        <table className="w-full border-collapse text-[length:var(--chat-text-table)]">{children}</table>
       </div>
     );
   },
@@ -377,10 +377,10 @@ const STATIC_MARKDOWN_COMPONENTS = {
     return <ol className="list-decimal space-y-1 pl-5">{children}</ol>;
   },
   h1({ children }: { children?: ReactNode }) {
-    return <div className="mt-2 text-[16px] font-semibold">{children}</div>;
+    return <div className="mt-2 text-[length:var(--chat-text-heading1)] font-semibold">{children}</div>;
   },
   h2({ children }: { children?: ReactNode }) {
-    return <div className="mt-2 text-[15.5px] font-semibold">{children}</div>;
+    return <div className="mt-2 text-[length:var(--chat-text-heading2)] font-semibold">{children}</div>;
   },
   h3({ children }: { children?: ReactNode }) {
     return <div className="mt-1.5 font-semibold">{children}</div>;
@@ -389,10 +389,10 @@ const STATIC_MARKDOWN_COMPONENTS = {
     return <div className="mt-1.5 font-semibold">{children}</div>;
   },
   h5({ children }: { children?: ReactNode }) {
-    return <div className="mt-1.5 text-[14px] font-semibold">{children}</div>;
+    return <div className="mt-1.5 text-[length:var(--chat-text-heading5)] font-semibold">{children}</div>;
   },
   h6({ children }: { children?: ReactNode }) {
-    return <div className="mt-1.5 text-[13.5px] font-semibold text-ink-secondary">{children}</div>;
+    return <div className="mt-1.5 text-[length:var(--chat-text-heading6)] font-semibold text-ink-secondary">{children}</div>;
   },
   blockquote({ children }: { children?: ReactNode }) {
     return (

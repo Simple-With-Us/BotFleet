@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { applyChatTextSize, readChatTextSize } from "./lib/chat-text-size";
 import { applySkin, followsComputerLook, readSkin } from "./lib/skins";
 import { initSentryFromRuntime } from "./lib/sentry";
 import "./styles.css";
@@ -13,6 +14,11 @@ void initSentryFromRuntime();
 // Before the first paint, not inside a component: stamping the skin during
 // render would show one frame of the default palette first.
 applySkin(readSkin());
+
+// The transcript's reading size, stamped before the first paint for the
+// same reason the skin is:  doing it during render would show one frame at
+// the default size first.
+applyChatTextSize(readChatTextSize());
 
 if (globalThis.window && window.matchMedia) {
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
