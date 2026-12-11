@@ -34,6 +34,16 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
     badge: "Appearance",
   },
   {
+    id: "general:chatTextSize",
+    sectionId: "general",
+    sectionLabel: "General",
+    title: "Chat Text Size",
+    subtitle: "Sizes the transcript text on this computer.\u00a0 It applies at once, and the choice is remembered here rather than on your account.",
+    keywords: ["chat text size", "text size", "font size", "bigger text", "larger text", "reading size", "typography"],
+    domId: "setting-general-chat-text-size",
+    badge: "Appearance",
+  },
+  {
     id: "general:conversationMode",
     sectionId: "general",
     sectionLabel: "General",

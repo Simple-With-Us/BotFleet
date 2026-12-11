@@ -191,7 +191,7 @@ function GroupTextRow({
         <div
           onClick={handleBubbleClick}
           className={cn(
-            "w-fit max-w-[min(42rem,78%)] min-w-0 rounded-2xl px-4 py-2.5 text-[15px] leading-relaxed cursor-pointer select-text relative",
+            "w-fit max-w-[min(42rem,78%)] min-w-0 rounded-2xl px-4 py-2.5 text-[length:var(--chat-text-body)] leading-relaxed cursor-pointer select-text relative",
             user ? "whitespace-pre-wrap bg-bubble-user text-ink" : "bg-card text-ink",
           )}
           
@@ -1599,7 +1599,7 @@ export function GroupView({ group }: { group: Group }) {
               modelName={presenceModel?.name}
             >
               {popping ? (
-                <div className="w-fit max-w-[min(42rem,78%)] rounded-2xl bg-card px-4 py-2.5 text-[15px] leading-relaxed text-ink">
+                <div className="w-fit max-w-[min(42rem,78%)] rounded-2xl bg-card px-4 py-2.5 text-[length:var(--chat-text-body)] leading-relaxed text-ink">
                   <ChatMarkdown text={popping.text} />
                 </div>
               ) : null}

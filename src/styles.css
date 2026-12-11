@@ -79,6 +79,36 @@
   --color-bot-line: #57606a;
 }
 
+/* ─────────────────────────────────────────────────────────────────────────
+   CHAT TEXT SIZE
+
+   The reading size a person picks for the transcript:  Small, Medium, Large
+   or Extra Large.  Each transcript font role is declared here once, as the
+   size that role had at Medium multiplied by --chat-text-scale.  The scale
+   itself is written onto <html> by src/lib/chat-text-size.ts, so one
+   property re-sizes the whole transcript and the chrome around it keeps its
+   own sizes.
+
+   Medium (scale 1) is the exact set of sizes the transcript had before this
+   setting existed, so a device that never chooses a size renders as it did.
+   ───────────────────────────────────────────────────────────────────────── */
+:root {
+  --chat-text-scale: 1;
+  /* the reply text itself, and the composer that writes it */
+  --chat-text-body: calc(15px * var(--chat-text-scale));
+  /* fenced code blocks and inline code */
+  --chat-text-code: calc(13px * var(--chat-text-scale));
+  /* smaller inline reply text, such as a revealed spoiler */
+  --chat-text-inline: calc(13px * var(--chat-text-scale));
+  /* the file link a bot hands over */
+  --chat-text-file: calc(12.5px * var(--chat-text-scale));
+  --chat-text-table: calc(13.5px * var(--chat-text-scale));
+  --chat-text-heading1: calc(16px * var(--chat-text-scale));
+  --chat-text-heading2: calc(15.5px * var(--chat-text-scale));
+  --chat-text-heading5: calc(14px * var(--chat-text-scale));
+  --chat-text-heading6: calc(13.5px * var(--chat-text-scale));
+}
+
 /* ── Midnight ──────────────────────────────────────────────────────────────
    The upstream palette, pixel-sampled from the real Grok app. Repeated here
    (rather than relying on the `@theme` defaults) so that a `[data-skin]`
