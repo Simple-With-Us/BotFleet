@@ -20,6 +20,12 @@ import { z } from "zod";
 
 import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { enableFakeVault, fakeVaultAvailable, startFakeInfisicalVault, vaultEnv, type FakeInfisicalVault } from "./testing/fake-infisical-vault.ts";
+
+/** A webhook's signing secret lives in Infisical, so a suite that creates
+ *  one needs the fake vault; where no openssl runs, that test skips. */
+const vaultPossible = fakeVaultAvailable();
+let vault: FakeInfisicalVault | null = null;
 
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
@@ -131,6 +137,7 @@ async function waitForRunThread(runId: string, ms = 20_000) {
 
 posixOnly("unattended turns keep asking", () => {
   beforeAll(async () => {
+  vault = await startFakeInfisicalVault();
     chmodSync(FAKE_CLI, 0o755);
     home = mkdtempSync(join(tmpdir(), "omb-unattended-"));
     mkdirSync(join(home, ".botfleet"), { recursive: true });
@@ -174,6 +181,7 @@ posixOnly("unattended turns keep asking", () => {
       OMB_PORT: String(PORT),
     };
     if (process.env.PATH) childEnv.PATH = process.env.PATH;
+    Object.assign(childEnv, vaultEnv(vault));
     if (process.env.SystemRoot) childEnv.SystemRoot = process.env.SystemRoot;
     // This suite checks permission propagation, not host admission. A busy
     // runner can defer a webhook for 20 minutes, longer than these assertions.
@@ -203,13 +211,17 @@ posixOnly("unattended turns keep asking", () => {
   }, 100_000);
 
   afterAll(async () => {
+    await vault?.close();
     await waitForExit(child, { signal: "SIGTERM" });
     await removeTempDir(home);
   });
 
-  it(
+  it.skipIf(!vaultPossible)(
     "still asks a human when a webhook starts the turn, even with auto mode on",
     async () => {
+      const activeVault = vault;
+      if (!activeVault) throw new Error("the fake vault did not start");
+      await enableFakeVault(BASE, activeVault);
       const bots = await api("GET", "/api/bots");
       const bot = bots.body.bots[0];
       // auto mode ON: an attended turn would sail straight through
@@ -231,9 +243,12 @@ posixOnly("unattended turns keep asking", () => {
       });
       expect(hook.status).toBe(201);
 
-      const delivered = await fetch(hook.body.credential.url, {
+      const delivered = await fetch(hook.body.credential.endpointUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-botfleet-secret": activeVault.secretFor(hook.body.credential.secretLocation.name),
+        },
         body: JSON.stringify({ status: "failed" }),
       });
       expect(delivered.status).toBe(202);
@@ -467,7 +482,7 @@ posixOnly("unattended turns keep asking", () => {
     60_000,
   );
 
-  it(
+  it.skipIf(!vaultPossible)(
     "keeps asking after the work is handed to a teammate",
     async () => {
       // A runs the webhook and delegates; B does the acting. Without the
@@ -485,6 +500,9 @@ posixOnly("unattended turns keep asking", () => {
         modelSelection: { instanceId: "delegator", model: "fake-model" },
       });
 
+      const activeVault = vault;
+      if (!activeVault) throw new Error("the fake vault did not start");
+      await enableFakeVault(BASE, activeVault);
       const hook = await api("POST", "/api/webhooks", {
         name: "Handoff",
         prompt: "Ask the Teammate to handle this",
@@ -493,9 +511,12 @@ posixOnly("unattended turns keep asking", () => {
       });
       expect(hook.status).toBe(201);
 
-      const delivered = await fetch(hook.body.credential.url, {
+      const delivered = await fetch(hook.body.credential.endpointUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-botfleet-secret": activeVault.secretFor(hook.body.credential.secretLocation.name),
+        },
         body: JSON.stringify({ event: "handoff" }),
       });
       expect(delivered.status).toBe(202);
@@ -518,7 +539,7 @@ posixOnly("unattended turns keep asking", () => {
     90_000,
   );
 
-  it(
+  it.skipIf(!vaultPossible)(
     "keeps asking when the teammate is pulled in synchronously",
     async () => {
       // ask_bot rather than delegate_bot. Same hole, different door, and
@@ -545,6 +566,9 @@ posixOnly("unattended turns keep asking", () => {
         modelSelection: { instanceId: "asker", model: "fake-model" },
       });
 
+      const activeVault = vault;
+      if (!activeVault) throw new Error("the fake vault did not start");
+      await enableFakeVault(BASE, activeVault);
       const hook = await api("POST", "/api/webhooks", {
         name: "Ask a teammate",
         prompt: "Ask the Answerer what to do about this",
@@ -552,9 +576,12 @@ posixOnly("unattended turns keep asking", () => {
         runOn: "bot",
       });
       expect(hook.status).toBe(201);
-      const delivered = await fetch(hook.body.credential.url, {
+      const delivered = await fetch(hook.body.credential.endpointUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-botfleet-secret": activeVault.secretFor(hook.body.credential.secretLocation.name),
+        },
         body: JSON.stringify({ event: "ask" }),
       });
       expect(delivered.status).toBe(202);

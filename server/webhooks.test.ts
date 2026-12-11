@@ -2763,4 +2763,47 @@ describe("identical webhook payload dedupe", () => {
     expect(noWriteThrough.available()).toBe(false);
   });
 
+  it("refuses a second rotation while one is in flight, so two secrets never share a vault name", async () => {
+    const h = harness();
+    const { webhook } = await create(h.manager);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = () => resolve(); });
+    const manager = new WebhookManager({
+      ...h.options,
+      secretVault: {
+        available: () => true,
+        write: async (name, value) => { await gate; vaultValues.set(name, value); },
+        location: (name) => ({ provider: "infisical", projectId: "test-project", environment: "prod", path: "/botfleet", name }),
+      },
+    });
+    const first = manager.rotateSecret(webhook.id);
+    // The first call has already claimed the webhook, so the second is refused
+    // instead of minting a second secret under the same versioned name.
+    await expect(manager.rotateSecret(webhook.id)).rejects.toThrow(/already being replaced/);
+    release();
+    await expect(first).resolves.toMatchObject({ webhook: { id: webhook.id } });
+    // One rotation ran, so the vault holds exactly one new entry for it.
+    expect([...vaultValues.keys()].filter((name) => name.startsWith("WEBHOOK_SECRET_"))).toHaveLength(2);
+  });
+
+  it("refuses a rotation whose webhook was deleted while the vault write was in flight", async () => {
+    const h = harness();
+    const { webhook } = await create(h.manager);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = () => resolve(); });
+    const manager = new WebhookManager({
+      ...h.options,
+      secretVault: {
+        available: () => true,
+        write: async (name, value) => { await gate; vaultValues.set(name, value); },
+        location: (name) => ({ provider: "infisical", projectId: "test-project", environment: "prod", path: "/botfleet", name }),
+      },
+    });
+    const rotating = manager.rotateSecret(webhook.id);
+    expect(manager.remove(webhook.id)).toBe(true);
+    release();
+    await expect(rotating).rejects.toThrow(/deleted while its new secret was being written/);
+    expect(manager.list()).toHaveLength(0);
+  });
+
 });

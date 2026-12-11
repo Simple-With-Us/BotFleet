@@ -1658,6 +1658,8 @@ export class WebhookManager {
   private recentIgnored = new Map<string, number[]>();
   private recentRejected = new Map<string, number[]>();
   private payloadDedupeSkips = 0;
+  /** Webhook ids whose secret is being replaced right now. */
+  private readonly rotating = new Set<string>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
 
@@ -1819,39 +1821,56 @@ export class WebhookManager {
   async rotateSecret(id: string): Promise<{ webhook: WebhookTrigger; secretLocation: WebhookSecretLocation } | null> {
     const trigger = this.webhooks.find((candidate) => candidate.id === id);
     if (!trigger) return null;
-    const vault = this.requireVault();
-    const secret = newSecret();
-    const version = (trigger.secretVersion ?? 0) + 1;
-    const vaultName = secretVaultName(trigger.id, version);
-    const previous = {
-      secretHash: trigger.secretHash,
-      updatedAt: trigger.updatedAt,
-      secretVaultName: trigger.secretVaultName,
-      secretVersion: trigger.secretVersion,
-    };
-    await this.writeSecret(
-      vault,
-      vaultName,
-      secret,
-      "The previous secret still works.",
-      "The previous secret still works, and the new vault entry is left unused.  Remove it by hand.",
-    );
-    trigger.secretHash = hashSecret(secret);
-    trigger.secretVaultName = vaultName;
-    trigger.secretVersion = version;
-    trigger.updatedAt = this.now();
-    // Same contract as create(): the new hash is durable before the caller is
-    // told where to read the new secret, so a crash cannot leave the
-    // rotated-out secret valid on disk after the caller was told it was
-    // replaced.  A failed write restores the old hash and throws instead.
-    try {
-      this.saveNow();
-    } catch (error) {
-      Object.assign(trigger, previous);
-      throw error;
+    // One rotation at a time per webhook.  Two overlapping calls would both
+    // read the same stored version, mint two secrets under one vault name,
+    // and leave the stored hash describing whichever value lost the race.
+    if (this.rotating.has(id)) {
+      fail(409, "This webhook's secret is already being replaced.\u00A0 Try again when that finishes.");
     }
-    this.emit(trigger);
-    return { webhook: publicTrigger(trigger), secretLocation: vault.location(vaultName) };
+    const vault = this.requireVault();
+    this.rotating.add(id);
+    try {
+      const secret = newSecret();
+      const version = (trigger.secretVersion ?? 0) + 1;
+      const vaultName = secretVaultName(trigger.id, version);
+      const previous = {
+        secretHash: trigger.secretHash,
+        updatedAt: trigger.updatedAt,
+        secretVaultName: trigger.secretVaultName,
+        secretVersion: trigger.secretVersion,
+      };
+      await this.writeSecret(
+        vault,
+        vaultName,
+        secret,
+        "The previous secret still works.",
+        "The previous secret still works, and the new vault entry is left unused.  Remove it by hand.",
+      );
+      // A delete that lands while the vault write is in flight takes the
+      // webhook out of the list.  Rotating it now would answer a success and
+      // emit an update for a webhook the caller has already deleted.
+      if (!this.webhooks.includes(trigger)) {
+        fail(409, "The webhook was deleted while its new secret was being written.\u00A0 The new vault entry is left unused.  Remove it by hand.");
+      }
+      trigger.secretHash = hashSecret(secret);
+      trigger.secretVaultName = vaultName;
+      trigger.secretVersion = version;
+      trigger.updatedAt = this.now();
+      // Same contract as create(): the new hash is durable before the caller is
+      // told where to read the new secret, so a crash cannot leave the
+      // rotated-out secret valid on disk after the caller was told it was
+      // replaced.  A failed write restores the old hash and throws instead.
+      try {
+        this.saveNow();
+      } catch (error) {
+        Object.assign(trigger, previous);
+        throw error;
+      }
+      this.emit(trigger);
+      return { webhook: publicTrigger(trigger), secretLocation: vault.location(vaultName) };
+    } finally {
+      this.rotating.delete(id);
+    }
   }
 
   /** The vault is not optional.  A webhook's secret belongs in Infisical and

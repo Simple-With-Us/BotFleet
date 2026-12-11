@@ -28,6 +28,12 @@ import {
 } from "./testing/fake-openai-server.ts";
 import { freePortBlock } from "./testing/ports.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { enableFakeVault, fakeVaultAvailable, startFakeInfisicalVault, vaultEnv, type FakeInfisicalVault } from "./testing/fake-infisical-vault.ts";
+
+/** A webhook's signing secret lives in Infisical, so a suite that creates
+ *  one needs the fake vault; where no openssl runs, that test skips. */
+const vaultPossible = fakeVaultAvailable();
+let vault: FakeInfisicalVault | null = null;
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const posixOnly = describe.skipIf(process.platform === "win32");
@@ -130,9 +136,11 @@ posixOnly("the bot On/Off switch", () => {
   };
 
   const spawnHarness = async () => {
+    vault = await startFakeInfisicalVault();
     child = spawnDetached(process.execPath, [join(SERVER_DIR, "index.ts")], {
       cwd: join(SERVER_DIR, ".."),
       env: {
+        ...vaultEnv(vault),
         PATH: process.env.PATH ?? "",
         HOME: home,
         USERPROFILE: home,
@@ -292,8 +300,11 @@ posixOnly("the bot On/Off switch", () => {
     expect(completionCount() - completionsBefore).toBe(1);
   }, 120_000);
 
-  it("records a webhook delivery and a Run now as skipped, and starts nothing", async () => {
+  it.skipIf(!vaultPossible)("records a webhook delivery and a Run now as skipped, and starts nothing", async () => {
     const bot = await makeBot("Delta");
+    const activeVault = vault;
+    if (!activeVault) throw new Error("the fake vault did not start");
+    await enableFakeVault(base, activeVault);
     const hook = await api("POST", "/api/webhooks", {
       name: "Sentry alerts",
       prompt: "Triage the alert",
@@ -311,9 +322,13 @@ posixOnly("the bot On/Off switch", () => {
     expect((await api("PATCH", `/api/bots/${bot.id}`, { off: true })).status).toBe(200);
     const completionsBefore = completionCount();
 
-    const delivered = await fetch(hook.body.credential.url, {
+    const delivered = await fetch(hook.body.credential.endpointUrl, {
       method: "POST",
-      headers: { "content-type": "application/json", "idempotency-key": "alert-1" },
+      headers: {
+        "content-type": "application/json",
+        "idempotency-key": "alert-1",
+        "x-botfleet-secret": activeVault.secretFor(hook.body.credential.secretLocation.name),
+      },
       body: JSON.stringify({ level: "error" }),
     });
     expect(delivered.status).toBe(202);
@@ -347,7 +362,7 @@ posixOnly("the bot On/Off switch", () => {
     expect((await rosterBot(bot.id)).busy).toBeFalsy();
 
     // The hook URL is host-local; make sure the base it was built on is ours.
-    expect(String(hook.body.credential.url).startsWith(hookBase)).toBe(true);
+    expect(String(hook.body.credential.endpointUrl).startsWith(hookBase)).toBe(true);
   }, 120_000);
 
   it("chats again once it is turned back on", async () => {
