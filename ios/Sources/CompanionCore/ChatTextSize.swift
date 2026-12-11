@@ -19,7 +19,7 @@ public enum ChatTextSize: String, CaseIterable, Sendable, Codable {
     case extraLarge
 
     /// The one key the setting is stored under.  Renaming it is a breaking
-    /// change, and it is the key a later iPhone slice would read.
+    /// change, and it is the key the Mac app and the iPhone app both read.
     public static let defaultsKey = "botfleet.chat.textSize"
 
     /// What a device that has never chosen a size gets.

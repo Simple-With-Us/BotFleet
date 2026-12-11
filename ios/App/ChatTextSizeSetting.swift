@@ -11,9 +11,15 @@ struct ChatTextSizeSetting: View {
     @AppStorage(ChatTextSize.defaultsKey) private var rawValue: String = ChatTextSize.defaultValue.rawValue
 
     var body: some View {
-        Picker("Chat Text Size", selection: $rawValue) {
+        Picker(selection: $rawValue) {
             ForEach(ChatTextSize.allCases, id: \.rawValue) { size in
                 Text(size.displayTitle).tag(size.rawValue)
+            }
+        } label: {
+            Label {
+                Text("Chat Text Size")
+            } icon: {
+                SettingsIcon(symbol: "textformat.size", color: .blue)
             }
         }
         .accessibilityHint("The size of chat text on this iPhone")
