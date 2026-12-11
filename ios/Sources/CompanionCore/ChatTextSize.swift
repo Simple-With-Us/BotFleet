@@ -71,6 +71,32 @@ public enum ChatTextSize: String, CaseIterable, Sendable, Codable {
         base * scale
     }
 
+    /// The base point size one role renders at.
+    ///
+    /// The base belongs next to the role that uses it, so the two cannot
+    /// drift apart.
+    public func basePoints(for role: ChatTextRole) -> CGFloat {
+        switch role {
+        case .messageBody: return PhoneMetrics.body
+        case .transcriptCaption: return PhoneMetrics.transcriptCaption
+        case .thoughtStep: return PhoneMetrics.thoughtStep
+        }
+    }
+
+    /// How one role renders at this size, for a reader at this legibility
+    /// weight.
+    ///
+    /// Medium keeps the semantic font the transcript used before the chat
+    /// text size existed, so the platform's own Bold Text setting reaches
+    /// it.  Every other size needs an explicit weight, and a scaled font
+    /// cannot ask the platform for one, so the reader's Bold Text setting
+    /// is honored here instead.
+    public func plan(for role: ChatTextRole, legibility: ChatTextLegibilityWeight) -> ChatTextFontPlan {
+        guard self != .medium else { return .semantic }
+        let weight: ChatTextFontWeight = legibility == .increased ? .semibold : .regular
+        return .scaled(points: points(basePoints(for: role)), weight: weight)
+    }
+
     /// The iPhone transcript's base point sizes:  the sizes the transcript
     /// used before this setting existed, and the ones Medium renders.
     ///

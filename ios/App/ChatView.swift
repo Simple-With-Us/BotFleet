@@ -2338,7 +2338,19 @@ struct MessageRow: View {
     private var tid: String { threadId ?? chat.threadId }
     @EnvironmentObject private var session: Session
     @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
-    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw) }
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw, legibility: legibility) }
+
+    /// The reader's Bold Text setting, as the platform reports it.
+    ///
+    /// The environment value is optional, and a nil means the platform's
+    /// default weight.
+    private var legibility: ChatTextLegibilityWeight {
+        switch legibilityWeight {
+        case .some(.bold): return .increased
+        default: return .standard
+        }
+    }
     @State private var editingText = ""
     @State private var showingEdit = false
     @State private var showingRecordingReview = false
@@ -2881,7 +2893,19 @@ struct TextBubble: View {
     var showsSpeaker = true
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
-    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw) }
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw, legibility: legibility) }
+
+    /// The reader's Bold Text setting, as the platform reports it.
+    ///
+    /// The environment value is optional, and a nil means the platform's
+    /// default weight.
+    private var legibility: ChatTextLegibilityWeight {
+        switch legibilityWeight {
+        case .some(.bold): return .increased
+        default: return .standard
+        }
+    }
 
     private var parsedDiff: (filename: String, diff: String)? {
         guard message.role != .user, let source = message.text else { return nil }
