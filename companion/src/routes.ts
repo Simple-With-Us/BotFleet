@@ -107,6 +107,9 @@ export const COMPANION_PROFILE_PATCH_FIELDS = [
   "modelSelection",
   "computers",
   "maxToolRounds",
+  "contextPolicy",
+  "contextBudgetKind",
+  "contextBudgetValue",
   "cwd",
   // Execution policy, open to the phone by the 2026-10-09 owner ruling above.
   // The harness validates each value, and refuses to turn autoApprove ON for
@@ -344,6 +347,8 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   { method: "POST", path: /^\/api\/bots\/[\w-]+\/threads\/[\w-]+\/messages$/ },
   { method: "DELETE", path: /^\/api\/bots\/[\w-]+\/queue\/[\w-]+$/ },
   { method: "POST", path: /^\/api\/bots\/[\w-]+\/interrupt$/ },
+  { method: "POST", path: /^\/api\/bots\/[\w-]+\/compact$/ },
+  { method: "POST", path: /^\/api\/bots\/[\w-]+\/compact\/clear$/ },
   { method: "POST", path: /^\/api\/bots\/[\w-]+\/read$/ },
   // always-allow is Mac-only: a stolen phone token must not widen Auto.
   { method: "POST", path: /^\/api\/bots\/[\w-]+\/messages\/[\w-]+\/edit$/ },

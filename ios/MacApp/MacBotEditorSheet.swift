@@ -12,6 +12,9 @@ struct MacBotEditorSheet: View {
     /// The model this bot runs on, with the fallbacks it falls over to.
     @State private var primaryModel: ModelSelection
     @State private var modelFallbacks: [ModelSelection]
+    @State private var contextPolicy: String
+    @State private var contextBudgetKind: String
+    @State private var contextBudgetValueText: String
     @State private var isSaving = false
     @State private var failure: String?
 
@@ -26,6 +29,9 @@ struct MacBotEditorSheet: View {
         let saved = target.bot?.modelSelection
         _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
         _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
+        _contextPolicy = State(initialValue: target.bot?.contextPolicy ?? "hybrid")
+        _contextBudgetKind = State(initialValue: target.bot?.contextBudgetKind ?? "exchanges")
+        _contextBudgetValueText = State(initialValue: String(target.bot?.contextBudgetValue ?? 8))
     }
 
     var body: some View {
@@ -92,6 +98,20 @@ struct MacBotEditorSheet: View {
                             Button("Add Fallback", systemImage: "plus.circle") {
                                 modelFallbacks.append(defaultFallback())
                             }
+                        }
+                    }
+                    Section("Context & Compaction") {
+                        Picker("Method", selection: $contextPolicy) {
+                            Text("Hybrid (Recommended)").tag("hybrid")
+                            Text("Summarize").tag("summarize")
+                            Text("Cutoff").tag("cutoff")
+                        }
+                        Picker("Budget", selection: $contextBudgetKind) {
+                            Text("Complete Exchanges").tag("exchanges")
+                            Text("Off").tag("off")
+                        }
+                        if contextBudgetKind == "exchanges" {
+                            TextField("Kept Exchanges", text: $contextBudgetValueText)
                         }
                     }
                 }
@@ -178,15 +198,24 @@ struct MacBotEditorSheet: View {
             do {
                 if let bot = target.bot {
                     let model = modelSelection
+                    let basePolicy = bot.contextPolicy ?? "hybrid"
+                    let baseBudgetKind = bot.contextBudgetKind ?? "exchanges"
+                    let baseBudgetVal = bot.contextBudgetValue ?? 8
+                    let parsedBudgetVal = Int(contextBudgetValueText.trimmingCharacters(in: .whitespacesAndNewlines))
                     let patch = BotProfilePatch(
                         name: name == bot.name ? nil : trimmedName,
                         title: title == bot.title ? nil : title,
                         description: description == bot.description ? nil : description,
                         notifications: notifications == bot.notifications ? nil : notifications,
-                        modelSelection: model == bot.modelSelection ? nil : model
+                        modelSelection: model == bot.modelSelection ? nil : model,
+                        contextPolicy: contextPolicy == basePolicy ? nil : contextPolicy,
+                        contextBudgetKind: contextBudgetKind == baseBudgetKind ? nil : contextBudgetKind,
+                        contextBudgetValue: (parsedBudgetVal != nil && parsedBudgetVal != baseBudgetVal) ? parsedBudgetVal : nil
                     )
                     if patch.name != nil || patch.title != nil || patch.description != nil
-                        || patch.notifications != nil || patch.modelSelection != nil {
+                        || patch.notifications != nil || patch.modelSelection != nil
+                        || patch.contextPolicy != nil || patch.contextBudgetKind != nil
+                        || patch.contextBudgetValue != nil {
                         try await session.saveBotSettings(patch, target: target)
                     }
                 } else {

@@ -2957,6 +2957,28 @@ final class Session: ObservableObject {
         }
     }
 
+    func compactBot(_ bot: Bot) async {
+        guard let client else { return }
+        do {
+            try await client.compactBot(botId: bot.id)
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+        } catch {
+            recordActionError(error)
+        }
+    }
+
+    func clearBotCompaction(_ bot: Bot) async {
+        guard let client else { return }
+        do {
+            try await client.clearBotCompaction(botId: bot.id)
+        } catch let error as APIError where error.isUnauthorized {
+            status = .unauthorized
+        } catch {
+            recordActionError(error)
+        }
+    }
+
     /// APNs background delivery refreshes the current snapshot without
     /// selecting a chat.  The delegate awaits this before reporting fetch
     /// completion, and `connect` keeps the event stream ready during the
