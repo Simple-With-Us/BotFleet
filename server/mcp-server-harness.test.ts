@@ -13,6 +13,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { handleToolCall, request } from "../scripts/mcp-server.ts";
 import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { enableFakeVault, fakeVaultAvailable, startFakeInfisicalVault, vaultEnv, type FakeInfisicalVault } from "./testing/fake-infisical-vault.ts";
+
+/** A webhook's signing secret lives in Infisical, so a suite that creates
+ *  one needs the fake vault; where no openssl runs, that test skips. */
+const vaultPossible = fakeVaultAvailable();
+let vault: FakeInfisicalVault | null = null;
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(SERVER_DIR, "..");
@@ -38,6 +44,7 @@ const fetcher = (path: string, options?: RequestInit) => request(path, options, 
 const call = (name: string, args: Record<string, unknown> = {}): Promise<any> => handleToolCall(name, args, fetcher);
 
 beforeAll(async () => {
+  vault = await startFakeInfisicalVault();
   home = mkdtempSync(join(tmpdir(), "botfleet-mcp-harness-"));
   const dataDir = join(home, ".botfleet");
   mkdirSync(dataDir, { recursive: true });
@@ -101,6 +108,7 @@ beforeAll(async () => {
   child = spawnDetached(process.execPath, ["--experimental-strip-types", "--no-warnings", join(SERVER_DIR, "index.ts")], {
     cwd: ROOT,
     env: {
+      ...vaultEnv(vault),
       ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
       HOME: home,
@@ -128,6 +136,7 @@ beforeAll(async () => {
 }, 30_000);
 
 afterAll(async () => {
+  await vault?.close();
   await waitForExit(child, { signal: "SIGTERM" });
   await removeTempDir(home);
 });
@@ -209,7 +218,10 @@ describe("MCP fleet tools against a scratch harness", () => {
     }
   });
 
-  it("lists, runs, and bounds routines and webhooks without leaking credentials", async () => {
+  it.skipIf(!vaultPossible)("lists, runs, and bounds routines and webhooks without leaking credentials", async () => {
+    const activeVault = vault;
+    if (!activeVault) throw new Error("the fake vault did not start");
+    await enableFakeVault(BASE, activeVault);
     const created = await call("create_bot", { name: "Routine host" });
     const botId: string = created.bot.id;
     const routine = (await api("POST", "/api/routines", {
@@ -235,13 +247,15 @@ describe("MCP fleet tools against a scratch harness", () => {
 
       const hook = (await api("POST", "/api/webhooks", { name: "Deploy done", prompt: "Check the deploy", botId })).body;
       webhookId = hook.webhook.id;
-      const secrets = JSON.stringify(hook.credential).match(/whsec_[A-Za-z0-9_-]+/g) ?? [];
-      expect(secrets.length).toBeGreaterThan(0);
+      // The secret is in the vault and in no response at all.
+      const secret = activeVault.secretFor(hook.credential.secretLocation.name);
+      expect(secret.length).toBeGreaterThan(0);
+      expect(JSON.stringify(hook.credential)).not.toContain(secret);
       const hooks = await call("list_webhooks");
       expect(hooks.webhooks.find((candidate: any) => candidate.id === webhookId)).toMatchObject({ name: "Deploy done", botId, enabled: true });
       expect(hooks.ingress).toHaveProperty("available");
       const serialized = JSON.stringify(hooks);
-      for (const secret of secrets) expect(serialized).not.toContain(secret);
+      expect(serialized).not.toContain(secret);
       expect(serialized).not.toContain(hook.webhook.endpointId);
       expect(serialized).not.toContain("secretHash");
     } finally {

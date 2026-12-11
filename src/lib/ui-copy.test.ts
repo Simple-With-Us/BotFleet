@@ -209,7 +209,7 @@ describe("sentence gap outside chat", () => {
     ["components/SkillRecorderPage.tsx", "remain.{\"\\u00a0 \"}The narration"],
     ["components/TeamMapPage.tsx", "turn.{\"\\u00a0 \"}Only you"],
     ["components/TeamMapPage.tsx", "yet.{\"\\u00a0 \"}Ask a"],
-    ["components/WebhooksPanel.tsx", "once.{\"\\u00a0 \"}Generate"],
+    ["components/WebhooksPanel.tsx", "again.{\"\\u00a0 \"}Read it there"],
     ["components/WebhooksPanel.tsx", "now.{\"\\u00a0 \"}Keep BotFleet"],
     ["components/WebhooksPanel.tsx", "yet.{\"\\u00a0 \"}Use the"],
     // Search results render the same sentences from this table, not from the modal.

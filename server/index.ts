@@ -720,7 +720,7 @@ import {
 } from "../shared/bot-commands.ts";
 import { memberTurnSelection } from "./member-turn.ts";
 import { DEFAULT_WEBHOOK_PAYLOAD_DEDUPE_MS } from "./webhook-payload-dedupe.ts";
-import { WebhookManager } from "./webhooks.ts";
+import { infisicalSecretVault, WebhookManager } from "./webhooks.ts";
 import { ResourceTriggerManager } from "./resource-triggers.ts";
 import { readHostDispatchHoldReason, readHostDispatchHot } from "./host-dispatch-hot.ts";
 import { SPAWNED_PROXIES } from "./proxy-paths.ts";
@@ -9189,6 +9189,11 @@ const webhooks = new WebhookManager({
   pendingRuns: (webhookId) => routines!.activeWebhookRunCount(webhookId),
   canCoalesce: (webhookId, botId) => routines!.canCoalesceWebhook(webhookId, botId),
   runStatus: (runId) => routines!.runStatus(runId),
+  // A webhook's signing secret lives in Infisical and nowhere else: the
+  // manager mints it, the vault keeps it, and this process keeps only the
+  // hash it verifies against.  A create or a rotate is refused while the
+  // vault is off, unconfigured, or has write-through turned off.
+  secretVault: infisicalSecretVault(infisical),
   // Live read so an Infisical refresh applies on the next delivery, with 120 seconds when the knob is absent.
   payloadDedupeWindowMs: () => {
     const seconds = cfg.jobs?.webhookPayloadDedupeSeconds;
@@ -14701,12 +14706,12 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       return json(res, 200, { webhooks: webhooks.list(), attempts: webhooks.listAttempts(), ingress: webhookIngressStatus() });
     }
     if (path === "/api/webhooks" && method === "POST") {
-      const created = webhooks.create(await readBody(req));
+      const created = await webhooks.create(await readBody(req));
       const ingress = webhookIngressStatus();
       return json(res, 201, {
         webhook: created.webhook,
         ingress,
-        credential: webhookCredential(ingress.baseUrl, created.webhook.endpointId, created.secret),
+        credential: webhookCredential(ingress.baseUrl, created.webhook.endpointId, created.secretLocation),
       });
     }
     let webhookMatch = path.match(/^\/api\/webhooks\/([\w-]+)\/(rotate|test)$/);
@@ -14715,13 +14720,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         const result = webhooks.test(webhookMatch[1], await readBody(req));
         return result ? json(res, 202, result) : json(res, 404, { error: "no such webhook" });
       }
-      const rotated = webhooks.rotateSecret(webhookMatch[1]);
+      const rotated = await webhooks.rotateSecret(webhookMatch[1]);
       if (!rotated) return json(res, 404, { error: "no such webhook" });
       const ingress = webhookIngressStatus();
       return json(res, 200, {
         webhook: rotated.webhook,
         ingress,
-        credential: webhookCredential(ingress.baseUrl, rotated.webhook.endpointId, rotated.secret),
+        credential: webhookCredential(ingress.baseUrl, rotated.webhook.endpointId, rotated.secretLocation),
       });
     }
     webhookMatch = path.match(/^\/api\/webhooks\/([\w-]+)$/);

@@ -33,6 +33,12 @@ import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts"
 import { startFakeOpenAiServer, type FakeOpenAiServer } from "./testing/fake-openai-server.ts";
 import { freePortBlock } from "./testing/ports.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { enableFakeVault, fakeVaultAvailable, startFakeInfisicalVault, vaultEnv, type FakeInfisicalVault } from "./testing/fake-infisical-vault.ts";
+
+/** A webhook's signing secret lives in Infisical, so a suite that creates
+ *  one needs the fake vault; where no openssl runs, that test skips. */
+const vaultPossible = fakeVaultAvailable();
+let vault: FakeInfisicalVault | null = null;
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const posixOnly = describe.skipIf(process.platform === "win32");
@@ -173,6 +179,7 @@ posixOnly("approvals reach an HTTP-lane bot", () => {
   };
 
   beforeAll(async () => {
+    vault = await startFakeInfisicalVault();
     engine = await startFakeOpenAiServer();
     home = mkdtempSync(join(tmpdir(), "omb-http-lane-e2e-"));
     mkdirSync(join(home, ".botfleet"), { recursive: true });
@@ -200,6 +207,7 @@ posixOnly("approvals reach an HTTP-lane bot", () => {
     child = spawnDetached(process.execPath, ["--import", join(SERVER_DIR, "testing", "cool-host-loader.mjs"), join(SERVER_DIR, "index.ts")], {
       cwd: join(SERVER_DIR, ".."),
       env: {
+        ...vaultEnv(vault),
         ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
         HOME: home,
         USERPROFILE: home,
@@ -224,6 +232,7 @@ posixOnly("approvals reach an HTTP-lane bot", () => {
   }, 60_000);
 
   afterAll(async () => {
+    await vault?.close();
     await waitForExit(child, { signal: "SIGTERM" });
     await engine?.close();
     await removeTempDir(home);
@@ -408,9 +417,12 @@ posixOnly("approvals reach an HTTP-lane bot", () => {
     90_000,
   );
 
-  it(
+  it.skipIf(!vaultPossible)(
     "the unattended gate still stops a webhook turn, auto mode or not",
     async () => {
+      const activeVault = vault;
+      if (!activeVault) throw new Error("the fake vault did not start");
+      await enableFakeVault(base, activeVault);
       await makeBot({ name: "peer3" });
       const bot = await makeBot({ name: "webhook-asker", autoApprove: true, computers: [] });
 
@@ -424,9 +436,12 @@ posixOnly("approvals reach an HTTP-lane bot", () => {
         runOn: "bot",
       });
       expect(hook.status).toBe(201);
-      const delivered = await fetch(hook.body.credential.url, {
+      const delivered = await fetch(hook.body.credential.endpointUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-botfleet-secret": activeVault.secretFor(hook.body.credential.secretLocation.name),
+        },
         body: JSON.stringify({ status: "failed" }),
       });
       expect(delivered.status).toBe(202);
