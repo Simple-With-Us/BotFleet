@@ -24,12 +24,19 @@ const SECRET_PATH = "/botfleet";
 const READ_TOKEN = "st.fixture-vault-read";
 const WRITE_TOKEN = "st.fixture-vault-write";
 
-const writeSchema = z.object({
+/** The body the client sends.  A `PATCH` updates a name the vault already
+ *  holds, and the `POST` that creates a missing one adds `type: "shared"`.
+ *  Strict on purpose: a change to the client's body has to fail here instead
+ *  of passing through a fake that quietly accepts anything. */
+export const writeSchema = z.object({
   workspaceId: z.string(),
   environment: z.string(),
   secretPath: z.string(),
   secretValue: z.string().min(1),
-});
+  type: z.literal("shared").optional(),
+}).strict();
+
+export type WritePayload = z.infer<typeof writeSchema>;
 
 /** Every body the fake vault answers with. */
 type VaultReply =
@@ -122,7 +129,15 @@ function handler(
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => { raw += chunk; });
     req.on("end", () => {
-      const parsed = writeSchema.safeParse(JSON.parse(raw || "{}"));
+      let body: unknown;
+      try {
+        body = JSON.parse(raw || "{}");
+      } catch {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "invalid payload" }));
+        return;
+      }
+      const parsed = writeSchema.safeParse(body);
       if (!parsed.success || parsed.data.workspaceId !== PROJECT_ID || parsed.data.environment !== ENVIRONMENT ||
           parsed.data.secretPath !== SECRET_PATH) {
         res.writeHead(400, { "content-type": "application/json" });

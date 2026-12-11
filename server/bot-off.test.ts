@@ -136,7 +136,9 @@ posixOnly("the bot On/Off switch", () => {
   };
 
   const spawnHarness = async () => {
-    vault = await startFakeInfisicalVault();
+    // One vault for the whole suite: a real Infisical vault outlives the
+    //  server, so a respawn has to see what the previous one wrote.
+    vault ??= await startFakeInfisicalVault();
     child = spawnDetached(process.execPath, [join(SERVER_DIR, "index.ts")], {
       cwd: join(SERVER_DIR, ".."),
       env: {
@@ -191,6 +193,7 @@ posixOnly("the bot On/Off switch", () => {
   afterAll(async () => {
     await waitForExit(child, { signal: "SIGTERM" });
     await engine?.close();
+    await vault?.close();
     await removeTempDir(home);
   });
 
