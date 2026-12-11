@@ -129,6 +129,26 @@ describe("chat text size", () => {
     }
   });
 
+  it("keeps the size picked in this session when the device refuses to store it", async () => {
+    vi.resetModules();
+    const fresh = await import("./chat-text-size");
+    const refusing = new Map<string, string>([[fresh.CHAT_TEXT_SIZE_KEY, "small"]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => refusing.get(key) ?? null,
+      setItem: () => {
+        throw new Error("quota exceeded");
+      },
+      removeItem: (key: string) => void refusing.delete(key),
+      clear: () => refusing.clear(),
+    });
+    fresh.saveChatTextSize("large");
+    // The stored choice is still the old one, because the write was refused.
+    expect(refusing.get(fresh.CHAT_TEXT_SIZE_KEY)).toBe("small");
+    // The session keeps the size that was just picked, so the control and the
+    // transcript agree.
+    expect(fresh.readChatTextSize()).toBe("large");
+  });
+
   it("sizes the transcript through those roles and nothing else", () => {
     const transcript = TRANSCRIPT_SOURCES.join("\n");
     const used = new Set(

@@ -59,13 +59,17 @@ export function chatTextScale(id: ChatTextSizeId): number {
 let unsavedSize: ChatTextSizeId | null = null;
 
 export function readChatTextSize(): ChatTextSizeId {
+  // A size picked in this session outranks the stored one.  A write that the
+  // device refused would otherwise leave the control showing the old choice
+  // while the transcript already renders at the new scale.
+  if (unsavedSize !== null) return unsavedSize;
   try {
     const stored = getStore()?.getItem(CHAT_TEXT_SIZE_KEY) ?? null;
     if (isChatTextSizeId(stored)) return stored;
   } catch {
     // A store that refuses to answer still has the size picked in this session.
   }
-  return unsavedSize ?? DEFAULT_CHAT_TEXT_SIZE;
+  return DEFAULT_CHAT_TEXT_SIZE;
 }
 
 /** Writes the scale onto the document root.  The transcript's own font sizes
