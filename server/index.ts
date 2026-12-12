@@ -180,6 +180,8 @@ import {
   botIsOff,
   botOffPeersRefusal,
   botOffRoomNotice,
+  FLEET_POWER_NO_SNAPSHOT,
+  FLEET_POWER_NO_SNAPSHOT_CODE,
 } from "../shared/bot-power.ts";
 import { createUpdateControl, packagedInstalledAt } from "./update-control.ts";
 import {
@@ -20092,6 +20094,36 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const status = configStatus();
       broadcast({ kind: "config", ...status });
       return json(res, 200, status);
+    }
+    // ── fleet power: all down / all up with a snapshot ─────────────
+    // The owner's one-action fleet switch, on the same auth as every other
+    // bot edit (this dispatch runs behind it).  Power All Down records the
+    // exact powered-on set on the server — persisted, so it survives a server
+    // restart — and turns those bots off through the same Off semantics as
+    // the per-bot switch (a running turn finishes; queued work settles via
+    // settleWorkForOffBot).  Power All Up restores exactly that set and
+    // consumes the snapshot; with none recorded it refuses, rather than
+    // guessing that "all up" meant every bot.
+    if (method === "GET" && path === "/api/fleet/power") {
+      return json(res, 200, {
+        snapshot: store.fleetPowerSnapshot(),
+        poweredOn: store.bots.filter((b) => !botIsOff(b)).length,
+        poweredOff: store.bots.filter((b) => botIsOff(b)).length,
+      });
+    }
+    if (method === "POST" && path === "/api/fleet/power-down") {
+      const { snapshot, turnedOff } = store.powerDownFleet(new Date().toISOString());
+      for (const bot of turnedOff) settleWorkForOffBot(bot.id);
+      return json(res, 200, { snapshot, turnedOffIds: turnedOff.map((b) => b.id) });
+    }
+    if (method === "POST" && path === "/api/fleet/power-up") {
+      const result = store.powerUpFleet();
+      if (!result) return json(res, 409, { error: FLEET_POWER_NO_SNAPSHOT, code: FLEET_POWER_NO_SNAPSHOT_CODE });
+      return json(res, 200, {
+        snapshot: result.snapshot,
+        restoredIds: result.restored.map((b) => b.id),
+        skippedIds: result.skippedIds,
+      });
     }
     // ── apply workspace defaults to every bot ──────────────────────────
     // The "Set all bots to default" buttons on the Computers and Models
