@@ -19,11 +19,14 @@ import { DATA_DIR } from "./config.ts";
 import type { Message } from "./store.ts";
 
 const UserVersionRow = z.object({ user_version: z.number().int() });
+export type UserVersionRow = z.infer<typeof UserVersionRow>;
 const ActiveLeafRow = z.object({ active_leaf_id: z.string().nullable() });
+export type ActiveLeafRow = z.infer<typeof ActiveLeafRow>;
 const ActiveLeafBatchRow = z.object({
   thread_id: z.string(),
   active_leaf_id: z.string().nullable(),
 });
+export type ActiveLeafBatchRow = z.infer<typeof ActiveLeafBatchRow>;
 
 const DB_FILE = () => join(DATA_DIR, "messages.db");
 
@@ -322,6 +325,19 @@ export function readActiveLeaf(threadId: string): string | null {
     db().prepare("SELECT active_leaf_id FROM thread_state WHERE thread_id = ?").get(threadId),
   );
   return parsed.success ? parsed.data.active_leaf_id : null;
+}
+
+/** The newest message id for one thread, read at the SQL boundary — the
+ * fallback leaf for a thread whose `thread_state` row is missing or holds
+ * a null leaf (a pre-branching legacy import stores exactly that), matching
+ * the default `Store.cacheThread` and `activePathIds` already apply. */
+export function readNewestMessageId(threadId: string): string | null {
+  // SAFETY: `id` is a TEXT NOT NULL column on `messages`; `.get` returns
+  // undefined when the thread has no rows.
+  const row = db()
+    .prepare("SELECT id FROM messages WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1")
+    .get(threadId) as { id: string } | undefined;
+  return row?.id ?? null;
 }
 
 /** Batch read `active_leaf_id` for multiple threads in one SQL query. */
