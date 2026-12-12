@@ -4772,17 +4772,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     @discardableResult
     public func exportDiagnosticsReport(to url: URL) throws -> URL {
-        let report = DiagnosticsReporter.buildDiagnosticsReport(
-            appVersion: capabilities.versionStamp,
-            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+        return try DiagnosticsReporter.exportDiagnostics(
+            to: url,
+            appInfo: [
+                "version": capabilities.versionStamp,
+                "osVersion": ProcessInfo.processInfo.operatingSystemVersionString,
+            ],
             configSummary: [
-                "connectedHost": shownHost.displayTitle,
+                "connectedToServer": shownHost.isServer,
                 "botCount": state.bots.count,
                 "modelInstanceCount": modelInstances.count,
             ]
         )
-        try DiagnosticsReporter.exportDiagnostics(report: report, to: url)
-        return url
     }
 
     public func isAllowedPackageLink(_ rawUrl: String) -> Bool {
