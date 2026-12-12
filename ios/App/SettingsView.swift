@@ -110,6 +110,17 @@ struct SettingsView: View {
                 }
             }
 
+            // The reading size is a device choice, not a workspace one:  it
+            // has to work with no computer paired, so it sits outside the
+            // connected section and never talks to the server.
+            Section {
+                ChatTextSizeSetting()
+            } header: {
+                Text("Appearance")
+            } footer: {
+                Text("The size of chat text on this iPhone.\u{00A0} It stays on this device.")
+            }
+
             if session.connection != nil {
                 Section {
                     NavigationLink {

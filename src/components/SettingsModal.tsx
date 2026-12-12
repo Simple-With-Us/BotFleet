@@ -72,6 +72,7 @@ import { ObservabilitySection } from "./ObservabilitySection";
 import { ResourcesSection } from "./ResourcesSection";
 import { scrollToSettingDomId } from "./scroll-to-setting";
 import { SecretsSection } from "./SecretsSection";
+import { ChatTextSizePicker } from "./ChatTextSizePicker";
 import { SkinPicker } from "./SkinPicker";
 import { RoomTurnTimeoutSettings } from "./RoomTurnTimeoutSettings";
 import { TranscriptionSettings } from "./TranscriptionSettings";
@@ -1567,6 +1568,14 @@ export function SettingsModal() {
                     subtitle="Applies instantly and is remembered on this machine.  System Auto uses Midnight when this computer is dark, and Studio when it is light."
                   >
                     <SkinPicker />
+                  </Card>
+                  <Card
+                    id="setting-general-chat-text-size"
+                    className={highlightClass("setting-general-chat-text-size")}
+                    title="Chat Text Size"
+                    subtitle={"Sizes the transcript text on this computer.\u00a0 It applies at once, and the choice is remembered here rather than on your account."}
+                  >
+                    <ChatTextSizePicker />
                   </Card>
                   <div id="setting-general-terminology" className={highlightClass("setting-general-terminology")}>
                     <TerminologyRow />

@@ -17,6 +17,8 @@
 // A turn that is already running is never interrupted by switching Off.  The
 // gate is on STARTING work; it finishes what it began and nothing new follows.
 
+import { z } from "zod";
+
 import { joinRefusals } from "./peer-refusals.ts";
 
 /** Real U+00A0 plus a space: the repo's sentence gap for copy that a renderer
@@ -104,3 +106,63 @@ export function botOffQueuedNotSent(count: number): string {
 export function botOffRoomNotice(name: string): string {
   return `${name} is off and can't respond.${GAP}Turn it on, or mention another room member.`;
 }
+
+// ── fleet power: every bot down, then exactly that set back up ─────
+//
+// The per-bot switch above is one bot at a time.  The fleet switch is the
+// owner's "everything off for now" — and its whole point is the return trip:
+// Power All Up must restore exactly the bots Power All Down turned off, and
+// never a bot that was already off before it.  That takes a snapshot: the
+// ids of the bots that were on, recorded at the moment of the power-down.
+//
+// The snapshot is a decision about the FLEET, not about any one bot, so it
+// does not live on a bot record.  The server persists it beside the roster
+// (server/store.ts, fleet-power.json in the data dir), so it survives a
+// server restart between the down and the up — the server stays up while
+// the fleet is down, and may itself restart in between.
+
+/** One recorded Power All Down: the bots that were on when it happened. */
+export interface FleetPowerSnapshot {
+  version: 1;
+  /** ISO timestamp of the power-down. */
+  takenAt: string;
+  /** Ids of the bots that were on, in roster order.  Bots not listed were
+   *  already off and stay off through a Power All Up. */
+  botIds: string[];
+}
+
+/** The snapshot schema at the trust boundary.  Every field is checked by
+ *  the schema, never by a cast: a persisted file or a request body is
+ *  untrusted input, and only what the schema accepts is a snapshot. */
+const fleetPowerSnapshotSchema = z.looseObject({
+  version: z.literal(1),
+  takenAt: z.string().refine((takenAt) => !Number.isNaN(Date.parse(takenAt))),
+  botIds: z.array(z.string().min(1)),
+});
+
+/** Validate an untrusted value (the persisted file, a request body) as a
+ *  snapshot.  Total: anything malformed is null, never a throw — a corrupt
+ *  snapshot file must cost the owner one Power All Down, not the server.
+ *  Accepts `unknown` because callers reach this function with a
+ *  `JSON.parse` result that has no narrower type; the zod schema is the
+ *  only thing that narrows it. */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
+export function parseFleetPowerSnapshot(value: unknown): FleetPowerSnapshot | null {
+  const parsed = fleetPowerSnapshotSchema.safeParse(value);
+  if (!parsed.success) return null;
+  const botIds: string[] = [];
+  for (const id of parsed.data.botIds) {
+    if (!botIds.includes(id)) botIds.push(id);
+  }
+  return { version: 1, takenAt: parsed.data.takenAt, botIds };
+}
+
+/** The two fleet switch labels.  Buttons are Title Case. */
+export const FLEET_POWER_DOWN_LABEL = "Power All Down";
+export const FLEET_POWER_UP_LABEL = "Power All Up";
+
+/** Why a Power All Up with nothing recorded is refused. */
+export const FLEET_POWER_NO_SNAPSHOT = `No fleet power-down is recorded.${GAP}Power All Up restores the bots a Power All Down turned off, and there is none recorded.`;
+
+/** Stable machine-readable code carried on that refusal's HTTP body. */
+export const FLEET_POWER_NO_SNAPSHOT_CODE = "no_fleet_power_snapshot";

@@ -1126,6 +1126,32 @@ public struct CompanionClient: Sendable {
         }
     }
 
+    /// Reads the shared Remote / Cloud VM (VPS) status (`GET /api/vps-computer`).
+    public func fetchRemoteVmStatus() async throws -> RemoteVmStatus {
+        try await send(try makeRequest("GET", "/api/vps-computer"), as: RemoteVmStatus.self)
+    }
+
+    /// Runs a Remote / Cloud VM lifecycle action (`provision`, `start`, `stop`, `restart`, or `remove`).
+    /// Each action builds its route from a literal path so the companion parity check
+    /// matches every route against the sidecar allowlist.
+    @discardableResult
+    public func performRemoteVmAction(_ action: String) async throws -> RemoteVmStatus {
+        switch action {
+        case "provision":
+            return try await send(try makeRequest("POST", "/api/vps-computer/provision", body: [:]), as: RemoteVmStatus.self)
+        case "start":
+            return try await send(try makeRequest("POST", "/api/vps-computer/start", body: [:]), as: RemoteVmStatus.self)
+        case "stop":
+            return try await send(try makeRequest("POST", "/api/vps-computer/stop", body: [:]), as: RemoteVmStatus.self)
+        case "restart":
+            return try await send(try makeRequest("POST", "/api/vps-computer/restart", body: [:]), as: RemoteVmStatus.self)
+        case "remove":
+            return try await send(try makeRequest("POST", "/api/vps-computer/remove", body: [:]), as: RemoteVmStatus.self)
+        default:
+            throw APIError.transport("That Remote VM action is not available from this app.")
+        }
+    }
+
     /// Updates `localVm.allowMacSsh` (and optional host alias) through the narrow
     /// companion-safe route without opening `/api/config`.
     public func setMacSsh(enabled: Bool, alias: String? = nil) async throws -> ConfigStatus {

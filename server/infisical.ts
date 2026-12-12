@@ -20,7 +20,7 @@ import { normalizeInfisicalSecretPath, type InfisicalAuthMethod, type InfisicalS
 import { dataDir } from "./data-dir.ts";
 import { InfisicalError, login, listSecrets, upsertSecret, verifyServiceToken } from "./infisical-client.ts";
 import { redactSecretsInText } from "./redact.ts";
-import { SECRET_FIELDS, infisicalSnapshot, setInfisicalSnapshot, vaultNames as snapshotVaultNames } from "./secret-map.ts";
+import { INFISICAL_NAME_PATTERN, SECRET_FIELDS, infisicalSnapshot, setInfisicalSnapshot, vaultNames as snapshotVaultNames } from "./secret-map.ts";
 import { KNOB_FIELDS, KNOB_INFISICAL_NAMES, knobSource } from "./knob-map.ts";
 
 export type RefreshReason = "boot" | "timer" | "settings" | "manual";
@@ -1082,6 +1082,82 @@ class InfisicalManager {
         true,
       );
     }
+  }
+
+  /** Write one value into the vault under a name the app owns, and prove it
+   *  landed by reading the vault back.
+   *
+   *  `writeSecret()` verifies a write against the MAPPED snapshot — the one
+   *  that carries the app's config names — so a name outside that map can
+   *  never pass its check: the upsert lands and the mapped check still
+   *  reports a conflict.  A webhook's signing secret is exactly such a name,
+   *  so this is the path for it:  the same guards, the same write credential,
+   *  and a verification that reads the vault itself.
+   *
+   *  The name has to be one Infisical accepts (`INFISICAL_NAME_PATTERN`),
+   *  because anything else is reported as unused and ignored, and because
+   *  the CI binding audit marks a whole provenance unknown when a name
+   *  fails that shape.  A name that does not fit is refused with a 400
+   *  before any request is made. */
+  async writeVaultSecret(name: string, value: string): Promise<void> {
+    const settings = this.settings();
+    this.requireEnabled(settings);
+    if (settings.writeThrough !== true) {
+      throw new InfisicalError("Write Through to Infisical is turned off.", 409);
+    }
+    if (!value) {
+      throw new InfisicalError("Clearing a value managed by Infisical is not supported.\u00A0 Remove it in Infisical.", 409);
+    }
+    if (!isConfigured(settings)) {
+      throw new InfisicalError("Add a project id and a service token (or a machine identity) first.", 409);
+    }
+    if (!INFISICAL_NAME_PATTERN.test(name)) {
+      throw new InfisicalError(
+        `"${name}" is not a name Infisical accepts.\u00A0 A vault name starts with a capital letter and holds only capitals, digits and underscores.`,
+        400,
+      );
+    }
+    let writeFailed: InfisicalError | null = null;
+    try {
+      await this.withCredential(settings, "write", (token) => upsertSecret({
+        siteUrl: settings.siteUrl,
+        token,
+        projectId: settings.projectId,
+        environment: settings.environment,
+        secretPath: settings.secretPath,
+        name,
+        value,
+        timeoutMs: callTimeoutMs(),
+        beforeRequest: () => this.requireEnabled(settings),
+      }));
+    } catch (err) {
+      // A timeout or a dropped connection can commit the upsert anyway, so
+      // only a definite refusal is a definite failure here.  The read-back
+      // below settles the rest either way.
+      if (!(err instanceof InfisicalError) || (err.statusCode !== 502 && err.statusCode !== 504)) throw err;
+      writeFailed = err;
+    }
+    // The proof comes from the vault, never from the mapped snapshot: this
+    // name is not one the snapshot carries.
+    let values: ReadonlyMap<string, string> | null = null;
+    let readError: Error | null = null;
+    try {
+      values = await this.readPath(settings.secretPath);
+    } catch (err) {
+      readError = err instanceof Error ? err : new Error("The vault could not be read back.");
+    }
+    if (values?.get(name) === value) return;
+    if (writeFailed) throw writeFailed;
+    // The upsert returned, so the value IS in the vault;  what failed is the
+    // proof, and the caller has to be told the write landed.
+    const detail = readError
+      ? redactSecretsInText(readError.message)
+      : "the vault does not hold that value";
+    throw new InfisicalError(
+      `Secret "${name}" was written to Infisical, but the write could not be verified: ${detail}.`,
+      502,
+      true,
+    );
   }
 
   /** Names, field ids and counts only — see the module header.  The fifth

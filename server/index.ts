@@ -180,6 +180,8 @@ import {
   botIsOff,
   botOffPeersRefusal,
   botOffRoomNotice,
+  FLEET_POWER_NO_SNAPSHOT,
+  FLEET_POWER_NO_SNAPSHOT_CODE,
 } from "../shared/bot-power.ts";
 import { createUpdateControl, packagedInstalledAt } from "./update-control.ts";
 import {
@@ -294,6 +296,7 @@ import {
   applyComputerMounts,
   autoDestinations,
   computerSystemPrompt,
+  fleetSshSystemPrompt,
   macSshSystemPrompt,
   resolveCloudBackend,
   cloudRunUsesBoxAgent,
@@ -720,7 +723,7 @@ import {
 } from "../shared/bot-commands.ts";
 import { memberTurnSelection } from "./member-turn.ts";
 import { DEFAULT_WEBHOOK_PAYLOAD_DEDUPE_MS } from "./webhook-payload-dedupe.ts";
-import { WebhookManager } from "./webhooks.ts";
+import { infisicalSecretVault, WebhookManager } from "./webhooks.ts";
 import { ResourceTriggerManager } from "./resource-triggers.ts";
 import { readHostDispatchHoldReason, readHostDispatchHot } from "./host-dispatch-hot.ts";
 import { SPAWNED_PROXIES } from "./proxy-paths.ts";
@@ -8311,6 +8314,7 @@ async function startTurn(
           }) + turnComputers.unavailableNote,
         },
         { id: "mac-ssh", label: "Mac SSH", text: macSshSystemPrompt(cfg.localVm) },
+        { id: "fleet-ssh", label: "Fleet SSH", text: fleetSshSystemPrompt() },
         // `integrations.composio` exists only when the selected driver
         // declared and mounted that capability above.
         {
@@ -9189,6 +9193,11 @@ const webhooks = new WebhookManager({
   pendingRuns: (webhookId) => routines!.activeWebhookRunCount(webhookId),
   canCoalesce: (webhookId, botId) => routines!.canCoalesceWebhook(webhookId, botId),
   runStatus: (runId) => routines!.runStatus(runId),
+  // A webhook's signing secret lives in Infisical and nowhere else: the
+  // manager mints it, the vault keeps it, and this process keeps only the
+  // hash it verifies against.  A create or a rotate is refused while the
+  // vault is off, unconfigured, or has write-through turned off.
+  secretVault: infisicalSecretVault(infisical),
   // Live read so an Infisical refresh applies on the next delivery, with 120 seconds when the knob is absent.
   payloadDedupeWindowMs: () => {
     const seconds = cfg.jobs?.webhookPayloadDedupeSeconds;
@@ -10817,6 +10826,7 @@ async function runGroupMemberTurn(
       }) + turnComputers.unavailableNote,
     },
     { id: "mac-ssh", label: "Mac SSH", text: macSshSystemPrompt(cfg.localVm) },
+    { id: "fleet-ssh", label: "Fleet SSH", text: fleetSshSystemPrompt() },
     // The room lane mounts the same recall proxy the 1:1 lane does (see the
     // `integrations.qdrant` assignment above), so it owes the bot the same
     // sentences about it.  Both sentences belong here, in the same order the
@@ -14701,12 +14711,12 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       return json(res, 200, { webhooks: webhooks.list(), attempts: webhooks.listAttempts(), ingress: webhookIngressStatus() });
     }
     if (path === "/api/webhooks" && method === "POST") {
-      const created = webhooks.create(await readBody(req));
+      const created = await webhooks.create(await readBody(req));
       const ingress = webhookIngressStatus();
       return json(res, 201, {
         webhook: created.webhook,
         ingress,
-        credential: webhookCredential(ingress.baseUrl, created.webhook.endpointId, created.secret),
+        credential: webhookCredential(ingress.baseUrl, created.webhook.endpointId, created.secretLocation),
       });
     }
     let webhookMatch = path.match(/^\/api\/webhooks\/([\w-]+)\/(rotate|test)$/);
@@ -14715,13 +14725,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         const result = webhooks.test(webhookMatch[1], await readBody(req));
         return result ? json(res, 202, result) : json(res, 404, { error: "no such webhook" });
       }
-      const rotated = webhooks.rotateSecret(webhookMatch[1]);
+      const rotated = await webhooks.rotateSecret(webhookMatch[1]);
       if (!rotated) return json(res, 404, { error: "no such webhook" });
       const ingress = webhookIngressStatus();
       return json(res, 200, {
         webhook: rotated.webhook,
         ingress,
-        credential: webhookCredential(ingress.baseUrl, rotated.webhook.endpointId, rotated.secret),
+        credential: webhookCredential(ingress.baseUrl, rotated.webhook.endpointId, rotated.secretLocation),
       });
     }
     webhookMatch = path.match(/^\/api\/webhooks\/([\w-]+)$/);
@@ -16214,6 +16224,49 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         },
         afterStop: (target) => localVmIdleFor(target).cancel(),
       });
+      let ownRemoteControlLock = false;
+      const remoteControl = createSystemControl<{ key: string; label: string; botId: string }>({
+        kindLabel: "Remote VM",
+        targets: () => {
+          if (!vpsSshAlias(cfg)) return [];
+          if (isSharedVpsMode(cfg)) {
+            return [{ key: vps.SHARED_VPS_TARGET.key, label: "Shared Remote VM", botId: "workspace" }];
+          }
+          const botTargets = store.bots.map((bot) => ({
+            key: vps.perBotVpsTarget(bot.id).key,
+            label: bot.name || bot.id,
+            botId: bot.id,
+          }));
+          return botTargets.length > 0
+            ? botTargets
+            : [{ key: vps.SHARED_VPS_TARGET.key, label: "Workspace Remote VM", botId: "workspace" }];
+        },
+        status: async (target) => {
+          const s = await vps.vpsComputerStatus(cfg, target.botId);
+          return {
+            container: s.container,
+            ready: s.ready,
+            desktopReady: s.desktopReady,
+            problem: s.problem,
+            container_name: s.container_name,
+            runtime: "vps",
+            host: s.sshAlias,
+          };
+        },
+        owner: () => (activeVpsThreads.size > 0 ? "active-vps-turn" : undefined),
+        busy: () => runtimeFencing || updateDrain.active || (runtimeQuiescing && !controlShutdownPending)
+          || (vpsModeChangeBusy && !ownRemoteControlLock) || activeVpsThreads.size > 0,
+        action: async (action, target) => {
+          const vpsAction: vps.VpsLifecycleAction = action === "run" ? "provision" : action;
+          await vps.vpsComputerAction(vpsAction, cfg, target.botId);
+        },
+        afterStop: (target) => vps.closeVpsDesktopTunnelForTarget(target.key),
+      });
+      const reserveRemoteControl = () => {
+        remoteControl.guard();
+        vpsModeChangeBusy = true;
+        ownRemoteControlLock = true;
+      };
       const reserveControl = () => {
         control.guard();
         // The existing VM routes and turn admission respect this fence.
@@ -16223,6 +16276,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       };
       try {
         if (method === "GET" && path === "/api/system/control") {
+          const [localVms, remoteVms] = await Promise.all([
+            control.list(),
+            remoteControl.list().catch(() => []),
+          ]);
           return json(res, 200, {
             serverBuild: {
               version: runtimeBuildIdentity.version,
@@ -16230,7 +16287,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
               sourceCommit: runtimeBuildIdentity.sourceDirty ? null : runtimeBuildIdentity.sourceCommit,
             },
             activeBotCount: store.bots.filter((bot) => bot.busy).length,
-            localVms: await control.list(),
+            localVms,
+            remoteVms: remoteVms.length > 0 ? remoteVms : undefined,
             persistOnExit: cfg.server?.persistOnExit !== false,
             // What would block a stop right now, per kind.  The Control app's
             // confirmation says "N bot turn(s) are active", which counts only
@@ -16262,6 +16320,33 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           try {
             return json(res, 200, { ok: true, vm: await control.restartShared() });
           } finally { localVmModeChangeBusy = false; }
+        }
+        if (method === "POST" && path === "/api/system/control/remote-vms/stop") {
+          if (!vpsSshAlias(cfg)) {
+            return json(res, 409, { error: "Configure a Remote/Cloud VPS SSH alias in Computer settings first" });
+          }
+          reserveRemoteControl();
+          try {
+            return json(res, 200, { ok: true, detail: await remoteControl.stopAll() });
+          } finally { vpsModeChangeBusy = false; }
+        }
+        if (method === "POST" && path === "/api/system/control/remote-vms/start") {
+          if (!vpsSshAlias(cfg) || computerProviderOff(cfg, "selfHostedVps")) {
+            return json(res, 409, { error: "Enable and configure the Remote/Cloud VPS in Computer settings first" });
+          }
+          reserveRemoteControl();
+          try {
+            return json(res, 200, { ok: true, vm: await remoteControl.startShared() });
+          } finally { vpsModeChangeBusy = false; }
+        }
+        if (method === "POST" && path === "/api/system/control/remote-vms/restart") {
+          if (!vpsSshAlias(cfg) || computerProviderOff(cfg, "selfHostedVps")) {
+            return json(res, 409, { error: "Enable and configure the Remote/Cloud VPS in Computer settings first" });
+          }
+          reserveRemoteControl();
+          try {
+            return json(res, 200, { ok: true, vm: await remoteControl.restartShared() });
+          } finally { vpsModeChangeBusy = false; }
         }
         if (method === "POST" && path === "/api/system/control/stop") {
           // The owner confirmed this in the app, so the bots that are working
@@ -18214,7 +18299,45 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }));
     }
     if (method === "GET" && path === "/api/vps-computer") {
-      return json(res, 200, await vps.vpsComputerStatus(cfg, "workspace"));
+      const fromCompanion = req.headers["x-botfleet-companion"] === "1";
+      const status = await vps.vpsComputerStatus(cfg, "workspace");
+      return json(res, 200, fromCompanion ? { ...status, sshAlias: null } : status);
+    }
+    m = path.match(/^\/api\/vps-computer\/(provision|start|restart|stop|remove)$/);
+    if (m && method === "POST") {
+      if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
+        return json(res, 415, { error: UNSUPPORTED_JSON_BODY });
+      }
+      const action = z.enum(["provision", "start", "restart", "stop", "remove"]).parse(m[1]);
+      if ((action === "provision" || action === "start" || action === "restart") && computerProviderOff(cfg, "selfHostedVps")) {
+        return json(res, 409, { error: `${COMPUTER_PROVIDER_LABEL.selfHostedVps} is turned off in Computer settings` });
+      }
+      if (!vpsSshAlias(cfg)) {
+        return json(res, 409, { error: "VPS is not configured — add an SSH config alias in App Settings → Connections" });
+      }
+      if (vpsModeChangeBusy) {
+        return json(res, 409, { error: "another Remote VM lifecycle action is still running" });
+      }
+      if (
+        (action === "stop" || action === "restart" || action === "remove") &&
+        vps.sharedVpsContainerLifecycleBlocked(cfg, "workspace", activeVpsThreads.size, false, false)
+      ) {
+        return json(res, 409, { error: "the shared VPS is in use by a bot — wait for its turn to finish first" });
+      }
+      vpsModeChangeBusy = true;
+      try {
+        const status = await vps.vpsComputerAction(action, cfg, "workspace");
+        const fromCompanion = req.headers["x-botfleet-companion"] === "1";
+        return json(res, 200, fromCompanion ? { ...status, sshAlias: null } : status);
+      } catch (error) {
+        // SAFETY: vpsComputerAction attaches numeric HTTP `status` to Error instances on 409 conflicts.
+        const maybeStatus = (error as { status?: number } | null)?.status;
+        const statusCode = Number.isInteger(maybeStatus) ? maybeStatus! : 500;
+        const message = error instanceof Error ? error.message : String(error);
+        return json(res, statusCode, { error: message });
+      } finally {
+        vpsModeChangeBusy = false;
+      }
     }
     if (method === "POST" && path === "/api/vps-computer/sync-credentials") {
       if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
@@ -19971,6 +20094,36 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const status = configStatus();
       broadcast({ kind: "config", ...status });
       return json(res, 200, status);
+    }
+    // ── fleet power: all down / all up with a snapshot ─────────────
+    // The owner's one-action fleet switch, on the same auth as every other
+    // bot edit (this dispatch runs behind it).  Power All Down records the
+    // exact powered-on set on the server — persisted, so it survives a server
+    // restart — and turns those bots off through the same Off semantics as
+    // the per-bot switch (a running turn finishes; queued work settles via
+    // settleWorkForOffBot).  Power All Up restores exactly that set and
+    // consumes the snapshot; with none recorded it refuses, rather than
+    // guessing that "all up" meant every bot.
+    if (method === "GET" && path === "/api/fleet/power") {
+      return json(res, 200, {
+        snapshot: store.fleetPowerSnapshot(),
+        poweredOn: store.bots.filter((b) => !botIsOff(b)).length,
+        poweredOff: store.bots.filter((b) => botIsOff(b)).length,
+      });
+    }
+    if (method === "POST" && path === "/api/fleet/power-down") {
+      const { snapshot, turnedOff } = store.powerDownFleet(new Date().toISOString());
+      for (const bot of turnedOff) settleWorkForOffBot(bot.id);
+      return json(res, 200, { snapshot, turnedOffIds: turnedOff.map((b) => b.id) });
+    }
+    if (method === "POST" && path === "/api/fleet/power-up") {
+      const result = store.powerUpFleet();
+      if (!result) return json(res, 409, { error: FLEET_POWER_NO_SNAPSHOT, code: FLEET_POWER_NO_SNAPSHOT_CODE });
+      return json(res, 200, {
+        snapshot: result.snapshot,
+        restoredIds: result.restored.map((b) => b.id),
+        skippedIds: result.skippedIds,
+      });
     }
     // ── apply workspace defaults to every bot ──────────────────────────
     // The "Set all bots to default" buttons on the Computers and Models

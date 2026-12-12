@@ -458,6 +458,18 @@ describe("what it may not", () => {
     expect(ask("POST", "/api/local-computer/mode")?.status).toBe(403);
   });
 
+  it("lets paired devices monitor and control the Remote/Cloud VM", () => {
+    expect(ask("GET", "/api/vps-computer", false)?.status).toBe(401);
+    expect(ask("GET", "/api/vps-computer")).toBeNull();
+    for (const action of ["provision", "start", "stop", "restart", "remove"]) {
+      expect(ask("POST", `/api/vps-computer/${action}`)).toBeNull();
+    }
+    expect(ask("POST", "/api/vps-computer/unknown")?.status).toBe(404);
+    expect(ask("POST", "/api/vps-computer/sync-credentials")?.status).toBe(403);
+    expect(ask("POST", "/api/vps-computer/prepare-image")?.status).toBe(403);
+    expect(ask("POST", "/api/vps-computer/switch-image")?.status).toBe(403);
+  });
+
   it("lets a paired phone register its Live Activity token, and only paired", () => {
     expect(ask("POST", "/api/companion/live-activity-token", false)?.status).toBe(401);
     expect(ask("POST", "/api/companion/live-activity-token")).toBeNull();

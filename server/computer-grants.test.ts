@@ -7,6 +7,7 @@ import {
   resolveGrants,
   resolveTurnComputerMounts,
   computerSystemPrompt,
+  fleetSshSystemPrompt,
   macSshSystemPrompt,
   vpsUnavailableHint,
   autoVpsOutageFailsTurn,
@@ -1108,6 +1109,34 @@ describe("routine failure resiliency and unattended safety", () => {
       expect(prompt).toContain('ssh -o BatchMode=yes mac "<command>"');
       const custom = macSshSystemPrompt({ allowMacSsh: true, macSshAlias: "jay-mac" });
       expect(custom).toContain('ssh -o BatchMode=yes jay-mac "<command>"');
+    });
+  });
+
+  describe("fleetSshSystemPrompt", () => {
+    it("is always present: the standing rule is not gated on the Mac SSH grant", () => {
+      expect(fleetSshSystemPrompt()).not.toBe("");
+    });
+
+    it("names the three hosts and the both-ways rule", () => {
+      const prompt = fleetSshSystemPrompt();
+      expect(prompt).toContain("jay-server");
+      expect(prompt).toContain("the owner's Mac");
+      expect(prompt).toContain("the Muse VM");
+      expect(prompt).toContain("SSH from any of them to any other");
+    });
+
+    it("binds the bot to its own access and points at the handbook page", () => {
+      const prompt = fleetSshSystemPrompt();
+      expect(prompt).toContain("never borrow another seat's key, token, or session");
+      expect(prompt).toContain("Infrastructure and SSH");
+      expect(prompt).toContain("fl/fleet-tools");
+      expect(prompt).toContain("tailscale status");
+    });
+
+    it("carries no live address: no mesh IP and no MagicDNS suffix", () => {
+      const prompt = fleetSshSystemPrompt();
+      expect(prompt).not.toMatch(/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./);
+      expect(prompt).not.toContain(".ts.net");
     });
   });
 });

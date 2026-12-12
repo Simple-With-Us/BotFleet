@@ -325,6 +325,24 @@ struct BotFleetMacApp: App {
                 .disabled((session.controlStatus?.runningVMCount ?? 0) == 0 || session.isControllingVM)
                 .help("Stop the Local VMs managed by BotFleet")
 
+                Button("Start Remote VM") {
+                    Task { await session.startSharedRemoteVM() }
+                }
+                .disabled(!(session.controlStatus?.canStartSharedRemoteVM ?? false) || session.isControllingVM)
+                .help("Start the shared Remote / Cloud VM")
+
+                Button("Restart Remote VM") {
+                    Task { await session.restartSharedRemoteVM() }
+                }
+                .disabled(!(session.controlStatus?.canRestartSharedRemoteVM ?? false) || session.isControllingVM)
+                .help("Restart the shared Remote / Cloud VM")
+
+                Button("Stop Remote VMs") {
+                    Task { await session.stopRemoteVMs() }
+                }
+                .disabled((session.controlStatus?.runningRemoteVMCount ?? 0) == 0 || session.isControllingVM)
+                .help("Stop the Remote / Cloud VMs managed by BotFleet")
+
                 //  The installed harness is started through launchd on request
                 //  (BF-2700).  The sentence that says why this row is greyed
                 //  out lives in Settings › Lifecycle, which always shows it.
@@ -434,6 +452,20 @@ struct BotFleetMacApp: App {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }
 
+                            GroupBox("Diagnostics") {
+                                HStack {
+                                    Button("Export Redacted Diagnostics Report…") {
+                                        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+                                            ?? FileManager.default.temporaryDirectory
+                                        let dest = desktop.appendingPathComponent(DiagnosticsReporter.diagnosticsFileName())
+                                        _ = try? session.exportDiagnosticsReport(to: dest)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
                             GroupBox("Bot List") {
                                 VStack(alignment: .leading, spacing: 12) {
                                     Picker("Sort Bots", selection: Binding(
@@ -474,6 +506,12 @@ struct BotFleetMacApp: App {
                             MacResourcesSettings(coordinator: session.resources)
                         } else if section == .secrets {
                             MacSecretsSettings(servers: session.servers)
+                        } else if section == .models {
+                            MacModelsSettingsView(session: session)
+                        } else if section == .voice {
+                            MacVoiceSettingsView(session: session)
+                        } else if section == .shortcuts {
+                            MacShortcutsSettingsView(session: session)
                         } else if section == .permissions,
                                   let banner = session.notificationCoordinator.settingsStatusBanner {
                             Text(banner)

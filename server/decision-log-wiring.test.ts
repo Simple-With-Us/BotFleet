@@ -20,6 +20,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { DecisionRow } from "./decision-log.ts";
 import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { enableFakeVault, fakeVaultAvailable, startFakeInfisicalVault, vaultEnv, type FakeInfisicalVault } from "./testing/fake-infisical-vault.ts";
+
+/** A webhook's signing secret lives in Infisical, so a suite that creates
+ *  one needs the fake vault; where no openssl runs, that test skips. */
+const vaultPossible = fakeVaultAvailable();
+let vault: FakeInfisicalVault | null = null;
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const FAKE_CLI = join(SERVER_DIR, "testing", "fake-acp-cli.ts");
@@ -114,6 +120,7 @@ async function makePermissionBot(patch: Record<string, unknown>) {
 
 posixOnly("authorization decisions are logged", () => {
   beforeAll(async () => {
+    vault = await startFakeInfisicalVault();
     chmodSync(FAKE_CLI, 0o755);
     home = mkdtempSync(join(tmpdir(), "omb-decisions-e2e-"));
     mkdirSync(join(home, ".botfleet"), { recursive: true });
@@ -137,6 +144,7 @@ posixOnly("authorization decisions are logged", () => {
     child = spawnDetached(process.execPath, ["--import", join(SERVER_DIR, "testing", "cool-host-loader.mjs"), join(SERVER_DIR, "index.ts")], {
       cwd: join(SERVER_DIR, ".."),
       env: {
+        ...vaultEnv(vault),
         ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
         ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
         HOME: home,
@@ -159,6 +167,7 @@ posixOnly("authorization decisions are logged", () => {
   }, 40_000);
 
   afterAll(async () => {
+    await vault?.close();
     await waitForExit(child, { signal: "SIGTERM" });
     await removeTempDir(home);
   });
@@ -230,7 +239,7 @@ posixOnly("authorization decisions are logged", () => {
     90_000,
   );
 
-  it(
+  it.skipIf(!vaultPossible)(
     "an unattended block writes the row that says a grant was withheld",
     async () => {
       // Auto mode on AND the exact key granted: an attended turn would sail
@@ -238,6 +247,9 @@ posixOnly("authorization decisions are logged", () => {
       // unattended block — which is precisely what the row must say.
       const bot = await makePermissionBot({ name: "Nightshift", autoApprove: true, computers: [], alwaysAllow: ["shell:echo"] });
 
+      const activeVault = vault;
+      if (!activeVault) throw new Error("the fake vault did not start");
+      await enableFakeVault(BASE, activeVault);
       const hook = await api("POST", "/api/webhooks", {
         name: "Nightly build",
         prompt: "Handle the incoming build event",
@@ -245,9 +257,12 @@ posixOnly("authorization decisions are logged", () => {
         runOn: "bot",
       });
       expect(hook.status).toBe(201);
-      const delivered = await fetch(hook.body.credential.url, {
+      const delivered = await fetch(hook.body.credential.endpointUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-botfleet-secret": activeVault.secretFor(hook.body.credential.secretLocation.name),
+        },
         body: JSON.stringify({ status: "failed" }),
       });
       expect(delivered.status).toBe(202);

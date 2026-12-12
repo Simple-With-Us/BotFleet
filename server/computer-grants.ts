@@ -272,6 +272,21 @@ export function macSshSystemPrompt(localVm?: { allowMacSsh?: boolean; macSshAlia
 }
 
 
+/** System-prompt fragment carrying the fleet's standing SSH rule to every
+ * bot, whether or not this workspace enables the Mac SSH alias above: the
+ * fleet's hosts exist, a bot may SSH between them as needed under its own
+ * access, and the detail lives in the Fleet-OPS handbook.  Ungated on
+ * purpose — the fact is fleet knowledge, not a per-workspace grant; the
+ * grant above only adds the Mac alias instructions. */
+export function fleetSshSystemPrompt(): string {
+  return (
+    " The fleet runs on three hosts \u2014 the Hetzner server (jay-server), the owner's Mac, and the Muse VM \u2014 and you may SSH from any of them to any other whenever the work needs it.\u00a0 " +
+    "Use your own access only: never borrow another seat's key, token, or session, and being able to reach a host does not widen what you may do there.\u00a0 " +
+    "The hosts, routes, and rules are in the Fleet-OPS handbook's Infrastructure and SSH page, linked from the fleet guide at fl/fleet-tools; a host's current address resolves with `tailscale status` on any tailnet device."
+  );
+}
+
+
 /** What the `auto` path can actually mount when nobody named a destination:
  * the cloud computer (a hosted box or the operator's own VPS) and host
  * control.  Never the Local VM — auto has never created one.  Keeping this

@@ -157,6 +157,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var localVmActionMessage: String?
     @Published public var isRefreshingLocalVm = false
     @Published public var isControllingLocalVm = false
+    /// Live Remote / Cloud VM (VPS) state from `GET /api/vps-computer` on whichever host is currently shown.
+    @Published public var remoteVmStatus: RemoteVmStatus?
+    @Published public var remoteVmError: String?
+    @Published public var remoteVmActionMessage: String?
+    @Published public var isRefreshingRemoteVm = false
+    @Published public var isControllingRemoteVm = false
     /// The harness startup policy as the data directory's markers state it.
     @Published public var startupPolicy: MacServerLoginPolicy = .legacy
     /// Whether the installed wrapper honours the policy markers at all.  A
@@ -242,12 +248,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// The engines the harness offers, with the models each one has.
     /// Empty until that list arrives.
     @Published public private(set) var modelInstances: [Instance] = []
+    @Published public private(set) var availableVoices: [Voice] = []
+    @Published public private(set) var costTotals: CostLedgerTotals?
+    @Published public private(set) var activeFaultBanners: [NativeFaultRecord] = []
+    @Published public private(set) var desktopViewerStates: [String: MacDesktopViewer.State] = [:]
     /// Bumped whenever something asks the composer to take the keyboard.
     @Published public var composerFocusToken: Int = 0
 
     public let voiceEngine = MacVoiceEngine()
     public let transcriptEngine = MacTranscriptEngine()
     public let hotkeyManager = MacGlobalHotkeyManager()
+    public let desktopViewer = MacDesktopViewer.Controller()
     public let notificationCoordinator = MacNotificationCoordinator()
     private var notificationPendingOpen = MacNotificationPendingOpen()
     private var connectedNotificationSource: MacNotificationSource?
@@ -1505,7 +1516,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether the window can ask the harness about routines.  The native
     /// engine has no harness routes, so the row is off there.
-    public var canManageRoutines: Bool { harnessClient != nil }
+    public var canManageRoutines: Bool { harnessClient != nil || nativeRuntimeBox.runtime != nil }
 
     /// The computer a routine that is not on a cloud desktop runs on, named
     /// the way the window names the host it shows.  A routine read from a
@@ -1692,7 +1703,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether the window can ask the harness about resource triggers.  The
     /// native engine has no harness routes, so the row is off there.
-    public var canManageResourceTriggers: Bool { harnessClient != nil }
+    public var canManageResourceTriggers: Bool { harnessClient != nil || nativeRuntimeBox.runtime != nil }
 
     func presentResourceTriggers() {
         guard canManageResourceTriggers else { return }
@@ -1844,7 +1855,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether the window can ask the harness about webhooks.  The native
     /// engine has no harness routes, so the row is off there.
-    public var canManageWebhooks: Bool { harnessClient != nil }
+    public var canManageWebhooks: Bool { harnessClient != nil || nativeRuntimeBox.runtime != nil }
 
     func presentWebhooks() {
         guard canManageWebhooks else { return }
@@ -2195,6 +2206,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             localVmStatus = nil
             localVmError = nil
             localVmActionMessage = nil
+            remoteVmStatus = nil
+            remoteVmError = nil
+            remoteVmActionMessage = nil
         }
         shownHost = route
     }
@@ -2626,6 +2640,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                             guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
                             await self.refreshControlStatus()
                             await self.refreshLocalVmStatus()
+                            await self.refreshRemoteVmStatus()
                         }
                     }
                 )
@@ -3337,7 +3352,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether a conversation can be put away or brought back.  Only
     /// a harness can: the native engine has no thread archive route.
-    public var canArchiveThreads: Bool { harnessClient != nil }
+    public var canArchiveThreads: Bool { harnessClient != nil || nativeChat != nil }
 
     /// The bot's other conversations the window lists under Conversations:
     /// the live ones.  The conversation on screen stays where it
@@ -4221,6 +4236,72 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         await runVMAction { try await $0.stopLocalVMs() }
     }
 
+    /// Starts the shared Remote / Cloud VM from Settings or the menu.
+    public func startSharedRemoteVM() async {
+        await runVMAction { try await $0.startSharedRemoteVM() }
+    }
+
+    /// Restarts the shared Remote / Cloud VM from Settings or the menu.
+    public func restartSharedRemoteVM() async {
+        await runVMAction { try await $0.restartSharedRemoteVM() }
+    }
+
+    /// Stops every Remote / Cloud VM the harness manages.
+    public func stopRemoteVMs() async {
+        await runVMAction { try await $0.stopRemoteVMs() }
+    }
+
+    /// Fetches `/api/vps-computer` for the currently shown host (local Mac or remote server).
+    public func refreshRemoteVmStatus() async {
+        guard let client, !isRefreshingRemoteVm else { return }
+        isRefreshingRemoteVm = true
+        defer { isRefreshingRemoteVm = false }
+        let generation = connectionGeneration
+        do {
+            let status = try await client.fetchRemoteVmStatus()
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            remoteVmStatus = status
+            remoteVmError = nil
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            remoteVmError = error.localizedDescription
+        }
+    }
+
+    /// Runs `provision`, `start`, `restart`, `stop`, or `remove` on `/api/vps-computer/:action`
+    /// on whichever host is currently shown.
+    public func runRemoteVmAction(_ action: String) async {
+        guard let client, !isControllingRemoteVm else { return }
+        isControllingRemoteVm = true
+        defer { isControllingRemoteVm = false }
+        remoteVmError = nil
+        remoteVmActionMessage = nil
+        let generation = connectionGeneration
+        do {
+            let status = try await client.performRemoteVmAction(action)
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            remoteVmStatus = status
+            switch action {
+            case "provision":
+                remoteVmActionMessage = status.ready == true ? "Remote VM created and started." : "Remote VM provisioned."
+            case "start":
+                remoteVmActionMessage = status.ready == true ? "Remote VM started." : "Start requested."
+            case "restart":
+                remoteVmActionMessage = status.ready == true ? "Remote VM restarted." : "Restart requested."
+            case "stop":
+                remoteVmActionMessage = "Remote VM stopped."
+            case "remove":
+                remoteVmActionMessage = "Remote VM removed."
+            default:
+                remoteVmActionMessage = nil
+            }
+            await refreshControlStatus()
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            remoteVmError = error.localizedDescription
+        }
+    }
+
     /// Fetches `/api/local-computer` for the currently shown host (local Mac or remote server).
     public func refreshLocalVmStatus() async {
         guard let client, !isRefreshingLocalVm else { return }
@@ -4661,5 +4742,52 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private func setCuaStatus(_ status: MacCuaStatus) {
         cuaStatusState.record(status)
         cuaStatusMessage = cuaStatusState.current?.message
+    }
+
+    public func refreshVoices() async {
+        guard let client else { return }
+        if let fetched = try? await client.voices() {
+            availableVoices = fetched
+        }
+    }
+
+    public func setDefaultVoice(_ voiceId: String) async {
+        guard let client else { return }
+        _ = try? await client.updateDefaultVoice(voiceId)
+    }
+
+    public func refreshCostTotals() async {
+        guard let runtime = nativeRuntimeBox.runtime else { return }
+        costTotals = await runtime.costLedger.totals()
+    }
+
+    public func refreshFaultBanners() async {
+        guard let runtime = nativeRuntimeBox.runtime else { return }
+        activeFaultBanners = await runtime.faultBanners.activeBanners()
+    }
+
+    public func dismissFaultBanner(id: String) async {
+        guard let runtime = nativeRuntimeBox.runtime else { return }
+        _ = await runtime.faultBanners.acknowledge(id: id)
+        activeFaultBanners = await runtime.faultBanners.activeBanners()
+    }
+
+    @discardableResult
+    public func exportDiagnosticsReport(to url: URL) throws -> URL {
+        let report = DiagnosticsReporter.buildDiagnosticsReport(
+            appVersion: capabilities.versionStamp,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            configSummary: [
+                "connectedHost": shownHost.displayTitle,
+                "botCount": state.bots.count,
+                "modelInstanceCount": modelInstances.count,
+            ]
+        )
+        try DiagnosticsReporter.exportDiagnostics(report: report, to: url)
+        return url
+    }
+
+    public func isAllowedPackageLink(_ rawUrl: String) -> Bool {
+        PackageLinkAllowlist.packageUrlFromDeepLink(rawUrl) != nil
     }
 }

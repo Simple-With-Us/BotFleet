@@ -98,11 +98,19 @@ export interface WebhookIngressStatus {
   error?: string;
 }
 
+/** Where a webhook's signing secret lives.  The secret itself is in
+ *  Infisical and never reaches the browser. */
+export interface WebhookSecretLocation {
+  provider: string;
+  projectId: string;
+  environment: string;
+  path: string;
+  name: string;
+}
+
 export interface WebhookCredential {
   endpointUrl: string;
-  secret: string;
-  /** Capability URL for senders that cannot configure an Authorization header. */
-  url: string;
+  secretLocation: WebhookSecretLocation;
 }
 
 /** New local webhooks are ready to execute immediately. Editing an existing

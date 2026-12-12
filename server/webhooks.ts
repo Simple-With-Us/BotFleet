@@ -7,9 +7,11 @@ import { z } from "zod";
 import { writeFileAtomic } from "./atomic.ts";
 import { extractRequestMetadata, type WebhookRequestMetadata } from "./request-log.ts";
 import { DATA_DIR } from "./config.ts";
+import { clearDataFault, recordDataFault } from "./data-faults.ts";
+import { InfisicalError } from "./infisical-client.ts";
 import { isClassifyOrUiPassWake, isCompileGatesWake, isUiPassWake } from "./ephemeral-dispatch.ts";
 import type { RoutineRunOn } from "./routines.ts";
-import { parseJson, schemaIssue, type JsonValue } from "./schema.ts";
+import { isJsonObject, parseJson, schemaIssue, type JsonObject, type JsonValue } from "./schema.ts";
 import { getSentry, isSentryActive } from "./sentry.ts";
 import {
   DEFAULT_WEBHOOK_PAYLOAD_DEDUPE_MS,
@@ -148,6 +150,14 @@ export interface WebhookAttempt {
 
 interface StoredWebhookTrigger extends WebhookTrigger {
   secretHash: string;
+  /** The vault name that holds the current secret.  Absent for a webhook
+   *  created before its secret moved into the vault: that one still verifies
+   *  against its stored hash, and nothing else about it changed. */
+  secretVaultName?: string;
+  /** Which vault entry is current.  Bumped on every rotate, so a new value
+   *  lands under a fresh name and never overwrites the entry the stored hash
+   *  still describes. */
+  secretVersion?: number;
 }
 
 interface DeliveryReceipt {
@@ -159,6 +169,13 @@ interface DeliveryReceipt {
   payloadDedupe?: WebhookPayloadDedupeIdentity;
 }
 
+/** The file as it is kept on disk.
+ *
+ *  A record may carry a field this build does not know about -- one a newer
+ *  build wrote -- and it is kept:  the file is written back with that field
+ *  under its own name, so a load and save round trip does not drop it.  The
+ *  fields are held beside the record rather than inside it, so they never
+ *  reach the API and never change what the rest of the code sees. */
 interface WebhookFile {
   version: 1;
   webhooks: StoredWebhookTrigger[];
@@ -167,9 +184,85 @@ interface WebhookFile {
   payloadDedupeSkips?: number;
 }
 
+/** A field this build does not know about, kept verbatim so a load and save
+ *  round trip does not drop what another build wrote. */
+interface UnknownField {
+  /** The field's name, as it appears in the file. */
+  name: string;
+  /** The field's value, exactly as it was read. */
+  value: JsonValue;
+  /** Where the field was found:  "webhooks", "deliveries", "attempts", or an
+   *  empty string for a field at the top of the file. */
+  location: string;
+}
+
+/** Where a webhook's signing secret lives.  Only the location rides here:
+ *  the value itself never leaves the vault. */
+export interface WebhookSecretLocation {
+  provider: "infisical";
+  projectId: string;
+  environment: string;
+  path: string;
+  name: string;
+}
+
+/** The vault that holds a webhook's signing secret.  The manager mints a
+ *  value, hands it straight to the vault, and keeps only its hash. */
+export interface WebhookSecretVault {
+  /** Whether the vault can take a write right now. */
+  available(): boolean;
+  /** Write the plaintext secret under `name`.  Rejects when the write fails. */
+  write(name: string, value: string): Promise<void>;
+  /** Where the value under `name` lives, so an operator can read it there. */
+  location(name: string): WebhookSecretLocation;
+}
+
+/** The slice of the Infisical manager a webhook secret needs.  Only these
+ *  two calls, so the vault adapter can be exercised without a live vault. */
+export interface InfisicalVaultClient {
+  getStatus(): {
+    enabled: boolean;
+    writeThrough: boolean;
+    projectId: string | null;
+    environment: string;
+    secretPath: string;
+  };
+  /** Write one value into the vault under `name` and prove it landed. */
+  writeVaultSecret(name: string, value: string): Promise<void>;
+}
+
+/** The Infisical-backed vault a webhook's secret goes into.
+ *
+ *  The write goes through `writeVaultSecret()`, the manager's own path for a
+ *  name the app owns:  it applies the guards a normal write-through applies,
+ *  refuses a name Infisical would not accept, and then reads the value back
+ *  out of the vault to prove the upsert landed.  Nothing here catches an
+ *  error to turn it into a success. */
+export function infisicalSecretVault(manager: InfisicalVaultClient): WebhookSecretVault {
+  return {
+    available: () => {
+      const status = manager.getStatus();
+      return status.enabled && status.writeThrough;
+    },
+    write: async (name, value) => {
+      await manager.writeVaultSecret(name, value);
+    },
+    location: (name) => {
+      const status = manager.getStatus();
+      return {
+        provider: "infisical",
+        projectId: status.projectId ?? "",
+        environment: status.environment,
+        path: status.secretPath,
+        name,
+      };
+    },
+  };
+}
+
 interface CreatedWebhook {
   webhook: WebhookTrigger;
-  secret: string;
+  secretLocation: WebhookSecretLocation;
 }
 
 export interface WebhookEvent {
@@ -217,6 +310,10 @@ export interface WebhookManagerOptions {
   runStatus?: (runId: string) => string | undefined;
   /** Quiet period for an identical normalized payload.  Absent means 120 seconds.  0 disables. */
   payloadDedupeWindowMs?: () => number;
+  /** The vault that holds a webhook's signing secret.  There is no fallback:
+   *  a webhook without a usable vault is refused rather than answered with a
+   *  plaintext this process would then have to keep. */
+  secretVault?: WebhookSecretVault;
 }
 
 /** Run statuses that mean the PR state was not handled. */
@@ -318,6 +415,8 @@ const storedWebhookSchema = z.object({
   minGapMinutes: minGapSchema,
   oneShotWake: z.boolean().optional(),
   secretHash: z.string().regex(/^[a-f0-9]{64}$/),
+  secretVaultName: z.string().min(1).optional(),
+  secretVersion: z.number().int().positive().optional(),
 });
 const payloadDedupeIdentitySchema = z.object({
   botId: z.string().min(1),
@@ -350,6 +449,57 @@ const webhookFileSchema = z.object({
   attempts: z.array(webhookAttemptSchema).optional(),
   payloadDedupeSkips: z.number().int().nonnegative().optional().catch(undefined),
 });
+/** Fields an earlier build wrote that this build has dropped on purpose.  The
+ *  feature behind them is gone, so they are removed rather than kept:  a
+ *  newer build does not want them either.  Every other unknown field is kept
+ *  and reported instead. */
+const DROPPED_WEBHOOK_FIELDS: ReadonlySet<string> = new Set(["durationMinutes"]);
+
+/** Nothing is dropped on purpose in this record. */
+const NO_DROPPED_FIELDS: ReadonlySet<string> = new Set();
+
+/** The file the manager keeps its webhooks in, as the app names it. */
+const WEBHOOKS_FILE = "webhooks.json";
+
+/** The owner a kept field belongs to:  the file itself, or one record in it. */
+const FILE_OWNER = "file";
+
+function webhookOwner(id: string): string {
+  return `webhook:${id}`;
+}
+
+function deliveryOwner(key: string): string {
+  return `delivery:${key}`;
+}
+
+function attemptOwner(id: string): string {
+  return `attempt:${id}`;
+}
+
+/** The file as the schema reads it. */
+type ParsedWebhookFile = z.infer<typeof webhookFileSchema>;
+
+/** The fields of one record that this build does not know about.  The fields it
+ *  does know are the ones the schema kept, so the two can never drift apart. */
+function unknownFieldsIn(
+  record: JsonObject,
+  known: ReadonlySet<string>,
+  location: string,
+  dropped: ReadonlySet<string> = NO_DROPPED_FIELDS,
+): UnknownField[] {
+  const fields: UnknownField[] = [];
+  for (const [name, value] of Object.entries(record)) {
+    if (known.has(name) || dropped.has(name)) continue;
+    fields.push({ name, value, location });
+  }
+  return fields;
+}
+
+/** The records of a JSON array, or none when the value is not an array. */
+function jsonArray(value: JsonValue): JsonValue[] {
+  return Array.isArray(value) ? value : [];
+}
+
 const taskPayloadSchema = z.object({ task: z.string().optional(), message: z.string().optional() });
 const statusErrorSchema = z.object({ status: z.number().int().optional() });
 
@@ -378,6 +528,23 @@ function newEndpointId(): string {
 
 function newSecret(): string {
   return `whsec_${randomBytes(32).toString("base64url")}`;
+}
+
+/** The vault name one webhook secret lives under.
+ *
+ *  The name is built from the webhook's OWN id — a `randomUUID()` — and not
+ *  from its endpoint id:  an endpoint id carries lowercase letters and a
+ *  dash, and Infisical only accepts a name that starts with a capital letter
+ *  and holds nothing but capitals, digits and underscores.  Uppercasing the
+ *  uuid and turning its dashes into underscores keeps the name inside that
+ *  shape, and it stays one-to-one:  a uuid is lowercase hex, so no two of
+ *  them can fold onto the same name.
+ *
+ *  The version suffix is what makes a rotate safe: the new value lands under
+ *  a fresh name, so the entry the stored hash still describes is never
+ *  overwritten and the two can never disagree about which value is current. */
+function secretVaultName(webhookId: string, version: number): string {
+  return `WEBHOOK_SECRET_${webhookId.toUpperCase().replace(/-/g, "_")}_V${version}`;
 }
 
 const MAX_FILTER_LIST = 20;
@@ -451,7 +618,12 @@ function parseTriggerPatch(value: JsonValue): Partial<WebhookTriggerInput> {
 }
 
 function publicTrigger(trigger: StoredWebhookTrigger): WebhookTrigger {
-  const { secretHash: _secretHash, ...safe } = trigger;
+  const {
+    secretHash: _secretHash,
+    secretVaultName: _secretVaultName,
+    secretVersion: _secretVersion,
+    ...safe
+  } = trigger;
   return { ...safe };
 }
 
@@ -1557,6 +1729,13 @@ export class WebhookManager {
   private recentIgnored = new Map<string, number[]>();
   private recentRejected = new Map<string, number[]>();
   private payloadDedupeSkips = 0;
+  /** Webhook ids whose secret is being replaced right now. */
+  private readonly rotating = new Set<string>();
+  /** The fields this build does not know about, kept so a load and save round
+   *  trip does not drop what another build wrote.  Keyed by the record they
+   *  belong to, so a record that is edited keeps them and a record that is
+   *  deleted loses them. */
+  private preservedFields = new Map<string, UnknownField[]>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
 
@@ -1566,18 +1745,124 @@ export class WebhookManager {
     this.now = options.now ?? Date.now;
     try {
       const rawText = readFileSync(this.file, "utf8");
-      const parsed = webhookFileSchema.safeParse(parseJson(rawText));
+      const raw = parseJson(rawText);
+      const parsed = webhookFileSchema.safeParse(raw);
       if (!parsed.success) throw parsed.error;
       this.webhooks = parsed.data.webhooks;
       this.deliveries = parsed.data.deliveries.slice(-MAX_DELIVERIES);
       this.attempts = (parsed.data.attempts ?? []).slice(-MAX_ATTEMPTS);
       this.payloadDedupeSkips = parsed.data.payloadDedupeSkips ?? 0;
+      this.captureUnknownFields(raw, parsed.data);
       // One-shot: rewrite legacy runOn "maus" → "bot" on disk.
       if (/"runOn"\s*:\s*"maus"/.test(rawText)) this.save();
     } catch {
       this.webhooks = [];
       this.deliveries = [];
       this.attempts = [];
+      this.reportUnknownFields();
+    }
+  }
+
+  /** Read the fields this build does not know about out of the file as it was
+   *  written, and keep them:  a load and save round trip must not drop what
+   *  another build wrote. */
+  private captureUnknownFields(raw: JsonValue, kept: ParsedWebhookFile): void {
+    const preserved = new Map<string, UnknownField[]>();
+    if (isJsonObject(raw)) {
+      const fileFields = unknownFieldsIn(raw, new Set(Object.keys(kept)), "");
+      if (fileFields.length > 0) preserved.set(FILE_OWNER, fileFields);
+
+      const rawWebhooks = jsonArray(raw.webhooks);
+      for (const [index, entry] of rawWebhooks.entries()) {
+        if (!isJsonObject(entry)) continue;
+        const keptRecord = kept.webhooks[index];
+        if (!keptRecord) continue;
+        if (typeof entry.id !== "string") continue;
+        const fields = unknownFieldsIn(entry, new Set(Object.keys(keptRecord)), "webhooks", DROPPED_WEBHOOK_FIELDS);
+        if (fields.length > 0) preserved.set(webhookOwner(entry.id), fields);
+      }
+
+      const rawDeliveries = jsonArray(raw.deliveries);
+      for (const [index, entry] of rawDeliveries.entries()) {
+        if (!isJsonObject(entry)) continue;
+        const keptRecord = kept.deliveries[index];
+        if (!keptRecord) continue;
+        if (typeof entry.key !== "string") continue;
+        const fields = unknownFieldsIn(entry, new Set(Object.keys(keptRecord)), "deliveries");
+        if (fields.length > 0) preserved.set(deliveryOwner(entry.key), fields);
+      }
+
+      const rawAttempts = jsonArray(raw.attempts);
+      for (const [index, entry] of rawAttempts.entries()) {
+        if (!isJsonObject(entry)) continue;
+        const keptRecord = kept.attempts?.[index];
+        if (!keptRecord) continue;
+        if (typeof entry.id !== "string") continue;
+        const fields = unknownFieldsIn(entry, new Set(Object.keys(keptRecord)), "attempts");
+        if (fields.length > 0) preserved.set(attemptOwner(entry.id), fields);
+      }
+    }
+    this.preservedFields = preserved;
+    this.reportUnknownFields();
+  }
+
+  /** Say what this build did not understand, so the drift is visible instead
+   *  of silent.  Field names only:  a notice never carries a fragment of a
+   *  file. */
+  private reportUnknownFields(): void {
+    const paths = new Set<string>();
+    let records = 0;
+    for (const fields of this.preservedFields.values()) {
+      if (fields.length === 0) continue;
+      records += 1;
+      for (const field of fields) {
+        paths.add(field.location ? `${field.location}.${field.name}` : field.name);
+      }
+    }
+    if (paths.size === 0) {
+      clearDataFault(WEBHOOKS_FILE, ["unknown-fields"]);
+      return;
+    }
+    recordDataFault({
+      file: WEBHOOKS_FILE,
+      kind: "unknown-fields",
+      reason: `${paths.size} field${paths.size === 1 ? "" : "s"} this build does not know about`,
+      setAsideAs: null,
+      omitted: records,
+      sections: [...paths].sort(),
+      writesRefused: false,
+      holdsCleanup: false,
+      at: this.now(),
+    });
+  }
+
+  /** One record with the fields this build does not know about put back
+   *  where they were found. */
+  private withUnknownFields<T extends object>(record: T, owner: string): T {
+    const fields = this.preservedFields.get(owner);
+    if (!fields || fields.length === 0) return record;
+    const merged: T = { ...record };
+    for (const field of fields) {
+      if (Object.hasOwn(merged, field.name)) continue;
+      Object.defineProperty(merged, field.name, {
+        value: field.value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return merged;
+  }
+
+  /** Drop the kept fields of records that are gone, so the map does not grow
+   *  for the life of the process. */
+  private prunePreservedFields(): void {
+    const live = new Set<string>();
+    for (const webhook of this.webhooks) live.add(webhookOwner(webhook.id));
+    for (const receipt of this.deliveries) live.add(deliveryOwner(receipt.key));
+    for (const attempt of this.attempts) live.add(attemptOwner(attempt.id));
+    for (const owner of Array.from(this.preservedFields.keys())) {
+      if (owner !== FILE_OWNER && !live.has(owner)) this.preservedFields.delete(owner);
     }
   }
 
@@ -1594,23 +1879,46 @@ export class WebhookManager {
     return this.payloadDedupeSkips;
   }
 
-  create(input: JsonValue): CreatedWebhook {
+  /** Create a webhook and mint its signing secret.
+   *
+   *  The secret goes to the vault FIRST and the local record second, so the
+   *  stored hash never describes a value the vault does not hold.  A failed
+   *  vault write leaves nothing anywhere; a failed local write leaves an
+   *  unused vault entry and no webhook at all.  The plaintext is never
+   *  returned, logged or kept — the caller gets the vault location instead. */
+  async create(input: JsonValue): Promise<CreatedWebhook> {
     const clean = cleanInput(parseTriggerInput(input));
     if (this.options.botState(clean.botId) === "missing") fail(400, "That Bot no longer exists");
+    const vault = this.requireVault();
     const now = this.now();
+    // The id is minted before the vault write:  the vault name is derived
+    // from it, so the name and the record can never disagree.
+    const id = randomUUID();
+    const endpointId = newEndpointId();
     const secret = newSecret();
+    const version = 1;
+    const vaultName = secretVaultName(id, version);
+    await this.writeSecret(
+      vault,
+      vaultName,
+      secret,
+      "Nothing was stored on this computer.",
+      "The webhook was not created, and the vault keeps one entry the app never points at.  Remove it by hand.",
+    );
     const trigger: StoredWebhookTrigger = {
-      id: randomUUID(),
-      endpointId: newEndpointId(),
+      id,
+      endpointId,
       ...clean,
       secretHash: hashSecret(secret),
+      secretVaultName: vaultName,
+      secretVersion: version,
       createdAt: now,
       updatedAt: now,
       deliveryCount: 0,
     };
     this.webhooks.unshift(trigger);
-    // The caller is about to receive the only copy of this secret, so its
-    // hash must be on disk before we return — a crash inside a debounce
+    // The caller is about to be told where this secret lives, so its hash
+    // must be on disk before we return — a crash inside a debounce
     // window would otherwise hand out a secret no restarted harness accepts.
     // If the write fails, undo the insert so memory never runs ahead of disk.
     try {
@@ -1621,7 +1929,7 @@ export class WebhookManager {
       throw error;
     }
     this.emit(trigger);
-    return { webhook: publicTrigger(trigger), secret };
+    return { webhook: publicTrigger(trigger), secretLocation: vault.location(vaultName) };
   }
 
   update(id: string, value: JsonValue): WebhookTrigger | null {
@@ -1683,25 +1991,112 @@ export class WebhookManager {
     return true;
   }
 
-  rotateSecret(id: string): { webhook: WebhookTrigger; secret: string } | null {
+  /** Replace a webhook's signing secret.
+   *
+   *  The new value is written to the vault under a FRESH versioned name
+   *  first, and only then do the stored hash and the pointer to that name
+   *  move together.  So the app accepts the previous secret until the new
+   *  one is in place, and the vault never holds a value the app does not
+   *  accept.  A failed local write restores the old hash and the old
+   *  pointer: the previous secret keeps working and the new vault entry is
+   *  left unused. */
+  async rotateSecret(id: string): Promise<{ webhook: WebhookTrigger; secretLocation: WebhookSecretLocation } | null> {
     const trigger = this.webhooks.find((candidate) => candidate.id === id);
     if (!trigger) return null;
-    const secret = newSecret();
-    const previous = { secretHash: trigger.secretHash, updatedAt: trigger.updatedAt };
-    trigger.secretHash = hashSecret(secret);
-    trigger.updatedAt = this.now();
-    // Same contract as create(): the new hash is durable before the secret is
-    // returned, so a crash cannot leave the rotated-out secret valid on disk
-    // after the caller was told it was replaced.  A failed write restores the
-    // old hash and throws instead of returning a secret that never landed.
-    try {
-      this.saveNow();
-    } catch (error) {
-      Object.assign(trigger, previous);
-      throw error;
+    // One rotation at a time per webhook.  Two overlapping calls would both
+    // read the same stored version, mint two secrets under one vault name,
+    // and leave the stored hash describing whichever value lost the race.
+    if (this.rotating.has(id)) {
+      fail(409, "This webhook's secret is already being replaced.\u00A0 Try again when that finishes.");
     }
-    this.emit(trigger);
-    return { webhook: publicTrigger(trigger), secret };
+    const vault = this.requireVault();
+    this.rotating.add(id);
+    try {
+      const secret = newSecret();
+      const version = (trigger.secretVersion ?? 0) + 1;
+      const vaultName = secretVaultName(trigger.id, version);
+      const previous = {
+        secretHash: trigger.secretHash,
+        updatedAt: trigger.updatedAt,
+        secretVaultName: trigger.secretVaultName,
+        secretVersion: trigger.secretVersion,
+      };
+      await this.writeSecret(
+        vault,
+        vaultName,
+        secret,
+        "The previous secret still works.",
+        "The previous secret still works, and the new vault entry is left unused.  Remove it by hand.",
+      );
+      // A delete that lands while the vault write is in flight takes the
+      // webhook out of the list.  Rotating it now would answer a success and
+      // emit an update for a webhook the caller has already deleted.
+      if (!this.webhooks.includes(trigger)) {
+        fail(409, "The webhook was deleted while its new secret was being written.\u00A0 The new vault entry is left unused.  Remove it by hand.");
+      }
+      trigger.secretHash = hashSecret(secret);
+      trigger.secretVaultName = vaultName;
+      trigger.secretVersion = version;
+      trigger.updatedAt = this.now();
+      // Same contract as create(): the new hash is durable before the caller is
+      // told where to read the new secret, so a crash cannot leave the
+      // rotated-out secret valid on disk after the caller was told it was
+      // replaced.  A failed write restores the old hash and throws instead.
+      try {
+        this.saveNow();
+      } catch (error) {
+        Object.assign(trigger, previous);
+        throw error;
+      }
+      this.emit(trigger);
+      return { webhook: publicTrigger(trigger), secretLocation: vault.location(vaultName) };
+    } finally {
+      this.rotating.delete(id);
+    }
+  }
+
+  /** The vault is not optional.  A webhook's secret belongs in Infisical and
+   *  nowhere else, so a create or a rotate without a usable vault is refused
+   *  instead of answered with a plaintext this process would have to keep. */
+  private requireVault(): WebhookSecretVault {
+    const vault = this.options.secretVault;
+    if (!vault || !vault.available()) {
+      fail(409, "Webhooks keep their secret in Infisical, and Infisical is not ready here.\u00A0 Turn on Infisical and Write Through in Settings > Secrets, then try again.");
+    }
+    return vault;
+  }
+
+  /** Write a minted secret to the vault.  A refusal is a 409 and a store
+   *  failure is a 502, and neither carries the value:  the message names the
+   *  failure, the status code the vault answered with, and what it left
+   *  alone — never the secret. */
+  private async writeSecret(
+    vault: WebhookSecretVault,
+    name: string,
+    value: string,
+    nothingChanged: string,
+    landedUnverified: string,
+  ): Promise<void> {
+    try {
+      await vault.write(name, value);
+    } catch (error) {
+      // Only an Infisical error carries a status code and the landed flag,
+      // so nothing here has to assert the shape of an unknown value.
+      const failure = error instanceof InfisicalError ? error : null;
+      const status = failure?.statusCode;
+      const code = typeof status === "number" ? ` (HTTP ${status})` : "";
+      // A landed write that could not be verified is not a refusal, and it
+      // is not "nothing changed" either:  the entry is in the vault.
+      const landed = failure?.writeLanded === true;
+      const refused = status === 409;
+      const reason = landed
+        ? `The webhook secret was written to Infisical, but the write could not be verified${code}.`
+        : `${refused ? "Infisical refused the webhook secret" : "The webhook secret could not be written to Infisical"}${code}.`;
+      fail(
+        landed ? 502 : refused ? 409 : 502,
+        `${reason}\u00A0 ${landed ? landedUnverified : nothingChanged}`,
+      );
+    }
   }
 
   disableForBot(botId: string): void {
@@ -2178,12 +2573,26 @@ export class WebhookManager {
     mkdirSync(dirname(this.file), { recursive: true });
     const stored: WebhookFile = {
       version: 1,
-      webhooks: this.webhooks,
-      deliveries: this.deliveries,
-      attempts: this.attempts,
+      webhooks: this.webhooks.map((webhook) => this.withUnknownFields(webhook, webhookOwner(webhook.id))),
+      deliveries: this.deliveries.map((receipt) => this.withUnknownFields(receipt, deliveryOwner(receipt.key))),
+      attempts: this.attempts.map((attempt) => this.withUnknownFields(attempt, attemptOwner(attempt.id))),
     };
     if (this.payloadDedupeSkips > 0) stored.payloadDedupeSkips = this.payloadDedupeSkips;
+    const fileFields = this.preservedFields.get(FILE_OWNER);
+    if (fileFields) {
+      for (const field of fileFields) {
+        if (Object.hasOwn(stored, field.name)) continue;
+        Object.defineProperty(stored, field.name, {
+          value: field.value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
     writeFileAtomic(this.file, JSON.stringify(stored), { mode: 0o600 });
+    this.prunePreservedFields();
+    this.reportUnknownFields();
     this.dirty = false;
   }
 }

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { JsonValue } from "./schema.ts";
-import { triggerFilterDecision, WebhookManager, type WebhookManagerOptions } from "./webhooks.ts";
+import { triggerFilterDecision, WebhookManager, type WebhookManagerOptions, type WebhookSecretVault } from "./webhooks.ts";
 
 const dirs: string[] = [];
 
@@ -25,6 +25,33 @@ interface QueuedRun {
   receivedAt: number;
 }
 
+/** The fake vault behind every manager in this file.  It keeps what the
+ *  manager wrote so a test can deliver with it, and it never prints a value. */
+const vaultValues = new Map<string, string>();
+
+function fakeVault(): WebhookSecretVault {
+  return {
+    available: () => true,
+    write: async (name, value) => {
+      vaultValues.set(name, value);
+    },
+    location: (name) => ({
+      provider: "infisical",
+      projectId: "test-project",
+      environment: "prod",
+      path: "/botfleet",
+      name,
+    }),
+  };
+}
+
+/** A created webhook plus the secret the vault holds for it.  The manager
+ *  never hands the secret back, so a test reads it from the vault. */
+async function create(manager: WebhookManager, input: JsonValue) {
+  const result = await manager.create(input);
+  return { ...result, secret: vaultValues.get(result.secretLocation.name) ?? "" };
+}
+
 function harness() {
   const dir = mkdtempSync(join(tmpdir(), "omb-webhook-filters-"));
   dirs.push(dir);
@@ -37,6 +64,7 @@ function harness() {
     file,
     now: () => now,
     botState: () => bot,
+    secretVault: fakeVault(),
     enqueue: (input) => {
       queued.push(input);
       return { id: `run-${++run}` };
@@ -56,6 +84,7 @@ function harness() {
 
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  vaultValues.clear();
 });
 
 const repository = { full_name: "Simple-With-Us/BotFleet", name: "BotFleet", default_branch: "main" };
@@ -328,9 +357,9 @@ describe("per-trigger PagerDuty urgency filter", () => {
 });
 
 describe("filters at webhook ingress", () => {
-  it("filters a delivery before a run exists and counts it as ignored", () => {
+  it("filters a delivery before a run exists and counts it as ignored", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({
+    const { webhook, secret } = await create(h.manager, {
       name: "Deployer",
       prompt: "Deploy it.",
       botId: "maus-1",
@@ -357,16 +386,16 @@ describe("filters at webhook ingress", () => {
     expect(h.queued).toHaveLength(1);
   });
 
-  it("filters an excluded fleet-infra Sentry delivery before it reroutes to Plumber", () => {
+  it("filters an excluded fleet-infra Sentry delivery before it reroutes to Plumber", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({
+    const { webhook, secret } = await create(h.manager, {
       name: "Fixer Sentry",
       prompt: "Fix it.",
       botId: "maus-fixer",
       actions: ["created", "unresolved", "triggered"],
       excludeSentryProjects: ["fleet-infra"],
     });
-    const plumber = h.manager.create({ name: "Plumber webhook", prompt: "p", botId: "maus-plumber" });
+    const plumber = await create(h.manager, { name: "Plumber webhook", prompt: "p", botId: "maus-plumber" });
 
     const excluded = h.manager.receive(webhook.endpointId, secret, {
       eventName: "sentry",
@@ -380,9 +409,9 @@ describe("filters at webhook ingress", () => {
     expect(plumber.webhook.id).toBeTruthy();
   });
 
-  it("records a delivery for an Off bot as ignored and starts no run", () => {
+  it("records a delivery for an Off bot as ignored and starts no run", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({ name: "Fixer", prompt: "Fix it.", botId: "maus-1" });
+    const { webhook, secret } = await create(h.manager, { name: "Fixer", prompt: "Fix it.", botId: "maus-1" });
     h.setBot("off");
 
     const result = h.manager.receive(webhook.endpointId, secret, {
@@ -397,9 +426,9 @@ describe("filters at webhook ingress", () => {
     expect(h.manager.listAttempts().at(-1)).toMatchObject({ outcome: "ignored", reason: "Bot is Off" });
   });
 
-  it("runs again once the bot is back On", () => {
+  it("runs again once the bot is back On", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({ name: "Fixer", prompt: "Fix it.", botId: "maus-1" });
+    const { webhook, secret } = await create(h.manager, { name: "Fixer", prompt: "Fix it.", botId: "maus-1" });
     h.setBot("off");
     expect(h.manager.receive(webhook.endpointId, secret, { payload: { action: "created" } })).toMatchObject({
       ignored: true,
@@ -415,9 +444,9 @@ describe("Deployer pre-filter and a requiredLabels trigger", () => {
   // the label to land, so that one delivery must still reach the bot.
   const deployerName = "BF-Deployer";
 
-  it("delivers the labeled action to a Deployer trigger that requires labels", () => {
+  it("delivers the labeled action to a Deployer trigger that requires labels", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({
+    const { webhook, secret } = await create(h.manager, {
       name: deployerName,
       prompt: "Land merge-ready PRs.",
       botId: "maus-1",
@@ -435,9 +464,9 @@ describe("Deployer pre-filter and a requiredLabels trigger", () => {
     expect(h.queued).toHaveLength(1);
   });
 
-  it("still drops the labeled action for the same Deployer trigger without required labels", () => {
+  it("still drops the labeled action for the same Deployer trigger without required labels", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({
+    const { webhook, secret } = await create(h.manager, {
       name: deployerName,
       prompt: "Land merge-ready PRs.",
       botId: "maus-1",
@@ -457,9 +486,9 @@ describe("Deployer pre-filter and a requiredLabels trigger", () => {
     });
   });
 
-  it("still drops the other pull request metadata actions for a requiredLabels trigger", () => {
+  it("still drops the other pull request metadata actions for a requiredLabels trigger", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({
+    const { webhook, secret } = await create(h.manager, {
       name: deployerName,
       prompt: "Land merge-ready PRs.",
       botId: "maus-1",
@@ -482,9 +511,9 @@ describe("Deployer pre-filter and a requiredLabels trigger", () => {
     expect(h.queued).toHaveLength(0);
   });
 
-  it("drops a labeled delivery whose pull request does not carry a required label", () => {
+  it("drops a labeled delivery whose pull request does not carry a required label", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({
+    const { webhook, secret } = await create(h.manager, {
       name: deployerName,
       prompt: "Land merge-ready PRs.",
       botId: "maus-1",
@@ -502,9 +531,9 @@ describe("Deployer pre-filter and a requiredLabels trigger", () => {
     expect(h.manager.listAttempts().at(-1)?.reason).toContain("No required label");
   });
 
-  it("delivers the labeled action on an issue to a Deployer trigger that requires labels", () => {
+  it("delivers the labeled action on an issue to a Deployer trigger that requires labels", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({
+    const { webhook, secret } = await create(h.manager, {
       name: deployerName,
       prompt: "Land merge-ready PRs.",
       botId: "maus-1",
@@ -528,9 +557,9 @@ describe("Deployer pre-filter and a requiredLabels trigger", () => {
     expect(h.queued).toHaveLength(1);
   });
 
-  it("delivers the labeled action to a compile gates trigger that requires labels", () => {
+  it("delivers the labeled action to a compile gates trigger that requires labels", async () => {
     const h = harness();
-    const { webhook, secret } = h.manager.create({
+    const { webhook, secret } = await create(h.manager, {
       name: "Compile Gates",
       prompt: "Watch the checks.",
       botId: "maus-1",
@@ -550,9 +579,9 @@ describe("Deployer pre-filter and a requiredLabels trigger", () => {
 });
 
 describe("filter patch semantics", () => {
-  it("sets and clears every filter through update, and keeps the rest", () => {
+  it("sets and clears every filter through update, and keeps the rest", async () => {
     const h = harness();
-    const { webhook } = h.manager.create({ name: "Fixer", prompt: "Fix it.", botId: "maus-1" });
+    const { webhook } = await create(h.manager, { name: "Fixer", prompt: "Fix it.", botId: "maus-1" });
 
     const set = h.manager.update(webhook.id, {
       actions: ["created"],
@@ -590,9 +619,9 @@ describe("filter patch semantics", () => {
     expect(cleared?.pagerdutyUrgency).toBe("high");
   });
 
-  it("keeps the filters across a restart and leaves them out of the file when cleared", () => {
+  it("keeps the filters across a restart and leaves them out of the file when cleared", async () => {
     const h = harness();
-    const { webhook } = h.manager.create({
+    const { webhook } = await create(h.manager, {
       name: "Fixer",
       prompt: "Fix it.",
       botId: "maus-1",
@@ -612,19 +641,19 @@ describe("filter patch semantics", () => {
     expect(disk).not.toContain('"minSentryLevel"');
   });
 
-  it("rejects a filter value that is not a known level or urgency", () => {
+  it("rejects a filter value that is not a known level or urgency", async () => {
     const h = harness();
-    expect(() => h.manager.create({ name: "x", prompt: "y", botId: "maus-1", minSentryLevel: "critical" })).toThrow(
+    await expect(h.manager.create({ name: "x", prompt: "y", botId: "maus-1", minSentryLevel: "critical" })).rejects.toThrow(
       "minSentryLevel",
     );
-    expect(() => h.manager.create({ name: "x", prompt: "y", botId: "maus-1", pagerdutyUrgency: "medium" })).toThrow(
+    await expect(h.manager.create({ name: "x", prompt: "y", botId: "maus-1", pagerdutyUrgency: "medium" })).rejects.toThrow(
       "pagerdutyUrgency",
     );
   });
 
-  it("trims, de-duplicates and caps a filter list", () => {
+  it("trims, de-duplicates and caps a filter list", async () => {
     const h = harness();
-    const { webhook } = h.manager.create({
+    const { webhook } = await create(h.manager, {
       name: "Fixer",
       prompt: "Fix it.",
       botId: "maus-1",
@@ -633,24 +662,24 @@ describe("filter patch semantics", () => {
     expect(webhook.actions).toEqual(["created", "triggered"]);
   });
 
-  it("rejects an over-long filter list with a clear error", () => {
+  it("rejects an over-long filter list with a clear error", async () => {
     const h = harness();
     const actions = Array.from({ length: 25 }, (_, index) => `action-${index}`);
-    expect(() =>
+    await expect(
       h.manager.create({
         name: "Fixer",
         prompt: "Fix it.",
         botId: "maus-1",
         actions,
       }),
-    ).toThrow("You can add up to 20 filters.");
+    ).rejects.toThrow("You can add up to 20 filters.");
   });
 });
 
 describe("stored webhook schema round-trip", () => {
-  it("keeps every filter through a save and a reload", () => {
+  it("keeps every filter through a save and a reload", async () => {
     const h = harness();
-    h.manager.create({
+    await create(h.manager, {
       name: "Deployer",
       prompt: "Deploy it.",
       botId: "maus-1",

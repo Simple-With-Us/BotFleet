@@ -307,6 +307,11 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   { method: "GET", path: /^\/api\/local-computer$/ },
   { method: "POST", path: /^\/api\/local-computer\/(run|start|stop|restart|remove)$/ },
   { method: "PATCH", path: /^\/api\/local-computer\/mac-ssh$/ },
+  // Remote / Cloud VM (VPS) monitoring and lifecycle controls.  `sshAlias` is
+  // scrubbed on the harness whenever `x-botfleet-companion: 1` is present so
+  // internal SSH aliases never leave the host over the companion wire.
+  { method: "GET", path: /^\/api\/vps-computer$/ },
+  { method: "POST", path: /^\/api\/vps-computer\/(provision|start|stop|restart|remove)$/ },
   { method: "PATCH", path: /^\/api\/profile$/ },
   { method: "GET", path: /^\/api\/events$/ },
   { method: "GET", path: /^\/api\/instances$/ },
@@ -541,6 +546,7 @@ const EXPLAINED: ReadonlyArray<{ path: RegExp; error: string }> = [
     error: "computer defaults for every bot are set on your computer",
   },
   { path: /^\/api\/local-computer\/(pull|mode)(\/|$)/, error: "the Local VM image and mode are set up on your computer" },
+  { path: /^\/api\/vps-computer\/(sync-credentials|prepare-image|switch-image)(\/|$)/, error: "the Remote VM image and credential sync are set up on your computer" },
   {
     // Creating one exposes an endpoint to the internet, and rotating a
     // secret breaks whatever was sending to it. Neither belongs on a device

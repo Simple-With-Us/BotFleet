@@ -1,6 +1,22 @@
 import SwiftUI
+import CompanionCore
 
 public struct GitPRDiffCardView: View {
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw, legibility: legibility) }
+
+    /// The reader's Bold Text setting, as the platform reports it.
+    ///
+    /// The environment value is optional, and a nil means the platform's
+    /// default weight.
+    private var legibility: ChatTextLegibilityWeight {
+        switch legibilityWeight {
+        case .some(.bold): return .increased
+        default: return .standard
+        }
+    }
+
     public let filename: String
     public let diffText: String
     public let additions: Int
@@ -156,7 +172,7 @@ public struct GitPRDiffCardView: View {
         let isHeader = line.hasPrefix("@@") || line.hasPrefix("diff")
         
         Text(line)
-            .font(.scaled(10, design: .monospaced, relativeTo: .caption2))
+            .font(fonts.diffLine)
             .foregroundColor(
                 isAddition ? Color(hex: "#4ADE80") :
                 isDeletion ? Color(hex: "#F87171") :
