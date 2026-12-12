@@ -88,6 +88,22 @@ private final class MacControlStatusStubURLProtocol: URLProtocol {
 
 @Suite("BotFleetMac Control Status & Startup Policy", .serialized)
 struct MacControlStatusTests {
+    @Test("Viewing Hetzner never borrows VM status or labels from a running Mac VM")
+    func remoteWindowDoesNotBorrowLoopbackControls() {
+        let shared = MacControlVm(key: "shared", name: "Shared", running: true, state: "running")
+        let loopback = MacControlStatus(localVms: [shared], remoteVms: [shared])
+        let hetzner = MacWindowRoute.server(id: "hetzner", name: "Hetzner")
+        #expect(loopback.runningVMCount == 1)
+        #expect(loopback.runningRemoteVMCount == 1)
+        // The remote status is absent (not loaded yet or delayed); a valid local
+        // response must not unlock any remote fallback controls.
+        #expect(hetzner.loopbackVmFallback(loopback) == nil)
+        #expect(MacWindowRoute.thisMac.loopbackVmFallback(loopback)?.runningVMCount == 1)
+        #expect(hetzner.endpointLabel(thisMacLabel: "This Mac") == "Hetzner")
+        #expect(MacWindowRoute.loopbackVmCommandTitle("Stop Local VMs") == "Stop Local VMs · This Mac")
+        #expect(MacWindowRoute.loopbackVmCommandTitle("Stop Remote VMs") == "Stop Remote VMs · This Mac")
+    }
+
 
     private func makeTemporaryDirectory() throws -> URL {
         let tempDir = FileManager.default.temporaryDirectory
