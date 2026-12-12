@@ -248,12 +248,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// The engines the harness offers, with the models each one has.
     /// Empty until that list arrives.
     @Published public private(set) var modelInstances: [Instance] = []
+    @Published public private(set) var availableVoices: [Voice] = []
+    @Published public private(set) var costTotals: CostLedgerTotals?
+    @Published public private(set) var activeFaultBanners: [NativeFaultRecord] = []
+    @Published public private(set) var desktopViewerStates: [String: MacDesktopViewer.State] = [:]
     /// Bumped whenever something asks the composer to take the keyboard.
     @Published public var composerFocusToken: Int = 0
 
     public let voiceEngine = MacVoiceEngine()
     public let transcriptEngine = MacTranscriptEngine()
     public let hotkeyManager = MacGlobalHotkeyManager()
+    public let desktopViewer = MacDesktopViewer.Controller()
     public let notificationCoordinator = MacNotificationCoordinator()
     private var notificationPendingOpen = MacNotificationPendingOpen()
     private var connectedNotificationSource: MacNotificationSource?
@@ -1511,7 +1516,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether the window can ask the harness about routines.  The native
     /// engine has no harness routes, so the row is off there.
-    public var canManageRoutines: Bool { harnessClient != nil }
+    public var canManageRoutines: Bool { harnessClient != nil || nativeRuntimeBox.runtime != nil }
 
     /// The computer a routine that is not on a cloud desktop runs on, named
     /// the way the window names the host it shows.  A routine read from a
@@ -1698,7 +1703,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether the window can ask the harness about resource triggers.  The
     /// native engine has no harness routes, so the row is off there.
-    public var canManageResourceTriggers: Bool { harnessClient != nil }
+    public var canManageResourceTriggers: Bool { harnessClient != nil || nativeRuntimeBox.runtime != nil }
 
     func presentResourceTriggers() {
         guard canManageResourceTriggers else { return }
@@ -1850,7 +1855,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether the window can ask the harness about webhooks.  The native
     /// engine has no harness routes, so the row is off there.
-    public var canManageWebhooks: Bool { harnessClient != nil }
+    public var canManageWebhooks: Bool { harnessClient != nil || nativeRuntimeBox.runtime != nil }
 
     func presentWebhooks() {
         guard canManageWebhooks else { return }
@@ -3347,7 +3352,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether a conversation can be put away or brought back.  Only
     /// a harness can: the native engine has no thread archive route.
-    public var canArchiveThreads: Bool { harnessClient != nil }
+    public var canArchiveThreads: Bool { harnessClient != nil || nativeChat != nil }
 
     /// The bot's other conversations the window lists under Conversations:
     /// the live ones.  The conversation on screen stays where it
@@ -4737,5 +4742,52 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private func setCuaStatus(_ status: MacCuaStatus) {
         cuaStatusState.record(status)
         cuaStatusMessage = cuaStatusState.current?.message
+    }
+
+    public func refreshVoices() async {
+        guard let client else { return }
+        if let fetched = try? await client.voices() {
+            availableVoices = fetched
+        }
+    }
+
+    public func setDefaultVoice(_ voiceId: String) async {
+        guard let client else { return }
+        _ = try? await client.updateDefaultVoice(voiceId)
+    }
+
+    public func refreshCostTotals() async {
+        guard let runtime = nativeRuntimeBox.runtime else { return }
+        costTotals = await runtime.costLedger.totals()
+    }
+
+    public func refreshFaultBanners() async {
+        guard let runtime = nativeRuntimeBox.runtime else { return }
+        activeFaultBanners = await runtime.faultBanners.activeBanners()
+    }
+
+    public func dismissFaultBanner(id: String) async {
+        guard let runtime = nativeRuntimeBox.runtime else { return }
+        _ = await runtime.faultBanners.acknowledge(id: id)
+        activeFaultBanners = await runtime.faultBanners.activeBanners()
+    }
+
+    @discardableResult
+    public func exportDiagnosticsReport(to url: URL) throws -> URL {
+        let report = DiagnosticsReporter.buildDiagnosticsReport(
+            appVersion: capabilities.versionStamp,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            configSummary: [
+                "connectedHost": shownHost.displayTitle,
+                "botCount": state.bots.count,
+                "modelInstanceCount": modelInstances.count,
+            ]
+        )
+        try DiagnosticsReporter.exportDiagnostics(report: report, to: url)
+        return url
+    }
+
+    public func isAllowedPackageLink(_ rawUrl: String) -> Bool {
+        PackageLinkAllowlist.packageUrlFromDeepLink(rawUrl) != nil
     }
 }
