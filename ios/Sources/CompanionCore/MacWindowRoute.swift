@@ -21,6 +21,19 @@ public enum MacWindowRoute: Equatable, Sendable {
         return false
     }
 
+    /// The unauthenticated lifecycle endpoint belongs to the Mac loopback harness,
+    /// independent of the fleet currently shown in the window.
+    public static let loopbackLifecycleHostLabel = "This Mac"
+
+    public static func loopbackVmCommandTitle(_ title: String) -> String {
+        "\(title) · \(loopbackLifecycleHostLabel)"
+    }
+
+    /// A loopback response may only fill in missing VM controls for This Mac.
+    public func loopbackVmFallback(_ status: MacControlStatus?) -> MacControlStatus? {
+        isServer ? nil : status
+    }
+
     /// The route for a saved record.
     public static func route(for record: HostRecord) -> MacWindowRoute {
         record.isLocal ? .thisMac : .server(id: record.id, name: record.name)
