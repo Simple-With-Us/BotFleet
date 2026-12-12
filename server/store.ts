@@ -911,6 +911,22 @@ function loadFleetPowerSnapshot(): FleetPowerSnapshot | null {
     return null;
   }
 }
+
+/** What a Power All Down did: the snapshot it recorded and the bots it
+ *  turned off.  A named contract, not an inline shape, so the result keeps
+ *  its evidence at every call site. */
+export interface FleetPowerDownResult {
+  snapshot: FleetPowerSnapshot;
+  turnedOff: BotRecord[];
+}
+
+/** What a Power All Up did: the snapshot it consumed, the bots it restored,
+ *  and the recorded ids whose bots no longer exist. */
+export interface FleetPowerUpResult {
+  snapshot: FleetPowerSnapshot;
+  restored: BotRecord[];
+  skippedIds: string[];
+}
 /** The least a bots.json entry must be before the Store's own migrations can run on it.  Anything
  * else in the entry is left to those migrations, as it always was: a stricter test here would set
  * aside a roster an older build wrote. */
@@ -2516,7 +2532,7 @@ export class Store {
    * write is flushed synchronously for the same reason: a restart must not
    * resurrect a fleet the owner powered down.  Bots already off are not in
    * the snapshot and are not touched. */
-  powerDownFleet(takenAt: string): { snapshot: FleetPowerSnapshot; turnedOff: BotRecord[] } {
+  powerDownFleet(takenAt: string): FleetPowerDownResult {
     const poweredOn = this.bots.filter((b) => !botIsOff(b));
     const snapshot: FleetPowerSnapshot = { version: 1, takenAt, botIds: poweredOn.map((b) => b.id) };
     writeFileAtomic(FLEET_POWER_FILE, JSON.stringify(snapshot, null, 2));
@@ -2536,7 +2552,7 @@ export class Store {
    * was off before the power-down stays off, and a bot deleted in between
    * is reported in skippedIds rather than resurrected.  Null when no
    * snapshot is recorded. */
-  powerUpFleet(): { snapshot: FleetPowerSnapshot; restored: BotRecord[]; skippedIds: string[] } | null {
+  powerUpFleet(): FleetPowerUpResult | null {
     const snapshot = this.fleetPower;
     if (!snapshot) return null;
     const restored: BotRecord[] = [];
