@@ -16,7 +16,24 @@ import { join, dirname } from "node:path";
 
 import { z } from "zod";
 
-import { claudeSessionIdleMs, DATA_DIR, loadConfig, stripWorkspaceCredentialEnv } from "../config.ts";
+import { claudeSessionIdleMs, DATA_DIR, loadConfig, stripWorkspace    const waitForStoppedTurnToSettle = (threadId: string) =>
+      new Promise<void>((resolve) => {
+        const waiters = settleWaiters.get(threadId) ?? [];
+        settleWaiters.set(threadId, waiters);
+        const wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          // A wait that ran out removes itself: a turn that never settles
+          // must not retain one callback per refused send behind it.
+          const at = waiters.indexOf(wake);
+          if (at >= 0) waiters.splice(at, 1);
+          if (waiters.length === 0 && settleWaiters.get(threadId) === waiters) settleWaiters.delete(threadId);
+          resolve();
+        }, stopSettleWaitMs());
+        waiters.push(wake);
+      });lEnv } from "../config.ts";
 import { ClaudeSingleCallLedger } from "../claude-billed-call.ts";
 import { stderrExcerpt } from "../stderr-excerpt.ts";
 import { augmentedPath } from "../env-path.ts";
