@@ -157,6 +157,14 @@ final class Session: ObservableObject {
     private var chatCapabilityRefreshTask: Task<Void, Never>?
 
     @Published private var dialedHostName: String?
+    @Published private(set) var vmHostGeneration = 0
+
+    var vmControllerLabel: String {
+        guard let active = client?.connection else { return "No active host" }
+        let kind = active.id == connection?.bridgeConnection?.id ? "Server" : "Paired host"
+        return active.name.isEmpty ? kind : "\(kind) · \(active.name)"
+    }
+
     var hasHarnessClient: Bool { client != nil }
     private var client: CompanionClient? {
         didSet {
@@ -174,6 +182,17 @@ final class Session: ObservableObject {
                 }
             }
             if hostChanged {
+                vmHostGeneration &+= 1
+                localVmStatus = nil
+                remoteVmStatus = nil
+                localVmError = nil
+                remoteVmError = nil
+                localVmActionMessage = nil
+                remoteVmActionMessage = nil
+                isRefreshingLocalVm = false
+                isRefreshingRemoteVm = false
+                isControllingLocalVm = false
+                isControllingRemoteVm = false
                 chatDraftRecoveryGeneration &+= 1
                 notificationHostGeneration &+= 1
                 notificationRetry = nil
@@ -4299,16 +4318,19 @@ final class Session: ObservableObject {
     func refreshLocalVmStatus() async {
         guard let client, !isRefreshingLocalVm else { return }
         isRefreshingLocalVm = true
-        defer { isRefreshingLocalVm = false }
+        let vmHost = vmHostGeneration
+        defer { if vmHostGeneration == vmHost { isRefreshingLocalVm = false } }
         let pairing = pairingGeneration
         do {
             let status = try await client.fetchLocalVmStatus()
-            guard pairingGeneration == pairing else { return }
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             self.localVmStatus = status
             self.localVmError = nil
         } catch let error as APIError where error.isUnauthorized {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             self.status = .unauthorized
         } catch {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             if isCancellation(error) { return }
             self.localVmError = error.localizedDescription
         }
@@ -4318,16 +4340,19 @@ final class Session: ObservableObject {
     func refreshRemoteVmStatus() async {
         guard let client, !isRefreshingRemoteVm else { return }
         isRefreshingRemoteVm = true
-        defer { isRefreshingRemoteVm = false }
+        let vmHost = vmHostGeneration
+        defer { if vmHostGeneration == vmHost { isRefreshingRemoteVm = false } }
         let pairing = pairingGeneration
         do {
             let status = try await client.fetchRemoteVmStatus()
-            guard pairingGeneration == pairing else { return }
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             self.remoteVmStatus = status
             self.remoteVmError = nil
         } catch let error as APIError where error.isUnauthorized {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             self.status = .unauthorized
         } catch {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             if isCancellation(error) { return }
             self.remoteVmError = error.localizedDescription
         }
@@ -4337,13 +4362,14 @@ final class Session: ObservableObject {
     func runRemoteVmAction(_ action: String) async {
         guard let client, !isControllingRemoteVm else { return }
         isControllingRemoteVm = true
-        defer { isControllingRemoteVm = false }
+        let vmHost = vmHostGeneration
+        defer { if vmHostGeneration == vmHost { isControllingRemoteVm = false } }
         remoteVmError = nil
         remoteVmActionMessage = nil
         let pairing = pairingGeneration
         do {
             let status = try await client.performRemoteVmAction(action)
-            guard pairingGeneration == pairing else { return }
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             self.remoteVmStatus = status
             switch action {
             case "provision":
@@ -4360,8 +4386,10 @@ final class Session: ObservableObject {
                 self.remoteVmActionMessage = nil
             }
         } catch let error as APIError where error.isUnauthorized {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             self.status = .unauthorized
         } catch {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             if isCancellation(error) { return }
             self.remoteVmError = error.localizedDescription
         }
@@ -4371,13 +4399,14 @@ final class Session: ObservableObject {
     func runLocalVmAction(_ action: String) async {
         guard let client, !isControllingLocalVm else { return }
         isControllingLocalVm = true
-        defer { isControllingLocalVm = false }
+        let vmHost = vmHostGeneration
+        defer { if vmHostGeneration == vmHost { isControllingLocalVm = false } }
         localVmError = nil
         localVmActionMessage = nil
         let pairing = pairingGeneration
         do {
             let status = try await client.performLocalVmAction(action)
-            guard pairingGeneration == pairing else { return }
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             self.localVmStatus = status
             switch action {
             case "run":
@@ -4394,8 +4423,10 @@ final class Session: ObservableObject {
                 self.localVmActionMessage = nil
             }
         } catch let error as APIError where error.isUnauthorized {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             self.status = .unauthorized
         } catch {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return }
             if isCancellation(error) { return }
             self.localVmError = error.localizedDescription
         }
@@ -4405,16 +4436,19 @@ final class Session: ObservableObject {
     func setMacSshEnabled(_ enabled: Bool, alias: String? = nil) async -> PhoneWriteOutcome<ConfigStatus> {
         guard let client else { return .failed(nil) }
         let pairing = pairingGeneration
+        let vmHost = vmHostGeneration
         do {
             let saved = try await client.setMacSsh(enabled: enabled, alias: alias)
-            guard pairingGeneration == pairing else { return .failed(nil) }
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return .failed(nil) }
             self.config = saved
             await refreshLocalVmStatus()
             return .saved(saved)
         } catch let error as APIError where error.isUnauthorized {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return .failed(nil) }
             self.status = .unauthorized
             return .failed(nil)
         } catch {
+            guard pairingGeneration == pairing, vmHostGeneration == vmHost else { return .failed(nil) }
             if isCancellation(error) { return .failed(nil) }
             return PhoneWriteOutcome<ConfigStatus>.failure(error)
         }

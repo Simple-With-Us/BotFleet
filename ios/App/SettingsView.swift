@@ -144,16 +144,15 @@ struct SettingsView: View {
                     }
 
                     NavigationLink {
-                        LocalVmView()
+                        LocalVmView(vmHostGeneration: session.vmHostGeneration)
+                            .id(session.vmHostGeneration)
                     } label: {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Local VM & Mac SSH")
-                                if let vm = session.localVmStatus {
-                                    Text(vm.statusSummary)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                                Text("Virtual Machines & Mac SSH")
+                                Text(session.vmControllerLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         } icon: {
                             SettingsIcon(symbol: "desktopcomputer", color: .teal)

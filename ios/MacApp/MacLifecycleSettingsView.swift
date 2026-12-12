@@ -39,6 +39,10 @@ struct MacLifecycleSettingsView: View {
         }
     }
 
+    private var controllerHostLabel: String {
+        session.shownHost.endpointLabel(thisMacLabel: "This Mac")
+    }
+
     // MARK: - Start Server
 
     /// Start the installed harness on request (BF-2700).
@@ -50,7 +54,7 @@ struct MacLifecycleSettingsView: View {
     /// only while one applies:  the same sentence twice reads like two things
     /// happened.
     private var serverGroup: some View {
-        GroupBox("Start Server") {
+        GroupBox("Start BotFleet on This Mac") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Button("Start Server") {
@@ -85,7 +89,7 @@ struct MacLifecycleSettingsView: View {
     // MARK: - Server Status
 
     private var statusGroup: some View {
-        GroupBox("Server Status") {
+        GroupBox("BotFleet Status · \(MacWindowRoute.loopbackLifecycleHostLabel)") {
             VStack(alignment: .leading, spacing: 8) {
                 if let status = session.controlStatus {
                     row("Active bots", "\(status.activeBotCount ?? 0)")
@@ -125,11 +129,13 @@ struct MacLifecycleSettingsView: View {
 
     @ViewBuilder
     private var vmGroup: some View {
-        GroupBox("Local VM (\(session.shownHost.isServer ? "Connected Server" : "This Mac"))") {
+        let presentedRoute = session.shownHost
+        GroupBox("Local VM · \(controllerHostLabel)") {
             VStack(alignment: .leading, spacing: 8) {
                 if let vm = session.localVmStatus {
+                    row("VM host", vm.runtimeHostLabel)
                     HStack {
-                        Text(vm.statusSummary)
+                        Text(vm.vmHealthLabel)
                             .font(.subheadline.weight(.medium))
                         if let name = vm.containerName, !name.isEmpty {
                             Text("· \(name)")
@@ -145,16 +151,25 @@ struct MacLifecycleSettingsView: View {
                     HStack {
                         if let startAction = vm.startActionName {
                             Button(startAction == "run" ? "Create & Start VM" : "Start VM") {
-                                Task { await session.runLocalVmAction(startAction) }
+                                Task {
+                                    guard session.shownHost == presentedRoute else { return }
+                                    await session.runLocalVmAction(startAction)
+                                }
                             }
                             .disabled(session.isControllingLocalVm)
                         }
                         Button("Restart VM") {
-                            Task { await session.runLocalVmAction("restart") }
+                            Task {
+                                guard session.shownHost == presentedRoute else { return }
+                                await session.runLocalVmAction("restart")
+                            }
                         }
                         .disabled(!vm.canRestart || session.isControllingLocalVm)
                         Button("Stop VM", role: .destructive) {
-                            Task { await session.runLocalVmAction("stop") }
+                            Task {
+                                guard session.shownHost == presentedRoute else { return }
+                                await session.runLocalVmAction("stop")
+                            }
                         }
                         .disabled(!vm.canStop || session.isControllingLocalVm)
                         if session.isControllingLocalVm || session.isRefreshingLocalVm {
@@ -167,11 +182,10 @@ struct MacLifecycleSettingsView: View {
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
-                } else {
-                    let status = session.controlStatus
-                    let canStart = status?.canStartSharedVM == true
-                    let canRestart = status?.canRestartSharedVM == true
-                    let canStop = (status?.runningVMCount ?? 0) > 0
+                } else if let status = session.shownHost.loopbackVmFallback(session.controlStatus) {
+                    let canStart = status.canStartSharedVM
+                    let canRestart = status.canRestartSharedVM
+                    let canStop = status.runningVMCount > 0
                     HStack {
                         Button("Start Shared VM") {
                             Task { await session.startSharedVM() }
@@ -193,19 +207,30 @@ struct MacLifecycleSettingsView: View {
                         }
                         Spacer()
                     }
+                } else {
+                    missingVmStatus(
+                        refreshing: session.isRefreshingLocalVm,
+                        failure: session.localVmError
+                    ) { await session.refreshLocalVmStatus() }
                 }
 
+                Text("VM health does not check whether bot engines are installed inside it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 let macSshOn = session.localVmStatus?.allowMacSsh ?? false
                 let macAlias = session.localVmStatus?.macSshAlias ?? "mac"
                 Toggle("Allow Bots to SSH to Mac (`ssh \(macAlias)`)", isOn: Binding(
                     get: { macSshOn },
                     set: { next in
-                        Task { await session.setMacSshEnabled(next, alias: macAlias) }
+                        Task {
+                            guard session.shownHost == presentedRoute else { return }
+                            await session.setMacSshEnabled(next, alias: macAlias)
+                        }
                     }
                 ))
-                .disabled(session.status == .disconnected)
+                .disabled(session.status == .disconnected || session.localVmStatus == nil)
 
-                if let message = session.localVmActionMessage ?? session.vmActionMessage {
+                if let message = session.localVmActionMessage ?? (session.shownHost.isServer ? nil : session.vmActionMessage) {
                     Text(message)
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -222,9 +247,13 @@ struct MacLifecycleSettingsView: View {
 
         GroupBox("Remote / Cloud VM") {
             VStack(alignment: .leading, spacing: 8) {
+                row("Managed by", controllerHostLabel)
+                Text("This VM runs on a separate configured VPS.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if let remote = session.remoteVmStatus {
                     HStack {
-                        Text(remote.statusSummary)
+                        Text(remote.ready == true ? "VM ready" : remote.statusSummary)
                             .font(.subheadline.weight(.medium))
                         if let alias = remote.sshAlias, !alias.isEmpty {
                             Text("· \(alias)")
@@ -245,16 +274,25 @@ struct MacLifecycleSettingsView: View {
                     HStack {
                         if let startAction = remote.startActionName {
                             Button(startAction == "provision" ? "Create & Start Remote VM" : "Start Remote VM") {
-                                Task { await session.runRemoteVmAction(startAction) }
+                                Task {
+                                    guard session.shownHost == presentedRoute else { return }
+                                    await session.runRemoteVmAction(startAction)
+                                }
                             }
                             .disabled(session.isControllingRemoteVm)
                         }
                         Button("Restart Remote VM") {
-                            Task { await session.runRemoteVmAction("restart") }
+                            Task {
+                                guard session.shownHost == presentedRoute else { return }
+                                await session.runRemoteVmAction("restart")
+                            }
                         }
                         .disabled(!remote.canRestart || session.isControllingRemoteVm)
                         Button("Stop Remote VM", role: .destructive) {
-                            Task { await session.runRemoteVmAction("stop") }
+                            Task {
+                                guard session.shownHost == presentedRoute else { return }
+                                await session.runRemoteVmAction("stop")
+                            }
                         }
                         .disabled(!remote.canStop || session.isControllingRemoteVm)
                         if session.isControllingRemoteVm || session.isRefreshingRemoteVm {
@@ -267,11 +305,10 @@ struct MacLifecycleSettingsView: View {
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
-                } else {
-                    let status = session.controlStatus
-                    let canStart = status?.canStartSharedRemoteVM == true
-                    let canRestart = status?.canRestartSharedRemoteVM == true
-                    let canStop = (status?.runningRemoteVMCount ?? 0) > 0
+                } else if let status = session.shownHost.loopbackVmFallback(session.controlStatus) {
+                    let canStart = status.canStartSharedRemoteVM
+                    let canRestart = status.canRestartSharedRemoteVM
+                    let canStop = status.runningRemoteVMCount > 0
                     HStack {
                         Button("Refresh") {
                             Task { await session.refreshRemoteVmStatus() }
@@ -297,6 +334,11 @@ struct MacLifecycleSettingsView: View {
                         }
                         Spacer()
                     }
+                } else {
+                    missingVmStatus(
+                        refreshing: session.isRefreshingRemoteVm,
+                        failure: session.remoteVmError
+                    ) { await session.refreshRemoteVmStatus() }
                 }
 
                 if let message = session.remoteVmActionMessage {
@@ -312,6 +354,25 @@ struct MacLifecycleSettingsView: View {
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func missingVmStatus(
+        refreshing: Bool,
+        failure: String?,
+        refresh: @escaping @MainActor () async -> Void
+    ) -> some View {
+        HStack {
+            if refreshing { ProgressView().controlSize(.small) }
+            Text(refreshing ? "Reading status from \(controllerHostLabel)…" :
+                    (failure == nil ? "No VM status from \(controllerHostLabel) yet." : "Status unavailable from \(controllerHostLabel)."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Refresh") {
+                Task { await refresh() }
+            }
+            .disabled(refreshing)
         }
     }
 

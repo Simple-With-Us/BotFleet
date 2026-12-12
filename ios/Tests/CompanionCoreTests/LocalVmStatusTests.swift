@@ -4,6 +4,16 @@ import Testing
 
 @Suite("LocalVmStatus")
 struct LocalVmStatusTests {
+    @Test("Host comes from the BotFleet runtime, not the VM desktop")
+    func runtimeHostLabels() {
+        #expect(LocalVmStatus(platform: "darwin", ready: true).runtimeHostLabel == "Mac")
+        #expect(LocalVmStatus(platform: "linux", ready: true).runtimeHostLabel == "Linux server")
+        #expect(LocalVmStatus(platform: "win32").runtimeHostLabel == "Windows host")
+        #expect(LocalVmStatus(ready: true).runtimeHostLabel == "Host not reported")
+        #expect(LocalVmStatus(platform: "unexpected").runtimeHostLabel == "Host not reported")
+        #expect(LocalVmStatus(ready: true).vmHealthLabel == "VM ready")
+    }
+
     @Test("Decodes full payload including Mac SSH fields")
     func testDecodesFullPayload() throws {
         let json = """

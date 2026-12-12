@@ -5,6 +5,7 @@ import CompanionCore
 /// may SSH into the owner's Mac when needed.
 struct LocalVmView: View {
     @EnvironmentObject var session: Session
+    let vmHostGeneration: Int
     @State private var confirmingRestart = false
     @State private var confirmingStop = false
     @State private var confirmingRemove = false
@@ -15,26 +16,32 @@ struct LocalVmView: View {
     @State private var aliasDraft = ""
     @State private var initializedAlias = false
 
+    private var hostName: String { session.vmControllerLabel }
+
     private var status: LocalVmStatus? { session.localVmStatus }
     private var remoteStatus: RemoteVmStatus? { session.remoteVmStatus }
 
     private var macSshEnabled: Bool {
-        session.config?.localVm?.allowMacSsh
-            ?? status?.allowMacSsh
+        status?.allowMacSsh
             ?? false
     }
 
     private var currentAlias: String {
-        let raw = session.config?.localVm?.macSshAlias ?? status?.macSshAlias ?? "mac"
+        let raw = status?.macSshAlias ?? "mac"
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "mac" : trimmed
     }
 
     var body: some View {
         List {
+            Section("Connection") {
+                LabeledContent("BotFleet host", value: hostName)
+            }
+
             Section {
                 if let status {
-                    LabeledContent("Status", value: status.statusSummary)
+                    LabeledContent("VM host", value: status.runtimeHostLabel)
+                    LabeledContent("VM health", value: status.vmHealthLabel)
                     if let container = status.container {
                         LabeledContent("Container State", value: container.capitalized)
                     }
@@ -79,12 +86,17 @@ struct LocalVmView: View {
                 }
             } header: {
                 Text("Local VM")
+            } footer: {
+                Text("This VM runs on the BotFleet host, not on this iPhone. VM health does not check bot engines.")
             }
 
-            Section("Local VM Controls") {
+            Section("Local VM Controls · \(hostName)") {
                 if let startAction = status?.startActionName {
                     Button {
-                        Task { await session.runLocalVmAction(startAction) }
+                        Task {
+                            guard session.vmHostGeneration == vmHostGeneration else { return }
+                            await session.runLocalVmAction(startAction)
+                        }
                     } label: {
                         Label(startAction == "run" ? "Create & Start VM" : "Start VM", systemImage: "play.fill")
                     }
@@ -114,8 +126,9 @@ struct LocalVmView: View {
             }
 
             Section {
+                LabeledContent("Managed by", value: hostName)
                 if let remoteStatus {
-                    LabeledContent("Status", value: remoteStatus.statusSummary)
+                    LabeledContent("VM health", value: remoteStatus.ready == true ? "VM ready" : remoteStatus.statusSummary)
                     if let container = remoteStatus.container {
                         LabeledContent("Container State", value: container.capitalized)
                     }
@@ -154,12 +167,17 @@ struct LocalVmView: View {
                 }
             } header: {
                 Text("Remote / Cloud VM")
+            } footer: {
+                Text("The BotFleet host manages this VM on a separate configured VPS.")
             }
 
-            Section("Remote / Cloud VM Controls") {
+            Section("Remote VM Controls · \(hostName)") {
                 if let startAction = remoteStatus?.startActionName {
                     Button {
-                        Task { await session.runRemoteVmAction(startAction) }
+                        Task {
+                            guard session.vmHostGeneration == vmHostGeneration else { return }
+                            await session.runRemoteVmAction(startAction)
+                        }
                     } label: {
                         Label(startAction == "provision" ? "Create & Start Remote VM" : "Start Remote VM", systemImage: "play.fill")
                     }
@@ -193,10 +211,13 @@ struct LocalVmView: View {
                     get: { macSshEnabled },
                     set: { next in
                         Task {
+                            guard session.vmHostGeneration == vmHostGeneration else { return }
                             macSshSaveOutcome = await session.setMacSshEnabled(next, alias: aliasDraft.isEmpty ? nil : aliasDraft)
                         }
                     }
                 ))
+
+                .disabled(status == nil)
 
                 if macSshEnabled {
                     HStack {
@@ -209,6 +230,7 @@ struct LocalVmView: View {
                             .onSubmit {
                                 let trimmed = aliasDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                                 Task {
+                                    guard session.vmHostGeneration == vmHostGeneration else { return }
                                     macSshSaveOutcome = await session.setMacSshEnabled(true, alias: trimmed.isEmpty ? "mac" : trimmed)
                                 }
                             }
@@ -225,7 +247,7 @@ struct LocalVmView: View {
                         .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Mac Access")
+                Text("Mac Access Settings · \(hostName)")
             } footer: {
                 Text("When enabled, bots are told they can run non-interactive `ssh \(currentAlias)` commands to reach your Mac whenever needed for macOS-only tasks.")
             }
@@ -264,49 +286,67 @@ struct LocalVmView: View {
             async let remote: Void = session.refreshRemoteVmStatus()
             _ = await (local, remote)
         }
-        .confirmationDialog("Restart Local VM?", isPresented: $confirmingRestart, titleVisibility: .visible) {
+        .confirmationDialog("Restart Local VM on \(hostName)?", isPresented: $confirmingRestart, titleVisibility: .visible) {
             Button("Restart VM", role: .destructive) {
-                Task { await session.runLocalVmAction("restart") }
+                Task {
+                    guard session.vmHostGeneration == vmHostGeneration else { return }
+                    await session.runLocalVmAction("restart")
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Active desktop work in the VM may be interrupted.")
         }
-        .confirmationDialog("Stop Local VM?", isPresented: $confirmingStop, titleVisibility: .visible) {
+        .confirmationDialog("Stop Local VM on \(hostName)?", isPresented: $confirmingStop, titleVisibility: .visible) {
             Button("Stop VM", role: .destructive) {
-                Task { await session.runLocalVmAction("stop") }
+                Task {
+                    guard session.vmHostGeneration == vmHostGeneration else { return }
+                    await session.runLocalVmAction("stop")
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Bots will pause desktop actions until the VM is started again.")
         }
-        .confirmationDialog("Delete Local VM?", isPresented: $confirmingRemove, titleVisibility: .visible) {
+        .confirmationDialog("Delete Local VM on \(hostName)?", isPresented: $confirmingRemove, titleVisibility: .visible) {
             Button("Delete VM", role: .destructive) {
-                Task { await session.runLocalVmAction("remove") }
+                Task {
+                    guard session.vmHostGeneration == vmHostGeneration else { return }
+                    await session.runLocalVmAction("remove")
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Files and browser sign-ins in the durable workspace will remain.")
         }
-        .confirmationDialog("Restart Remote VM?", isPresented: $confirmingRemoteRestart, titleVisibility: .visible) {
+        .confirmationDialog("Restart Remote VM managed by \(hostName)?", isPresented: $confirmingRemoteRestart, titleVisibility: .visible) {
             Button("Restart Remote VM", role: .destructive) {
-                Task { await session.runRemoteVmAction("restart") }
+                Task {
+                    guard session.vmHostGeneration == vmHostGeneration else { return }
+                    await session.runRemoteVmAction("restart")
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Active desktop work in the Remote / Cloud VM may be interrupted.")
         }
-        .confirmationDialog("Stop Remote VM?", isPresented: $confirmingRemoteStop, titleVisibility: .visible) {
+        .confirmationDialog("Stop Remote VM managed by \(hostName)?", isPresented: $confirmingRemoteStop, titleVisibility: .visible) {
             Button("Stop Remote VM", role: .destructive) {
-                Task { await session.runRemoteVmAction("stop") }
+                Task {
+                    guard session.vmHostGeneration == vmHostGeneration else { return }
+                    await session.runRemoteVmAction("stop")
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Bots will pause Remote / Cloud VM actions until it is started again.")
         }
-        .confirmationDialog("Delete Remote VM?", isPresented: $confirmingRemoteRemove, titleVisibility: .visible) {
+        .confirmationDialog("Delete Remote VM managed by \(hostName)?", isPresented: $confirmingRemoteRemove, titleVisibility: .visible) {
             Button("Delete Remote VM", role: .destructive) {
-                Task { await session.runRemoteVmAction("remove") }
+                Task {
+                    guard session.vmHostGeneration == vmHostGeneration else { return }
+                    await session.runRemoteVmAction("remove")
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {

@@ -95,6 +95,19 @@ public struct LocalVmStatus: Codable, Equatable, Sendable {
         self.macSshAlias = macSshAlias
     }
 
+    /// The API reports the host running BotFleet, not the Linux guest or the device displaying this page.
+    public var runtimeHostLabel: String {
+        switch platform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "darwin": return "Mac"
+        case "linux": return "Linux server"
+        case "win32": return "Windows host"
+        default: return "Host not reported"
+        }
+    }
+
+    /// VM infrastructure/desktop health does not test whether bot engines are installed in the guest.
+    public var vmHealthLabel: String { ready == true ? "VM ready" : statusSummary }
+
     public var isRunning: Bool { container == "running" }
 
     /// The lifecycle action (`start` or `run`) to bring up the VM when it is not running.

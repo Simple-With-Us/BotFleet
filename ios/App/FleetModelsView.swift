@@ -60,6 +60,11 @@ struct FleetModelsView: View {
 
     var body: some View {
         Form {
+            Section {
+                LabeledContent("BotFleet host", value: session.vmControllerLabel)
+            } footer: {
+                Text("Engines listed by this host are not a check of what is installed inside a VM.")
+            }
             spreadSection
             applySection
             filterSection

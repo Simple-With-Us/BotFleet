@@ -305,19 +305,19 @@ struct BotFleetMacApp: App {
                       ? "The server controls answer only to the harness on this Mac."
                       : "Shut down the BotFleet Server and Local VM on this Mac.")
 
-                Button("Start Shared VM") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Start Shared VM")) {
                     Task { await session.startSharedVM() }
                 }
                 .disabled(!(session.controlStatus?.canStartSharedVM ?? false) || session.isControllingVM)
                 .help("Start the shared Local VM")
 
-                Button("Restart Shared VM") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Restart Shared VM")) {
                     Task { await session.restartSharedVM() }
                 }
                 .disabled(!(session.controlStatus?.canRestartSharedVM ?? false) || session.isControllingVM)
                 .help("Recreate and restart the shared Local VM")
 
-                Button("Stop Local VMs") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Stop Local VMs")) {
                     Task { await session.stopLocalVMs() }
                 }
                 //  The stop route stops every VM the harness manages, so the
@@ -325,19 +325,19 @@ struct BotFleetMacApp: App {
                 .disabled((session.controlStatus?.runningVMCount ?? 0) == 0 || session.isControllingVM)
                 .help("Stop the Local VMs managed by BotFleet")
 
-                Button("Start Remote VM") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Start Remote VM")) {
                     Task { await session.startSharedRemoteVM() }
                 }
                 .disabled(!(session.controlStatus?.canStartSharedRemoteVM ?? false) || session.isControllingVM)
                 .help("Start the shared Remote / Cloud VM")
 
-                Button("Restart Remote VM") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Restart Remote VM")) {
                     Task { await session.restartSharedRemoteVM() }
                 }
                 .disabled(!(session.controlStatus?.canRestartSharedRemoteVM ?? false) || session.isControllingVM)
                 .help("Restart the shared Remote / Cloud VM")
 
-                Button("Stop Remote VMs") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Stop Remote VMs")) {
                     Task { await session.stopRemoteVMs() }
                 }
                 .disabled((session.controlStatus?.runningRemoteVMCount ?? 0) == 0 || session.isControllingVM)
@@ -346,7 +346,7 @@ struct BotFleetMacApp: App {
                 //  The installed harness is started through launchd on request
                 //  (BF-2700).  The sentence that says why this row is greyed
                 //  out lives in Settings › Lifecycle, which always shows it.
-                Button("Start Server") {
+                Button("Start BotFleet on This Mac") {
                     Task { await session.startServer() }
                 }
                 .disabled(session.startServerRefusal != nil)
