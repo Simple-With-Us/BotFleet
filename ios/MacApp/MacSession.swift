@@ -251,14 +251,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public private(set) var availableVoices: [Voice] = []
     @Published public private(set) var costTotals: CostLedgerTotals?
     @Published public private(set) var activeFaultBanners: [NativeFaultRecord] = []
-    @Published public private(set) var desktopViewerStates: [String: MacDesktopViewer.State] = [:]
     /// Bumped whenever something asks the composer to take the keyboard.
     @Published public var composerFocusToken: Int = 0
 
     public let voiceEngine = MacVoiceEngine()
     public let transcriptEngine = MacTranscriptEngine()
     public let hotkeyManager = MacGlobalHotkeyManager()
-    public let desktopViewer = MacDesktopViewer.Controller()
     public let notificationCoordinator = MacNotificationCoordinator()
     private var notificationPendingOpen = MacNotificationPendingOpen()
     private var connectedNotificationSource: MacNotificationSource?
