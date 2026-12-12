@@ -2011,14 +2011,18 @@ export class RoutineManager {
     return orphaned;
   }
 
-  /** Enforce the configured `durationMinutes` hard ceiling on running/waiting
-   *  routine runs so a wedged or runaway turn is interrupted and failed cleanly. */
+  /** Enforce the configured `durationMinutes` hard ceiling on routine runs
+   *  so a wedged or runaway turn is interrupted and failed cleanly. A waiting
+   *  run is covered only once its turn is no longer live: a waiting run with
+   *  a live turn is parked on a person answering, not wedged, and a person
+   *  may take longer than the duration limit to answer. */
   enforceDurationDeadlines(now = this.now()): RoutineRun[] {
     if (this.passive) return [];
     const expired: RoutineRun[] = [];
     for (const run of this.runs) {
       if (run.coalescedInto) continue;
       if (run.status !== "running" && run.status !== "waiting") continue;
+      if (run.status === "waiting" && this.options.turnLive?.(run)) continue;
       if (run.startedAt === undefined || run.durationMinutes === undefined || !Number.isFinite(run.durationMinutes) || run.durationMinutes <= 0) continue;
       const limitMs = run.durationMinutes * 60_000;
       if (now - run.startedAt < limitMs) continue;
