@@ -1505,6 +1505,8 @@ private struct MacProviderMarkBadge: View {
                 templateMark("ProviderMarkCursor")
             case "minimax", "minimaxAgent", "mcode", "mcodeAgent":
                 Image("ProviderMarkMiniMax").resizable().scaledToFit().padding(2)
+            case "muse", "museAgent":
+                Image("ProviderMarkMuseCode").resizable().scaledToFit().padding(2)
             case "boxAgent":
                 Image(systemName: "shippingbox")
                     .font(.system(size: 10, weight: .medium))

@@ -97,7 +97,7 @@ final class ProviderMarkRoutingTests: XCTestCase {
         )
         XCTAssertEqual(
             ProviderMarkRouting.displayName(for: "museAgent", model: "muse-wonder-1.0-contributor"),
-            "Muse"
+            "Muse Code"
         )
         XCTAssertEqual(
             ProviderMarkRouting.displayName(for: "zcodeAcp", model: nil),
