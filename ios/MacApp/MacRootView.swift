@@ -21,18 +21,21 @@ public struct MacRootView: View {
             MacThreadListView()
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 360)
         } detail: {
-            HSplitView {
-                MacDetailChatView(inputText: $session.composerDraft)
-                    .frame(minWidth: 400)
+            VStack(spacing: 0) {
+                MacFaultBannerStrip(session: session)
+                HSplitView {
+                    MacDetailChatView(inputText: $session.composerDraft)
+                        .frame(minWidth: 400)
 
-                if session.sideConversation != nil {
-                    MacSideQuestionView()
-                        .frame(minWidth: 280, idealWidth: 340)
-                }
+                    if session.sideConversation != nil {
+                        MacSideQuestionView()
+                            .frame(minWidth: 280, idealWidth: 340)
+                    }
 
-                if session.showCuaViewer {
-                    MacCuaInspectorView()
-                        .frame(minWidth: 320, idealWidth: 380)
+                    if session.showCuaViewer {
+                        MacCuaInspectorView()
+                            .frame(minWidth: 320, idealWidth: 380)
+                    }
                 }
             }
         }
