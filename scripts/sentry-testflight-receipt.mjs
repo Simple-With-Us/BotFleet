@@ -81,6 +81,8 @@ export function parseReadyFile(value) {
   if (!isString(value.version) || !BUILD_NUMBER_PATTERN.test(value.version)) problems.push(`version ${shown(value.version)} is not a build number`);
   if (!isString(value.buildId) || !/^[A-Za-z0-9-]{1,64}$/.test(value.buildId)) problems.push(`buildId ${shown(value.buildId)} is not an App Store Connect id`);
   if (!READY_STATES.has(value.internalBuildState)) problems.push(`internalBuildState ${shown(value.internalBuildState)} is not ready for testing`);
+  if (value.externalBuildState !== "IN_BETA_TESTING") problems.push("external approval was not verified");
+  if (!isString(value.externalGroupId) || !/^[A-Za-z0-9-]{1,64}$/.test(value.externalGroupId)) problems.push("exact external group was not verified");
   if (value.externalInstallPath !== true) problems.push(`externalInstallPath is ${shown(value.externalInstallPath)}, expected true`);
   failIfAny(problems, "Invalid TestFlight readiness file");
   return {
