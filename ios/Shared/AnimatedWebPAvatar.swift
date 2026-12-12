@@ -7,6 +7,7 @@
 import SwiftUI
 import ImageIO
 import CompanionCore
+import CryptoKit
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -31,7 +32,7 @@ public final class OneFileAvatarPlayer: ObservableObject {
     /// Decoded frames are shared by every player instance and bounded by
     /// total cost: a fleet list can hold dozens of avatars, and per-instance
     /// caches each retained the full pack's frames.  Keys carry the pack
-    /// bytes' hash so two packs never alias a frame index.
+    /// bytes' SHA-256 digest so two packs never alias a frame index.
     private static let frameCache: NSCache<NSString, AvatarPlatformImage> = {
         let cache = NSCache<NSString, AvatarPlatformImage>()
         cache.totalCostLimit = 32 * 1024 * 1024
@@ -44,7 +45,7 @@ public final class OneFileAvatarPlayer: ObservableObject {
     public func load(data: Data) {
         task?.cancel()
         bytes = data
-        packKey = "\(data.count)-\(data.hashValue)"
+        packKey = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         failed = false
         currentImage = nil
         manifest = AvatarWebP.extractManifest(from: data)
