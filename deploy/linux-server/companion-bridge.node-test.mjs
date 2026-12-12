@@ -156,6 +156,8 @@ test("the harness routes the bridge forwards are the sidecar's allowlist, patter
       "GET /^\\/api\\/local-computer$/",
       "PATCH /^\\/api\\/local-computer\\/mac-ssh$/",
       "POST /^\\/api\\/local-computer\\/(run|start|stop|restart|remove)$/",
+      "GET /^\\/api\\/vps-computer$/",
+      "POST /^\\/api\\/vps-computer\\/(provision|start|stop|restart|remove)$/",
     ].sort(),
   );
   for (const [method, path] of [
@@ -192,6 +194,22 @@ test("the harness routes the bridge forwards are the sidecar's allowlist, patter
     ["GET", "/api/local-computer"],
     ["POST", "/api/local-computer/restart"],
     ["PATCH", "/api/local-computer/mac-ssh"],
+  ]) {
+    const decision = bridgeRouteDecision(method, path);
+    assert.equal(decision.ok, false, `${method} ${path} is not a bridge route`);
+    assert.equal(decision.status, 404);
+  }
+  // The Remote VM rows stay closed here for the same reason in kind.  On the
+  // Mac the sidecar lets a paired phone monitor and control the shared
+  // Remote VM; that is a grant over the owner's own cloud machine, made to
+  // a device paired with that machine.  The bridge pairs a phone with a
+  // hosted harness instead, and it has no per-device grant for host
+  // control, so Remote VM status and lifecycle actions are not open for
+  // every paired phone through it.
+  for (const [method, path] of [
+    ["GET", "/api/vps-computer"],
+    ["POST", "/api/vps-computer/provision"],
+    ["POST", "/api/vps-computer/restart"],
   ]) {
     const decision = bridgeRouteDecision(method, path);
     assert.equal(decision.ok, false, `${method} ${path} is not a bridge route`);
