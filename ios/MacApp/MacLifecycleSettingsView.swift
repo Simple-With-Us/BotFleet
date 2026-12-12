@@ -39,6 +39,10 @@ struct MacLifecycleSettingsView: View {
         }
     }
 
+    private var controllerHostLabel: String {
+        session.shownHost.endpointLabel(thisMacLabel: "This Mac")
+    }
+
     // MARK: - Start Server
 
     /// Start the installed harness on request (BF-2700).
@@ -50,7 +54,7 @@ struct MacLifecycleSettingsView: View {
     /// only while one applies:  the same sentence twice reads like two things
     /// happened.
     private var serverGroup: some View {
-        GroupBox("Start Server") {
+        GroupBox("Start BotFleet on This Mac") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Button("Start Server") {
@@ -85,7 +89,7 @@ struct MacLifecycleSettingsView: View {
     // MARK: - Server Status
 
     private var statusGroup: some View {
-        GroupBox("Server Status") {
+        GroupBox("BotFleet Status · \(controllerHostLabel)") {
             VStack(alignment: .leading, spacing: 8) {
                 if let status = session.controlStatus {
                     row("Active bots", "\(status.activeBotCount ?? 0)")
@@ -125,11 +129,12 @@ struct MacLifecycleSettingsView: View {
 
     @ViewBuilder
     private var vmGroup: some View {
-        GroupBox("Local VM (\(session.shownHost.isServer ? "Connected Server" : "This Mac"))") {
+        GroupBox("Local VM · \(controllerHostLabel)") {
             VStack(alignment: .leading, spacing: 8) {
                 if let vm = session.localVmStatus {
+                    row("VM host", vm.runtimeHostLabel)
                     HStack {
-                        Text(vm.statusSummary)
+                        Text(vm.vmHealthLabel)
                             .font(.subheadline.weight(.medium))
                         if let name = vm.containerName, !name.isEmpty {
                             Text("· \(name)")
@@ -195,6 +200,9 @@ struct MacLifecycleSettingsView: View {
                     }
                 }
 
+                Text("VM health does not check whether bot engines are installed inside it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 let macSshOn = session.localVmStatus?.allowMacSsh ?? false
                 let macAlias = session.localVmStatus?.macSshAlias ?? "mac"
                 Toggle("Allow Bots to SSH to Mac (`ssh \(macAlias)`)", isOn: Binding(
@@ -222,9 +230,13 @@ struct MacLifecycleSettingsView: View {
 
         GroupBox("Remote / Cloud VM") {
             VStack(alignment: .leading, spacing: 8) {
+                row("Managed by", controllerHostLabel)
+                Text("This VM runs on a separate configured VPS.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if let remote = session.remoteVmStatus {
                     HStack {
-                        Text(remote.statusSummary)
+                        Text(remote.ready == true ? "VM ready" : remote.statusSummary)
                             .font(.subheadline.weight(.medium))
                         if let alias = remote.sshAlias, !alias.isEmpty {
                             Text("· \(alias)")
