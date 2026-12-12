@@ -165,7 +165,6 @@ export function dataFaultSentences(fault: DataFault): string[] {
       const fields = count === 1 ? "field" : "fields";
       return [
         `BotFleet kept ${count} ${fields} in ${file} that this build does not know about: ${fault.sections.join(", ")}.`,
-        `${fault.omitted} of the entries in ${file} carried one of them.`,
         "They are still in the file, so a newer build of BotFleet can use them, and nothing was deleted.",
       ];
     }

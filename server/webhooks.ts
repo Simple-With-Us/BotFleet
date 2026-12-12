@@ -1811,10 +1811,10 @@ export class WebhookManager {
    *  file. */
   private reportUnknownFields(): void {
     const paths = new Set<string>();
-    let records = 0;
+    let places = 0;
     for (const fields of this.preservedFields.values()) {
       if (fields.length === 0) continue;
-      records += 1;
+      places += 1;
       for (const field of fields) {
         paths.add(field.location ? `${field.location}.${field.name}` : field.name);
       }
@@ -1828,7 +1828,7 @@ export class WebhookManager {
       kind: "unknown-fields",
       reason: `${paths.size} field${paths.size === 1 ? "" : "s"} this build does not know about`,
       setAsideAs: null,
-      omitted: records,
+      omitted: places,
       sections: [...paths].sort(),
       writesRefused: false,
       holdsCleanup: false,

@@ -42,8 +42,8 @@ export interface DataFault {
   reason: string;
   /** Base name of the preserved file, when there is one. */
   setAsideAs: string | null;
-  /** How many entries were left out (kind "partial"), or how many records
-   *  carried a field this build does not know (kind "unknown-fields"). */
+  /** How many entries were left out (kind "partial"), or how many places in
+   *  the file carry a field this build does not know (kind "unknown-fields"). */
   omitted: number;
   /** Which config.json sections were left out (kind "config-partial"), or
    *  which unknown fields were found (kind "unknown-fields"). */
