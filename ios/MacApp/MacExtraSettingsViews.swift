@@ -19,7 +19,7 @@ struct MacModelsSettingsView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(instance.settingsDisplayName)
                                             .font(.subheadline.weight(.medium))
-                                        Text("\(instance.models.available.count) model(s) · Default: \(instance.models.default)")
+                                        Text("\(instance.models.options.count) model(s) · Default: \(instance.models.default)")
                                             .font(.caption)
                                             .foregroundColor(.secondary)
                                     }
@@ -80,7 +80,7 @@ struct MacVoiceSettingsView: View {
                             Picker("Workspace Default Voice", selection: $selectedVoiceId) {
                                 Text("Select a voice").tag("")
                                 ForEach(session.availableVoices) { voice in
-                                    Text(voice.name).tag(voice.id)
+                                    Text(voice.label).tag(voice.id)
                                 }
                             }
                             Button("Save Default Voice") {
