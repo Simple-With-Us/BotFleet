@@ -33,6 +33,7 @@ describe("ClaudeDriver post-Stop accept (fake CLI)", () => {
     instance = await ClaudeDriver.create({
       instanceId: "claude-post-stop-test",
       displayName: "Claude Post-Stop Test",
+      environment: {},
       enabled: true,
       config: {
         cli: FAKE_CLI,
