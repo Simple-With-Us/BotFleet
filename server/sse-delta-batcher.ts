@@ -52,6 +52,16 @@ export class SseDeltaBatcher<T> {
         if (parsed.success) {
           const event = parsed.data.event;
           const key = `${event.threadId}\0${event.streamKind}\0${event.subagentId ?? ""}`;
+          // A delta for a different stream on the same thread is an ordering
+          // boundary: flush what is pending for the thread first, so clients
+          // never receive this thread's frames in a different order than the
+          // frames arrived (A1, B1, A2 must not emit as A1A2, B1).
+          for (const entry of this.pending.values()) {
+            if (entry.threadId === event.threadId && entry.key !== key) {
+              this.flushThread(event.threadId);
+              break;
+            }
+          }
           const existing = this.pending.get(key);
           if (existing) {
             existing.chunks.push(event.delta);

@@ -64,4 +64,25 @@ describe("BF-2091 SseDeltaBatcher", () => {
       event: { type: "turn.completed", threadId: "t1", ok: true },
     });
   });
+  it("preserves arrival order when deltas for different streams interleave on one thread", () => {
+    vi.useFakeTimers();
+    const emitted: TestFrame[] = [];
+    const batcher = new SseDeltaBatcher<TestFrame>((frame) => emitted.push(frame), 50);
+
+    batcher.push({
+      kind: "runtime",
+      event: { type: "content.delta", threadId: "t1", streamKind: "assistant_text", delta: "A1" },
+    });
+    batcher.push({
+      kind: "runtime",
+      event: { type: "content.delta", threadId: "t1", streamKind: "reasoning", delta: "B1" },
+    });
+    batcher.push({
+      kind: "runtime",
+      event: { type: "content.delta", threadId: "t1", streamKind: "assistant_text", delta: "A2" },
+    });
+
+    vi.advanceTimersByTime(50);
+    expect(emitted.map((f) => f.event.delta)).toEqual(["A1", "B1", "A2"]);
+  });
 });
