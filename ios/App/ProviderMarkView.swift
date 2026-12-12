@@ -69,6 +69,8 @@ struct ProviderMarkView: View {
             return .templateAsset("ProviderMarkCursor")
         case "minimax", "minimaxAgent", "mcode", "mcodeAgent":
             return .asset("ProviderMarkMiniMax")
+        case "muse", "museAgent":
+            return .asset("ProviderMarkMuseCode")
         case "boxAgent":
             return .symbol("shippingbox")
         // No source art shipped for these — they render on the monogram
