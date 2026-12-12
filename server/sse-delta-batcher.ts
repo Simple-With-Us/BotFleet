@@ -18,16 +18,20 @@ const contentDeltaPayloadSchema = z.object({
   }).passthrough(),
 }).passthrough();
 
+const threadIdCarrierSchema = z.object({
+  threadId: z.string(),
+}).passthrough();
+
+const eventThreadIdCarrierSchema = z.object({
+  event: threadIdCarrierSchema,
+}).passthrough();
+
 interface PendingDelta<T> {
   key: string;
   threadId: string;
   payload: T;
   event: z.infer<typeof contentDeltaPayloadSchema>["event"];
   chunks: string[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export class SseDeltaBatcher<T> {
@@ -84,18 +88,21 @@ export class SseDeltaBatcher<T> {
       }
     }
 
-    // SAFETY: same untyped wire frame; the thread id is read off the frame or
-    // its event envelope instead of a second schema parse, but only a string
-    // value is accepted — a malformed frame's non-string thread id is never
-    // treated as a trusted envelope value.
-    const envelope = isRecord(payload) ? payload : undefined;
-    const eventEnvelope = envelope && isRecord(envelope.event) ? envelope.event : undefined;
-    const threadId =
-      typeof envelope?.threadId === "string"
-        ? envelope.threadId
-        : typeof eventEnvelope?.threadId === "string"
-          ? eventEnvelope.threadId
-          : undefined;
+    // The thread id is decoded off the frame or its event envelope with the
+    // carrier schemas instead of a second full payload parse: only a
+    // string thread id on a well-formed carrier is accepted — a malformed
+    // frame's non-string thread id is never treated as a trusted envelope
+    // value.
+    let threadId: string | undefined;
+    const frameParse = threadIdCarrierSchema.safeParse(payload);
+    if (frameParse.success) {
+      threadId = frameParse.data.threadId;
+    } else {
+      const eventParse = eventThreadIdCarrierSchema.safeParse(payload);
+      if (eventParse.success) {
+        threadId = eventParse.data.event.threadId;
+      }
+    }
     if (threadId) {
       this.flushThread(threadId);
     } else if (this.pending.size > 0) {
