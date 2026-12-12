@@ -1137,7 +1137,9 @@ export function cursorSeq(validCursor: string | null | undefined): number | null
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
-function broadcast(payload: Record<string, unknown>) {
+import { SseDeltaBatcher } from "./sse-delta-batcher.ts";
+
+function emitSseBroadcast(payload: Record<string, unknown>) {
   const seq = ++lastSeq;
   const kind = String(payload.kind ?? "");
   const frame = `id: ${STREAM_ID}:${seq}\ndata: ${JSON.stringify({ ...payload, seq })}\n\n`;
@@ -1158,6 +1160,12 @@ function broadcast(payload: Record<string, unknown>) {
       screenPollers.viewerChanged();
     }
   }
+}
+
+const sseDeltaBatcher = new SseDeltaBatcher(emitSseBroadcast, 50);
+
+function broadcast(payload: Parameters<typeof emitSseBroadcast>[0]) {
+  sseDeltaBatcher.push(payload);
 }
 
 // ── live screen: capture only while a viewer watches ───────────────────
@@ -8588,7 +8596,7 @@ async function startTurn(
                 ? {
                     synthesize: async (text, voice) => {
                       const { speak } = await import("./tts/index.ts");
-                      const result = await speak(loadConfig(), text, voice);
+                      const result = await speak(cfg, text, voice);
                       return { bytes: result.bytes, mime: result.mime };
                     },
                   }
@@ -9239,7 +9247,7 @@ try {
         handler: (req, res) =>
           readGitHubRequestLog(req, res, {
             requestLog: webhookRequestLog,
-            secretProvider: () => loadConfig().githubRequestLog?.webhookSecret?.trim() || undefined,
+            secretProvider: () => cfg.githubRequestLog?.webhookSecret?.trim() || undefined,
             beginAdmission: beginUpdateAdmission,
           }),
         deferAdmission: true,

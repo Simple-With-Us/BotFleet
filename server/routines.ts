@@ -1463,6 +1463,7 @@ export class RoutineManager {
     try {
       const now = this.now();
       this.reconcileOrphanedRuns(now);
+      this.enforceDurationDeadlines(now);
       let changed = false;
       for (const routine of this.routines) {
         if (!routine.enabled || routine.nextRunAt == null || routine.nextRunAt > now) continue;
@@ -2000,7 +2001,7 @@ export class RoutineManager {
     const orphaned: RoutineRun[] = [];
     for (const run of this.runs) {
       if (run.coalescedInto) continue;
-      if (run.status !== "running" && run.status !== "waiting") continue;
+      if (run.status !== "running") continue;
       if (!run.threadId || run.startedAt === undefined) continue;
       if (now - run.startedAt < ORPHAN_GRACE_MS) continue;
       if (live(run)) continue;
@@ -2008,6 +2009,35 @@ export class RoutineManager {
       orphaned.push({ ...run });
     }
     return orphaned;
+  }
+
+  /** Enforce the configured `durationMinutes` hard ceiling on routine runs
+   *  so a wedged or runaway turn is interrupted and failed cleanly. A waiting
+   *  run is covered only once its turn is no longer live: a waiting run with
+   *  a live turn is parked on a person answering, not wedged, and a person
+   *  may take longer than the duration limit to answer. */
+  enforceDurationDeadlines(now = this.now()): RoutineRun[] {
+    if (this.passive) return [];
+    const expired: RoutineRun[] = [];
+    for (const run of this.runs) {
+      if (run.coalescedInto) continue;
+      if (run.status !== "running" && run.status !== "waiting") continue;
+      if (run.status === "waiting" && this.options.turnLive?.(run)) continue;
+      if (run.startedAt === undefined || run.durationMinutes === undefined || !Number.isFinite(run.durationMinutes) || run.durationMinutes <= 0) continue;
+      const limitMs = run.durationMinutes * 60_000;
+      if (now - run.startedAt < limitMs) continue;
+      const reason = `Routine exceeded its ${run.durationMinutes}-minute duration limit`;
+      this.failRun(run, reason, "timeout");
+      this.deliverEphemeralFailure(run, reason);
+      if (run.threadId) {
+        void this.options.interruptTurn?.(run.botId, run.threadId, normalizeRunOn(run.runOn)).catch((err) => {
+          console.warn("interruptTurn failed:", err instanceof Error ? err.message : String(err));
+        });
+      }
+      expired.push({ ...run });
+    }
+    if (expired.length > 0) queueMicrotask(() => void this.tick());
+    return expired;
   }
 
   /** Drop a stale hold reason and PUBLISH that, which is the whole point.

@@ -1575,6 +1575,7 @@
     {"path":"server/skill-usage.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/skills.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/sse-broadcast.ts","category":"runtime","reason":"Import from server/index.ts"},
+    {"path":"server/sse-delta-batcher.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/static-files.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/stderr-excerpt.ts","category":"runtime","reason":"Import from server/drivers/antigravity.ts"},
     {"path":"server/steer-queue.ts","category":"runtime","reason":"Import from server/index.ts"},
