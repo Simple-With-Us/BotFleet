@@ -2164,7 +2164,7 @@ export class Store {
   activeLeafTransient(threadId: string): string | null {
     const warm = this.threads.get(threadId);
     if (warm) return warm.activeLeafId;
-    if (mdb.hasThreadRows(threadId)) return mdb.readActiveLeaf(threadId);
+    if (mdb.hasThreadRows(threadId)) return mdb.readActiveLeaf(threadId) ?? mdb.readNewestMessageId(threadId);
     return this.thread(threadId).activeLeafId;
   }
 
