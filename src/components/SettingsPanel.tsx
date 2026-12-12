@@ -783,10 +783,14 @@ export function SettingsPanel({ bot }: { bot: Bot }) {
               onHistorySummaryModel={(historySummaryModel) => patch({ historySummaryModel })}
               onContextConfig={(next) => patch(next)}
               onCompactNow={() => {
-                void api(`/api/bots/${encodeURIComponent(bot.id)}/compact`, { method: "POST" });
+                void api(`/api/bots/${encodeURIComponent(bot.id)}/compact`, { method: "POST" }).catch((error: Error) => {
+                  console.warn("[history-compaction] the Compact Now request failed", error.message);
+                });
               }}
               onRevertCompaction={() => {
-                void api(`/api/bots/${encodeURIComponent(bot.id)}/compact/clear`, { method: "POST" });
+                void api(`/api/bots/${encodeURIComponent(bot.id)}/compact/clear`, { method: "POST" }).catch((error: Error) => {
+                  console.warn("[history-compaction] the revert compaction request failed", error.message);
+                });
               }}
               gate={historyGate}
             />

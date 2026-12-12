@@ -137,7 +137,6 @@ export function HistoryCompressionField({
                     contextBudgetKind: preset.kind,
                     contextBudgetValue: preset.value,
                     maxHistoryTurns: preset.value == null ? null : preset.value * 2,
-                    historySummaryModel: preset.policy !== "cutoff",
                   })
                 }
                 className={cn(
@@ -166,7 +165,6 @@ export function HistoryCompressionField({
                 onClick={() =>
                   onContextConfig({
                     contextPolicy: method,
-                    historySummaryModel: method !== "cutoff",
                   })
                 }
                 className={cn(
