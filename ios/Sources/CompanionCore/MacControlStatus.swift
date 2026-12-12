@@ -27,6 +27,7 @@ public struct MacControlVm: Codable, Equatable, Sendable, Identifiable {
     public let problem: String?
     public let containerName: String?
     public let runtime: String?
+    public let host: String?
 
     public init(
         key: String,
@@ -37,7 +38,8 @@ public struct MacControlVm: Codable, Equatable, Sendable, Identifiable {
         desktopReady: Bool? = nil,
         problem: String? = nil,
         containerName: String? = nil,
-        runtime: String? = nil
+        runtime: String? = nil,
+        host: String? = nil
     ) {
         self.key = key
         self.name = name
@@ -48,6 +50,7 @@ public struct MacControlVm: Codable, Equatable, Sendable, Identifiable {
         self.problem = problem
         self.containerName = containerName
         self.runtime = runtime
+        self.host = host
     }
 
     public var id: String { key }
@@ -73,6 +76,7 @@ public struct MacControlBlockingWork: Codable, Equatable, Sendable {
 public struct MacControlStatus: Codable, Equatable, Sendable {
     public var activeBotCount: Int?
     public var localVms: [MacControlVm]?
+    public var remoteVms: [MacControlVm]?
     public var persistOnExit: Bool?
     public var blockingWork: [MacControlBlockingWork]?
     public var serverBuild: MacControlBuildIdentity?
@@ -80,12 +84,14 @@ public struct MacControlStatus: Codable, Equatable, Sendable {
     public init(
         activeBotCount: Int? = nil,
         localVms: [MacControlVm]? = nil,
+        remoteVms: [MacControlVm]? = nil,
         persistOnExit: Bool? = nil,
         blockingWork: [MacControlBlockingWork]? = nil,
         serverBuild: MacControlBuildIdentity? = nil
     ) {
         self.activeBotCount = activeBotCount
         self.localVms = localVms
+        self.remoteVms = remoteVms
         self.persistOnExit = persistOnExit
         self.blockingWork = blockingWork
         self.serverBuild = serverBuild
@@ -106,6 +112,20 @@ public struct MacControlStatus: Codable, Equatable, Sendable {
     public var canStopSharedVM: Bool { isSharedVMRunning }
 
     public var canRestartSharedVM: Bool { sharedVM != nil }
+
+    public var runningRemoteVMCount: Int { (remoteVms ?? []).filter(\.running).count }
+
+    public var sharedRemoteVM: MacControlVm? { (remoteVms ?? []).first { $0.key == "shared" } }
+
+    public var isSharedRemoteVMRunning: Bool { sharedRemoteVM?.running == true }
+
+    public var canStartSharedRemoteVM: Bool {
+        ["missing", "created", "stopped"].contains(sharedRemoteVM?.state ?? "")
+    }
+
+    public var canStopSharedRemoteVM: Bool { isSharedRemoteVMRunning }
+
+    public var canRestartSharedRemoteVM: Bool { sharedRemoteVM != nil }
 
     /// The blocking work as one sentence, or `nil` when nothing is in flight.
     ///
@@ -163,6 +183,9 @@ public final class MacControlStatusClient: @unchecked Sendable {
     public static let startSharedVMPath = "/api/system/control/vms/start"
     public static let restartSharedVMPath = "/api/system/control/vms/restart"
     public static let stopLocalVMsPath = "/api/system/control/vms/stop"
+    public static let startSharedRemoteVMPath = "/api/system/control/remote-vms/start"
+    public static let restartSharedRemoteVMPath = "/api/system/control/remote-vms/restart"
+    public static let stopRemoteVMsPath = "/api/system/control/remote-vms/stop"
 
     /// A status read can take a while:  the harness asks its container
     /// runtime about every VM before it answers, so a short timeout reads a
@@ -210,12 +233,30 @@ public final class MacControlStatusClient: @unchecked Sendable {
     /// Stops every Local VM the harness manages.
     @discardableResult
     public func stopLocalVMs() async throws -> String {
-        try await postVMAction(Self.stopLocalVMsPath, started: false)
+        try await postVMAction(Self.stopLocalVMsPath, started: false, label: "local VMs")
+    }
+
+    /// Starts the shared Remote / Cloud VM.
+    @discardableResult
+    public func startSharedRemoteVM() async throws -> String {
+        try await postVMAction(Self.startSharedRemoteVMPath, started: true, label: "remote VMs")
+    }
+
+    /// Restarts the shared Remote / Cloud VM.
+    @discardableResult
+    public func restartSharedRemoteVM() async throws -> String {
+        try await postVMAction(Self.restartSharedRemoteVMPath, started: true, label: "remote VMs")
+    }
+
+    /// Stops every Remote / Cloud VM the harness manages.
+    @discardableResult
+    public func stopRemoteVMs() async throws -> String {
+        try await postVMAction(Self.stopRemoteVMsPath, started: false, label: "remote VMs")
     }
 
     // MARK: - Wire
 
-    private func postVMAction(_ path: String, started: Bool) async throws -> String {
+    private func postVMAction(_ path: String, started: Bool, label: String = "local VMs") async throws -> String {
         let data = try await send(path, method: "POST", body: Data("{}".utf8), timeout: Self.vmActionTimeout)
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw MacControlStatusError.invalidResponse
@@ -226,11 +267,11 @@ public final class MacControlStatusClient: @unchecked Sendable {
         }
         if !started, let detail = object["detail"] as? [String: Any] {
             if let note = detail["note"] as? String, !note.isEmpty { return note }
-            if detail["stopped"] as? Bool == true { return "Stopped the local VMs." }
+            if detail["stopped"] as? Bool == true { return "Stopped the \(label)." }
             return "Nothing was running."
         }
         if object["ok"] as? Bool == true {
-            return started ? "Started the shared local VM." : "Stopped the local VMs."
+            return started ? "Started the \(label == "remote VMs" ? "shared remote VM" : "shared local VM")." : "Stopped the \(label)."
         }
         throw MacControlStatusError.invalidResponse
     }

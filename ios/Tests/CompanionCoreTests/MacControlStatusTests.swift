@@ -259,6 +259,105 @@ struct MacControlStatusTests {
         #expect(restarted.contains("Local VM"))
     }
 
+    // MARK: - The Remote / Cloud VM Controls
+
+    @Test("Status read decodes remoteVms with host and exposes start/restart/stop predicates")
+    func testRemoteVmsStatusAndControls() async throws {
+        let body = """
+        {
+          "activeBotCount": 1,
+          "localVms": [{"key": "shared", "name": "Local VM", "running": true, "state": "running"}],
+          "remoteVms": [{
+            "key": "shared",
+            "name": "Remote VM (vps-eu)",
+            "running": false,
+            "state": "stopped",
+            "ready": false,
+            "desktopReady": false,
+            "problem": "Start the Remote VM",
+            "containerName": "botfleet-vps-shared",
+            "runtime": "docker",
+            "host": "vps-eu"
+          }]
+        }
+        """
+        MacControlStatusStubURLProtocol.configure { _, _ in
+            (200, Data(body.utf8), nil)
+        }
+        let status = try await makeClient().fetchStatus()
+        #expect(status.runningRemoteVMCount == 0)
+        #expect(!status.isSharedRemoteVMRunning)
+        #expect(status.canStartSharedRemoteVM)
+        #expect(status.canRestartSharedRemoteVM)
+        #expect(!status.canStopSharedRemoteVM)
+        #expect(status.sharedRemoteVM?.host == "vps-eu")
+        #expect(status.sharedRemoteVM?.containerName == "botfleet-vps-shared")
+
+        MacControlStatusStubURLProtocol.configure { request, body in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/system/control/remote-vms/start")
+            #expect(body == Data("{}".utf8))
+            return (200, Data(#"{"ok": true, "vm": {"key": "shared", "name": "Remote VM (vps-eu)", "running": true, "state": "running"}}"#.utf8), nil)
+        }
+        let started = try await makeClient().startSharedRemoteVM()
+        #expect(started == "Started Remote VM (vps-eu).")
+
+        MacControlStatusStubURLProtocol.configure { request, body in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/system/control/remote-vms/restart")
+            #expect(body == Data("{}".utf8))
+            return (200, Data(#"{"ok": true, "vm": {"key": "shared", "name": "Remote VM (vps-eu)", "running": true, "state": "running"}}"#.utf8), nil)
+        }
+        let restarted = try await makeClient().restartSharedRemoteVM()
+        #expect(restarted.contains("Remote VM (vps-eu)"))
+
+        MacControlStatusStubURLProtocol.configure { request, _ in
+            #expect(request.httpMethod == "POST")
+            #expect(request.url?.path == "/api/system/control/remote-vms/stop")
+            return (200, Data(#"{"ok": true, "detail": {"stopped": true}}"#.utf8), nil)
+        }
+        let stopped = try await makeClient().stopRemoteVMs()
+        #expect(stopped == "Stopped the remote VMs.")
+    }
+
+    @Test("RemoteVmStatus summarizes configuration, start action, and companion-scrubbed sshAlias")
+    func testRemoteVmStatusPredicates() throws {
+        let json = """
+        {
+          "configured": true,
+          "sshAlias": null,
+          "daemonUp": true,
+          "image": true,
+          "container": "stopped",
+          "desktopReady": false,
+          "ready": false,
+          "container_name": "botfleet-vps-shared"
+        }
+        """
+        let status = try JSONDecoder().decode(RemoteVmStatus.self, from: Data(json.utf8))
+        #expect(status.sshAlias == nil)
+        #expect(status.containerName == "botfleet-vps-shared")
+        #expect(status.startActionName == "start")
+        #expect(status.canStart)
+        #expect(status.canRestart)
+        #expect(!status.canStop)
+        #expect(status.canRemove)
+        #expect(status.statusSummary == "Stopped")
+
+        let unconfigured = RemoteVmStatus(configured: false)
+        #expect(unconfigured.statusSummary == "Not configured")
+        #expect(!unconfigured.canStart)
+        #expect(!unconfigured.canRestart)
+        #expect(!unconfigured.canRemove)
+
+        let missing = RemoteVmStatus(configured: true, daemonUp: true, container: "missing")
+        #expect(missing.startActionName == "provision")
+        #expect(missing.canStart)
+        #expect(!missing.canRestart)
+        #expect(!missing.canRemove)
+        #expect(missing.statusSummary == "Not created")
+    }
+
     // MARK: - The Startup Policy Markers
 
     @Test("An untouched data directory reads as the install default")

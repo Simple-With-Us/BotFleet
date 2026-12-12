@@ -29,6 +29,14 @@ struct MacLifecycleSettingsView: View {
                     .foregroundColor(.red)
             }
         }
+        .task {
+            if session.localVmStatus == nil && !session.isRefreshingLocalVm {
+                await session.refreshLocalVmStatus()
+            }
+            if session.remoteVmStatus == nil && !session.isRefreshingRemoteVm {
+                await session.refreshRemoteVmStatus()
+            }
+        }
     }
 
     // MARK: - Start Server
@@ -115,6 +123,7 @@ struct MacLifecycleSettingsView: View {
 
     // MARK: - Local VM
 
+    @ViewBuilder
     private var vmGroup: some View {
         GroupBox("Local VM (\(session.shownHost.isServer ? "Connected Server" : "This Mac"))") {
             VStack(alignment: .leading, spacing: 8) {
@@ -202,6 +211,100 @@ struct MacLifecycleSettingsView: View {
                         .foregroundColor(.secondary)
                 }
                 if let error = session.localVmError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+
+        GroupBox("Remote / Cloud VM") {
+            VStack(alignment: .leading, spacing: 8) {
+                if let remote = session.remoteVmStatus {
+                    HStack {
+                        Text(remote.statusSummary)
+                            .font(.subheadline.weight(.medium))
+                        if let alias = remote.sshAlias, !alias.isEmpty {
+                            Text("· \(alias)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        if let name = remote.containerName, !name.isEmpty {
+                            Text("· \(name)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("Refresh") {
+                            Task { await session.refreshRemoteVmStatus() }
+                        }
+                        .disabled(session.isRefreshingRemoteVm || session.isControllingRemoteVm)
+                    }
+                    HStack {
+                        if let startAction = remote.startActionName {
+                            Button(startAction == "provision" ? "Create & Start Remote VM" : "Start Remote VM") {
+                                Task { await session.runRemoteVmAction(startAction) }
+                            }
+                            .disabled(session.isControllingRemoteVm)
+                        }
+                        Button("Restart Remote VM") {
+                            Task { await session.runRemoteVmAction("restart") }
+                        }
+                        .disabled(!remote.canRestart || session.isControllingRemoteVm)
+                        Button("Stop Remote VM", role: .destructive) {
+                            Task { await session.runRemoteVmAction("stop") }
+                        }
+                        .disabled(!remote.canStop || session.isControllingRemoteVm)
+                        if session.isControllingRemoteVm || session.isRefreshingRemoteVm {
+                            ProgressView().controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                    if let problem = remote.problem, !problem.isEmpty {
+                        Text(problem)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                } else {
+                    let status = session.controlStatus
+                    let canStart = status?.canStartSharedRemoteVM == true
+                    let canRestart = status?.canRestartSharedRemoteVM == true
+                    let canStop = (status?.runningRemoteVMCount ?? 0) > 0
+                    HStack {
+                        Button("Refresh") {
+                            Task { await session.refreshRemoteVmStatus() }
+                        }
+                        .disabled(session.isRefreshingRemoteVm || session.isControllingRemoteVm)
+                        Button("Start Remote VM") {
+                            Task { await session.startSharedRemoteVM() }
+                        }
+                        .disabled(!canStart || session.isControllingVM)
+                        .help("Start the shared Remote / Cloud VM.")
+                        Button("Restart Remote VM") {
+                            Task { await session.restartSharedRemoteVM() }
+                        }
+                        .disabled(!canRestart || session.isControllingVM)
+                        .help("Restart the shared Remote / Cloud VM.")
+                        Button("Stop Remote VMs…", role: .destructive) {
+                            Task { await session.stopRemoteVMs() }
+                        }
+                        .disabled(!canStop || session.isControllingVM)
+                        .help(canStop ? "Stop every Remote / Cloud VM managed by this server." : "No remote virtual machines are running.")
+                        if session.isControllingVM || session.isRefreshingRemoteVm {
+                            ProgressView().controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                }
+
+                if let message = session.remoteVmActionMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                if let error = session.remoteVmError {
                     Text(error)
                         .font(.caption)
                         .foregroundColor(.red)

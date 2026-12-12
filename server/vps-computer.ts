@@ -241,7 +241,7 @@ export type VpsCommandRunner = (
   options?: VpsCommandOptions,
 ) => Promise<{ stdout: string; stderr: string }>;
 
-export type VpsLifecycleAction = "provision" | "start" | "stop" | "remove";
+export type VpsLifecycleAction = "provision" | "start" | "restart" | "stop" | "remove";
 
 export interface VpsComputerStatus {
   configured: boolean;
@@ -1342,6 +1342,19 @@ export async function vpsComputerAction(
         if (before.container === "running") throw Object.assign(new Error("The VPS container is already running"), { status: 409 });
         assertUsableContainer(before);
         await run(["start", containerRef]);
+      } else if (action === "restart") {
+        if (before.container === "missing") {
+          let imageRef = before.image ? before.image_id : null;
+          if (!before.image) {
+            await prepareVpsImage(alias, runner);
+            imageRef = (await computeVpsComputerStatus(cfg, botId, runner)).image_id;
+          }
+          if (!imageRef) throw Object.assign(new Error("The prepared VPS image could not be identified"), { status: 409 });
+          await run(vpsContainerRunArgs(before.container_name, imageRef, undefined, vpsDesktopSize(cfg)));
+        } else {
+          assertUsableContainer(before);
+          await run([before.container === "running" ? "restart" : "start", containerRef]);
+        }
       } else if (action === "remove") {
         // remove exists to escape an incompatible or unsafe container (an
         // IMAGE_LAYER_VERSION bump otherwise bricks the bot: provision 409s
@@ -1388,7 +1401,7 @@ export async function vpsComputerAction(
   if (isSharedVpsMode(cfg) && after.ready && (after.container_id ?? after.container_name)) {
     await ensureSharedVpsBotSession(cfg, botId, after.container_id ?? after.container_name, runner);
   }
-  if (cfg.localVm?.shareCliCredentials && after.ready && (action === "provision" || action === "start")) {
+  if (cfg.localVm?.shareCliCredentials && after.ready && (action === "provision" || action === "start" || action === "restart")) {
     await autoSyncCliCredentials(cfg, target, after.container_id ?? after.container_name, runner);
   }
   return after;

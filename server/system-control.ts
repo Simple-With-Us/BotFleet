@@ -10,6 +10,7 @@ export interface ControlVm {
   problem?: string | null;
   containerName?: string;
   runtime?: string | null;
+  host?: string | null;
 }
 export interface ControlVmState {
   container: string;
@@ -18,8 +19,11 @@ export interface ControlVmState {
   problem?: string | null;
   container_name?: string;
   runtime?: string | null;
+  host?: string | null;
 }
 export interface ControlDeps<T extends ControlTarget> {
+  /** Human label used in conflict/error wording (defaults to "Local VM"). */
+  kindLabel?: string;
   targets(): T[];
   status(target: T): Promise<ControlVmState>;
   /** Optional: read every target's state in one pass, keyed by target key.
@@ -110,10 +114,11 @@ export function shutdownRefusal(count: number, blocking?: BlockingWork[]): strin
 }
 
 export function createSystemControl<T extends ControlTarget>(deps: ControlDeps<T>) {
+  const kindLabel = deps.kindLabel ?? "Local VM";
   const guard = (targets: T[]) => {
-    if (deps.busy()) throw new ControlConflict("a bot, Local VM setup, or lifecycle change is active");
+    if (deps.busy()) throw new ControlConflict(`a bot, ${kindLabel} setup, or lifecycle change is active`);
     const owned = targets.find((target) => deps.owner(target));
-    if (owned) throw new ControlConflict(`the Local VM ${owned.label} is being used by a bot`);
+    if (owned) throw new ControlConflict(`the ${kindLabel} ${owned.label} is being used by a bot`);
   };
   const inspect = async (targets: T[]) => {
     if (deps.statusAll) {
@@ -141,6 +146,7 @@ export function createSystemControl<T extends ControlTarget>(deps: ControlDeps<T
         if (state.problem !== undefined) vm.problem = state.problem;
         if (state.container_name !== undefined) vm.containerName = state.container_name;
         if (state.runtime !== undefined) vm.runtime = state.runtime;
+        if (state.host !== undefined) vm.host = state.host;
         return vm;
       });
     },
@@ -163,14 +169,14 @@ export function createSystemControl<T extends ControlTarget>(deps: ControlDeps<T
           failures.push(`${target.label}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      if (failures.length) throw new Error(`Local VM stop failed: ${failures.join("; ")}`);
+      if (failures.length) throw new Error(`${kindLabel} stop failed: ${failures.join("; ")}`);
       return { stopped };
     },
     async startShared(): Promise<ControlVm> {
       const targets = deps.targets();
       guard(targets);
       const shared = targets.find((target) => target.key === "shared");
-      if (!shared) throw new ControlConflict("the shared Local VM is unavailable");
+      if (!shared) throw new ControlConflict(`the shared ${kindLabel} is unavailable`);
       const state = await deps.status(shared);
       if (state.container === "running") return { key: shared.key, name: shared.label, running: true, state: "running" };
       if (state.container === "stopped") {
@@ -179,7 +185,7 @@ export function createSystemControl<T extends ControlTarget>(deps: ControlDeps<T
         return { key: shared.key, name: shared.label, running: true, state: "running" };
       }
       if (state.container !== "missing" && state.container !== "created") {
-        throw new ControlConflict("This Local VM cannot safely resume.  Recreate it in Computer settings; its disk has been preserved.");
+        throw new ControlConflict(`This ${kindLabel} cannot safely resume.  Recreate it in Computer settings; its disk has been preserved.`);
       }
       guard(targets);
       await deps.action(state.container === "created" ? "start" : "run", shared);
@@ -189,7 +195,7 @@ export function createSystemControl<T extends ControlTarget>(deps: ControlDeps<T
       const targets = deps.targets();
       guard(targets);
       const shared = targets.find((target) => target.key === "shared");
-      if (!shared) throw new ControlConflict("the shared Local VM is unavailable");
+      if (!shared) throw new ControlConflict(`the shared ${kindLabel} is unavailable`);
       guard(targets);
       await deps.action("restart", shared);
       return { key: shared.key, name: shared.label, running: true, state: "running" };
