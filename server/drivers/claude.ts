@@ -126,6 +126,18 @@ function claudeHelpTimeoutMs(): number {
   return Number.isFinite(override) && override > 0 ? override : CLAUDE_HELP_TIMEOUT_MS;
 }
 
+/** How long a send that arrives while a stopped turn is settling waits for
+ * that settle before it is refused as "already running" (OMB #2318).  The
+ * stop kills the CLI tree, so the settle normally lands in well under a
+ * second; the bound exists so a process that never dies cannot park a send
+ * forever. */
+const STOP_SETTLE_WAIT_MS = 15_000;
+
+function stopSettleWaitMs(): number {
+  const override = Number(process.env.FAKE_CLAUDE_STOP_SETTLE_WAIT_MS);
+  return Number.isFinite(override) && override > 0 ? override : STOP_SETTLE_WAIT_MS;
+}
+
 /** `loggedIn` from `claude auth status --json`, or undefined when stdout is
  * not that document. */
 function parseClaudeLoggedIn(stdout: string | undefined): boolean | undefined {
@@ -970,6 +982,38 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
     const listeners = new Set<RuntimeEventListener>();
     // one active turn per thread; a second send while busy is a caller bug
     const active = new Map<string, { stop: () => void; turnId: string; broker?: ReturnType<typeof createPermissionBroker> }>();
+    // Threads whose turn was stopped and is settling: the CLI is being
+    // killed, but `active` still holds the thread until the close handler
+    // settles the turn.  A send arriving in that window is not a second
+    // turn on a live thread (OMB #2318, BF-2092) — it waits for the settle
+    // and then runs as the next turn, instead of being refused.
+    const stopping = new Set<string>();
+    const settleWaiters = new Map<string, Array<() => void>>();
+    /** Release a thread's turn claim and wake any send waiting on the
+     * settle.  `expected` fences the release to one turn's own claim, the
+     * way the preflight cleanup already checks identity before deleting. */
+    const releaseActive = (threadId: string, expectedTurnId?: string) => {
+      if (expectedTurnId !== undefined && active.get(threadId)?.turnId !== expectedTurnId) return;
+      if (!active.delete(threadId)) return;
+      stopping.delete(threadId);
+      const waiters = settleWaiters.get(threadId);
+      if (!waiters) return;
+      settleWaiters.delete(threadId);
+      for (const wake of waiters) wake();
+    };
+    /** Wait (bounded) for a stopped turn on this thread to settle.
+     * Resolves either way: the caller re-checks the guard afterwards, so a
+     * turn that never settles is still refused, just after the wait. */
+    const waitForStoppedTurnToSettle = (threadId: string) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, stopSettleWaitMs());
+        const waiters = settleWaiters.get(threadId) ?? [];
+        waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+        settleWaiters.set(threadId, waiters);
+      });
 
     // One live CLI process per thread, kept across turns. Under
     // --input-format stream-json the CLI settles a turn with `result` while
@@ -1167,6 +1211,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
       // have to stay free of `await`, or a second turn on this thread would walk
       // through the guard the first one already passed.
       primeSeatCredentials(turn.launchIdentity?.seat);
+      // A stopped turn is settling, not running: a send that arrives now
+      // waits for the settle and runs as the next turn (OMB #2318).  The
+      // wait sits before the guard, like the credential wait below, so the
+      // segment from the guard to the registration stays free of `await`
+      // and a second waiting send still walks into the claimed thread.
+      if (active.has(threadId) && stopping.has(threadId)) {
+        await waitForStoppedTurnToSettle(threadId);
+      }
       if (active.has(threadId)) throw new Error("a turn is already running on this thread");
       const turnId = newId();
       let preflightCancelled = false;
@@ -1184,7 +1236,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
           // The slot is claimed but no child exists yet:  a failed credential
           // read must release the claim before the failure propagates, or
           // every later turn on this thread is refused as already running.
-          if (active.get(threadId) === preflight) active.delete(threadId);
+          releaseActive(threadId, preflight.turnId);
           throw error;
         }
       }
@@ -1197,7 +1249,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
       } catch (error) {
         preflightError = error;
       } finally {
-        if (active.get(threadId) === preflight) active.delete(threadId);
+        releaseActive(threadId, preflight.turnId);
       }
       if (preflightCancelled || preflightError) {
         retryState.delete(threadId);
@@ -1509,7 +1561,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
         // Failing the turn here was the whole incident. Drop the dead session
         // and spawn fresh the way a spawn-contract change already does.
         live.pendingReceipt = null;
-        active.delete(threadId);
+        releaseActive(threadId);
         live.turn = null;
         closeSession(threadId, "stdin write failed");
       } else if (live) {
@@ -1623,7 +1675,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
           } catch {}
           session.mcpConfigPath = null;
         }
-        active.delete(threadId);
+        releaseActive(threadId);
         session.turn = null;
         session.engaged = false;
         session.foreignRunning = false;
@@ -2173,7 +2225,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
               // an interrupt during the backoff landed here via stop(); the
               // turn settles as interrupted and no zombie relaunch happens
               if (liveTurn.retry.cancelled) {
-                active.delete(threadId);
+                releaseActive(threadId);
                 retryState.delete(threadId);
                 emit({
                   ...base(threadId, liveTurn.turnId),
@@ -2186,7 +2238,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
               }
               // hand the thread back before recursing — the relaunch's own
               // guard would otherwise reject it as "already running"
-              active.delete(threadId);
+              releaseActive(threadId);
               try {
                 const cursor = session.sessionId ?? sessionId ?? undefined;
                 // The dead CLI may have accepted the turn without persisting
@@ -2564,7 +2616,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
         },
         sendTurn,
         steer,
-        interruptTurn: async (threadId) => active.get(threadId)?.stop(),
+        interruptTurn: async (threadId) => {
+          const entry = active.get(threadId);
+          if (!entry) return;
+          // Mark before stopping: a send that arrives from here on is
+          // waiting on this turn's settle, not refused (OMB #2318).
+          stopping.add(threadId);
+          entry.stop();
+        },
         respondToRequest: async (threadId, requestId, decision) => {
           // fail-closed by construction: no broker, or an ask that already
           // timed out / settled, is `unavailable` — the caller denies
