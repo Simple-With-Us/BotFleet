@@ -2018,17 +2018,21 @@ export class RoutineManager {
     const expired: RoutineRun[] = [];
     for (const run of this.runs) {
       if (run.coalescedInto) continue;
-      if (run.status !== "running") continue;
+      if (run.status !== "running" && run.status !== "waiting") continue;
       if (run.startedAt === undefined || run.durationMinutes === undefined || !Number.isFinite(run.durationMinutes) || run.durationMinutes <= 0) continue;
       const limitMs = run.durationMinutes * 60_000;
       if (now - run.startedAt < limitMs) continue;
       const reason = `Routine exceeded its ${run.durationMinutes}-minute duration limit`;
       this.failRun(run, reason, "timeout");
+      this.deliverEphemeralFailure(run, reason);
       if (run.threadId) {
-        void this.options.interruptTurn?.(run.botId, run.threadId, run.runOn).catch(() => {});
+        void this.options.interruptTurn?.(run.botId, run.threadId, normalizeRunOn(run.runOn)).catch((err) => {
+          console.warn("interruptTurn failed:", err instanceof Error ? err.message : String(err));
+        });
       }
       expired.push({ ...run });
     }
+    if (expired.length > 0) queueMicrotask(() => void this.tick());
     return expired;
   }
 

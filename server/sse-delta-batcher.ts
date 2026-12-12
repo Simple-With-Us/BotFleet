@@ -1,5 +1,3 @@
-import { z } from "zod";
-
 /** Coalesces high-frequency `runtime` `content.delta` SSE frames over a short
  *  window (default 50ms) so token-by-token streaming does not serialize and
  *  write a full JSON frame to every connected SSE client on every chunk.
@@ -7,27 +5,47 @@ import { z } from "zod";
  *  event ordering (`content.delta` -> `item.completed` -> `turn.completed`)
  *  remains strictly preserved. */
 
-const contentDeltaPayloadSchema = z.object({
-  kind: z.literal("runtime"),
-  event: z.object({
-    type: z.literal("content.delta"),
-    threadId: z.string(),
-    streamKind: z.string(),
-    delta: z.string(),
-    subagentId: z.string().optional(),
-  }).passthrough(),
-}).passthrough();
+interface ContentDeltaEvent {
+  type: "content.delta";
+  threadId: string;
+  streamKind: string;
+  delta: string;
+  subagentId?: string;
+  [key: string]: unknown;
+}
 
-const threadIdEnvelopeSchema = z.object({
-  threadId: z.string().optional(),
-  event: z.object({ threadId: z.string().optional() }).passthrough().optional(),
-}).passthrough();
+/** Cheap structural check for the runtime delta shape.  This runs on every
+ *  broadcast frame, so it must not allocate schema-parse results or errors
+ *  for the frames this batcher will never batch. */
+function asContentDeltaEvent(payload: unknown): ContentDeltaEvent | undefined {
+  if (typeof payload !== "object" || payload === null) return undefined;
+  const frame = payload as { kind?: unknown; event?: unknown };
+  if (frame.kind !== "runtime") return undefined;
+  if (typeof frame.event !== "object" || frame.event === null) return undefined;
+  const event = frame.event as { type?: unknown; threadId?: unknown; streamKind?: unknown; delta?: unknown; subagentId?: unknown };
+  if (event.type !== "content.delta") return undefined;
+  if (typeof event.threadId !== "string" || typeof event.streamKind !== "string" || typeof event.delta !== "string") return undefined;
+  if (event.subagentId !== undefined && typeof event.subagentId !== "string") return undefined;
+  return frame.event as ContentDeltaEvent;
+}
+
+/** Read the thread id directly off a frame or its event envelope. */
+function frameThreadId(payload: unknown): string | undefined {
+  if (typeof payload !== "object" || payload === null) return undefined;
+  const frame = payload as { threadId?: unknown; event?: unknown };
+  if (typeof frame.threadId === "string") return frame.threadId;
+  if (typeof frame.event === "object" && frame.event !== null) {
+    const threadId = (frame.event as { threadId?: unknown }).threadId;
+    if (typeof threadId === "string") return threadId;
+  }
+  return undefined;
+}
 
 interface PendingDelta<T> {
   key: string;
   threadId: string;
   payload: T;
-  event: z.infer<typeof contentDeltaPayloadSchema>["event"];
+  event: ContentDeltaEvent;
   chunks: string[];
 }
 
@@ -44,9 +62,8 @@ export class SseDeltaBatcher<T> {
 
   push(payload: T): void {
     if (this.windowMs > 0) {
-      const parsed = contentDeltaPayloadSchema.safeParse(payload);
-      if (parsed.success) {
-        const event = parsed.data.event;
+      const event = asContentDeltaEvent(payload);
+      if (event) {
         const key = `${event.threadId}\0${event.streamKind}\0${event.subagentId ?? ""}`;
         const existing = this.pending.get(key);
         if (existing) {
@@ -65,8 +82,7 @@ export class SseDeltaBatcher<T> {
       }
     }
 
-    const env = threadIdEnvelopeSchema.safeParse(payload);
-    const threadId = env.success ? (env.data.threadId ?? env.data.event?.threadId) : undefined;
+    const threadId = frameThreadId(payload);
     if (threadId) {
       this.flushThread(threadId);
     } else if (this.pending.size > 0) {
@@ -116,8 +132,9 @@ export class SseDeltaBatcher<T> {
 
   private emitEntry(entry: PendingDelta<T>): void {
     const mergedDelta = entry.chunks.join("");
-    // SAFETY: `entry.payload` is a wire SSE object matching `contentDeltaPayloadSchema`,
-    // and we preserve all caller fields while replacing `event.delta` with the coalesced text.
+    // SAFETY: `entry.payload` is a wire SSE object matching the runtime
+    // content-delta shape checked in `asContentDeltaEvent`, and we preserve
+    // all caller fields while replacing `event.delta` with the coalesced text.
     const nextPayload = {
       ...(entry.payload as object),
       event: {
