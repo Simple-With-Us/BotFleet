@@ -123,6 +123,90 @@ export function isMacAppPath(path) {
  * unit-tested on every run.  Rewiring the gate's own YAML should not cost a
  * macOS runner.
  */
+/**
+ * The native release inputs, as GitHub path filter patterns.
+ *
+ * The native Mac release starts on a main merge that touches these paths,
+ * and the coalescer inside the release gate asks the same question when it
+ * decides whether a newer head supersedes a running release.  Two matchers
+ * that answer it differently would let two releases run for one tree, so
+ * the answer lives here once:  this list is the scope, isNativeReleasePath
+ * is the predicate,  and the workflow's own path filter and its coalescer
+ * regex are checked against it by scripts/native-release-scope.node-test.mjs.
+ *
+ * The scope is the Mac CI composition scope (isMacAppPath) plus this
+ * workflow's own file:  a change that makes the Mac app rebuild has to be
+ * able to start a release,  and a change that cannot must not.
+ */
+export const NATIVE_RELEASE_PATTERNS = [
+  "ios/MacApp/**",
+  "ios/MacUpdater/**",
+  "ios/Assets.xcassets/**",
+  "ios/Sources/**",
+  // ThreadFactsStrip lives under App/ but project.yml compiles it into
+  // BotFleetMac too, so it is a Mac composition input.
+  "ios/App/ThreadFactsStrip.swift",
+  "ios/App/ThreadFactsStrip.swift/**",
+  // AnimatedWebPAvatar lives under Shared/ but project.yml compiles
+  // it into BotFleetMac too, so it is a Mac composition input.
+  "ios/Shared/AnimatedWebPAvatar.swift",
+  "ios/Shared/AnimatedWebPAvatar.swift/**",
+  // The local package manifest and its resolution files are the
+  // CompanionCore inputs;  a change to either changes the Mac binary.
+  "ios/Package.swift",
+  "ios/**/Package.resolved",
+  "ios/project.yml",
+  // The composition's own wiring,  including the classifier itself.
+  "scripts/ci-change-scope.mjs",
+  "scripts/ci-scope-diff.sh",
+  "scripts/ios-**",
+  ".github/workflows/ci.yml",
+  ".github/workflows/native-mac-release.yml",
+];
+
+/**
+ * A GitHub path filter pattern,  matched the way GitHub matches it:  `*`
+ * stops at a slash,  `**` crosses one,  and `?` is a single character that
+ * is not a slash.  The path filters in a workflow are the only place this
+ * vocabulary exists,  so the release scope has to speak it too.
+ */
+export function matchesGitHubPathPattern(path, pattern) {
+  let source = "";
+  let index = 0;
+  while (index < pattern.length) {
+    const character = pattern[index];
+    if (character === "*") {
+      if (pattern[index + 1] === "*") {
+        index += 2;
+        if (pattern[index] === "/") {
+          // "**/" matches zero or more whole path segments.
+          index += 1;
+          source += "(?:[^/]+/)*";
+        } else {
+          source += ".*";
+        }
+      } else {
+        source += "[^/]*";
+        index += 1;
+      }
+      continue;
+    }
+    if (character === "?") {
+      source += "[^/]";
+      index += 1;
+      continue;
+    }
+    source += character.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    index += 1;
+  }
+  return new RegExp(`^${source}$`).test(path);
+}
+
+/** Does this path touch the native release inputs? */
+export function isNativeReleasePath(path) {
+  return NATIVE_RELEASE_PATTERNS.some((pattern) => matchesGitHubPathPattern(path, pattern));
+}
+
 export function isMacPackagingPath(path) {
   return (
     isPackagingPath(path) ||
