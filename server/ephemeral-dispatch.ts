@@ -6,6 +6,8 @@
  *  and sends an empty transcript.  Classify, gate, and Designer UI-pass
  *  wakes take this path without an extra settings flag. */
 
+import { fleetSshSystemPrompt } from "./computer-grants.ts";
+
 export interface EphemeralResultDelivery {
   ownerThreadId: string;
   ephemeralThreadId: string;
@@ -109,8 +111,11 @@ export interface EphemeralPromptSection {
 }
 
 /** System-prompt sections for a one-shot wake: identity, the one-shot rule,
- *  and the untrusted-data note for whatever triggered it.  No peer roster
- *  and no tool catalog. */
+ *  the standing Fleet SSH line, and the untrusted-data note for whatever
+ *  triggered it.  No peer roster and no tool catalog.  The Fleet SSH section
+ *  is the same standing line the regular and group lanes carry: a one-shot
+ *  bot is still a fleet bot, and the line is stable, so it stays in the
+ *  cacheable prefix ahead of the volatile automation note. */
 export function ephemeralPromptSections(input: {
   persona: string;
   automationNote: string;
@@ -118,6 +123,7 @@ export function ephemeralPromptSections(input: {
   return [
     { id: "persona", label: "Identity", text: input.persona },
     { id: "ephemeral", label: "One-shot", text: EPHEMERAL_DISPATCH_NOTE },
+    { id: "fleet-ssh", label: "Fleet SSH", text: fleetSshSystemPrompt() },
     { id: "automation", label: "Automation source", text: input.automationNote },
   ];
 }
