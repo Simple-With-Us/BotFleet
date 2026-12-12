@@ -19,6 +19,15 @@ final class EngineDisplayNameTests: XCTestCase {
         XCTAssertEqual(instance.settingsDisplayName, "ASCII.dev Box")
     }
 
+    func testEngineDisplayNamesFollowOwnerNamingRuling() throws {
+        let cursor = try decodeInstance(#"{"instanceId":"cursor","driverKind":"cursorAgent"}"#)
+        XCTAssertEqual(cursor.settingsDisplayName, "Cursor / Grok Build")
+        XCTAssertEqual(ProviderMarkRouting.displayName(for: "cursorAgent"), "Cursor / Grok Build")
+        XCTAssertEqual(EngineMatrixRegistry.descriptor(for: .cursor).displayName, "Cursor / Grok Build")
+        XCTAssertEqual(EngineMatrixRegistry.descriptor(for: .dsh).displayName, "DeepSeek")
+        XCTAssertEqual(EngineMatrixRegistry.descriptor(for: .grokAcp).displayName, "Grok")
+    }
+
     private func decodeInstance(_ fields: String) throws -> Instance {
         // Every field but the two under test is boilerplate the decoder needs.
         let open = fields.dropLast()

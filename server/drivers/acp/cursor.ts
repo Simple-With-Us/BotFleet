@@ -487,7 +487,7 @@ export function classifyCursorError(error: unknown): ProviderErrorCode | undefin
 
 const support = (run: typeof execCli): AcpSupport => ({
   driverKind: "cursorAgent",
-  displayName: "Cursor",
+  displayName: "Cursor / Grok Build",
   models: STATIC_CURSOR_MODELS,
   // Cursor and other coding agents can both install a generic `agent` shim.
   // Cursor's compatibility alias is unambiguous and ships with the same CLI.

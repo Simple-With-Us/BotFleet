@@ -2132,6 +2132,77 @@ export class Store {
     return { messages: messages.slice(start), hasMore: start > 0, activeLeafId };
   }
 
+  /** Batch-read the newest `limit` messages for many threads at once (e.g.
+   * `GET /api/bots?messages=N`), avoiding N individual queries and avoiding
+   * hydrating cold transcripts into the LRU cache. Falls back to `messagesTail`
+   * for threads that have not been migrated from legacy JSON yet or carry rows
+   * predating per-message `parentId`. */
+  messagesTails(
+    threadIds: readonly string[],
+    limit: number,
+  ): Map<string, { messages: Message[]; hasMore: boolean; activeLeafId: string | null }> {
+    const out = new Map<string, { messages: Message[]; hasMore: boolean; activeLeafId: string | null }>();
+    const coldIds: string[] = [];
+    for (const threadId of new Set(threadIds)) {
+      const state = this.threads.get(threadId);
+      if (state) {
+        const start = Math.max(0, state.messages.length - limit);
+        out.set(threadId, {
+          messages: state.messages.slice(start),
+          hasMore: start > 0,
+          activeLeafId: state.activeLeafId,
+        });
+      } else {
+        coldIds.push(threadId);
+      }
+    }
+    if (coldIds.length === 0) return out;
+
+    const batched = mdb.readThreadsTail(coldIds, limit + 1);
+    const leaves = mdb.readActiveLeaves(coldIds);
+    for (const threadId of coldIds) {
+      const rows = batched.get(threadId) ?? [];
+      if (rows.length === 0) {
+        // Could be an empty thread or an unimported legacy JSON file — let
+        // messagesTail run the one-time legacy import when needed.
+        out.set(threadId, this.messagesTail(threadId, limit));
+        continue;
+      }
+      const hasMore = rows.length > limit;
+      const page = hasMore ? rows.slice(rows.length - limit) : rows;
+      const legacyRows = page.some((m) => m.parentId === undefined);
+      if (!hasMore || legacyRows) {
+        const state = this.cacheThread(
+          threadId,
+          legacyRows
+            ? mdb.readThread(threadId, messagesFile(threadId))
+            : { messages: page, activeLeafId: leaves.get(threadId) ?? null },
+        );
+        const start = Math.max(0, state.messages.length - limit);
+        out.set(threadId, {
+          messages: state.messages.slice(start),
+          hasMore: start > 0,
+          activeLeafId: state.activeLeafId,
+        });
+      } else {
+        out.set(threadId, {
+          messages: page,
+          hasMore: true,
+          activeLeafId: leaves.get(threadId) ?? page.at(-1)?.id ?? null,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Read a thread's `activeLeafId` without hydrating a cold DB-backed thread. */
+  activeLeafTransient(threadId: string): string | null {
+    const warm = this.threads.get(threadId);
+    if (warm) return warm.activeLeafId;
+    if (mdb.hasThreadRows(threadId)) return mdb.readActiveLeaf(threadId) ?? mdb.readNewestMessageId(threadId);
+    return this.thread(threadId).activeLeafId;
+  }
+
   /** Test-only: whether a thread's messages are currently warm in the LRU,
    * so a test can prove a bounded read stayed bounded (or that eviction
    * actually happened) without depending on internal call counts. Reads
@@ -2408,6 +2479,18 @@ export class Store {
       return this.thread(threadId).messages.some((m) => m.id === messageId);
     }
     return mdb.readMessageById(threadId, messageId) !== null;
+  }
+
+  /** Read one message by id without hydrating a cold DB-backed thread.
+   * Falls back to the hydrating read only for threads that have not yet been
+   * imported from their legacy JSON file. */
+  messageById(threadId: string, messageId: string): Message | null {
+    const warm = this.threads.get(threadId);
+    if (warm) return warm.messages.find((m) => m.id === messageId) ?? null;
+    if (!mdb.hasThreadRows(threadId)) {
+      return this.thread(threadId).messages.find((m) => m.id === messageId) ?? null;
+    }
+    return mdb.readMessageById(threadId, messageId);
   }
 
   patchMessage(threadId: string, messageId: string, patch: Partial<Message>): Message | null {

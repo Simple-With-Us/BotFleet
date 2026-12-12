@@ -1031,7 +1031,7 @@ public struct Instance: Codable, Hashable, Identifiable, Sendable {
         case "grok", "grokAgent": return "Grok"
         case "codex": return "Codex"
         case "antigravity", "antigravityAgent": return "Antigravity"
-        case "cursor", "cursorAgent": return "Cursor"
+        case "cursor", "cursorAgent": return "Cursor / Grok Build"
         case "minimax", "minimaxAgent": return "MiniMax"
         case "kimi": return "Kimi"
         case "droid": return "Droid"

@@ -13,9 +13,20 @@
 import { chmodSync, closeSync, existsSync, openSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 
 import { DATA_DIR } from "./config.ts";
 import type { Message } from "./store.ts";
+
+const UserVersionRow = z.object({ user_version: z.number().int() });
+export type UserVersionRow = z.infer<typeof UserVersionRow>;
+const ActiveLeafRow = z.object({ active_leaf_id: z.string().nullable() });
+export type ActiveLeafRow = z.infer<typeof ActiveLeafRow>;
+const ActiveLeafBatchRow = z.object({
+  thread_id: z.string(),
+  active_leaf_id: z.string().nullable(),
+});
+export type ActiveLeafBatchRow = z.infer<typeof ActiveLeafBatchRow>;
 
 const DB_FILE = () => join(DATA_DIR, "messages.db");
 
@@ -77,7 +88,15 @@ function open(): DatabaseSync {
     );
   `);
   ensureSearchColumns(db);
-  backfillRunningHelpers(db);
+  // Gate the legacy running_helpers backfill behind PRAGMA user_version so a
+  // clean boot (where 0 helpers are running) never re-runs a full-table LIKE
+  // scan across `messages`.
+  const parsedVersion = UserVersionRow.safeParse(db.prepare("PRAGMA user_version").get());
+  const version = parsedVersion.success ? parsedVersion.data.user_version : 0;
+  if (version < 1) {
+    backfillRunningHelpers(db);
+    db.exec("PRAGMA user_version = 1");
+  }
   return db;
 }
 
@@ -298,6 +317,45 @@ export function readThreadSummary(threadId: string, legacyFile?: string): Thread
     messageCount: countRow.n,
     startedAt: firstRow?.at,
   });
+}
+
+/** Read `active_leaf_id` for one thread without hydrating its messages. */
+export function readActiveLeaf(threadId: string): string | null {
+  const parsed = ActiveLeafRow.safeParse(
+    db().prepare("SELECT active_leaf_id FROM thread_state WHERE thread_id = ?").get(threadId),
+  );
+  return parsed.success ? parsed.data.active_leaf_id : null;
+}
+
+/** The newest message id for one thread, read at the SQL boundary — the
+ * fallback leaf for a thread whose `thread_state` row is missing or holds
+ * a null leaf (a pre-branching legacy import stores exactly that), matching
+ * the default `Store.cacheThread` and `activePathIds` already apply. */
+export function readNewestMessageId(threadId: string): string | null {
+  // SAFETY: `id` is a TEXT NOT NULL column on `messages`; `.get` returns
+  // undefined when the thread has no rows.
+  const row = db()
+    .prepare("SELECT id FROM messages WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1")
+    .get(threadId) as { id: string } | undefined;
+  return row?.id ?? null;
+}
+
+/** Batch read `active_leaf_id` for multiple threads in one SQL query. */
+export function readActiveLeaves(threadIds: readonly string[]): Map<string, string | null> {
+  const result = new Map<string, string | null>();
+  const uniqueIds = Array.from(new Set(threadIds));
+  if (uniqueIds.length === 0) return result;
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  const rawRows = db()
+    .prepare(`SELECT thread_id, active_leaf_id FROM thread_state WHERE thread_id IN (${placeholders})`)
+    .all(...uniqueIds);
+  for (const raw of rawRows) {
+    const parsed = ActiveLeafBatchRow.safeParse(raw);
+    if (parsed.success) {
+      result.set(parsed.data.thread_id, parsed.data.active_leaf_id);
+    }
+  }
+  return result;
 }
 
 /** One message by id, without hydrating its thread — the boot helper sweep

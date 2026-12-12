@@ -301,7 +301,7 @@ public enum EngineMatrixRegistry {
         ),
         .grokAcp: EngineDriverDescriptor(
             id: .grokAcp,
-            displayName: "Grok CLI",
+            displayName: "Grok",
             driverKind: "grokAgent",
             executable: "grok",
             baseArguments: ["agent", "stdio"],
@@ -351,7 +351,7 @@ public enum EngineMatrixRegistry {
         ),
         .cursor: EngineDriverDescriptor(
             id: .cursor,
-            displayName: "Cursor Agent",
+            displayName: "Cursor / Grok Build",
             driverKind: "cursorAgent",
             executable: "cursor-agent",
             baseArguments: ["acp"],
@@ -381,7 +381,7 @@ public enum EngineMatrixRegistry {
         ),
         .dsh: EngineDriverDescriptor(
             id: .dsh,
-            displayName: "DeepSeek Harness",
+            displayName: "DeepSeek",
             driverKind: "dshAgent",
             executable: "dsh",
             baseArguments: ["--profile", "acp"],

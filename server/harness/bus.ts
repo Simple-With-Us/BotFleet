@@ -237,20 +237,26 @@ export class EventBus {
     // costs a reader the end of one record and costs a subscriber nothing,
     // and it is the difference between bounded work per event and eight
     // global regexes over however many megabytes a tool just read.
-    const pendingWarning = this.pendingLogWarnings.get(event.threadId);
-    const carriesWarning = pendingWarning !== undefined && !this.warningsInFlight.has(event.threadId);
-    const persistedEvents = carriesWarning ? [pendingWarning, event] : [event];
-    const line = persistedEvents.map((entry) => JSON.stringify(redactSecretsForLog(entry))).join("\n") + "\n";
-    if (carriesWarning) this.warningsInFlight.add(event.threadId);
-    // Queued, never written here.  The bus publishes on the harness's only
-    // thread; an `appendFileSync` of a 5 MB record used to hold every other
-    // bot's turn, the SSE fan-out and `/api/health` behind it.  The queue is
-    // bounded and drops its oldest entries rather than growing or blocking,
-    // and the marker below is how a reader learns a record went missing.
-    // Rotation at EVENTS_LOG_MAX_BYTES still happens inside the write, and
-    // the injected writer is still the one that touches disk, so a test that
-    // fails the write fails it exactly where it used to.
-    this.writes.enqueue(join(EVENTS_DIR, `${event.threadId}.ndjson`), line, { event, carriesWarning });
+    // Skip disk-teeing `content.delta` chunks: they account for ~75% of raw log
+    // bytes, are superseded by the settled `item.completed` record, and are
+    // already filtered out on every log reader (`thread-events.ts`). Live
+    // subscribers still receive every delta unmodified below.
+    if (event.type !== "content.delta") {
+      const pendingWarning = this.pendingLogWarnings.get(event.threadId);
+      const carriesWarning = pendingWarning !== undefined && !this.warningsInFlight.has(event.threadId);
+      const persistedEvents = carriesWarning ? [pendingWarning, event] : [event];
+      const line = persistedEvents.map((entry) => JSON.stringify(redactSecretsForLog(entry))).join("\n") + "\n";
+      if (carriesWarning) this.warningsInFlight.add(event.threadId);
+      // Queued, never written here.  The bus publishes on the harness's only
+      // thread; an `appendFileSync` of a 5 MB record used to hold every other
+      // bot's turn, the SSE fan-out and `/api/health` behind it.  The queue is
+      // bounded and drops its oldest entries rather than growing or blocking,
+      // and the marker below is how a reader learns a record went missing.
+      // Rotation at EVENTS_LOG_MAX_BYTES still happens inside the write, and
+      // the injected writer is still the one that touches disk, so a test that
+      // fails the write fails it exactly where it used to.
+      this.writes.enqueue(join(EVENTS_DIR, `${event.threadId}.ndjson`), line, { event, carriesWarning });
+    }
     this.deliver(event);
   }
 
