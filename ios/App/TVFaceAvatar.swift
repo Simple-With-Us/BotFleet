@@ -299,13 +299,15 @@ struct TVFaceAvatar: View {
                     url: packURL,
                     state: state.rawValue,
                     size: size,
-                    animated: animated
+                    animated: animated,
+                    onFailure: {
+                        // A failed pack load falls back to the multi-GIF
+                        // player (and from there to BotMascot), so the
+                        // avatar never stays blank.
+                        oneFileFailed = true
+                        player.play(state: state, animated: animated)
+                    }
                 )
-                // If the pack never paints, fall through after a short delay via
-                // onChange of failure is handled by the multi-GIF path when the
-                // parent sets oneFileFailed — the pack view shows ProgressView
-                // until load fails empty; we keep multi-GIF as second chance
-                // only when registry returns nil.
             } else if player.failed {
                 BotMascot(color: color, size: size, state: state, animated: animated)
             } else if let data = player.imageData {
@@ -330,9 +332,12 @@ struct TVFaceAvatar: View {
         }
         .onChange(of: color) { _, new in
             oneFileFailed = false
-            if TVFaceOneFilePacks.packURL(color: new, state: state.rawValue, host: oneFileHost) == nil {
-                player.setColor(new, animated: animated)
-            }
+            // Always update the GIF player's color, even when the new color
+            // also has a pack: otherwise a later state without a pack (or a
+            // pack failure) plays GIFs for the stale color.  setColor
+            // replays the current expression itself, so no extra play call
+            // is needed when the GIF path is the visible one.
+            player.setColor(new, animated: animated)
         }
         .onChange(of: animated) { _, new in
             if oneFileURL == nil {

@@ -28,14 +28,23 @@ public final class OneFileAvatarPlayer: ObservableObject {
     private var delayMs = 83
     private var task: Task<Void, Never>?
     private var previousState: String?
-    private var frameCache: [Int: AvatarPlatformImage] = [:]
+    /// Decoded frames are shared by every player instance and bounded by
+    /// total cost: a fleet list can hold dozens of avatars, and per-instance
+    /// caches each retained the full pack's frames.  Keys carry the pack
+    /// bytes' hash so two packs never alias a frame index.
+    private static let frameCache: NSCache<NSString, AvatarPlatformImage> = {
+        let cache = NSCache<NSString, AvatarPlatformImage>()
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+    private var packKey = ""
 
     public init() {}
 
     public func load(data: Data) {
         task?.cancel()
         bytes = data
-        frameCache.removeAll()
+        packKey = "\(data.count)-\(data.hashValue)"
         failed = false
         currentImage = nil
         manifest = AvatarWebP.extractManifest(from: data)
@@ -117,22 +126,23 @@ public final class OneFileAvatarPlayer: ObservableObject {
 
     private func showFrame(_ index: Int) {
         let idx = max(0, min(index, frameCount - 1))
-        if let cached = frameCache[idx] {
+        let key = "\(packKey)#\(idx)" as NSString
+        if let cached = Self.frameCache.object(forKey: key) {
             currentImage = cached
             return
         }
         guard let source else { return }
         guard let cg = CGImageSourceCreateImageAtIndex(source, idx, nil) else { return }
         let image = platformImage(from: cg)
-        frameCache[idx] = image
+        Self.frameCache.setObject(image, forKey: key, cost: cg.width * cg.height * 4)
         currentImage = image
     }
 }
 
 #if canImport(UIKit)
-private typealias AvatarPlatformImage = UIImage
+public typealias AvatarPlatformImage = UIImage
 #elseif canImport(AppKit)
-private typealias AvatarPlatformImage = NSImage
+public typealias AvatarPlatformImage = NSImage
 #endif
 
 private func platformImage(from cg: CGImage) -> AvatarPlatformImage {
@@ -149,15 +159,19 @@ public struct AnimatedWebPAvatar: View {
     let state: String
     let size: CGFloat
     var animated: Bool = true
+    /// Called when the pack cannot be loaded or decoded, so the host view
+    /// can fall back (TVFaceAvatar switches to its multi-GIF player).
+    var onFailure: (() -> Void)? = nil
 
     @StateObject private var player = OneFileAvatarPlayer()
     @State private var loadFailed = false
 
-    public init(url: URL, state: String, size: CGFloat, animated: Bool = true) {
+    public init(url: URL, state: String, size: CGFloat, animated: Bool = true, onFailure: (() -> Void)? = nil) {
         self.url = url
         self.state = state
         self.size = size
         self.animated = animated
+        self.onFailure = onFailure
     }
 
     public var body: some View {
@@ -207,6 +221,12 @@ public struct AnimatedWebPAvatar: View {
         }
         .onChange(of: state) { _, new in
             player.setState(new, animated: animated)
+        }
+        .onChange(of: player.failed) { _, failed in
+            if failed { onFailure?() }
+        }
+        .onChange(of: loadFailed) { _, failed in
+            if failed { onFailure?() }
         }
         .onChange(of: animated) { _, new in
             player.setState(state, animated: new)
