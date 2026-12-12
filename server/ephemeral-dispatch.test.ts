@@ -186,9 +186,20 @@ describe("ephemeral prompt prefix", () => {
     expect(built.text).not.toContain("list_bots");
     expect(built.text).not.toContain("coordinate_bots");
     expect(built.text).not.toContain("composio");
-    expect(built.sections.map((section) => section.id)).toEqual(["persona", "ephemeral", "automation"]);
+    expect(built.sections.map((section) => section.id)).toEqual(["persona", "ephemeral", "fleet-ssh", "automation"]);
     expect(built.sections.find((section) => section.id === "ephemeral")?.volatile).toBe(false);
+    expect(built.sections.find((section) => section.id === "fleet-ssh")?.volatile).toBe(false);
     expect(built.sections.find((section) => section.id === "automation")?.volatile).toBe(true);
+  });
+
+  it("carries the standing Fleet SSH line on a one-shot wake", () => {
+    const built = buildSystemPrompt(ephemeralPromptSections({
+      persona: "You are Pixel, a bot in BotFleet.",
+      automationNote: " This task was triggered by an authenticated external webhook.",
+    }));
+    expect(built.text).toContain("SSH from any of them to any other");
+    expect(built.text).toContain("never borrow another seat's key, token, or session");
+    expect(built.stable).toContain("SSH from any of them to any other");
   });
 
   it("unmounts the roster and extra catalogs and leaves computer mounts", () => {
