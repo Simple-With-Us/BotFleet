@@ -1224,6 +1224,30 @@ test("post-sync tf-ready fails fast when apps.json metadata is incomplete", () =
   }
 });
 
+test("TestFlight approval is bound to a successful exact-build response and its linked beta detail", async () => {
+  const { readExactBuildBetaDetail } = await import("./ios-fleet/asc-api.mjs");
+  const detail = (id, externalBuildState) => ({ type: "buildBetaDetails", id, attributes: { externalBuildState } });
+  const pending = detail("target-detail", "WAITING_FOR_BETA_REVIEW");
+  const older = detail("older-detail", "IN_BETA_TESTING");
+  const fixture = (included) => ({ ok: true, parsed: { data: {
+    type: "builds", id: "target", attributes: { processingState: "VALID", expired: false },
+    relationships: { buildBetaDetail: { data: { type: "buildBetaDetails", id: "target-detail" } } }
+  }, included } });
+  assert.match(readExactBuildBetaDetail({ ...fixture([pending]), ok: false }, "target").error, /read failed/);
+  assert.match(readExactBuildBetaDetail(fixture([older]), "other-build").error, /identity/);
+  assert.match(readExactBuildBetaDetail(fixture([older]), "target").error, /missing or ambiguous/);
+  assert.match(readExactBuildBetaDetail(fixture([pending, detail("target-detail", "IN_BETA_TESTING")]), "target").error, /ambiguous/);
+  const noLink = fixture([older, pending]);
+  delete noLink.parsed.data.relationships;
+  assert.match(readExactBuildBetaDetail(noLink, "target").error, /relationship/);
+  assert.equal(readExactBuildBetaDetail(fixture([older, pending]), "target").detail.externalBuildState, "WAITING_FOR_BETA_REVIEW");
+  assert.equal(readExactBuildBetaDetail(fixture([detail("target-detail", "IN_BETA_TESTING")]), "target").detail.externalBuildState, "IN_BETA_TESTING");
+  noLink.parsed.data.attributes.processingState = "PROCESSING";
+  assert.deepEqual(readExactBuildBetaDetail(noLink, "target"), { processing: true });
+  noLink.parsed.data.attributes.expired = true;
+  assert.equal(readExactBuildBetaDetail(noLink, "target").invalid, true);
+});
+
 test("exact TestFlight readiness requires approval, validity and reachability of the same build in the same group", async () => {
   const { exactExternalReadiness } = await import("./ios-fleet/asc-api.mjs");
   const group = (id, isInternalGroup, publicLinkEnabled) => ({ id, type: "betaGroups", attributes: { isInternalGroup, publicLinkEnabled } });
@@ -1254,7 +1278,7 @@ test("exact TestFlight readiness requires approval, validity and reachability of
   assert.equal((await run({ attrs: { expired: undefined }, noReads: true })).rc, 6);
   assert.equal((await run({ routes: { "/v1/betaGroups/g1/builds": ok(older) } })).rc, 5);
   assert.equal((await run({ routes: { "/v1/betaGroups/g1/builds": deny } })).rc, 6);
-  assert.equal((await run({ groups: [group("g1", true, true), group("g2", undefined, true)], noReads: false })).rc, 5);
+  assert.equal((await run({ groups: [group("g1", true, true), group("g2", undefined, true)], noReads: false })).rc, 6);
   const page2 = "/v1/betaGroups/g1/builds-page2";
   const exact = await run({ routes: { "/v1/betaGroups/g1/builds": ok(older, page2), [page2]: ok(target) } });
   assert.equal(exact.rc, 0);

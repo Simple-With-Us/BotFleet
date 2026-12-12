@@ -815,14 +815,18 @@ export async function externalInstallability({ api, appId, buildId }) {
     if (!groups.ok) return unreadable(groups.error);
     let firstError;
     for (const group of groups.rows) {
-      if (group.attributes?.isInternalGroup !== false || !group.id) continue;
+      if (group.attributes?.isInternalGroup === true) continue;
+      if (group.attributes?.isInternalGroup !== false || group.type !== "betaGroups" || !group.id) {
+        firstError ||= "external group identity or classification unreadable";
+        continue;
+      }
       try {
         const builds = await ascAllRows({ api, strict: true, url: `/v1/betaGroups/${group.id}/builds?limit=200&fields[builds]=version` });
         if (!builds.ok) {
           firstError ||= builds.error;
           continue;
         }
-        if (!builds.rows.some((build) => build.id === buildId)) continue;
+        if (!builds.rows.some((build) => build.type === "builds" && build.id === buildId)) continue;
         if (group.attributes?.publicLinkEnabled === true) {
           return { ok: true, installable: true, groupId: group.id, detail: "exact build assigned to external group with enabled public link" };
         }
@@ -846,7 +850,34 @@ export async function externalInstallability({ api, appId, buildId }) {
   }
 }
 
+// Validate that the included approval belongs to the same primary build.
+export function readExactBuildBetaDetail(response, buildId) {
+  if (!response?.ok) return { error: "exact build read failed" };
+  const primary = response.parsed?.data;
+  if (primary?.type !== "builds" || primary.id !== buildId || !isAscRow(primary)) {
+    return { error: "exact build identity could not be verified" };
+  }
+  const attrs = primary.attributes;
+  if (attrs.expired === true || ["FAILED", "INVALID"].includes(attrs.processingState)) {
+    return { attrs, detail: {}, invalid: true };
+  }
+  if (attrs.processingState === "PROCESSING") return { processing: true };
+  const link = primary.relationships?.buildBetaDetail?.data;
+  const included = response.parsed?.included;
+  if (link?.type !== "buildBetaDetails" || typeof link.id !== "string" || !link.id || !Array.isArray(included)) {
+    return { error: "exact build beta detail relationship was not verified" };
+  }
+  const matches = included.filter((row) => row?.type === link.type && row.id === link.id);
+  if (matches.length !== 1 || !isAscRow(matches[0])) {
+    return { error: "exact build beta detail was missing or ambiguous" };
+  }
+  return { attrs, detail: matches[0].attributes };
+}
+
 export async function exactExternalReadiness({ api, appId, buildId, attrs, externalState }) {
+  if (attrs?.expired === true || ["FAILED", "INVALID"].includes(attrs?.processingState)) {
+    return { rc: 8, reason: "exact build is expired or not valid" };
+  }
   if (!externalState || !attrs?.processingState || typeof attrs.expired !== "boolean") {
     return { rc: 6, reason: "build validity or external approval unreadable" };
   }
@@ -2417,29 +2448,33 @@ async function main() {
     while (pollNo === 0 || Date.now() < deadline) {
       pollNo++;
       const again = await api("GET", `/v1/builds/${buildId}?include=buildBetaDetail`);
-      const attrs = again.parsed?.data?.attributes || {};
-      const detail = (again.parsed?.included || []).find((x) => x.type === "buildBetaDetails")?.attributes || {};
+      const evidence = readExactBuildBetaDetail(again, buildId);
+      if (evidence.error) {
+        console.error(`ensure-tf-ready: ${evidence.error}`);
+        console.log(JSON.stringify({ ok: false, buildId, version, externalInstallPath: null }));
+        process.exit(6);
+      }
+      if (evidence.processing) {
+        await sleep(POLL_MS);
+        continue;
+      }
+      const { attrs, detail } = evidence;
       const state = detail.internalBuildState || "";
       const externalState = detail.externalBuildState || "";
       console.error(`ensure-tf-ready: poll ${pollNo} enc=${attrs.usesNonExemptEncryption} internal=${state} external=${externalState || "unknown"}`);
-      if (attrs.processingState === "VALID" || attrs.expired === true ||
-          attrs.processingState === "FAILED" || attrs.processingState === "INVALID" ||
-          state === "IN_BETA_TESTING" || state === "READY_FOR_BETA_TESTING") {
-        const readiness = await exactExternalReadiness({ api, appId, buildId, attrs, externalState });
-        console.error(`ensure-tf-ready: ${readiness.reason}`);
-        console.log(JSON.stringify({
-          ok: readiness.rc === 0,
-          buildId,
-          version,
-          internalBuildState: state,
-          externalBuildState: externalState || null,
-          externalGroupId: readiness.groupId || null,
-          usesNonExemptEncryption: attrs.usesNonExemptEncryption,
-          externalInstallPath: readiness.rc === 6 ? null : readiness.rc === 0
-        }));
-        process.exit(readiness.rc);
-      }
-      await sleep(POLL_MS);
+      const readiness = await exactExternalReadiness({ api, appId, buildId, attrs, externalState });
+      console.error(`ensure-tf-ready: ${readiness.reason}`);
+      console.log(JSON.stringify({
+        ok: readiness.rc === 0,
+        buildId,
+        version,
+        internalBuildState: state,
+        externalBuildState: externalState || null,
+        externalGroupId: readiness.groupId || null,
+        usesNonExemptEncryption: attrs.usesNonExemptEncryption,
+        externalInstallPath: readiness.rc === 6 ? null : readiness.rc === 0
+      }));
+      process.exit(readiness.rc);
     }
     console.error("ensure-tf-ready: timed out waiting for IN_BETA_TESTING (upload may still be processing)");
     console.log(JSON.stringify({ ok: false, buildId, version, timedOut: true }));
