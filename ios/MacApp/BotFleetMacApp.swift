@@ -305,21 +305,19 @@ struct BotFleetMacApp: App {
                       ? "The server controls answer only to the harness on this Mac."
                       : "Shut down the BotFleet Server and Local VM on this Mac.")
 
-                let vmController = session.shownHost.endpointLabel(thisMacLabel: "This Mac")
-
-                Button("Start Shared VM · \(vmController)") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Start Shared VM")) {
                     Task { await session.startSharedVM() }
                 }
                 .disabled(!(session.controlStatus?.canStartSharedVM ?? false) || session.isControllingVM)
                 .help("Start the shared Local VM")
 
-                Button("Restart Shared VM · \(vmController)") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Restart Shared VM")) {
                     Task { await session.restartSharedVM() }
                 }
                 .disabled(!(session.controlStatus?.canRestartSharedVM ?? false) || session.isControllingVM)
                 .help("Recreate and restart the shared Local VM")
 
-                Button("Stop Local VMs · \(vmController)") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Stop Local VMs")) {
                     Task { await session.stopLocalVMs() }
                 }
                 //  The stop route stops every VM the harness manages, so the
@@ -327,19 +325,19 @@ struct BotFleetMacApp: App {
                 .disabled((session.controlStatus?.runningVMCount ?? 0) == 0 || session.isControllingVM)
                 .help("Stop the Local VMs managed by BotFleet")
 
-                Button("Start Remote VM · \(vmController)") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Start Remote VM")) {
                     Task { await session.startSharedRemoteVM() }
                 }
                 .disabled(!(session.controlStatus?.canStartSharedRemoteVM ?? false) || session.isControllingVM)
                 .help("Start the shared Remote / Cloud VM")
 
-                Button("Restart Remote VM · \(vmController)") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Restart Remote VM")) {
                     Task { await session.restartSharedRemoteVM() }
                 }
                 .disabled(!(session.controlStatus?.canRestartSharedRemoteVM ?? false) || session.isControllingVM)
                 .help("Restart the shared Remote / Cloud VM")
 
-                Button("Stop Remote VMs · \(vmController)") {
+                Button(MacWindowRoute.loopbackVmCommandTitle("Stop Remote VMs")) {
                     Task { await session.stopRemoteVMs() }
                 }
                 .disabled((session.controlStatus?.runningRemoteVMCount ?? 0) == 0 || session.isControllingVM)
