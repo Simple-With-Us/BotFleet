@@ -17,6 +17,8 @@
 // A turn that is already running is never interrupted by switching Off.  The
 // gate is on STARTING work; it finishes what it began and nothing new follows.
 
+import { z } from "zod";
+
 import { joinRefusals } from "./peer-refusals.ts";
 
 /** Real U+00A0 plus a space: the repo's sentence gap for copy that a renderer
@@ -129,21 +131,30 @@ export interface FleetPowerSnapshot {
   botIds: string[];
 }
 
+/** The snapshot schema at the trust boundary.  Every field is checked by
+ *  the schema, never by a cast: a persisted file or a request body is
+ *  untrusted input, and only what the schema accepts is a snapshot. */
+const fleetPowerSnapshotSchema = z.looseObject({
+  version: z.literal(1),
+  takenAt: z.string().refine((takenAt) => !Number.isNaN(Date.parse(takenAt))),
+  botIds: z.array(z.string().min(1)),
+});
+
 /** Validate an untrusted value (the persisted file, a request body) as a
  *  snapshot.  Total: anything malformed is null, never a throw — a corrupt
- *  snapshot file must cost the owner one Power All Down, not the server. */
+ *  snapshot file must cost the owner one Power All Down, not the server.
+ *  Accepts `unknown` because callers reach this function with a
+ *  `JSON.parse` result that has no narrower type; the zod schema is the
+ *  only thing that narrows it. */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters
 export function parseFleetPowerSnapshot(value: unknown): FleetPowerSnapshot | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  if (record.version !== 1) return null;
-  if (typeof record.takenAt !== "string" || Number.isNaN(Date.parse(record.takenAt))) return null;
-  if (!Array.isArray(record.botIds)) return null;
+  const parsed = fleetPowerSnapshotSchema.safeParse(value);
+  if (!parsed.success) return null;
   const botIds: string[] = [];
-  for (const id of record.botIds) {
-    if (typeof id !== "string" || id.length === 0) return null;
+  for (const id of parsed.data.botIds) {
     if (!botIds.includes(id)) botIds.push(id);
   }
-  return { version: 1, takenAt: record.takenAt, botIds };
+  return { version: 1, takenAt: parsed.data.takenAt, botIds };
 }
 
 /** The two fleet switch labels.  Buttons are Title Case. */
