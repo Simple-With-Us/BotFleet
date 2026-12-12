@@ -864,7 +864,7 @@ export function readExactBuildBetaDetail(response, buildId) {
   if (attrs.processingState === "PROCESSING") return { processing: true };
   const link = primary.relationships?.buildBetaDetail?.data;
   const included = response.parsed?.included;
-  if (link?.type !== "buildBetaDetails" || typeof link.id !== "string" || !link.id || !Array.isArray(included)) {
+  if (link?.type !== "buildBetaDetails" || String(link.id) !== link.id || !link.id || !Array.isArray(included)) {
     return { error: "exact build beta detail relationship was not verified" };
   }
   const matches = included.filter((row) => row?.type === link.type && row.id === link.id);
@@ -878,7 +878,7 @@ export async function exactExternalReadiness({ api, appId, buildId, attrs, exter
   if (attrs?.expired === true || ["FAILED", "INVALID"].includes(attrs?.processingState)) {
     return { rc: 8, reason: "exact build is expired or not valid" };
   }
-  if (!externalState || !attrs?.processingState || typeof attrs.expired !== "boolean") {
+  if (!externalState || !attrs?.processingState || (attrs.expired !== false && attrs.expired !== true)) {
     return { rc: 6, reason: "build validity or external approval unreadable" };
   }
   if (attrs.processingState !== "VALID" || attrs.expired) {
