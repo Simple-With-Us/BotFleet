@@ -555,4 +555,14 @@ describe("message-db", () => {
     expect(cold.messageById(botA.threadId, "does-not-exist")).toBeNull();
     expect(cold.threadIsCachedForTests(botA.threadId)).toBe(false);
   });
+
+  it("activeLeafTransient falls back to the newest message for a cold thread with no stored leaf", () => {
+    insertMessage("t-leaf", msg("a", "one"));
+    insertMessage("t-leaf", msg("b", "two"));
+    const cold = new Store(selection);
+    expect(cold.threadIsCachedForTests("t-leaf")).toBe(false);
+    expect(cold.activeLeafTransient("t-leaf")).toBe("b");
+    // the bounded read did not hydrate the thread into the cache
+    expect(cold.threadIsCachedForTests("t-leaf")).toBe(false);
+  });
 });
