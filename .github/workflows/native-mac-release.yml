@@ -16,16 +16,17 @@
 # signatures), hashes and lengths AFTER stapling (stapling rewrites bytes),
 # and the build timestamp captured once by the archive job.
 #
-# The push trigger below (BF-2716) covers the paths the C-86 lesson
-# (BF-2486) recorded — ios/MacApp/**, ios/Sources/**, ios/project.yml and
-# this file — plus the remaining BotFleetMac composition inputs the Mac
-# CI classifier (scripts/ci-change-scope.mjs, isMacAppPath) tracks:
-# ios/MacUpdater/**, ios/Assets.xcassets/**, the one App file project.yml
-# compiles into BotFleetMac (ios/App/ThreadFactsStrip.swift), and the
-# local CompanionCore package inputs (ios/Package.swift and any
-# ios/**/Package.resolved).  A change to any of them changes the shipped
-# Mac app, so omitting one makes a native-only change unshippable.  A
-# main merge touching only those inputs starts the gated
+# The push trigger below (BF-2716) covers the native release scope:  the
+# Mac CI composition scope (isMacAppPath in
+# scripts/ci-change-scope.mjs) plus this workflow's own file.  The first
+# version of that scope was the C-86 lesson (BF-2486) — ios/MacApp/**,
+# ios/Sources/**, ios/project.yml and this file — and it was narrower
+# than the composition the Mac CI job actually builds,  so an updater,
+# asset,  shared-file or package change could not start a release.
+# scripts/native-release-scope.node-test.mjs proves that the path filter
+# below,  the coalescer regex in the gate and the composition scope
+# answer the same question for the same path.  A main merge touching
+# only those inputs starts the gated
 # release path: the gate job holds the run until the merge commit's own
 # required checks have passed on that exact SHA, coalesces rapid
 # successive merges into the newest passing one, and only then do the
@@ -43,9 +44,18 @@ on:
       - 'ios/Assets.xcassets/**'
       - 'ios/Sources/**'
       - 'ios/App/ThreadFactsStrip.swift'
+      - 'ios/App/ThreadFactsStrip.swift/**'
       - 'ios/Package.swift'
       - 'ios/**/Package.resolved'
       - 'ios/project.yml'
+      # The composition's own wiring.  The Mac CI job rebuilds the Mac app
+      # when any of these change (isMacAppPath in
+      # scripts/ci-change-scope.mjs tracks them),  so a release has to
+      # start for them too.
+      - 'scripts/ci-change-scope.mjs'
+      - 'scripts/ci-scope-diff.sh'
+      - 'scripts/ios-**'
+      - '.github/workflows/ci.yml'
       - '.github/workflows/native-mac-release.yml'
   workflow_dispatch:
     inputs:
@@ -159,7 +169,7 @@ jobs:
           # supersedes.
           range_touches_native() {
             gh api "repos/$repo/compare/$1...$2" --jq '.files[].filename' 2>/dev/null |
-              grep -Eq '^(ios/(MacApp|MacUpdater|Assets\.xcassets|Sources)/|ios/App/ThreadFactsStrip\.swift$|ios/Package\.swift$|ios/(.*/)?Package\.resolved$|ios/project\.yml$|\.github/workflows/native-mac-release\.yml$)' || return 1
+              grep -Eq '^(ios/(MacApp|MacUpdater|Assets\.xcassets|Sources)/.*|ios/App/ThreadFactsStrip\.swift(/.*)?|ios/Package\.swift|ios/(.*/)?Package\.resolved|ios/project\.yml|scripts/ci-change-scope\.mjs|scripts/ci-scope-diff\.sh|scripts/ios-.*|\.github/workflows/(ci\.yml|native-mac-release\.yml))$' || return 1
           }
 
           # The superseding head must have a release run of its own

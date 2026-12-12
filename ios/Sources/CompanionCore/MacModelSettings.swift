@@ -59,4 +59,56 @@ public enum MacModelSettings {
         }
         return nil
     }
+
+    /// The selection after choosing the model class that floats on the
+    /// newest model (the pickers' `latest:` choice): the class is kept, the
+    /// model resolves to the newest the engine offers, and an effort the
+    /// new model does not offer is dropped. The bot editor's picker
+    /// and the conversation header's model menu share this, so a choice
+    /// means the same thing in both places.
+    public static func choosingLatest(
+        _ classKey: String,
+        in instance: Instance,
+        from selection: ModelSelection
+    ) -> ModelSelection {
+        var next = selection
+        next.latest = classKey
+        if let resolved = ModelLineage.resolveClass(classKey, in: instance) {
+            next.model = resolved.resolvedId
+        }
+        return pruningEffort(next, in: instance)
+    }
+
+    /// The selection after choosing one concrete model: the class float is
+    /// cleared, and an effort the new model does not offer is dropped.
+    public static func choosingModel(
+        _ modelId: String,
+        in instance: Instance,
+        from selection: ModelSelection
+    ) -> ModelSelection {
+        var next = selection
+        next.latest = nil
+        next.model = modelId
+        return pruningEffort(next, in: instance)
+    }
+
+    /// The selection after choosing an effort level, or the engine default
+    /// when the choice is nil.  Choosing a model prunes an effort the new
+    /// model does not offer; choosing the effort itself does nothing else.
+    public static func choosingEffort(
+        _ effort: String?,
+        from selection: ModelSelection
+    ) -> ModelSelection {
+        var next = selection
+        next.effort = effort
+        return next
+    }
+
+    private static func pruningEffort(_ selection: ModelSelection, in instance: Instance) -> ModelSelection {
+        var next = selection
+        if let effort = next.effort, !instance.effortLevels(for: next.model).contains(effort) {
+            next.effort = nil
+        }
+        return next
+    }
 }

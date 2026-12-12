@@ -119,6 +119,51 @@ if set(checks) != expected or any(value is not True for value in checks.values()
 COMPOSER_REPORT
 }
 
+capture_chat_text_legibility() {
+  # BF-2785:  the transcript's three scaled roles, drawn at Medium and Extra
+  # Large with the reader's Bold Text setting off and on, measured by the ink
+  # the glyphs cover.  The simulator has no command that turns Bold Text on,
+  # so the harness sets the same environment value the platform publishes and
+  # reports what the device drew.
+  local container report png
+  container="$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)"
+  report="$container/Documents/chat-text-legibility.json"
+  png="$container/Documents/chat-text-legibility.png"
+  rm -f "$report" "$png"
+  xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
+  xcrun simctl launch "$UDID" "$BUNDLE_ID" -chat-text-legibility-preview
+  for (( attempt = 0; attempt < 30; attempt++ )); do
+    [[ -s "$report" ]] && break
+    sleep 1
+  done
+  test -s "$report"
+  test -s "$png"
+  cp "$png" "$ROOT/artifacts/ios-chat-text-legibility.png"
+  python3 - "$report" <<'LEGIBILITY_REPORT'
+import json, sys
+
+report = json.load(open(sys.argv[1]))
+print(json.dumps(report, sort_keys=True))
+
+expected = "the scaled chat text path renders heavier when the reader's Bold Text setting is on"
+checks = report.get("checks", {})
+if set(checks) != {expected} or checks.get(expected) is not True:
+    sys.exit("the scaled chat text path did not render heavier with the reader's Bold Text setting on")
+if report.get("passed") is not True:
+    sys.exit("the chat text legibility preview reported a failure")
+
+# Recompute the contract from the measured ink, so the gate does not trust
+# the app's own summary.
+pairs = report.get("pairs", [])
+scaled = [pair for pair in pairs if pair.get("kind") == "the transcript now" and pair.get("size") == "Extra Large"]
+if len(scaled) != 3:
+    sys.exit(f"expected three scaled roles at Extra Large, found {len(scaled)}")
+for pair in scaled:
+    if pair.get("on", 0) <= pair.get("off", 0):
+        sys.exit(f"{pair.get('role')} did not render heavier with Bold Text on ({pair.get('off')} -> {pair.get('on')})")
+LEGIBILITY_REPORT
+}
+
 capture_chat_keyboard_regression() {
   [[ "${BOTFLEET_VERIFY_CHAT_KEYBOARD:-0}" == "1" ]] || return 0
 
@@ -177,6 +222,7 @@ if [[ ! -f "$BASELINE" ]]; then
   echo "TV-Face iOS baseline missing at $BASELINE — captured fresh screenshot at $OUT for review."
   test -s "$OUT"
   capture_composer_regression
+  capture_chat_text_legibility
   capture_chat_keyboard_regression
   exit 0
 fi
@@ -311,4 +357,5 @@ print(f"TV-Face screenshot matches baseline {baseline_path}")
 PNG_COMPARE
 
 capture_composer_regression
+capture_chat_text_legibility
 capture_chat_keyboard_regression

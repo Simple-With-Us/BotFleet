@@ -131,9 +131,24 @@ struct ChatView: View {
         return session.state.viewingThreadId(forBotId: bot.id)
     }
 
-    /// Browsing a retained thread is read-only: the bot keeps working in
-    /// its active thread, and becoming the execution target stays gated on
-    /// the turn finishing, exactly as tab switching was.
+    /// Whether a non-active thread on screen can receive sends (`BF-2726`),
+    /// matching `MacSession.viewedThreadSendRoute` and `ConversationSendRoute`.
+    private var viewedThreadSendRoute: ConversationSendRoute? {
+        guard case .bot = current, viewedThreadId != nil else { return nil }
+        return ConversationSendRoute.route(
+            hasHarness: session.hasHarnessClient,
+            busy: current.busy,
+            supportsDirectConversationSend: session.supportsDirectConversationSend,
+            requiresActiveConversation: dictation.recordedWAV != nil
+        )
+    }
+
+    /// True when the composer should be shown for the conversation on screen.
+    private var canShowComposerForDisplayedThread: Bool {
+        !viewingOther || viewedThreadSendRoute != .readOnly
+    }
+
+    /// True when the user is viewing a retained (non-active) thread.
     private var viewingOther: Bool { viewedThreadId != nil }
 
     /// The transcript on screen: the viewed thread's own page while
@@ -306,10 +321,10 @@ struct ChatView: View {
             // While the Mac holds new work for an update, a message sent now
             // is saved and runs after the restart; this says so.
             UpdateHoldNotice()
-            // Browsing a retained thread is read-only, so there is no input
-            // under it: the draft, the queued chips and the send path all
-            // stay exactly where they were, on the active thread.
-            if !viewingOther {
+            // A viewed non-active thread keeps its own send route (`BF-2726`):
+            // while the bot works elsewhere, sends queue on the viewed thread;
+            // when idle, sending switches to the viewed thread automatically.
+            if canShowComposerForDisplayedThread {
                 // An Off bot refuses every new turn, so the input is replaced by
                 // the way out of that state.  The transcript above stays as it was.
                 if current.isOff, case let .bot(bot) = current {
@@ -1029,8 +1044,10 @@ struct ChatView: View {
                 }
                 Text(
                     bot.busy == true
-                        ? "\(bot.name) is working in “\(activeTitle?.isEmpty == false ? activeTitle! : "Untitled Thread")”."
-                        : "The active thread is “\(activeTitle?.isEmpty == false ? activeTitle! : "Untitled Thread")”."
+                        ? (viewedThreadSendRoute == .perContext
+                            ? "Messages sent here queue on this thread while \(bot.name) works in “\(activeTitle?.isEmpty == false ? activeTitle! : "Untitled Thread")”."
+                            : "\(bot.name) is working in “\(activeTitle?.isEmpty == false ? activeTitle! : "Untitled Thread")”.")
+                        : "The active thread is “\(activeTitle?.isEmpty == false ? activeTitle! : "Untitled Thread")”. Sending here switches automatically."
                 )
                 .font(.scaled(12, relativeTo: .caption))
                 .foregroundStyle(Color.secondary)
@@ -1353,10 +1370,9 @@ struct ChatView: View {
     /// the server's answer (Steer Now) can wait for it instead of guessing
     /// with a sleep.  Callers that do not care discard it.
     private func busySendDefaultMode() -> String {
-        // "queue" mirrors DEFAULT_BUSY_SEND_DEFAULT in
-        // shared/busy-send-default.ts — keep the two in step (BF-2442).
-        let raw = session.config?.busySendDefault?.lowercased() ?? "queue"
-        return raw == "queue" ? "queue" : "steer"
+        // Mirrors DEFAULT_BUSY_SEND_DEFAULT in shared/busy-send-default.ts
+        // (steer by default per Dec 8, 2026 owner ruling; BF-2444).
+        BusySendPolicy.resolveMode(configured: session.config?.busySendDefault).rawValue
     }
 
     @discardableResult
@@ -1430,13 +1446,23 @@ struct ChatView: View {
         )
         let sentText = text
         sending = true
-        var delivery = busyDelivery
-        // Until the config loads the client cannot know the workspace default, so it
-        // sends no override and the server's own setting decides.
-        if delivery == nil, session.nativeChatTextOnly == false, current.busy,
-           case .bot = current, session.config != nil, busySendDefaultMode() == "queue" {
-            delivery = "queue"
+        let explicitDelivery = busyDelivery.flatMap { BusySendMode(rawValue: $0.lowercased()) }
+        let isHarnessBot: Bool
+        if case .bot = targetChat, session.nativeChatTextOnly == false {
+            isHarnessBot = true
+        } else {
+            isHarnessBot = false
         }
+        let resolvedDelivery = isHarnessBot
+            ? BusySendPolicy.resolveDelivery(
+                explicit: explicitDelivery,
+                configured: session.config?.busySendDefault,
+                isBusy: targetChat.busy,
+                isViewingOtherThread: intoOtherConversation,
+                configLoaded: session.config != nil
+            )
+            : explicitDelivery
+        let delivery = resolvedDelivery?.rawValue
         let task = Task {
             let outcome = await session.send(
                 sentText,
@@ -1448,6 +1474,18 @@ struct ChatView: View {
                 on: routeGeneration
             )
             sending = false
+            if outcome.ok,
+               case let .bot(bot) = targetChat,
+               BusySendPolicy.shouldInterruptAfterQueuedSend(
+                   resolvedDelivery: resolvedDelivery,
+                   serverQueued: outcome.queued,
+                   isViewingOtherThread: intoOtherConversation
+               ),
+               session.chatRouteGeneration == routeGeneration,
+               displayedThreadId == threadId,
+               current.id == targetChat.id {
+                await session.interrupt(bot: bot)
+            }
             guard !outcome.ok, session.chatDraftRecoveryGeneration == recoveryGeneration,
                   displayedThreadId == threadId, current.id == targetChat.id else { return outcome.ok }
             let transcript = session.state.transcript(forThread: threadId)
@@ -1469,7 +1507,7 @@ struct ChatView: View {
     }
 
     private var canRestoreRejectedDraft: Bool {
-        isChatVisible && !viewingOther && !current.isOff && !sending && draft.isEmpty && pendingAttachments.isEmpty
+        isChatVisible && canShowComposerForDisplayedThread && !current.isOff && !sending && draft.isEmpty && pendingAttachments.isEmpty
             && !dictation.isListening && !dictation.isStarting && dictation.recordedWAV == nil
     }
 
@@ -1489,21 +1527,15 @@ struct ChatView: View {
         // steers nothing:  the interrupt would land on the bot's active
         // conversation, cancelling a turn the message never joined.
         if let viewed = viewedThreadId, viewed != current.threadId { return }
-        // Interrupt only once the harness has accepted the send.  A fixed
-        // 300ms sleep was a guess at how long the POST takes: on a slower run
-        // it elapsed first, the interrupt landed on the running turn, and the
-        // message was interrupted into nothing.  Waiting for the send means
-        // the queued message exists before anything cancels it.
         let generation = session.chatRouteGeneration
         let threadId = displayedThreadId
         let target = current
-        guard let sent = submit() else { return }
-        Task {
-            guard await sent.value, session.chatRouteGeneration == generation,
-                  displayedThreadId == threadId, current.id == target.id, current.busy else { return }
-            switch target {
-            case let .bot(bot): await session.interrupt(bot: bot)
-            case let .room(room): await session.interrupt(room: room)
+        guard let sent = submit(busyDelivery: "steer") else { return }
+        if case let .room(room) = target {
+            Task {
+                guard await sent.value, session.chatRouteGeneration == generation,
+                      displayedThreadId == threadId, current.id == target.id, current.busy else { return }
+                await session.interrupt(room: room)
             }
         }
     }
@@ -1920,6 +1952,11 @@ struct ChatView: View {
     /// the active conversation is moved first when the bot is idle.
     private var sendHint: String {
         guard let viewed = viewedThreadId, viewed != current.threadId else {
+            if case .bot = current, current.busy, session.nativeChatTextOnly == false {
+                return busySendDefaultMode() == "steer"
+                    ? "Steers \(current.name)'s current turn"
+                    : "Queues your message while \(current.name) works"
+            }
             return "Sends your message"
         }
         if dictation.recordedWAV != nil {
@@ -1963,10 +2000,12 @@ struct ChatView: View {
         .animation(.easeOut(duration: 0.15), value: canSend)
         .contextMenu {
             if canSend, session.nativeChatTextOnly == false {
-                Button {
-                    steerSend()
-                } label: {
-                    Label("Steer Now", systemImage: "bolt.fill")
+                if !viewingOther {
+                    Button {
+                        steerSend()
+                    } label: {
+                        Label("Steer Now", systemImage: "bolt.fill")
+                    }
                 }
                 Button {
                     submit(busyDelivery: "queue")
@@ -2298,6 +2337,20 @@ struct MessageRow: View {
     /// The thread every lookup and action in this row uses.
     private var tid: String { threadId ?? chat.threadId }
     @EnvironmentObject private var session: Session
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw, legibility: legibility) }
+
+    /// The reader's Bold Text setting, as the platform reports it.
+    ///
+    /// The environment value is optional, and a nil means the platform's
+    /// default weight.
+    private var legibility: ChatTextLegibilityWeight {
+        switch legibilityWeight {
+        case .some(.bold): return .increased
+        default: return .standard
+        }
+    }
     @State private var editingText = ""
     @State private var showingEdit = false
     @State private var showingRecordingReview = false
@@ -2492,12 +2545,12 @@ struct MessageRow: View {
                     .buttonStyle(.bordered)
                     .buttonBorderShape(.capsule)
                     Text("Original transcript: \(recording.transcript.isEmpty ? "(no speech recognized)" : recording.transcript)")
-                        .font(.caption)
+                        .font(fonts.transcriptCaption)
                     if let correction = message.recordingReview?.correction, !correction.isEmpty {
-                        Text("Correction: \(correction)").font(.caption)
+                        Text("Correction: \(correction)").font(fonts.transcriptCaption)
                     }
                     if let comment = message.recordingReview?.comment, !comment.isEmpty {
-                        Text("Note: \(comment)").font(.caption)
+                        Text("Note: \(comment)").font(fonts.transcriptCaption)
                     }
                     // Recording reviews are filed against the thread on
                     // screen, which a viewed thread is not allowed to be.
@@ -2510,7 +2563,7 @@ struct MessageRow: View {
                         .font(.caption)
                     }
                     if let translation = message.translation {
-                        Text("Translation (\(translation.language)): \(translation.text)").font(.caption)
+                        Text("Translation (\(translation.language)): \(translation.text)").font(fonts.transcriptCaption)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2839,6 +2892,20 @@ struct TextBubble: View {
     var tailed = true
     var showsSpeaker = true
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw, legibility: legibility) }
+
+    /// The reader's Bold Text setting, as the platform reports it.
+    ///
+    /// The environment value is optional, and a nil means the platform's
+    /// default weight.
+    private var legibility: ChatTextLegibilityWeight {
+        switch legibilityWeight {
+        case .some(.bold): return .increased
+        default: return .standard
+        }
+    }
 
     private var parsedDiff: (filename: String, diff: String)? {
         guard message.role != .user, let source = message.text else { return nil }
@@ -2940,7 +3007,7 @@ struct TextBubble: View {
                     if mine {
                         if !split.display.isEmpty {
                             Text(split.display)
-                                .font(.body)
+                                .font(fonts.messageBody)
                                 .foregroundStyle(BubbleColor.mineText)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)

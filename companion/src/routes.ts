@@ -287,6 +287,10 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   // credential, so it gets its own narrow route the way terminology does,
   // and /api/config stays write-closed to a paired device.
   { method: "PATCH", path: /^\/api\/sidebar-section-order$/ },
+  // How the bot list is sorted, and the manual order when it is sorted by
+  // hand.  Bot ids and a mode word, not a credential, so it gets the same
+  // narrow route treatment.
+  { method: "PATCH", path: /^\/api\/bot-list-order$/ },
   // Display preferences only — never secrets. Mirrors terminology: each
   // setting gets its own narrow route so /api/config stays write-closed.
   { method: "PATCH", path: /^\/api\/features$/ },

@@ -1185,7 +1185,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
                   : `Message ${bot?.name ?? ""}`
           }
           aria-label={`Message ${group ? group.name : (bot?.name ?? "")}`}
-            className="col-span-full row-start-1 max-h-[9rem] min-h-6 w-full resize-none overflow-y-auto self-center bg-transparent px-1 py-1 text-[15px] leading-6 text-ink placeholder:italic placeholder:text-ink-secondary focus:outline-none"
+            className="col-span-full row-start-1 max-h-[9rem] min-h-6 w-full resize-none overflow-y-auto self-center bg-transparent px-1 py-1 text-[length:var(--chat-text-body)] leading-6 text-ink placeholder:italic placeholder:text-ink-secondary focus:outline-none"
           />
           <div className="col-start-3 row-start-2 mt-1 flex items-center gap-1">
           {busy && !locked && (
@@ -1226,6 +1226,18 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
           >
             <Zap size={13} className="fill-current" aria-hidden="true" />
             <span>Steer Now</span>
+          </button>
+        )}
+        {hasContent && !locked && busy && !group && busySendDefault === "steer" && (
+          <button
+            type="button"
+            onClick={() => send({ queueOnly: true })}
+            aria-label="Queue Message (wait until current turn finishes)"
+            title="Queue — wait until the current turn finishes before sending (Alt+Enter)"
+            className="flex h-8 items-center gap-1 rounded-full bg-raised px-2.5 text-[12px] font-medium text-ink-secondary hover:bg-raised-hover hover:text-ink"
+          >
+            <Clock size={13} aria-hidden="true" />
+            <span>Queue</span>
           </button>
         )}
         {hasContent && !locked && (

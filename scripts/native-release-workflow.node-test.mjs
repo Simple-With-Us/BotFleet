@@ -11,6 +11,7 @@ import { z } from "zod";
 import { generateAppcast } from "./native-appcast.mjs";
 
 import { assertFreshNativeBuild, nativeBuildPlan } from "./native-mac-build-plan.mjs";
+import { NATIVE_RELEASE_PATTERNS } from "./ci-change-scope.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const workflow = readFileSync(join(ROOT, ".github/workflows/native-mac-release.yml"), "utf8");
@@ -185,17 +186,12 @@ test("the native workflow starts on gated main merges and publishes in the same 
   // until the pinned merge commit's required checks pass on that exact
   // SHA.
   assert.deepEqual(validatedWorkflow.on.push.branches, ["main"]);
-  assert.deepEqual(validatedWorkflow.on.push.paths, [
-    "ios/MacApp/**",
-    "ios/MacUpdater/**",
-    "ios/Assets.xcassets/**",
-    "ios/Sources/**",
-    "ios/App/ThreadFactsStrip.swift",
-    "ios/Package.swift",
-    "ios/**/Package.resolved",
-    "ios/project.yml",
-    ".github/workflows/native-mac-release.yml",
-  ]);
+  // The path filter is the native release scope itself
+  // (NATIVE_RELEASE_PATTERNS in scripts/ci-change-scope.mjs).
+  // scripts/native-release-scope.node-test.mjs proves that scope is the
+  // Mac CI composition scope plus the release workflow,  and that the
+  // coalescer regex answers the same question.
+  assert.deepEqual(validatedWorkflow.on.push.paths, [...NATIVE_RELEASE_PATTERNS]);
   const parsed = parseYaml(workflow);
   assert.deepEqual(parsed.jobs.prepare.needs, ["gate"]);
   const gateWait = parsed.jobs.gate.steps.find((step) => step.name === "Wait for the pinned commit to pass and for newer merges to settle");

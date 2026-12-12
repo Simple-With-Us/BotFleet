@@ -198,7 +198,7 @@ class MessageBoundary extends Component<{ children: ReactNode; fallbackText: str
   render() {
     if (this.state.failed) {
       return (
-        <div className={cn(BUBBLE_WIDTH, "rounded-2xl bg-card px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-ink")}>
+        <div className={cn(BUBBLE_WIDTH, "rounded-2xl bg-card px-4 py-2.5 text-[length:var(--chat-text-body)] leading-relaxed whitespace-pre-wrap text-ink")}>
           {this.props.fallbackText}
         </div>
       );
@@ -254,7 +254,7 @@ function BubbleEditor({
           if (e.key === "Escape") onCancel();
         }}
         rows={Math.min(10, Math.max(2, draft.split("\n").length))}
-        className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-ink focus:outline-none"
+        className="w-full resize-none bg-transparent text-[length:var(--chat-text-body)] leading-relaxed text-ink focus:outline-none"
       />
       <div className="mt-2 flex items-center justify-end gap-2">
         <button
@@ -569,7 +569,7 @@ function Bubble({
           aria-label={`${humanTyped ? "You" : (message.from?.name ?? bot.name)}, ${formatTime(message.at)}`}
           className={cn(
             BUBBLE_WIDTH,
-            "rounded-2xl text-[15px] leading-relaxed cursor-pointer select-text relative",
+            "rounded-2xl text-[length:var(--chat-text-body)] leading-relaxed cursor-pointer select-text relative",
             humanTyped ? "bg-bubble-user px-4 py-2.5 whitespace-pre-wrap text-ink" : "bg-card px-4 py-2.5 text-ink",
           )}
 
@@ -1913,7 +1913,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
               <div
                 aria-live="off"
                 aria-busy="true"
-                className={cn(BUBBLE_WIDTH, "rounded-2xl bg-card px-4 py-2.5 text-[15px] leading-relaxed text-ink")}
+                className={cn(BUBBLE_WIDTH, "rounded-2xl bg-card px-4 py-2.5 text-[length:var(--chat-text-body)] leading-relaxed text-ink")}
               >
                 <MessageBoundary fallbackText={streaming}>
                   <ChatMarkdown text={streaming} streaming />
@@ -1922,7 +1922,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
               </div>
             ) : null}
             {popping ? (
-              <div className={cn(BUBBLE_WIDTH, "rounded-2xl bg-card px-4 py-2.5 text-[15px] leading-relaxed text-ink")}>
+              <div className={cn(BUBBLE_WIDTH, "rounded-2xl bg-card px-4 py-2.5 text-[length:var(--chat-text-body)] leading-relaxed text-ink")}>
                 <MessageBoundary fallbackText={popping.text}>
                   <ChatMarkdown text={popping.text} />
                 </MessageBoundary>

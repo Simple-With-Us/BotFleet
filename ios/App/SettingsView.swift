@@ -110,6 +110,17 @@ struct SettingsView: View {
                 }
             }
 
+            // The reading size is a device choice, not a workspace one:  it
+            // has to work with no computer paired, so it sits outside the
+            // connected section and never talks to the server.
+            Section {
+                ChatTextSizeSetting()
+            } header: {
+                Text("Appearance")
+            } footer: {
+                Text("The size of chat text on this iPhone.\u{00A0} It stays on this device.")
+            }
+
             if session.connection != nil {
                 Section {
                     NavigationLink {
@@ -211,8 +222,7 @@ struct SettingsView: View {
 
                     Picker(selection: Binding(
                         get: {
-                            let raw = session.config?.busySendDefault?.lowercased() ?? "queue"
-                            return raw == "queue" ? "queue" : "steer"
+                            BusySendPolicy.resolveMode(configured: session.config?.busySendDefault).rawValue
                         },
                         set: { mode in
                             Task { _ = await session.updateBusySendDefault(mode) }
@@ -225,6 +235,24 @@ struct SettingsView: View {
                             Text("Busy Sends")
                         } icon: {
                             SettingsIcon(symbol: "arrow.triangle.branch", color: .orange)
+                        }
+                    }
+                    .disabled(!settingsLoaded)
+
+                    Picker(selection: Binding(
+                        get: { BotListSortMode(configValue: session.config?.botListSortMode) },
+                        set: { mode in
+                            Task { _ = await session.updateBotListSortMode(mode) }
+                        }
+                    )) {
+                        ForEach(BotListSortMode.allCases, id: \.rawValue) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    } label: {
+                        Label {
+                            Text("Bot List Order")
+                        } icon: {
+                            SettingsIcon(symbol: "arrow.up.arrow.down", color: .blue)
                         }
                     }
                     .disabled(!settingsLoaded)

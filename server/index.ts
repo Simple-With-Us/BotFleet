@@ -329,6 +329,7 @@ import { waitForComputerCall } from "./computer-call-gate.ts";
 import { shouldMountLocalComputer } from "./local-routing.ts";
 import {
   sidebarSectionOrderSchema,
+  botListOrderRequestSchema,
   applyAgentProxyEnv,
   ensureDirs,
   instanceConfigs,
@@ -719,7 +720,7 @@ import {
 } from "../shared/bot-commands.ts";
 import { memberTurnSelection } from "./member-turn.ts";
 import { DEFAULT_WEBHOOK_PAYLOAD_DEDUPE_MS } from "./webhook-payload-dedupe.ts";
-import { WebhookManager } from "./webhooks.ts";
+import { infisicalSecretVault, WebhookManager } from "./webhooks.ts";
 import { ResourceTriggerManager } from "./resource-triggers.ts";
 import { readHostDispatchHoldReason, readHostDispatchHot } from "./host-dispatch-hot.ts";
 import { SPAWNED_PROXIES } from "./proxy-paths.ts";
@@ -9188,6 +9189,11 @@ const webhooks = new WebhookManager({
   pendingRuns: (webhookId) => routines!.activeWebhookRunCount(webhookId),
   canCoalesce: (webhookId, botId) => routines!.canCoalesceWebhook(webhookId, botId),
   runStatus: (runId) => routines!.runStatus(runId),
+  // A webhook's signing secret lives in Infisical and nowhere else: the
+  // manager mints it, the vault keeps it, and this process keeps only the
+  // hash it verifies against.  A create or a rotate is refused while the
+  // vault is off, unconfigured, or has write-through turned off.
+  secretVault: infisicalSecretVault(infisical),
   // Live read so an Infisical refresh applies on the next delivery, with 120 seconds when the knob is absent.
   payloadDedupeWindowMs: () => {
     const seconds = cfg.jobs?.webhookPayloadDedupeSeconds;
@@ -12069,6 +12075,8 @@ function configStatus() {
     },
     terminology: cfg.terminology ?? DEFAULT_ROOM_TERMINOLOGY,
     sidebarSectionOrder: cfg.sidebarSectionOrder ?? [],
+    botListSortMode: cfg.botListSortMode ?? "recent",
+    botListOrder: cfg.botListOrder ?? [],
     // Resolved here so the Mac app and the phone render the same words
     // without each re-deriving them from the key and drifting apart.
     roomLabels: resolveRoomLabels(cfg.terminology, cfg.terminologyCustom),
@@ -14698,12 +14706,12 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       return json(res, 200, { webhooks: webhooks.list(), attempts: webhooks.listAttempts(), ingress: webhookIngressStatus() });
     }
     if (path === "/api/webhooks" && method === "POST") {
-      const created = webhooks.create(await readBody(req));
+      const created = await webhooks.create(await readBody(req));
       const ingress = webhookIngressStatus();
       return json(res, 201, {
         webhook: created.webhook,
         ingress,
-        credential: webhookCredential(ingress.baseUrl, created.webhook.endpointId, created.secret),
+        credential: webhookCredential(ingress.baseUrl, created.webhook.endpointId, created.secretLocation),
       });
     }
     let webhookMatch = path.match(/^\/api\/webhooks\/([\w-]+)\/(rotate|test)$/);
@@ -14712,13 +14720,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         const result = webhooks.test(webhookMatch[1], await readBody(req));
         return result ? json(res, 202, result) : json(res, 404, { error: "no such webhook" });
       }
-      const rotated = webhooks.rotateSecret(webhookMatch[1]);
+      const rotated = await webhooks.rotateSecret(webhookMatch[1]);
       if (!rotated) return json(res, 404, { error: "no such webhook" });
       const ingress = webhookIngressStatus();
       return json(res, 200, {
         webhook: rotated.webhook,
         ingress,
-        credential: webhookCredential(ingress.baseUrl, rotated.webhook.endpointId, rotated.secret),
+        credential: webhookCredential(ingress.baseUrl, rotated.webhook.endpointId, rotated.secretLocation),
       });
     }
     webhookMatch = path.match(/^\/api\/webhooks\/([\w-]+)$/);
@@ -19684,6 +19692,26 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       cfg.sidebarSectionOrder = parsed.data;
       saveConfig({ sidebarSectionOrder: parsed.data });
+      const status = configStatus();
+      broadcast({ kind: "config", ...status });
+      return json(res, 200, status);
+    }
+    // Same reason as the section order: how the bot list is sorted is a
+    // layout choice, not a credential, so it gets its own narrow route.
+    // The mode and the manual order travel together because they are one
+    // preference: which order the list follows, and what that order is.
+    if (method === "PATCH" && path === "/api/bot-list-order") {
+      const parsed = botListOrderRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) {
+        return json(res, 400, { error: "Send the bot list mode as recent or manual, and the manual order as a list of bot ids." });
+      }
+      const { mode, order } = parsed.data;
+      if (mode === undefined && order === undefined) {
+        return json(res, 400, { error: "nothing to save" });
+      }
+      if (mode !== undefined) cfg.botListSortMode = mode;
+      if (order !== undefined) cfg.botListOrder = order;
+      saveConfig({ botListSortMode: cfg.botListSortMode, botListOrder: cfg.botListOrder });
       const status = configStatus();
       broadcast({ kind: "config", ...status });
       return json(res, 200, status);

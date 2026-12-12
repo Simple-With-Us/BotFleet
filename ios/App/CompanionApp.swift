@@ -187,6 +187,8 @@ struct RootView: View {
                 TVFacePreviewHarness()
             } else if ProcessInfo.processInfo.arguments.contains("-composer-regression-preview") {
                 ComposerScrollRegressionPreview().padding()
+            } else if ProcessInfo.processInfo.arguments.contains("-chat-text-legibility-preview") {
+                ChatTextLegibilityPreviewHarness()
             } else {
                 mainRoutes
             }

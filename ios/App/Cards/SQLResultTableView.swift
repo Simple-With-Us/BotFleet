@@ -1,6 +1,22 @@
 import SwiftUI
+import CompanionCore
 
 public struct SQLResultTableView: View {
+    @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    private var fonts: ChatTextFonts { ChatTextFonts(rawValue: chatTextSizeRaw, legibility: legibility) }
+
+    /// The reader's Bold Text setting, as the platform reports it.
+    ///
+    /// The environment value is optional, and a nil means the platform's
+    /// default weight.
+    private var legibility: ChatTextLegibilityWeight {
+        switch legibilityWeight {
+        case .some(.bold): return .increased
+        default: return .standard
+        }
+    }
+
     public let title: String
     public let columns: [String]
     public let rows: [[String]]
@@ -49,7 +65,7 @@ public struct SQLResultTableView: View {
             // Raw Query if present
             if let query = rawQuery, !query.isEmpty {
                 Text(query)
-                    .font(.scaled(10, design: .monospaced, relativeTo: .caption2))
+                    .font(fonts.resultCell)
                     .foregroundColor(isDark ? Color(hex: "#F8FAFC") : Color(hex: "#0F172A"))
                     .lineLimit(2)
                     .padding(6)
@@ -64,7 +80,7 @@ public struct SQLResultTableView: View {
                     HStack(spacing: 12) {
                         ForEach(Array(columns.enumerated()), id: \.offset) { _, col in
                             Text(col.uppercased())
-                                .font(.scaled(9.5, weight: .heavy, design: .monospaced, relativeTo: .caption2))
+                                .font(fonts.resultHeader)
                                 .foregroundColor(Color(hex: "#3ECF8E"))
                                 .frame(minWidth: 65, alignment: .leading)
                         }
@@ -84,7 +100,7 @@ public struct SQLResultTableView: View {
                             ForEach(Array(columns.indices), id: \.self) { colIdx in
                                 let val = colIdx < row.count ? row[colIdx] : ""
                                 Text(val)
-                                    .font(.scaled(10, design: .monospaced, relativeTo: .caption2))
+                                    .font(fonts.resultCell)
                                     .foregroundColor(isDark ? Color(hex: "#E2E8F0") : Color(hex: "#1E293B"))
                                     .frame(minWidth: 65, alignment: .leading)
                             }

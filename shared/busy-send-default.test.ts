@@ -7,14 +7,14 @@ import {
 } from "./busy-send-default.ts";
 
 describe("busy-send-default", () => {
-  it("defaults unset values to queue so a reply finishes before the next send", () => {
-    expect(DEFAULT_BUSY_SEND_DEFAULT).toBe("queue");
-    expect(parseBusySendDefault(undefined)).toBe("queue");
-    expect(parseBusySendDefault("nope")).toBe("queue");
+  it("defaults unset values to steer per the Dec 8, 2026 owner ruling", () => {
+    expect(DEFAULT_BUSY_SEND_DEFAULT).toBe("steer");
+    expect(parseBusySendDefault(undefined)).toBe("steer");
+    expect(parseBusySendDefault("nope")).toBe("steer");
   });
 
-  it("keeps a workspace that explicitly chose steer on steer", () => {
-    expect(parseBusySendDefault("steer")).toBe("steer");
+  it("keeps a workspace that explicitly chose queue on queue", () => {
+    expect(parseBusySendDefault("queue")).toBe("queue");
   });
 
   it("accepts queue and steer", () => {

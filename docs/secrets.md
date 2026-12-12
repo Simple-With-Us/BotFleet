@@ -166,6 +166,72 @@ the next sync.**
   it in Infisical." — because an empty local value can never mean "delete
   this from the vault."  Write-through never deletes.
 
+## A Webhook's Signing Secret
+
+A webhook's signing secret is the one secret BotFleet never keeps.  It is
+minted on the spot, written straight into Infisical, and left behind as a
+SHA-256 digest in `webhooks.json`;  the plaintext lives in the vault and
+nowhere else — not in an API answer, not in the config file, not in the
+browser.
+
+**Where it lives.**  One Infisical name per webhook, in the same project,
+environment and path the rest of the vault uses:
+
+```
+WEBHOOK_SECRET_<WEBHOOK ID>_V1
+```
+
+The name is built from the webhook's own id — a `randomUUID()` — with its
+dashes turned into underscores and everything uppercased, because Infisical
+only accepts a name that starts with a capital letter and holds nothing but
+capitals, digits and underscores.  A name outside that shape is reported
+as unused and ignored, so the secret would never be read.  The mapping is
+one-to-one: a uuid is lowercase hex, so no two of them can fold onto the same
+name, and the version suffix counts the rotations.
+
+A rotation writes `..._V2` and leaves `..._V1` behind, so the entry the
+stored digest describes is never overwritten and the app and the vault can
+never disagree about which value is current.
+
+**What an operator has to remove by hand.**  BotFleet never deletes an
+entry from the vault, so two things leave one behind:
+
+- **A rotation** leaves the superseded `..._V<n>` entry in the vault.  It is
+  dead — the app no longer accepts it — and an operator can delete it in
+  Infisical whenever they like.
+- **Deleting a webhook** leaves its current entry in the vault too, and
+  nothing points at it any more.  The app never reads it.
+
+The answers to `POST /api/webhooks` and `POST /api/webhooks/:id/rotate` name
+the exact project, environment, path and name the value was written to, so an
+operator reads it there instead of asking the app for it.  The app reads
+the value back out of the vault after every write, so the digest it stores
+always describes a value the vault really holds.
+
+**What the app refuses.**  A webhook is created only when Infisical is
+configured, enabled and has Write Through on;  otherwise the request is
+refused with a 409 and nothing is stored.  A failed vault write is refused
+the same way, and the failures leave different things behind:
+
+- **The write never landed.**  Nothing is stored anywhere:  no webhook, no
+  digest, and no name in the vault.
+- **The write landed but the local record could not be written.**  The
+  webhook does not exist and the vault keeps one entry the app never points
+  at.  Delete it by hand.
+- **The write landed but could not be verified.**  The app refuses the
+  request rather than store a digest it cannot prove, and the entry is in
+  the vault.  Delete it by hand if the webhook was not created.
+
+A refused rotation moves nothing, so the secret that is working keeps
+working:  the previous digest and its vault name stay exactly where they
+were, and only the new name is left behind unused.
+
+**What did not change.**  The receiver is the same.  A sender may put
+the secret in the path (`POST /hooks/<endpoint>/<secret>`), or send it as
+`Authorization: Bearer <secret>` or `x-botfleet-secret`;  all three are
+accepted, and a webhook created before this change keeps verifying against
+its stored digest.
+
 ## The Three HTTP Routes
 
 All three are loopback-only, in the same block as `/api/telemetry/*` — the
@@ -308,7 +374,7 @@ pending live provisioning boundary.
 
 ---
 
-Two spaces between sentences and Title Case section headings are the house
-style for this file, matching the rest of `docs/`.  This document does not
+A no-break space plus a space between sentences, and Title Case section
+headings, are the house style for this file, matching the rest of `docs/`.  This document does not
 change `AGENTS.md`; the protocol for agents working in this repo lives
 there unmodified.

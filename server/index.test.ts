@@ -19,6 +19,7 @@ import { IMAGE_MAX_BYTES } from "./attachments.ts";
 import { CONTAINER_RUNTIME_DISABLED_MESSAGE } from "./container-runtime-guard.ts";
 import { VPS_DEFAULT_CPUS, VPS_DEFAULT_MEMORY_GIB } from "./config.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { disableFakeVault, enableFakeVault, fakeVaultAvailable, startFakeInfisicalVault, vaultEnv, type FakeInfisicalVault } from "./testing/fake-infisical-vault.ts";
 import { DOOMED_FAILURE_THRESHOLD } from "./doomed-dispatch.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
@@ -28,6 +29,11 @@ const PORT = 18800 + Math.floor(Math.random() * 10_000);
 const BASE = `http://127.0.0.1:${PORT}`;
 const WEBHOOK_PORT = 39000 + Math.floor(Math.random() * 10_000);
 const WEBHOOK_BASE = `http://127.0.0.1:${WEBHOOK_PORT}`;
+
+/** A webhook's signing secret lives in Infisical, so the route tests that
+ *  create one need the fake vault; where no openssl runs, that pair skips. */
+const vaultPossible = fakeVaultAvailable();
+let vault: FakeInfisicalVault | null = null;
 
 // The harness server runs as a child process, and its environment is built
 // by hand rather than inherited, so it used to fall back to the machine's
@@ -484,6 +490,8 @@ beforeAll(async () => {
   await new Promise<void>((r) => boxStub.listen(0, "127.0.0.1", r));
   boxStubPort = (boxStub.address() as { port: number }).port;
 
+  vault = await startFakeInfisicalVault();
+
   child = spawnDetached(process.execPath, [join(SERVER_DIR, "index.ts")], {
     cwd: ROOT,
     env: {
@@ -501,6 +509,7 @@ beforeAll(async () => {
       FAKE_CLAUDE_DUMP: fakeClaudeDump,
       RECALL_CLI_PATH: fakeRecallCli,
       OMB_DISABLE_ANTIGRAVITY_QUOTA: "1",
+      ...vaultEnv(vault),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -649,6 +658,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   boxStub?.close();
+  await vault?.close();
   // Upstream fixed this same Linux scratch-cleanup flake with an inline
   // retry loop; these helpers are that fix plus the cause — the retry AND
   // an exit that is actually waited for before the delete begins.
@@ -5811,121 +5821,176 @@ describe("harness HTTP API", () => {
     expect(after.body.profile).toEqual({ name: "Ada Lovelace", email: "Ada@Example.com" });
   });
 
-  it("creates an independent webhook, accepts a delivery, deduplicates it, and rotates its secret", async () => {
+  it("refuses to create a webhook while Infisical cannot hold its secret", async () => {
     const bots = await api("GET", "/api/bots");
-    const created = await api("POST", "/api/webhooks", {
+    const refused = await api("POST", "/api/webhooks", {
       name: "Incoming build",
       prompt: "Review the incoming build event",
       botId: bots.body.bots[0].id,
       runOn: "bot",
     });
-    expect(created.status).toBe(201);
-    expect(created.body.ingress).toMatchObject({ available: true, baseUrl: WEBHOOK_BASE });
-    expect(created.body.credential.url).toMatch(new RegExp(`^${WEBHOOK_BASE}/hooks/wh_`));
-
+    expect(refused.status).toBe(409);
+    expect(String(refused.body.error)).toMatch(/Infisical/);
     const listed = await api("GET", "/api/webhooks");
-    expect(listed.body.webhooks).toHaveLength(1);
+    expect(listed.body.webhooks).toHaveLength(0);
     expect(listed.body.attempts).toEqual([]);
-    expect(JSON.stringify(listed.body)).not.toContain(created.body.credential.secret);
+  });
 
-    const deliver = () => fetch(created.body.credential.url, {
-      method: "POST",
-      headers: { "content-type": "application/json", "idempotency-key": "build-42" },
-      body: JSON.stringify({ status: "failed", build: 42 }),
-    });
-    const first = await deliver();
-    expect(first.status).toBe(202);
-    const accepted = await first.json() as { runId: string; accepted: boolean; duplicate: boolean };
-    expect(accepted).toMatchObject({ accepted: true, duplicate: false });
-    const retry = await deliver();
-    expect(retry.status).toBe(202);
-    expect(await retry.json()).toMatchObject({ accepted: true, duplicate: true, runId: accepted.runId });
+  it.skipIf(!vaultPossible)("creates an independent webhook in the vault, accepts a delivery, deduplicates it, and rotates its secret", async () => {
+    const activeVault = vault;
+    if (!activeVault) throw new Error("the fake vault did not start");
+    const bots = await api("GET", "/api/bots");
+    await enableFakeVault(BASE, activeVault);
+    try {
+      const created = await api("POST", "/api/webhooks", {
+        name: "Incoming build",
+        prompt: "Review the incoming build event",
+        botId: bots.body.bots[0].id,
+        runOn: "bot",
+      });
+      expect(created.status).toBe(201);
+      expect(created.body.ingress).toMatchObject({ available: true, baseUrl: WEBHOOK_BASE });
+      const endpointUrl: string = created.body.credential.endpointUrl;
+      expect(endpointUrl).toBe(`${WEBHOOK_BASE}/hooks/${created.body.webhook.endpointId}`);
+      expect(created.body.credential).not.toHaveProperty("secret");
+      const location = created.body.credential.secretLocation;
+      expect(location.provider).toBe("infisical");
+      expect(location.name).toMatch(/^WEBHOOK_SECRET_[A-Z0-9_]+_V1$/);
+      // The caller reads the secret from the vault, the way an operator does.
+      const secret = activeVault.secretFor(location.name);
+      expect(secret.length).toBeGreaterThan(0);
 
-    const afterDelivery = await api("GET", "/api/webhooks");
-    expect(afterDelivery.body.attempts.map((attempt: { outcome: string }) => attempt.outcome)).toEqual(["accepted", "duplicate"]);
+      const listed = await api("GET", "/api/webhooks");
+      expect(listed.body.webhooks).toHaveLength(1);
+      expect(listed.body.attempts).toEqual([]);
+      for (const payload of [created.body, listed.body]) expect(JSON.stringify(payload)).not.toContain(secret);
+      const onDisk = readFileSync(join(home, ".botfleet", "webhooks.json"), "utf8");
+      expect(onDisk).not.toContain(secret);
+      expect(onDisk).toContain(location.name);
 
-    const receipts = await api("GET", "/api/routines");
-    expect(receipts.body.runs.find((run: { id: string }) => run.id === accepted.runId)).toMatchObject({
-      triggerSource: "webhook",
-      deliveryId: "build-42",
-      routineName: "Incoming build",
-    });
+      const deliver = (deliveryKey: string, value: string) => fetch(endpointUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", "idempotency-key": deliveryKey, "x-botfleet-secret": value },
+        body: JSON.stringify({ status: "failed", build: 42 }),
+      });
+      const first = await deliver("build-42", secret);
+      expect(first.status).toBe(202);
+      const accepted = await first.json() as { runId: string; accepted: boolean; duplicate: boolean };
+      expect(accepted).toMatchObject({ accepted: true, duplicate: false });
+      const retry = await deliver("build-42", secret);
+      expect(retry.status).toBe(202);
+      expect(await retry.json()).toMatchObject({ accepted: true, duplicate: true, runId: accepted.runId });
 
-    const rotated = await api("POST", `/api/webhooks/${created.body.webhook.id}/rotate`);
-    expect(rotated.status).toBe(200);
-    expect(rotated.body.credential.url).not.toBe(created.body.credential.url);
-    expect((await deliver()).status).toBe(401);
+      const afterDelivery = await api("GET", "/api/webhooks");
+      expect(afterDelivery.body.attempts.map((attempt: { outcome: string }) => attempt.outcome)).toEqual(["accepted", "duplicate"]);
 
-    expect((await api("DELETE", `/api/webhooks/${created.body.webhook.id}`)).status).toBe(200);
-    expect((await api("GET", "/api/webhooks")).body.webhooks).toHaveLength(0);
-    if (process.platform !== "win32") {
-      expect(statSync(join(home, ".botfleet", "webhooks.json")).mode & 0o777).toBe(0o600);
+      const receipts = await api("GET", "/api/routines");
+      expect(receipts.body.runs.find((run: { id: string }) => run.id === accepted.runId)).toMatchObject({
+        triggerSource: "webhook",
+        deliveryId: "build-42",
+        routineName: "Incoming build",
+      });
+
+      const rotated = await api("POST", `/api/webhooks/${created.body.webhook.id}/rotate`);
+      expect(rotated.status).toBe(200);
+      expect(rotated.body.credential.endpointUrl).toBe(endpointUrl);
+      const rotatedLocation = rotated.body.credential.secretLocation;
+      expect(rotatedLocation.name).not.toBe(location.name);
+      expect(rotatedLocation.name).toMatch(/_V2$/);
+      const rotatedSecret = activeVault.secretFor(rotatedLocation.name);
+      expect(rotatedSecret.length).toBeGreaterThan(0);
+      expect(rotatedSecret).not.toBe(secret);
+      expect(JSON.stringify(rotated.body)).not.toContain(rotatedSecret);
+      // The retired secret stops working and the new one is accepted.
+      expect((await deliver("build-42", secret)).status).toBe(401);
+      expect((await deliver("build-43", rotatedSecret)).status).toBe(202);
+
+      expect((await api("DELETE", `/api/webhooks/${created.body.webhook.id}`)).status).toBe(200);
+      expect((await api("GET", "/api/webhooks")).body.webhooks).toHaveLength(0);
+      if (process.platform !== "win32") {
+        expect(statSync(join(home, ".botfleet", "webhooks.json")).mode & 0o777).toBe(0o600);
+      }
+    } finally {
+      await disableFakeVault(BASE, activeVault);
     }
   });
 
-  it("narrows a webhook to merged pull requests through PATCH and filters the rest without starting a run", async () => {
+  it.skipIf(!vaultPossible)("narrows a webhook to merged pull requests through PATCH and filters the rest without starting a run", async () => {
+    const activeVault = vault;
+    if (!activeVault) throw new Error("the fake vault did not start");
     const bots = await api("GET", "/api/bots");
-    const created = await api("POST", "/api/webhooks", {
-      name: "Compiler",
-      prompt: "Verify the merge.",
-      botId: bots.body.bots[0].id,
-      runOn: "bot",
-    });
-    expect(created.status).toBe(201);
-    expect(created.body.webhook.mergedPullRequestsOnly).toBeUndefined();
-    const webhookId: string = created.body.webhook.id;
-    const repository = { full_name: "Simple-With-Us/BotFleet", name: "BotFleet" };
-    const deliver = (event: string, deliveryId: string, body: string) => fetch(created.body.credential.url, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-github-event": event, "x-github-delivery": deliveryId },
-      body,
-    });
+    await enableFakeVault(BASE, activeVault);
+    try {
+      const created = await api("POST", "/api/webhooks", {
+        name: "Compiler",
+        prompt: "Verify the merge.",
+        botId: bots.body.bots[0].id,
+        runOn: "bot",
+      });
+      expect(created.status).toBe(201);
+      expect(created.body.webhook.mergedPullRequestsOnly).toBeUndefined();
+      const webhookId: string = created.body.webhook.id;
+      const endpointUrl: string = created.body.credential.endpointUrl;
+      const secret = activeVault.secretFor(created.body.credential.secretLocation.name);
+      expect(secret.length).toBeGreaterThan(0);
+      const repository = { full_name: "Simple-With-Us/BotFleet", name: "BotFleet" };
+      const deliver = (event: string, deliveryId: string, body: string) => fetch(endpointUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json", "x-github-event": event, "x-github-delivery": deliveryId,
+          "x-botfleet-secret": secret,
+        },
+        body,
+      });
 
-    const patched = await api("PATCH", `/api/webhooks/${webhookId}`, { mergedPullRequestsOnly: true });
-    expect(patched.status).toBe(200);
-    expect(patched.body.webhook).toMatchObject({ id: webhookId, name: "Compiler", mergedPullRequestsOnly: true });
+      const patched = await api("PATCH", `/api/webhooks/${webhookId}`, { mergedPullRequestsOnly: true });
+      expect(patched.status).toBe(200);
+      expect(patched.body.webhook).toMatchObject({ id: webhookId, name: "Compiler", mergedPullRequestsOnly: true });
 
-    const checkRun = await deliver(
-      "check_run",
-      "gh-check-run",
-      JSON.stringify({ repository, action: "completed", check_run: { status: "completed", conclusion: "failure" } }),
-    );
-    expect(checkRun.status).toBe(202);
-    expect(await checkRun.json()).toMatchObject({ accepted: true, ignored: true });
-    const unmerged = await deliver(
-      "pull_request",
-      "gh-pr-unmerged",
-      JSON.stringify({ repository, action: "closed", pull_request: { number: 7, merged: false, merged_at: null } }),
-    );
-    expect(await unmerged.json()).toMatchObject({ accepted: true, ignored: true });
-    const beforeMerge = await api("GET", "/api/routines");
-    expect(beforeMerge.body.runs.filter((run: { webhookId?: string }) => run.webhookId === webhookId)).toEqual([]);
+      const checkRun = await deliver(
+        "check_run",
+        "gh-check-run",
+        JSON.stringify({ repository, action: "completed", check_run: { status: "completed", conclusion: "failure" } }),
+      );
+      expect(checkRun.status).toBe(202);
+      expect(await checkRun.json()).toMatchObject({ accepted: true, ignored: true });
+      const unmerged = await deliver(
+        "pull_request",
+        "gh-pr-unmerged",
+        JSON.stringify({ repository, action: "closed", pull_request: { number: 7, merged: false, merged_at: null } }),
+      );
+      expect(await unmerged.json()).toMatchObject({ accepted: true, ignored: true });
+      const beforeMerge = await api("GET", "/api/routines");
+      expect(beforeMerge.body.runs.filter((run: { webhookId?: string }) => run.webhookId === webhookId)).toEqual([]);
 
-    const merged = await deliver(
-      "pull_request",
-      "gh-pr-merged",
-      JSON.stringify({ repository, action: "closed", pull_request: { number: 7, merged: true, merged_at: "2026-10-18T21:00:00Z" } }),
-    );
-    expect(merged.status).toBe(202);
-    const mergedBody = await merged.json();
-    expect(mergedBody).toMatchObject({ accepted: true, duplicate: false, runId: expect.any(String) });
-    expect(mergedBody).not.toHaveProperty("ignored");
-    const receipts = await api("GET", "/api/routines");
-    const run = receipts.body.runs.find((candidate: { deliveryId?: string }) => candidate.deliveryId === "gh-pr-merged");
-    expect(run).toMatchObject({ triggerSource: "webhook", webhookId, routineName: "Compiler" });
-    // This test is about filtering, not about what the bot does with the run.
-    await api("POST", `/api/routine-runs/${run.id}/cancel`);
+      const merged = await deliver(
+        "pull_request",
+        "gh-pr-merged",
+        JSON.stringify({ repository, action: "closed", pull_request: { number: 7, merged: true, merged_at: "2026-10-18T21:00:00Z" } }),
+      );
+      expect(merged.status).toBe(202);
+      const mergedBody = await merged.json();
+      expect(mergedBody).toMatchObject({ accepted: true, duplicate: false, runId: expect.any(String) });
+      expect(mergedBody).not.toHaveProperty("ignored");
+      const receipts = await api("GET", "/api/routines");
+      const run = receipts.body.runs.find((candidate: { deliveryId?: string }) => candidate.deliveryId === "gh-pr-merged");
+      expect(run).toMatchObject({ triggerSource: "webhook", webhookId, routineName: "Compiler" });
+      // This test is about filtering, not about what the bot does with the run.
+      await api("POST", `/api/routine-runs/${run.id}/cancel`);
 
-    const listed = await api("GET", "/api/webhooks");
-    expect(listed.body.webhooks.find((webhook: { id: string }) => webhook.id === webhookId)).toMatchObject({
-      mergedPullRequestsOnly: true,
-      deliveryCount: 1,
-      ignoredCount: 2,
-    });
+      const listed = await api("GET", "/api/webhooks");
+      expect(listed.body.webhooks.find((webhook: { id: string }) => webhook.id === webhookId)).toMatchObject({
+        mergedPullRequestsOnly: true,
+        deliveryCount: 1,
+        ignoredCount: 2,
+      });
 
-    const cleared = await api("PATCH", `/api/webhooks/${webhookId}`, { mergedPullRequestsOnly: false });
-    expect(cleared.body.webhook.mergedPullRequestsOnly).toBeUndefined();
-    expect((await api("DELETE", `/api/webhooks/${webhookId}`)).status).toBe(200);
+      const cleared = await api("PATCH", `/api/webhooks/${webhookId}`, { mergedPullRequestsOnly: false });
+      expect(cleared.body.webhook.mergedPullRequestsOnly).toBeUndefined();
+      expect((await api("DELETE", `/api/webhooks/${webhookId}`)).status).toBe(200);
+    } finally {
+      await disableFakeVault(BASE, activeVault);
+    }
   });
 
   it("stores OpenCode Go credentials as a configured-only status", async () => {
@@ -10639,6 +10704,38 @@ describe("a step's full input and output, and injected context, over HTTP", () =
       expect(io.body.text.text).toContain("the launch is on Friday");
       // what the person typed is not part of what was injected
       expect(io.body.text.text).not.toContain("are you sure?");
+    } finally {
+      await api("DELETE", `/api/bots/${bot.id}`);
+      await api("PATCH", "/api/instances/toolIo", { enabled: false });
+    }
+  }, 60_000);
+
+  it("records the quoted message a reply adds to the prompt when the reply also carries file comments", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    try {
+      await selectToolIoEngine(bot.id);
+      await runTurn("the launch is on Friday", bot);
+      const earlier = (await transcript(bot.threadId)).find((m) => m.role === "user")!;
+      await runTurn('are you sure?\n\n<attached-file path="/tmp/notes.md" />', bot, {
+        replyToId: earlier.id,
+        fileComments: [{
+          kind: "file",
+          path: "/tmp/notes.md",
+          name: "notes.md",
+          anchor: { kind: "lines", start: 12, end: 18 },
+          quote: "the exact selected text",
+          note: "say what this means",
+        }],
+      });
+      const reply = (await transcript(bot.threadId)).filter((m) => m.role === "user")[1]!;
+      const quote = reply.contextInjections?.find((c) => c.source === "reply");
+      // The comments block is appended after the typed text, so a reply draft
+      // read from the wrong string would end with nothing and vanish.
+      expect(quote).toBeDefined();
+      const io = await api("GET", `/api/threads/${bot.threadId}/items/${quote!.id}/io`);
+      expect(io.body.text.text).toContain("the launch is on Friday");
+      expect(io.body.text.text).not.toContain("are you sure?");
+      expect(io.body.text.text).not.toContain("<file-comments>");
     } finally {
       await api("DELETE", `/api/bots/${bot.id}`);
       await api("PATCH", "/api/instances/toolIo", { enabled: false });
