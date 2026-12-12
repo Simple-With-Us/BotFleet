@@ -26,6 +26,10 @@ interface PendingDelta<T> {
   chunks: string[];
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export class SseDeltaBatcher<T> {
   private readonly pending = new Map<string, PendingDelta<T>>();
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -80,11 +84,18 @@ export class SseDeltaBatcher<T> {
       }
     }
 
-    // SAFETY: same untyped wire frame; the thread id is read directly off the
-    // frame or its event envelope instead of a second schema parse, and frames
-    // built by this server carry it as a string when they carry it at all.
-    const envelope = payload as { threadId?: string; event?: { threadId?: string } | null | undefined };
-    const threadId = envelope?.threadId ?? envelope?.event?.threadId;
+    // SAFETY: same untyped wire frame; the thread id is read off the frame or
+    // its event envelope instead of a second schema parse, but only a string
+    // value is accepted — a malformed frame's non-string thread id is never
+    // treated as a trusted envelope value.
+    const envelope = isRecord(payload) ? payload : undefined;
+    const eventEnvelope = envelope && isRecord(envelope.event) ? envelope.event : undefined;
+    const threadId =
+      typeof envelope?.threadId === "string"
+        ? envelope.threadId
+        : typeof eventEnvelope?.threadId === "string"
+          ? eventEnvelope.threadId
+          : undefined;
     if (threadId) {
       this.flushThread(threadId);
     } else if (this.pending.size > 0) {
