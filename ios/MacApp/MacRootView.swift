@@ -523,15 +523,7 @@ struct MacBotRowView: View {
     var body: some View {
         HStack(spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
-                Image(systemName: mascotExpression.symbolName)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 24, height: 24)
-                    .foregroundColor(.accentColor)
-                    .padding(4)
-                    .background(Color.accentColor.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .help(mascotExpression.displayLabel)
+                MacBotAvatar(bot: bot, expression: mascotExpression, size: 28, animated: true)
 
                 Circle()
                     .fill(statusDotColor)
@@ -1157,14 +1149,8 @@ struct MacDetailChatView: View {
                 isConnected: session.status.isConnected
             )
             ZStack(alignment: .bottomTrailing) {
-                Image(systemName: expression.symbolName)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 22, height: 22)
-                    .foregroundColor(.accentColor)
-                    .padding(7)
-                    .background(Color.accentColor.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                // One-file TV-Face when crop is tvface; SF Symbol otherwise.
+                MacBotAvatar(bot: bot, expression: expression, size: 36, animated: true)
                 Circle()
                     .fill(headerStatusDotColor(pill.kind))
                     .frame(width: 9, height: 9)

@@ -148,6 +148,9 @@ targets:
     sources:
     - path: Widgets
     - path: Shared
+      excludes:
+        # Needs CompanionCore (AVAT player).  Widgets stay on BotMascot stills.
+        - AnimatedWebPAvatar.swift
     - path: Assets.xcassets
     - path: App/BotMascot.swift
     - path: App/BotFaceData.swift
@@ -189,6 +192,7 @@ targets:
     sources:
     - path: MacApp
     - path: MacUpdater
+    - path: Shared/AnimatedWebPAvatar.swift
     - path: Assets.xcassets
     - path: App/ThreadFactsStrip.swift
     dependencies:

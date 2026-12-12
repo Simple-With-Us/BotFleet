@@ -45,6 +45,8 @@ on:
       - 'ios/Sources/**'
       - 'ios/App/ThreadFactsStrip.swift'
       - 'ios/App/ThreadFactsStrip.swift/**'
+      - 'ios/Shared/AnimatedWebPAvatar.swift'
+      - 'ios/Shared/AnimatedWebPAvatar.swift/**'
       - 'ios/Package.swift'
       - 'ios/**/Package.resolved'
       - 'ios/project.yml'
@@ -169,7 +171,7 @@ jobs:
           # supersedes.
           range_touches_native() {
             gh api "repos/$repo/compare/$1...$2" --jq '.files[].filename' 2>/dev/null |
-              grep -Eq '^(ios/(MacApp|MacUpdater|Assets\.xcassets|Sources)/.*|ios/App/ThreadFactsStrip\.swift(/.*)?|ios/Package\.swift|ios/(.*/)?Package\.resolved|ios/project\.yml|scripts/ci-change-scope\.mjs|scripts/ci-scope-diff\.sh|scripts/ios-.*|\.github/workflows/(ci\.yml|native-mac-release\.yml))$' || return 1
+              grep -Eq '^(ios/(MacApp|MacUpdater|Assets\.xcassets|Sources)/.*|ios/App/ThreadFactsStrip\.swift(/.*)?|ios/Shared/AnimatedWebPAvatar\.swift(/.*)?|ios/Package\.swift|ios/(.*/)?Package\.resolved|ios/project\.yml|scripts/ci-change-scope\.mjs|scripts/ci-scope-diff\.sh|scripts/ios-.*|\.github/workflows/(ci\.yml|native-mac-release\.yml))$' || return 1
           }
 
           # The superseding head must have a release run of its own

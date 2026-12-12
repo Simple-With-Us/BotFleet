@@ -3735,7 +3735,15 @@ struct LiveReplyRow: View {
     @ViewBuilder
     private var avatar: some View {
         if let sender {
-            BotAvatarWithProviderBadge(bot: sender, conversationThreadId: chat.threadId, size: 28, state: .idle, animated: false)
+            // Live reply: drive the one-file / TV-Face player with a working face.
+            let face: BotState = sender.busy == true ? .working : .speaking
+            BotAvatarWithProviderBadge(
+                bot: sender,
+                conversationThreadId: chat.threadId,
+                size: 28,
+                state: face,
+                animated: true
+            )
         } else if case let .room(room) = chat {
             RoomAvatarView(room: room, size: 28, state: .idle, animated: false)
         }

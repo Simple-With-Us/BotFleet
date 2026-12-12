@@ -1,0 +1,87 @@
+import XCTest
+@testable import CompanionCore
+
+final class AvatarManifestTests: XCTestCase {
+    func testExtractManifestFromWorkingDemo() throws {
+        let url = Bundle.module.url(
+            forResource: "tvface-working-demo",
+            withExtension: "webp",
+            subdirectory: nil
+        ) ?? Bundle.module.url(forResource: "tvface-working-demo", withExtension: "webp")
+        // Fixtures are flat under Fixtures/ when copied via Package resources.
+        let fixtureURL: URL = {
+            if let url { return url }
+            let path = URL(fileURLWithPath: #file)
+                .deletingLastPathComponent()
+                .appendingPathComponent("Fixtures/tvface-working-demo.webp")
+            return path
+        }()
+        let data = try Data(contentsOf: fixtureURL)
+        let manifest = try XCTUnwrap(AvatarWebP.extractManifest(from: data))
+        XCTAssertEqual(manifest.formatVersion, 1)
+        XCTAssertGreaterThan(manifest.frame.count, 0)
+        XCTAssertNotNil(manifest.states["*"] ?? manifest.states["working"])
+    }
+
+    func testPlanStepsEnterHold() throws {
+        let manifest = AvatarManifest(
+            formatVersion: 1,
+            name: "test",
+            frame: AvatarFrameInfo(width: 256, height: 256, count: 40, delayMs: 83),
+            restingFrame: 0,
+            states: [
+                "*": AvatarState(hold: AvatarRange(from: 0, to: 9)),
+                "working": AvatarState(
+                    enter: AvatarRange(from: 10, to: 14),
+                    hold: AvatarRange(from: 15, to: 29),
+                    return: AvatarRange(from: 30, to: 39)
+                ),
+            ]
+        )
+        let steps = AvatarManifestCodec.planSteps(
+            manifest: manifest,
+            fromState: "idle",
+            toState: "working"
+        )
+        XCTAssertEqual(steps.map(\.reason), [.enter, .hold])
+        XCTAssertEqual(steps[0].mode, .once)
+        XCTAssertEqual(steps[1].mode, .loop)
+    }
+
+    func testPackRegistryThinkingDefault() {
+        XCTAssertEqual(
+            TVFaceOneFilePacks.packBasename(color: "orange", state: "thinking"),
+            "tvface-thinking.webp"
+        )
+        XCTAssertEqual(
+            TVFaceOneFilePacks.packBasename(color: "blue", state: "idle"),
+            "tvface-blue.webp"
+        )
+        XCTAssertNil(TVFaceOneFilePacks.packBasename(color: "blue", state: "thinking"))
+        XCTAssertNil(TVFaceOneFilePacks.packBasename(color: "blue", state: "tools"))
+    }
+
+    func testRejectOversizedOrMissingAVAT() {
+        let plain = Data([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
+        XCTAssertNil(AvatarWebP.extractManifest(from: plain))
+    }
+
+    func testResolveHostCompanionAndGitHub() {
+        XCTAssertEqual(
+            {
+                if case .githubRaw = TVFaceOneFilePacks.resolveHost(companionBase: nil) { return true }
+                return false
+            }(),
+            true
+        )
+        let base = URL(string: "http://127.0.0.1:8799")!
+        let host = TVFaceOneFilePacks.resolveHost(companionBase: base)
+        if case .companion(let url) = host {
+            XCTAssertEqual(url, base)
+        } else {
+            XCTFail("expected companion host")
+        }
+        let built = TVFaceOneFilePacks.companionBase(host: "127.0.0.1", port: 8799)
+        XCTAssertEqual(built?.absoluteString, "http://127.0.0.1:8799")
+    }
+}

@@ -92,6 +92,11 @@ export function isMacAppPath(path) {
   return (
     path.startsWith("ios/MacApp/") ||
     path.startsWith("ios/MacUpdater/") ||
+    // Only AnimatedWebPAvatar.swift is compiled from Shared into
+    // BotFleetMac (project.yml names the file, not the directory), so only
+    // that file is a Mac composition input; the other Shared files are
+    // iOS-only and must not trigger the Mac build or a native release.
+    path === "ios/Shared/AnimatedWebPAvatar.swift" || path.startsWith("ios/Shared/AnimatedWebPAvatar.swift/") ||
     path.startsWith("ios/Assets.xcassets/") ||
     path.startsWith("ios/Sources/CompanionCore/") ||
     // ThreadFactsStrip lives under App/ but project.yml compiles it into
@@ -142,6 +147,10 @@ export const NATIVE_RELEASE_PATTERNS = [
   // BotFleetMac too, so it is a Mac composition input.
   "ios/App/ThreadFactsStrip.swift",
   "ios/App/ThreadFactsStrip.swift/**",
+  // AnimatedWebPAvatar lives under Shared/ but project.yml compiles
+  // it into BotFleetMac too, so it is a Mac composition input.
+  "ios/Shared/AnimatedWebPAvatar.swift",
+  "ios/Shared/AnimatedWebPAvatar.swift/**",
   // The local package manifest and its resolution files are the
   // CompanionCore inputs;  a change to either changes the Mac binary.
   "ios/Package.swift",

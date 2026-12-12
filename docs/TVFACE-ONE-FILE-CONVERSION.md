@@ -43,3 +43,32 @@ Every shipped pack under `public/tv-face/packs/` must stay under 2 MB.  Packs th
 ## Expanded default (BF-2627)
 
 The default pack now embeds thinking / working / speaking / listening / tools / computer / memory ranges.  Build recipe: `python3 scripts/tv-face-expand-onefile-packs.py --skin public/tv-face/skins/default --out public/tv-face/packs/tvface-default.webp`.  Color shells still need a Mac recolor pass from the expanded frames.
+
+## Native iOS and Mac (BF-2627)
+
+CompanionCore owns the wire shape:
+
+- `AvatarManifest.swift` — AVAT parse + `planSteps` (mirrors `shared/avatar-manifest.ts`)
+- `TVFaceOneFilePacks.swift` — color / state → pack basename (mirrors `src/components/tv-face/packs.ts`)
+
+Shared UI:
+
+- `ios/Shared/AnimatedWebPAvatar.swift` — ImageIO frame player for iOS + macOS
+
+iOS `TVFaceAvatar` prefers one-file packs (default host: GitHub raw of `public/tv-face/packs/`), then multi-GIF FleetLink, then `BotMascot`.
+
+BotFleetMac sidebar shows `MacTVFaceAvatar` when `bot.avatarCrop == .tvface`.  `project.yml` includes `Shared` on the Mac target.
+
+Tests: `ios/Tests/CompanionCoreTests/AvatarManifestTests.swift` (manifest extract + pack registry).  Full Xcode / Simulator verification is a Mac-seat step.
+
+### Native integration map (rewrite)
+
+| Surface | Behavior |
+|---|---|
+| iOS `BotAvatarView` | TV-Face crop → one-file packs |
+| iOS chat live reply | Animated working/speaking face while streaming |
+| iOS Agent Profile | Existing crop picker (mascot / tvface / shapes) |
+| Mac sidebar row | `MacBotAvatar` (TV-Face or SF Symbol) |
+| Mac conversation header | Live `MacBotAvatar` for the active bot |
+| Mac bot settings | Crop picker + TV-Face preview; saves `avatarCrop` |
+| Widgets | Shared AVAT player excluded (stays on BotMascot) |
