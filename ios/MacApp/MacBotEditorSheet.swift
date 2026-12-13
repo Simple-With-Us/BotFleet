@@ -201,7 +201,7 @@ struct MacBotEditorSheet: View {
                     let basePolicy = bot.contextPolicy ?? "hybrid"
                     let baseBudgetKind = bot.contextBudgetKind ?? "exchanges"
                     let baseBudgetVal = bot.contextBudgetValue ?? 8
-                    let parsedBudgetVal = Int(contextBudgetValueText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let parsedBudgetVal = Int(contextBudgetValueText.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { (0...500).contains($0) ? $0 : nil }
                     let patch = BotProfilePatch(
                         name: name == bot.name ? nil : trimmedName,
                         title: title == bot.title ? nil : title,
