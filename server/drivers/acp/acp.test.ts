@@ -1548,7 +1548,7 @@ describe("ACP turns (fake CLI)", () => {
     // Error message, so the driver has to fold it back in.
     expect(message).toContain("via session/set_model: Invalid params: unknown model id.");
     expect(classifyError(new Error(message))).toEqual({ transient: false, reason: "unknown_model" });
-    expect(message).toContain("This account's Grok CLI offers: grok-4.7, grok-4.7-build-fast, grok-4.6.");
+    expect(message).toContain("This account's Grok offers: grok-4.7, grok-4.7-build-fast, grok-4.6.");
     expect(message).toContain("`grok models`");
     expect(message).not.toContain("1.0.6");
   });

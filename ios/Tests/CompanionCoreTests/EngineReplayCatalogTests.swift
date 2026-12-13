@@ -59,6 +59,16 @@ struct EngineReplayCatalogTests {
         let all = EngineReplayCatalog.coverage(for: EngineMatrixID.allCases.map(\.rawValue))
         #expect(all.filter { $0.resolves }.count == 10)
         #expect(all.count == 13)
+
+        // Active CLI replay scope (BF-2647 owner ruling 2026-12-08): 9 CLI
+        // engines, excluding deprecated gemini-cli and the 3 HTTPS API drivers.
+        let active = EngineReplayCatalog.activeReplayMatrixIds
+        #expect(active.count == 9)
+        #expect(!active.contains(.geminiCli))
+        #expect(!active.contains(.grokApi))
+        #expect(!active.contains(.minimaxApi))
+        #expect(!active.contains(.geminiApi))
+        #expect(EngineReplayCatalog.coverage(for: active.map(\.rawValue)).allSatisfy { $0.resolves })
     }
 
     @Test("The catalog carries the numbered corpus and the standalone protocol fixtures")

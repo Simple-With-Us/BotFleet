@@ -303,7 +303,7 @@ export const ENGINE_CAPABILITIES: EngineCapabilityRegistry = {
 
   cursor: {
     id: "cursor",
-    displayName: "Cursor",
+    displayName: "Cursor / Grok Build",
     capabilityBadgeColor: "bg-amber-500 text-black",
     group: "Cloud",
     pricing: {

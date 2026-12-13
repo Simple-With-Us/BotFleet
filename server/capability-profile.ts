@@ -108,7 +108,7 @@ export const WISDOM: WisdomEntry[] = [
     engine: "dsh",
     best_for: ["harness DeepSeek with vision-aware model routing"],
     avoid_for: ["image turns on visionless Pro row — route to Flash first"],
-    setup_required: ["DeepSeek Harness configured"],
+    setup_required: ["DeepSeek configured"],
     anti_pattern: ["Leaving <attached-image> on a visionless DSH model"],
     last_confirmed_by: "CURSOR",
     last_confirmed_at: "2026-10-15",

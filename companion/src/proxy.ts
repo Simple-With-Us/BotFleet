@@ -23,7 +23,7 @@ import {
 import { companionBodyCheck, companionLiveActivityTokenDenial, denyReason, isCloudDesktopJoin } from "./routes.ts";
 import { cleanDeviceName, parsePairRequestId } from "./devices.ts";
 import { isJsonObject, type JsonObject, type JsonValue } from "./json.ts";
-import { createSseScrubber, isJson, scrub } from "./wire.ts";
+import { createSseScrubber, isJson, mayContainWithheldKeys, scrub } from "./wire.ts";
 
 /** What the forwarding handler needs from the process around it. */
 export interface ProxyOptions {
@@ -65,6 +65,9 @@ export interface ProxyOptions {
   /** How long the harness may take to produce response *headers*. Optional,
    * and only ever set by tests — the default is the one that ships. */
   headersTimeoutMs?: number;
+  /** How long a buffered non-streaming JSON response body may take to finish
+   * once headers have arrived. */
+  bodyTimeoutMs?: number;
 }
 
 export interface CompanionEndpointSnapshot {
@@ -79,6 +82,7 @@ export interface CompanionEndpointSnapshot {
  * that deliberately never ends, and a timeout that could not tell the
  * difference would cut every live stream at thirty seconds. */
 const HEADERS_TIMEOUT_MS = 30_000;
+const BODY_TIMEOUT_MS = 60_000;
 
 /** A JSON response has to be buffered whole before it can be scrubbed, so the
  * buffer is the size of the response and nothing upstream promises that is
@@ -566,9 +570,20 @@ export function createProxyHandler(options: ProxyOptions) {
 
         const chunks: Buffer[] = [];
         let size = 0;
+        const bodyDeadline = setTimeout(() => {
+          timedOut = true;
+          if (!res.headersSent && !res.writableEnded) {
+            sendJson(res, 504, { error: "BotFleet took too long to finish the response" });
+          }
+          harness.destroy(new Error("the harness timed out while sending the response body"));
+        }, options.bodyTimeoutMs ?? BODY_TIMEOUT_MS);
+        bodyDeadline.unref?.();
+        const clearBodyDeadline = () => clearTimeout(bodyDeadline);
+
         harness.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > MAX_JSON_BODY_BYTES) {
+            clearBodyDeadline();
             harness.destroy();
             if (res.headersSent) res.destroy();
             else sendJson(res, 502, { error: "the response from BotFleet was too large" });
@@ -576,9 +591,32 @@ export function createProxyHandler(options: ProxyOptions) {
           }
           chunks.push(chunk);
         });
-        harness.on("error", () => res.destroy());
+        harness.on("error", () => {
+          clearBodyDeadline();
+          if (res.headersSent || res.writableEnded) {
+            res.destroy();
+            return;
+          }
+          sendJson(
+            res,
+            timedOut ? 504 : 502,
+            timedOut
+              ? { error: "BotFleet took too long to finish the response" }
+              : { error: "the connection to BotFleet dropped mid-response" },
+          );
+        });
+        res.on("close", clearBodyDeadline);
         harness.on("end", () => {
+          clearBodyDeadline();
           const body = Buffer.concat(chunks).toString("utf8");
+
+          // Fast path: when no withheld key (or unicode escape) appears
+          // anywhere in the serialized bytes, avoid parsing, recursively
+          // cloning, and re-serializing multi-megabyte JSON payloads.
+          if (!mayContainWithheldKeys(body)) {
+            forward(body, harness.headers, harness.statusCode ?? 200);
+            return;
+          }
 
           // Two failures live here and they are not the same failure.
           //

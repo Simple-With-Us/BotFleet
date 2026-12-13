@@ -277,7 +277,7 @@ const DRIVER_DISPLAY_NAME = new Map<string, string>([
   ["dshAgent", "Clutch"],
   ["deepseekAgent", "DeepSeek"],
   ["droidAgent", "Droid"],
-  ["cursorAgent", "Cursor"],
+  ["cursorAgent", "Cursor / Grok Build"],
   ["antigravityAgent", "Antigravity"],
   ["boxAgent", "ASCII.dev Box"],
   ["kimiAgent", "Kimi"],

@@ -253,7 +253,7 @@ export function grokRejectedModelMessage(
         .filter((id) => id && id.length <= 80 && SLUG.test(id)),
     ),
   ].slice(0, OFFERED_IDS_IN_ERROR);
-  const offers = offered.length ? `This account's Grok CLI offers: ${offered.join(", ")}.  ` : "";
+  const offers = offered.length ? `This account's Grok offers: ${offered.join(", ")}.  ` : "";
   return (
     `Grok rejected model "${model}" via session/set_model: ${cause}.  ${offers}` +
     `Run \`grok models\` in a terminal to see everything this account can use.  ` +
@@ -273,7 +273,7 @@ const support: AcpSupport = {
   effortLevels: ["low", "medium", "high"],
   defaultCli: "grok",
   nativeSource: "grok.acp",
-  loginNote: "Grok CLI is not signed in — run `grok login` in a terminal",
+  loginNote: "Grok is not signed in — run `grok login` in a terminal",
 
   // No Windows one-liner: the installer is a POSIX shell script, and offering
   // `curl … | bash` there would be advice that cannot run. Windows falls back
@@ -406,7 +406,7 @@ export function grokAllowlistProblem(init: JsonValue | undefined): string | null
   const parsed = initializeHooksSchema.safeParse(init);
   const hooks = parsed.success ? (parsed.data.agentCapabilities?._meta?.["x.ai/hooks"] ?? parsed.data._meta?.["x.ai/hooks"]) : undefined;
   if (hooks?.blockingEvents?.includes("pre_tool_use") && hooks.decisions?.includes("deny")) return null;
-  return "This Grok CLI offers no blocking pre-tool hook, so BotFleet cannot hold a routine to its command allowlist.  Update Grok Build.";
+  return "This Grok version offers no blocking pre-tool hook, so BotFleet cannot hold a routine to its command allowlist.  Update Grok Build.";
 }
 
 export const GrokAgentDriver = createAcpDriver(support);

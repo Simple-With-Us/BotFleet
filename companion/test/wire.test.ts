@@ -5,7 +5,7 @@
 // which version is checked out. That is what these pin.
 import { describe, expect, it } from "vitest";
 
-import { createSseScrubber, isJson, MAX_SSE_EVENT_BYTES, scrub } from "../src/wire.ts";
+import { createSseScrubber, isJson, MAX_SSE_EVENT_BYTES, mayContainWithheldKeys, scrub, scrubWireJson } from "../src/wire.ts";
 
 describe("scrub", () => {
   it("removes resumeCursors wherever it is nested", () => {
@@ -50,6 +50,18 @@ describe("scrub", () => {
     expect(scrub(42)).toBe(42);
     expect(scrub("resumeCursors")).toBe("resumeCursors"); // a string, not a key
     expect(scrub([1, [2, [3]]])).toEqual([1, [2, [3]]]);
+  });
+
+  it("scrubWireJson strips unicode-escaped withheld keys and fast-paths clean JSON", () => {
+    const clean = '{"bots":[{"id":"b1","name":"Rio"}]}';
+    expect(mayContainWithheldKeys(clean)).toBe(false);
+    expect(scrubWireJson(clean)).toBe(clean);
+
+    const escaped = '{"id":"b1","\\u0072esumeCursors":{"g":"secret-cursor"}}';
+    expect(mayContainWithheldKeys(escaped)).toBe(true);
+    const scrubbed = scrubWireJson(escaped);
+    expect(scrubbed).not.toContain("secret-cursor");
+    expect(JSON.parse(scrubbed)).toEqual({ id: "b1" });
   });
 });
 

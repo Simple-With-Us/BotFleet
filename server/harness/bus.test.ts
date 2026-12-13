@@ -91,6 +91,32 @@ describe("EventBus", () => {
     expect(logged[0].type).toBe("turn.started");
   });
 
+  it("delivers content.delta live to subscribers without disk-teeing deltas to NDJSON", async () => {
+    const bus = makeBus();
+    const seen: RuntimeEvent[] = [];
+    bus.subscribe((e) => seen.push(e));
+
+    bus.publish(testEvent({ eventId: "ev-start", threadId: "delta-skip", type: "turn.started" }));
+    // SAFETY: `testEvent` takes a partial union member for constructing test events.
+    bus.publish(
+      testEvent({
+        eventId: "ev-delta",
+        threadId: "delta-skip",
+        type: "content.delta",
+        streamKind: "assistant_text",
+        delta: "hello ",
+      } as Partial<RuntimeEvent>),
+    );
+    await bus.flush();
+
+    expect(seen.map((e) => e.type)).toEqual(["turn.started", "content.delta"]);
+    const logged = readFileSync(join(EVENTS_DIR, "delta-skip.ndjson"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(logged.map((e) => e.type)).toEqual(["turn.started"]);
+  });
+
   it("never writes to disk on the publish path — the tee is queued and drained", async () => {
     const bus = makeBus();
     const file = join(EVENTS_DIR, "async-tee.ndjson");

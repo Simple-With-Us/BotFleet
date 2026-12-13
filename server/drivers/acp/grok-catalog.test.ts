@@ -219,7 +219,7 @@ describe("grokRejectedModelMessage", () => {
   it("keeps the CLI's own wording, names what the account is offered, and points at grok models", () => {
     const message = grokRejectedModelMessage("composer-2.5", CLI_WORDING, OFFERED);
     expect(message).toContain('Grok rejected model "composer-2.5" via session/set_model: Invalid params: unknown model id.');
-    expect(message).toContain("This account's Grok CLI offers: grok-4.7, grok-4.7-build-fast, grok-4.6, grok-4.5.");
+    expect(message).toContain("This account's Grok offers: grok-4.7, grok-4.7-build-fast, grok-4.6, grok-4.5.");
     expect(message).toContain("Run `grok models` in a terminal to see everything this account can use.");
     expect(message).toContain("~/.grok/config.toml");
     expect(message).toContain("`grok update`");

@@ -51,13 +51,23 @@ export function scrub<T>(value: T): T {
   return value;
 }
 
+/** True when raw JSON text could possibly carry a withheld key, including
+ * JSON `\uXXXX` unicode-escaped property names. */
+export function mayContainWithheldKeys(jsonString: string): boolean {
+  return (
+    jsonString.includes("resumeCursors") ||
+    jsonString.includes("sshAlias") ||
+    jsonString.includes("\\u")
+  );
+}
+
 /**
- * Fast-path JSON string scrubber.  If the input string does not contain
- * any withheld keys, returns the original string immediately without
- * parsing or cloning.
+ * Fast-path JSON string scrubber.  If the input string cannot contain any
+ * withheld keys, returns the original string immediately without parsing or
+ * cloning.
  */
 export function scrubWireJson(jsonString: string): string {
-  if (!jsonString.includes("resumeCursors") && !jsonString.includes("sshAlias")) {
+  if (!mayContainWithheldKeys(jsonString)) {
     return jsonString;
   }
   try {

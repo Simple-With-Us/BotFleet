@@ -4,17 +4,33 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { openedFileIsListedSync } from "../server/opened-file.ts";
 
-export const REQUIRED_PLACEMENT_EVIDENCE = [
+// Retired under BF-2717 (2026-12-01): Mac Node harness was retired by BF-2514,
+// so recipes requiring a Mac-local Node harness are accepted as optional fields
+// in historical manifests but are no longer required to pass the gate.
+export const RETIRED_PLACEMENT_EVIDENCE = [
   "fresh-mac-only-install", "server-first-placement", "server-saturation-overflow",
   "mac-high-cpu-accepted", "both-hosts-pressure-queue", "disconnect-no-duplicate",
   "mode-change-fence", "forced-takeover-and-return", "settings-saved-vs-applied",
-  "headroom-enforced-mac", "headroom-enforced-server", "mount-loss-root-fallback",
-  "other-apps-unchanged", "inventory-recorded", "rollback-keeps-epoch", "connect-and-revert-clean",
-  "server-first-mac-asleep-iphone",
+  "headroom-enforced-mac", "rollback-keeps-epoch", "connect-and-revert-clean",
+];
+export const REQUIRED_PLACEMENT_EVIDENCE = [
+  "headroom-enforced-server", "mount-loss-root-fallback",
+  "other-apps-unchanged", "inventory-recorded", "server-first-mac-asleep-iphone",
+];
+export const ALL_PLACEMENT_EVIDENCE = [
+  ...REQUIRED_PLACEMENT_EVIDENCE,
+  ...RETIRED_PLACEMENT_EVIDENCE,
+];
+export const RETIRED_HAND_RUN_PLACEMENT_EVIDENCE = [
+  "mac-high-cpu-accepted", "headroom-enforced-mac",
 ];
 export const HAND_RUN_PLACEMENT_EVIDENCE = [
-  "mac-high-cpu-accepted", "headroom-enforced-mac", "headroom-enforced-server",
-  "mount-loss-root-fallback", "other-apps-unchanged", "server-first-mac-asleep-iphone",
+  "headroom-enforced-server", "mount-loss-root-fallback",
+  "other-apps-unchanged", "server-first-mac-asleep-iphone",
+];
+export const ALL_HAND_RUN_PLACEMENT_EVIDENCE = [
+  ...HAND_RUN_PLACEMENT_EVIDENCE,
+  ...RETIRED_HAND_RUN_PLACEMENT_EVIDENCE,
 ];
 const nonempty = z.string().trim().min(1);
 const handRun = z.strictObject({
@@ -22,10 +38,10 @@ const handRun = z.strictObject({
   by: nonempty,
   log: nonempty,
 });
-/** Unknown keys and truthy strings are errors; absent evidence stays unmet. */
+/** Unknown keys and truthy strings are errors; absent active evidence stays unmet. */
 export const PlacementEvidenceSchema = z.strictObject({
-  evidence: z.strictObject(Object.fromEntries(REQUIRED_PLACEMENT_EVIDENCE.map((key) => [key, z.boolean().optional()]))).optional(),
-  handRun: z.strictObject(Object.fromEntries(HAND_RUN_PLACEMENT_EVIDENCE.map((key) => [key, handRun.optional()]))).optional(),
+  evidence: z.strictObject(Object.fromEntries(ALL_PLACEMENT_EVIDENCE.map((key) => [key, z.boolean().optional()]))).optional(),
+  handRun: z.strictObject(Object.fromEntries(ALL_HAND_RUN_PLACEMENT_EVIDENCE.map((key) => [key, handRun.optional()]))).optional(),
   inventory: z.strictObject({ server: nonempty.optional(), mac: nonempty.optional() }).optional(),
 });
 
@@ -112,7 +128,7 @@ if (isEntry) {
         console.error("Placement evidence is BLOCKED:");
         for (const blocker of verdict.blockers) console.error(`  - ${blocker}`);
         process.exitCode = 1;
-      } else console.log("Placement evidence: all seventeen recipes asserted with inventory and hand-run artifacts");
+      } else console.log("Placement evidence: all five active recipes asserted with inventory and run artifacts");
     } catch (error) {
       console.error(`Invalid placement evidence: ${error instanceof Error ? error.message : String(error)}`);
       process.exitCode = 2;

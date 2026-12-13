@@ -61,6 +61,21 @@ public struct EngineReplayOutcome: Equatable, Sendable, Codable {
 /// bundle's `engines` list is free text and `grok` is a spelling of the same
 /// engine the matrix calls `grok-acp`.
 public enum EngineReplayCatalog {
+    /// Active CLI engines required for BF-2647 replay parity (owner ruling
+    /// 2026-12-08): 9 CLI engines. Excludes deprecated `gemini-cli` and the 3
+    /// direct HTTPS API engines (`grok-api`, `minimax-api`, `gemini-api`).
+    public static let activeReplayMatrixIds: [EngineMatrixID] = [
+        .antigravity,
+        .claude,
+        .codex,
+        .grokAcp,
+        .mcode,
+        .muse,
+        .cursor,
+        .dsh,
+        .opencode,
+    ]
+
     /// The fixtures that make up one engine family's replay corpus:  the
     /// twenty numbered turns, plus the standalone protocol fixtures that
     /// cover the regressions the numbered corpus does not.
