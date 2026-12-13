@@ -1272,7 +1272,7 @@ struct AgentProfileView: View {
 
     private var contextBudgetValuePatch: Int? {
         guard contextBudgetValueText != baseline.contextBudgetValueText else { return nil }
-        guard let val = Int(contextBudgetValueText), val >= 0 else { return nil }
+        guard let val = Int(contextBudgetValueText), (0...500).contains(val) else { return nil }
         return val
     }
 
