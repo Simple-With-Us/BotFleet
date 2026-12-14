@@ -141,6 +141,12 @@ export interface ToolWireDeviation {
   reason: string;
   description?: string;
   schema?: JsonSchemaObject;
+  /** This surface's per-call run ceiling for the tool, overriding the
+   *  record's `timeoutMs` on this surface only.  Declared for the same
+   *  reason as the shape deviations: a lane whose calls carry no round
+   *  loop can afford a longer wait than a lane whose ceiling is a round
+   *  budget, and the number belongs next to the behaviour that needs it. */
+  timeoutMs?: number;
 }
 
 export interface HarnessTool {
@@ -1370,6 +1376,10 @@ const JOB_OUTPUT: HarnessTool = {
   wire: {
     mcp: {
       reason: "jobs P2: the MCP lane has no in-process round loop, so a 120 s wait costs the bot only the wait; the HTTP lane's 75 s sits under a 90 s round budget that cannot move.",
+      // The 120-second wait plus the read and the hop, as this lane's
+      // per-call ceiling: the wait stays reachable, and a wedged hop
+      // still fails — at this tool's own number, not the uniform one.
+      timeoutMs: 150_000,
       description:
         "Read what one of your background jobs printed since you last read it: at most 16 KB, ending with the job's status line, for example [status: completed, exit code: 1, 4m 12s]. wait_seconds (at most 120) waits for the job to end first. Call it when you need the output now, not to check on a job: you are told when it ends.",
       schema: {
@@ -1484,6 +1494,16 @@ export function descriptionFor(tool: HarnessTool, surface: ToolSurface): string 
 /** The argument schema this lane advertises.  Same rule. */
 export function schemaFor(tool: HarnessTool, surface: ToolSurface): JsonSchemaObject {
   return tool.wire?.[surface]?.schema ?? tool.schema;
+}
+
+/** The per-call run ceiling this surface enforces for the tool: the
+ *  surface's declared deviation when one exists, else the record's own
+ *  `timeoutMs`, else undefined — the caller applies its uniform default.
+ *  The HTTP loop reads the record directly (its ceiling is a round
+ *  budget); the MCP lane resolves through here so a per-surface wait like
+ *  job_output's is bounded by the same number that documents it. */
+export function timeoutFor(tool: HarnessTool, surface: ToolSurface): number | undefined {
+  return tool.wire?.[surface]?.timeoutMs ?? tool.timeoutMs;
 }
 
 export function mcpToolDefinitions(ctx: ToolGateContext): McpToolDefinition[] {
