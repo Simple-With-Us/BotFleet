@@ -19,6 +19,9 @@ let stub: Server;
 let stubPort = 0;
 let lastAuth: string | undefined;
 let agentsResponse: unknown = { bots: [{ id: "bot-helper", name: "Helper", model: "fake-model", busy: false }] };
+// When true, the stub's agents endpoint accepts the request and never
+// answers — a wedged harness hop, the BF-2782 shape.
+let stallAgents = false;
 let lastAskBody: any = null;
 let askStatus = 200;
 let askResponse: unknown = { botName: "Helper", text: "hi from helper" };
@@ -67,6 +70,7 @@ beforeAll(async () => {
       return res.end(JSON.stringify({ error: "unauthorized" }));
     }
     if (req.method === "GET" && req.url?.startsWith("/api/internal/agents")) {
+      if (stallAgents) return; // accepted, never answered
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify(agentsResponse));
     }
@@ -601,5 +605,77 @@ describe("agents-proxy MCP surface", () => {
   it("requires bot_id and message", async () => {
     const res = await callTool("coordinate_bots", { bot_ids: [], message: "" });
     expect(res.result.isError).toBe(true);
+  });
+});
+
+describe("agents-proxy per-call deadline (BF-2782)", () => {
+  let deadlineChild: ChildProcess;
+  const deadlinePending = new Map<number, (msg: any) => void>();
+  let deadlineNextId = 500;
+  const deadlineRpc = (method: string, params?: unknown): Promise<any> =>
+    new Promise((resolve, reject) => {
+      const id = deadlineNextId++;
+      deadlinePending.set(id, resolve);
+      deadlineChild.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      setTimeout(() => {
+        if (deadlinePending.delete(id)) reject(new Error(`${method} timed out`));
+      }, 15_000).unref?.();
+    });
+
+  beforeAll(async () => {
+    deadlineChild = spawn(process.execPath, [PROXY], {
+      env: {
+        ...process.env,
+        OMB_HARNESS_URL: `http://127.0.0.1:${stubPort}`,
+        OMB_BOT_ID: "bot-asker",
+        OMB_THREAD_ID: "thread-deadline",
+        OMB_COMMS_TOKEN: TOKEN,
+        OMB_TURN_DEPTH: "0",
+        // The same deadline code the fleet runs, against a ceiling this
+        // test can wait out: 1.5 s in place of the uniform 90.
+        OMB_TOOL_CALL_TIMEOUT_MS: "1500",
+      },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    let buf = "";
+    deadlineChild.stdout!.on("data", (c) => {
+      buf += c;
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        deadlinePending.get(msg.id)?.(msg);
+        deadlinePending.delete(msg.id);
+      }
+    });
+  });
+
+  afterAll(async () => {
+    stallAgents = false;
+    deadlineChild?.kill();
+  });
+
+  it("stops a call whose harness hop never answers, visibly, within the bound", async () => {
+    stallAgents = true;
+    const started = Date.now();
+    const res = await deadlineRpc("tools/call", { name: "list_bots", arguments: {} });
+    const elapsed = Date.now() - started;
+    // The failure is an error the model reads, in the HTTP loop's own
+    // words — never a roster the tool did not produce.
+    expect(res.result.isError).toBe(true);
+    expect(res.result.content[0].text).toBe("Tool list_bots did not finish within 2s and was stopped.");
+    // The call's own clock stopped it: not before the deadline, and not
+    // on this test's patience either.
+    expect(elapsed).toBeGreaterThanOrEqual(1_200);
+    expect(elapsed).toBeLessThan(8_000);
+  });
+
+  it("answers the next call normally after a stop — the session survives", async () => {
+    stallAgents = false;
+    const res = await deadlineRpc("tools/call", { name: "list_bots", arguments: {} });
+    expect(res.result.isError).toBeFalsy();
+    expect(res.result.content[0].text).toContain("Helper");
   });
 });

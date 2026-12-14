@@ -29,7 +29,7 @@ import readline from "node:readline";
 
 import { CREDENTIAL_TARGETS, isCredentialTargetId } from "../../shared/credential-request.ts";
 import { inboundText } from "../../shared/sign-in-request.ts";
-import { MAX_CREATED_BOTS_PER_TURN, mcpToolDefinitions } from "../tools/registry.ts";
+import { harnessTool, MAX_CREATED_BOTS_PER_TURN, mcpToolDefinitions, timeoutFor } from "../tools/registry.ts";
 import { routineFields } from "../tools/schedule.ts";
 
 const HARNESS = process.env.OMB_HARNESS_URL ?? "http://127.0.0.1:8799";
@@ -37,6 +37,32 @@ const BOT_ID = process.env.OMB_BOT_ID ?? "";
 const THREAD_ID = process.env.OMB_THREAD_ID ?? "";
 const TOKEN = process.env.OMB_COMMS_TOKEN ?? "";
 const DEPTH = Number(process.env.OMB_TURN_DEPTH ?? "0") || 0;
+
+/** The uniform per-call ceiling on this lane, matching the HTTP tool
+ *  loop's uniform `toolTimeoutMs` (drivers/chat-completions/loop.ts).
+ *  Every hop this proxy makes is awaited with nothing behind it: a harness
+ *  endpoint that never answers — a host probe inside it that never
+ *  returns — wedges the call, the bot's turn, and the session with it,
+ *  indefinitely (BF-2782: a fleet-inspection call hung a live Director
+ *  turn mid-step).  So each call carries its own deadline, set from the
+ *  tool's registry ceiling and enforced by a timer in this process that
+ *  aborts the in-flight hop: deterministic code in the call path, with
+ *  nothing watching the call and nothing judging it.  A tool whose record
+ *  declares an MCP-surface ceiling (job_output's longer wait) keeps that
+ *  number; this is only the default.  OMB_TOOL_CALL_TIMEOUT_MS overrides
+ *  the default so tests can run the same code against a ceiling they can
+ *  wait out; the harness never sets it. */
+const MCP_TOOL_CALL_TIMEOUT_MS = 90_000;
+const TOOL_CALL_TIMEOUT_OVERRIDE_MS = Number(process.env.OMB_TOOL_CALL_TIMEOUT_MS ?? "") || undefined;
+
+/** How long one tools/call may run before this proxy stops it: the
+ *  tool's own MCP-surface ceiling from the registry when it declares
+ *  one, else the uniform default. */
+function toolCallTimeoutMs(name: string): number {
+  const tool = harnessTool(name);
+  const declared = tool ? timeoutFor(tool, "mcp") : undefined;
+  return declared ?? TOOL_CALL_TIMEOUT_OVERRIDE_MS ?? MCP_TOOL_CALL_TIMEOUT_MS;
+}
 // This proxy is a bare child process, so it cannot share a JS closure with
 // the harness the way `server/tools/agents.ts#createAgentTools` does for
 // the HTTP lane — see `MAX_CREATED_BOTS_PER_TURN`'s own comment in
@@ -112,9 +138,10 @@ const rpcErr = (id: unknown, code: number, message: string) => send({ jsonrpc: "
 const textResult = (id: unknown, text: string, isError = false) =>
   ok(id, { content: [{ type: "text", text }], isError });
 
-async function api(path: string, init?: RequestInit): Promise<Json> {
+async function api(path: string, init?: RequestInit, signal?: AbortSignal): Promise<Json> {
   const res = await fetch(HARNESS + path, {
     ...init,
+    signal: signal ? (init?.signal ? AbortSignal.any([init.signal, signal]) : signal) : init?.signal,
     headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}`, ...init?.headers },
   });
   const body = (await res.json().catch(() => ({}))) as Json;
@@ -132,11 +159,19 @@ function jsonRecord(value: unknown): value is Json {
  *  `isError` is carried straight back because a refused start (an unanswered
  *  card, a Windows host, an admission refusal) must read as a refusal to the
  *  model and not as a job that started. */
-async function jobCall(action: "start" | "output" | "list" | "kill", args: Json): Promise<{ text: string; isError?: boolean }> {
-  const r = await api(action === "list" ? "/api/internal/jobs" : `/api/internal/jobs/${action}`, {
-    method: "POST",
-    body: JSON.stringify(args),
-  });
+async function jobCall(
+  action: "start" | "output" | "list" | "kill",
+  args: Json,
+  signal?: AbortSignal,
+): Promise<{ text: string; isError?: boolean }> {
+  const r = await api(
+    action === "list" ? "/api/internal/jobs" : `/api/internal/jobs/${action}`,
+    {
+      method: "POST",
+      body: JSON.stringify(args),
+    },
+    signal,
+  );
   return { text: typeof r.text === "string" ? r.text : JSON.stringify(r), isError: r.isError === true };
 }
 
@@ -153,9 +188,16 @@ function confirmationResult(r: Json, fallback: string): { text: string } {
   };
 }
 
-async function callTool(name: string, args: Json): Promise<{ text: string; isError?: boolean }> {
+async function callTool(
+  name: string,
+  args: Json,
+  signal?: AbortSignal,
+): Promise<{ text: string; isError?: boolean }> {
+  // Every hop below runs under the caller's deadline: when it fires, the
+  // in-flight fetch is aborted rather than awaited forever.
+  const apiWithDeadline = (path: string, init?: RequestInit) => api(path, init, signal);
   if (name === "list_bots") {
-    const r = await api(`/api/internal/agents?self=${encodeURIComponent(BOT_ID)}`);
+    const r = await apiWithDeadline(`/api/internal/agents?self=${encodeURIComponent(BOT_ID)}`);
     const bots = (r.bots as Array<Json>) ?? [];
     if (!bots.length) return { text: "No other bots in this section yet." };
     const lines = bots.map((b) => {
@@ -193,14 +235,14 @@ async function callTool(name: string, args: Json): Promise<{ text: string; isErr
       const doneWhen = String(args.done_when).trim();
       if (doneWhen) body.doneWhen = doneWhen;
     }
-    const r = await api(`/api/internal/coordinate-bots`, { method: "POST", body: JSON.stringify(body) });
+    const r = await apiWithDeadline(`/api/internal/coordinate-bots`, { method: "POST", body: JSON.stringify(body) });
     if (r.error && !Array.isArray(r.assignments)) return { text: `Couldn't hand that off: ${r.error}`, isError: true };
     return { text: typeof r.message === "string" ? r.message : "Handed off." };
   }
   if (name === "assignment_status") {
     const id = args.id === String(args.id) ? String(args.id).trim() : "";
     const query = id ? `?id=${encodeURIComponent(id)}` : "";
-    const r = await api(`/api/internal/assignment-status${query}`, {
+    const r = await apiWithDeadline(`/api/internal/assignment-status${query}`, {
       method: "POST",
       body: JSON.stringify(id ? { fromBotId: BOT_ID, fromThreadId: THREAD_ID, id } : { fromBotId: BOT_ID, fromThreadId: THREAD_ID }),
     });
@@ -217,7 +259,7 @@ async function callTool(name: string, args: Json): Promise<{ text: string; isErr
     if (createdThisTurn >= MAX_CREATED_BOTS_PER_TURN) {
       return { text: `You can create at most ${MAX_CREATED_BOTS_PER_TURN} bots in one turn. Use the team you have before adding more.`, isError: true };
     }
-    const r = await api(`/api/internal/create-bot`, {
+    const r = await apiWithDeadline(`/api/internal/create-bot`, {
       method: "POST",
       body: JSON.stringify({
         fromBotId: BOT_ID,
@@ -238,7 +280,7 @@ async function callTool(name: string, args: Json): Promise<{ text: string; isErr
       return { text: "request_credential needs a supported credential_id.", isError: true };
     }
     const reason = typeof args.reason === "string" ? args.reason.trim().slice(0, 240) : "";
-    const r = await api("/api/internal/request-credential", {
+    const r = await apiWithDeadline("/api/internal/request-credential", {
       method: "POST",
       body: JSON.stringify({
         fromBotId: BOT_ID,
@@ -264,7 +306,7 @@ async function callTool(name: string, args: Json): Promise<{ text: string; isErr
       site,
       reason,
     };
-    const r = await api("/api/internal/request-sign-in", {
+    const r = await apiWithDeadline("/api/internal/request-sign-in", {
       method: "POST",
       body: JSON.stringify(payload),
     });
@@ -277,7 +319,7 @@ async function callTool(name: string, args: Json): Promise<{ text: string; isErr
     const routineId = typeof args.routine_id === "string" ? args.routine_id.trim() : "";
     const query = new URLSearchParams({ fromBotId: BOT_ID, fromThreadId: THREAD_ID });
     if (routineId) query.set("routineId", routineId);
-    const r = await api(`/api/internal/routines?${query.toString()}`);
+    const r = await apiWithDeadline(`/api/internal/routines?${query.toString()}`);
     const routines = Array.isArray(r.routines) ? r.routines : [];
     const now = typeof r.now === "string" ? r.now : new Date().toISOString();
     const timeZone = typeof r.timeZone === "string" && r.timeZone ? r.timeZone : "local computer timezone";
@@ -300,7 +342,7 @@ async function callTool(name: string, args: Json): Promise<{ text: string; isErr
     if (!routine.name || !routine.instructions || !routine.schedule) {
       return { text: "propose_routine needs name, instructions, and schedule.", isError: true };
     }
-    const r = await api("/api/internal/routine-requests", {
+    const r = await apiWithDeadline("/api/internal/routine-requests", {
       method: "POST",
       body: JSON.stringify({
         fromBotId: BOT_ID,
@@ -336,7 +378,7 @@ async function callTool(name: string, args: Json): Promise<{ text: string; isErr
     } else if (args.changes !== undefined) {
       return { text: `The ${action} action does not accept changes.`, isError: true };
     }
-    const r = await api("/api/internal/routine-requests", {
+    const r = await apiWithDeadline("/api/internal/routine-requests", {
       method: "POST",
       body: JSON.stringify(body),
     });
@@ -347,23 +389,23 @@ async function callTool(name: string, args: Json): Promise<{ text: string; isErr
   // the caller's identity from this process's own comms token.  Nothing here
   // names a bot, a thread or a job the model did not name — the token does.
   if (name === "job_start") {
-    return jobCall("start", args);
+    return jobCall("start", args, signal);
   }
   if (name === "job_output") {
-    return jobCall("output", args);
+    return jobCall("output", args, signal);
   }
   if (name === "job_list") {
-    return jobCall("list", args);
+    return jobCall("list", args, signal);
   }
   if (name === "job_kill") {
-    return jobCall("kill", args);
+    return jobCall("kill", args, signal);
   }
   // Zulip.  A thin hop like the job tools: the comms token is the identity,
   // and the harness answers a refusal as `isError` so the model reads it as
   // "not posted" rather than as a post that happened.
   if (name === "zulip_reply" || name === "zulip_post" || name === "zulip_follow_topic") {
     const route = name === "zulip_reply" ? "reply" : name === "zulip_post" ? "post" : "follow";
-    const r = await api(`/api/internal/zulip/${route}`, {
+    const r = await apiWithDeadline(`/api/internal/zulip/${route}`, {
       method: "POST",
       body: JSON.stringify(args),
     });
@@ -397,11 +439,32 @@ async function handle(msg: Json) {
     case "tools/call": {
       const name = params.name as string;
       if (!TOOLS.some((t) => t.name === name)) return rpcErr(id, -32602, `Unknown tool: ${name}`);
+      // The call carries its own deadline: a timer in this process, set
+      // from the tool's registry ceiling, aborts the call when it fires.
+      // An overrun comes back as a visible error in the same words the
+      // HTTP tool loop uses — never as a result the tool did not
+      // produce — and the proxy answers the next call normally, so the
+      // bot's session survives the stop.
+      const timeoutMs = toolCallTimeoutMs(name);
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), timeoutMs);
+      timer.unref?.();
       try {
-        const { text, isError } = await callTool(name, (params.arguments ?? {}) as Json);
+        const { text, isError } = await Promise.race([
+          callTool(name, (params.arguments ?? {}) as Json, abort.signal),
+          new Promise<never>((_, reject) => {
+            abort.signal.addEventListener("abort", () => reject(new Error("tool call deadline exceeded")), { once: true });
+          }),
+        ]);
         textResult(id, text, isError);
       } catch (e) {
-        textResult(id, (e as Error).message, true);
+        if (abort.signal.aborted) {
+          textResult(id, `Tool ${name} did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped.`, true);
+        } else {
+          textResult(id, (e as Error).message, true);
+        }
+      } finally {
+        clearTimeout(timer);
       }
       return;
     }
