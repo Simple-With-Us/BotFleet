@@ -195,7 +195,10 @@ final class MarkdownTests: XCTestCase {
         for length in 1...reply.count {
             let partial = String(reply.prefix(length))
             let shown = Markdown.blocks(partial).map(text).joined()
-            let sentLabel = length <= labelStart ? "" : String(label.prefix(length - labelStart))
+            // The parser trims trailing whitespace, so a prefix that ends
+            // mid-label on a space has sent that space without showing it.
+            let rawSentLabel = length <= labelStart ? "" : String(label.prefix(length - labelStart))
+            let sentLabel = rawSentLabel.trimmingCharacters(in: .whitespaces)
             XCTAssertTrue(
                 shown.contains(sentLabel),
                 "lost \(sentLabel.debugDescription) at \(length) from \(shown.debugDescription)"
