@@ -19,6 +19,7 @@ import {
   httpToolDefinitions,
   mcpToolDefinitions,
   schemaFor,
+  timeoutFor,
   toolsFor,
   type ToolGateContext,
 } from "./registry.ts";
@@ -527,5 +528,17 @@ describe("the background job records", () => {
     expect(mcp.description).toContain("at most 120");
     expect(http.description).toContain("at most 75");
     expect(harnessTool("job_output")!.wire!.mcp!.reason).toContain("120");
+  });
+
+  it("resolves the per-surface ceiling a lane enforces for a call", () => {
+    // The MCP lane's deadline for a call resolves from the same record:
+    // the surface deviation when one is declared (job_output's longer
+    // wait needs a longer ceiling to be reachable at all), else the
+    // record's own timeoutMs, else undefined — the caller applies its
+    // uniform default.
+    expect(timeoutFor(harnessTool("job_output")!, "mcp")).toBe(150_000);
+    expect(timeoutFor(harnessTool("job_output")!, "http")).toBe(90_000);
+    expect(timeoutFor(harnessTool("list_bots")!, "mcp")).toBeUndefined();
+    expect(timeoutFor(harnessTool("list_bots")!, "http")).toBeUndefined();
   });
 });
