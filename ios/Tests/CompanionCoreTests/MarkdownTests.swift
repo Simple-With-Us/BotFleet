@@ -199,8 +199,10 @@ final class MarkdownTests: XCTestCase {
             // mid-label on a space has sent that space without showing it.
             let rawSentLabel = length <= labelStart ? "" : String(label.prefix(length - labelStart))
             let sentLabel = rawSentLabel.trimmingCharacters(in: .whitespaces)
+            // Swift's contains("") is false, so an empty sent label (the
+            // marker is still arriving) passes by definition.
             XCTAssertTrue(
-                shown.contains(sentLabel),
+                sentLabel.isEmpty || shown.contains(sentLabel),
                 "lost \(sentLabel.debugDescription) at \(length) from \(shown.debugDescription)"
             )
         }
