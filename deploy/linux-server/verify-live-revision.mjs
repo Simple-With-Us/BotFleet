@@ -36,15 +36,17 @@ const UNKNOWN_COMMIT = "0".repeat(40);
 /** A full 40-hex commit, or null when the value cannot name one. */
 export function asCommit(value) {
   if (value === null || value === undefined) return null;
-  const lowered = value.trim().toLowerCase();
+  const lowered = String(value).trim().toLowerCase();
   return COMMIT_PATTERN.test(lowered) ? lowered : null;
 }
 
-/** An expected value: a full commit or an unambiguous prefix of one. */
+/** An expected value: a full commit only.  A shorter prefix can name
+ *  more than one commit, and a check that can pass on the wrong commit
+ *  proves nothing, so prefixes are refused as usage errors. */
 export function asExpected(value) {
   if (value === null || value === undefined) return null;
-  const lowered = value.trim().toLowerCase();
-  return /^[a-f0-9]{7,40}$/.test(lowered) ? lowered : null;
+  const lowered = String(value).trim().toLowerCase();
+  return COMMIT_PATTERN.test(lowered) ? lowered : null;
 }
 
 // The gates every verdict shares: the answer must be a BotFleet health
@@ -75,11 +77,11 @@ function dirtyVerdict(live) {
   };
 }
 
-/** Judge a health payload against an expected commit (or prefix). */
+/** Judge a health payload against an expected commit. */
 export function judgeExact({ expected, body }) {
   const read = readRevision(body);
   if (read.blocked) return { verdict: "BLOCKED", reason: read.blocked, live: null };
-  if (!read.live.startsWith(expected)) {
+  if (read.live !== expected) {
     return { verdict: "NOT DEPLOYED", reason: `live revision ${read.live} is not the expected ${expected}`, live: read.live };
   }
   if (read.dirty) return dirtyVerdict(read.live);
@@ -183,7 +185,7 @@ async function main(argv) {
   if (args.expect !== null) {
     const expected = asExpected(args.expect);
     if (expected === null) {
-      console.error(`--expect must be 7 to 40 hex characters, got: ${args.expect}`);
+      console.error(`--expect must be a full 40-character commit, got: ${args.expect}`);
       return BLOCKED_EXIT_CODE;
     }
     result = judgeExact({ expected, body });
