@@ -1,7 +1,8 @@
 // Situation-driven bot identity for BotFleetMac.
 //
 // TV-Face crop plays the one-file WebP pack (same art as web/iOS).  Other crops
-// keep the lightweight SF Symbol mascot so the sidebar stays cheap.
+// keep the lightweight SF Symbol mascot so the sidebar stays cheap.  Pack load
+// failures inside MacTVFaceAvatar fall back to the same symbol.
 
 import SwiftUI
 import CompanionCore
@@ -29,6 +30,7 @@ struct MacBotAvatar: View {
                     state: expression.rawValue,
                     size: size,
                     animated: animated,
+                    fallbackSymbol: expression.symbolName,
                     companionBase: companionBase
                 )
             } else {
