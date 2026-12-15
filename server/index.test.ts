@@ -799,6 +799,8 @@ describe("harness HTTP API", () => {
     expect(body.app).toBe("botfleet");
     expect(typeof body.pid).toBe("number");
     expect(body.static).toBe(true);
+    expect(body.sourceCommit).toMatch(/^[a-f0-9]{40}$/);
+    expect(typeof body.sourceDirty).toBe("boolean");
   });
 
   it("native server controls expose VM state without configuration secrets", async () => {
