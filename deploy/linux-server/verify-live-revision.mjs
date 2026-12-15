@@ -35,14 +35,14 @@ const UNKNOWN_COMMIT = "0".repeat(40);
 
 /** A full 40-hex commit, or null when the value cannot name one. */
 export function asCommit(value) {
-  if (typeof value !== "string") return null;
+  if (value === null || value === undefined) return null;
   const lowered = value.trim().toLowerCase();
   return COMMIT_PATTERN.test(lowered) ? lowered : null;
 }
 
 /** An expected value: a full commit or an unambiguous prefix of one. */
 export function asExpected(value) {
-  if (typeof value !== "string") return null;
+  if (value === null || value === undefined) return null;
   const lowered = value.trim().toLowerCase();
   return /^[a-f0-9]{7,40}$/.test(lowered) ? lowered : null;
 }
@@ -51,7 +51,7 @@ export function asExpected(value) {
 // payload carrying a usable, honestly-clean-or-dirty revision.  Returns
 // { live, dirty } or { blocked: reason }.
 function readRevision(body) {
-  if (!body || typeof body !== "object" || body.app !== "botfleet") {
+  if (body === null || body === undefined || Array.isArray(body) || body.app !== "botfleet") {
     return { blocked: "the answer is not a BotFleet health payload" };
   }
   const live = asCommit(body.sourceCommit);
@@ -61,7 +61,7 @@ function readRevision(body) {
   if (live === UNKNOWN_COMMIT) {
     return { blocked: "the server booted without a readable git identity (sourceCommit is all zeros)" };
   }
-  if (typeof body.sourceDirty !== "boolean") {
+  if (body.sourceDirty !== true && body.sourceDirty !== false) {
     return { blocked: "the health payload carries no usable sourceDirty, so the readback cannot prove what the commit describes" };
   }
   return { live, dirty: body.sourceDirty };
