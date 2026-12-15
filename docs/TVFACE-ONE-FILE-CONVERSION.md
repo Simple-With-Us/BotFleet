@@ -72,3 +72,14 @@ Tests: `ios/Tests/CompanionCoreTests/AvatarManifestTests.swift` (manifest extrac
 | Mac conversation header | Live `MacBotAvatar` for the active bot |
 | Mac bot settings | Crop picker + TV-Face preview; saves `avatarCrop` |
 | Widgets | Shared AVAT player excluded (stays on BotMascot) |
+
+### Pack failure fallback (BF-2627 follow-up)
+
+- iOS `TVFaceAvatar` sets `oneFileFailed` via `AnimatedWebPAvatar.onFailure` and
+  starts the multi-GIF player (then BotMascot).
+- BotFleetMac `MacTVFaceAvatar` uses the same `onFailure` path and falls back to
+  the situation SF Symbol so sidebar/header never go blank offline or on 404.
+
+Mac-seat Simulator / BotFleetMac visual acceptance was requested on Work-In-Progress
+(Echo, ZCode, MM, Claude, Jet, Wise).  Jet reported CI-only; no seat reported a
+local visual PASS as of Dec 2026.  Re-request visual when packaging a TestFlight.
