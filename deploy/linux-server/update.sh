@@ -75,6 +75,16 @@ else
   exit 1
 fi
 
+say "verifying the live server reports the deployed revision"
+if [ "$DRY_RUN" -eq 1 ]; then
+  note "would run: $BF_ROOT/node/bin/node $SCRIPT_DIR/verify-live-revision.mjs --expect <checkout HEAD> --base-url http://127.0.0.1:${HARNESS_PORT}"
+else
+  deployed_head="$(as_user git -C "$BF_CODE" rev-parse HEAD)"
+  if ! "$BF_ROOT/node/bin/node" "$SCRIPT_DIR/verify-live-revision.mjs" --expect "$deployed_head" --base-url "http://127.0.0.1:${HARNESS_PORT}"; then
+    die "the live server does not report the deployed revision $deployed_head"
+  fi
+fi
+
 note "$SERVER_UNIT: $(systemctl is-active "$SERVER_UNIT" || true)"
 note "$GATE_UNIT: $(systemctl is-active "$GATE_UNIT" || true)"
 say "done"
