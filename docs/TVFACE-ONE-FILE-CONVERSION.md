@@ -83,3 +83,13 @@ Tests: `ios/Tests/CompanionCoreTests/AvatarManifestTests.swift` (manifest extrac
 Mac-seat Simulator / BotFleetMac visual acceptance was requested on Work-In-Progress
 (Echo, ZCode, MM, Claude, Jet, Wise).  Jet reported CI-only; no seat reported a
 local visual PASS as of Dec 2026.  Re-request visual when packaging a TestFlight.
+
+### Pack failure identity (Jet review on #2424)
+
+Failures are tracked **per resolved pack URL**, not as one view-wide latch:
+
+- Mac `MacTVFaceAvatar` keeps `failedURLs` and walks companion → GitHub raw,
+  state pack → idle shell → default pack.  A 404 on idle no longer suppresses a
+  different busy URL.
+- iOS `TVFaceAvatar` keeps `failedOneFileURLs` the same way, then multi-GIF /
+  BotMascot when every one-file candidate is exhausted.

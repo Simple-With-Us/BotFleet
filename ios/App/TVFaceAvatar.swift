@@ -266,7 +266,7 @@ struct TVFaceAvatar: View {
     var oneFileHost: TVFaceOneFilePacks.AssetHost = .githubRaw
 
     @StateObject private var player: TVFacePlayer
-    @State private var oneFileFailed = false
+    @State private var failedOneFileURLs: Set<String> = []
 
     init(
         color: String,
@@ -285,10 +285,31 @@ struct TVFaceAvatar: View {
         _player = StateObject(wrappedValue: TVFacePlayer(color: color, source: source))
     }
 
-    private var oneFileURL: URL? {
-        guard !oneFileFailed else { return nil }
+    private var oneFileCandidates: [URL] {
         let key = TVFaceOneFilePacks.packStateKey(botState: state.rawValue)
-        return TVFaceOneFilePacks.packURL(color: color, state: key, host: oneFileHost)
+        var out: [URL] = []
+        var seen = Set<String>()
+        // Prefer the configured host, then GitHub raw as a second chance.
+        var hosts: [TVFaceOneFilePacks.AssetHost] = [oneFileHost]
+        if case .githubRaw = oneFileHost {
+            // already github
+        } else {
+            hosts.append(.githubRaw)
+        }
+        for host in hosts {
+            if let url = TVFaceOneFilePacks.packURL(color: color, state: key, host: host) {
+                let id = url.absoluteString
+                if !seen.contains(id) {
+                    seen.insert(id)
+                    out.append(url)
+                }
+            }
+        }
+        return out
+    }
+
+    private var oneFileURL: URL? {
+        oneFileCandidates.first { !failedOneFileURLs.contains($0.absoluteString) }
     }
 
     var body: some View {
@@ -301,11 +322,17 @@ struct TVFaceAvatar: View {
                     size: size,
                     animated: animated,
                     onFailure: {
-                        // A failed pack load falls back to the multi-GIF
-                        // player (and from there to BotMascot), so the
-                        // avatar never stays blank.
-                        oneFileFailed = true
-                        player.play(state: state, animated: animated)
+                        // Associate failure with this exact URL so a 404 on
+                        // companion still allows GitHub raw, and so a broken
+                        // idle file does not thrash a different busy URL.
+                        failedOneFileURLs.insert(packURL.absoluteString)
+                        let remaining = oneFileCandidates.filter {
+                            $0.absoluteString != packURL.absoluteString
+                                && !failedOneFileURLs.contains($0.absoluteString)
+                        }
+                        if remaining.isEmpty {
+                            player.play(state: state, animated: animated)
+                        }
                     }
                 )
             } else if player.failed {
@@ -331,7 +358,7 @@ struct TVFaceAvatar: View {
             }
         }
         .onChange(of: color) { _, new in
-            oneFileFailed = false
+            failedOneFileURLs = []
             // Always update the GIF player's color, even when the new color
             // also has a pack: otherwise a later state without a pack (or a
             // pack failure) plays GIFs for the stale color.  setColor
