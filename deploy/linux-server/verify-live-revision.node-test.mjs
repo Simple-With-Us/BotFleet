@@ -34,7 +34,7 @@ async function stubHealth(payload, { status = 200, raw = null } = {}) {
 function runVerify(args) {
   return new Promise((resolve) => {
     execFile(process.execPath, [script, ...args], { encoding: "utf8", timeout: 30_000 }, (error, stdout, stderr) => {
-      resolve({ status: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout, stderr });
+      resolve({ status: error ? (Number.isInteger(error.code) ? error.code : 1) : 0, stdout, stderr });
     });
   });
 }
