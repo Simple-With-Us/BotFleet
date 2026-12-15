@@ -14,7 +14,7 @@ The one-file player is wired.  `TVFaceAvatar` loads a pack from `public/tv-face/
 | `tvface-thinking.webp` | Orange denser pack used only for pure `thinking` |
 | `tvface-blue.webp` … `tvface-black.webp` | Expanded color shells (`*`, thinking, working, speaking, listening, tools, computer, memory) under 2 MB |
 
-Orange and `default` share `tvface-default.webp`.  Pure `thinking` on orange prefers `tvface-thinking.webp`.  Working / tools / computer / memory / listening on orange use the expanded default pack.  Other colors use their color pack for idle/working/speaking; thinking-class expanded states still use multi-GIF until shells are re-expanded.
+Orange and `default` share `tvface-default.webp`.  Pure `thinking` on orange prefers `tvface-thinking.webp`.  Working / tools / computer / memory / listening on orange use the expanded default pack.  Other colors use their expanded color pack for idle/working/speaking and for the thinking-class expanded states (thinking, listening, tools, computer, memory).  Fleet, routine, screen, git, and webhook states remain multi-GIF-only on every color.
 
 
 ## Demos Already On Main

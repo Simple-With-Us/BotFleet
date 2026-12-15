@@ -4,11 +4,13 @@
 // pin the first paint of each one, watch the timed enter→hold transition on
 // the thinking avatar, and remount a keyed hold avatar on demand.
 //
-// Every cell mounts on the multi-GIF tree: blue thinking-class states stay
-// off the one-file packs (they have no dedicated thinking pack), and
-// transitionSpeed 2 keeps a non-thinking state there too, since the one-file
-// player has no speed control. The one-file pack path itself is covered by
-// the packs unit tests and the board snapshot.
+// Every cell mounts on the multi-GIF tree: transitionSpeed 2 keeps a state
+// there, since the one-file player has no speed control (TVFaceAvatar only
+// takes the pack path at transitionSpeed 1). Blue thinking needs it too now
+// that the expanded blue shell embeds thinking — without it the cell would
+// render tvface-blue.webp instead of the GIF tree this spec pins. The
+// one-file pack path itself is covered by the packs unit tests and the
+// board snapshot.
 //
 // The avatar component itself is untouched; this file is a pure renderer.
 import { useState } from "react";
@@ -51,7 +53,7 @@ export default function TVFaceAvatarVisualFixture() {
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <span>Animated thinking</span>
         <div data-testid="animated-hold">
-          <TVFaceAvatar color="blue" state="thinking" animated size={96} />
+          <TVFaceAvatar color="blue" state="thinking" animated transitionSpeed={2} size={96} />
         </div>
       </div>
 

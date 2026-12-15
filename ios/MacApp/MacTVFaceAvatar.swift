@@ -34,27 +34,29 @@ struct MacTVFaceAvatar: View {
         return hosts
     }
 
-    /// Prefer state-specific basename, then idle shell, across host chain.
+    /// Prefer the requested state on every host before dropping to the idle
+    /// shell, so a companion 404 on the requested state cannot hide the same
+    /// pack on GitHub raw behind companion idle/default art.  The default
+    /// pack (orange shell art) is the last resort on each host.
     private var candidateURLs: [URL] {
         var out: [URL] = []
         var seen = Set<String>()
+        func append(_ url: URL) {
+            let id = url.absoluteString
+            guard !seen.contains(id) else { return }
+            seen.insert(id)
+            out.append(url)
+        }
         let stateKeys = [state, "idle"]
+        for key in stateKeys {
+            for host in hostChain {
+                if let url = TVFaceOneFilePacks.packURL(color: color, state: key, host: host) {
+                    append(url)
+                }
+            }
+        }
         for host in hostChain {
-            for key in stateKeys {
-                guard let url = TVFaceOneFilePacks.packURL(color: color, state: key, host: host)
-                else { continue }
-                let id = url.absoluteString
-                guard !seen.contains(id) else { continue }
-                seen.insert(id)
-                out.append(url)
-            }
-            // Last-resort default pack on this host (orange shell art).
-            let def = host.url(forBasename: "tvface-default.webp")
-            let id = def.absoluteString
-            if !seen.contains(id) {
-                seen.insert(id)
-                out.append(def)
-            }
+            append(host.url(forBasename: "tvface-default.webp"))
         }
         return out
     }
@@ -71,8 +73,8 @@ struct MacTVFaceAvatar: View {
                     state: state,
                     size: size,
                     animated: animated,
-                    onFailure: {
-                        failedURLs.insert(url.absoluteString)
+                    onFailure: { failedURL in
+                        failedURLs.insert(failedURL.absoluteString)
                     }
                 )
             } else {

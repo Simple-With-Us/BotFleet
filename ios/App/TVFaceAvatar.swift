@@ -321,13 +321,15 @@ struct TVFaceAvatar: View {
                     state: state.rawValue,
                     size: size,
                     animated: animated,
-                    onFailure: {
-                        // Associate failure with this exact URL so a 404 on
-                        // companion still allows GitHub raw, and so a broken
-                        // idle file does not thrash a different busy URL.
-                        failedOneFileURLs.insert(packURL.absoluteString)
+                    onFailure: { failedURL in
+                        // Associate failure with the exact URL that failed
+                        // (passed by the loader, not this render's packURL)
+                        // so a 404 on companion still allows GitHub raw, and
+                        // so a broken idle file does not thrash a different
+                        // busy URL.
+                        failedOneFileURLs.insert(failedURL.absoluteString)
                         let remaining = oneFileCandidates.filter {
-                            $0.absoluteString != packURL.absoluteString
+                            $0.absoluteString != failedURL.absoluteString
                                 && !failedOneFileURLs.contains($0.absoluteString)
                         }
                         if remaining.isEmpty {
