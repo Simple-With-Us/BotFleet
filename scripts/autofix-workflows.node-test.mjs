@@ -81,7 +81,7 @@ test("PR Autofix is not pinned to a reusable revision that deadlocks", () => {
   // Validate Model Switch guard.
   assert.equal(
     ref,
-    "a4c48f013a2108be517ee933dccb1b37e9403920",
+    "57f669002a8b3d273748beabc23029b4d1fa3c02",
     "pr-autofix-reusable.yml pin must stay on the model-switch revision",
   );
 });
@@ -141,7 +141,7 @@ test("Claude Autofix keeps the Sentry-capable pin and same-repository bot gate",
   );
   assert.ok(
     claudeUses.includes(
-      "Simple-With-Us/AI-Fleet-Coordinator/.github/workflows/claude-code-autofix-reusable.yml@a4c48f013a2108be517ee933dccb1b37e9403920",
+      "Simple-With-Us/AI-Fleet-Coordinator/.github/workflows/claude-code-autofix-reusable.yml@57f669002a8b3d273748beabc23029b4d1fa3c02",
     ),
     "claude-code-autofix-reusable.yml pin must stay on the model-switch revision",
   );
