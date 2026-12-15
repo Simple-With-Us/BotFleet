@@ -58,15 +58,11 @@ const THINKING_PACK = {
 } satisfies Readonly<Partial<Record<TVFacePackSkin, string>>>;
 
 /**
- * States that only the expanded default pack embeds today (beyond thin color
- * shells' `*` / working / speaking).  Non-default colors keep the multi-GIF
- * tree for these until their shells are re-expanded.
+ * States that still lack dedicated art in one-file packs for any color (fall
+ * through to multi-GIF / wildcard `*`).  Fleet/product actions remain multi-GIF
+ * until those stems are added to the expand plan.
  */
-const EXPANDED_DEFAULT_ONLY_STATES: ReadonlySet<string> = new Set([
-  "listening",
-  "tools",
-  "computer",
-  "memory",
+const MULTI_GIF_ONLY_STATES: ReadonlySet<string> = new Set([
   "fleet",
   "routine",
   "screen",
@@ -90,21 +86,24 @@ export function tvFaceOneFilePackUrl(color: TVFacePackSkin, state: string): stri
   const key: TVFacePackSkin = color === "default" ? "default" : color;
   const isDefaultFamily = key === "orange" || key === "default";
 
-  // Pure thinking uses the denser thinking pack on the default family.
+  // Pure thinking: denser pack on default/orange; other colors use their
+  // expanded primary pack (embeds thinking enter/hold/return).
   if (state === "thinking") {
     if (isDefaultFamily) {
       const thinking = packUrl(THINKING_PACK[key]);
       if (thinking) return thinking;
     }
-    // Non-default colors: multi-GIF keeps a dedicated thinking expression.
+    return packUrl(PRIMARY_PACK[key]);
+  }
+
+  // Product/fleet stems not yet in the expand plan → multi-GIF.
+  if (MULTI_GIF_ONLY_STATES.has(state)) {
     return null;
   }
 
-  // Expanded-only states on thin color shells would collapse to `*`; fall back.
-  if (EXPANDED_DEFAULT_ONLY_STATES.has(state) && !isDefaultFamily) {
-    return null;
-  }
-
+  // Color shells now ship the same expanded state set as default (listening,
+  // tools, computer, memory, …).  Keep multi-GIF only when no primary pack
+  // is registered for the color.
   return packUrl(PRIMARY_PACK[key]);
 }
 

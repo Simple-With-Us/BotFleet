@@ -57,8 +57,15 @@ final class AvatarManifestTests: XCTestCase {
             TVFaceOneFilePacks.packBasename(color: "blue", state: "idle"),
             "tvface-blue.webp"
         )
-        XCTAssertNil(TVFaceOneFilePacks.packBasename(color: "blue", state: "thinking"))
-        XCTAssertNil(TVFaceOneFilePacks.packBasename(color: "blue", state: "tools"))
+        XCTAssertEqual(
+            TVFaceOneFilePacks.packBasename(color: "blue", state: "thinking"),
+            "tvface-blue.webp"
+        )
+        XCTAssertEqual(
+            TVFaceOneFilePacks.packBasename(color: "blue", state: "tools"),
+            "tvface-blue.webp"
+        )
+        XCTAssertNil(TVFaceOneFilePacks.packBasename(color: "blue", state: "fleet"))
     }
 
     func testRejectOversizedOrMissingAVAT() {

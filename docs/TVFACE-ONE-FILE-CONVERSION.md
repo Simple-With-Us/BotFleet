@@ -12,9 +12,9 @@ The one-file player is wired.  `TVFaceAvatar` loads a pack from `public/tv-face/
 |---|---|
 | `tvface-default.webp` | Orange / default expanded: `*`, working, speaking, listening, tools, computer, memory (enter/hold/return where art ships) under 2 MB |
 | `tvface-thinking.webp` | Orange denser pack used only for pure `thinking` |
-| `tvface-blue.webp` … `tvface-black.webp` | Thin color shells (`*`, working, speaking).  Expanded states fall back to multi-GIF until recolored |
+| `tvface-blue.webp` … `tvface-black.webp` | Expanded color shells (`*`, thinking, working, speaking, listening, tools, computer, memory) under 2 MB |
 
-Orange and `default` share `tvface-default.webp`.  Pure `thinking` on orange prefers `tvface-thinking.webp`.  Working / tools / computer / memory / listening on orange use the expanded default pack.  Other colors use their color pack for idle/working/speaking; thinking-class expanded states still use multi-GIF until shells are re-expanded.
+Orange and `default` share `tvface-default.webp`.  Pure `thinking` on orange prefers `tvface-thinking.webp`.  Working / tools / computer / memory / listening on orange use the expanded default pack.  Other colors use their expanded color pack for idle/working/speaking and for the thinking-class expanded states (thinking, listening, tools, computer, memory).  Fleet, routine, screen, git, and webhook states remain multi-GIF-only on every color.
 
 
 ## Demos Already On Main
@@ -83,3 +83,18 @@ Tests: `ios/Tests/CompanionCoreTests/AvatarManifestTests.swift` (manifest extrac
 Mac-seat Simulator / BotFleetMac visual acceptance was requested on Work-In-Progress
 (Echo, ZCode, MM, Claude, Jet, Wise).  Jet reported CI-only; no seat reported a
 local visual PASS as of Dec 2026.  Re-request visual when packaging a TestFlight.
+
+### Pack failure identity (Jet review on #2424)
+
+Failures are tracked **per resolved pack URL**, not as one view-wide latch:
+
+- Mac `MacTVFaceAvatar` keeps `failedURLs` and walks companion → GitHub raw,
+  state pack → idle shell → default pack.  A 404 on idle no longer suppresses a
+  different busy URL.
+- iOS `TVFaceAvatar` keeps `failedOneFileURLs` the same way, then multi-GIF /
+  BotMascot when every one-file candidate is exhausted.
+
+
+## Color shells expanded (2026-12-15)
+
+All shipped color packs were rebuilt from multi-GIF skins via magick 256×256 + AVAT embed (same plan as default).  fleet/routine/screen/git/webhook remain multi-GIF-only until added to the expand plan.

@@ -33,9 +33,9 @@ test.use({ viewport: { width: 800, height: 600 } });
 
 test('visual: keyed TVFaceAvatar mount, transition, and remount', async ({ page }) => {
   // The fixture mounts blue avatars on the multi-GIF tree on purpose: every
-  // shipped color carries one-file packs for its non-thinking states, so the
-  // GIF-tree path this spec pins is reached through the blue thinking
-  // exemption and the transitionSpeed fallback (see TVFaceAvatarVisualFixture).
+  // shipped color carries one-file packs (the expanded shells embed thinking
+  // too), so the GIF-tree path this spec pins is reached through the
+  // transitionSpeed fallback (see TVFaceAvatarVisualFixture).
   await page.goto('/?fixture=tv-face');
 
   const board = page.getByTestId('tv-face-board');

@@ -160,14 +160,16 @@ public struct AnimatedWebPAvatar: View {
     let state: String
     let size: CGFloat
     var animated: Bool = true
-    /// Called when the pack cannot be loaded or decoded, so the host view
-    /// can fall back (TVFaceAvatar switches to its multi-GIF player).
-    var onFailure: (() -> Void)? = nil
+    /// Called with the URL that actually failed to load or decode, so the
+    /// host view can fall back (TVFaceAvatar switches to its multi-GIF
+    /// player) and blacklist that exact URL — never the URL of a later
+    /// render, and never for a cancelled load.
+    var onFailure: ((URL) -> Void)? = nil
 
     @StateObject private var player = OneFileAvatarPlayer()
     @State private var loadFailed = false
 
-    public init(url: URL, state: String, size: CGFloat, animated: Bool = true, onFailure: (() -> Void)? = nil) {
+    public init(url: URL, state: String, size: CGFloat, animated: Bool = true, onFailure: ((URL) -> Void)? = nil) {
         self.url = url
         self.state = state
         self.size = size
@@ -209,6 +211,7 @@ public struct AnimatedWebPAvatar: View {
                     let (bytes, response) = try await URLSession.shared.data(for: request)
                     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         loadFailed = true
+                        onFailure?(url)
                         return
                     }
                     data = bytes
@@ -217,17 +220,19 @@ public struct AnimatedWebPAvatar: View {
                 player.load(data: data)
                 player.setState(state, animated: animated)
             } catch {
+                // A URL change cancels this task mid-flight; the throw is
+                // not a failure of either URL and must not blacklist the
+                // replacement the view moved on to.
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
                 loadFailed = true
+                onFailure?(url)
             }
         }
         .onChange(of: state) { _, new in
             player.setState(new, animated: animated)
         }
         .onChange(of: player.failed) { _, failed in
-            if failed { onFailure?() }
-        }
-        .onChange(of: loadFailed) { _, failed in
-            if failed { onFailure?() }
+            if failed { onFailure?(url) }
         }
         .onChange(of: animated) { _, new in
             player.setState(state, animated: new)
