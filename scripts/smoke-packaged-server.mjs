@@ -180,7 +180,8 @@ if (listening) {
       actual.sourceCommit !== expected.sourceCommit || actual.apiVersion !== expected.apiVersion ||
       actual.dataOwner?.pid !== child.pid || actual.dataOwner?.port !== port ||
       typeof actual.safeToRestart !== "boolean" || JSON.stringify(publicHealth).includes(owner.nonce) ||
-      publicHealth.sourceCommit !== expected.sourceCommit || typeof publicHealth.sourceDirty !== "boolean" ||
+      publicHealth.sourceCommit !== expected.sourceCommit ||
+      (publicHealth.sourceDirty !== true && publicHealth.sourceDirty !== false) ||
       JSON.stringify(actual).includes(owner.nonce)) {
     cleanup();
     throw new Error("Packaged runtime identity, authentication, or redaction contract failed");
