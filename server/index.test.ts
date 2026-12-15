@@ -800,7 +800,7 @@ describe("harness HTTP API", () => {
     expect(typeof body.pid).toBe("number");
     expect(body.static).toBe(true);
     expect(body.sourceCommit).toMatch(/^[a-f0-9]{40}$/);
-    expect(typeof body.sourceDirty).toBe("boolean");
+    expect([true, false]).toContain(body.sourceDirty);
   });
 
   it("native server controls expose VM state without configuration secrets", async () => {
