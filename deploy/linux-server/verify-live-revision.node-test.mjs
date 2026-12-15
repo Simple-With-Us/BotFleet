@@ -89,6 +89,22 @@ test("BLOCKED when the payload predates the readback (no sourceCommit)", async (
   assert.match(run.stdout, /predates the revision readback/);
 });
 
+test("BLOCKED when sourceCommit is not a string (malformed payloads never throw)", async (t) => {
+  const stub = await stubHealth({ app: "botfleet", sourceCommit: 42, sourceDirty: false });
+  t.after(stub.close);
+  const run = await runVerify(["--expect", COMMIT_A, "--base-url", stub.baseUrl]);
+  assert.equal(run.status, 2, run.stdout + run.stderr);
+  assert.match(run.stdout, /^VERDICT BLOCKED$/m);
+});
+
+test("a short --expect prefix is a usage error, never a PASS", async (t) => {
+  const stub = await stubHealth({ app: "botfleet", sourceCommit: COMMIT_A, sourceDirty: false });
+  t.after(stub.close);
+  const run = await runVerify(["--expect", COMMIT_A.slice(0, 7), "--base-url", stub.baseUrl]);
+  assert.equal(run.status, 2, run.stdout + run.stderr);
+  assert.match(run.stderr, /full 40-character commit/);
+});
+
 test("BLOCKED when the server booted without a git identity (all zeros)", async (t) => {
   const stub = await stubHealth({ app: "botfleet", sourceCommit: "0".repeat(40), sourceDirty: true });
   t.after(stub.close);
