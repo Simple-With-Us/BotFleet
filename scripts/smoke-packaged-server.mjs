@@ -163,8 +163,10 @@ while (Date.now() < deadline) {
   await new Promise((resolve) => setTimeout(resolve, 300));
 }
 
-// Authenticated identity must describe the copied package, and the public
-// health response must not disclose the private owner nonce or build data.
+// Authenticated identity must describe the copied package.  The public
+// health response carries the source revision on purpose — it is the live
+// revision readback the deploy verifier reads — and it must still never
+// disclose the private owner nonce.
 if (listening) {
   const owner = JSON.parse(readFileSync(join(home, ".botfleet", "harness-owner.json"), "utf8"));
   const expected = JSON.parse(readFileSync(join(staging, "server", "build-identity.json"), "utf8"));
@@ -178,7 +180,9 @@ if (listening) {
       actual.sourceCommit !== expected.sourceCommit || actual.apiVersion !== expected.apiVersion ||
       actual.dataOwner?.pid !== child.pid || actual.dataOwner?.port !== port ||
       typeof actual.safeToRestart !== "boolean" || JSON.stringify(publicHealth).includes(owner.nonce) ||
-      publicHealth.sourceCommit !== undefined || JSON.stringify(actual).includes(owner.nonce)) {
+      publicHealth.sourceCommit !== expected.sourceCommit ||
+      (publicHealth.sourceDirty !== true && publicHealth.sourceDirty !== false) ||
+      JSON.stringify(actual).includes(owner.nonce)) {
     cleanup();
     throw new Error("Packaged runtime identity, authentication, or redaction contract failed");
   }

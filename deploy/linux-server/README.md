@@ -152,6 +152,19 @@ sudo HARNESS_READY_TIMEOUT_SECONDS=240 deploy/linux-server/update.sh
 
 An install from before the move to Infisical still has `config/gate.env` and `config/desktop-token` on disk.  The gate does not read them any more.  Once `BOTFLEET_SERVER_GATE_TOKEN`, `BOTFLEET_OWNER_LOGINS` and `BOTFLEET_PUBLIC_ORIGIN` are in Infisical, delete both files by hand; the installer prints that note and never deletes them for you.
 
+## Which Revision Is Live
+
+`/api/health` carries `sourceCommit` and `sourceDirty`: the git identity the running process pinned at startup (server/runtime-identity.ts).  A checkout moved afterwards cannot relabel it, so the health answer names the revision the process is actually running, not the revision the disk currently holds.  `sourceDirty: true` means the tree the process booted from carried uncommitted changes, so the commit alone does not describe the running code.
+
+`verify-live-revision.mjs` is the deterministic check.  It reads the health answer and compares it with the commit a deploy was supposed to land:
+
+```sh
+node deploy/linux-server/verify-live-revision.mjs --expect <commit>
+node deploy/linux-server/verify-live-revision.mjs --expect-ancestor <commit>
+```
+
+It prints exactly one verdict — `VERDICT PASS`, `VERDICT NOT DEPLOYED`, or `VERDICT BLOCKED` when the readback cannot answer (unreachable, malformed, or carrying no usable revision) — and exits 0, 1, or 2 to match.  Ancestor mode passes when the live revision is the named commit or a descendant of it, judged by `git merge-base` in the checkout the script runs in (override with `--checkout`).  update.sh runs the exact check as its last step, against the checkout it just deployed.
+
 ## Signing Engines In On The Server
 
 Each engine CLI is signed in on the server itself, as the service user, with the server home.  Do not copy login files from the Mac.

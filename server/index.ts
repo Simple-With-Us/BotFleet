@@ -1011,6 +1011,8 @@ function handleBootRequest(req: IncomingMessage, res: ServerResponse): void {
       app: "botfleet",
       hostId,
       version: runtimeBuildIdentity.version,
+      sourceCommit: runtimeBuildIdentity.sourceCommit,
+      sourceDirty: runtimeBuildIdentity.sourceDirty,
       pid: process.pid,
       static: Boolean(STATIC_DIR),
       ownerProof: harnessOwnerProof(harnessOwner, req.headers["x-botfleet-owner-challenge"]),
@@ -18813,11 +18815,17 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // already polls.  Both are reachable during boot (the boot-phase handler
     // above answers them with `ready: false`), and neither is gated by the
     // quiesce fence — "is this thing alive" must never depend on whether it
-    // happens to be busy.
+    // happens to be busy.  `sourceCommit` and `sourceDirty` are the live
+    // revision readback: the identity this process pinned at startup
+    // (server/runtime-identity.ts), never a re-read of the checkout, so a
+    // checkout moved afterwards cannot relabel the running server.
+    // deploy/linux-server/verify-live-revision.mjs is the deterministic
+    // check that compares the readback against a deployed commit.
     if (method === "GET" && (path === "/api/health" || path === "/health")) {
       return json(res, 200, {
         app: "botfleet", pid: process.pid, static: Boolean(STATIC_DIR),
         hostId, version: runtimeBuildIdentity.version,
+        sourceCommit: runtimeBuildIdentity.sourceCommit, sourceDirty: runtimeBuildIdentity.sourceDirty,
         uptimeSec: Math.floor(process.uptime()),
         rssBytes: process.memoryUsage().rss,
         tee: bus.teeStats(),
