@@ -49,7 +49,7 @@ describe("tv-face one-file packs", () => {
     );
   });
 
-  it("keeps expanded and thinking states on the GIF tree for thin color shells", () => {
+  it("uses expanded color shells for thinking and product-cycle states", () => {
     for (const color of [
       "blue",
       "green",
@@ -63,14 +63,14 @@ describe("tv-face one-file packs", () => {
       "white",
       "black",
     ] as const) {
-      expect(tvFaceOneFilePackUrl(color, "thinking")).toBeNull();
-      expect(tvFaceOneFilePackUrl(color, "tools")).toBeNull();
-      expect(tvFaceOneFilePackUrl(color, "computer")).toBeNull();
-      expect(tvFaceOneFilePackUrl(color, "memory")).toBeNull();
-      // Thin color packs still cover idle / working / speaking.
-      expect(tvFaceOneFilePackUrl(color, "working")).toBe(
-        tvFacePackPublicPath(`tvface-${color}.webp`),
-      );
+      const pack = tvFacePackPublicPath(`tvface-${color}.webp`);
+      expect(tvFaceOneFilePackUrl(color, "thinking")).toBe(pack);
+      expect(tvFaceOneFilePackUrl(color, "tools")).toBe(pack);
+      expect(tvFaceOneFilePackUrl(color, "computer")).toBe(pack);
+      expect(tvFaceOneFilePackUrl(color, "memory")).toBe(pack);
+      expect(tvFaceOneFilePackUrl(color, "working")).toBe(pack);
+      // Fleet/git stems still multi-GIF until the expand plan adds them.
+      expect(tvFaceOneFilePackUrl(color, "fleet")).toBeNull();
     }
     expect(tvFaceOneFilePackUrl("default", "thinking")).toBe(
       tvFacePackPublicPath("tvface-thinking.webp"),

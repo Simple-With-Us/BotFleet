@@ -48,9 +48,8 @@ public enum TVFaceOneFilePacks {
         "default": "tvface-thinking.webp",
     ]
 
-    /// States only the expanded default pack embeds today.
-    private static let expandedDefaultOnly: Set<String> = [
-        "listening", "tools", "computer", "memory",
+    /// States still multi-GIF only (not in expand plan).
+    private static let multiGifOnly: Set<String> = [
         "fleet", "routine", "screen", "git", "webhook",
     ]
 
@@ -66,10 +65,12 @@ public enum TVFaceOneFilePacks {
             if isDefaultFamily, let name = thinking[key], shipped.contains(name) {
                 return name
             }
-            return nil
+            // Expanded color shells embed thinking.
+            guard let name = primary[key], shipped.contains(name) else { return nil }
+            return name
         }
 
-        if expandedDefaultOnly.contains(state), !isDefaultFamily {
+        if multiGifOnly.contains(state) {
             return nil
         }
 

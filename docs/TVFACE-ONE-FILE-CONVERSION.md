@@ -12,7 +12,7 @@ The one-file player is wired.  `TVFaceAvatar` loads a pack from `public/tv-face/
 |---|---|
 | `tvface-default.webp` | Orange / default expanded: `*`, working, speaking, listening, tools, computer, memory (enter/hold/return where art ships) under 2 MB |
 | `tvface-thinking.webp` | Orange denser pack used only for pure `thinking` |
-| `tvface-blue.webp` … `tvface-black.webp` | Thin color shells (`*`, working, speaking).  Expanded states fall back to multi-GIF until recolored |
+| `tvface-blue.webp` … `tvface-black.webp` | Expanded color shells (`*`, thinking, working, speaking, listening, tools, computer, memory) under 2 MB |
 
 Orange and `default` share `tvface-default.webp`.  Pure `thinking` on orange prefers `tvface-thinking.webp`.  Working / tools / computer / memory / listening on orange use the expanded default pack.  Other colors use their color pack for idle/working/speaking; thinking-class expanded states still use multi-GIF until shells are re-expanded.
 
@@ -93,3 +93,8 @@ Failures are tracked **per resolved pack URL**, not as one view-wide latch:
   different busy URL.
 - iOS `TVFaceAvatar` keeps `failedOneFileURLs` the same way, then multi-GIF /
   BotMascot when every one-file candidate is exhausted.
+
+
+## Color shells expanded (2026-12-15)
+
+All shipped color packs were rebuilt from multi-GIF skins via magick 256×256 + AVAT embed (same plan as default).  fleet/routine/screen/git/webhook remain multi-GIF-only until added to the expand plan.
