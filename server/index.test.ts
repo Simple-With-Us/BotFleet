@@ -1479,6 +1479,21 @@ describe("harness HTTP API", () => {
     expect(after.body.groups).toHaveLength(before.body.groups.length);
   });
 
+  it("advertises file comment support on bot and room lists with or without transcripts", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const room = (await api("POST", "/api/groups", { name: "Documents", memberIds: [bot.id] })).body.group;
+    try {
+      for (const path of ["/api/bots?messages=0", "/api/bots"]) {
+        const { body } = await api("GET", path);
+        expect(body.bots).toContainEqual(expect.objectContaining({ id: bot.id, supportsFileComments: true }));
+        expect(body.groups).toContainEqual(expect.objectContaining({ id: room.id, supportsFileComments: true }));
+      }
+    } finally {
+      await api("DELETE", "/api/groups/" + room.id);
+      await api("DELETE", "/api/bots/" + bot.id);
+    }
+  });
+
   it("adds and removes room members through PATCH", async () => {
     const [first, second, third] = await Promise.all([
       api("POST", "/api/bots"),

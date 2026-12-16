@@ -5,10 +5,12 @@ import { z } from "zod";
 // lines that together form one object. The HTTP stream owns the byte pace.
 const MAX_FRAME_CHARS = 1_048_576;
 
+// Framing is shared across compatible providers. Preserve provider-owned
+// metadata and validate the fields a consumer uses in that consumer's schema.
 const FrameSchema = z.looseObject({});
-type Frame = z.infer<typeof FrameSchema>;
+export type CompletionSseFrame = z.infer<typeof FrameSchema>;
 
-function parseFrame(data: string): Frame | undefined {
+function parseFrame(data: string): CompletionSseFrame | undefined {
   try {
     const parsed = FrameSchema.safeParse(JSON.parse(data));
     if (!parsed.success) return undefined;
@@ -20,7 +22,12 @@ function parseFrame(data: string): Frame | undefined {
 
 export async function readCompletionSse(
   body: ReadableStream<Uint8Array>,
-  { signal, onBytes, onFrame }: { signal: AbortSignal; onBytes: () => void; onFrame: (frame: Frame) => void },
+  { signal, onBytes, onFrame, onInvalidFrame }: {
+    signal: AbortSignal;
+    onBytes: () => void;
+    onFrame: (frame: CompletionSseFrame) => void;
+    onInvalidFrame?: () => void;
+  },
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -42,16 +49,23 @@ export async function readCompletionSse(
     quoted = false;
     escaped = false;
   };
+  const discardIncompleteFrame = () => {
+    if (dataLines.length) onInvalidFrame?.();
+    reset();
+  };
   const limit = (length: number) => {
     if (length > MAX_FRAME_CHARS) throw new Error("upstream SSE frame is too large");
   };
   const takeLine = (line: string): boolean => {
     signal.throwIfAborted();
     const field = line.trim();
-    if (!field) reset();
+    if (!field) discardIncompleteFrame();
     if (!field.startsWith("data:")) return true;
     const data = field.slice(5).trim();
-    if (data === "[DONE]") return false;
+    if (data === "[DONE]") {
+      discardIncompleteFrame();
+      return false;
+    }
     if (!dataLines.length && !data.startsWith("{")) return true;
     dataChars += data.length + 1;
     limit(dataChars);
@@ -71,6 +85,7 @@ export async function readCompletionSse(
     const frame = parseFrame(dataLines.join("\n"));
     reset();
     if (frame) onFrame(frame);
+    else onInvalidFrame?.();
     return true;
   };
   const takeChunk = (chunk: string): boolean => {
@@ -97,6 +112,7 @@ export async function readCompletionSse(
       signal.throwIfAborted();
       if (done) {
         if (takeChunk(decoder.decode()) && lineTail) takeLine(lineTail);
+        discardIncompleteFrame();
         return;
       }
       onBytes();

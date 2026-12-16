@@ -983,6 +983,116 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return data
     }
 
+    struct DocumentFeedbackTarget: Identifiable, Equatable {
+        let id = UUID()
+        let composer: ComposerTarget
+        let destination: DocumentFeedbackDestination
+        let messageID: String
+        let prompt: String
+        let attachment: DocumentFeedbackAttachment
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+
+        func refersToSameDocument(as other: Self) -> Bool {
+            composer == other.composer && destination == other.destination
+                && messageID.utf8.elementsEqual(other.messageID.utf8)
+                && prompt.utf8.elementsEqual(other.prompt.utf8)
+                && attachment.path.utf8.elementsEqual(other.attachment.path.utf8)
+        }
+    }
+
+    private struct DocumentFeedbackRoute {
+        let destination: DocumentFeedbackDestination
+        let canWrite: Bool
+        var activeLeafID: String? = nil
+    }
+
+    private func documentFeedbackRoute(for composer: ComposerTarget) -> DocumentFeedbackRoute? {
+        guard Self.isTranscriptRouteID(composer.threadId) else { return nil }
+        switch composer.destination {
+        case .bot(let id):
+            guard Self.isTranscriptRouteID(id), let bot = activeBot, bot.id.utf8.elementsEqual(id.utf8) else { return nil }
+            let primary = bot.threadId.utf8.elementsEqual(composer.threadId.utf8)
+            let tasks = (bot.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(composer.threadId.utf8) }
+            guard tasks.count <= 1, primary || tasks.count == 1 else { return nil }
+            return DocumentFeedbackRoute(
+                destination: primary ? .activeBot(id) : .retainedBot(id),
+                canWrite: bot.supportsFileComments == true && tasks.first?.archivedAt == nil,
+                activeLeafID: primary ? bot.activeLeafId : nil
+            )
+        case .room(let id):
+            guard Self.isTranscriptRouteID(id), let room = activeRoom, room.id.utf8.elementsEqual(id.utf8),
+                  room.threadId.utf8.elementsEqual(composer.threadId.utf8) else { return nil }
+            let tasks = (room.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(composer.threadId.utf8) }
+            guard tasks.count <= 1 else { return nil }
+            return DocumentFeedbackRoute(
+                destination: .room(id), canWrite: room.supportsFileComments == true && tasks.first?.archivedAt == nil
+            )
+        }
+    }
+
+    func documentFeedbackTarget(message: Message, threadID: String, path: String) -> DocumentFeedbackTarget? {
+        guard message.role == .user, message.kind == .text, Self.isTranscriptRouteID(message.id),
+              let composer = composerTarget, composer.threadId.utf8.elementsEqual(threadID.utf8),
+              let route = documentFeedbackRoute(for: composer),
+              let prompt = message.text,
+              let attachment = DocumentFeedbackAttachment.referenced(in: prompt).first(where: {
+                  $0.path.utf8.elementsEqual(path.utf8)
+              }) else { return nil }
+        let target = DocumentFeedbackTarget(
+            composer: composer, destination: route.destination, messageID: message.id, prompt: prompt, attachment: attachment
+        )
+        return isDocumentFeedbackCurrent(target) ? target : nil
+    }
+
+    func isDocumentFeedbackCurrent(_ target: DocumentFeedbackTarget) -> Bool {
+        let composer = target.composer
+        guard transcriptHarness(for: composer) != nil, let route = documentFeedbackRoute(for: composer),
+              route.destination == target.destination, let stored = state.messages[composer.threadId] else { return false }
+        let matches = stored.filter { $0.id.utf8.elementsEqual(target.messageID.utf8) }
+        guard matches.count == 1, let row = matches.first,
+              row.role == .user, row.kind == .text, row.queued != true,
+              row.text?.utf8.elementsEqual(target.prompt.utf8) == true else { return false }
+        if state.conversationBranchesSupported, let leafID = route.activeLeafID,
+           !stored.contains(where: { $0.id.utf8.elementsEqual(leafID.utf8) }) { return false }
+        return state.visibleTranscript(forThread: composer.threadId, activeLeafId: route.activeLeafID).contains {
+            $0.id.utf8.elementsEqual(row.id.utf8) && $0 == row
+        }
+    }
+
+    func canSendDocumentFeedback(_ target: DocumentFeedbackTarget) -> Bool {
+        isDocumentFeedbackCurrent(target) && documentFeedbackRoute(for: target.composer)?.canWrite == true
+    }
+
+    func readDocument(for target: DocumentFeedbackTarget) async throws -> String {
+        guard !Task.isCancelled, isDocumentFeedbackCurrent(target),
+              let client = transcriptHarness(for: target.composer) else { throw CancellationError() }
+        let text = try await client.documentText(for: target.attachment)
+        guard !Task.isCancelled, isDocumentFeedbackCurrent(target) else { throw CancellationError() }
+        return text
+    }
+
+    func sendDocumentFeedback(
+        _ submission: DocumentFeedbackDraft.Submission, for target: DocumentFeedbackTarget
+    ) async throws -> SendMessageResult {
+        guard !Task.isCancelled, isDocumentFeedbackCurrent(target),
+              submission.comment.path.utf8.elementsEqual(target.attachment.path.utf8),
+              let client = transcriptHarness(for: target.composer) else { throw CancellationError() }
+        guard let route = documentFeedbackRoute(for: target.composer), route.canWrite else {
+            throw DocumentFeedbackWriteUnavailable()
+        }
+        let result = try await client.sendDocumentFeedback(
+            submission.comment, to: target.destination, threadID: target.composer.threadId,
+            idempotencyKey: submission.idempotencyKey
+        )
+        guard !Task.isCancelled, isDocumentFeedbackCurrent(target) else { throw CancellationError() }
+        return result
+    }
+
+    private struct DocumentFeedbackWriteUnavailable: LocalizedError {
+        var errorDescription: String? { "Feedback is unavailable for this conversation." }
+    }
+
     private func transcriptHarness(for target: ComposerTarget) -> CompanionClient? {
         guard composerTarget == target, status.isConnected, !isNativeConnection, nativeChat == nil,
               Self.isTranscriptRouteID(target.threadId) else { return nil }

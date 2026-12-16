@@ -394,6 +394,18 @@ describe("what it may not", () => {
     expect(allowed("GET", "/api/threads/th_1/messages/msg_1/audio/../../config")).toBe(false);
   });
 
+  it("allows document reads only by generated attachment ID and a passive text extension", () => {
+    const id = "46d024a2-9164-43c1-8c3d-b8ad7cbdfd87";
+    for (const ext of ["txt", "md", "csv", "json"]) {
+      const path = "/api/attachments/" + id + "." + ext;
+      expect(allowed("GET", path)).toBe(true);
+      expect(allowed("POST", path)).toBe(false);
+    }
+    for (const name of ["config.json", "other.txt", "../" + id + ".md", id + ".html", id + ".js", id + ".md/extra", id + ".json%2F.."]) {
+      expect(allowed("GET", "/api/attachments/" + name), name).toBe(false);
+    }
+  });
+
   it("serves exactly the image formats the native client can render", () => {
     for (const extension of ["png", "jpg", "jpeg", "gif", "webp"]) {
       expect(allowed("GET", `/api/attachments/avatar-123.${extension}`), extension).toBe(true);

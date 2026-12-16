@@ -670,6 +670,93 @@ describe("OpenAICompatDriver tool steps", () => {
     await inst.dispose();
   });
 
+  it("orders sparse tool indexes with nullable vendor fields and keeps usage metadata", async () => {
+    let round = 0;
+    const first = [
+      { choices: [{ index: 0, delta: { content: null, tool_calls: [
+        { index: 4294967294, id: "late", type: null, function: { name: "list_bots", arguments: '{"p":' }, vendor: "meta" },
+      ] } }], usage: null },
+      { choices: [{ delta: { reasoning_content: null, tool_calls: [
+        { index: 3, id: "early", function: { name: "list_bots", arguments: "{}" } },
+        { index: 4294967294, id: null, function: { name: null, arguments: "1}" } },
+      ] } }] },
+      { choices: null, usage: {
+        prompt_tokens: 12, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 4, vendor_tokens: 3 },
+        completion_tokens_details: { reasoning_tokens: "2" },
+      }, vendor: "meta" },
+    ].map((frame) => `data: ${JSON.stringify(frame)}\n`).join("");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(++round === 1
+      ? first + "data: [DONE]\n"
+      : 'data: {"choices":[{"delta":{"content":"done","tool_calls":null}}]}\ndata: [DONE]\n')));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "test-sparse-tool-index", displayName: "Tools", enabled: true,
+      config: { url: "https://example.test/v1", apiKeyEnv: "TEST_KEY", models: ["fake-model"] },
+      environment: {},
+    });
+    const recorder = recordEvents(inst.adapter);
+    const execute = vi.fn(async () => ({ kind: "result" as const, content: "ok" }));
+    try {
+      await inst.adapter.sendTurn({
+        threadId: "sparse-tool-index", text: "list fixture bots", model: "fake-model",
+        tools: [{ name: "list_bots" }], toolHost: { execute },
+      });
+      expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({
+        ok: true, usage: { input: 12, output: 8, cachedInput: 4, reasoning: 2 },
+      });
+      expect(recorder.events.flatMap((e) => e.type === "item.started" && e.itemType === "tool" ? [e.itemId] : []))
+        .toEqual(["early", "late"]);
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(execute).toHaveBeenCalledWith(
+        { id: "late", name: "list_bots", arguments: { p: 1 } }, expect.anything(),
+      );
+    } finally {
+      recorder.stop();
+      await inst.dispose();
+    }
+  });
+
+  it.each([
+    ["an invalid field after valid arguments", [
+      { index: 0, id: "first", function: { name: "list_bots", arguments: "{}" } },
+      { index: 0, function: { arguments: { marker: "private fixture detail" } } },
+    ], "upstream returned an invalid completion frame", ""],
+    ["truncated JSON in a sibling call", [
+      { index: 0, id: "first", function: { name: "list_bots", arguments: "{}" } },
+      { index: 1, id: "second", function: { name: "list_bots", arguments: '{"private fixture detail":' } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["null arguments with no complete fragment", [
+      { id: "first", function: { name: "list_bots", arguments: null } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["a discarded JSON object after valid arguments", [
+      { index: 0, id: "first", function: { name: "list_bots", arguments: "{}" } },
+    ], "upstream returned malformed data during a tool call", 'data: {"private fixture detail":\n\n'],
+  ] as const)("refuses all tool dispatch on %s and reports only a fixed error", async (_label, calls, error, rawFrame) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      calls.map((call) => `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] })}\n`).join("")
+        + rawFrame + "data: [DONE]\n",
+    )));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "test-invalid-tool-call", displayName: "Tools", enabled: true,
+      config: { url: "https://example.test/v1", apiKeyEnv: "TEST_KEY", models: ["fake-model"] },
+      environment: {},
+    });
+    const recorder = recordEvents(inst.adapter);
+    const execute = vi.fn(async () => ({ kind: "result" as const, content: "unexpected" }));
+    try {
+      await inst.adapter.sendTurn({
+        threadId: "invalid-tool-call", text: "list fixture bots", model: "fake-model",
+        tools: [{ name: "list_bots" }], toolHost: { execute },
+      });
+      expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({ ok: false });
+      expect(recorder.events).toContainEqual(expect.objectContaining({ type: "runtime.error", message: error }));
+      expect(JSON.stringify(recorder.events)).not.toContain("private fixture detail");
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      recorder.stop();
+      await inst.dispose();
+    }
+  });
+
   it("advertises local-computer capability for host computer execution via toolHost", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
     const inst = await OpenAICompatDriver.create({

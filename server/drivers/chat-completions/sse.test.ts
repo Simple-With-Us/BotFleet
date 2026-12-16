@@ -60,6 +60,23 @@ describe("chat-completions SSE framing", () => {
     expect((await collect(fromChunks([encoder.encode(text)]))).frames).toEqual([{ ok: true }]);
   });
 
+  it("preserves provider-owned object metadata for the frame consumer", async () => {
+    const text = 'data: {"choices":[],"vendor":{"id":"fixture","details":[{"count":3},null]}}\n';
+    const { frames } = await collect(fromChunks([encoder.encode(text)]));
+    expect(frames).toEqual([{ choices: [], vendor: { id: "fixture", details: [{ count: 3 }, null] } }]);
+  });
+
+  it("reports discarded JSON objects separately from compatible metadata and sentinels", async () => {
+    const text = 'data: {bad}\n\ndata: {\ndata: [DONE]\n';
+    const onInvalidFrame = vi.fn();
+    const onFrame = vi.fn();
+    await readCompletionSse(fromChunks([encoder.encode(text)]), {
+      signal: new AbortController().signal, onBytes: vi.fn(), onFrame, onInvalidFrame,
+    });
+    expect(onFrame).not.toHaveBeenCalled();
+    expect(onInvalidFrame).toHaveBeenCalledTimes(2);
+  });
+
   it("settles on the done sentinel even when the upstream socket stays open", async () => {
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({

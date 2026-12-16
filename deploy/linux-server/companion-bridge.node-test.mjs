@@ -423,6 +423,18 @@ test("a $-sequence in a path or a query is passed verbatim, not expanded", () =>
   assert.equal(ampersand.upstream, "/api/companion/devices/$&");
 });
 
+test("the paired document route accepts only single generated text attachment names", () => {
+  const id = "46d024a2-9164-43c1-8c3d-b8ad7cbdfd87";
+  for (const ext of ["txt", "md", "csv", "json"]) {
+    const path = "/api/attachments/" + id + "." + ext;
+    assert.equal(bridgeRouteDecision("GET", path).upstream, path);
+    assert.equal(bridgeRouteDecision("POST", path).ok, false);
+  }
+  for (const name of ["config.json", "other.txt", "../" + id + ".md", id + ".html", id + ".js", id + ".md/extra", id + ".json%2F.."]) {
+    assert.equal(bridgeRouteDecision("GET", "/api/attachments/" + name).ok, false, name);
+  }
+});
+
 test("the case-insensitive attachment row keeps the name's case on the way through", () => {
   const upper = bridgeRouteDecision("GET", "/api/attachments/Photo-1.PNG");
   assert.equal(upper.ok, true);
