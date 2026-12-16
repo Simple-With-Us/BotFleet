@@ -1895,10 +1895,14 @@ public struct CompanionClient: Sendable {
     /// running right now refuses with the harness's own sentence.
     /// Unarchiving is always allowed.
     public func archiveTask(botId: String, threadId: String, archived: Bool) async throws -> BotTask {
-        try await send(
+        let reply = try await send(
             try makeRequest("PATCH", "/api/bots/\(botId)/tasks/\(threadId)", body: ["archived": archived]),
             as: TaskResponse.self
         ).task
+        guard reply.threadId == threadId, (reply.archivedAt != nil) == archived else {
+            throw APIError.transport("The host did not confirm the requested archive change.")
+        }
+        return reply
     }
 
     /// Set one thread's own model selection, or clear it back to the bot's

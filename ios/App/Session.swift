@@ -3390,6 +3390,24 @@ final class Session: ObservableObject {
         }
     }
 
+    private var archiveRequests: Set<TranscriptTarget> = []
+
+    func setThreadArchived(_ archived: Bool, task: BotTask, bot: Bot, target: TranscriptTarget) async throws {
+        guard let client, task.supportsThreadArchive == true,
+              target.matches(.bot(bot), threadID: task.threadId), isCurrentTranscript(target),
+              let live = state.bot(bot.id)?.tasks?.first(where: { $0.threadId == task.threadId }),
+              live.supportsThreadArchive == true,
+              live.archivedAt == task.archivedAt, archiveRequests.insert(target).inserted else { return }
+        defer { archiveRequests.remove(target) }
+        do {
+            let reply = try await client.archiveTask(botId: bot.id, threadId: task.threadId, archived: archived)
+            guard isCurrentTranscript(target) else { return }
+            state.applyArchiveReply(reply, botID: bot.id, original: task, archived: archived)
+        } catch {
+            if isCurrentTranscript(target) { throw error }
+        }
+    }
+
     func deleteTask(_ task: BotTask, for bot: Bot) async {
         guard let client else { return }
         do { state.apply(.bot(try await client.deleteTask(botId: bot.id, threadId: task.threadId))) }

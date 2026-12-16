@@ -518,6 +518,8 @@ public struct BotTask: Codable, Hashable, Sendable {
     /// hides ONE conversation from the active list and never stops it.
     /// See `shared/thread-archive.ts` and BF-2769.
     public var archivedAt: Double? = nil
+    /// Old hosts can treat an unknown PATCH as an empty rename.
+    public var supportsThreadArchive: Bool? = nil
 
     /// Asleep right now.  Narrower than the bot-wide snooze: the bot keeps
     /// working its other threads while this one is quiet.

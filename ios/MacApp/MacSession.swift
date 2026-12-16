@@ -3350,7 +3350,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     /// Whether a conversation can be put away or brought back.  Only
     /// a harness can: the native engine has no thread archive route.
-    public var canArchiveThreads: Bool { harnessClient != nil || nativeChat != nil }
+    public var canArchiveThreads: Bool {
+        harnessClient != nil && activeBot?.tasks?.contains(where: { $0.supportsThreadArchive == true }) == true
+    }
+
+    var archiveRoute: UUID { connectionGeneration }
 
     /// The bot's other conversations the window lists under Conversations:
     /// the live ones.  The conversation on screen stays where it
@@ -3920,31 +3924,26 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// answer is folded into the roster at once, so the row moves without
     /// waiting for the bot frame that follows it.  A refusal -- a thread
     /// that is running right now -- is shown in the harness's own words.
-    func archiveThread(bot: Bot, threadId: String, archived: Bool, notice: String) async {
-        guard let client = harnessClient else { return }
-        let generation = connectionGeneration
+    func archiveThread(bot: Bot, threadId: String, archived: Bool, notice: String, on generation: UUID) async {
+        guard generation == connectionGeneration, let client = harnessClient,
+              let original = bot.tasks?.first(where: { $0.threadId == threadId }),
+              original.supportsThreadArchive == true,
+              let live = state.bot(bot.id)?.tasks?.first(where: { $0.threadId == threadId }),
+              live.supportsThreadArchive == true, live.archivedAt == original.archivedAt else { return }
         do {
             try requireBotConnection(generation)
             let updated = try await client.archiveTask(botId: bot.id, threadId: threadId, archived: archived)
             try requireBotConnection(generation)
-            applyArchivedTask(updated, of: bot.id)
+            let applied = state.applyArchiveReply(updated, botID: bot.id, original: original, archived: archived)
+            guard applied || state.bot(bot.id)?.tasks?.contains(where: {
+                $0.threadId == threadId && $0.archivedAt == updated.archivedAt
+            }) == true else { return }
             fleetActionErrorMessage = nil
             fleetActionNotice = notice
         } catch {
             guard connectionGeneration == generation else { return }
             fleetActionErrorMessage = error.localizedDescription
         }
-    }
-
-    /// The harness's answer for one conversation, folded into the roster so
-    /// the row moves at once.  Only the archive stamp changes
-    /// here; the harness's own bot frame follows with the rest.
-    private func applyArchivedTask(_ task: BotTask, of botId: String) {
-        guard let index = state.bots.firstIndex(where: { $0.id == botId }),
-              var tasks = state.bots[index].tasks,
-              let taskIndex = tasks.firstIndex(where: { $0.threadId == task.threadId }) else { return }
-        tasks[taskIndex].archivedAt = task.archivedAt
-        state.bots[index].tasks = tasks
     }
 
     /// Move a room to a section, or take it out of the one it is in.  A room

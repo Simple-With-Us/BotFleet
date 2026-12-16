@@ -34,7 +34,52 @@ final class MacThreadArchiveTests: XCTestCase {
         return record
     }
 
+    func testOnlyAnExplicitArchiveCapabilityEnablesWrites() throws {
+        let legacy = try task("b", title: "Keep me", createdAt: 1)
+        XCTAssertNil(legacy.supportsThreadArchive)
+        let json = #"{"threadId":"b","title":"Keep me","createdAt":1,"supportsThreadArchive":true}"#
+        let current = try JSONDecoder().decode(BotTask.self, from: Data(json.utf8))
+        XCTAssertEqual(current.supportsThreadArchive, true)
+    }
+
     // MARK: - Which conversation is where
+
+    func testPhoneKeepsTheReadPinVisibleAndListsOtherArchivedTasksOnlyOnce() throws {
+        let bot = try bot(active: "a", tasks: [
+            try task("a", title: "Active", createdAt: 1, archivedAt: 40),
+            try task("b", title: "Reading", createdAt: 2, archivedAt: 20),
+            try task("c", title: "Recent", createdAt: 3, archivedAt: 30),
+            try task("d", title: "Live", createdAt: 4)
+        ])
+        let open = PhoneThreadArchive(bot: bot, viewing: "b")
+        XCTAssertEqual(open.visible.map(\.threadId), ["d", "b"])
+        XCTAssertEqual(open.archived.map(\.threadId), ["a", "c"])
+        let back = PhoneThreadArchive(bot: bot, viewing: nil)
+        XCTAssertEqual(back.visible.map(\.threadId), ["d", "a"])
+        XCTAssertEqual(back.archived.map(\.threadId), ["c", "b"])
+        XCTAssertEqual(bot.threadId, "a")
+    }
+
+    func testPhoneFoldsOnlyTheArchiveStampAndRefusesStaleOrUnrelatedReplies() throws {
+        let original = try task("b", title: "Old", createdAt: 1)
+        let renamed = try task("b", title: "New", createdAt: 1)
+        let owner = try bot(active: "a", tasks: [renamed])
+        var state = CompanionState()
+        state.bots = [owner]
+        var reply = original
+        reply.archivedAt = 42
+        XCTAssertFalse(state.applyArchiveReply(reply, botID: "different", original: original, archived: true))
+        XCTAssertFalse(state.applyArchiveReply(reply, botID: owner.id, original: original, archived: false))
+        let wrong = try task("a", title: "Different", createdAt: 1, archivedAt: 20)
+        XCTAssertFalse(state.applyArchiveReply(wrong, botID: owner.id, original: original, archived: true))
+        XCTAssertTrue(state.applyArchiveReply(reply, botID: owner.id, original: original, archived: true))
+        XCTAssertEqual(state.bots[0].tasks?.first?.title, "New")
+        XCTAssertEqual(state.bots[0].tasks?.first?.archivedAt, 42)
+        XCTAssertFalse(state.applyArchiveReply(reply, botID: owner.id, original: original, archived: true))
+        XCTAssertTrue(state.applyArchiveReply(original, botID: owner.id, original: reply, archived: false))
+        XCTAssertNil(state.bots[0].tasks?.first?.archivedAt)
+        XCTAssertEqual(state.bots[0].threadId, "a")
+    }
 
     func testAnArchivedConversationIsOutOfTheConversationsListAndUnderArchived() throws {
         let bot = try bot(active: "a", tasks: [
@@ -229,6 +274,7 @@ final class MacThreadArchiveClientTests: XCTestCase {
     }
 
     func testArchivingTravelsAsOneBooleanOnTheTaskPatch() async throws {
+        ArchiveRequestStub.responseBody = Data(#"{"task":{"threadId":"thread-1","title":"Away","createdAt":1,"archivedAt":2}}"#.utf8)
         let task = try await client.archiveTask(botId: "scout", threadId: "thread-1", archived: true)
 
         let request = try XCTUnwrap(ArchiveRequestStub.capturedRequest)
@@ -249,6 +295,16 @@ final class MacThreadArchiveClientTests: XCTestCase {
         let body = try XCTUnwrap(Self.body())
         XCTAssertEqual(body.keys.sorted(), ["archived"])
         XCTAssertEqual(body["archived"] as? Bool, false)
+    }
+
+    func testAnUnconfirmedArchiveDoesNotLookSuccessful() async throws {
+        do {
+            _ = try await client.archiveTask(botId: "scout", threadId: "thread-1", archived: true)
+            XCTFail("No archive stamp")
+        } catch let error as APIError {
+            XCTAssertTrue(error.localizedDescription.contains("did not confirm"))
+        }
+        XCTAssertEqual(ArchiveRequestStub.requestCount, 1)
     }
 
     func testARefusedArchiveCarriesTheHarnessSentence() async throws {

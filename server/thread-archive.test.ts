@@ -48,6 +48,7 @@ describe("the rules a thread's archive is made of", () => {
 
 describe("per-thread archive in the store", () => {
   let home = "";
+  let fixtureStore: import("./store.ts").Store | undefined;
 
   /** A store over a throwaway home, so a test never touches real user data. */
   async function freshStore() {
@@ -56,10 +57,14 @@ describe("per-thread archive in the store", () => {
     vi.stubEnv("HOME", home);
     vi.stubEnv("USERPROFILE", home);
     const { Store } = await import("./store.ts");
-    return new Store(() => ({ instanceId: "claude", model: "claude-sonnet-5" }));
+    fixtureStore = new Store(() => ({ instanceId: "claude", model: "claude-sonnet-5" }));
+    return fixtureStore;
   }
 
   afterEach(async () => {
+    // Let the debounced writer finish while its temporary home still exists.
+    fixtureStore?.flushBotsNow();
+    fixtureStore = undefined;
     // freshStore resets the module graph, so this closes the same SQLite
     // module instance that the freshly imported Store used.
     const { closeMessageDb } = await import("./message-db.ts");
@@ -158,7 +163,11 @@ describe("thread archive over HTTP", () => {
 
   // Every answer is parsed at the boundary, so a test reads the shape the
   // harness actually promised rather than an untyped object.
-  const TaskSchema = z.object({ threadId: z.string(), archivedAt: z.number().optional() });
+  const TaskSchema = z.object({
+    threadId: z.string(),
+    archivedAt: z.number().optional(),
+    supportsThreadArchive: z.literal(true),
+  });
   const BotSchema = z.object({
     id: z.string(),
     threadId: z.string(),

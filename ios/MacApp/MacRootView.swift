@@ -421,6 +421,13 @@ struct MacThreadMenuActions: View {
     let archived: Bool
 
     var body: some View {
+        let route = session.archiveRoute
+        if bot.tasks?.contains(where: { $0.threadId == threadId && $0.supportsThreadArchive == true }) == true {
+            archiveButton(on: route)
+        }
+    }
+
+    @ViewBuilder private func archiveButton(on route: UUID) -> some View {
         if archived {
             Button("Unarchive", systemImage: "archivebox.fill") {
                 Task {
@@ -428,7 +435,8 @@ struct MacThreadMenuActions: View {
                         bot: bot,
                         threadId: threadId,
                         archived: false,
-                        notice: "Unarchived \(title)."
+                        notice: "Unarchived \(title).",
+                        on: route
                     )
                 }
             }
@@ -440,7 +448,8 @@ struct MacThreadMenuActions: View {
                         bot: bot,
                         threadId: threadId,
                         archived: true,
-                        notice: "Archived \(title)."
+                        notice: "Archived \(title).",
+                        on: route
                     )
                 }
             }
