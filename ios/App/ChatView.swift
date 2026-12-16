@@ -2815,7 +2815,8 @@ struct MessageRow: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
             } else {
-                TextBubble(message: message, chat: chat, tailed: endsRun, showsSpeaker: startsRun)
+                TextBubble(message: message, chat: chat, tailed: endsRun, showsSpeaker: startsRun,
+                           openDocument: openDocument)
             }
         case .options:
             CardView(chat: chat, message: message, readOnly: readOnly)
@@ -2908,6 +2909,7 @@ struct TextBubble: View {
     let chat: Chat
     var tailed = true
     var showsSpeaker = true
+    var openDocument: ((Message, DocumentFeedbackAttachment) -> Void)? = nil
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage(ChatTextSize.defaultsKey) private var chatTextSizeRaw: String = ChatTextSize.defaultValue.rawValue
     @Environment(\.legibilityWeight) private var legibilityWeight
@@ -3051,7 +3053,8 @@ struct TextBubble: View {
                     ForEach(Array(split.images.enumerated()), id: \.offset) { _, path in
                         AttachedImageView(path: path)
                     }
-                    let documents = !split.files.isEmpty && mine && message.kind == .text && message.queueId != message.id && openDocument != nil
+                    let documents = !split.files.isEmpty && mine && message.kind == .text
+                        && message.queued != true && message.queueId != message.id && openDocument != nil
                         ? DocumentFeedbackAttachment.referenced(in: message.text ?? "") : []
                     ForEach(Array(split.files.enumerated()), id: \.offset) { _, path in
                         let document = documents.first { $0.path.utf8.elementsEqual(path.utf8) }
