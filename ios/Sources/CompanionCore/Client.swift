@@ -426,6 +426,14 @@ public enum APIError: Error, LocalizedError, Sendable {
         return false
     }
 
+    /// The request could have reached the host before the response failed.
+    public var isAmbiguousSendFailure: Bool {
+        switch self {
+        case .transport, .status(code: 502, message: _), .status(code: 504, message: _): return true
+        default: return false
+        }
+    }
+
     public var isNotFound: Bool {
         if case let .status(code, _) = self { return code == 404 }
         return false
@@ -1662,9 +1670,11 @@ public struct CompanionClient: Sendable {
         idempotencyKey: String,
         recording: IncomingRecording? = nil,
         busyDelivery: String? = nil,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         if let busyDelivery { body["busyDelivery"] = busyDelivery }
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
@@ -1688,9 +1698,11 @@ public struct CompanionClient: Sendable {
         toBot botId: String,
         otherThread threadId: String,
         idempotencyKey: String,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
-        let body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        var body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         return try await sendIdempotent(
             try makeRequest("POST", "/api/bots/\(botId)/threads/\(threadId)/messages", body: body),
             as: SendMessageResult.self,
@@ -1746,9 +1758,11 @@ public struct CompanionClient: Sendable {
         threadId: String,
         idempotencyKey: String,
         recording: IncomingRecording? = nil,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
                                  "transcript": recording.transcript, "engine": recording.engine]

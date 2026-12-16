@@ -50,7 +50,7 @@ public struct CompanionState: Sendable {
     /// the phone has to remember the 202 `queueId` or the user's words vanish.
     public var pendingQueued: [String: [QueuedSend]] = [:]
     /// queueIds whose drain frame beat the POST continuation. One-shot.
-    public var consumedQueueIds: Set<String> = []
+    public var consumedQueueIds: [String: Set<String>] = [:]
     /// The thread open for reading when it is not its bot's active
     /// (execution) thread, with the bot that owns it. Viewing is passive:
     /// it never moves `Bot.threadId`, so the running turn keeps its target.
@@ -173,10 +173,10 @@ public struct CompanionState: Sendable {
         queued: Bool,
         rawText: String? = nil,
         attachments: [PendingChatAttachment] = [],
-        delivery: QueuedSend.Delivery? = nil
+        delivery: QueuedSend.Delivery? = nil,
+        clientNonce: String? = nil
     ) -> QueuedSend? {
-        if queued, consumedQueueIds.contains(id) {
-            consumedQueueIds.remove(id)
+        if queued, takeConsumedQueueId(id, threadId: threadId) {
             return nil
         }
         var list = pendingQueued[threadId] ?? []
@@ -187,7 +187,8 @@ public struct CompanionState: Sendable {
             rawText: rawText,
             attachments: attachments,
             queued: queued,
-            delivery: delivery
+            delivery: delivery,
+            clientNonce: clientNonce
         )
         list.append(entry)
         pendingQueued[threadId] = list
@@ -199,17 +200,22 @@ public struct CompanionState: Sendable {
     /// prompt under, without marking it queued: the row retires when the
     /// echoed prompt with that ID lands in the transcript.
     public mutating func rekeyPendingSend(threadId: String, from localId: String, to messageId: String) {
+        if transcript(forThread: threadId).contains(where: { $0.role == .user && $0.id == messageId }) {
+            cancelPendingQueued(threadId: threadId, queueId: localId)
+            return
+        }
         var list = pendingQueued[threadId] ?? []
         if let index = list.firstIndex(where: { $0.queueId == localId }) {
             list[index].queueId = messageId
+            list[index].delivery = nil
             pendingQueued[threadId] = list
         }
     }
 
     public mutating func promotePendingSend(threadId: String, from localId: String, to queueId: String) {
-        if consumedQueueIds.contains(queueId) {
+        if takeConsumedQueueId(queueId, threadId: threadId)
+            || transcript(forThread: threadId).contains(where: { $0.role == .user && $0.queueId == queueId }) {
             cancelPendingQueued(threadId: threadId, queueId: localId)
-            consumedQueueIds.remove(queueId)
             return
         }
         var list = pendingQueued[threadId] ?? []
@@ -221,12 +227,19 @@ public struct CompanionState: Sendable {
         }
     }
 
+    public mutating func markPendingSendUnconfirmed(threadId: String, id: String) {
+        guard let index = pendingQueued[threadId]?.firstIndex(where: { $0.queueId == id }) else { return }
+        pendingQueued[threadId]?[index].delivery = .unconfirmed
+    }
+
     public mutating func consumePendingMatchingText(threadId: String, text: String) {
         let prev = pendingQueued[threadId] ?? []
         // Idle optimistic sends only.  Busy (202) chips must wait for their
         // queueId-tagged drain — same-text matching would steal an older
         // queued line when another client steers an identical prompt.
-        guard let index = prev.firstIndex(where: { $0.text == text && !$0.queued && $0.delivery == nil }) else { return }
+        guard let index = prev.firstIndex(where: {
+            $0.text == text && !$0.queued && $0.delivery == nil && $0.clientNonce == nil
+        }) else { return }
         var rest = prev
         rest.remove(at: index)
         if rest.isEmpty { pendingQueued.removeValue(forKey: threadId) }
@@ -237,11 +250,17 @@ public struct CompanionState: Sendable {
         let prev = pendingQueued[threadId] ?? []
         let rest = prev.filter { $0.queueId != queueId }
         if rest.count == prev.count {
-            consumedQueueIds.insert(queueId)
+            consumedQueueIds[threadId, default: []].insert(queueId)
             return
         }
         if rest.isEmpty { pendingQueued.removeValue(forKey: threadId) }
         else { pendingQueued[threadId] = rest }
+    }
+
+    private mutating func takeConsumedQueueId(_ queueId: String, threadId: String) -> Bool {
+        guard consumedQueueIds[threadId]?.remove(queueId) != nil else { return false }
+        if consumedQueueIds[threadId]?.isEmpty == true { consumedQueueIds.removeValue(forKey: threadId) }
+        return true
     }
 
     public mutating func cancelPendingQueued(threadId: String, queueId: String) {
@@ -322,6 +341,7 @@ public struct CompanionState: Sendable {
             messages[threadId] = page
         }
         if let more { hasMore[threadId] = more }
+        reconcilePendingSends(with: page, threadId: threadId)
     }
 
     /// Drop the loading flag when the first page fails. The pin stays, so
@@ -443,14 +463,16 @@ public struct CompanionState: Sendable {
         with page: [Message], threadId: String, matchConfirmedText: Bool = false
     ) {
         guard let pending = pendingQueued[threadId], !page.isEmpty else { return }
-        let queueIDs = Set(page.compactMap(\.queueId))
         let userMessages = page.filter { $0.role == .user }
+        let queueIDs = Set(userMessages.compactMap(\.queueId))
         let userIDs = Set(userMessages.map(\.id))
-        let userTexts = matchConfirmedText ? Set(userMessages.compactMap(\.text)) : []
+        let nonces = Set(userMessages.compactMap(\.clientNonce))
+        let userTexts = matchConfirmedText ? Set(userMessages.filter { $0.clientNonce == nil }.compactMap(\.text)) : []
         for entry in pending where queueIDs.contains(entry.queueId)
             || userIDs.contains(entry.queueId)
-            || (!entry.queued && entry.delivery == nil && userTexts.contains(entry.text)) {
-            consumePendingQueued(threadId: threadId, queueId: entry.queueId)
+            || entry.clientNonce.map(nonces.contains) == true
+            || (entry.clientNonce == nil && !entry.queued && entry.delivery == nil && userTexts.contains(entry.text)) {
+            cancelPendingQueued(threadId: threadId, queueId: entry.queueId)
         }
     }
 
@@ -599,11 +621,13 @@ public struct CompanionState: Sendable {
         case let .message(threadId, message):
             let inserted = append(message, to: threadId)
             if message.role == .user {
+                let previousCount = pendingQueued[threadId]?.count
                 if let queueId = message.queueId, !queueId.isEmpty {
                     consumePendingQueued(threadId: threadId, queueId: queueId)
-                } else if pendingQueued[threadId]?.contains(where: { $0.queueId == message.id }) == true {
-                    cancelPendingQueued(threadId: threadId, queueId: message.id)
-                } else if inserted, let text = message.text {
+                }
+                reconcilePendingSends(with: [message], threadId: threadId)
+                if inserted, message.queueId == nil, message.clientNonce == nil,
+                   previousCount == pendingQueued[threadId]?.count, let text = message.text {
                     consumePendingMatchingText(threadId: threadId, text: text)
                 }
             }
@@ -630,6 +654,7 @@ public struct CompanionState: Sendable {
                 // useful than dropping it, and dedupes on id anyway
                 append(message, to: threadId)
             }
+            reconcilePendingSends(with: [message], threadId: threadId)
 
         case let .thread(threadId, activeLeafId):
             if supportsConversationBranches, let index = bots.firstIndex(where: { $0.threadId == threadId }) {
@@ -651,6 +676,7 @@ public struct CompanionState: Sendable {
                     messages[bot.threadId] = replacement
                     hasMore[bot.threadId] = bot.hasMore ?? false
                     merged.messages = replacement
+                    reconcilePendingSends(with: replacement, threadId: bot.threadId)
                     clearStream(previous.threadId)
                     if previous.threadId != bot.threadId { clearStream(bot.threadId) }
                 } else {
@@ -681,6 +707,7 @@ public struct CompanionState: Sendable {
                 if messages[bot.threadId] == nil {
                     messages[bot.threadId] = bot.messages ?? []
                 }
+                if let page = bot.messages { reconcilePendingSends(with: page, threadId: bot.threadId) }
             }
 
         case let .botDeleted(botId):
@@ -723,6 +750,7 @@ public struct CompanionState: Sendable {
                     messages[room.threadId] = replacement
                     hasMore[room.threadId] = room.hasMore ?? false
                     merged.messages = replacement
+                    reconcilePendingSends(with: replacement, threadId: room.threadId)
                     clearStream(previous.threadId)
                     clearStream(room.threadId)
                 } else if previous.threadId == room.threadId {
@@ -737,6 +765,7 @@ public struct CompanionState: Sendable {
                 if messages[room.threadId] == nil {
                     messages[room.threadId] = room.messages ?? []
                 }
+                if let page = room.messages { reconcilePendingSends(with: page, threadId: room.threadId) }
             }
 
         case let .roomDeleted(groupId):

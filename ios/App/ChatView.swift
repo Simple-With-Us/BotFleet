@@ -1439,11 +1439,6 @@ struct ChatView: View {
         SoundEffects.playSent()
         Haptics.impact(.medium)
         let threadId = targetThread ?? targetChat.threadId
-        let priorUserMessageIDs = Set(
-            session.state.transcript(forThread: threadId)
-                .filter { $0.role == .user }
-                .map(\.id)
-        )
         let sentText = text
         sending = true
         let explicitDelivery = busyDelivery.flatMap { BusySendMode(rawValue: $0.lowercased()) }
@@ -1486,14 +1481,12 @@ struct ChatView: View {
                current.id == targetChat.id {
                 await session.interrupt(bot: bot)
             }
-            guard !outcome.ok, session.chatDraftRecoveryGeneration == recoveryGeneration,
+            guard !outcome.ok, !outcome.deliveryUnconfirmed, session.chatDraftRecoveryGeneration == recoveryGeneration,
                   displayedThreadId == threadId, current.id == targetChat.id else { return outcome.ok }
             let transcript = session.state.transcript(forThread: threadId)
             guard outcome.clientNonce.isEmpty || ComposerSendRecovery.shouldRestoreClearedDraft(
                 sendSucceeded: outcome.ok,
                 clientNonce: outcome.clientNonce,
-                sentText: sentText,
-                priorUserMessageIDs: priorUserMessageIDs,
                 transcript: transcript
             ) else { return outcome.ok }
             if draft.isEmpty { draft = sentText }
