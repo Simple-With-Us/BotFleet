@@ -2444,6 +2444,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public func connect(host record: HostRecord) {
         let route = MacWindowRoute.route(for: record)
         if route.isServer {
+            guard record.hostId != nil, servers.isCurrentRemoteConnection(record) else { return }
             connectServer(record)
             return
         }

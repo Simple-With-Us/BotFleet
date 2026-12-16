@@ -30,6 +30,13 @@ private actor FixtureHosts: ServersHostStore {
         else { records.append(host) }
     }
     func updateThisMacOrigin(_ origin: HostOrigin) { records[0].origin = origin }
+    func replaceRemoteOrigin(of expected: HostRecord, with replacement: HostRecord, placement: PlacementSettings) async throws {
+        if failPin { throw SavedHostError.unreadableStore }
+        if holdPin { await withCheckedContinuation { pending = $0 } }
+        guard self.placement == placement else { throw SavedHostError.storeBusy }
+        guard let index = records.firstIndex(of: expected) else { throw SavedHostError.invalidRecord }
+        records[index] = replacement
+    }
     func save(_ selection: PlacementSelection) { placement.saved = selection }
     func recordApplied(_ selection: PlacementSelection) { placement.applied = selection }
     func remove(id: String, controllerID: String?, leasedHostIDs: Set<String>) throws {
@@ -41,22 +48,24 @@ private actor FixtureHosts: ServersHostStore {
 private final class FixtureTokens: HostTokenStore, @unchecked Sendable {
     let lock = NSLock()
     private var values: [String: Data] = [:]
+    private var reads = 0
     var failDelete = false
     var failWrite = false
     func read(for host: HostRecord) throws -> HostGateCredential? {
         lock.lock(); defer { lock.unlock() }
-        return try values[host.id].map { try KeychainHostTokenStore.decode($0, for: host) }
+        reads += 1
+        return try values[host.credentialAccount].map { try KeychainHostTokenStore.decode($0, for: host) }
     }
     func write(_ token: RedactedSecret, for host: HostRecord) throws {
         lock.lock(); defer { lock.unlock() }
         if failWrite { throw SavedHostError.credentialUnavailable }
-        values[host.id] = try KeychainHostTokenStore.encode(token, for: host)
+        values[host.credentialAccount] = try KeychainHostTokenStore.encode(token, for: host)
     }
     func enrollIfAbsent(_ token: RedactedSecret, for host: HostRecord) throws {
         lock.lock(); defer { lock.unlock() }
-        guard values[host.id] == nil else { throw SavedHostError.credentialExists }
+        guard values[host.credentialAccount] == nil else { throw SavedHostError.credentialExists }
         if failWrite { throw SavedHostError.credentialUnavailable }
-        values[host.id] = try KeychainHostTokenStore.encode(token, for: host)
+        values[host.credentialAccount] = try KeychainHostTokenStore.encode(token, for: host)
     }
     func remove(recordID: String) throws {
         lock.lock(); defer { lock.unlock() }
@@ -64,6 +73,8 @@ private final class FixtureTokens: HostTokenStore, @unchecked Sendable {
         values[recordID] = nil
     }
     func contains(_ id: String) -> Bool { lock.lock(); defer { lock.unlock() }; return values[id] != nil }
+    var count: Int { lock.lock(); defer { lock.unlock() }; return values.count }
+    var readCount: Int { lock.lock(); defer { lock.unlock() }; return reads }
 }
 
 private actor HeldHandshake {
@@ -107,6 +118,218 @@ final class ServersCoordinatorTests: XCTestCase {
         XCTAssertEqual(settings.saved.mode, .localOnly); XCTAssertEqual(settings.applied.mode, .localOnly)
         XCTAssertEqual(model.connectedRecordID, HostRecord.localID)
     }
+
+    func testVerifiedAddressRepairUsesOnlyFreshCredentialAndKeepsIdentity() async throws {
+        let store = FixtureHosts(), tokens = FixtureTokens(), response = verified
+        let correctedOrigin = try HostOrigin("https://corrected.test")
+        let model = ServersCoordinator(store: store, tokens: tokens, handshake: { host, credential in
+            if host.origin == correctedOrigin {
+                var request = URLRequest(url: correctedOrigin.url.appendingPathComponent("health"))
+                try credential?.authorize(&request)
+                guard request.value(forHTTPHeaderField: "x-botfleet-gate-token") == "fixture-fresh-token" else {
+                    throw SavedHostError.authentication
+                }
+            }
+            return response
+        })
+        await model.load()
+        let host = await add(model)
+        model.test(host, token: RedactedSecret("fixture-old-token"))
+        try await settled(model)
+        let pinned = try XCTUnwrap(model.hosts.last)
+        let newAddress = correctedOrigin.url.absoluteString
+
+        let readsBeforeRepair = tokens.readCount
+        let noToken = await model.repairAddress(pinned, origin: newAddress)
+        XCTAssertFalse(noToken)
+        XCTAssertTrue(model.errorMessage?.contains("fresh") == true)
+        XCTAssertEqual(tokens.readCount, readsBeforeRepair)
+
+        model.connectedRecordID = pinned.id
+        let active = await model.repairAddress(pinned, origin: newAddress, token: RedactedSecret("fixture-fresh-token"))
+        XCTAssertFalse(active)
+        model.connectedRecordID = HostRecord.localID
+
+        model.controllerID = pinned.hostId
+        let controlling = await model.repairAddress(pinned, origin: newAddress, token: RedactedSecret("fixture-fresh-token"))
+        XCTAssertFalse(controlling)
+        model.controllerID = nil
+
+        model.leasedHostIDs = [try XCTUnwrap(pinned.hostId)]
+        let leased = await model.repairAddress(pinned, origin: newAddress, token: RedactedSecret("fixture-fresh-token"))
+        XCTAssertFalse(leased)
+        model.leasedHostIDs = []
+
+        XCTAssertEqual(model.hosts.last, pinned)
+        XCTAssertEqual(tokens.readCount, readsBeforeRepair)
+        let selection = PlacementSelection(mode: .serverFirst, serverID: pinned.id)
+        let placementSaved = await model.savePlacement(selection)
+        XCTAssertTrue(placementSaved)
+
+        let saved = await model.repairAddress(pinned, origin: newAddress, token: RedactedSecret("fixture-fresh-token"))
+        XCTAssertTrue(saved)
+        XCTAssertEqual(tokens.readCount, readsBeforeRepair)
+        XCTAssertEqual(model.placement.saved, selection)
+        let corrected = try XCTUnwrap(model.hosts.last)
+        XCTAssertEqual(corrected.id, pinned.id)
+        XCTAssertEqual(corrected.hostId, pinned.hostId)
+        XCTAssertEqual(corrected.origin, correctedOrigin)
+        XCTAssertNotEqual(corrected.credentialAccount, pinned.credentialAccount)
+        XCTAssertNotNil(try tokens.read(for: corrected))
+        XCTAssertNil(try tokens.read(for: pinned))
+        let stale = await model.credential(for: pinned)
+        XCTAssertNil(stale)
+        XCTAssertEqual(model.connectedRecordID, HostRecord.localID)
+    }
+
+    func testVerifiedAddressRepairRejectsDifferentHostAndRollsBackAWriteFailure() async throws {
+        let store = FixtureHosts(), tokens = FixtureTokens(), response = verified
+        let anotherHost = "server:22222222-2222-4222-8222-222222222222"
+        let model = ServersCoordinator(store: store, tokens: tokens, handshake: { host, _ in
+            if host.origin.url.host == "wrong.test" {
+                return VerifiedServer(hostId: anotherHost, version: response.version, platform: response.platform,
+                                      capabilities: response.capabilities, controllerId: anotherHost, epoch: response.epoch)
+            }
+            return response
+        })
+        await model.load()
+        let host = await add(model)
+        model.test(host, token: RedactedSecret("fixture-old-token"))
+        try await settled(model)
+        let pinned = try XCTUnwrap(model.hosts.last)
+
+        let differentHost = await model.repairAddress(pinned, origin: "https://wrong.test", token: RedactedSecret("fixture-fresh-token"))
+        XCTAssertFalse(differentHost)
+        XCTAssertEqual(model.errorMessage, SavedHostError.differentHost.localizedDescription)
+        await store.configure(failPin: true)
+        let failedWrite = await model.repairAddress(pinned, origin: "https://corrected.test", token: RedactedSecret("fixture-fresh-token"))
+        XCTAssertFalse(failedWrite)
+        XCTAssertEqual(model.hosts.last, pinned)
+        XCTAssertNotNil(try tokens.read(for: pinned))
+        XCTAssertEqual(tokens.count, 1)
+
+        await store.configure()
+        let retry = await model.repairAddress(pinned, origin: "https://corrected.test", token: RedactedSecret("fixture-fresh-token"))
+        XCTAssertTrue(retry)
+        XCTAssertEqual(tokens.count, 1)
+    }
+
+    func testVerifiedAddressRepairFencesConnectionsWhileTheStoreWriteIsSuspended() async throws {
+        let (model, store, tokens) = await fixture()
+        let host = await add(model)
+        model.test(host, token: RedactedSecret("fixture-old-token"))
+        try await settled(model)
+        let original = try XCTUnwrap(model.hosts.last)
+        let originalCredential = await model.credential(for: original)
+        XCTAssertNotNil(originalCredential)
+        XCTAssertTrue(model.isCurrentRemoteConnection(original))
+
+        await store.hold(pin: true)
+        defer { Task { await store.resume() } }
+        let repair = Task {
+            await model.repairAddress(original, origin: "https://corrected.test", token: RedactedSecret("fixture-fresh-token"))
+        }
+        for _ in 0..<500 {
+            if await store.isHeld() { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let suspended = await store.isHeld()
+        XCTAssertTrue(suspended)
+        XCTAssertEqual(model.hosts.last, original)
+        XCTAssertTrue(tokens.contains(original.credentialAccount))
+        let reads = tokens.readCount
+        let duringRepair = await model.credential(for: original)
+        XCTAssertNil(duringRepair)
+        XCTAssertEqual(tokens.readCount, reads)
+        XCTAssertFalse(model.isCurrentRemoteConnection(original))
+        XCTAssertNil(model.remoteChatConnection(id: original.id))
+        await store.resume()
+
+        let repaired = await repair.value
+        XCTAssertTrue(repaired)
+        let replacement = try XCTUnwrap(model.hosts.last)
+        XCTAssertEqual(replacement.id, original.id)
+        XCTAssertFalse(model.isCurrentRemoteConnection(original))
+        XCTAssertTrue(model.isCurrentRemoteConnection(replacement))
+        let selected = MacWindowRoute.route(for: original)
+        XCTAssertTrue(selected.shows(replacement), "repair preserves the selected row")
+        let retry = try XCTUnwrap(model.remoteChatConnection(id: original.id))
+        XCTAssertEqual(retry, replacement)
+        XCTAssertNotEqual(retry.origin, original.origin)
+        let replacementCredential = await model.credential(for: retry)
+        XCTAssertEqual(replacementCredential?.origin, replacement.origin)
+        model.connectedRecordID = retry.id
+        XCTAssertNil(model.remoteChatConnection(id: retry.id))
+    }
+
+    func testVerifiedAddressRepairDoesNotInterruptAnExplicitConnectionTest() async throws {
+        let store = FixtureHosts(), tokens = FixtureTokens(), held = HeldHandshake(), response = verified
+        let model = ServersCoordinator(store: store, tokens: tokens, handshake: { host, _ in
+            if host.origin.url.host == "corrected.test" {
+                XCTFail("The repair must not contact a new address during a connection test")
+                throw SavedHostError.authentication
+            }
+            if host.hostId != nil { return await held.run() }
+            return response
+        })
+        await model.load()
+        let host = await add(model)
+        model.test(host, token: RedactedSecret("fixture-old-token"))
+        try await settled(model)
+        let pinned = try XCTUnwrap(model.hosts.last)
+        model.test(pinned)
+        XCTAssertNotNil(model.addressEditingReason(pinned))
+        let saved = await model.repairAddress(
+            pinned, origin: "https://corrected.test", token: RedactedSecret("fixture-fresh-token")
+        )
+        XCTAssertFalse(saved)
+        XCTAssertTrue(model.testing.contains(pinned.id))
+        XCTAssertEqual(model.hosts.last, pinned)
+        for _ in 0..<500 {
+            if await held.started() {
+                await held.finish(response)
+                break
+            }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        try await settled(model)
+        XCTAssertNil(model.addressEditingReason(pinned))
+    }
+
+    func testCancelledVerifiedAddressRepairKeepsTheOldCredentialAndOrigin() async throws {
+        let store = FixtureHosts(), tokens = FixtureTokens(), held = HeldHandshake(), response = verified
+        let model = ServersCoordinator(store: store, tokens: tokens, handshake: { host, _ in
+            if host.origin.url.host == "corrected.test" { return await held.run() }
+            return response
+        })
+        await model.load()
+        let host = await add(model)
+        model.test(host, token: RedactedSecret("fixture-old-token"))
+        try await settled(model)
+        let pinned = try XCTUnwrap(model.hosts.last)
+
+        let repair = Task {
+            await model.repairAddress(pinned, origin: "https://corrected.test", token: RedactedSecret("fixture-fresh-token"))
+        }
+        for _ in 0..<500 {
+            if await held.started() { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let started = await held.started()
+        XCTAssertTrue(started)
+        repair.cancel()
+        await held.finish(response)
+
+        let saved = await repair.value
+        XCTAssertFalse(saved)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertEqual(model.hosts.last, pinned)
+        let records = await store.hosts()
+        XCTAssertEqual(records.last, pinned)
+        XCTAssertNotNil(try tokens.read(for: pinned))
+        XCTAssertEqual(tokens.count, 1)
+    }
+
     func testFreshTestPinsAndStoresCredentialForExactPinWithoutConnecting() async throws {
         let (model, store, tokens) = await fixture()
         let host = await add(model)

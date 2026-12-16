@@ -329,7 +329,7 @@ final class ServerBridgePairingTests: XCTestCase {
         await ServerBridgePairingBackend.retainOnly([])
     }
 
-    func testAServerEnrolledAgainAtAnotherAddressGetsANewBackendAndANewNameDoesNot() async throws {
+    func testRepairRetiresTheOldBackendWithoutClosingTheNewWindowAndRemovalStillClosesIt() async throws {
         let (host, enrolled) = try host()
         ServerBridgeURLProtocol.handler = { request in
             request.url!.path.hasSuffix("/close") ? (200, ["closed": true]) : (200, self.windowBody())
@@ -342,25 +342,80 @@ final class ServerBridgePairingTests: XCTestCase {
         let afterRename = await ServerBridgePairingBackend.shared(host: renamed, credential: enrolled, session: session())
         XCTAssertTrue(first === afterRename)
 
-        // The same record enrolled again at another address is another server:
-        // a new backend, the old window closed where it is still open, and
-        // nothing of it travelling with the new one.
-        let moved = HostRecord(id: host.id, name: renamed.name, origin: try HostOrigin("https://moved.fixture.test"), hostId: host.hostId)
-        let movedCredential = try HostGateCredential(origin: moved.origin, token: RedactedSecret("fixture-gate"))
+        var moved = renamed
+        moved.origin = try HostOrigin("https://moved.fixture.test")
+        moved.credentialID = UUID().uuidString
+        let movedCredential = try HostGateCredential(origin: moved.origin, token: RedactedSecret("fixture-fresh-gate"))
         let afterMove = await ServerBridgePairingBackend.shared(host: moved, credential: movedCredential, session: session())
         XCTAssertFalse(first === afterMove)
         let carried = await afterMove.activePairingWindow()
         XCTAssertNil(carried)
-        _ = await afterMove.currentAdvertisement()
-        let sent = try XCTUnwrap(ServerBridgeURLProtocol.captured.last { $0.url.host == "moved.fixture.test" })
-        XCTAssertEqual(sent.url.path, "/api/companion/bridge/endpoints", "the request follows the record, not the backend made first")
-        let oldClosed = try await eventually {
-            ServerBridgeURLProtocol.captured.contains {
-                $0.url.absoluteString == "\(self.origin)/api/companion/bridge/pairing/close" && $0.gate == "fixture-gate"
-            }
-        }
-        XCTAssertTrue(oldClosed, "the window opened at the old address is closed there, with the credential bound to that address")
+        let retired = await first.activePairingWindow()
+        XCTAssertNil(retired)
+        let newWindow = await afterMove.openPairingWindow()
+        XCTAssertNotNil(newWindow)
+        let sent = try XCTUnwrap(ServerBridgeURLProtocol.captured.last)
+        XCTAssertEqual(sent.url.host, "moved.fixture.test")
+        XCTAssertEqual(sent.url.path, "/api/companion/bridge/pairing/open")
+        XCTAssertEqual(sent.gate, "fixture-fresh-gate")
+        // A closure from the old UI can still hold the retired backend.
+        await first.closePairingWindow()
+        XCTAssertFalse(ServerBridgeURLProtocol.captured.contains { $0.url.path.hasSuffix("/close") })
 
+        await ServerBridgePairingBackend.retainOnly([])
+        let removed = try await eventually {
+            ServerBridgeURLProtocol.captured.contains { $0.url.path.hasSuffix("/close") }
+        }
+        XCTAssertTrue(removed)
+        let closes = ServerBridgeURLProtocol.captured.filter { $0.url.path.hasSuffix("/close") }
+        XCTAssertEqual(closes.map { $0.url.host }, ["moved.fixture.test"])
+        XCTAssertEqual(closes.map(\.gate), ["fixture-fresh-gate"])
+    }
+
+    func testRetiringAnAddressBeforeTheCardRefreshDoesNotLetRemovalCloseTheOldWindow() async throws {
+        let (host, credential) = try host()
+        ServerBridgeURLProtocol.handler = { request in
+            request.url!.path.hasSuffix("/close") ? (200, ["closed": true]) : (200, self.windowBody())
+        }
+        let old = await ServerBridgePairingBackend.shared(host: host, credential: credential, session: session())
+        let oldWindow = await old.openPairingWindow()
+        XCTAssertNotNil(oldWindow)
+
+        await ServerBridgePairingBackend.retireReplacedAddress(host)
+        await ServerBridgePairingBackend.retainOnly([])
+        let retired = await old.activePairingWindow()
+        XCTAssertNil(retired)
+        await old.closePairingWindow()
+        XCTAssertFalse(ServerBridgeURLProtocol.captured.contains { $0.url.path.hasSuffix("/close") })
+    }
+
+    func testAnObsoleteLookupCannotReplaceTheRepairedPairingBackend() async throws {
+        let (original, _) = try host()
+        var repaired = original
+        repaired.origin = try HostOrigin("https://moved.fixture.test")
+        repaired.credentialID = UUID().uuidString
+        let credential = try HostGateCredential(origin: repaired.origin, token: RedactedSecret("fixture-gate"))
+        ServerBridgeURLProtocol.handler = { request in
+            request.url!.path.hasSuffix("/close") ? (200, ["closed": true]) : (200, self.windowBody())
+        }
+
+        let current = await ServerBridgePairingBackend.sharedIfCurrent(
+            host: repaired, credential: credential, session: session(), isCurrent: { true }
+        )
+        let backend = try XCTUnwrap(current)
+        let window = await backend.openPairingWindow()
+        XCTAssertNotNil(window)
+
+        let stale = await ServerBridgePairingBackend.sharedIfCurrent(
+            host: original, credential: nil, session: session(), isCurrent: { false }
+        )
+        XCTAssertNil(stale)
+        let continued = await ServerBridgePairingBackend.sharedIfCurrent(
+            host: repaired, credential: nil, session: session(), isCurrent: { true }
+        )
+        XCTAssertTrue(backend === (try XCTUnwrap(continued)))
+        let retainedWindow = await backend.activePairingWindow()
+        XCTAssertEqual(retainedWindow?.code, window?.code)
         await ServerBridgePairingBackend.retainOnly([])
     }
 
