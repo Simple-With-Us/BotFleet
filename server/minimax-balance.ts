@@ -1,3 +1,4 @@
+import { fetchProvider } from "./drivers/provider-http.ts";
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -390,7 +391,7 @@ async function fetchOnce(key: string, url: string | undefined, signal: AbortSign
   const base = normalizeBase(url);
   const endpoint = isSecretApiKey(trimmedKey) ? `${base}/account/query_balance` : `${base}/v1/token_plan/remains`;
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchProvider(endpoint, {
       method: "GET",
       headers: { authorization: `Bearer ${trimmedKey}`, accept: "application/json" },
       signal,
