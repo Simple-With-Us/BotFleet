@@ -641,6 +641,7 @@ import {
 } from "./local-vm-shared-session.ts";
 import { RepeatDetector, callKey, titleCallKey } from "./repeat-detector.ts";
 import { ProviderRouteActivity } from "./provider-route-activity.ts";
+import { FallbackAttemptReceipt, runningLocalVm, turnAttemptError, turnAttemptLocation, type RunningLocalVm } from "./turn-attempt-evidence.ts";
 import { HelperTracker, type HelperPublication } from "./helpers/tracker.ts";
 import { helperSnapshotForWire, helperTranscript } from "../shared/helpers.ts";
 import { redactSecretsInText } from "./redact.ts";
@@ -3236,6 +3237,13 @@ function stopJobsForDeleted(threadIds: Iterable<string>, reason: string, botId?:
   for (const threadId of threads) {
     dropJobNotices(threadId);
     jobWakes.forgetThread(threadId);
+    activeTurnOwners.failFallback(threadId, "The fallback conversation was removed");
+    pendingMemberFallback.delete(threadId);
+  }
+  for (const [key, pending] of pendingCredentialFallback) {
+    if (threads.has(pending.threadId) || pending.botId === botId) {
+      clearCredentialFallback(key, "The fallback conversation was removed");
+    }
   }
   // a deleted room member's notices wait on threads that outlive it
   if (botId) {
@@ -4170,7 +4178,8 @@ async function interruptBot(
     // the user ended this request, so the next message starts the saved
     // chain from the top rather than resuming mid-chain
     fallbackAttemptByTurn.delete(turnKey);
-    pendingCredentialFallback.delete(turnKey);
+    clearCredentialFallback(turnKey, "The fallback was cancelled");
+    activeTurnOwners.failFallback(threadId, "The fallback was cancelled", bot.id);
     pendingMemberFallback.delete(threadId);
   };
   // a bot busy in a ROOM is running on the room's thread — stopping it
@@ -4494,15 +4503,24 @@ const pendingMemberFallback = new Map<
   // instanceId keys the waiter to the turn that armed it: on a thread two
   // engines touched (audit G16), one engine's settle must not consume the
   // fallback another engine's failure armed.
-  { groupId: string; botId: string; selection: ModelSelection; instanceId?: string }
+  { groupId: string; botId: string; selection: ModelSelection; instanceId?: string; label: string }
 >();
-const pendingCredentialFallback = new Map<string, {
+type PendingCredentialFallback = {
   botId: string;
   threadId: string;
   text: string;
   userMessage: Message;
   selection: ModelSelection;
-}>();
+  runOn?: RoutineRunOn;
+  receipt: FallbackAttemptReceipt;
+};
+const pendingCredentialFallback = new Map<string, PendingCredentialFallback>();
+
+function clearCredentialFallback(key: string, reason: string): void {
+  const pending = pendingCredentialFallback.get(key);
+  pendingCredentialFallback.delete(key);
+  pending?.receipt.fail(reason);
+}
 type InterruptedTurn = {
   botId: string;
   threadId: string;
@@ -4983,8 +5001,10 @@ function stopTurnForReview(target: StopTarget): void {
   const turnKey = `${botId}:${threadId}`;
   stoppedTurns.add(turnKey);
   fallbackAttemptByTurn.delete(turnKey);
-  pendingCredentialFallback.delete(turnKey);
-  if (pendingMemberFallback.get(threadId)?.botId === botId) pendingMemberFallback.delete(threadId);
+  clearCredentialFallback(turnKey, "The fallback was cancelled");
+  activeTurnOwners.failFallback(threadId, "The fallback was cancelled", botId);
+  const memberFallback = pendingMemberFallback.get(threadId);
+  if (memberFallback?.botId === botId) pendingMemberFallback.delete(threadId);
   const scope = reviewStopScope({ instanceId, liveInstanceIds: activeTurnOwners.instancesOn(threadId) });
   const instance = scope === "instance" && instanceId ? registry.get(instanceId) : null;
   if (instance && instanceId) {
@@ -5334,8 +5354,9 @@ function releaseLocalVmThread(threadId: string, botId?: string): void {
  * The lease, the lifecycle busy flags and the idle backstop are this module's
  * state, so the claim stays here and `resolveTurnComputerMounts` takes it as
  * a dependency rather than reaching for them. */
-async function acquireLocalVmMount(botId: string, threadId: string) {
+async function acquireLocalVmMount(botId: string, threadId: string, report: (vm: RunningLocalVm) => void) {
   const target = localVmTargetForBot(botId);
+  report(runningLocalVm(undefined, undefined));
   if (localVmImageBusy || localVmModeChangeBusy || localVmLifecycleBusy.has(target.key)) {
     throw new Error("this Local VM is being started, stopped, or replaced — wait for setup to finish");
   }
@@ -5350,11 +5371,13 @@ async function acquireLocalVmMount(botId: string, threadId: string) {
   localVmIdleFor(target).touch();
   try {
     let localVm = await containerComputerStatus(undefined, undefined, target);
+    report(localVm.running_vm ?? runningLocalVm(undefined, undefined));
     try {
       localVm = await wakeContainerComputer(localVm, undefined, undefined, target);
     } catch (error) {
       throw new Error(`${error instanceof Error ? error.message : String(error)} (App Settings → Local VM)`);
     }
+    report(localVm.running_vm ?? runningLocalVm(undefined, undefined));
     if (!localVm.ready || !localVm.runtime) {
       throw new Error(`${localVm.problem ?? "the Local VM is not ready"} (App Settings → Local VM)`);
     }
@@ -5402,11 +5425,12 @@ function turnComputerDeps(
   threadId: string,
   notice: (name: string, ok: boolean) => void,
   checkpoint: () => Promise<boolean>,
+  reportLocalVm: (vm: RunningLocalVm) => void,
 ): TurnComputerDeps<ExactTurnLease> {
   return {
     hostPlatform: process.platform,
     readHostConnection: () => readCuaConnection(),
-    acquireLocalVm: () => acquireLocalVmMount(botId, threadId),
+    acquireLocalVm: () => acquireLocalVmMount(botId, threadId, reportLocalVm),
     vps,
     box,
     vpsLeases: {
@@ -5444,6 +5468,16 @@ const localVmStartupProbe = (async () => {
   }
 })();
 
+function openFallbackReceipt(threadId: string, name: string, from?: Message["from"]): FallbackAttemptReceipt {
+  const tool = { name, kind: "notice" as const, detail: "Waiting for a reply" };
+  const { id } = store.appendMessage(threadId, { role: "bot", kind: "activity", from, tool });
+  return new FallbackAttemptReceipt(tool, (updated) => {
+    if (store.botByThread(threadId) || store.groupByThread(threadId)) {
+      store.patchMessage(threadId, id, { tool: updated });
+    }
+  });
+}
+
 /** Start the fail-over turn the completion fold picked, and keep walking the
  *  saved chain when that turn cannot even start.
  *
@@ -5469,14 +5503,15 @@ async function launchFallbackTurn(input: {
   pick: TurnFallbackPick;
   chain: ModelSelection[] | undefined;
   runOn: RoutineRunOn | undefined;
+  receipt: FallbackAttemptReceipt;
 }): Promise<void> {
   const { botId, threadId, userMessage, chain, runOn } = input;
   const key = `${botId}:${threadId}`;
   const text = userMessage.text || "";
   const note = (name: string) =>
-    store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name, ok: true, kind: "notice" } });
+    store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name, ok: false, kind: "notice" } });
 
-  const launch = async (pick: TurnFallbackPick): Promise<void> => {
+  const launch = async (pick: TurnFallbackPick, receipt: FallbackAttemptReceipt): Promise<void> => {
     const selection = selectionForFallbackPick(pick);
     // Both failure shapes arrive here once.  Whichever reports first wins, so a
     // dispatch error that also throws cannot advance the walk twice.
@@ -5485,6 +5520,7 @@ async function launchFallbackTurn(input: {
       if (advanced) return;
       advanced = true;
       const why = redactSecretsInText(reason).slice(0, 300);
+      receipt.fail(why);
       console.error(`fallback startTurn failed for ${botId} on ${pick.instanceId}/${pick.model}: ${why}`);
       // A dispatch failure already put its own error row in the transcript;
       // a throw before dispatch did not, so it is told here.
@@ -5530,8 +5566,7 @@ async function launchFallbackTurn(input: {
       store.patchTask(botId, threadId, { activeModelSelection: nextSelection });
       const fresh = store.bot(botId);
       if (fresh) broadcast({ kind: "bot", bot: wireBot(fresh) });
-      note(`Fell over to ${following.model}`);
-      void launch(following);
+      void launch(following, openFallbackReceipt(threadId, `Fell over to ${following.model}`));
     };
     try {
       await startTurn(botId, text, {
@@ -5541,18 +5576,20 @@ async function launchFallbackTurn(input: {
         automationSource: userMessage.automationSource,
         unattended: isUnattended(botId),
         runOn,
+        fallbackReceipt: receipt,
         onDispatchError: (message) => advance(message, true),
       });
     } catch (error) {
       if (isExternalCredentialPendingError(error)) {
-        pendingCredentialFallback.set(key, { botId, threadId, text, userMessage, selection });
+        waitForFallbackCredential({ botId, threadId, text, userMessage, selection, runOn, receipt });
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
       // A newer turn (a queued send that drained first) owns the bot now, so
       // replaying the failed one on another engine would talk over it.
       if (store.bot(botId)?.busy) {
-        console.error(`fallback skipped for ${botId}: a newer turn owns the bot \u2014 ${message}`);
+        receipt.fail("A newer turn owns this bot");
+        console.error(`fallback skipped for ${botId}: a newer turn owns the bot \u2014 ${redactSecretsInText(message)}`);
         return;
       }
       if (error instanceof Error && "pickUnusable" in error && error.pickUnusable === true) {
@@ -5563,6 +5600,7 @@ async function launchFallbackTurn(input: {
       // reloading): every other entry would be refused the same way, so show
       // why the turn ended instead of walking the whole chain into it.
       const why = redactSecretsInText(message).slice(0, 300);
+      receipt.fail(why);
       console.error(`fallback startTurn failed for ${botId}: ${why}`);
       fallbackAttemptByTurn.delete(key);
       // These refusals are exactly what a provider reload or a forced update
@@ -5574,7 +5612,7 @@ async function launchFallbackTurn(input: {
       }
     }
   };
-  await launch(input.pick);
+  await launch(input.pick, input.receipt);
 }
 
 bus.subscribe((event: RuntimeEvent) => {
@@ -5618,7 +5656,13 @@ bus.subscribe((event: RuntimeEvent) => {
   if (event.type !== "turn.completed" || (!bot && !group)) {
     routineRun = routines?.handleRuntimeEvent(event) ?? null;
   }
-  if (!bot && !group) return;
+  if (!bot && !group) {
+    if (event.type === "turn.completed") {
+      activeTurnOwners.forEvent(event.threadId, event.providerInstanceId)
+        ?.fallbackReceipt?.fail("The fallback conversation was removed");
+    }
+    return;
+  }
   const speaker = group ? groupSpeakers.get(event.threadId) : undefined;
 
   const pushMessage = (m: Omit<Message, "id" | "at">) => {
@@ -5655,6 +5699,8 @@ bus.subscribe((event: RuntimeEvent) => {
       break;
     case "item.completed":
       if (event.itemType === "assistant_text") {
+        activeTurnOwners.forEvent(event.threadId, event.providerInstanceId)
+          ?.fallbackReceipt?.observeReply(event.turnId, event.text);
         const activeOwner = activeTurnOwners.current(event.threadId);
         const resolvedSelection = activeOwner?.selection ?? (bot?.modelSelection ? { instanceId: bot.modelSelection.instanceId, model: bot.modelSelection.model } : undefined);
         const botRow: Omit<Message, "id" | "at"> = { role: "bot", kind: "text", text: event.text };
@@ -6185,9 +6231,11 @@ bus.subscribe((event: RuntimeEvent) => {
       break;
     case "runtime.error": {
       const sanitized = redactSecretsInText(event.message);
+      const owner = activeTurnOwners.forEvent(event.threadId, event.providerInstanceId);
+      const location = turnAttemptLocation(event.provider, owner?.localVm);
       try {
         const logPath = join(DATA_DIR, "errors.log");
-        const entry = `[${new Date().toISOString()}] botId=${bot?.id || "unknown"} threadId=${event.threadId}\n${sanitized}\n\n`;
+        const entry = `[${new Date().toISOString()}] botId=${bot?.id || "unknown"} threadId=${event.threadId}\n${sanitized}\n${location}\n\n`;
         // HS7: this used to be a bare appendFileSync with no rotation, unlike
         // decision-log.ts's 4 MB rotation for the same kind of unbounded,
         // append-only audit file. appendBounded is the shared primitive
@@ -6201,7 +6249,12 @@ bus.subscribe((event: RuntimeEvent) => {
       pushMessage({
         role: "bot",
         kind: "activity",
-        tool: { name: `error: ${sanitized.slice(0, 8000)}`, ok: false, setup: event.setup },
+        tool: {
+          name: `error: ${sanitized.slice(0, 8000)}`,
+          ok: false,
+          setup: event.setup,
+          detail: `${sanitized.slice(0, 240)} · ${location}`,
+        },
       });
       // a setup error means the engine could not even start: the bot is
       // dead until something changes, not merely idle. The next successful
@@ -6235,8 +6288,8 @@ bus.subscribe((event: RuntimeEvent) => {
     }
     case "turn.completed": {
       const completionToken = Symbol(event.turnId);
-      const completionFold = (async () => {
       const settledOwner = activeTurnOwners.settle(event.threadId, event.providerInstanceId);
+      const completionFold = (async () => {
       // A skill the bot actually used counts once for this bot in this turn.
       // The targets were collected as the steps arrived; matching them here
       // keeps the count out of the turn's own path, so nothing about the
@@ -6354,6 +6407,7 @@ bus.subscribe((event: RuntimeEvent) => {
       let fallbackUserMessage: Message | undefined;
       let fallbackSelection: ModelSelection | undefined;
       let fallbackPick: TurnFallbackPick | undefined;
+      let fallbackLabel: string | undefined;
       let fallbackChain: ModelSelection[] | undefined;
       let deferredAutoFallback = false;
       let waitedForProviderReload = false;
@@ -6397,6 +6451,11 @@ bus.subscribe((event: RuntimeEvent) => {
           sliceIsShortProviderError(afterUser) ||
           Boolean(modelRejection);
         const isOk = Boolean(event.ok) && !isTextError;
+        if (stoppedTurns.has(fallbackKey) || settledOwner?.revoked) {
+          settledOwner?.fallbackReceipt?.fail("The fallback was interrupted");
+        } else {
+          settledOwner?.fallbackReceipt?.complete(event.turnId, isOk, turnAttemptLocation(event.provider, settledOwner.localVm));
+        }
         if (!isOk) transientRouteHealth.markUnhealthy(fallbackBot.id, actualSelection.instanceId, actualSelection.model);
         if (isOk) {
           fallbackAttemptByTurn.delete(fallbackKey);
@@ -6563,13 +6622,8 @@ bus.subscribe((event: RuntimeEvent) => {
             : quotaInfo.rawTimeText
               ? ` · ${quotaInfo.rawTimeText}`
               : "";
-          pushMessage({
-            role: "bot",
-            kind: "activity",
-            // a notice, not a step: `ok` settles it so the transcript row
-            // does not spin forever waiting for a completion that never comes
-            tool: { name: `Fell over to ${next.model}${resetNote}`, ok: true, kind: "notice" },
-          });
+          const label = `Fell over to ${next.model}${resetNote}`;
+          if (!group) fallbackLabel = label;
           // Arm the waiter for the member whose turn actually ended on
           // this provider instance (audit G16): the thread's speaker entry
           // can still name another member when turns have crossed, and a
@@ -6583,6 +6637,7 @@ bus.subscribe((event: RuntimeEvent) => {
               botId: fallbackBot.id,
               selection: fallbackSelection,
               instanceId: event.providerInstanceId,
+              label,
             });
           }
         } else {
@@ -6667,7 +6722,7 @@ bus.subscribe((event: RuntimeEvent) => {
         // settled → idle; a setup failure already marked it dead, keep that
         if (store.bot(bot.id)?.activity !== "dead") store.setActivity(bot.id, "idle");
         store.patchBot(bot.id, { unread: true, inflightThreadId: undefined });
-        if (!group && fallbackPick && fallbackUserMessage && typeof fallbackUserMessage.text === "string") {
+        if (!group && fallbackPick && fallbackLabel && fallbackUserMessage && typeof fallbackUserMessage.text === "string") {
           void launchFallbackTurn({
             botId: bot.id,
             threadId: event.threadId,
@@ -6675,8 +6730,11 @@ bus.subscribe((event: RuntimeEvent) => {
             pick: fallbackPick,
             chain: fallbackChain,
             runOn: settledOwner?.computerInputs?.runOn,
+            receipt: openFallbackReceipt(event.threadId, fallbackLabel),
           });
-        } else if (routineRun?.status !== "failed" && !commandTurn) {
+        } else if (routineRun?.status !== "failed" && !commandTurn && (
+          !settledOwner?.fallbackReceipt || settledOwner.fallbackReceipt.succeeded
+        )) {
           // the frame carries the bot's avatar so every desktop client can
           // show the notification under that bot's own face
           notify(buildNotification("done", bot, event.threadId, reply, {
@@ -6780,6 +6838,7 @@ bus.subscribe((event: RuntimeEvent) => {
       });
       completionFolds.set(event.threadId, completionFold);
       void completionFold.finally(() => {
+        settledOwner?.fallbackReceipt?.fail("The fallback ended without a confirmed reply");
         if (completionFolds.get(event.threadId) === completionFold) completionFolds.delete(event.threadId);
         if (completionFoldOwners.get(event.threadId)?.token === completionToken) {
           completionFoldOwners.delete(event.threadId);
@@ -7430,6 +7489,7 @@ async function startTurn(
     linqChatId?: string;
     recording?: Message["recording"];
     onDispatchError?: (message: string) => void;
+    fallbackReceipt?: FallbackAttemptReceipt;
     /** Override engine for this turn (model fallback).  Persistence is the caller's job. */
     modelSelection?: ModelSelection;
     from?: Message["from"];
@@ -7582,7 +7642,7 @@ async function startTurn(
   if (!opts?.modelSelection) {
     const turnKey = `${bot.id}:${threadId}`;
     fallbackAttemptByTurn.delete(turnKey);
-    pendingCredentialFallback.delete(turnKey);
+    clearCredentialFallback(turnKey, "A newer turn owns this bot");
     stoppedTurns.delete(turnKey);
   }
   const boxCloud = cloudRunUsesBoxAgent(opts?.runOn, bot.cloudBackend, cfg.botDefaults?.cloudBackend);
@@ -7874,6 +7934,7 @@ async function startTurn(
     botId: bot.id,
     selection: { instanceId, model, effort },
     fallbackPolicy,
+    fallbackReceipt: opts?.fallbackReceipt,
     computerInputs: turnComputerInputs(bot, opts?.runOn),
     automationSource: opts?.automationSource,
   });
@@ -7896,6 +7957,8 @@ async function startTurn(
   void (async () => {
     let observedReloadGeneration = providerReloadGeneration;
     let vpsLease: ExactTurnLease | undefined;
+    let awaitingCompletion = false;
+    let attemptLocation = turnAttemptLocation("");
     // Job notices this dispatch took for its opening reminder: handed back
     // if the dispatch fails before the model could read them.
     let jobNoticeItems: JobNoticeItem[] = [];
@@ -7907,6 +7970,9 @@ async function startTurn(
       // catch below unwinds the turn, since no turn.completed will follow.
       if (owner.revoked) {
         throw new Error("computer settings changed during turn setup");
+      }
+      if (dispatchOwner.fallbackReceipt && stoppedTurns.has(`${bot.id}:${threadId}`)) {
+        throw new Error("The fallback was cancelled before launch");
       }
       if (providerReloadInProgress) {
         throw new Error("provider settings changed during turn setup");
@@ -8045,12 +8111,18 @@ async function startTurn(
             if (providerReloadInProgress) await waitForProviderReloads();
             return dispatchStillCurrent();
           },
+          (vm) => {
+            dispatchOwner.localVm = vm;
+            attemptLocation = turnAttemptLocation("", vm);
+            dispatchOwner.fallbackReceipt?.recordLocation(attemptLocation);
+          },
         ),
       });
       // The lease outlives this statement: the settle fold releases it, and
       // so does the catch below.
       vpsLease = turnComputers.vpsLease;
       if (turnComputers.cancelled) {
+        dispatchOwner.fallbackReceipt?.fail("The fallback was cancelled before launch");
         releaseTurnWorktreeLease(threadId, bot.id, dispatchOwner.dispatchId);
         return;
       }
@@ -8724,7 +8796,10 @@ async function startTurn(
       if (opts?.linqChatId) {
         bindLinqChatToTurn(threadId, `pending:${threadId}`, bot.id, opts.linqChatId);
       }
+      attemptLocation = turnAttemptLocation(instance.driverKind, dispatchOwner.localVm);
+      dispatchOwner.fallbackReceipt?.recordLocation(attemptLocation);
       const started = await instance.adapter.sendTurn(turnInput);
+      awaitingCompletion = started.dispatched !== false;
       // The engine's turn id is known only now, so the mounted job turn is
       // re-stamped with it (requirement 6): a CLI-lane job records the turn
       // that made it, the way an HTTP-lane job records its tool runtime's.
@@ -8782,10 +8857,11 @@ async function startTurn(
       turnStats.discard(threadId);
       turnPromptBytes.delete(threadId);
       const message = e instanceof Error ? e.message : String(e);
+      dispatchOwner.fallbackReceipt?.fail(redactSecretsInText(message).slice(0, 300));
       store.appendMessage(threadId, {
         role: "bot",
         kind: "activity",
-        tool: { name: `error: ${message.slice(0, 160)}`, ok: false },
+        tool: turnAttemptError(message, 160, attemptLocation),
       });
       store.setActivity(bot.id, "idle");
       store.patchBot(bot.id, { inflightThreadId: undefined });
@@ -8802,6 +8878,8 @@ async function startTurn(
         drainSecretResumes();
         drainSignInResumes();
       }
+    } finally {
+      if (!awaitingCompletion) dispatchOwner.fallbackReceipt?.fail("The fallback ended before the provider started work");
     }
   })();
 }
@@ -10308,6 +10386,7 @@ async function runGroupMemberTurn(
   // path carries it, but `runGroupMemberTurn` does not call `startTurn` —
   // it has its own dispatch path and its own `sendTurn` call).
   toolPolicy?: ToolPolicy,
+  fallbackLabel?: string,
 ): Promise<boolean> {
   if (placementRollbackReadOnly) return false;
   if (isCancelled?.()) return false;
@@ -10580,6 +10659,12 @@ async function runGroupMemberTurn(
     });
     return true;
   }
+  const label = fallbackLabel ?? (turnSelection ? `Fell over to ${selection.model}` : undefined);
+  const fallbackReceipt = label
+    ? openFallbackReceipt(threadId, label, { botId: bot.id, name: bot.name, color: bot.color })
+    : undefined;
+  roomDispatch.fallbackReceipt = fallbackReceipt;
+  let attemptLocation = turnAttemptLocation("");
   store.setActivity(bot.id, "working");
   store.patchBot(bot.id, { inflightThreadId: threadId });
   store.patchGroup(group.id, { busyBotId: bot.id }); // the store's change stream carries the frame
@@ -10638,14 +10723,6 @@ async function runGroupMemberTurn(
   // but must not decide the pin: the room's desk is a property of the
   // room, not of whichever member happened to speak first.
   let cwd = groupTurnCwd(workspace, () => store.pinGroupCwd(group.id, threadId));
-  cwd = await applyTurnWorktreeAdmission(
-    bot,
-    threadId,
-    roomDispatch.dispatchId,
-    cwd,
-    workspace,
-    gitWorktreeLeasesEnabled(cfg, bot),
-  ) ?? cwd;
   // The same computers as a 1:1 turn, through the same helper.  A room used
   // to resolve none of this: `integrations.computer` / `computers` /
   // `localComputer` were never set here, so a bot holding CUA, a Box, a Local
@@ -10664,6 +10741,9 @@ async function runGroupMemberTurn(
   // `server/contracts.ts` requires before a computer may be mounted at all.
   let turnComputers: TurnComputerMounts<ExactTurnLease>;
   try {
+    cwd = await applyTurnWorktreeAdmission(
+      bot, threadId, roomDispatch.dispatchId, cwd, workspace, gitWorktreeLeasesEnabled(cfg, bot),
+    ) ?? cwd;
     turnComputers = await resolveTurnComputerMounts({
       bot: { id: bot.id, name: bot.name, computers: bot.computers, cloudBackend: bot.cloudBackend, autoStartVps: bot.autoStartVps },
       cfg,
@@ -10692,6 +10772,11 @@ async function runGroupMemberTurn(
           if (providerReloadInProgress) await waitForProviderReloads();
           return !isCancelled?.() && !activeTurnOwners.isRevoked(threadId, roomDispatch.dispatchId);
         },
+        (vm) => {
+          roomDispatch.localVm = vm;
+          attemptLocation = turnAttemptLocation("", vm);
+          fallbackReceipt?.recordLocation(attemptLocation);
+        },
       ),
     });
   } catch (error) {
@@ -10700,6 +10785,7 @@ async function runGroupMemberTurn(
     // different one.  Unwound the way a rejected dispatch is, because no
     // turn.completed will follow to do it.
     const message = error instanceof Error ? error.message : String(error);
+    fallbackReceipt?.fail(redactSecretsInText(message).slice(0, 300));
     // Both claims, not just the VPS one: `acquireLocalVmMount` records the
     // Local VM's thread and target before its own first await, so a resolver
     // that throws after claiming (no Box key, an unready VM) leaves the
@@ -10712,7 +10798,7 @@ async function runGroupMemberTurn(
       role: "bot",
       kind: "activity",
       from: { botId: bot.id, name: bot.name, color: bot.color },
-      tool: { name: `error: ${message.slice(0, 140)}`, ok: false },
+      tool: turnAttemptError(message, 140, attemptLocation),
     });
     onDispatchError?.(message);
     releaseRoomSpeaker();
@@ -10732,6 +10818,9 @@ async function runGroupMemberTurn(
   // other's entry.
   if (turnComputers.vpsLease) roomComputerLeases.set(threadId, bot.id, turnComputers.vpsLease);
   if (turnComputers.cancelled) {
+    fallbackReceipt?.fail(activeTurnOwners.isRevoked(threadId, roomDispatch.dispatchId)
+      ? "Computer settings changed during turn setup"
+      : "The fallback was cancelled before launch");
     // Same pairing as the catch above: the resolver takes the Local VM claim
     // before its checkpoint, so a stop during resolution must give it back.
     releaseRoomComputerLease(threadId, bot.id);
@@ -10748,6 +10837,7 @@ async function runGroupMemberTurn(
   // below awaits before sendTurn, so this is the last point it can land.
   if (activeTurnOwners.isRevoked(threadId, roomDispatch.dispatchId)) {
     const message = "computer settings changed during turn setup";
+    fallbackReceipt?.fail(message);
     releaseRoomComputerLease(threadId, bot.id);
     releaseLocalVmThread(threadId, bot.id);
     releaseTurnWorktreeLease(threadId, bot.id, roomDispatch.dispatchId);
@@ -10756,7 +10846,7 @@ async function runGroupMemberTurn(
       role: "bot",
       kind: "activity",
       from: { botId: bot.id, name: bot.name, color: bot.color },
-      tool: { name: `error: ${message}`, ok: false },
+      tool: turnAttemptError(message, 140, attemptLocation),
     });
     onDispatchError?.(message);
     releaseRoomSpeaker();
@@ -10986,6 +11076,12 @@ async function runGroupMemberTurn(
     // Recheck after awaited computer setup and use the same rejection cleanup
     // as a provider failure, so a vanished folder cannot strand ownership.
     Promise.resolve().then(() => {
+      if (fallbackReceipt && (isCancelled?.() || stoppedTurns.has(`${bot.id}:${threadId}`))) {
+        throw new Error("The fallback was cancelled before launch");
+      }
+      if (registry.get(instance.instanceId) !== instance) {
+        throw new Error("provider settings changed during turn setup");
+      }
       const finalWorkspaceError = taskWorkspaceExecutionError(contextTask?.workspaceContext, instance.driverKind, undefined, cwd);
       if (finalWorkspaceError) throw new Error(finalWorkspaceError);
       // Same per-bot history settings as the 1:1 lane; only a driver
@@ -10998,6 +11094,8 @@ async function runGroupMemberTurn(
       const roomMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
       if (roomMaxHistoryTurns.success) roomHistorySettings.maxHistoryTurns = roomMaxHistoryTurns.data;
       if (bot.historySummaryModel === true) roomHistorySettings.historySummaryModel = true;
+      attemptLocation = turnAttemptLocation(instance.driverKind, roomDispatch.localVm);
+      fallbackReceipt?.recordLocation(attemptLocation);
       return instance.adapter.sendTurn({
         threadId,
         text: roomJobReminder.text ? `${roomJobReminder.text}\n\n${text}` : text,
@@ -11023,8 +11121,10 @@ async function runGroupMemberTurn(
     })
       .then((started) => {
         // delivered only once the model has the reminder (see the 1:1 lane)
-        if (started.dispatched === false) restoreJobNotices(threadId, roomJobReminder.items);
-        else deliverJobNotices(roomJobReminder.items);
+        if (started.dispatched === false) {
+          fallbackReceipt?.fail("The fallback ended before the provider started work");
+          restoreJobNotices(threadId, roomJobReminder.items);
+        } else deliverJobNotices(roomJobReminder.items);
       })
       .catch((err) => {
         activeTurnOwners.settle(threadId, instance.instanceId);
@@ -11040,11 +11140,12 @@ async function runGroupMemberTurn(
         turnPromptBytes.delete(threadId);
         restoreJobNotices(threadId, roomJobReminder.items);
         const message = err instanceof Error ? err.message : "turn failed";
+        fallbackReceipt?.fail(redactSecretsInText(message).slice(0, 300));
         store.appendMessage(threadId, {
           role: "bot",
           kind: "activity",
           from: { botId: bot.id, name: bot.name, color: bot.color },
-          tool: { name: `error: ${message.slice(0, 140)}`, ok: false },
+          tool: turnAttemptError(message, 140, attemptLocation),
         });
         onDispatchError?.(message);
         watchdog.settle(threadId);
@@ -11072,7 +11173,11 @@ async function runGroupMemberTurn(
   // A timed-out provider still owns the room thread until its interrupt
   // produces turn.completed (or the stall watchdog's grace fallback runs).
   // Do not clear busy or start the next member on that same thread early.
-  if (outcome === "stalled" || outcome === "timed_out") return false;
+  if (outcome === "stalled" || outcome === "timed_out") {
+    fallbackReceipt?.fail(outcome === "stalled" ? "The fallback stalled" : "The fallback timed out");
+    return false;
+  }
+  fallbackReceipt?.fail("The fallback ended without a confirmed reply");
   // turn.completed normally performs this cleanup; this is the fallback.
   releaseRoomSpeaker();
   if (outcome === "dispatch_failed") {
@@ -11097,7 +11202,7 @@ async function runGroupMemberTurn(
     pendingMemberFallback.delete(threadId);
     if (!isCancelled?.() && outcome === "settled") {
       spoken.delete(bot.id);
-      return runGroupMemberTurn(
+      const continued = await runGroupMemberTurn(
         groupId,
         threadId,
         bot.id,
@@ -11108,7 +11213,9 @@ async function runGroupMemberTurn(
         isCancelled,
         pendingFallback.selection,
         toolPolicy,
+        pendingFallback.label,
       );
+      return continued;
     }
   }
 
@@ -12144,6 +12251,7 @@ function latchInterruptedTurns(turns: readonly InterruptedTurn[]): void {
     permissionBroker.abandonThread(turn.threadId, "disposed");
     stoppedTurns.add(`${turn.botId}:${turn.threadId}`);
     fallbackAttemptByTurn.delete(`${turn.botId}:${turn.threadId}`);
+    activeTurnOwners.failFallback(turn.threadId, "Settings changed during the fallback", turn.botId);
     pendingMemberFallback.delete(turn.threadId);
   }
 }
@@ -12545,20 +12653,57 @@ function isExternalCredentialPendingError(error: unknown): boolean {
   return Boolean(error && typeof error === "object" && (error as { code?: unknown }).code === "external_credential_pending");
 }
 
+function credentialFallbackInvalidReason(entry: PendingCredentialFallback): string | undefined {
+  if (!store.taskByThread(entry.botId, entry.threadId)) return "The fallback conversation was removed";
+  if (stoppedTurns.has(`${entry.botId}:${entry.threadId}`)) return "The fallback was cancelled";
+  const active = store.activePath(entry.threadId);
+  if (active[lastTurnStartIndex(active)]?.id !== entry.userMessage.id) return "A newer request replaced this fallback";
+  return undefined;
+}
+
+function waitForFallbackCredential(entry: PendingCredentialFallback): void {
+  if (entry.receipt.settled) return;
+  const invalid = credentialFallbackInvalidReason(entry);
+  if (invalid) {
+    entry.receipt.fail(invalid);
+    return;
+  }
+  const key = `${entry.botId}:${entry.threadId}`;
+  const previous = pendingCredentialFallback.get(key);
+  if (previous && previous.receipt !== entry.receipt) {
+    entry.receipt.fail("A newer attempt is already waiting for credentials");
+    return;
+  }
+  pendingCredentialFallback.set(key, entry);
+}
+
 function drainCredentialFallbacks(): void {
   for (const [key, entry] of pendingCredentialFallback) {
+    const invalid = credentialFallbackInvalidReason(entry);
+    if (invalid) {
+      clearCredentialFallback(key, invalid);
+      continue;
+    }
     const bot = store.bot(entry.botId);
-    if (!bot || bot.busy || turnExternalCredentialPending(bot, entry.selection.instanceId)) continue;
+    if (!bot || bot.busy) continue;
+    const instanceId = executionInstanceFor(bot, entry.selection, entry.runOn ?? "bot");
+    if (turnExternalCredentialPending(bot, instanceId, entry.runOn)) continue;
     pendingCredentialFallback.delete(key);
     void startTurn(entry.botId, entry.text, {
       userMessage: entry.userMessage,
       threadId: entry.threadId,
       modelSelection: entry.selection,
+      runOn: entry.runOn,
+      fallbackReceipt: entry.receipt,
       automationSource: entry.userMessage.automationSource,
       unattended: isUnattended(entry.botId),
     }).catch((error) => {
-      if (isExternalCredentialPendingError(error)) pendingCredentialFallback.set(key, entry);
-      else console.error(`credential fallback resume failed for ${entry.botId}:`, error);
+      if (isExternalCredentialPendingError(error)) waitForFallbackCredential(entry);
+      else {
+        entry.receipt.fail("The fallback could not resume after credential setup");
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`credential fallback resume failed for ${entry.botId}: ${redactSecretsInText(message)}`);
+      }
     });
   }
 }

@@ -154,7 +154,7 @@ is planned.  Nothing here claims a port that has not landed.
 | Saving a rendered diagram as SVG | v0.1.199, [#8549](https://github.com/milind-soni/OpenMausBot/pull/8549) | Ported in [#2375](https://github.com/Simple-With-Us/BotFleet/pull/2375) (web UI): the diagram toolbar writes the SVG that `mermaid.render()` returned to `diagram.svg`, and stays disabled until that SVG belongs to the source on screen.  Native Mac and iOS Mermaid rendering remain pending |
 | A library of every bot's files in one window | v0.1.199, [#8534](https://github.com/milind-soni/OpenMausBot/pull/8534) | Not ported: no files index exists |
 | Reviewing a conversation for skills with `/refine` | v0.1.199, [#8782](https://github.com/milind-soni/OpenMausBot/pull/8782) | Not ported: the command has no counterpart |
-| Skills library usage counts | v0.1.198, [#8711](https://github.com/milind-soni/OpenMausBot/pull/8711) | Not ported: BotFleet counts no skill use, and its skills reach a bot as an index line plus files on disk rather than as one mounted instruction |
+| Skills library usage counts | v0.1.198, [#8711](https://github.com/milind-soni/OpenMausBot/pull/8711) | The server counts imported skill usage in [#2385](https://github.com/Simple-With-Us/BotFleet/pull/2385).  BF-2792 tracks displaying those counts in the clients. |
 | One routine running for several bots | v0.1.199, [#8470](https://github.com/milind-soni/OpenMausBot/pull/8470) | Not ported: a routine binds one bot, and a shared routine changes the run record and the scheduler together |
 | An MCP question card for details a task needs mid-way | v0.1.193 | Not ported: BotFleet's preset question card is a Codex question, not an MCP elicitation |
 | Privacy switches for usage data, a daily check-in and off-the-grid | v0.1.195 | Not ported: BotFleet has its own telemetry, its own outbox and Sentry, and those switches are a product decision the owner has not taken |
@@ -163,3 +163,7 @@ The upstream features that extend Team Cloud, Cloud billing, computer lending an
 counterpart by design, and are not port debt.  The features above that read as missing are the ones BF-2769
 tracks, in the order they were judged worth doing.  One upstream change was read and not copied on purpose:
 upstream's `enterprise/` directory is not Apache 2.0, so nothing under it may be ported.
+
+## Live Thought Display
+
+OpenMausBot [#1751](https://github.com/milind-soni/OpenMausBot/pull/1751) limits the visible portion of a long stream while retaining step numbers.  The iPhone previously clipped the text at 2,000 characters before counting, so it renumbered visible steps as earlier steps disappeared.  CompanionCore now counts nonblank steps as deltas arrive and keeps a separate 2,000-character display window per thread.  The window clears with its stream or pairing.  The Mac thought panel also follows the per-device chat text size from v0.1.194 while retaining its monospaced body font.

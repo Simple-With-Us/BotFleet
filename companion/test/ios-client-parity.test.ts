@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { bypassCoverageNote } from "../../shared/bypass-coverage.ts";
+import { COMPANION_PROFILE_PATCH_FIELDS as sharedProfileFields } from "../../shared/cross-platform-profile-settings.ts";
 import { COMPANION_PROFILE_PATCH_FIELDS, denyReason } from "../src/routes.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -54,7 +55,7 @@ describe("the native client against the allowlist", () => {
     expect(refused).toEqual([]);
   });
 
-  it("sends no profile field the sidecar refuses", () => {
+  it("keeps the proxy, shared settings, Swift settings and phone patch fields in sync", () => {
     const source = read("Models.swift");
     const patch = source.slice(source.indexOf("public struct BotProfilePatch"));
     const keys = patch.match(/private enum CodingKeys: String, CodingKey \{\s*case ([^\n]+)/)?.[1];
@@ -65,10 +66,16 @@ describe("the native client against the allowlist", () => {
     // `section` is declared and never sent by any screen.  Anything else the
     // type can carry must be on the list, so the compiler, not a reviewer,
     // is what stops the sheet asking for a field that will be refused.
-    const declaredButUnused = new Set(["section"]);
     const allowed = new Set<string>(COMPANION_PROFILE_PATCH_FIELDS);
-    const refused = sendable.filter((key) => !declaredButUnused.has(key) && !allowed.has(key));
-    expect(refused).toEqual([]);
+    expect(allowed.has("section")).toBe(false);
+    expect(new Set(sendable.filter((key) => key !== "section"))).toEqual(allowed);
+    expect(new Set(sharedProfileFields)).toEqual(allowed);
+
+    const swiftList = read("CrossPlatformProfileSettings.swift")
+      .match(/\bcompanionPatchFields:\s*Set<String>\s*=\s*\[([^\]]+)\]/)?.[1];
+    expect(swiftList, "CrossPlatformProfileSettings.companionPatchFields").toBeTruthy();
+    const fields = Array.from(swiftList!.matchAll(/"(\w+)"/g), (match) => match[1]);
+    expect(new Set(fields)).toEqual(allowed);
   });
 });
 

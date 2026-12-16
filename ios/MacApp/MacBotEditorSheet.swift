@@ -21,6 +21,7 @@ struct MacBotEditorSheet: View {
     @State private var computers: Set<String>
     @State private var cwd: String
     @State private var isSaving = false
+    @State private var isShowingSkills = false
     @State private var failure: String?
 
     let target: MacBotEditorTarget
@@ -159,9 +160,12 @@ struct MacBotEditorSheet: View {
                     Section("Voice & Skills") {
                         Toggle("Speak Replies", isOn: $speakReplies)
                         if let bot = target.bot {
-                            Text("Composio & Skills: \(bot.composio == true ? "Enabled" : "Manage in Settings › Resources")")
+                            Text("Composio: \(bot.composio == true ? "Enabled" : "Manage in Settings › Resources")")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
+                            Button("Skills…", systemImage: "books.vertical") {
+                                isShowingSkills = true
+                            }
                         }
                     }
                 }
@@ -198,6 +202,9 @@ struct MacBotEditorSheet: View {
         .padding(20)
         .frame(width: 460)
         .interactiveDismissDisabled(isSaving)
+        .sheet(isPresented: $isShowingSkills) {
+            MacBotSkillsSheet(target: target)
+        }
         .onAppear { nameIsFocused = true }
         .task { await session.refreshModelWindows() }
     }
@@ -309,7 +316,7 @@ struct MacBotDeletionTarget {
 }
 
 enum MacBotActionError: LocalizedError {
-    case connectionChanged, botUnavailable, roomUnavailable, creationInProgress
+    case connectionChanged, botUnavailable, roomUnavailable, creationInProgress, skillsUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -317,6 +324,7 @@ enum MacBotActionError: LocalizedError {
         case .botUnavailable: return "This bot is no longer on the selected fleet."
         case .roomUnavailable: return "This room is no longer on the selected fleet."
         case .creationInProgress: return "A bot is already being created."
+        case .skillsUnavailable: return "Imported skills are unavailable on this host."
         }
     }
 }

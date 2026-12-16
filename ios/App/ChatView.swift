@@ -901,7 +901,7 @@ struct ChatView: View {
                     chat: current,
                     sender: liveSender,
                     text: live == .text ? session.state.streaming[displayedThreadId] : nil,
-                    reasoning: live == .reasoning ? session.state.reasoning[displayedThreadId] : nil
+                    reasoning: live == .reasoning ? session.state.reasoningWindows[displayedThreadId] : nil
                 )
             }
             .id(Self.liveBubbleId)
@@ -3760,7 +3760,7 @@ struct LiveReplyRow: View {
     /// The bot typing: the chat's bot, or the room member holding the turn.
     let sender: Bot?
     let text: String?
-    let reasoning: String?
+    let reasoning: ReasoningWindow?
     @EnvironmentObject private var session: Session
 
     /// The settled reply ends its run, so it shows the sender's face with
@@ -3847,7 +3847,7 @@ struct LiveReplyRow: View {
 /// static is honest until then.
 struct StreamingBubble: View {
     let text: String?
-    let reasoning: String?
+    let reasoning: ReasoningWindow?
     var color: String = "blue"
     /// The room member speaking, shown above the text as the settled
     /// bubble will show it.  `nil` in a bot chat.
@@ -3862,9 +3862,9 @@ struct StreamingBubble: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(BotPalette.color(speaker.color))
                 }
-                if let reasoning, !reasoning.isEmpty, text?.isEmpty != false {
+                if let reasoning, reasoning.totalSteps > 0, text?.isEmpty != false {
                     AgentThoughtChamberView(
-                        reasoning: String(reasoning.suffix(2_000)),
+                        window: reasoning,
                         botName: "Bot",
                         mascotColor: BotPalette.color(color),
                         isStreaming: true

@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import { writeFileAtomic } from "./atomic.ts";
+import { JOB_OUTPUT_MAX_BYTES } from "../shared/jobs.ts";
 import { HOST_ID_PATTERN, type ReportMessage } from "../shared/placement.ts";
 import { PlacementWorkerClient, type WorkerCallOutcome } from "./placement-worker-client.ts";
 
@@ -37,6 +38,10 @@ const rowSchema = z.object({
     signal: z.string().nullable(),
     endedAt: z.number(),
     reason: z.string().optional(),
+    output: z.object({
+      text: z.string().refine((text) => Buffer.byteLength(text, "utf8") <= JOB_OUTPUT_MAX_BYTES),
+      truncated: z.boolean(),
+    }).strict().optional(),
   }).strict(),
   attempts: z.number().int().nonnegative().optional(),
 }).strict();
@@ -62,7 +67,8 @@ function sameReport(a: ReportMessage, b: ReportMessage): boolean {
   return a.version === b.version && a.controllerId === b.controllerId && a.epoch === b.epoch
     && a.jobId === b.jobId && a.leaseId === b.leaseId && a.hostId === b.hostId
     && a.status === b.status && a.exitCode === b.exitCode && a.signal === b.signal
-    && a.endedAt === b.endedAt && a.reason === b.reason;
+    && a.endedAt === b.endedAt && a.reason === b.reason
+    && a.output?.text === b.output?.text && a.output?.truncated === b.output?.truncated;
 }
 
 export class PlacementReportSpool {
@@ -217,7 +223,7 @@ export async function settlePendingReports(
       outcomes.push({ jobId: row.message.jobId, result: "exhausted", attempts: row.attempts });
       continue;
     }
-    const reply = await client.report({
+    const report: Parameters<PlacementWorkerClient["report"]>[0] = {
       jobId: row.message.jobId,
       leaseId: row.message.leaseId,
       status: row.message.status,
@@ -225,7 +231,9 @@ export async function settlePendingReports(
       signal: row.message.signal,
       endedAt: row.message.endedAt,
       reason: row.message.reason,
-    });
+    };
+    if (row.message.output !== undefined) report.output = row.message.output;
+    const reply = await client.report(report);
     if (reply.outcome === "accepted") {
       spool.remove(row.message.jobId);
       outcomes.push({ jobId: row.message.jobId, result: "settled", attempts: row.attempts });
