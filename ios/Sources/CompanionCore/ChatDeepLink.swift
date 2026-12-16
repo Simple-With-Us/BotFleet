@@ -39,4 +39,52 @@ public enum ChatDeepLink: Sendable {
         guard let value, !value.isEmpty else { return nil }
         return value
     }
+
+    public struct Request: Sendable {
+        public enum Destination: Sendable {
+            case bot(Bot)
+            case room(Room)
+        }
+
+        private let botId: String
+        public let threadId: String
+        private let pairingID: String
+
+        public init(botId: String, threadId: String, pairingID: String) {
+            self.botId = botId
+            self.threadId = threadId
+            self.pairingID = pairingID
+        }
+
+        public func resolve(in state: CompanionState, pairingID currentPairingID: String?) -> Destination? {
+            guard currentPairingID == pairingID else { return nil }
+            if let bot = state.bot(botId), bot.threadId == threadId
+                || bot.tasks?.contains(where: { $0.threadId == threadId }) == true {
+                return .bot(bot)
+            }
+            // Legacy room links can name the bot that produced the activity.
+            if let room = state.room(forThread: threadId), room.id == botId || room.memberIds.contains(botId) {
+                return .room(room)
+            }
+            return nil
+        }
+
+        /// Apply the read pin only after the caller has fetched the retained
+        /// page. A changed pairing or vanished thread leaves the store alone.
+        public func open(
+            in state: inout CompanionState, pairingID currentPairingID: String?, retainedPage: ThreadPage?
+        ) -> Destination? {
+            guard let destination = resolve(in: state, pairingID: currentPairingID) else { return nil }
+            if case .bot(let bot) = destination {
+                guard bot.threadId == threadId || retainedPage != nil else { return nil }
+                state.viewThread(botId: bot.id, threadId: threadId)
+                if let retainedPage {
+                    state.threadTranscriptLoaded(
+                        threadId: threadId, messages: retainedPage.messages, hasMore: retainedPage.hasMore
+                    )
+                }
+            }
+            return destination
+        }
+    }
 }
