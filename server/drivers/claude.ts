@@ -1103,6 +1103,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
        *  The BotFleet turn stays open while any is left: each one still gets
        *  a CLI turn, and that reply is this turn's. */
       unconsumed: Set<string>;
+      settleAfterDeclinedSteer?: () => void;
       /** The process's running `total_cost_usd` as last reported, or null
        *  when unknown (a resumed session whose earlier total this harness
        *  never saw).  A turn's cost is how far its results move it. */
@@ -1711,6 +1712,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
         if (billedCall) completed.billedCall = billedCall;
         emit(completed);
         if (session.child.exitCode === null && !session.closing) armIdle(threadId);
+      };
+      session.settleAfterDeclinedSteer = () => {
+        // A result may already have arrived while the driver was waiting on
+        // this write's UUID. A declined write will never get a CLI frame.
+        const outcome = session.turn?.outcome;
+        if (outcome && !session.engaged && session.unconsumed.size === 0) {
+          settle(outcome.ok, outcome.stopReason);
+        }
       };
       /** The running BotFleet turn's id.  Only called with a turn running:
        *  handleLine drops every frame that arrives without one, and the
@@ -2327,7 +2336,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
     const steer = async (threadId: string, text: string): Promise<boolean> => {
       const s = sessions.get(threadId);
       if (!s || !s.turn || s.turn.settled || s.closing || s.child.exitCode !== null) return false;
-      return writeUser(s, threadId, text);
+      const turn = s.turn;
+      const written = await writeUser(s, threadId, text);
+      if (!written && s.turn === turn) s.settleAfterDeclinedSteer?.();
+      return written;
     };
 
     // Probe capabilities once per detected version.  A "no" expires after

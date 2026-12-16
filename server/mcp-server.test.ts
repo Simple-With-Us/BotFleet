@@ -423,6 +423,71 @@ describe("MCP tool execution", () => {
     expect(stalled.status).toBe("stalled");
   });
 
+  it("waits for the exact retained bot turn without following the selected or another task", async () => {
+    let reads = 0;
+    const fetcher = vi.fn(async (path: string) => {
+      if (path === "/api/bots?messages=0") {
+        reads += 1;
+        return { bots: [{
+          id: "bot-1", name: "Mira", busy: true,
+          activity: reads === 1 ? "working" : "waiting-on-you",
+          threadId: "task-active",
+          inflightThreadId: reads === 1 ? "task-retained" : "task-other",
+          tasks: [{ threadId: "task-retained" }, { threadId: "task-other" }],
+        }], groups: [] };
+      }
+      if (path === "/api/threads/task-retained/messages?limit=10") return {
+        messages: [{ id: "done", role: "bot", kind: "text", text: "Retained reply" }],
+      };
+      if (path === "/api/threads/task-active/messages?limit=10") return { messages: [] };
+      throw new Error(`unexpected path ${path}`);
+    });
+    const retained = await handleToolCall("wait_for_conversation", {
+      target_type: "bot", target_id: "bot-1", task_id: "task-retained", timeout_seconds: 1,
+    }, fetcher);
+    expect(reads).toBe(2);
+    expect(retained).toMatchObject({ status: "settled", taskId: "task-retained", messages: [{ text: "Retained reply" }] });
+    const selected = await handleToolCall("wait_for_conversation", {
+      target_type: "bot", target_id: "bot-1", timeout_seconds: 1,
+    }, fetcher);
+    expect(reads).toBe(3);
+    expect(selected).toMatchObject({ status: "settled", taskId: "task-active" });
+    await expect(handleToolCall("wait_for_conversation", {
+      target_type: "bot", target_id: "bot-1", task_id: "task-foreign", timeout_seconds: 1,
+    }, fetcher)).rejects.toThrow("does not belong");
+    expect(fetcher.mock.calls.flat()).not.toContain("/api/threads/task-foreign/messages?limit=10");
+  });
+
+  it("tracks room operations per task and does not inherit another task's waiting speaker", async () => {
+    let reads = 0;
+    const fetcher = vi.fn(async (path: string) => {
+      if (path === "/api/bots?messages=0") {
+        reads += 1;
+        return {
+          bots: [{ id: "speaker", inflightThreadId: "task-retained", activity: "waiting-on-you" }],
+          groups: [{
+            id: "channel-1", threadId: "task-active", tasks: [{ threadId: "task-retained" }],
+            working: true, workingThreadIds: reads === 1 ? ["task-active", "task-retained"] : ["task-retained"],
+            busyBotId: "speaker",
+          }],
+        };
+      }
+      if (path === "/api/threads/task-active/messages?limit=10") return { messages: [] };
+      if (path === "/api/threads/task-retained/messages?limit=10") return { messages: [] };
+      throw new Error(`unexpected path ${path}`);
+    });
+    const active = await handleToolCall("wait_for_conversation", {
+      target_type: "channel", target_id: "channel-1", timeout_seconds: 1,
+    }, fetcher);
+    expect(reads).toBe(2);
+    expect(active).toMatchObject({ status: "settled", taskId: "task-active" });
+    const retained = await handleToolCall("wait_for_conversation", {
+      target_type: "channel", target_id: "channel-1", task_id: "task-retained", timeout_seconds: 1,
+    }, fetcher);
+    expect(reads).toBe(3);
+    expect(retained).toMatchObject({ status: "needs-user", taskId: "task-retained" });
+  });
+
   it("reports asynchronous bot and channel dispatch failures", async () => {
     const errorMessages = {
       messages: [

@@ -221,6 +221,7 @@ function drainSteeredMessagesPass(
     /** Set for a batch that was already committed (`CommittedBatch`). */
     carried?: CommittedBatch,
   ) => void | Promise<void>,
+  onlyBotId?: string,
 ): void {
   const leftovers: Array<[string, QueueEntry]> = [];
   // One batch per bot per pass.  A bot can have sends waiting on more than
@@ -229,6 +230,7 @@ function drainSteeredMessagesPass(
   const started = new Set<string>();
   // deleting only the entry being visited is safe under Map iteration
   for (const [threadId, entry] of queues) {
+    if (onlyBotId !== undefined && entry.botId !== onlyBotId) continue;
     const bot = store.bot(entry.botId);
     if (!bot || !botOwnsSteerThread(bot, threadId)) {
       // Ownership can change while a send waits. Do not create a transcript for it.
@@ -358,8 +360,9 @@ export function dropQueuedForOffBot(store: SteerStore, botId: string): number {
 export function drainSteeredMessages(
   store: SteerStore,
   run: Parameters<typeof drainSteeredMessagesPass>[1],
+  onlyBotId?: string,
 ): void {
-  holdJournal(() => drainSteeredMessagesPass(store, run));
+  holdJournal(() => drainSteeredMessagesPass(store, run, onlyBotId));
 }
 
 /** Drain every batch that can drain now, pass after pass, until the queue is
