@@ -77,12 +77,42 @@ xcodebuild \
 # runner needs six minutes for a cold boot, so the wait is eight.
 bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480
 
+# Codex #2433 / CoreSimulator 405: device can flip to Shutdown after the boot
+# helper returns.  Re-assert Booted before install/launch/screenshot.
+ensure_sim_booted() {
+  local state
+  state="$(xcrun simctl list devices | awk -v id="$UDID" '
+    $0 ~ id {
+      if ($0 ~ /\(Booted\)/) { print "Booted"; exit }
+      if ($0 ~ /\(Shutdown\)/) { print "Shutdown"; exit }
+      print "Other"; exit
+    }')"
+  if [[ "$state" == "Booted" ]]; then
+    return 0
+  fi
+  echo "simulator $UDID is $state; re-booting before capture" >&2
+  bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480
+  state="$(xcrun simctl list devices | awk -v id="$UDID" '
+    $0 ~ id {
+      if ($0 ~ /\(Booted\)/) { print "Booted"; exit }
+      print "NotBooted"; exit
+    }')"
+  if [[ "$state" != "Booted" ]]; then
+    echo "simulator $UDID still not Booted after re-boot (state=$state)" >&2
+    return 1
+  fi
+}
+
+ensure_sim_booted
+
 xcrun simctl install "$UDID" "$APP_PATH"
 xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
+ensure_sim_booted
 xcrun simctl launch "$UDID" "$BUNDLE_ID" -tvface-preview
 # Cold simulator pack fetch needs longer than 4s (MM BF-2627 visual: face
 # by ~8s, UI settled by ~20s; 4s captured a ProgressView spinner).
 sleep 20
+ensure_sim_booted
 xcrun simctl io "$UDID" screenshot "$OUT"
 
 # Reuse this job's already-built DEBUG app and simulator, never a paired

@@ -287,13 +287,22 @@ struct TVFaceAvatar: View {
 
     private var oneFileCandidates: [URL] {
         let key = TVFaceOneFilePacks.packStateKey(botState: state.rawValue)
+        // Registry-level multi-GIF: no pack for this exact state → never open
+        // a one-file shell (would show idle wildcard of the wrong situation).
+        guard TVFaceOneFilePacks.packBasename(color: color, state: key) != nil else {
+            return []
+        }
         var hosts: [TVFaceOneFilePacks.AssetHost] = [oneFileHost]
         if case .githubRaw = oneFileHost {
-            // already github
         } else {
             hosts.append(.githubRaw)
         }
-        return TVFaceOneFilePacks.candidateURLs(color: color, state: key, hosts: hosts)
+        return TVFaceOneFilePacks.candidateURLs(
+            color: color,
+            state: key,
+            hosts: hosts,
+            includeIdleAndDefaultFallback: false
+        )
     }
 
     private var oneFileURL: URL? {

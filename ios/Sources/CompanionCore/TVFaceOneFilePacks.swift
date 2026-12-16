@@ -137,10 +137,20 @@ public enum TVFaceOneFilePacks {
     /// Ordered pack URLs: requested state on every host, then idle, then default pack.
     /// State is ranked across hosts before any idle/default so a companion 404 on
     /// the requested state cannot hide the same expression on GitHub raw.
+
+    /// Ordered pack URLs for load fallback.
+    ///
+    /// - Parameter includeIdleAndDefaultFallback: Mac policy.  When true, after
+    ///   the requested state is tried on every host, idle and the orange default
+    ///   pack are appended so the sidebar still shows a same-color TV.  When
+    ///   false (iOS), only the requested state is tried — if the registry has
+    ///   no basename for that state (`fleet` / `git` / …), the result is empty
+    ///   and the multi-GIF tree keeps the exact situation (Jet #2440 review).
     public static func candidateURLs(
         color: String,
         state: String,
-        hosts: [AssetHost]
+        hosts: [AssetHost],
+        includeIdleAndDefaultFallback: Bool = true
     ) -> [URL] {
         var out: [URL] = []
         var seen = Set<String>()
@@ -150,11 +160,17 @@ public enum TVFaceOneFilePacks {
             seen.insert(id)
             out.append(url)
         }
-        for key in [state, "idle"] {
-            for host in hosts {
-                if let url = packURL(color: color, state: key, host: host) {
-                    append(url)
-                }
+        // Requested state on every host first.
+        for host in hosts {
+            if let url = packURL(color: color, state: state, host: host) {
+                append(url)
+            }
+        }
+        guard includeIdleAndDefaultFallback else { return out }
+        // Mac: idle shell of the same color, then default pack, per host.
+        for host in hosts {
+            if state != "idle", let url = packURL(color: color, state: "idle", host: host) {
+                append(url)
             }
         }
         for host in hosts {
@@ -162,4 +178,5 @@ public enum TVFaceOneFilePacks {
         }
         return out
     }
+
 }

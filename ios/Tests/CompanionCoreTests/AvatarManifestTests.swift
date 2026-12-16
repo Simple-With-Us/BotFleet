@@ -108,4 +108,51 @@ final class AvatarManifestTests: XCTestCase {
         XCTAssertNotNil(firstIdleIdx)
         XCTAssertGreaterThanOrEqual(firstIdleIdx!, 2)
     }
+
+    func testMultiGifOnlyStatesHaveNoBasename() {
+        for state in ["fleet", "routine", "screen", "git", "webhook"] {
+            XCTAssertNil(
+                TVFaceOneFilePacks.packBasename(color: "white", state: state),
+                state
+            )
+            XCTAssertNil(
+                TVFaceOneFilePacks.packBasename(color: "blue", state: state),
+                state
+            )
+            let hosts: [TVFaceOneFilePacks.AssetHost] = [.githubRaw]
+            let iosStyle = TVFaceOneFilePacks.candidateURLs(
+                color: "white",
+                state: state,
+                hosts: hosts,
+                includeIdleAndDefaultFallback: false
+            )
+            XCTAssertTrue(iosStyle.isEmpty, "iOS must not open a pack for \(state)")
+            let macStyle = TVFaceOneFilePacks.candidateURLs(
+                color: "white",
+                state: state,
+                hosts: hosts,
+                includeIdleAndDefaultFallback: true
+            )
+            // Mac may still fall back to idle/default shell art.
+            XCTAssertFalse(macStyle.isEmpty, state)
+        }
+    }
+
+    func testIosStyleCandidatesSkipIdleWhenStateMissing() {
+        let companion = URL(string: "http://127.0.0.1:8799")!
+        let hosts: [TVFaceOneFilePacks.AssetHost] = [
+            .companion(base: companion),
+            .githubRaw,
+        ]
+        // Thinking has a pack: state across both hosts, no idle if flag false.
+        let thinking = TVFaceOneFilePacks.candidateURLs(
+            color: "orange",
+            state: "thinking",
+            hosts: hosts,
+            includeIdleAndDefaultFallback: false
+        )
+        XCTAssertEqual(thinking.count, 2)
+        XCTAssertTrue(thinking.allSatisfy { $0.absoluteString.contains("tvface-thinking.webp") })
+    }
+
 }

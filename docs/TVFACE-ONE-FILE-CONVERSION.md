@@ -109,3 +109,14 @@ All shipped color packs were rebuilt from multi-GIF skins via magick 256×256 + 
 
 `scripts/ios-tvface-screenshot.sh` settles **20s** after launch so cold pack
 fetches finish (MM measured face ~8s, settle ~20s; 4s was spinner-only).
+
+
+### iOS vs Mac pack candidates (Jet #2440)
+
+`TVFaceOneFilePacks.candidateURLs(..., includeIdleAndDefaultFallback:)`:
+
+- **iOS (`false`)**: only the requested state across hosts.  If
+  `packBasename` is nil (`fleet` / `routine` / `screen` / `git` / `webhook`),
+  candidates are empty and multi-GIF keeps the exact situation.
+- **Mac (`true`)**: after state, also idle shell + default pack so the sidebar
+  still shows a same-color TV when the exact state is multi-GIF-only.
