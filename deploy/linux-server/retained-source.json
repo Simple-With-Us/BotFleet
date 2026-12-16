@@ -1479,6 +1479,7 @@
     {"path":"server/mcp-server-registry.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/mcp-trim.ts","category":"runtime-asset","reason":"Import from server/mcp-gate.ts"},
     {"path":"server/member-turn.ts","category":"runtime","reason":"Import from server/index.ts"},
+    {"path":"server/message-attachments.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/message-db.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/minimax-balance.ts","category":"runtime","reason":"Import from server/harness/registry.ts"},
     {"path":"server/model-context-windows.ts","category":"runtime","reason":"Import from server/drivers/minimax.ts"},
