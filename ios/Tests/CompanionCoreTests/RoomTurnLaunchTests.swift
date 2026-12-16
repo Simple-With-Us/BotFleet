@@ -197,7 +197,8 @@ struct RoomTurnLaunchTests {
         }
     }
 
-    @Test("Stop revokes a registered process while its first Room prompt waits for stdin", arguments: RoomStopRunner.allCases)
+    @Test("Stop revokes a registered process while its first Room prompt waits for stdin", .timeLimit(.minutes(1)),
+          arguments: RoomStopRunner.allCases)
     func stopRevokesRegisteredPrompt(_ family: RoomStopRunner) async throws {
         let fixture = try await RoomLaunchFixture()
         defer { fixture.cleanup() }
@@ -207,15 +208,17 @@ struct RoomTurnLaunchTests {
         let prompt = "Prompt held before writing any bytes"
         let round = try await service.send(roomId: fixture.room.id, threadId: fixture.room.threadId, text: prompt)
         do {
-            try await waitForRoomStopFixture { launcher.firstPrompt.reached }
+            try await launcher.firstPrompt.blocked.wait("first prompt blocked on stdin")
             let invocation = try #require(await launcher.invocation)
             let stop = Task {
                 await round.cancelAndDrain()
                 await engine.recordStopReturned()
             }
-            try await waitForRoomStopFixture { await launcher.hardStops == 1 }
+            try await launcher.hardStopDelivered.wait("hard stop delivered to the registered process")
             launcher.firstPrompt.makeWritable()
-            try await waitForRoomStopFixture { await launcher.promptSettled }
+            try await launcher.promptReturned.wait("blocked prompt write returned")
+            try await launcher.exitWaiting.wait("registered process exit wait began")
+            #expect(await launcher.promptCancelled)
             #expect(launcher.firstPrompt.bytesWritten == 0)
             #expect(await launcher.advisoryStops == 0)
             #expect(await engine.stopReturned == false)
@@ -374,6 +377,21 @@ private func waitForRoomStopFixture(_ ready: () async -> Bool) async throws {
 
 private enum RoomStopFixtureError: Error {
     case timedOut, unscopedLaunch, unexpectedInput
+    case missingCheckpoint(String)
+}
+
+private struct RoomStopCheckpoint: Sendable {
+    private let events = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+    func signal() {
+        events.continuation.yield(())
+        events.continuation.finish()
+    }
+
+    func wait(_ phase: String) async throws {
+        var iterator = events.stream.makeAsyncIterator()
+        guard let _ = await iterator.next() else { throw RoomStopFixtureError.missingCheckpoint(phase) }
+    }
 }
 
 enum RoomWriteResolution: CaseIterable, Sendable {
@@ -450,6 +468,7 @@ private final class BlockedRoomPrompt: Sendable {
         var bytesWritten = 0
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
+    let blocked = RoomStopCheckpoint()
 
     var reached: Bool { state.withLock { $0.reached } }
     var bytesWritten: Int { state.withLock { $0.bytesWritten } }
@@ -459,13 +478,18 @@ private final class BlockedRoomPrompt: Sendable {
     }
 
     func write(_ data: Data, from offset: Int) -> Int {
-        state.withLock {
-            $0.reached = true
-            guard $0.writable else { return 0 }
+        let (count, firstBlock) = state.withLock { state -> (Int, Bool) in
+            guard state.writable else {
+                let firstBlock = !state.reached
+                state.reached = true
+                return (0, firstBlock)
+            }
             let count = data.count - offset
-            $0.bytesWritten += count
-            return count
+            state.bytesWritten += count
+            return (count, false)
         }
+        if firstBlock { blocked.signal() }
+        return count
     }
 }
 
@@ -509,13 +533,16 @@ private final class PartialRoomFrameProbe: Sendable {
 private actor RegisteredRoomProcessLauncher: EngineProcessLauncher {
     private let family: RoomStopRunner
     nonisolated let firstPrompt = BlockedRoomPrompt()
+    nonisolated let hardStopDelivered = RoomStopCheckpoint()
+    nonisolated let promptReturned = RoomStopCheckpoint()
+    nonisolated let exitWaiting = RoomStopCheckpoint()
     private(set) var invocation: String?
     private(set) var hardStops = 0
     private(set) var advisoryStops = 0
     private(set) var exitRequests = 0
-    private(set) var promptSettled = false
+    private(set) var promptCancelled = false
     private var exitReleased = false
-    private var exitGate: CheckedContinuation<Void, Never>?
+    private var exitGates: [CheckedContinuation<Void, Never>] = []
     private var advisoryGate: CheckedContinuation<Void, Never>?
 
     init(family: RoomStopRunner) { self.family = family }
@@ -566,24 +593,35 @@ private actor RegisteredRoomProcessLauncher: EngineProcessLauncher {
     }
 
     private func writePrompt(_ line: String, writer: NativeRoomStdinWriter) async throws {
-        defer { promptSettled = true }
-        try await writer.write(Data(line.utf8), step: firstPrompt.write)
+        defer { promptReturned.signal() }
+        do {
+            try await writer.write(Data(line.utf8), step: firstPrompt.write)
+        } catch {
+            promptCancelled = error is CancellationError
+            throw error
+        }
     }
 
     private func hardStop(output: AsyncStream<String>.Continuation) {
         hardStops += 1
         output.finish()
+        hardStopDelivered.signal()
     }
 
     private func waitForExit() async {
         exitRequests += 1
-        if !exitReleased { await withCheckedContinuation { exitGate = $0 } }
+        if !exitReleased {
+            await withCheckedContinuation {
+                exitGates.append($0)
+                exitWaiting.signal()
+            }
+        }
     }
 
     func releaseExit() {
         exitReleased = true
-        exitGate?.resume()
-        exitGate = nil
+        for gate in exitGates { gate.resume() }
+        exitGates.removeAll()
         advisoryGate?.resume()
         advisoryGate = nil
     }
