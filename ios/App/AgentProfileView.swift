@@ -593,7 +593,7 @@ struct AgentProfileView: View {
         busy = false
         guard let copy else { return }
         dismiss()
-        await session.openChat(botId: copy.id, threadId: copy.threadId)
+        session.openChat(botId: copy.id, threadId: copy.threadId)
     }
 
     /// Re-fetch the engine list after a slow or failed load.
