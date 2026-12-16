@@ -53,10 +53,7 @@ public enum MacConnectionStatus: Equatable, Sendable {
     }
 }
 
-public enum SidebarSelection: Hashable, Sendable {
-    case bot(String)
-    case room(String)
-}
+public typealias SidebarSelection = MacComposerDestination
 
 @MainActor
 public protocol MacSessionSourceProtocol: AnyObject {
@@ -82,15 +79,21 @@ public protocol MacSessionSourceProtocol: AnyObject {
 @MainActor
 public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var state: CompanionState = CompanionState() {
-        didSet { reconcileViewedThreadPick() }
+        didSet {
+            reconcileViewedThreadPick()
+            reconcileComposerCapture()
+        }
     }
     @Published public var status: MacConnectionStatus = .disconnected
     @Published public var selection: SidebarSelection? {
         didSet {
             reconcileWaitingThreadPin()
+            reconcileComposerCapture()
         }
     }
-    @Published public var selectedThreadId: String?
+    @Published public var selectedThreadId: String? {
+        didSet { reconcileComposerCapture() }
+    }
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
     @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
@@ -121,11 +124,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// The last conversation-action failure in the owner's words, shown under
     /// the transcript.  Nil after any successful action.
     @Published public var conversationActionErrorMessage: String?
-    /// The files waiting to go out with the next message.
-    @Published public var pendingAttachments: [PendingChatAttachment] = []
-    /// The last attachment failure in the owner's words,  shown under the
-    /// composer.  Nil once a file is accepted.
-    @Published public var attachmentErrorMessage: String?
+    @Published private var composerDrafts = MacComposerDrafts()
+    private var composerHost: MacComposerHost?
     @Published public private(set) var host: String = "127.0.0.1"
     @Published public private(set) var port: Int = 8799
     public let servers: ServersCoordinator
@@ -236,9 +236,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var voiceRouteBanner: String?
     @Published public var activeSettingsSection: MacSettingsSection = .general
     @Published public var allBotsPaused: Bool = false
-    /// The composer's text.  The session owns it so the menubar can compose
-    /// and dictate without a view in the window being the source of truth.
-    @Published public var composerDraft: String = ""
     /// Published model windows, keyed by instance and model.  Empty until a
     /// conversation asks for them.
     @Published public private(set) var modelWindows: [String: Int] = [:]
@@ -585,14 +582,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return selectedThreadId ?? activeBot?.threadId
     }
 
-    struct ComposerTarget: Hashable {
-        let generation: UUID
-        let destination: SidebarSelection
-        let threadId: String
-    }
+    typealias ComposerTarget = MacComposerTarget
 
     var composerTarget: ComposerTarget? {
         targetForComposer(threadId: activeThreadId)
+    }
+
+    func composerDraft(for target: ComposerTarget) -> MacComposerDraft {
+        composerDrafts[target]
+    }
+
+    func setComposerText(_ text: String, for target: ComposerTarget) {
+        guard composerTarget == target, !text.utf8.elementsEqual(composerDraft(for: target).text.utf8) else { return }
+        composerDrafts.update(target, whileCurrent: composerTarget) { $0.text = text }
+    }
+
+    func composerSubmission(for target: ComposerTarget) -> MacComposerSubmission? {
+        guard composerTarget == target else { return nil }
+        return composerDrafts.submission(to: target)
+    }
+
+    func finishSideQuestion(_ submission: MacComposerSubmission) {
+        composerDrafts.didSend(submission, includeAttachments: false)
     }
 
     struct NativePresetCard {
@@ -637,14 +648,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     private func targetForComposer(threadId: String?) -> ComposerTarget? {
-        guard let threadId else { return nil }
+        guard let host = composerHost, let threadId else { return nil }
+        let destination: SidebarSelection
         if let bot = activeBot {
-            return ComposerTarget(generation: connectionGeneration, destination: .bot(bot.id), threadId: threadId)
+            destination = .bot(bot.id)
+        } else if let room = activeRoom {
+            destination = .room(room.id)
+        } else {
+            return nil
         }
-        if let room = activeRoom {
-            return ComposerTarget(generation: connectionGeneration, destination: .room(room.id), threadId: threadId)
-        }
-        return nil
+        let address = MacComposerDraftAddress(host: host, destination: destination, threadId: threadId)
+        return ComposerTarget(generation: connectionGeneration, address: address)
     }
 
     public var activeMessages: [Message] {
@@ -863,39 +877,73 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     // MARK: - Voice & System Sync
 
-    /// Handles a tap on the composer's microphone button.
-    ///
-    /// The returned text is what the composer should show afterwards.  A
-    /// cancelled pending start keeps the caller's draft verbatim, because the
-    /// engine's frozen snapshot predates anything typed while the microphone
-    /// was warming up.
-    public func toggleComposerDictation(currentDraft: String) -> String {
+    private struct ComposerCapture: Equatable, Sendable {
+        let attemptId: UUID
+        let target: ComposerTarget
+    }
+
+    private var composerCapture: ComposerCapture?
+    private var composerVoiceTarget: ComposerTarget?
+    private var lastDictatedDraft: String?
+
+    /// Begin from this conversation's draft and keep the capture bound to it.
+    func toggleComposerDictation(for target: ComposerTarget) {
+        guard composerTarget == target else { return }
+        let draft = composerDraft(for: target).text
         let outcome = voiceEngine.tapMicrophoneButtonReportingOutcome(
             mode: .composerDictation,
-            currentDraft: currentDraft
+            currentDraft: draft
         )
         switch outcome {
         case .startedCapture(let attemptId):
+            let capture = ComposerCapture(attemptId: attemptId, target: target)
+            composerCapture = capture
+            composerVoiceTarget = target
+            lastDictatedDraft = draft
             Task { @MainActor in
-                await startComposerCapture(attemptId: attemptId)
+                await startComposerCapture(capture)
             }
         case .stoppedCapture:
+            composerCapture = nil
             stopVoiceCapture()
         case .cancelledPendingStart:
-            break
+            composerCapture = nil
         }
         voiceState = voiceEngine.state
         voiceRouteBanner = voiceEngine.routeBanner
-        return voiceEngine.composerDraftAfterTap(incomingDraft: currentDraft)
+    }
+
+    private func reconcileComposerCapture() {
+        guard let target = composerVoiceTarget, target != composerTarget else { return }
+        composerCapture = nil
+        composerVoiceTarget = nil
+        lastDictatedDraft = nil
+        voiceEngine.stopCapture()
+        stopVoiceCapture()
+        voiceState = voiceEngine.state
+        voiceRouteBanner = nil
+    }
+
+    private func isCurrentCapture(_ capture: ComposerCapture) -> Bool {
+        composerCapture == capture && composerTarget == capture.target
+    }
+
+    private func applyDictatedText(_ text: String, for target: ComposerTarget) {
+        guard let previous = lastDictatedDraft,
+              previous.utf8.elementsEqual(composerDraft(for: target).text.utf8) else { return }
+        setComposerText(text, for: target)
+        lastDictatedDraft = text
     }
 
     /// Asks the system for microphone and speech access, then completes the
     /// attempt the engine is waiting on and opens the capture stack.
-    private func startComposerCapture(attemptId: UUID) async {
+    private func startComposerCapture(_ capture: ComposerCapture) async {
         #if os(macOS)
+        guard isCurrentCapture(capture) else { return }
         let outcome = await MacVoiceCaptureCoordinator.requestPermissions()
+        guard isCurrentCapture(capture) else { return }
         let opened = voiceEngine.completeStartPermissionGrant(
-            attemptId: attemptId,
+            attemptId: capture.attemptId,
             micGranted: outcome.micGranted,
             speechGranted: outcome.speechGranted,
             hasInputDevice: outcome.hasInputDevice,
@@ -904,12 +952,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         )
         voiceState = voiceEngine.state
         voiceRouteBanner = voiceEngine.routeBanner
-        guard opened else { return }
+        guard opened else {
+            composerCapture = nil
+            return
+        }
 
         let coordinator = MacVoiceCaptureCoordinator(
             onPartialTranscript: { [weak self] partial, level in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.isCurrentCapture(capture) else { return }
                     self.voiceEngine.receivePartialTranscript(partial, audioLevel: level)
                     self.voiceState = self.voiceEngine.state
                     // The composer is live while dictation runs:  the
@@ -917,24 +968,26 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     // composer, which shows the text typed before the
                     // microphone went on and then the latest partial.
                     if let liveDraft = self.voiceEngine.liveComposerDraft {
-                        self.composerDraft = liveDraft
+                        self.applyDictatedText(liveDraft, for: capture.target)
                     }
                 }
             },
             onRecognitionEnded: { [weak self] end in
                 Task { @MainActor in
-                    guard let self else { return }
-                    self.handleVoiceCaptureEnded(end)
+                    guard let self, self.isCurrentCapture(capture) else { return }
+                    self.handleVoiceCaptureEnded(end, for: capture.target)
                 }
             }
         )
         voiceCaptureCoordinator = coordinator
         if !coordinator.start() {
+            composerCapture = nil
+            stopVoiceCapture()
             voiceEngine.handleMidSessionRecognitionFailure()
             voiceState = voiceEngine.state
         }
         #else
-        _ = attemptId
+        _ = capture
         #endif
     }
 
@@ -943,7 +996,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// A recognizer that fails or finishes closes the microphone without a
     /// tap, so the session has to hear about it:  otherwise the composer
     /// keeps showing a recording that no longer exists.
-    private func handleVoiceCaptureEnded(_ end: MacVoiceCaptureEnd) {
+    private func handleVoiceCaptureEnded(_ end: MacVoiceCaptureEnd, for target: ComposerTarget) {
+        composerCapture = nil
         voiceCaptureCoordinator = nil
         voiceEngine.handleCaptureEnded(end)
         voiceState = voiceEngine.state
@@ -952,12 +1006,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             // A failed recognition restores the text the user had before
             // dictating, so a half-transcribed fragment never stays behind
             // as if it were what they said.
-            composerDraft = voiceEngine.currentDraft
+            applyDictatedText(voiceEngine.currentDraft, for: target)
         case .completed:
             // The final transcript is already in the composer;  the engine
             // only stops.
             break
         }
+        lastDictatedDraft = nil
     }
 
     /// Closes the microphone and stops recognition.
@@ -1125,7 +1180,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Dictates a message from the menubar.
     public func beginMenubarDictation() {
         activateMainWindow()
-        composerDraft = toggleComposerDictation(currentDraft: composerDraft)
+        guard let target = composerTarget else { return }
+        toggleComposerDictation(for: target)
     }
 
     /// Selects a bot that is waiting for the person.
@@ -2149,8 +2205,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
         self.host = connection.host
         self.port = connection.port
-        show(route)
         disconnect()
+        show(route, record: record)
 
         // BF-2705: with the Node harness's LaunchAgent gone nothing listens
         // where the client would connect, so This Mac's chat runs on the
@@ -2196,8 +2252,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Points the window at a host.  Changing hosts empties the window first:
     /// bots and threads shown for one host must not linger under another's
     /// name while the next one loads.
-    private func show(_ route: MacWindowRoute) {
-        if shownHost != route {
+    private func show(_ route: MacWindowRoute, record: HostRecord) {
+        let draftHost = MacComposerHost(record: record)
+        if shownHost != route || composerHost != draftHost {
             state = CompanionState()
             selection = nil
             selectedThreadId = nil
@@ -2208,6 +2265,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             remoteVmError = nil
             remoteVmActionMessage = nil
         }
+        composerHost = draftHost
         shownHost = route
     }
 
@@ -2221,8 +2279,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// only the harness on This Mac answers.
     private func connectServer(_ record: HostRecord, onStartupFailure: (() -> Void)? = nil) {
         let route = MacWindowRoute.route(for: record)
-        show(route)
         disconnect()
+        show(route, record: record)
         status = .connecting
         servers.connectedRecordID = record.id
         if let id = UUID(uuidString: record.id), let pinned = record.hostId {
@@ -2539,6 +2597,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        reconcileComposerCapture()
         busySendDefault = nil
         busySendConfigLoaded = false
         routineRunAvailability = nil
@@ -2926,7 +2985,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @discardableResult
     public func sendMessage(_ text: String) async -> Bool {
         guard let target = composerTarget else { return false }
-        return await sendMessage(text, to: target)
+        return await sendMessage(composerDrafts.submission(to: target, text: text))
     }
 
     // MARK: - Attachments
@@ -2935,22 +2994,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     ///
     /// Only a harness can carry one:  the native engine has no attachment
     /// route,  so the button stays off there.
-    public var canAttachFiles: Bool {
-        canSubmitMessage && nativeChat == nil && client != nil
+    func canAttachFiles(for target: ComposerTarget) -> Bool {
+        canSubmitMessage && canStageAttachments(for: target)
+    }
+
+    func canStageAttachments(for target: ComposerTarget) -> Bool {
+        composerTarget == target && harnessClient != nil
     }
 
     /// Reads the files the person chose and holds them for the next message.
     ///
     /// A file the chat cannot carry is refused in words,  and the files that
     /// were accepted stay held,  so one bad file does not lose the others.
-    func addPendingAttachments(_ urls: [URL]) async {
-        attachmentErrorMessage = nil
+    func addPendingAttachments(_ urls: [URL], to target: ComposerTarget) {
+        guard canStageAttachments(for: target), !urls.isEmpty, !Task.isCancelled else { return }
+        var attachments: [PendingChatAttachment] = []
+        var failure: String?
         for url in urls {
             let name = url.lastPathComponent
             do {
                 let values = try url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
                 if values.isDirectory == true {
-                    attachmentErrorMessage = "\(name) is a folder, and a folder cannot be sent."
+                    failure = "\(name) is a folder, and a folder cannot be sent."
                     continue
                 }
                 // The size is judged before the bytes are read, so a file
@@ -2960,7 +3025,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 let ceiling = MacAttachmentRules.ceiling(forName: name)
                 if byteCount > ceiling {
                     let megabytes = ceiling / (1_024 * 1_024)
-                    attachmentErrorMessage = "\(name) is larger than \(megabytes) MB."
+                    failure = "\(name) is larger than \(megabytes) MB."
                     continue
                 }
                 let data = try Data(contentsOf: url, options: [.mappedIfSafe])
@@ -2970,19 +3035,25 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 )
                 switch assessment {
                 case .accepted:
-                    pendingAttachments.append(PendingChatAttachment(name: name, mime: mime, data: data))
+                    attachments.append(PendingChatAttachment(name: name, mime: mime, data: data))
                 case .refused(let reason):
-                    attachmentErrorMessage = reason
+                    failure = reason
                 }
             } catch {
-                attachmentErrorMessage = "\(name) could not be read."
+                failure = "\(name) could not be read."
             }
+        }
+        composerDrafts.update(target, whileCurrent: composerTarget) {
+            $0.attachments.append(contentsOf: attachments)
+            $0.attachmentError = failure
         }
     }
 
     /// Takes one file off the shelf.
-    func removePendingAttachment(_ attachment: PendingChatAttachment) {
-        pendingAttachments.removeAll { $0.id == attachment.id }
+    func removePendingAttachment(_ attachment: PendingChatAttachment, from target: ComposerTarget) {
+        composerDrafts.update(target, whileCurrent: composerTarget) {
+            $0.attachments.removeAll { $0.id == attachment.id }
+        }
     }
 
     /// The bytes of one clip of a reply,  fetched from the harness.
@@ -3033,14 +3104,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// The harness stores the bytes and answers with a disk path,  and the
     /// prompt names that path the way the phone's prompt does.
     private func uploadAttachments(
-        _ attachments: [PendingChatAttachment],
-        text: String,
+        _ submission: MacComposerSubmission,
         client: CompanionClient
     ) async throws -> String {
+        let attachments = submission.attachments
+        let text = submission.text
         guard !attachments.isEmpty else { return text }
         var uploaded: [ChatPromptAttachment] = []
         uploaded.reserveCapacity(attachments.count)
         for item in attachments {
+            guard composerTarget == submission.target, status.isConnected, !Task.isCancelled else {
+                throw CancellationError()
+            }
             let saved = try await client.uploadChatAttachment(
                 data: item.data,
                 mime: item.mime,
@@ -3052,22 +3127,27 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func sendMessage(
-        _ text: String,
-        to target: ComposerTarget,
+        _ submission: MacComposerSubmission,
         busyDelivery: BusySendMode? = nil
     ) async -> Bool {
-        let attachments = pendingAttachments
+        let target = submission.target
+        let text = submission.text
+        let attachments = submission.attachments
         let hasAttachments = !attachments.isEmpty
-        guard composerTarget == target, !isSending, !Task.isCancelled,
+        guard composerTarget == target, canSubmitMessage, !Task.isCancelled,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments else { return false }
         if let nativeChat {
             // The native engine has no attachment route,  so a file stays
             // on the shelf rather than being dropped without a word.
             guard !hasAttachments else {
-                attachmentErrorMessage = "This Mac accepts text messages only.\u{00A0} Your files are still here."
+                composerDrafts.update(target, whileCurrent: composerTarget) {
+                    $0.attachmentError = "This Mac accepts text messages only.\u{00A0} Your files are still here."
+                }
                 return false
             }
-            return await sendNative(text, chat: nativeChat, target: target)
+            guard await sendNative(text, chat: nativeChat, target: target) else { return false }
+            composerDrafts.didSend(submission)
+            return true
         }
         guard let client else { return false }
         isSending = true
@@ -3083,9 +3163,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 return false
             case .switchThenSend:
                 guard await switchThread(target, client: client),
-                      connectionGeneration == target.generation, !Task.isCancelled else { return false }
+                      composerTarget == target, !Task.isCancelled else { return false }
             case .perContext:
-                return await sendToViewedThread(text, attachments: attachments, target: target, client: client)
+                return await sendToViewedThread(submission, client: client)
             }
         }
 
@@ -3093,13 +3173,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // the person waiting on a message that cannot be sent.
         let prompt: String
         do {
-            prompt = try await uploadAttachments(attachments, text: text, client: client)
+            prompt = try await uploadAttachments(submission, client: client)
+        } catch is CancellationError {
+            return false
         } catch {
-            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
-            attachmentErrorMessage = error.localizedDescription
+            composerDrafts.update(target, whileCurrent: composerTarget) { $0.attachmentError = error.localizedDescription }
             return false
         }
-        guard !prompt.isEmpty else { return false }
+        guard composerTarget == target, status.isConnected, !Task.isCancelled, !prompt.isEmpty else { return false }
 
         do {
             let result: SendMessageResult
@@ -3138,22 +3219,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     idempotencyKey: UUID().uuidString
                 )
             }
-            guard connectionGeneration == target.generation else { return false }
-            if let interruptBotId {
-                try? await client.interrupt(botId: interruptBotId, threadId: target.threadId)
-            }
+            composerDrafts.didSend(submission)
+            guard connectionGeneration == target.generation else { return true }
             //  The queue entry belongs to the host that answered;  a window
             //  that moved while the send was in flight must not adopt it.
             //  The row keeps the text the person typed and leaves rawText
             //  empty, so an Edit puts back what was typed and the attachment
             //  chips come back beside it rather than inside it.
             rememberQueuedSend(result, threadId: target.threadId, text: text, attachments: attachments)
-            fleetActionErrorMessage = nil
-            attachmentErrorMessage = nil
-            if hasAttachments { pendingAttachments.removeAll() }
+            if composerTarget == target {
+                fleetActionErrorMessage = nil
+                if let interruptBotId {
+                    try? await client.interrupt(botId: interruptBotId, threadId: target.threadId)
+                }
+            }
             return true
         } catch {
-            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
+            guard composerTarget == target, !Task.isCancelled else { return false }
             fleetActionErrorMessage = "Could not send the message.\u{00A0} \(error.localizedDescription)"
             return false
         }
@@ -3202,6 +3284,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// on its own engine and the answer never reaches that conversation.
     @discardableResult
     func askSideQuestion(_ question: String, to target: ComposerTarget) async -> Bool {
+        guard composerTarget == target else { return false }
         guard case .bot(let botId) = target.destination else {
             fleetActionErrorMessage = "A side question needs a bot conversation."
             return false
@@ -3234,7 +3317,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         threadId: String,
         generation: UUID
     ) async -> Bool {
-        guard let client, !Task.isCancelled, status.isConnected else { return false }
+        guard let client, connectionGeneration == generation, !Task.isCancelled, status.isConnected else { return false }
         guard !isAskingSideQuestion else {
             fleetActionErrorMessage = "That side question is still being answered."
             return false
@@ -3408,10 +3491,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                   updated.id == botId, updated.threadId == target.threadId else { return false }
             state.apply(.bot(updated))
             syncViewedThreadPin()
-            fleetActionErrorMessage = nil
+            if composerTarget == target { fleetActionErrorMessage = nil }
             return true
         } catch {
-            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
+            guard composerTarget == target, !Task.isCancelled else { return false }
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
@@ -3516,30 +3599,32 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// the turn in that conversation.  A refusal is reported in
     /// `fleetActionErrorMessage`.
     private func sendToViewedThread(
-        _ text: String,
-        attachments: [PendingChatAttachment] = [],
-        target: ComposerTarget,
+        _ submission: MacComposerSubmission,
         client: CompanionClient
     ) async -> Bool {
-        guard connectionGeneration == target.generation, !Task.isCancelled,
+        let target = submission.target
+        guard composerTarget == target, !Task.isCancelled,
               case .bot(let botId) = target.destination else { return false }
         do {
-            let prompt = try await uploadAttachments(attachments, text: text, client: client)
+            let prompt = try await uploadAttachments(submission, client: client)
+            guard composerTarget == target, status.isConnected, !Task.isCancelled else { return false }
             let result = try await client.send(
                 text: prompt,
                 toBot: botId,
                 otherThread: target.threadId,
                 idempotencyKey: UUID().uuidString
             )
-            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
+            composerDrafts.didSend(submission)
+            guard connectionGeneration == target.generation else { return true }
             //  The row keeps the text the person typed and the files that went
             //  with it,  so an Edit puts both back the way the ordinary send
             //  does;  without the files an Edit would send the words alone.
-            rememberQueuedSend(result, threadId: target.threadId, text: text, attachments: attachments)
-            if !attachments.isEmpty { pendingAttachments.removeAll() }
+            rememberQueuedSend(result, threadId: target.threadId, text: submission.text, attachments: submission.attachments)
             return true
+        } catch is CancellationError {
+            return false
         } catch {
-            guard connectionGeneration == target.generation, !Task.isCancelled else { return false }
+            guard composerTarget == target, !Task.isCancelled else { return false }
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
@@ -3594,7 +3679,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard connectionGeneration == generation, !Task.isCancelled else { return false }
             return true
         } catch {
-            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            guard composerTarget == target, !Task.isCancelled else { return false }
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
@@ -3608,16 +3693,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// still send.
     @discardableResult
     func cancelQueuedSend(_ queueId: String, target: ComposerTarget) async -> Bool {
-        guard composerTarget == target, let client,
+        guard composerTarget == target, status.isConnected, !Task.isCancelled, let client,
               case .bot(let botId) = target.destination else { return false }
         let generation = target.generation
         do {
             try await client.cancelQueued(botId: botId, queueId: queueId)
-            guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            state.cancelPendingQueued(threadId: target.threadId, queueId: queueId)
+            if connectionGeneration == generation {
+                state.cancelPendingQueued(threadId: target.threadId, queueId: queueId)
+            }
             return true
         } catch {
-            guard connectionGeneration == generation, !Task.isCancelled else { return false }
+            guard composerTarget == target, !Task.isCancelled else { return false }
             fleetActionErrorMessage = error.localizedDescription
             return false
         }
@@ -3631,16 +3717,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @discardableResult
     func editQueuedSend(_ entry: QueuedSend, target: ComposerTarget) async -> Bool {
         guard await cancelQueuedSend(entry.queueId, target: target) else { return false }
-        guard composerTarget == target else { return false }
-        composerDraft = ComposerSendRecovery.restoredQueuedDraft(
-            current: composerDraft,
-            restored: entry.rawText ?? entry.text
-        )
-        pendingAttachments = ComposerSendRecovery.restoredQueuedAttachments(
-            current: pendingAttachments,
-            restored: entry.attachments
-        )
-        focusComposer()
+        composerDrafts.didTakeBack(target, text: entry.rawText ?? entry.text, attachments: entry.attachments)
+        if composerTarget == target { focusComposer() }
         return true
     }
 

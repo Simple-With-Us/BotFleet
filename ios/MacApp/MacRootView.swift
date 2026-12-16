@@ -24,7 +24,7 @@ public struct MacRootView: View {
             VStack(spacing: 0) {
                 MacFaultBannerStrip(session: session)
                 HSplitView {
-                    MacDetailChatView(inputText: $session.composerDraft)
+                    MacDetailChatView()
                         .frame(minWidth: 400)
 
                     if session.sideConversation != nil {
@@ -971,7 +971,6 @@ struct MacQueuedSendRow: View {
 
 struct MacDetailChatView: View {
     @EnvironmentObject private var session: MacSession
-    @Binding var inputText: String
     @State private var findTarget: MacSession.ComposerTarget?
     @State private var findRequest: UUID?
     @State private var previousFocus: MacConversationInput?
@@ -990,13 +989,18 @@ struct MacDetailChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let threadId = session.activeThreadId {
+            if let target = session.composerTarget {
+                let threadId = target.threadId
+                let inputText = Binding(
+                    get: { session.composerDraft(for: target).text },
+                    set: { session.setComposerText($0, for: target) }
+                )
                 conversationHeader
                 Divider()
                 factsLine
                 Divider()
                 ZStack {
-                    MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
+                    MacConversationTranscriptView(threadId: threadId, inputText: inputText)
                         .opacity(visibleFindTarget == nil ? 1 : 0)
                         .allowsHitTesting(visibleFindTarget == nil)
                         .accessibilityHidden(visibleFindTarget != nil)
@@ -1040,7 +1044,8 @@ struct MacDetailChatView: View {
                     if session.isViewingNativeThread
                         || session.viewedThreadSendRoute == .perContext
                         || session.viewedThreadSendRoute == .switchThenSend {
-                        MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
+                        MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus)
+                            .id(target)
                     }
                 } else {
                     if let bot = session.activeBot, session.activeRoom == nil {
@@ -1048,7 +1053,8 @@ struct MacDetailChatView: View {
                     }
 
                     MacQueuedSendsView()
-                    MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
+                    MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus)
+                        .id(target)
                 }
             } else {
                 ContentUnavailableView(
@@ -1826,13 +1832,14 @@ struct MacReasoningChamberView: View {
 struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
     @AppStorage(ComposerReturnKey.defaultsKey) private var returnKeyRaw: String = ComposerReturnKey.defaultValue.rawValue
+    let target: MacSession.ComposerTarget
     @Binding var inputText: String
     let inputFocus: FocusState<MacConversationInput?>.Binding
 
     private var canSend: Bool {
-        session.canSubmitMessage && !emptySideQuestion && (
+        session.composerTarget == target && session.canSubmitMessage && !emptySideQuestion && (
             !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !session.pendingAttachments.isEmpty
+                || !session.composerDraft(for: target).attachments.isEmpty
         )
     }
 
@@ -1880,22 +1887,17 @@ struct MacComposerBar: View {
     }
 
     private func submitComposer(busyDelivery: BusySendMode? = nil) {
-        guard let target = session.composerTarget else { return }
-        let text = inputText
+        guard let submission = session.composerSubmission(for: target) else { return }
         if let question = sideQuestion {
             Task {
-                let asked = await session.askSideQuestion(question, to: target)
-                if asked, session.composerTarget == target, inputText == text {
-                    inputText = ""
+                if await session.askSideQuestion(question, to: target) {
+                    session.finishSideQuestion(submission)
                 }
             }
             return
         }
         Task {
-            let sent = await session.sendMessage(text, to: target, busyDelivery: busyDelivery)
-            if sent, session.composerTarget == target, inputText == text {
-                inputText = ""
-            }
+            await session.sendMessage(submission, busyDelivery: busyDelivery)
         }
     }
 
@@ -1951,24 +1953,24 @@ struct MacComposerBar: View {
                 .padding(.horizontal, 12)
             }
 
-            if let attachmentError = session.attachmentErrorMessage {
+            if let attachmentError = session.composerDraft(for: target).attachmentError {
                 Text(attachmentError)
                     .font(.caption)
                     .foregroundColor(.red)
                     .padding(.horizontal, 12)
             }
 
-            MacPendingAttachmentStrip()
+            MacPendingAttachmentStrip(target: target)
 
             HStack(alignment: .bottom, spacing: 9) {
-                MacAttachButton()
+                MacAttachButton(target: target)
 
                 composerInput
 
                 let voiceState = session.voiceState
                 let dictationAction = Self.microphoneActionLabel(for: voiceState)
                 Button(action: {
-                    inputText = session.toggleComposerDictation(currentDraft: inputText)
+                    session.toggleComposerDictation(for: target)
                 }) {
                     Image(systemName: microphoneSymbolName)
                         .resizable()
@@ -2080,7 +2082,7 @@ struct MacComposerBar: View {
                     .strokeBorder(inputFocus.wrappedValue == .composer ? Color.accentColor : Color.secondary.opacity(0.25))
                     .allowsHitTesting(false)
             }
-            .modifier(MacAttachmentDropTarget())
+            .modifier(MacAttachmentDropTarget(target: target))
     }
 
     private static func microphoneActionLabel(for state: MacVoiceCaptureState) -> String {

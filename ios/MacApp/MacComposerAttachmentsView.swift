@@ -38,22 +38,33 @@ enum MacAttachmentFiles {
 /// input, and a paste of a file from the clipboard.
 struct MacAttachmentDropTarget: ViewModifier {
     @EnvironmentObject private var session: MacSession
+    let target: MacSession.ComposerTarget
 
     func body(content: Content) -> some View {
         content
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                Task { await session.addPendingAttachments(await MacAttachmentFiles.urls(from: providers)) }
+                guard session.canStageAttachments(for: target) else { return false }
+                load(providers)
                 return true
             }
             .onPasteCommand(of: [.fileURL]) { providers in
-                Task { await session.addPendingAttachments(await MacAttachmentFiles.urls(from: providers)) }
+                guard session.canStageAttachments(for: target) else { return }
+                load(providers)
             }
+    }
+
+    private func load(_ providers: [NSItemProvider]) {
+        Task {
+            let urls = await MacAttachmentFiles.urls(from: providers)
+            session.addPendingAttachments(urls, to: target)
+        }
     }
 }
 
 /// The button that opens the file picker.
 struct MacAttachButton: View {
     @EnvironmentObject private var session: MacSession
+    let target: MacSession.ComposerTarget
 
     var body: some View {
         Button(action: pickFiles) {
@@ -67,31 +78,34 @@ struct MacAttachButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Attach File")
         .help("Attach a file to the next message")
-        .disabled(!session.canAttachFiles)
+        .disabled(!session.canAttachFiles(for: target))
     }
 
     private func pickFiles() {
+        guard session.canAttachFiles(for: target) else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.prompt = "Attach"
         guard panel.runModal() == .OK else { return }
-        Task { await session.addPendingAttachments(panel.urls) }
+        session.addPendingAttachments(panel.urls, to: target)
     }
 }
 
 /// The files waiting to go out with the next message.
 struct MacPendingAttachmentStrip: View {
     @EnvironmentObject private var session: MacSession
+    let target: MacSession.ComposerTarget
 
     var body: some View {
-        if !session.pendingAttachments.isEmpty {
+        let attachments = session.composerDraft(for: target).attachments
+        if !attachments.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(session.pendingAttachments) { item in
+                    ForEach(attachments) { item in
                         MacPendingAttachmentChip(attachment: item) {
-                            session.removePendingAttachment(item)
+                            session.removePendingAttachment(item, from: target)
                         }
                     }
                 }
