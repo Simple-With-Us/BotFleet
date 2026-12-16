@@ -1,3 +1,4 @@
+import { isCompositionKey } from "@/lib/composition-key";
 import { downloadAllBots, downloadAllConversations } from "@/lib/team-files";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Menu, X } from "lucide-react";
@@ -202,6 +203,7 @@ function Shell() {
   // Kept deliberately small; every panel already closes on Esc.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isCompositionKey(e)) return;
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const bots = state.bots.filter((b) => !b.hidden);

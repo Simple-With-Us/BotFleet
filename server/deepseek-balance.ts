@@ -19,6 +19,8 @@ export type DeepSeekBalanceSnapshot = {
    * not include the field. */
   availability: "available" | "exhausted" | "unknown";
   fetchedAt: number;
+  /** Actual non-success response status, absent on local and network failures. */
+  httpStatus?: number;
   /** Set when the key is missing, the request failed, or the response was
    * not parseable. The UI hides the chip when this is set. */
   error: string | null;
@@ -111,7 +113,10 @@ async function fetchOnce(key: string, url: string, signal: AbortSignal): Promise
         toppedUpUsd: null,
         availability: "unknown",
         fetchedAt: now,
-        error: `HTTP ${response.status}`,
+        httpStatus: response.status,
+        error: response.status === 429
+          ? "DeepSeek is rate limiting balance requests (HTTP 429)."
+          : `HTTP ${response.status}`,
       };
     }
     const body = await readProviderJson(response, PROVIDER_MODELS_MAX_BYTES).catch(() => null);

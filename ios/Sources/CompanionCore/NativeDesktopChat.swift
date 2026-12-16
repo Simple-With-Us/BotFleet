@@ -23,16 +23,19 @@ public final class NativeMacRuntimeHost: @unchecked Sendable {
         /// runtime opened.  Await its value to know which bots have a
         /// native profile and driver.
         public let registration: Task<MacBotRegistrationReport, Never>
+        public let macSendQueue: NativeMacSendQueue
         private let companionChat: NativeCompanionChat
 
         fileprivate init(
             database: DatabaseService, runtime: NativeMacCompanionRuntime,
-            registration: Task<MacBotRegistrationReport, Never>, companionChat: NativeCompanionChat
+            registration: Task<MacBotRegistrationReport, Never>, companionChat: NativeCompanionChat,
+            macSendQueue: NativeMacSendQueue
         ) {
             self.database = database
             self.runtime = runtime
             self.registration = registration
             self.companionChat = companionChat
+            self.macSendQueue = macSendQueue
         }
 
         /// Attaches paired chat to this host's existing server without changing its configuration.
@@ -72,8 +75,16 @@ public final class NativeMacRuntimeHost: @unchecked Sendable {
             return await runtime.registerStoredBots()
         }
         let chat = NativeDesktopChat(database: database, runtime: runtime, registration: { await registration.value })
+        let coordinator = runtime.runtime.engineCoordinator
+        let queue = NativeMacSendQueue(
+            database: database,
+            waitForIdle: { await coordinator.waitForNativeMacQueueIdle(botId: $0) },
+            stopDispatch: { await coordinator.cancelTurn(threadId: $0, userMessageId: $1) },
+            dispatch: { try await chat.sendQueued($0, authorization: $1) }
+        )
         let value = Opened(
-            database: database, runtime: runtime, registration: registration, companionChat: chat.makeCompanionChat()
+            database: database, runtime: runtime, registration: registration,
+            companionChat: chat.makeCompanionChat(), macSendQueue: queue
         )
         opened = value
         return value
@@ -134,7 +145,7 @@ public enum NativeDesktopBotManagementError: LocalizedError, Equatable, Sendable
 
     public var errorDescription: String? {
         switch self {
-        case .unsupportedProfileFields: return "This Mac can edit the bot’s name, title, description, notifications, and model."
+        case .unsupportedProfileFields: return "This Mac can edit the bot’s name, title, description, notifications, model, and built-in avatar."
         case .invalidName: return "Enter a bot name of up to 100 characters."
         case .profileTooLong: return "Keep the title within 200 characters and the description within 4,000 characters."
         case .invalidModelSelection: return "Choose an engine and a model for this bot."
@@ -381,6 +392,17 @@ public struct NativeDesktopChat: Sendable {
             botId: botId, threadId: threadId, text: text, foreground: runtime.foregroundChat
         )
         return windowFrames(from: events, threadId: threadId)
+    }
+
+    public func isBusy(botId: String) async -> Bool {
+        await runtime.runtime.engineCoordinator.isNativeMacQueueBotBusy(botId: botId)
+    }
+
+    fileprivate func sendQueued(
+        _ record: NativeMacQueueRecord, authorization: NativeMacQueueAuthorization
+    ) async throws -> AsyncStream<Frame> {
+        let events = try await service.sendFromMacQueue(record, authorization: authorization)
+        return windowFrames(from: events, threadId: record.entry.threadId)
     }
 
     private func windowFrames(

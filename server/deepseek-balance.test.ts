@@ -59,6 +59,18 @@ describe("getDeepSeekBalance", () => {
     const result = await mod.getDeepSeekBalance("sk-bad", "https://api.deepseek.com");
     expect(result.error).toBe("HTTP 401");
     expect(result.balanceUsd).toBeNull();
+    expect(result.httpStatus).toBe(401);
+  });
+
+  it("reports a throttled balance read without treating the plan as exhausted", async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ is_available: false }, { status: 429 }));
+    const mod = await loadModule();
+    const result = await mod.getDeepSeekBalance("fixture-only", "https://deepseek.example.test");
+    expect(result).toMatchObject({
+      availability: "unknown", balanceUsd: null, httpStatus: 429,
+      error: "DeepSeek is rate limiting balance requests (HTTP 429).",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("normalizes a host without a scheme to https", async () => {
@@ -106,7 +118,7 @@ describe("getDeepSeekBalance", () => {
 
   it.each([
     { status: 200, error: "malformed response" },
-    { status: 429, error: "HTTP 429" },
+    { status: 429, error: "DeepSeek is rate limiting balance requests (HTTP 429)." },
   ])("cancels a rejected balance body (HTTP $status)", async ({ status, error }) => {
     const cancel = vi.fn();
     fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({

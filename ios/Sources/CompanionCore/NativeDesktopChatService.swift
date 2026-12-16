@@ -241,17 +241,30 @@ public actor NativeDesktopChatService {
                        foreground: foreground)
     }
 
+    func sendFromMacQueue(
+        _ record: NativeMacQueueRecord, authorization: NativeMacQueueAuthorization
+    ) async throws -> AsyncStream<TurnEvent> {
+        try await send(
+            botId: record.entry.botId, threadId: record.entry.threadId, text: record.prompt, roomId: nil,
+            origin: .queuedMac(userMessageId: record.entry.id, authorization: authorization)
+        )
+    }
+
     private func send(
         botId: String, threadId: String, text: String, roomId: String?, origin: NativeTurnOrigin,
         foreground: NativeForegroundChatActivity? = nil
     ) async throws -> AsyncStream<TurnEvent> {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
+        func refuseSend(_ error: NativeDesktopChatError) async throws -> Never {
+            if origin.isQueuedMac { throw error }
+            try await refuse(error, on: threadId, botId: botId, roomId: roomId)
+        }
         guard let profile = await executionContext.registeredProfile(forBotId: botId) else {
-            try await refuse(.botNotRegistered(botId: botId), on: threadId, botId: botId, roomId: roomId)
+            try await refuseSend(.botNotRegistered(botId: botId))
         }
         guard let thread = try await database.loadThread(id: threadId) else {
-            try await refuse(.threadNotOwned(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
+            try await refuseSend(.threadNotOwned(threadId: threadId))
         }
         if let roomId {
             // A room's thread belongs to the room, and only a member of
@@ -259,34 +272,36 @@ public actor NativeDesktopChatService {
             guard let room = try await loadRoom(id: roomId),
                   room.threadId == threadId,
                   room.memberIds.contains(botId) else {
-                try await refuse(.roomNotOwned(roomId: roomId), on: threadId, botId: botId, roomId: roomId)
+                try await refuseSend(.roomNotOwned(roomId: roomId))
             }
         } else if thread.botId != botId {
-            try await refuse(.threadNotOwned(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
+            try await refuseSend(.threadNotOwned(threadId: threadId))
         }
         if roomId == nil { try await database.requireWritableDesktopThread(botId: botId, threadId: threadId) }
 
         var resolvedOrigin = origin
-        if origin.isMacWindow {
+        if origin.isMacWindow || origin.isQueuedMac {
             guard profile.id.utf8.elementsEqual(botId.utf8), thread.id.utf8.elementsEqual(threadId.utf8),
                   thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
                 throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
             }
-            resolvedOrigin = if profile.threadId.utf8.elementsEqual(threadId.utf8),
-                                await storedMainThreadMatches(threadId, botId: botId) {
-                .macWindow
-            } else {
-                .unscoped
+            if origin.isMacWindow {
+                resolvedOrigin = if profile.threadId.utf8.elementsEqual(threadId.utf8),
+                                    await storedMainThreadMatches(threadId, botId: botId) {
+                    .macWindow
+                } else {
+                    .unscoped
+                }
             }
         }
 
         let input: TurnInput
         switch try await executionContext.resolveDesktopTurn(botId: botId, thread: thread, prompt: prompt) {
         case .held(let reason):
-            try await refuse(.held(reason), on: threadId, botId: botId, roomId: roomId)
+            try await refuseSend(.held(reason))
         case .ready(let prepared):
             guard prepared.botId.utf8.elementsEqual(botId.utf8), prepared.threadId.utf8.elementsEqual(threadId.utf8) else {
-                try await refuse(.held(.credentialsUnavailable), on: threadId, botId: botId, roomId: roomId)
+                try await refuseSend(.held(.credentialsUnavailable))
             }
             input = prepared
         }
@@ -295,7 +310,7 @@ public actor NativeDesktopChatService {
         do {
             turnId = try await beginNativeWork(botId: botId)
         } catch let error as NativeDesktopChatError {
-            try await refuse(error, on: threadId, botId: botId, roomId: roomId)
+            try await refuseSend(error)
         }
 
         let upstream: AsyncStream<TurnEvent>
@@ -304,9 +319,12 @@ public actor NativeDesktopChatService {
             upstream = try await engineCoordinator.sendTurn(input: input, origin: resolvedOrigin, foreground: foreground)
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
-            try await refuse(.turnAlreadyActive(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
+            let error = NativeDesktopChatError.turnAlreadyActive(threadId: threadId)
+            if origin.isMacWindow { throw error }
+            try await refuseSend(error)
         } catch {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
+            if origin.isQueuedMac { throw error }
             // A refused receipt cannot add a notice to a conversation that changed owners.
             if case .threadNotOwned? = error as? NativeDesktopChatError { throw error }
             if case .threadArchived? = error as? NativeDesktopChatError { throw error }

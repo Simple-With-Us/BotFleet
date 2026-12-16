@@ -477,6 +477,25 @@ public actor DatabaseService {
             SELECT RAISE(ABORT, 'Room threads cannot be used as a bot main thread');
         END;
 
+        CREATE TABLE IF NOT EXISTS native_mac_send_queue (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            submission_id TEXT NOT NULL UNIQUE,
+            bot_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            draft TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            attachment_count INTEGER NOT NULL,
+            enqueued_at REAL NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('waiting', 'claimed', 'blocked', 'committed', 'interrupted', 'settled', 'cancelled')),
+            failure TEXT,
+            outcome TEXT,
+            revision INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS native_mac_queue_fifo ON native_mac_send_queue(bot_id, sequence)
+            WHERE state IN ('waiting', 'claimed', 'blocked', 'committed', 'interrupted');
+
         CREATE TABLE IF NOT EXISTS rooms (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -533,6 +552,13 @@ public actor DatabaseService {
         }
         if try !tableHasColumn("snoozed_until", inTable: "bots") {
             try execute(sql: "ALTER TABLE bots ADD COLUMN snoozed_until REAL;")
+        }
+        if try !tableHasColumn("revision", inTable: "native_mac_send_queue") {
+            try nativeMacQueueTransaction {
+                if try !tableHasColumn("revision", inTable: "native_mac_send_queue") {
+                    try execute(sql: "ALTER TABLE native_mac_send_queue ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;")
+                }
+            }
         }
         try ensureMessageTriggers()
     }
@@ -838,9 +864,10 @@ public actor DatabaseService {
     private func writeDesktopBotProfile(id: String, patch: BotProfilePatch, paired: Bool) throws {
         let encoded = try JSONEncoder().encode(patch)
         let fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
-        var editable: Set<String> = ["name", "title", "description", "notifications"]
+        var editable: Set<String> = ["name", "title", "description", "notifications", "avatarCrop"]
         if !paired { editable.insert("modelSelection") }
-        guard let fields, Set(fields.keys).isSubset(of: editable), !paired || !fields.isEmpty else {
+        guard let fields, Set(fields.keys).isSubset(of: editable), !paired || !fields.isEmpty,
+              patch.avatarCrop?.isNativeProfileChoice != false else {
             throw NativeDesktopBotManagementError.unsupportedProfileFields
         }
         if let name = patch.name,
@@ -911,6 +938,9 @@ public actor DatabaseService {
                 if try hasBlockingDesktopThreadWait(botId: botId, threadId: threadId) {
                     throw NativeDesktopThreadArchiveError.working
                 }
+                if try hasUnfinishedNativeMacSends(botId: botId, threadId: threadId) {
+                    throw NativeDesktopThreadArchiveError.working
+                }
                 let archivedAt = now.timeIntervalSince1970 * 1000
                 guard archivedAt.isFinite else { throw NativeDesktopThreadArchiveError.unavailable }
                 task.archivedAt = archivedAt
@@ -979,6 +1009,7 @@ public actor DatabaseService {
     func deleteDesktopBot(id: String) throws {
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
+            if try hasUnfinishedNativeMacSends(botId: id) { throw NativeMacQueueError.unfinished }
             guard try executeBotMutation("DELETE FROM bots WHERE id = ?1;", id: id) == 1 else {
                 throw DatabaseError.notFound
             }
@@ -1269,23 +1300,49 @@ public actor DatabaseService {
 
     /// Recheck the paired conversation and claim the prompt in one transaction.
     /// A deleted conversation cannot be recreated by an in-flight send.
-    func claimCompanionPrompt(_ message: MessageRecord, botId: String, roomId: String?) throws -> CompanionPromptClaim {
+    func claimCompanionPrompt(
+        _ message: MessageRecord, botId: String, roomId: String?,
+        nativeMacQueueAuthorization: NativeMacQueueAuthorization? = nil
+    ) throws -> CompanionPromptClaim {
         guard !message.id.isEmpty, !message.id.utf8.contains(0) else { return .invalidMessageId }
+        let fromNativeMacQueue = nativeMacQueueAuthorization != nil
+        if !fromNativeMacQueue, message.id.hasPrefix(NativeMacQueuedSend.messageIDPrefix) { return .invalidMessageId }
         guard !message.threadId.isEmpty, !message.threadId.utf8.contains(0),
               !botId.isEmpty, !botId.utf8.contains(0),
               roomId.map({ !$0.isEmpty && !$0.utf8.contains(0) }) ?? true else { return .conversationUnavailable }
         try Task.checkCancellation()
         try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
         do {
-            let claim: CompanionPromptClaim
-            if try canClaimCompanionPrompt(threadId: message.threadId, botId: botId, roomId: roomId) {
-                try Task.checkCancellation()
-                claim = try writeMessage(message, insertOnly: true) ? .stored : .duplicate
-            } else {
-                claim = .conversationUnavailable
+            guard try canClaimCompanionPrompt(threadId: message.threadId, botId: botId, roomId: roomId) else {
+                try execute(sql: "COMMIT;")
+                return .conversationUnavailable
             }
-            try execute(sql: "COMMIT;")
-            return claim
+            if fromNativeMacQueue {
+                try requireWritableDesktopThread(botId: botId, threadId: message.threadId)
+                guard roomId == nil, message.role == "user", message.kind == "text",
+                      let queued = try loadNativeMacQueue(id: message.id), queued.entry.state == .claimed,
+                      queued.entry.botId.utf8.elementsEqual(botId.utf8),
+                      queued.entry.threadId.utf8.elementsEqual(message.threadId.utf8),
+                      queued.prompt.utf8.elementsEqual(message.content.utf8) else {
+                    throw NativeMacQueueError.conflict
+                }
+            }
+            func commitPrompt() throws -> CompanionPromptClaim {
+                try Task.checkCancellation()
+                let claim: CompanionPromptClaim = try writeMessage(message, insertOnly: true) ? .stored : .duplicate
+                if fromNativeMacQueue, case .stored = claim {
+                    let changed = try changeNativeMacQueue("""
+                        UPDATE native_mac_send_queue
+                        SET state = 'committed', draft = '', prompt = '', failure = NULL
+                        WHERE id = ? AND state = 'claimed';
+                        """, [message.id])
+                    guard changed == 1 else { throw NativeMacQueueError.conflict }
+                }
+                try execute(sql: "COMMIT;")
+                return claim
+            }
+            if let nativeMacQueueAuthorization { return try nativeMacQueueAuthorization.whileOpen(commitPrompt) }
+            return try commitPrompt()
         } catch {
             try? execute(sql: "ROLLBACK;")
             throw error
@@ -3462,5 +3519,299 @@ public actor DatabaseService {
             return 0
         }
         return size.uint64Value
+    }
+}
+
+extension DatabaseService {
+    private static let unfinishedNativeMacSend = "state IN ('waiting', 'claimed', 'blocked', 'committed', 'interrupted')"
+
+    func acquireNativeMacQueueLease() throws -> NativeMacQueueLease? {
+        guard databasePath != ":memory:" else { return nil }
+        return try NativeMacQueueLease(databaseURL: URL(fileURLWithPath: databasePath))
+    }
+
+    private func hasUnfinishedNativeMacSends(botId: String, threadId: String? = nil) throws -> Bool {
+        let scope = threadId == nil ? "bot_id = ?" : "bot_id = ? AND thread_id = ?"
+        let ids = [botId] + (threadId.map { [$0] } ?? [])
+        return try withNativeMacQueueStatement("""
+            SELECT 1 FROM native_mac_send_queue
+            WHERE \(scope) AND \(Self.unfinishedNativeMacSend) LIMIT 1;
+            """, ids) { statement in
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW: return true
+            case SQLITE_DONE: return false
+            default: throw DatabaseError.stepFailed("Could not check the Mac message queue")
+            }
+        }
+    }
+
+    func nativeMacQueueAttachmentStore() -> NativeMacChatAttachmentStore? {
+        guard databasePath != ":memory:" else { return nil }
+        let directory = URL(fileURLWithPath: databasePath).deletingLastPathComponent()
+        return NativeMacChatAttachmentStore(directory: directory.appendingPathComponent("attachments", isDirectory: true))
+    }
+
+    func enqueueNativeMacSend(
+        submissionID: UUID, botId: String, threadId: String, text: String,
+        prompt: String, attachmentCount: Int, digest: String, authorization: NativeMacQueueAuthorization? = nil
+    ) throws -> (row: NativeMacQueueRecord, inserted: Bool) {
+        try nativeMacQueueTransaction(authorization: authorization) {
+            let id = NativeMacQueuedSend.messageID(for: submissionID)
+            if let prior = try loadNativeMacQueue(id: id) { return (prior, false) }
+            try requireWritableDesktopThread(botId: botId, threadId: threadId)
+            guard try containsBot(id: botId), try loadMessage(id: id) == nil else { throw NativeMacQueueError.conflict }
+            let capacity = try nativeMacQueueCapacity()
+            guard capacity.count < Int64(NativeMacSendQueue.countLimit),
+                  capacity.bytes + Int64(prompt.utf8.count) <= Int64(NativeMacSendQueue.byteLimit) else {
+                throw NativeMacQueueError.full
+            }
+            let at = Date().timeIntervalSince1970 * 1000
+            _ = try changeNativeMacQueue("""
+                INSERT INTO native_mac_send_queue
+                    (id, submission_id, bot_id, thread_id, draft, prompt, digest, attachment_count, enqueued_at, state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting');
+                """, [id, submissionID.uuidString, botId, threadId, text, prompt, digest, String(attachmentCount), String(at)])
+            guard let saved = try loadNativeMacQueue(id: id) else { throw DatabaseError.notFound }
+            return (saved, true)
+        }
+    }
+
+    func loadNativeMacQueue(id: String) throws -> NativeMacQueueRecord? {
+        try readNativeMacQueue(where: "id = ?", values: [id]).first
+    }
+
+    func editNativeMacSend(
+        _ expected: NativeMacQueueRecord, text: String, prompt: String, authorization: NativeMacQueueAuthorization
+    ) throws -> Bool {
+        try nativeMacQueueTransaction(authorization: authorization) {
+            let shown = expected.entry
+            guard let current = try loadNativeMacQueue(id: shown.id),
+                  current.entry.matchesWaiting(shown),
+                  current.prompt.utf8.elementsEqual(expected.prompt.utf8), current.digest == expected.digest,
+                  shown.revision < Int64.max, try loadMessage(id: shown.id) == nil else { return false }
+            try requireWritableDesktopThread(botId: shown.botId, threadId: shown.threadId)
+            let capacity = try nativeMacQueueCapacity(excluding: shown.id)
+            guard capacity.bytes + Int64(prompt.utf8.count) <= Int64(NativeMacSendQueue.byteLimit) else {
+                throw NativeMacQueueError.full
+            }
+            return try changeNativeMacQueue("""
+                UPDATE native_mac_send_queue SET draft = ?, prompt = ?, revision = revision + 1
+                WHERE id = ? AND state = 'waiting' AND revision = ?
+                    AND CAST(draft AS BLOB) = CAST(? AS BLOB) AND CAST(prompt AS BLOB) = CAST(? AS BLOB);
+                """, [text, prompt, shown.id, String(shown.revision), shown.text, expected.prompt]) == 1
+        }
+    }
+
+    private func nativeMacQueueCapacity(excluding id: String = "") throws -> (count: Int64, bytes: Int64) {
+        try withNativeMacQueueStatement("""
+            SELECT COUNT(*), COALESCE(SUM(length(CAST(prompt AS BLOB))), 0)
+            FROM native_mac_send_queue WHERE \(Self.unfinishedNativeMacSend) AND id <> ?;
+            """, [id]) { statement in
+            guard sqlite3_step(statement) == SQLITE_ROW else {
+                throw DatabaseError.stepFailed("Could not check the Mac message queue")
+            }
+            return (sqlite3_column_int64(statement, 0), sqlite3_column_int64(statement, 1))
+        }
+    }
+
+    func pendingNativeMacQueue() throws -> [NativeMacQueueRecord] {
+        try readNativeMacQueue(where: Self.unfinishedNativeMacSend).map { record in
+            let entry = record.entry
+            guard entry.state == .committed || entry.state == .interrupted,
+                  let receipt = try loadMessage(id: entry.id),
+                  receipt.threadId.utf8.elementsEqual(entry.threadId.utf8), receipt.role == "user", receipt.kind == "text"
+            else { return record }
+            let reviewEntry = NativeMacQueuedSend(
+                id: entry.id, submissionID: entry.submissionID, botId: entry.botId, threadId: entry.threadId,
+                text: ChatAttachments.split(receipt.content).display, attachmentCount: entry.attachmentCount,
+                at: entry.at, state: entry.state, failureMessage: entry.failureMessage, revision: entry.revision
+            )
+            return NativeMacQueueRecord(entry: reviewEntry, prompt: record.prompt, digest: record.digest, outcome: record.outcome)
+        }
+    }
+
+    func recoverNativeMacQueue() throws -> [NativeMacQueueRecord] {
+        try nativeMacQueueTransaction {
+            // An uncertain claim is never automatically attempted on restart.
+            _ = try changeNativeMacQueue("""
+                UPDATE native_mac_send_queue SET state = 'blocked', failure = ?
+                WHERE state = 'claimed';
+                """, ["This Mac stopped while starting this message.\u{00A0} Retry or remove it from the queue."])
+            _ = try changeNativeMacQueue("""
+                UPDATE native_mac_send_queue SET state = 'interrupted', failure = ?
+                WHERE state = 'committed';
+                """, [NativeMacQueuedSend.interruptedCopy])
+            return try pendingNativeMacQueue()
+        }
+    }
+
+    func claimNativeMacSend(botId: String) throws -> NativeMacQueueRecord? {
+        try nativeMacQueueTransaction {
+            guard let next = try readNativeMacQueue(
+                where: "bot_id = ? AND \(Self.unfinishedNativeMacSend)", values: [botId], limitOne: true
+            ).first, next.entry.state == .waiting else { return nil }
+            guard next.entry.revision < Int64.max else { throw NativeMacQueueError.conflict }
+            let claimed = try changeNativeMacQueue(
+                "UPDATE native_mac_send_queue SET state = 'claimed', revision = revision + 1 WHERE id = ? AND state = 'waiting';",
+                [next.entry.id]
+            )
+            guard claimed == 1 else { throw NativeMacQueueError.conflict }
+            return try loadNativeMacQueue(id: next.entry.id)
+        }
+    }
+
+    func finishUncommittedNativeMacSend(id: String, failure: String?) throws {
+        if let failure {
+            _ = try changeNativeMacQueue(
+                "UPDATE native_mac_send_queue SET state = 'blocked', failure = ? WHERE id = ? AND state = 'claimed';",
+                [failure, id]
+            )
+        } else {
+            _ = try changeNativeMacQueue(
+                "UPDATE native_mac_send_queue SET state = 'waiting' WHERE id = ? AND state = 'claimed';", [id]
+            )
+        }
+    }
+
+    func settleNativeMacSend(id: String, outcome: NativeMacQueueOutcome) throws {
+        let changed = try changeNativeMacQueue("""
+            UPDATE native_mac_send_queue SET state = 'settled', outcome = ? WHERE id = ? AND state = 'committed';
+            """, [outcome.rawValue, id])
+        if changed == 1 { return }
+        guard try loadNativeMacQueue(id: id)?.outcome == outcome else { throw NativeMacQueueError.conflict }
+    }
+
+    func acknowledgeNativeMacSend(botId: String, threadId: String, id: String, allowStalled: Bool) throws -> Bool {
+        try nativeMacQueueTransaction {
+            guard let record = try loadNativeMacQueue(id: id),
+                  record.entry.botId.utf8.elementsEqual(botId.utf8), record.entry.threadId.utf8.elementsEqual(threadId.utf8),
+                  record.entry.state == .interrupted || (allowStalled && record.entry.state == .committed)
+            else { return false }
+            return try changeNativeMacQueue("""
+                UPDATE native_mac_send_queue
+                SET state = 'settled', outcome = 'interrupted', failure = NULL
+                WHERE id = ? AND state = ?;
+                """, [id, record.entry.state.rawValue]) == 1
+        }
+    }
+
+    func cancelNativeMacSend(
+        botId: String, threadId: String, id: String, allowStalled: Bool = false
+    ) throws -> NativeMacQueueRecord? {
+        try nativeMacQueueTransaction {
+            guard let record = try loadNativeMacQueue(id: id),
+                  record.entry.botId.utf8.elementsEqual(botId.utf8), record.entry.threadId.utf8.elementsEqual(threadId.utf8),
+                  record.entry.state == .waiting || record.entry.state == .blocked
+                    || (allowStalled && record.entry.state == .claimed),
+                  try loadMessage(id: id) == nil else { return nil }
+            if allowStalled, try !isNativeMacQueueHead(botId: botId, id: id) { return nil }
+            let changed = try changeNativeMacQueue("""
+                UPDATE native_mac_send_queue SET state = 'cancelled', draft = '', prompt = '', failure = NULL
+                WHERE id = ? AND state = ?;
+                """, [id, record.entry.state.rawValue])
+            return changed == 1 ? record : nil
+        }
+    }
+
+    func retryNativeMacSend(botId: String, threadId: String, id: String, allowStalled: Bool = false) throws -> Bool {
+        try nativeMacQueueTransaction {
+            guard let record = try loadNativeMacQueue(id: id),
+                  record.entry.botId.utf8.elementsEqual(botId.utf8), record.entry.threadId.utf8.elementsEqual(threadId.utf8),
+                  try loadMessage(id: id) == nil else { return false }
+            let state = record.entry.state
+            let retryable = state == .blocked || (allowStalled && (state == .waiting || state == .claimed))
+            guard retryable, record.entry.revision < Int64.max else { return false }
+            if allowStalled, try !isNativeMacQueueHead(botId: botId, id: id) { return false }
+            try requireWritableDesktopThread(botId: botId, threadId: threadId)
+            return try changeNativeMacQueue("""
+                UPDATE native_mac_send_queue SET state = 'waiting', failure = NULL, revision = revision + 1
+                WHERE id = ? AND state = ?;
+                """, [id, state.rawValue]) == 1
+        }
+    }
+
+    private func isNativeMacQueueHead(botId: String, id: String) throws -> Bool {
+        try readNativeMacQueue(
+            where: "bot_id = ? AND \(Self.unfinishedNativeMacSend)", values: [botId], limitOne: true
+        ).first?.entry.id.utf8.elementsEqual(id.utf8) == true
+    }
+
+    private func nativeMacQueueTransaction<Value>(
+        authorization: NativeMacQueueAuthorization? = nil, _ operation: () throws -> Value
+    ) throws -> Value {
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let value = try operation()
+            func commit() throws {
+                try Task.checkCancellation()
+                try execute(sql: "COMMIT;")
+            }
+            if let authorization { try authorization.whileOpen(commit) } else { try commit() }
+            return value
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func readNativeMacQueue(
+        where predicate: String, values: [String] = [], limitOne: Bool = false
+    ) throws -> [NativeMacQueueRecord] {
+        try withNativeMacQueueStatement("""
+            SELECT id, submission_id, bot_id, thread_id, draft, prompt, digest, attachment_count,
+                enqueued_at, state, failure, outcome, revision
+            FROM native_mac_send_queue WHERE \(predicate) ORDER BY sequence\(limitOne ? " LIMIT 1" : "");
+            """, values) { statement in
+            var rows: [NativeMacQueueRecord] = []
+            var result = sqlite3_step(statement)
+            while result == SQLITE_ROW {
+                func text(_ column: Int32) -> String { String(cString: sqlite3_column_text(statement, column)) }
+                guard let submissionID = UUID(uuidString: text(1)),
+                      let state = NativeMacQueuedSend.State(rawValue: text(9)),
+                      sqlite3_column_type(statement, 12) == SQLITE_INTEGER,
+                      sqlite3_column_int64(statement, 12) >= 0 else {
+                    throw DatabaseError.stepFailed("The Mac message queue contains an unreadable entry")
+                }
+                let entry = NativeMacQueuedSend(
+                    id: text(0), submissionID: submissionID, botId: text(2), threadId: text(3), text: text(4),
+                    attachmentCount: Int(sqlite3_column_int64(statement, 7)), at: sqlite3_column_double(statement, 8),
+                    state: state, failureMessage: sqlite3_column_text(statement, 10).map { String(cString: $0) },
+                    revision: sqlite3_column_int64(statement, 12)
+                )
+                let outcome = sqlite3_column_text(statement, 11).flatMap {
+                    NativeMacQueueOutcome(rawValue: String(cString: $0))
+                }
+                rows.append(NativeMacQueueRecord(entry: entry, prompt: text(5), digest: text(6), outcome: outcome))
+                result = sqlite3_step(statement)
+            }
+            guard result == SQLITE_DONE else { throw DatabaseError.stepFailed("Could not read the Mac message queue") }
+            return rows
+        }
+    }
+
+    private func changeNativeMacQueue(_ sql: String, _ values: [String]) throws -> Int32 {
+        try withNativeMacQueueStatement(sql, values) { statement in
+            guard let db, sqlite3_step(statement) == SQLITE_DONE else {
+                throw DatabaseError.stepFailed("Could not update the Mac message queue")
+            }
+            return sqlite3_changes(db)
+        }
+    }
+
+    private func withNativeMacQueueStatement<Value>(
+        _ sql: String, _ values: [String], run: (OpaquePointer) throws -> Value
+    ) throws -> Value {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(statement) }
+        for (index, value) in values.enumerated() {
+            guard sqlite3_bind_text(statement, Int32(index + 1), (value as NSString).utf8String, -1, SQLITE_TRANSIENT) == SQLITE_OK
+            else { throw DatabaseError.executionFailed("Could not bind the Mac message queue entry") }
+        }
+        return try run(statement)
     }
 }

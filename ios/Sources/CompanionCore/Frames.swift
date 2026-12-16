@@ -75,6 +75,7 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
     public let title: String
     public let description: String
     public let notifications: Bool
+    public let avatarCrop: AvatarCrop?
 
     static func isValidBotId(_ id: String) -> Bool {
         (1...200).contains(id.utf8.count) && id.unicodeScalars.allSatisfy {
@@ -89,6 +90,7 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
         title = bot.title
         description = bot.description
         notifications = bot.notifications
+        avatarCrop = bot.avatarCrop.flatMap { $0.isNativeProfileChoice ? $0 : nil }
     }
 
     func applying(to bot: Bot) -> Bot {
@@ -98,6 +100,7 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
         result.title = title
         result.description = description
         result.notifications = notifications
+        if let avatarCrop, avatarCrop.isNativeProfileChoice { result.avatarCrop = avatarCrop }
         return result
     }
 }

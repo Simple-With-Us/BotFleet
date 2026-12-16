@@ -916,6 +916,7 @@ struct NativeDesktopChatTests {
         defer { fixture.cleanup() }
         var raw = try #require(try JSONSerialization.jsonObject(with: Data(Self.botJSON(id: "bot-a", threadId: "thread-a").utf8)) as? [String: Any])
         raw["futureSetting"] = ["enabled": true, "mode": "fixture"]
+        raw["avatarUrl"] = "/api/avatars/existing-fixture.png"
         try await fixture.database.upsertBot(StoredBotRecord(id: "bot-a", name: "bot-a", threadId: "thread-a",
             createdAt: 1, rawJSON: String(decoding: try JSONSerialization.data(withJSONObject: raw), as: UTF8.self)))
         try await fixture.register("bot-a", thread: "thread-a")
@@ -932,6 +933,22 @@ struct NativeDesktopChatTests {
         #expect(renamed.messages == nil)
         let updated = try await chat.updateProfile(botId: "bot-a", patch: .init(description: "Checks drafts"))
         #expect(updated.name == "Ada" && updated.description == "Checks drafts")
+        let television = try await chat.updateProfile(botId: "bot-a", patch: .init(avatarCrop: .tvface))
+        #expect(television.avatarCrop == .tvface)
+        #expect(television.name == "Ada")
+        for crop in [AvatarCrop.circle, .rounded, .square] {
+            await #expect(throws: NativeDesktopBotManagementError.unsupportedProfileFields) {
+                _ = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Discarded", avatarCrop: crop))
+            }
+        }
+        await #expect(throws: NativeDesktopBotManagementError.unsupportedProfileFields) {
+            _ = try await chat.updateProfile(botId: "bot-a", patch: .init(
+                name: "Discarded", avatarUrl: .set("/api/avatars/new-fixture.png"), avatarCrop: .mascot
+            ))
+        }
+        let mascot = try await chat.updateProfile(botId: "bot-a", patch: .init(avatarCrop: .mascot))
+        #expect(mascot.avatarCrop == .mascot)
+        #expect(mascot.name == "Ada")
         await #expect(throws: NativeDesktopBotManagementError.unsupportedProfileFields) {
             _ = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Discarded", autoApprove: true))
         }
@@ -954,6 +971,8 @@ struct NativeDesktopChatTests {
         let object = try #require(try JSONSerialization.jsonObject(with: Data(saved.rawJSON.utf8)) as? [String: Any])
         #expect(saved.name == "Ada" && object["name"] as? String == "Ada")
         #expect((object["futureSetting"] as? [String: Any])?["mode"] as? String == "fixture")
+        #expect(object["avatarUrl"] as? String == "/api/avatars/existing-fixture.png")
+        #expect(object["avatarCrop"] as? String == "mascot")
         for thread in ["thread-a", other.threadId] {
             #expect(try await reopened.loadMessages(forThread: thread).map(\.content) == [thread])
         }

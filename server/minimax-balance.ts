@@ -136,6 +136,8 @@ export type MiniMaxBalanceSnapshot = {
   /** Epoch ms the "general" model's weekly window resets. */
   weeklyResetsAt: number | null;
   fetchedAt: number;
+  /** Actual non-success response status, absent on local and network failures. */
+  httpStatus?: number;
   /** Set when the key is missing, the request failed, or the response was
    *  not parseable. The UI hides quota detail when this is set, the same
    *  contract deepseek-balance.ts uses. */
@@ -398,7 +400,10 @@ async function fetchOnce(key: string, url: string | undefined, signal: AbortSign
     });
     if (!response.ok) {
       cancelProviderBody(response);
-      return emptySnapshot(now, `HTTP ${response.status}`);
+      const error = response.status === 429
+        ? "MiniMax is rate limiting usage requests (HTTP 429)."
+        : `HTTP ${response.status}`;
+      return { ...emptySnapshot(now, error), httpStatus: response.status };
     }
     const body = await readProviderJson(response, PROVIDER_MODELS_MAX_BYTES).catch(() => null);
     if (!body || typeof body !== "object") return emptySnapshot(now, "malformed response");

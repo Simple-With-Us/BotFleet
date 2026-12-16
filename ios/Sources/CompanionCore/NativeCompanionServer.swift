@@ -1660,13 +1660,20 @@ public actor NativeCompanionServer {
             let title: String?
             let description: String?
             let notifications: Bool?
+            // Write validation uses the raw string. AvatarCrop's tolerant wire
+            // decoder defaults new or unknown values for roster reads.
+            let avatarCrop: String?
         }
         guard request.queryItems.isEmpty, let body = request.body, body.count <= 32_768,
               let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
               !object.isEmpty, !object.values.contains(where: { $0 is NSNull }),
-              Set(object.keys).isSubset(of: ["name", "title", "description", "notifications"]),
+              Set(object.keys).isSubset(of: ["name", "title", "description", "notifications", "avatarCrop"]),
               let fields = try? JSONDecoder().decode(Fields.self, from: body) else {
-            return .error(400, "Edit only a bot’s name, title, description, or notification setting.")
+            return .error(400, "Edit only a bot’s name, title, description, notifications, or built-in avatar.")
+        }
+        let avatarCrop = fields.avatarCrop.flatMap(AvatarCrop.init(rawValue:))
+        guard fields.avatarCrop == nil || avatarCrop?.isNativeProfileChoice == true else {
+            return .error(400, "Choose Mascot or TV-Face for the bot’s avatar.")
         }
         let authorization = profileAuthorizations[deviceId] ?? NativeBotProfileAuthorization()
         profileAuthorizations[deviceId] = authorization
@@ -1674,7 +1681,7 @@ public actor NativeCompanionServer {
             let bot = try await database.updatePairedBotProfile(
                 id: botId, patch: BotProfilePatch(
                     name: fields.name, title: fields.title, description: fields.description,
-                    notifications: fields.notifications
+                    notifications: fields.notifications, avatarCrop: avatarCrop
                 ), authorization: authorization
             )
             guard authenticatedDevice(request)?.id == deviceId else {

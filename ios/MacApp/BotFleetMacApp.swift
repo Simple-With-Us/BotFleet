@@ -292,9 +292,10 @@ struct BotFleetMacApp: App {
                     .help("Choose a server’s fleet to display in this window")
                 }
 
+                let stopTarget = session.composerStopTarget
                 Button("Stop Active Turn") {
-                    guard let target = session.composerStopTarget else { return }
-                    Task { await session.stopActiveTurn(in: target) }
+                    guard let stopTarget else { return }
+                    Task { await session.stopActiveTurn(in: stopTarget) }
                 }
                 .keyboardShortcut(".", modifiers: [.command])
                 .disabled(!session.canStopActiveTurn)

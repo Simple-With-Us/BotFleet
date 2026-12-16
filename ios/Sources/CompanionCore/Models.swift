@@ -640,6 +640,8 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
 public enum AvatarCrop: String, Codable, CaseIterable, Hashable, Sendable {
     case mascot, tvface, circle, rounded, square
 
+    var isNativeProfileChoice: Bool { self == .mascot || self == .tvface }
+
     /// The desktop may gain crop modes before this app updates. Falling back
     /// keeps the complete bot/fleet payload decodable and guarantees a safe,
     /// deterministic identity image instead of dropping the agent.

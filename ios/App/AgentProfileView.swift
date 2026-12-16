@@ -186,6 +186,12 @@ struct AgentProfileView: View {
         !name.utf8.elementsEqual(baseline.name.utf8)
     }
 
+    private var nativeAvatarPreview: Bot {
+        var preview = current
+        preview.avatarCrop = crop
+        return preview
+    }
+
     var body: some View {
         Group {
             if (target == nil && !session.hasHarnessClient) || (targetIsCurrent && session.nativeChatTextOnly == false) {
@@ -199,6 +205,24 @@ struct AgentProfileView: View {
     private var nativeEditor: some View {
         NavigationStack {
             Form {
+                if canEditNativeProfile {
+                    Section("Avatar") {
+                        HStack(spacing: 12) {
+                            BotAvatarView(bot: nativeAvatarPreview, size: 44, state: .happy)
+                                .accessibilityHidden(true)
+                            Picker("Face", selection: $crop) {
+                                Text("Mascot").tag(AvatarCrop.mascot)
+                                Text("TV-Face").tag(AvatarCrop.tvface)
+                                // Keep an imported photo unchanged when saving unrelated edits.
+                                if baseline.crop != .mascot && baseline.crop != .tvface {
+                                    Text("Current Photo").tag(baseline.crop)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                    }
+                    .disabled(busy)
+                }
                 identitySection.disabled(busy || !canEditNativeProfile)
                 if !targetIsCurrent {
                     Section {
@@ -1335,9 +1359,11 @@ struct AgentProfileView: View {
             title: title.utf8.elementsEqual(baseline.title.utf8) ? nil : title.trimmingCharacters(in: .whitespacesAndNewlines),
             description: description.utf8.elementsEqual(baseline.description.utf8)
                 ? nil : description.trimmingCharacters(in: .whitespacesAndNewlines),
-            notifications: notifications == baseline.notifications ? nil : notifications
+            notifications: notifications == baseline.notifications ? nil : notifications,
+            avatarCrop: crop == baseline.crop ? nil : crop
         )
-        guard patch.name != nil || patch.title != nil || patch.description != nil || patch.notifications != nil else {
+        guard patch.name != nil || patch.title != nil || patch.description != nil
+                || patch.notifications != nil || patch.avatarCrop != nil else {
             dismiss()
             return
         }

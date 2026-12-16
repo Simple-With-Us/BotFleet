@@ -485,14 +485,16 @@ struct NativeCompanionPairingContractTests {
 
             var macProfiles = await db.nativeBotProfileChanges().makeAsyncIterator()
             let updated = try await client.updateNativeDisplayProfile(botId: "bot-a", patch: BotProfilePatch(
-                name: "Atlas", title: "", description: "Reads the checklist", notifications: true
+                name: "Atlas", title: "", description: "Reads the checklist", notifications: true, avatarCrop: .tvface
             ))
             #expect(updated.name == "Atlas")
             #expect(updated.title.isEmpty)
             #expect(updated.notifications)
+            #expect(updated.avatarCrop == .tvface)
             #expect(updated.modelSelection == fleet.bots.first?.modelSelection)
             let macProfile = await macProfiles.next()
             #expect(macProfile?.name == "Atlas")
+            #expect(macProfile?.avatarCrop == .tvface)
 
             let streamId = try #require(cursor.split(separator: ":").first)
             let afterTurn = "\(streamId):\(try #require(initial.last?.seq))"
@@ -500,8 +502,10 @@ struct NativeCompanionPairingContractTests {
             guard case .runtime(let frame) = first[1].frame else { throw SocketFixtureError.unexpectedFrame }
             #expect(frame.type == RuntimeEvent.nativeBotProfileChanged)
             #expect(frame.nativeBotProfile?.id == "bot-a")
+            #expect(frame.nativeBotProfile?.avatarCrop == .tvface)
             state.apply(first[1])
             #expect(state.bot("bot-a")?.description == "Reads the checklist")
+            #expect(state.bot("bot-a")?.avatarCrop == .tvface)
             #expect(state.bot("bot-a")?.busy == true)
             #expect(state.viewedThreadId == "thread-task")
             #expect(state.pendingQueued["thread-task"]?.map(\.queueId) == ["unsent"])
@@ -512,13 +516,26 @@ struct NativeCompanionPairingContractTests {
             #expect(await driver.started.count == 1)
             #expect(await driver.stopped.isEmpty)
 
+            let restored = try await client.updateNativeDisplayProfile(botId: "bot-a", patch: .init(avatarCrop: .mascot))
+            #expect(restored.avatarCrop == .mascot)
+            let afterAvatar = "\(streamId):\(try #require(first[1].seq))"
+            let avatarFrames = try await Self.readSocketFrames(client: client, since: afterAvatar, count: 2)
+            state.apply(avatarFrames[1])
+            #expect(state.bot("bot-a")?.avatarCrop == .mascot)
+            #expect(state.bot("bot-a")?.busy == true)
+
             try await db.updateDesktopBotProfile(id: "bot-a", patch: BotProfilePatch(name: "Atlas Mac"))
-            let afterPhone = "\(streamId):\(try #require(first[1].seq))"
+            let afterPhone = "\(streamId):\(try #require(avatarFrames[1].seq))"
             let second = try await Self.readSocketFrames(client: client, since: afterPhone, count: 2)
             state.apply(second[1])
             #expect(state.bot("bot-a")?.name == "Atlas Mac")
             #expect(state.bot("bot-a")?.notifications == true)
+            #expect(state.bot("bot-a")?.avatarCrop == .mascot)
             #expect(try await client.fleet(messages: 0).bots.first?.name == "Atlas Mac")
+            let saved = try #require(try await db.loadBot(id: "bot-a"))
+            let raw = try #require(try JSONSerialization.jsonObject(with: Data(saved.rawJSON.utf8)) as? [String: Any])
+            #expect(raw["avatarCrop"] as? String == "mascot")
+            #expect(raw["futureProfileSetting"] as? String == "fixture-value")
             #expect(await server.revokeDevice(id: paired.device.id))
             let revoked = await #expect(throws: APIError.self) {
                 try await client.updateNativeDisplayProfile(botId: "bot-a", patch: BotProfilePatch(name: "Revoked"))
@@ -562,14 +579,24 @@ struct NativeCompanionPairingContractTests {
         #expect(await server.bindPairedChat(broker, for: db))
         #expect(try await client.chatCapabilities().supportsNativeBotProfile)
         #expect(await server.handleRequest(.init(method: "PATCH", path: path, jsonString: #"{"name":"Changed"}"#)).statusCode == 401)
+        let before = try #require(try await db.loadBot(id: "bot-a"))
         for body in [
             "{}", "[]", #"{"name":null}"#, #"{"name":"  "}"#, #"{"notifications":1}"#,
             #"{"name":"Changed","off":true}"#, #"{"modelSelection":{"instanceId":"claude","model":"sonnet"}}"#,
-            #"{"description":{"text":"Changed"}}"#
+            #"{"description":{"text":"Changed"}}"#,
+            #"{"name":"Changed","avatarCrop":"circle"}"#, #"{"name":"Changed","avatarCrop":"rounded"}"#,
+            #"{"name":"Changed","avatarCrop":"square"}"#, #"{"name":"Changed","avatarCrop":"future-style"}"#,
+            #"{"name":"Changed","avatarCrop":"Mascot"}"#, #"{"name":"Changed","avatarCrop":null}"#,
+            #"{"name":"Changed","avatarCrop":7}"#,
+            #"{"name":"Changed","avatarCrop":"tvface","avatarUrl":"/api/avatars/fixture.png"}"#,
+            #"{"name":"Changed","avatarCrop":"mascot","avatarUrl":null}"#,
+            #"{"name":"Changed","avatarCrop":"tvface","unknownSetting":true}"#,
+            #"{"name":"Changed","avatarCrop":"tvface","credential":"fixture-only"}"#
         ] {
             let response = await server.handleRequest(.init(method: "PATCH", path: path, headers: headers, jsonString: body))
             #expect(response.statusCode == 400)
         }
+        #expect(try await db.loadBot(id: "bot-a")?.rawJSON == before.rawJSON)
         #expect(await server.handleRequest(.init(
             method: "PATCH", path: "/api/bots/bot-a%2Fother/profile", headers: headers, jsonString: #"{"name":"Changed"}"#
         )).statusCode == 404)
@@ -659,7 +686,8 @@ struct NativeCompanionPairingContractTests {
         let rawBot = #"""
         {"id":"bot-a","threadId":"thread-a","name":"Ava","title":"Assistant","description":"",
         "notifications":false,"color":"#3366ff","unread":false,
-        "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
+        "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1,
+        "futureProfileSetting":"fixture-value"}
         """#
         try await db.upsertBot(StoredBotRecord(
             id: "bot-a", name: "Ava", threadId: "thread-a", createdAt: 1, rawJSON: rawBot
