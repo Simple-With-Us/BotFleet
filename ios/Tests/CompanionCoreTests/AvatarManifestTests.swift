@@ -133,16 +133,44 @@ final class AvatarManifestTests: XCTestCase {
                 hosts: hosts,
                 includeIdleAndDefaultFallback: true
             )
-            // Mac falls back to idle color shell (or default pack), not blank.
-            // Activity-face may resolve "git" while pixels stay idle until
-            // multiGifOnly stems ship in one-file packs (BF-2802 meet).
+            // The one-file chain stays on the idle shell. The situation still
+            // is a separate URL the Mac view tries before this chain.
             XCTAssertFalse(macStyle.isEmpty, state)
             XCTAssertTrue(
                 macStyle[0].absoluteString.contains("tvface-white.webp")
                     || macStyle[0].absoluteString.contains("tvface-default.webp"),
-                "Mac multiGifOnly first candidate should be idle/default shell, got \(macStyle[0])"
+                "Mac one-file chain stays on the idle shell, got \(macStyle[0])"
+            )
+            let still = TVFaceOneFilePacks.situationStillURL(color: "white", state: state)
+            XCTAssertEqual(
+                still?.absoluteString,
+                "https://fleetlink.online/TV-Face/botfleet-skins/white/stills/\(state).png",
+                state
             )
         }
+    }
+
+    func testSituationStillUsesDefaultPackForOrange() {
+        for state in ["git", "fleet", "webhook", "routine", "screen"] {
+            XCTAssertEqual(
+                TVFaceOneFilePacks.situationStillURL(color: "orange", state: state)?.absoluteString,
+                "https://fleetlink.online/TV-Face/botfleet/stills/\(state).png",
+                state
+            )
+            XCTAssertEqual(
+                TVFaceOneFilePacks.situationStillURL(color: "default", state: state)?.absoluteString,
+                "https://fleetlink.online/TV-Face/botfleet/stills/\(state).png",
+                state
+            )
+        }
+        XCTAssertEqual(
+            TVFaceOneFilePacks.situationStillURL(color: "blue", state: "git")?.absoluteString,
+            "https://fleetlink.online/TV-Face/botfleet-skins/blue/stills/git.png"
+        )
+        XCTAssertNil(TVFaceOneFilePacks.situationStillURL(color: "orange", state: "thinking"))
+        XCTAssertNil(TVFaceOneFilePacks.situationStillURL(color: "blue", state: "working"))
+        XCTAssertNil(TVFaceOneFilePacks.situationStillURL(color: "orange", state: "tools"))
+        XCTAssertNil(TVFaceOneFilePacks.situationStillURL(color: "orange", state: "idle"))
     }
 
     func testIosStyleCandidatesSkipIdleWhenStateMissing() {

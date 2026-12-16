@@ -78,6 +78,35 @@ public enum TVFaceOneFilePacks {
         return name
     }
 
+    /// PNG still for a state that has no one-file pack.
+    ///
+    /// Mac shows this before the idle color shell so git, fleet, webhook,
+    /// routine and screen keep their own face. The sidebar never downloads
+    /// the enter/hold/return GIF tree. Nil for every state that already has
+    /// a pack, and for any name outside that five.
+    public static func situationStillURL(color: String, state: String) -> URL? {
+        guard multiGifOnly.contains(state) else { return nil }
+        let skin = stillSkin(color)
+        let root: URL
+        if skin == "default" {
+            root = URL(string: "https://fleetlink.online/TV-Face/botfleet")!
+        } else {
+            root = URL(string: "https://fleetlink.online/TV-Face/botfleet-skins/\(skin)")!
+        }
+        return root.appendingPathComponent("stills").appendingPathComponent("\(state).png")
+    }
+
+    /// Same skin directory as the iPhone sheet. Orange and unknown colors use
+    /// the default pack root.
+    private static func stillSkin(_ color: String) -> String {
+        let skins: Set<String> = [
+            "blue", "green", "purple", "pink", "red",
+            "cyan", "yellow", "teal", "coral", "white", "black",
+        ]
+        if skins.contains(color) { return color }
+        return "default"
+    }
+
     /// Absolute URL helpers for CDN / raw / local companion.
     public enum AssetHost: Sendable {
         /// GitHub raw main (dev / fallback).
