@@ -91,4 +91,21 @@ final class AvatarManifestTests: XCTestCase {
         let built = TVFaceOneFilePacks.companionBase(host: "127.0.0.1", port: 8799)
         XCTAssertEqual(built?.absoluteString, "http://127.0.0.1:8799")
     }
+
+    func testCandidateURLsPreferStateAcrossHosts() {
+        let companion = URL(string: "http://127.0.0.1:8799")!
+        let hosts: [TVFaceOneFilePacks.AssetHost] = [
+            .companion(base: companion),
+            .githubRaw,
+        ]
+        let urls = TVFaceOneFilePacks.candidateURLs(color: "orange", state: "thinking", hosts: hosts)
+        // First two should be thinking on companion then github (same basename path).
+        XCTAssertGreaterThanOrEqual(urls.count, 2)
+        XCTAssertTrue(urls[0].absoluteString.contains("tvface-thinking.webp"))
+        XCTAssertTrue(urls[1].absoluteString.contains("tvface-thinking.webp"))
+        // Idle/default only after state is exhausted across hosts.
+        let firstIdleIdx = urls.firstIndex { $0.absoluteString.contains("tvface-default.webp") }
+        XCTAssertNotNil(firstIdleIdx)
+        XCTAssertGreaterThanOrEqual(firstIdleIdx!, 2)
+    }
 }

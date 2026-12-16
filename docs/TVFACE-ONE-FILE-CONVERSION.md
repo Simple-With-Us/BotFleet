@@ -98,3 +98,14 @@ Failures are tracked **per resolved pack URL**, not as one view-wide latch:
 ## Color shells expanded (2026-12-15)
 
 All shipped color packs were rebuilt from multi-GIF skins via magick 256×256 + AVAT embed (same plan as default).  fleet/routine/screen/git/webhook remain multi-GIF-only until added to the expand plan.
+
+
+### iOS preview harness (MM visual follow-up)
+
+`TVFacePreviewHarness` (DEBUG, `-tvface-preview`) must exercise:
+
+1. One-file packs (orange working, blue speaking via GitHub raw)
+2. Multi-GIF fallback (white fleet, black git — multiGifOnly states)
+
+`scripts/ios-tvface-screenshot.sh` settles **20s** after launch so cold pack
+fetches finish (MM measured face ~8s, settle ~20s; 4s was spinner-only).

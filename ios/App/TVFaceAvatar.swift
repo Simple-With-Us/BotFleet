@@ -287,25 +287,13 @@ struct TVFaceAvatar: View {
 
     private var oneFileCandidates: [URL] {
         let key = TVFaceOneFilePacks.packStateKey(botState: state.rawValue)
-        var out: [URL] = []
-        var seen = Set<String>()
-        // Prefer the configured host, then GitHub raw as a second chance.
         var hosts: [TVFaceOneFilePacks.AssetHost] = [oneFileHost]
         if case .githubRaw = oneFileHost {
             // already github
         } else {
             hosts.append(.githubRaw)
         }
-        for host in hosts {
-            if let url = TVFaceOneFilePacks.packURL(color: color, state: key, host: host) {
-                let id = url.absoluteString
-                if !seen.contains(id) {
-                    seen.insert(id)
-                    out.append(url)
-                }
-            }
-        }
-        return out
+        return TVFaceOneFilePacks.candidateURLs(color: color, state: key, hosts: hosts)
     }
 
     private var oneFileURL: URL? {
@@ -337,6 +325,7 @@ struct TVFaceAvatar: View {
                         }
                     }
                 )
+                .id(packURL.absoluteString)
             } else if player.failed {
                 BotMascot(color: color, size: size, state: state, animated: animated)
             } else if let data = player.imageData {

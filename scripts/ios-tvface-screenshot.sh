@@ -80,7 +80,9 @@ bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480
 xcrun simctl install "$UDID" "$APP_PATH"
 xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
 xcrun simctl launch "$UDID" "$BUNDLE_ID" -tvface-preview
-sleep 4
+# Cold simulator pack fetch needs longer than 4s (MM BF-2627 visual: face
+# by ~8s, UI settled by ~20s; 4s captured a ProgressView spinner).
+sleep 20
 xcrun simctl io "$UDID" screenshot "$OUT"
 
 # Reuse this job's already-built DEBUG app and simulator, never a paired

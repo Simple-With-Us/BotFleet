@@ -133,4 +133,33 @@ public enum TVFaceOneFilePacks {
         }
         return c.url
     }
+
+    /// Ordered pack URLs: requested state on every host, then idle, then default pack.
+    /// State is ranked across hosts before any idle/default so a companion 404 on
+    /// the requested state cannot hide the same expression on GitHub raw.
+    public static func candidateURLs(
+        color: String,
+        state: String,
+        hosts: [AssetHost]
+    ) -> [URL] {
+        var out: [URL] = []
+        var seen = Set<String>()
+        func append(_ url: URL) {
+            let id = url.absoluteString
+            guard !seen.contains(id) else { return }
+            seen.insert(id)
+            out.append(url)
+        }
+        for key in [state, "idle"] {
+            for host in hosts {
+                if let url = packURL(color: color, state: key, host: host) {
+                    append(url)
+                }
+            }
+        }
+        for host in hosts {
+            append(host.url(forBasename: "tvface-default.webp"))
+        }
+        return out
+    }
 }
