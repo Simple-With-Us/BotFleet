@@ -133,8 +133,15 @@ final class AvatarManifestTests: XCTestCase {
                 hosts: hosts,
                 includeIdleAndDefaultFallback: true
             )
-            // Mac may still fall back to idle/default shell art.
+            // Mac falls back to idle color shell (or default pack), not blank.
+            // Activity-face may resolve "git" while pixels stay idle until
+            // multiGifOnly stems ship in one-file packs (BF-2802 meet).
             XCTAssertFalse(macStyle.isEmpty, state)
+            XCTAssertTrue(
+                macStyle[0].absoluteString.contains("tvface-white.webp")
+                    || macStyle[0].absoluteString.contains("tvface-default.webp"),
+                "Mac multiGifOnly first candidate should be idle/default shell, got \(macStyle[0])"
+            )
         }
     }
 
