@@ -1,4 +1,4 @@
-import { fetchProvider } from "./drivers/provider-http.ts";
+import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProviderJson } from "./drivers/provider-http.ts";
 import { z } from "zod";
 
 import { parseQuotaPlanMetadata } from "../shared/quota-plan-metadata.ts";
@@ -427,12 +427,12 @@ export class UsageQuotaPoller {
           headers: { authorization: `Bearer ${token}`, accept: "application/json", "user-agent": "BotFleet/1.0" },
           signal: AbortSignal.timeout(10_000),
         });
-        // SAFETY: response.json() returns any; the ok check below narrows it.
-        const body = (await response.json().catch(() => null)) as { error?: string } | null;
-        if (!response.ok || !body || typeof body !== "object" || !("ok" in body) || body.ok !== true) {
+        if (!response.ok) {
+          cancelProviderBody(response);
           this.lastError = `HTTP ${response.status}`;
           return;
         }
+        const body = await readProviderJson(response, PROVIDER_MODELS_MAX_BYTES).catch(() => null);
         const parsed = quotaWindowsPayloadSchema.safeParse(body);
         if (!parsed.success) {
           this.lastError = "invalid quota-windows payload";

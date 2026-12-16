@@ -1,4 +1,11 @@
-import { fetchProvider } from "../drivers/provider-http.ts";
+import {
+  cancelProviderBody,
+  fetchProvider,
+  PROVIDER_COMPLETION_MAX_BYTES,
+  PROVIDER_ERROR_MAX_BYTES,
+  readProviderJson,
+  readProviderText,
+} from "../drivers/provider-http.ts";
 import {
   XAI_STT_MODEL,
   XAI_STT_REST_URL,
@@ -43,7 +50,7 @@ function finiteDuration(value: number | undefined): number | undefined {
 }
 
 async function readError(response: Response): Promise<string> {
-  const body = await response.text().catch(() => "");
+  const body = await readProviderText(response, PROVIDER_ERROR_MAX_BYTES).catch(() => "");
   const trimmed = body.trim();
   if (!trimmed) return `xAI speech-to-text failed (HTTP ${response.status}).`;
   try {
@@ -89,10 +96,16 @@ export async function transcribeFile(
     throw new Error("Could not reach xAI to transcribe. Check this computer's network connection.");
   }
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403) throw new Error("xAI rejected this API key.");
+    if (response.status === 401 || response.status === 403) {
+      cancelProviderBody(response);
+      throw new Error("xAI rejected this API key.");
+    }
     throw new Error(await readError(response));
   }
-  const parsed = XaiSttFileResultSchema.safeParse(await response.json().catch(() => null));
+  const body = await readProviderJson(response, PROVIDER_COMPLETION_MAX_BYTES).catch(() => {
+    throw new Error("xAI returned an unreadable transcription.");
+  });
+  const parsed = XaiSttFileResultSchema.safeParse(body);
   const text = parsed.success ? (parsed.data.text ?? "") : "";
   const duration = parsed.success ? finiteDuration(parsed.data.duration) : undefined;
   recordSttUsage("xai", duration ?? 0, "rest", { service: "xai-stt" });

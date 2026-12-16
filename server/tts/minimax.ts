@@ -19,7 +19,12 @@
 //   response: { data:{audio:"<hex>"}, base_resp:{status_code, status_msg} }
 // An error response surfaces base_resp.status_msg verbatim.
 
-import { fetchProvider } from "../drivers/provider-http.ts";
+import {
+  fetchProvider,
+  PROVIDER_ERROR_MAX_BYTES,
+  PROVIDER_MODELS_MAX_BYTES,
+  readProviderJson,
+} from "../drivers/provider-http.ts";
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -35,6 +40,10 @@ export type { Audio, VerifyResult, Voice };
 const API = process.env.MINIMAX_API_URL || "https://api.minimax.io";
 const MODEL = process.env.MINIMAX_SPEECH_MODEL || "speech-2.8-turbo";
 const MAX_CHARS = 10_000;
+// Hex uses two response bytes per audio byte. The success limits leave over
+// 20 minutes for a full utterance at 320 kbps MP3 or 48 kHz mono 16-bit PCM.
+const T2A_MP3_RESPONSE_MAX_BYTES = 96 * 1024 * 1024;
+const T2A_PCM_RESPONSE_MAX_BYTES = 256 * 1024 * 1024;
 
 const DATA_DIR = dataDir();
 const CLONED_VOICES_FILE = join(DATA_DIR, "tts-cloned-voices.json");
@@ -314,12 +323,8 @@ interface BaseResponse {
   status_msg?: string;
 }
 
-async function safeJson(res: Response): Promise<unknown> {
-  try {
-    return await res.json();
-  } catch {
-    return null;
-  }
+async function safeJson(res: Response, maxSuccessBytes = PROVIDER_MODELS_MAX_BYTES): Promise<unknown> {
+  return readProviderJson(res, res.ok ? maxSuccessBytes : PROVIDER_ERROR_MAX_BYTES).catch(() => null);
 }
 
 /** Pull the human-readable error out of a MiniMax response. */
@@ -549,7 +554,8 @@ export async function synthesize(
   }).catch(() => {
     throw new Error("Couldn't reach MiniMax to speak — check your connection.");
   });
-  const parsed = (await safeJson(res)) as T2AResponse | null;
+  const maxBytes = body.audio_setting.format === "mp3" ? T2A_MP3_RESPONSE_MAX_BYTES : T2A_PCM_RESPONSE_MAX_BYTES;
+  const parsed = (await safeJson(res, maxBytes)) as T2AResponse | null;
   if (!res.ok || parsed?.base_resp?.status_code !== 0 || !parsed.data?.audio) {
     throw new Error(upstreamMessage(res.status, "speaking", parsed));
   }
@@ -559,6 +565,9 @@ export async function synthesize(
     throw new Error("MiniMax returned odd-length hex audio");
   }
   const bytes = Buffer.from(hex, "hex");
+  if (bytes.length * 2 !== hex.length) {
+    throw new Error("MiniMax returned invalid hex audio");
+  }
   const format = parsed.extra_info?.audio_format ?? body.audio_setting.format;
   const mime = format === "wav" ? "audio/wav" : format === "pcm" ? "audio/pcm" : "audio/mpeg";
   if (bytes.length) recordSpeechUsage("minimax", parsed.extra_info?.usage_characters ?? trimmed.length,
