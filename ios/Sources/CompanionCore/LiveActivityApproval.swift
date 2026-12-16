@@ -159,6 +159,7 @@ public struct LiveActivityApprovalTarget: Sendable {
             row.card?.requestId.map { same($0, requestID) } == true
         }
         guard matches.count == 1, let message = matches.first, message.role == .bot, message.kind == .options,
+              !message.id.isEmpty, messages.filter({ same($0.id, message.id) }).count == 1,
               messageID.map({ same($0, message.id) }) != false,
               let card = message.card, card.isPending, card.isPermission == isPermission else { return nil }
 
@@ -167,9 +168,10 @@ public struct LiveActivityApprovalTarget: Sendable {
                   bot.tasks?.contains(where: { same($0.threadId, threadID) && $0.archivedAt != nil }) != true
             else { return nil }
             if !fleet.usesChronologicalTranscript {
-                if same(bot.threadId, threadID), let leaf = bot.activeLeafId {
-                    guard Self.reaches(message: message.id, from: leaf, in: messages) else { return nil }
-                } else if !same(bot.threadId, threadID) {
+                if same(bot.threadId, threadID) {
+                    guard let leaf = bot.activeLeafId, !leaf.isEmpty,
+                          Self.reaches(message: message.id, from: leaf, in: messages) else { return nil }
+                } else {
                     guard bot.busy == true, bot.inflightThreadId.map({ same($0, threadID) }) == true else { return nil }
                 }
             }

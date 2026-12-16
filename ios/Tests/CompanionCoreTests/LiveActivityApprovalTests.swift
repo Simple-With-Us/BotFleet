@@ -52,6 +52,19 @@ final class LiveActivityApprovalTests: XCTestCase {
         XCTAssertNil(target.pushedAvatarBot(fleet: fleet, messages: [card]))
     }
 
+    func testMissingBranchPointerCannotAuthorizeASiblingOrItsArtwork() throws {
+        var fleet = try fixtureFleet()
+        fleet.bots[0].activeLeafId = nil
+        let card = pendingCard()
+        let target = try makeTarget(bot: fleet.bots[0], messageID: card.id)
+        XCTAssertNil(target.answer(fleet: fleet, messages: [card]))
+        XCTAssertNil(target.pushedAvatarBot(fleet: fleet, messages: [card]))
+        let chronological = Fleet(bots: fleet.bots, groups: [], usesChronologicalTranscript: true)
+        XCTAssertEqual(target.answer(fleet: chronological, messages: [card]), .allow)
+        let duplicateID = Message(id: card.id, role: .bot, kind: .text, at: 2)
+        XCTAssertNil(target.answer(fleet: chronological, messages: [card, duplicateID]))
+    }
+
     func testChoiceAndKindAreValidatedAgainstTheCanonicalCard() throws {
         var fleet = try fixtureFleet()
         let bot = try XCTUnwrap(fleet.bots.first)
