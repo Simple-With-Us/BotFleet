@@ -1024,6 +1024,14 @@ final class Session: ObservableObject {
     }
 
     func receiveOpenURL(_ url: URL) {
+        if ChatDeepLink.isActivityApproval(url) {
+            guard let target = ChatDeepLink.parseActivityApproval(url) else {
+                actionError = "This Live Activity can’t identify the pairing and request to open."
+                return
+            }
+            Task { await openNotification(target) }
+            return
+        }
         if let link = ChatDeepLink.parse(url) {
             openChat(botId: link.botId, threadId: link.threadId)
             return
@@ -2598,21 +2606,19 @@ final class Session: ObservableObject {
         requestId: String,
         choice: String,
         isPermission: Bool,
-        quietly: Bool = false
+        quietly: Bool = false,
+        verifiesDelivery: Bool = false
     ) async -> Bool {
-        return await perform(quietly: quietly) {
+        let route = verifiesDelivery ? transcriptRoute : nil
+        guard !verifiesDelivery || route != nil else { return false }
+        return await perform(quietly: quietly, from: route) {
             // Permission cards answer allow/deny; a question answers with
             // the chosen text. The harness tells them apart by `behavior`.
             let behavior = OptionCard.responseBehavior(for: choice, isPermission: isPermission)
-            if behavior != "answer" {
-                try await $0.respond(
-                    threadId: threadId,
-                    requestId: requestId,
-                    behavior: behavior
-                )
-            } else {
-                try await $0.respond(threadId: threadId, requestId: requestId, behavior: "answer", message: choice)
-            }
+            try await $0.respond(
+                threadId: threadId, requestId: requestId, behavior: behavior,
+                message: behavior == "answer" ? choice : nil, verifiesDelivery: verifiesDelivery
+            )
         }
     }
 
@@ -2660,35 +2666,28 @@ final class Session: ObservableObject {
                 guard case .token(let value) = restored, holdsSendPairing(pairing) else { continue }
                 credential = value
             }
-            guard let route = saved.automaticEndpoints.first, let dial = saved.dialingOwnRoute(route) else { continue }
             candidates.append(LiveActivityPairedClient(
-                client: CompanionClient(connection: dial, token: credential), pairing: pairing
+                client: CompanionClient(connection: saved, token: credential), pairing: pairing
             ))
         }
-        if target.isLocal, candidates.count == 1, let candidate = candidates.first {
-            return candidate
-        }
-        if !target.isLocal {
-            // Read only from pairings already authorized on this phone. A
-            // remote card can be the first launch after upgrading either side.
-            let matches = await withTaskGroup(of: LiveActivityPairedClient?.self) { group in
-                for candidate in candidates {
-                    group.addTask {
-                        guard let deviceID = try? await candidate.client.liveActivityApprovalPairingId(),
-                              target.matchesPairing(savedConnectionID: candidate.pairing.id, authenticatedDeviceID: deviceID)
-                        else { return nil }
-                        return candidate
-                    }
+        if target.isLocal, candidates.count != 1 { return nil }
+        // Keep duplicate detection across pairings, while trying only the
+        // authorized transport routes belonging to each pairing.
+        return await withTaskGroup(of: LiveActivityPairedClient?.self) { group in
+            for candidate in candidates {
+                group.addTask {
+                    guard let route = await candidate.client.routeForBackgroundApproval(target) else { return nil }
+                    return LiveActivityPairedClient(client: route, pairing: candidate.pairing)
                 }
-                var matching: [LiveActivityPairedClient] = []
-                for await result in group {
-                    if let result { matching.append(result) }
-                }
-                return matching
             }
-            if matches.count == 1, let match = matches.first { return match }
+            var match: LiveActivityPairedClient?
+            for await result in group {
+                guard let result else { continue }
+                guard match == nil else { return nil }
+                match = result
+            }
+            return match
         }
-        return nil
     }
 
     /// Cold launches can answer directly from the saved pairing without a scene
@@ -5228,15 +5227,23 @@ final class Session: ObservableObject {
             bot.threadId == target.threadId || bot.tasks?.contains(where: { $0.threadId == target.threadId }) == true
         }
         do {
-            if let addressed = target.approvalTarget(approve: true) {
-                let deviceID: String? = if addressed.isLocal { nil } else {
-                    try await client.liveActivityApprovalPairingId()
+            if let pairing = target.approvalPairing {
+                let matches: Bool
+                switch pairing {
+                case .local(let savedID):
+                    matches = client.connection.id.utf8.elementsEqual(savedID.utf8)
+                case .remote(let deviceID):
+                    let authenticated = try await client.liveActivityApprovalPairingId()
+                    matches = authenticated?.utf8.elementsEqual(deviceID.utf8) == true
                 }
                 guard isCurrent() else { return }
-                guard addressed.matchesPairing(savedConnectionID: client.connection.id, authenticatedDeviceID: deviceID) else {
-                    actionError = "Open the pairing that sent this approval to see its conversation."
+                guard matches else {
+                    actionError = "Open the pairing that sent this request to see its conversation."
                     return
                 }
+                let link = ChatDeepLink.Request(botId: target.botId, threadId: target.threadId, pairingID: client.connection.id)
+                await resolveLinkedTranscript(link, using: client, context: context, approval: target)
+                return
             }
             var bot = state.bot(target.botId)
             let roomIsKnown = state.rooms.contains { $0.threadId == target.threadId }
@@ -5352,15 +5359,30 @@ final class Session: ObservableObject {
     }
 
     private func resolveLinkedTranscript(
-        _ link: ChatDeepLink.Request, using client: CompanionClient, context: NotificationOpenContext
+        _ link: ChatDeepLink.Request, using client: CompanionClient, context: NotificationOpenContext,
+        approval: NotificationTarget? = nil
     ) async {
         guard !Task.isCancelled, notificationOpenContext == context, let route = transcriptRoute else { return }
         func isCurrent() -> Bool {
             notificationOpenContext == context && isCurrentTranscriptRoute(route)
         }
         func destination() -> ChatDeepLink.Request.Destination? {
-            guard transcriptExportRosterAuthority == route.authority else { return nil }
-            return link.resolve(in: state, pairingID: transcriptPairingID)
+            guard transcriptExportRosterAuthority == route.authority,
+                  let found = link.resolve(in: state, pairingID: transcriptPairingID) else { return nil }
+            if let approval {
+                switch found {
+                case .bot(let bot):
+                    guard bot.id.utf8.elementsEqual(approval.botId.utf8),
+                          bot.threadId.utf8.elementsEqual(link.threadId.utf8)
+                            || bot.tasks?.contains(where: { $0.threadId.utf8.elementsEqual(link.threadId.utf8) }) == true
+                    else { return nil }
+                case .room(let room):
+                    guard room.threadId.utf8.elementsEqual(link.threadId.utf8),
+                          room.memberIds.contains(where: { $0.utf8.elementsEqual(approval.botId.utf8) })
+                    else { return nil }
+                }
+            }
+            return found
         }
         func unavailable() {
             actionError = "That conversation is no longer available on this paired host."
@@ -5376,7 +5398,9 @@ final class Session: ObservableObject {
                 return
             }
             let page: ThreadPage?
-            if case .bot(let bot) = found, bot.threadId != link.threadId {
+            if approval != nil {
+                page = try await client.messages(threadId: link.threadId, limit: 200)
+            } else if case .bot(let bot) = found, bot.threadId != link.threadId {
                 page = try await client.messages(threadId: link.threadId)
             } else {
                 page = nil
@@ -5384,7 +5408,8 @@ final class Session: ObservableObject {
             // A roster update can remove the task or change the execution
             // thread while the conversation page is in flight.
             guard isCurrent() else { return }
-            guard let current = link.open(in: &state, pairingID: transcriptPairingID, retainedPage: page) else {
+            guard approval == nil || destination() != nil,
+                  let current = link.open(in: &state, pairingID: transcriptPairingID, retainedPage: page) else {
                 unavailable()
                 return
             }
@@ -5394,6 +5419,9 @@ final class Session: ObservableObject {
                 chat = .bot(bot)
             case .room(let room):
                 chat = .room(room)
+                if approval != nil, let page {
+                    state.threadTranscriptLoaded(threadId: link.threadId, messages: page.messages, hasMore: page.hasMore)
+                }
             }
             guard let target = transcriptTarget(for: chat, threadID: link.threadId) else {
                 unavailable()
@@ -5402,6 +5430,20 @@ final class Session: ObservableObject {
             notificationRetry = nil
             linkedTranscriptTarget = target
             notificationChat = chat
+            if let approval, let requestID = approval.requestId, let page {
+                let matches = page.messages.filter {
+                    $0.card?.requestId?.utf8.elementsEqual(requestID.utf8) == true
+                }
+                if matches.count == 1, let message = matches.first, message.role == .bot, message.kind == .options,
+                   message.card?.isPending == true, message.card?.isPermission == (approval.kind == "approval"),
+                   state.visibleTranscript(forThread: link.threadId).contains(where: { $0.id.utf8.elementsEqual(message.id.utf8) }) {
+                    let fromMatches = message.from?.botId.utf8.elementsEqual(approval.botId.utf8)
+                    if case .room = chat, fromMatches != true { return }
+                    guard fromMatches != false else { return }
+                    notificationFocusedMessageID = message.id
+                    focusedMessageId = message.id
+                }
+            }
         } catch APIError.status(code: 404, message: _) {
             if isCurrent() { unavailable() }
         } catch {

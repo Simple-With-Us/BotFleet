@@ -224,7 +224,8 @@ struct NeedsYouIsland: View {
                 threadId: presented.id.threadID,
                 requestId: presented.id.requestID,
                 choice: option,
-                isPermission: presented.card.isPermission
+                isPermission: presented.card.isPermission,
+                verifiesDelivery: true
             ) {
                 dismissed.insert(presented.id)
             }

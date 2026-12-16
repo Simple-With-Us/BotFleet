@@ -217,7 +217,9 @@ final class LiveActivityCoordinator {
                 headline: liveActivityHeadline(bot.name, kind: update.kind),
                 line: update.line.isEmpty ? (pending?.card.title ?? "") : update.line,
                 requestId: pending?.requestID,
-                options: pending.map { approval in approval.card.options.map { approval.card.displayChoice(for: $0) } } ?? [],
+                // Preserve exact wire choices. The widget removes standing
+                // grants before drawing any buttons.
+                options: pending?.card.options ?? [],
                 isPermission: pending?.card.isPermission ?? false,
                 since: since[key]?.at ?? Date(),
                 avatar: avatar,

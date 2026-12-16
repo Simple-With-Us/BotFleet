@@ -29,7 +29,6 @@ final class LiveActivityApprovalTests: XCTestCase {
         let bot = try XCTUnwrap(fleet.bots.first)
         let card = pendingCard()
         fleet.bots[0].activeLeafId = card.id
-        XCTAssertEqual(try makeTarget(bot: bot, choice: "Always allow").answer(fleet: fleet, messages: [card]), .allow)
         XCTAssertEqual(try makeTarget(bot: bot, choice: "Allow once").answer(fleet: fleet, messages: [card]), .allow)
         XCTAssertEqual(try makeTarget(bot: bot, choice: "Deny").answer(fleet: fleet, messages: [card]), .deny)
         XCTAssertNil(try makeTarget(bot: bot, choice: "Approve something else").answer(fleet: fleet, messages: [card]))
@@ -46,12 +45,36 @@ final class LiveActivityApprovalTests: XCTestCase {
 
         var question = card
         question.card?.tool = nil
-        question.card?.options = ["2 Hours", "Tomorrow"]
+        question.card?.options = ["2 Hours", "Tomorrow", "Always allow"]
         XCTAssertEqual(
             try makeTarget(bot: bot, choice: "Tomorrow", isPermission: false)
                 .answer(fleet: fleet, messages: [question]),
             .answer("Tomorrow")
         )
+        XCTAssertEqual(
+            try makeTarget(bot: bot, choice: "Always allow", isPermission: false)
+                .answer(fleet: fleet, messages: [question]),
+            .answer("Always allow")
+        )
+    }
+
+    func testWidgetRequiresAnExactOneTimeChoiceAndRejectsStandingGrantAliases() throws {
+        var fleet = try fixtureFleet()
+        let bot = try XCTUnwrap(fleet.bots.first)
+        var card = pendingCard()
+        fleet.bots[0].activeLeafId = card.id
+        let once = try makeTarget(bot: bot, choice: "Allow once")
+        let standing = try makeTarget(bot: bot, choice: "Always allow")
+
+        XCTAssertEqual(once.answer(fleet: fleet, messages: [card]), .allow)
+        XCTAssertNil(standing.answer(fleet: fleet, messages: [card]))
+
+        card.card?.options = ["Always allow", "Deny"]
+        XCTAssertNil(once.answer(fleet: fleet, messages: [card]))
+        XCTAssertNil(standing.answer(fleet: fleet, messages: [card]))
+
+        card.card?.options = ["Allow once", "Deny", "Allow once"]
+        XCTAssertNil(once.answer(fleet: fleet, messages: [card]))
     }
 
     func testDeduplicationUsesSavedPairingAndExactCardAcrossPresentations() throws {
@@ -87,13 +110,17 @@ final class LiveActivityApprovalTests: XCTestCase {
         XCTAssertEqual(allow.answer(fleet: fleet, messages: [card]), .allow)
         XCTAssertEqual(deny.answer(fleet: fleet, messages: [card]), .deny)
 
-        card.card?.options.append("Always Allow")
+        card.card?.options = ["Allow", "Deny", "Always allow"]
+        XCTAssertEqual(allow.answer(fleet: fleet, messages: [card]), .allow)
+        XCTAssertEqual(deny.answer(fleet: fleet, messages: [card]), .deny)
+        card.card?.options.append("Allow Once")
         XCTAssertNil(allow.answer(fleet: fleet, messages: [card]))
         XCTAssertEqual(deny.answer(fleet: fleet, messages: [card]), .deny)
         card.card?.options.append("deny")
         XCTAssertNil(deny.answer(fleet: fleet, messages: [card]))
-        card.card?.options = ["Deny"]
+        card.card?.options = ["Always allow", "Deny"]
         XCTAssertNil(allow.answer(fleet: fleet, messages: [card]))
+        XCTAssertEqual(deny.answer(fleet: fleet, messages: [card]), .deny)
         card.card?.tool = nil
         XCTAssertNil(deny.answer(fleet: fleet, messages: [card]))
     }
@@ -113,9 +140,10 @@ final class LiveActivityApprovalTests: XCTestCase {
             XCTAssertNil(try makeTarget(bot: bot, choice: unknown).answer(fleet: fleet, messages: [card]))
             XCTAssertNil(notification.answer(fleet: fleet, messages: [card]))
         }
-        for label in ["Allow", "Allow once", "Approve", "Always allow", "Yes"] {
+        for label in ["Allow", "Allow once", "Approve", "Yes"] {
             XCTAssertEqual(LiveActivityApprovalTarget.backgroundPermissionAnswer(for: label), .allow)
         }
+        XCTAssertNil(LiveActivityApprovalTarget.backgroundPermissionAnswer(for: " Always ALLOW "))
         XCTAssertEqual(LiveActivityApprovalTarget.backgroundPermissionAnswer(for: " dENY "), .deny)
     }
 
@@ -127,6 +155,7 @@ final class LiveActivityApprovalTests: XCTestCase {
         XCTAssertTrue(try LiveActivityApprovalAnswer.deny.confirmed(by: receipt(#"{"ok":true,"outcome":"rejected"}"#)))
         XCTAssertFalse(try LiveActivityApprovalAnswer.allow.confirmed(by: receipt(#"{"ok":true}"#)))
         XCTAssertFalse(try LiveActivityApprovalAnswer.allow.confirmed(by: receipt(#"{"ok":true,"outcome":"unavailable"}"#)))
+        XCTAssertFalse(try LiveActivityApprovalAnswer.allow.confirmed(by: receipt(#"{"ok":true,"outcome":"allowed-always"}"#)))
         XCTAssertFalse(try LiveActivityApprovalAnswer.allow.confirmed(by: receipt(
             #"{"ok":true,"outcome":"allowed-once","alreadySettled":true}"#
         )))
@@ -143,7 +172,7 @@ final class LiveActivityApprovalTests: XCTestCase {
     private func pendingCard() -> Message {
         var message = Message(id: "card", role: .bot, kind: .options, at: 1)
         message.card = OptionCard(
-            title: "Approval", subtitle: "Open the fixture folder", options: ["Always allow", "Deny"],
+            title: "Approval", subtitle: "Open the fixture folder", options: ["Allow once", "Deny", "Always allow"],
             answered: nil, dismissed: nil, requestId: "ask", tool: "fixture", held: nil, allowKey: nil
         )
         return message

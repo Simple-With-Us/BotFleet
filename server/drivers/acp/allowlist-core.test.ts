@@ -7,11 +7,12 @@ import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ProviderInstance, RuntimeEvent } from "../../contracts.ts";
 import { recordEvents, type EventRecorder } from "../../testing/events.ts";
 import { removeTempDir } from "../../testing/cleanup.ts";
+import * as processes from "../../procs.ts";
 import { sanitizeToolPolicy, type ToolPolicy } from "../../tool-policy.ts";
 import { openedFileIsListed } from "./allowlist.ts";
 import { runningAsRoot, titledForPrivilege } from "../../testing/privilege.ts";
@@ -77,7 +78,12 @@ interface FakeStep {
 }
 
 /** `policy`: omitted runs the test allowlist;  null runs an ordinary turn. */
-async function runTurn(steps: FakeStep[], opts: { policy?: ToolPolicy | null; dumpName?: string; threadId?: string } = {}) {
+async function runTurn(steps: FakeStep[], opts: {
+  policy?: ToolPolicy | null;
+  dumpName?: string;
+  threadId?: string;
+  answerPermissions?: (threadId: string) => Promise<void>;
+} = {}) {
   const dumpName = opts.dumpName ?? "dump.json";
   process.env.FAKE_AL_STEPS = JSON.stringify(steps);
   process.env.FAKE_AL_DUMP = join(scratch, dumpName);
@@ -90,6 +96,7 @@ async function runTurn(steps: FakeStep[], opts: { policy?: ToolPolicy | null; du
     integrations: { composio: { command: "/composio", args: [], env: {} } },
     toolPolicy: opts.policy === undefined ? allowlist() : (opts.policy ?? undefined),
   });
+  await opts.answerPermissions?.(threadId);
   const done = asCompleted(await recorder!.until((e) => e.type === "turn.completed" && e.threadId === threadId, 20_000));
   return { done, dump: existsSync(join(scratch, dumpName)) ? dump(dumpName) : null, threadId };
 }
@@ -485,6 +492,95 @@ posix("turns without an allowlist", () => {
     expect(seen.argv).not.toContain("--no-leader");
     expect(seen.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false } });
     expect(seen.sessionMeta).toBeNull();
+  });
+
+  it("only sends unique exact one-time decisions and reports actual handoffs", async () => {
+    await grok(false);
+    const cases = [
+      { behavior: "allow", options: [
+        { optionId: "standing-first", kind: "allow_always" }, { optionId: "allow-once", kind: "allow_once" },
+      ], optionId: "allow-once", receipt: "allowed-once" },
+      { behavior: "allow", options: [
+        { optionId: "standing-only", kind: "allow_always" }, { optionId: "prefix", kind: "allow_once_extra" },
+      ], receipt: "unavailable" },
+      { behavior: "allow", options: [
+        { optionId: "first", kind: "allow_once" }, { optionId: "second", kind: "allow_once" },
+      ], receipt: "unavailable" },
+      { behavior: "allow", options: [
+        { optionId: "aliased", kind: "allow_once" }, { optionId: "aliased", kind: "allow_always" },
+      ], receipt: "unavailable" },
+      { behavior: "allow", options: [
+        { optionId: " ", kind: "allow_once" },
+      ], receipt: "unavailable" },
+      { behavior: "deny", options: [
+        { optionId: "standing-denial", kind: "reject_always" }, { optionId: "reject-once", kind: "reject_once" },
+      ], optionId: "reject-once", receipt: "rejected" },
+      { behavior: "deny", options: [
+        { optionId: "standing-denial", kind: "reject_always" },
+      ], receipt: "unavailable" },
+    ] as const;
+    const { done, dump: seen } = await runTurn(cases.map(({ options }) => ({
+      type: "permission", kind: "execute", options: [...options],
+    })), {
+      policy: null,
+      answerPermissions: async (threadId) => {
+        const answered = new Set<string>();
+        for (const { behavior, receipt } of cases) {
+          const ask = await recorder!.until((event) =>
+            event.type === "request.opened" && event.threadId === threadId && !answered.has(event.requestId ?? ""));
+          if (!ask.requestId) throw new Error("Permission request did not carry an ID");
+          answered.add(ask.requestId);
+          expect(await instance!.adapter.respondToRequest(threadId, ask.requestId, { behavior })).toBe(receipt);
+          expect(await recorder!.until((event) => event.type === "request.resolved" && event.requestId === ask.requestId))
+            .toMatchObject({
+              behavior: receipt === "allowed-once" ? "allow" : "deny",
+              source: receipt === "unavailable" ? "unavailable" : "user",
+            });
+          expect(await instance!.adapter.respondToRequest(threadId, ask.requestId, { behavior })).toBe("unavailable");
+        }
+      },
+    });
+    expect(done.ok).toBe(true);
+    expect(seen.results.map((step: { outcome: unknown }) => step.outcome)).toEqual(cases.map((entry) =>
+      "optionId" in entry ? { outcome: "selected", optionId: entry.optionId } : { outcome: "cancelled" }));
+  });
+
+  it("returns unavailable when Stop has already claimed the turn", async () => {
+    await grok(false);
+    const { dump: seen } = await runTurn([{ type: "permission", kind: "execute" }], {
+      policy: null,
+      answerPermissions: async (threadId) => {
+        const ask = await recorder!.until((event) => event.type === "request.opened" && event.threadId === threadId);
+        if (!ask.requestId) throw new Error("Permission request did not carry an ID");
+        await instance!.adapter.interruptTurn?.(threadId);
+        expect(await instance!.adapter.respondToRequest(threadId, ask.requestId, { behavior: "allow" })).toBe("unavailable");
+      },
+    });
+    expect(seen.results[0].outcome).toEqual({ outcome: "cancelled" });
+  });
+
+  it("returns unavailable and stops the turn if stdin cannot confirm an approval write", async () => {
+    const spawn = processes.spawnCli;
+    let child: ReturnType<typeof spawn> | undefined;
+    const spawnSpy = vi.spyOn(processes, "spawnCli").mockImplementation((...args) => (child = spawn(...args)));
+    try {
+      await grok(false);
+      const { done, dump: seen } = await runTurn([{ type: "permission", kind: "execute" }], {
+        policy: null,
+        answerPermissions: async (threadId) => {
+          const ask = await recorder!.until((event) => event.type === "request.opened" && event.threadId === threadId);
+          if (!ask.requestId || !child) throw new Error("Expected an active ACP permission request");
+          child.stdin.cork();
+          expect(await instance!.adapter.respondToRequest(threadId, ask.requestId, { behavior: "allow" })).toBe("unavailable");
+        },
+      });
+      expect(done).toMatchObject({ ok: false, stopReason: "permission_reply_unavailable" });
+      expect(seen.results).toEqual([]);
+      expect(recorder!.events.find((event) => event.type === "request.resolved"))
+        .toMatchObject({ behavior: "deny", source: "unavailable" });
+    } finally {
+      spawnSpy.mockRestore();
+    }
   });
 });
 
