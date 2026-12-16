@@ -718,9 +718,11 @@ public struct Fleet: Decodable, Sendable {
     public private(set) var usesChronologicalTranscript = false
     public private(set) var supportsDirectConversationSend = false
     public private(set) var nativeChatTextOnly = false
+    public private(set) var supportsNativeBotProfile = false
 
     private enum CodingKeys: String, CodingKey {
         case bots, groups, usesChronologicalTranscript, supportsDirectConversationSend, nativeChatTextOnly
+        case supportsNativeBotProfile
     }
 
     public init(
@@ -740,6 +742,7 @@ public struct Fleet: Decodable, Sendable {
         usesChronologicalTranscript = (try? container.decode(Bool.self, forKey: .usesChronologicalTranscript)) ?? false
         supportsDirectConversationSend = (try? container.decode(Bool.self, forKey: .supportsDirectConversationSend)) ?? false
         nativeChatTextOnly = (try? container.decode(Bool.self, forKey: .nativeChatTextOnly)) ?? false
+        supportsNativeBotProfile = (try? container.decode(Bool.self, forKey: .supportsNativeBotProfile)) ?? false
     }
 }
 

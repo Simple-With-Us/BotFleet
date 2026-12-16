@@ -3038,35 +3038,44 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let host = nativeRuntimeHost
         notificationPendingOpen.begin(source: notificationSource, generation: generation)
         streamTask = Task { [weak self] in
-            await self?.runNativeConnection(host: host, generation: generation)
+            guard let profiles = await self?.runNativeConnection(host: host, generation: generation) else { return }
+            for await profile in profiles {
+                guard let self, !Task.isCancelled, self.connectionGeneration == generation,
+                      self.nativeChat != nil else { return }
+                self.state.apply(nativeBotProfile: profile)
+            }
         }
     }
 
     /// Opens the shared runtime, moves the registered bots onto it and
-    /// hydrates the window from the native store.  There is no event stream
-    /// to follow: the window's own turns bring their frames with them.
-    private func runNativeConnection(host: NativeMacRuntimeHost, generation: UUID) async {
+    /// hydrates the window from the native store. The window's own turns
+    /// bring their frames, and saved profile changes have a separate stream.
+    private func runNativeConnection(
+        host: NativeMacRuntimeHost, generation: UUID
+    ) async -> AsyncStream<NativeBotProfile>? {
         defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         let chat: NativeDesktopChat
         let store: DatabaseService
+        let profiles: AsyncStream<NativeBotProfile>
         let start: NativeDesktopChatStart
         do {
             // Opening creates the store's directory and opens SQLite, so it
             // runs off the main actor rather than holding the window.
             let opened = try await Task.detached { try host.open() }.value
             store = opened.database
+            profiles = await store.nativeBotProfileChanges()
             chat = NativeDesktopChat(opened: opened)
             start = try await chat.start()
         } catch {
-            guard !Task.isCancelled, connectionGeneration == generation else { return }
+            guard !Task.isCancelled, connectionGeneration == generation else { return nil }
             // Not native after all: a later installed-state read may try
             // again instead of finding a native connection with no chat.
             isNativeConnection = false
             status = .failed("The native store could not be read: \(error.localizedDescription)")
             syncSystemSurfaces(force: true)
-            return
+            return nil
         }
-        guard !Task.isCancelled, connectionGeneration == generation else { return }
+        guard !Task.isCancelled, connectionGeneration == generation else { return nil }
         if let loadFailure = start.registration.loadFailure {
             NSLog("BF-2705: stored bots could not be loaded for native registration: %@", loadFailure)
         }
@@ -3093,6 +3102,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         reconnectAttempt = 0
         syncViewedThreadPin()
         syncSystemSurfaces(force: true)
+        return profiles
     }
 
     private var activeNativeTurnThreadId: String? {
@@ -4153,22 +4163,38 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func saveBotSettings(_ patch: BotProfilePatch, target: MacBotEditorTarget) async throws {
         try requireBotConnection(target.generation)
-        guard let botId = target.bot?.id, state.bots.contains(where: { $0.id == botId }) else {
+        guard let bot = target.bot, state.bots.contains(where: {
+            $0.id.utf8.elementsEqual(bot.id.utf8) && $0.threadId.utf8.elementsEqual(bot.threadId.utf8)
+        }) else {
             throw MacBotActionError.botUnavailable
         }
 
         let updated: Bot
         if let nativeChat {
-            updated = try await nativeChat.updateProfile(botId: botId, patch: patch)
+            updated = try await nativeChat.updateProfile(botId: bot.id, patch: patch)
         } else if let client {
-            updated = try await client.updateProfile(botId: botId, patch: patch)
+            updated = try await client.updateProfile(botId: bot.id, patch: patch)
         } else {
             throw MacBotActionError.connectionChanged
         }
         try requireBotConnection(target.generation)
-        guard state.bots.contains(where: { $0.id == botId }) else { throw MacBotActionError.botUnavailable }
-        state.apply(.bot(updated))
+        if nativeChat != nil {
+            let index = try nativeProfileIndex(for: updated, savedFor: bot)
+            if patch.modelSelection != nil { state.bots[index].modelSelection = updated.modelSelection }
+        } else {
+            guard state.bots.contains(where: { $0.id.utf8.elementsEqual(bot.id.utf8) }),
+                  updated.id.utf8.elementsEqual(bot.id.utf8) else { throw MacBotActionError.botUnavailable }
+            state.apply(.bot(updated))
+        }
         fleetActionErrorMessage = nil
+    }
+
+    private func nativeProfileIndex(for saved: Bot, savedFor target: Bot) throws -> Int {
+        guard saved.id.utf8.elementsEqual(target.id.utf8), saved.threadId.utf8.elementsEqual(target.threadId.utf8),
+              let index = state.bots.firstIndex(where: {
+                  $0.id.utf8.elementsEqual(saved.id.utf8) && $0.threadId.utf8.elementsEqual(saved.threadId.utf8)
+              }) else { throw MacBotActionError.botUnavailable }
+        return index
     }
 
     private func skillAccess(for target: MacBotEditorTarget) -> Result<(CompanionClient, String), MacBotActionError> {
@@ -4238,7 +4264,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     throw MacBotActionError.connectionChanged
                 }
                 try requireBotConnection(generation)
-                state.apply(.bot(updated))
+                if nativeChat != nil {
+                    let index = try nativeProfileIndex(for: updated, savedFor: bot)
+                    state.bots[index].modelSelection = updated.modelSelection
+                } else {
+                    state.apply(.bot(updated))
+                }
             }
             fleetActionErrorMessage = nil
             fleetActionNotice = "\(bot.name) now runs on \(selection.model)."

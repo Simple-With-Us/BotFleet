@@ -9,6 +9,7 @@ import UIKit
 /// renderer-neutral voice/avatar operations.
 struct AgentProfileView: View {
     let bot: Bot
+    let target: Session.BotProfileTarget?
 
     @EnvironmentObject private var session: Session
     @Environment(\.dismiss) private var dismiss
@@ -38,6 +39,7 @@ struct AgentProfileView: View {
     @State private var instancesLoaded = false
     @State private var config: ConfigStatus?
     @State private var busy = false
+    @State private var nativeSaveError: String?
     @State private var confirmingDuplicate = false
     @State private var player: AVAudioPlayer?
     @State private var isOff: Bool
@@ -64,8 +66,9 @@ struct AgentProfileView: View {
     @State private var deleteError: String?
     @ObservedObject private var personalVoice = PersonalVoiceService.shared
 
-    init(bot: Bot) {
+    init(bot: Bot, target: Session.BotProfileTarget?) {
         self.bot = bot
+        self.target = target
         _name = State(initialValue: bot.name)
         _title = State(initialValue: bot.title)
         _description = State(initialValue: bot.description)
@@ -171,7 +174,81 @@ struct AgentProfileView: View {
         }
     }
 
+    private var targetIsCurrent: Bool {
+        target.map(session.isCurrentBotProfile) == true
+    }
+
+    private var canEditNativeProfile: Bool {
+        targetIsCurrent && session.nativeChatTextOnly == true && session.supportsNativeBotProfile
+    }
+
+    private var nativeNameChanged: Bool {
+        !name.utf8.elementsEqual(baseline.name.utf8)
+    }
+
     var body: some View {
+        Group {
+            if (target == nil && !session.hasHarnessClient) || (targetIsCurrent && session.nativeChatTextOnly == false) {
+                hostedEditor
+            } else {
+                nativeEditor
+            }
+        }
+    }
+
+    private var nativeEditor: some View {
+        NavigationStack {
+            Form {
+                identitySection.disabled(busy || !canEditNativeProfile)
+                if !targetIsCurrent {
+                    Section {
+                        Text("Open Bot Settings again on the current computer to make changes.")
+                            .foregroundStyle(.secondary)
+                    }
+                } else if session.nativeChatTextOnly == nil {
+                    Section { ProgressView("Checking Bot Settings…") }
+                } else if !canEditNativeProfile {
+                    Section {
+                        Text("Update BotFleet on your Mac to edit these settings from your iPhone.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let nativeSaveError {
+                    Section { Text(nativeSaveError).foregroundStyle(.secondary) }
+                }
+            }
+            .navigationTitle("Bot Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if canEditNativeProfile {
+                        Button("Save", action: saveNativeProfile)
+                            .fontWeight(.semibold)
+                            .disabled(busy || (nativeNameChanged && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(canEditNativeProfile ? "Discard" : "Done") { dismiss() }
+                        .disabled(busy)
+                }
+            }
+            .overlay { if busy { ProgressView().controlSize(.large) } }
+        }
+        .interactiveDismissDisabled(busy)
+    }
+
+    private var identitySection: some View {
+        Section("Identity") {
+            TextField("Name", text: $name)
+                .textInputAutocapitalization(.words)
+            TextField("Title", text: $title)
+            TextField("What This Bot Does", text: $description, axis: .vertical)
+                .lineLimit(3...8)
+            Toggle("Bot Notifications", isOn: $notifications)
+        }
+    }
+
+    private var hostedEditor: some View {
         NavigationStack {
             Form {
                 if Self.voiceSectionFirst { voiceSection }
@@ -248,14 +325,7 @@ struct AgentProfileView: View {
                          : "This bot answers chat, runs its routines and webhooks, and speaks in rooms.\u{00A0} Turn it off to stop all new work.")
                 }
 
-                Section("Identity") {
-                    TextField("Name", text: $name)
-                        .textInputAutocapitalization(.words)
-                    TextField("Title", text: $title)
-                    TextField("What This Bot Does", text: $description, axis: .vertical)
-                        .lineLimit(3...8)
-                    Toggle("Bot Notifications", isOn: $notifications)
-                }
+                identitySection
 
                 if instances.isEmpty {
                     Section("Models") {
@@ -1258,7 +1328,36 @@ struct AgentProfileView: View {
         return .set(rounds)
     }
 
+    private func saveNativeProfile() {
+        guard !busy, canEditNativeProfile, let target else { return }
+        let patch = BotProfilePatch(
+            name: nativeNameChanged ? name.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            title: title.utf8.elementsEqual(baseline.title.utf8) ? nil : title.trimmingCharacters(in: .whitespacesAndNewlines),
+            description: description.utf8.elementsEqual(baseline.description.utf8)
+                ? nil : description.trimmingCharacters(in: .whitespacesAndNewlines),
+            notifications: notifications == baseline.notifications ? nil : notifications
+        )
+        guard patch.name != nil || patch.title != nil || patch.description != nil || patch.notifications != nil else {
+            dismiss()
+            return
+        }
+        nativeSaveError = nil
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await session.updateNativeDisplayProfile(patch, target: target)
+                dismiss()
+            } catch is CancellationError {
+                return
+            } catch {
+                if targetIsCurrent { nativeSaveError = error.localizedDescription }
+            }
+        }
+    }
+
     private func save() async -> Bool {
+        guard !busy, targetIsCurrent, let target else { return false }
         busy = true
         defer { busy = false }
         let saved = await ProfileSaveGate.run(
@@ -1266,7 +1365,7 @@ struct AgentProfileView: View {
                 await session.updateProfile(
                     profilePatch(),
                     for: current,
-                    withoutDeviceVoices: profilePatchWithoutDeviceVoices()
+                    withoutDeviceVoices: profilePatchWithoutDeviceVoices(), target: target
                 )
             },
             accept: synchronizeForm(with:),
@@ -1277,7 +1376,7 @@ struct AgentProfileView: View {
         // interrupt still works on a bot that is already Off because it acts
         // on the turn in flight rather than on the bot being on.  A save the
         // computer refused has switched nothing off, so nothing is stopped.
-        if saved, stopRunningTurnOnSave {
+        if saved, stopRunningTurnOnSave, targetIsCurrent {
             stopRunningTurnOnSave = false
             await session.interrupt(bot: current)
         }
@@ -1337,11 +1436,12 @@ struct AgentProfileView: View {
     }
 
     private func upload(_ item: PhotosPickerItem) async {
+        guard !busy, let target, targetIsCurrent, session.nativeChatTextOnly == false else { return }
         busy = true
         defer { busy = false; photo = nil }
-        guard let data = try? await item.loadTransferable(type: Data.self),
-              let mime = ChatAttachments.sniffImageMIME(data)
-        else {
+        let pickedData = try? await item.loadTransferable(type: Data.self)
+        guard targetIsCurrent, session.nativeChatTextOnly == false else { return }
+        guard let data = pickedData, let mime = ChatAttachments.sniffImageMIME(data) else {
             session.actionError = "Choose a PNG, JPEG, GIF, or WebP image."
             return
         }
@@ -1360,7 +1460,9 @@ struct AgentProfileView: View {
             uploadMIME = "image/jpeg"
         }
         let intendedCrop = crop == .mascot || crop == .tvface ? AvatarCrop.circle : crop
-        if let updated = await session.uploadAvatar(uploadData, mime: uploadMIME, for: current, crop: intendedCrop) {
+        if let updated = await session.uploadAvatar(
+            uploadData, mime: uploadMIME, for: bot, crop: intendedCrop, target: target
+        ), targetIsCurrent {
             crop = updated.avatarCrop ?? intendedCrop
             baseline.crop = crop
         }

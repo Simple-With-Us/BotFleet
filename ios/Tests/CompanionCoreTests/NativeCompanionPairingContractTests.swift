@@ -418,6 +418,217 @@ struct NativeCompanionPairingContractTests {
         #expect(metadata.serverName == PairingFixture.serverName)
     }
 
+    @Test("Paired and desktop profile edits preserve a working turn and retained conversation", .timeLimit(.minutes(1)))
+    func pairedNativeBotProfile() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        try await db.upsertThread(.init(id: "thread-task", title: "Checklist", botId: "bot-a"))
+        let driver = PairedTurnFixture(database: db)
+        let broker = NativeCompanionChat(database: db, stop: { threadId, messageId in
+            await driver.stop(threadId: threadId, messageId: messageId)
+        }, send: { _, threadId, text, messageId in
+            try await driver.start(threadId: threadId, roomId: nil, text: text, messageId: messageId)
+        })
+        let server = await NativeCompanionServer.withPairedChat(database: db, pairingCode: PairingFixture.code, nativeChat: broker)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let port = try #require(try await server.startListening(port: 0))
+        do {
+            let connection = Connection(name: "Profile Fixture", host: "127.0.0.1", port: Int(port))
+            let paired = try await CompanionClient.pair(
+                connection: connection, credential: PairingFixture.code,
+                deviceName: PairingFixture.deviceName, session: session
+            )
+            let client = CompanionClient(connection: connection, token: paired.token, session: session)
+            let cold = try await Self.readSocketFrames(client: client, since: nil, count: 1)
+            guard case .hello(let cursor, false) = cold[0].frame else { throw SocketFixtureError.unexpectedFrame }
+            _ = try await client.send(
+                text: "Profile test turn", toBot: "bot-a", threadId: "thread-a", idempotencyKey: "profile-turn"
+            )
+            let initial = try await Self.readSocketFrames(client: client, since: cursor, count: 3)
+            let fleet = try await client.fleet(messages: 1)
+            #expect(fleet.supportsNativeBotProfile)
+            #expect(fleet.bots.first?.busy == true)
+            var state = CompanionState()
+            state.hydrate(fleet)
+            state.viewThread(botId: "bot-a", threadId: "thread-task")
+            state.rememberPendingQueued(threadId: "thread-task", queueId: "unsent", text: "Unsent draft")
+            state.streaming["thread-a"] = "Live reply"
+            let hydrateToken = state.hydrationToken
+
+            var macProfiles = await db.nativeBotProfileChanges().makeAsyncIterator()
+            let updated = try await client.updateNativeDisplayProfile(botId: "bot-a", patch: BotProfilePatch(
+                name: "Atlas", title: "", description: "Reads the checklist", notifications: true
+            ))
+            #expect(updated.name == "Atlas")
+            #expect(updated.title.isEmpty)
+            #expect(updated.notifications)
+            #expect(updated.modelSelection == fleet.bots.first?.modelSelection)
+            let macProfile = await macProfiles.next()
+            #expect(macProfile?.name == "Atlas")
+
+            let streamId = try #require(cursor.split(separator: ":").first)
+            let afterTurn = "\(streamId):\(try #require(initial.last?.seq))"
+            let first = try await Self.readSocketFrames(client: client, since: afterTurn, count: 2)
+            guard case .runtime(let frame) = first[1].frame else { throw SocketFixtureError.unexpectedFrame }
+            #expect(frame.type == RuntimeEvent.nativeBotProfileChanged)
+            #expect(frame.nativeBotProfile?.id == "bot-a")
+            state.apply(first[1])
+            #expect(state.bot("bot-a")?.description == "Reads the checklist")
+            #expect(state.bot("bot-a")?.busy == true)
+            #expect(state.viewedThreadId == "thread-task")
+            #expect(state.pendingQueued["thread-task"]?.map(\.queueId) == ["unsent"])
+            #expect(state.transcript(forThread: "thread-a").map(\.id) == ["profile-turn"])
+            #expect(state.streaming["thread-a"] == "Live reply")
+            let acceptedStaleSnapshot = state.hydrate(fleet, ifUnchangedSince: hydrateToken)
+            #expect(!acceptedStaleSnapshot)
+            #expect(await driver.started.count == 1)
+            #expect(await driver.stopped.isEmpty)
+
+            try await db.updateDesktopBotProfile(id: "bot-a", patch: BotProfilePatch(name: "Atlas Mac"))
+            let afterPhone = "\(streamId):\(try #require(first[1].seq))"
+            let second = try await Self.readSocketFrames(client: client, since: afterPhone, count: 2)
+            state.apply(second[1])
+            #expect(state.bot("bot-a")?.name == "Atlas Mac")
+            #expect(state.bot("bot-a")?.notifications == true)
+            #expect(try await client.fleet(messages: 0).bots.first?.name == "Atlas Mac")
+            #expect(await server.revokeDevice(id: paired.device.id))
+            let revoked = await #expect(throws: APIError.self) {
+                try await client.updateNativeDisplayProfile(botId: "bot-a", patch: BotProfilePatch(name: "Revoked"))
+            }
+            #expect(revoked?.isUnauthorized == true)
+            #expect(try await db.loadBot(id: "bot-a")?.name == "Atlas Mac")
+        } catch {
+            await driver.finish()
+            await server.stopListening()
+            throw error
+        }
+        await driver.finish()
+        await server.stopListening()
+    }
+
+    @Test("Native profile PATCH fails closed for legacy, malformed, foreign, and revoked writes")
+    func refusesNativeBotProfileWrites() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let paired = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let client = harness.client(token: paired.token)
+        #expect(try await client.fleet(messages: 0).supportsNativeBotProfile == false)
+        let headers = ["Authorization": "Bearer \(paired.token)"]
+        let path = "/api/bots/bot-a/profile"
+        let edit = CompanionHTTPRequest(method: "PATCH", path: path, headers: headers, jsonString: #"{"name":"Changed"}"#)
+        #expect(await server.handleRequest(edit).statusCode == 404)
+
+        let broker = NativeCompanionChat(database: db, stop: { _, _ in
+            Issue.record("A profile edit must never stop a turn")
+        }, send: { _, _, _, _ in
+            Issue.record("A profile edit must never start a turn")
+            return AsyncStream { $0.finish() }
+        })
+        #expect(await server.bindPairedChat(broker, for: db))
+        #expect(try await client.chatCapabilities().supportsNativeBotProfile)
+        #expect(await server.handleRequest(.init(method: "PATCH", path: path, jsonString: #"{"name":"Changed"}"#)).statusCode == 401)
+        for body in [
+            "{}", "[]", #"{"name":null}"#, #"{"name":"  "}"#, #"{"notifications":1}"#,
+            #"{"name":"Changed","off":true}"#, #"{"modelSelection":{"instanceId":"claude","model":"sonnet"}}"#,
+            #"{"description":{"text":"Changed"}}"#
+        ] {
+            let response = await server.handleRequest(.init(method: "PATCH", path: path, headers: headers, jsonString: body))
+            #expect(response.statusCode == 400)
+        }
+        #expect(await server.handleRequest(.init(
+            method: "PATCH", path: "/api/bots/bot-a%2Fother/profile", headers: headers, jsonString: #"{"name":"Changed"}"#
+        )).statusCode == 404)
+        try await db.upsertThread(.init(id: "thread-a", title: "Foreign", botId: "other-bot"))
+        #expect(await server.handleRequest(edit).statusCode == 404)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+
+        let authorization = NativeBotProfileAuthorization()
+        #expect(!authorization.revoke(ifPersisted: { false }))
+        let valid = try await db.updatePairedBotProfile(
+            id: "bot-a", patch: BotProfilePatch(title: "After Refused Revoke"), authorization: authorization
+        )
+        #expect(valid.title == "After Refused Revoke")
+        #expect(authorization.revoke(ifPersisted: { true }))
+        await #expect(throws: NativeBotProfileAuthorization.Revoked.self) {
+            try await db.updatePairedBotProfile(id: "bot-a", patch: BotProfilePatch(name: "Late"), authorization: authorization)
+        }
+        #expect(try await db.loadBot(id: "bot-a")?.name == "Ava")
+
+        let distinctThread = "thread-\u{00E9}"
+        let aliasedThread = distinctThread.decomposedStringWithCanonicalMapping
+        let record = try #require(try await db.loadBot(id: "bot-a"))
+        try await db.upsertBot(.init(
+            id: record.id, name: record.name, threadId: distinctThread, createdAt: record.createdAt,
+            rawJSON: record.rawJSON.replacingOccurrences(of: "thread-a", with: aliasedThread)
+        ))
+        try await db.upsertThread(.init(id: aliasedThread, title: "Alias", botId: "bot-a"))
+        #expect(await server.handleRequest(edit).statusCode == 404)
+        #expect(try await db.loadBot(id: "bot-a")?.name == "Ava")
+    }
+
+    @Test("An old Phone listener cannot authorize a profile write after restart", .timeLimit(.minutes(1)))
+    func nativeProfileWriteRequiresTheAcceptingListener() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        let broker = NativeCompanionChat(database: db, stop: { _, _ in }, send: { _, _, _, _ in
+            AsyncStream { $0.finish() }
+        })
+        let server = await NativeCompanionServer.withPairedChat(database: db, pairingCode: PairingFixture.code, nativeChat: broker)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let pairing = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let headers = ["Authorization": "Bearer \(pairing.token)"]
+        func edit(_ body: String) -> CompanionHTTPRequest {
+            CompanionHTTPRequest(method: "PATCH", path: "/api/bots/bot-a/profile", headers: headers, jsonString: body)
+        }
+
+        do {
+            _ = try await server.startListening(port: 0)
+            let first = try #require(await server.activeListenerGeneration)
+            let initial = await server.handleRequest(edit(#"{"name":"First Listener"}"#), acceptedByListener: first)
+            #expect(initial.statusCode == 200)
+
+            await server.stopListening()
+            let lateEdit = edit(#"{"name":"Late Edit"}"#)
+            let stopped = await server.handleRequest(lateEdit, acceptedByListener: first)
+            #expect(stopped.statusCode == 503)
+            #expect(try await db.loadBot(id: "bot-a")?.name == "First Listener")
+            let direct = await server.handleRequest(edit(#"{"title":"In-process fixture"}"#))
+            #expect(direct.statusCode == 200)
+
+            _ = try await server.startListening(port: 0)
+            let second = try #require(await server.activeListenerGeneration)
+            #expect(second != first)
+            let restarted = await server.handleRequest(lateEdit, acceptedByListener: first)
+            #expect(restarted.statusCode == 503)
+            #expect(try await db.loadBot(id: "bot-a")?.name == "First Listener")
+            let fresh = await server.handleRequest(edit(#"{"name":"Second Listener"}"#), acceptedByListener: second)
+            #expect(fresh.statusCode == 200)
+            #expect(try await db.loadBot(id: "bot-a")?.name == "Second Listener")
+            #expect(await server.revokeDevice(id: pairing.device.id))
+            let revoked = await server.handleRequest(lateEdit, acceptedByListener: second)
+            #expect(revoked.statusCode == 401)
+            #expect(try await db.loadBot(id: "bot-a")?.name == "Second Listener")
+        } catch {
+            await server.stopListening()
+            throw error
+        }
+        await server.stopListening()
+    }
+
     private static func insertMainBot(into db: DatabaseService) async throws {
         let rawBot = #"""
         {"id":"bot-a","threadId":"thread-a","name":"Ava","title":"Assistant","description":"",

@@ -275,6 +275,7 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 public actor DatabaseService {
     private var db: OpaquePointer?
     private var visibleTranscriptIndex: OpaquePointer?
+    private var profileObservers: [UUID: AsyncStream<NativeBotProfile>.Continuation] = [:]
     private let databasePath: String
 
     /// Opens the native store.
@@ -772,14 +773,74 @@ public actor DatabaseService {
         }
     }
 
+    public func nativeBotProfileChanges() -> AsyncStream<NativeBotProfile> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<NativeBotProfile>.makeStream(bufferingPolicy: .bufferingNewest(256))
+        profileObservers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeProfileObserver(id) }
+        }
+        return stream
+    }
+
+    private func removeProfileObserver(_ id: UUID) { profileObservers.removeValue(forKey: id) }
+
+    private func publishProfile(_ bot: Bot) {
+        let profile = NativeBotProfile(bot: bot)
+        for continuation in profileObservers.values { continuation.yield(profile) }
+    }
+
+    func updatePairedBotProfile(
+        id: String, patch: BotProfilePatch, authorization: NativeBotProfileAuthorization
+    ) throws -> Bot {
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        let updated: Bot
+        do {
+            guard let record = try loadBot(id: id), record.id.utf8.elementsEqual(id.utf8),
+                  let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                  bot.id.utf8.elementsEqual(id.utf8),
+                  record.threadId?.utf8.elementsEqual(bot.threadId.utf8) != false,
+                  let thread = try loadThread(id: bot.threadId), thread.id.utf8.elementsEqual(bot.threadId.utf8),
+                  thread.botId?.utf8.elementsEqual(id.utf8) == true else {
+                throw DatabaseError.notFound
+            }
+
+            updated = try authorization.perform {
+                try Task.checkCancellation()
+                try writeDesktopBotProfile(id: id, patch: patch, paired: true)
+                guard let record = try loadBot(id: id) else { throw DatabaseError.notFound }
+                var saved = try JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8))
+                saved.messages = nil
+                saved.hasMore = nil
+                try execute(sql: "COMMIT;")
+                return saved
+            }
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+        publishProfile(updated)
+        return updated
+    }
+
+    func updateDesktopBotProfile(id: String, patch: BotProfilePatch) throws {
+        try writeDesktopBotProfile(id: id, patch: patch, paired: false)
+        if let record = try? loadBot(id: id),
+           let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+           record.id.utf8.elementsEqual(bot.id.utf8) {
+            publishProfile(bot)
+        }
+    }
+
     /// Apply only the supplied display fields to the current raw record.  Keeping
     /// this as an UPDATE preserves unknown harness settings and cannot recreate
     /// a bot that a concurrent delete has removed.
-    func updateDesktopBotProfile(id: String, patch: BotProfilePatch) throws {
+    private func writeDesktopBotProfile(id: String, patch: BotProfilePatch, paired: Bool) throws {
         let encoded = try JSONEncoder().encode(patch)
         let fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
-        let editable: Set<String> = ["name", "title", "description", "notifications", "modelSelection"]
-        guard let fields, Set(fields.keys).isSubset(of: editable) else {
+        var editable: Set<String> = ["name", "title", "description", "notifications"]
+        if !paired { editable.insert("modelSelection") }
+        guard let fields, Set(fields.keys).isSubset(of: editable), !paired || !fields.isEmpty else {
             throw NativeDesktopBotManagementError.unsupportedProfileFields
         }
         if let name = patch.name,

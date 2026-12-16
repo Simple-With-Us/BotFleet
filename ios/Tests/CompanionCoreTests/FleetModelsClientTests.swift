@@ -83,7 +83,8 @@ final class FleetModelsClientTests: XCTestCase {
 
     func testChatCapabilitiesReadOnlyFlagsFromTheExistingRosterRoute() async throws {
         FleetSettingsRequestStub.responseBody = Data(#"""
-        {"bots":"ignored","groups":"ignored","supportsDirectConversationSend":true,"nativeChatTextOnly":true}
+        {"bots":"ignored","groups":"ignored","supportsDirectConversationSend":true,"nativeChatTextOnly":true,
+         "supportsNativeBotProfile":true}
         """#.utf8)
 
         let capabilities = try await client.chatCapabilities()
@@ -94,6 +95,7 @@ final class FleetModelsClientTests: XCTestCase {
         XCTAssertEqual(request.url?.query, "messages=0")
         XCTAssertTrue(capabilities.supportsDirectConversationSend)
         XCTAssertTrue(capabilities.nativeChatTextOnly)
+        XCTAssertTrue(capabilities.supportsNativeBotProfile)
     }
 
     func testChatCapabilitiesAllowLegacyEnvelopeWithoutFlags() async throws {
@@ -103,6 +105,7 @@ final class FleetModelsClientTests: XCTestCase {
 
         XCTAssertFalse(capabilities.supportsDirectConversationSend)
         XCTAssertFalse(capabilities.nativeChatTextOnly)
+        XCTAssertFalse(capabilities.supportsNativeBotProfile)
     }
 
     func testChatCapabilitiesDoNotTreatAnUnreadableTextOnlyFlagAsLegacy() async throws {

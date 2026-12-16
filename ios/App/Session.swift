@@ -148,6 +148,7 @@ final class Session: ObservableObject {
     @Published private(set) var speakingMessageId: String?
 
     @Published private(set) var nativeChatTextOnly: Bool?
+    @Published private(set) var supportsNativeBotProfile = false
     @Published private(set) var chatRouteGeneration = 0
     // A failed send may restore its draft across address changes on the same
     // paired host, but never across a host switch or replacement pairing.
@@ -300,6 +301,7 @@ final class Session: ObservableObject {
         chatCapabilityRefreshTask = nil
         supportsDirectConversationSend = false
         nativeChatTextOnly = nil
+        supportsNativeBotProfile = false
     }
     private var reconnectBackoff = ReconnectBackoff()
     /// Open computer panels per bot.  A view can be pushed twice in a
@@ -1543,6 +1545,7 @@ final class Session: ObservableObject {
                     guard self.chatRouteGeneration == generation, self.nativeChatTextOnly == nil else { return }
                     self.supportsDirectConversationSend = capabilities.supportsDirectConversationSend
                     self.nativeChatTextOnly = capabilities.nativeChatTextOnly
+                    self.supportsNativeBotProfile = capabilities.supportsNativeBotProfile
                     return
                 } catch let error as APIError {
                     switch error {
@@ -1583,6 +1586,7 @@ final class Session: ObservableObject {
             supportsDirectConversationSend = fleet.supportsDirectConversationSend
             nativeChatTextOnly = fleet.nativeChatTextOnly
         }
+        supportsNativeBotProfile = fleet.supportsNativeBotProfile
         guard state.hydrate(fleet, ifUnchangedSince: hydrationToken) else { return .newerState }
         transcriptExportRosterAuthority = route.authority
         log.info("hydrated \(fleet.bots.count, privacy: .public) bots, \(fleet.groups.count, privacy: .public) rooms")
@@ -3726,42 +3730,82 @@ final class Session: ObservableObject {
         }
     }
 
+    struct BotProfileTarget {
+        fileprivate let route: TranscriptRoute
+        fileprivate let botId: String
+        fileprivate let threadId: String
+    }
+
+    func botProfileTarget(for bot: Bot) -> BotProfileTarget? {
+        guard let route = transcriptRoute else { return nil }
+        let target = BotProfileTarget(route: route, botId: bot.id, threadId: bot.threadId)
+        return isCurrentBotProfile(target) ? target : nil
+    }
+
+    func isCurrentBotProfile(_ target: BotProfileTarget) -> Bool {
+        isCurrentTranscriptRoute(target.route) && state.bots.contains {
+            $0.id.utf8.elementsEqual(target.botId.utf8) && $0.threadId.utf8.elementsEqual(target.threadId.utf8)
+        }
+    }
+
+    func updateNativeDisplayProfile(_ patch: BotProfilePatch, target: BotProfileTarget) async throws {
+        guard isCurrentBotProfile(target), nativeChatTextOnly == true, supportsNativeBotProfile, let client else {
+            throw CancellationError()
+        }
+        let saved = try await client.updateNativeDisplayProfile(botId: target.botId, patch: patch)
+        guard isCurrentBotProfile(target) else { throw CancellationError() }
+        guard saved.id.utf8.elementsEqual(target.botId.utf8), saved.threadId.utf8.elementsEqual(target.threadId.utf8) else {
+            throw APIError.transport("The computer returned a different bot.")
+        }
+        // The sequenced profile change is authoritative. The HTTP response
+        // must never replace a newer profile or a turn already on screen.
+    }
+
     @MainActor
     /// `withoutDeviceVoices` is the same save for a computer that predates
     /// per-device voices.  Such a computer refuses the whole PATCH over the
     /// `voices` key, so it is sent once more without it, rather than losing a
     /// rename or a model change made in the same sheet.
-    func updateProfile(_ patch: BotProfilePatch, for bot: Bot, withoutDeviceVoices: BotProfilePatch? = nil) async -> Bot? {
-        guard let client else { return nil }
+    func updateProfile(
+        _ patch: BotProfilePatch, for bot: Bot, withoutDeviceVoices: BotProfilePatch? = nil,
+        target expected: BotProfileTarget? = nil
+    ) async -> Bot? {
+        guard let target = expected ?? botProfileTarget(for: bot), isCurrentBotProfile(target),
+              target.botId.utf8.elementsEqual(bot.id.utf8), nativeChatTextOnly != true, let client else { return nil }
         do {
             let updated: Bot
             do {
                 updated = try await client.updateProfile(botId: bot.id, patch: patch)
             } catch let refusal where withoutDeviceVoices != nil && BotVoiceEdit.isDeviceVoicesUnsupported(refusal) {
-                guard let fallback = withoutDeviceVoices, !Task.isCancelled else { return nil }
+                guard let fallback = withoutDeviceVoices, isCurrentBotProfile(target), nativeChatTextOnly != true else { return nil }
                 updated = try await client.updateProfile(botId: bot.id, patch: fallback)
             }
-            guard !Task.isCancelled else { return nil }
+            guard isCurrentBotProfile(target), updated.id.utf8.elementsEqual(target.botId.utf8) else { return nil }
             state.apply(.bot(updated))
             return updated
         } catch {
-            recordActionError(error)
+            if isCurrentBotProfile(target) { recordActionError(error) }
             return nil
         }
     }
 
-    func uploadAvatar(_ data: Data, mime: String, for bot: Bot, crop: AvatarCrop) async -> Bot? {
-        guard let client else { return nil }
+    func uploadAvatar(
+        _ data: Data, mime: String, for bot: Bot, crop: AvatarCrop, target: BotProfileTarget
+    ) async -> Bot? {
+        guard target.botId.utf8.elementsEqual(bot.id.utf8), let client else { return nil }
         do {
-            let avatarUrl = try await client.uploadAvatar(data: data, mime: mime)
-            guard !Task.isCancelled else { return nil }
-            let current = state.bot(bot.id) ?? bot
-            return await updateProfile(
-                BotProfilePatch(avatarUrl: .set(avatarUrl), avatarCrop: crop),
-                for: current
+            return try await ProfileSaveGate.attachUploadedAvatar(
+                whileCurrent: { isCurrentBotProfile(target) && nativeChatTextOnly == false },
+                upload: { try await client.uploadAvatar(data: data, mime: mime) },
+                attach: { avatarUrl in
+                    await updateProfile(
+                        BotProfilePatch(avatarUrl: .set(avatarUrl), avatarCrop: crop),
+                        for: bot, target: target
+                    )
+                }
             )
         } catch {
-            recordActionError(error)
+            if isCurrentBotProfile(target) { recordActionError(error) }
             return nil
         }
     }

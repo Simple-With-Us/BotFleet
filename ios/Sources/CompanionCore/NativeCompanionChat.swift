@@ -37,6 +37,7 @@ actor NativeCompanionChat {
     enum Event: Sendable {
         case busy(Destination, Bool)
         case foregroundTerminal(Destination, NativeForegroundChatActivity.Ending)
+        case profile(NativeBotProfile)
         case frame(Frame)
     }
 
@@ -87,6 +88,7 @@ actor NativeCompanionChat {
     private let roomTurns: RoomTurns?
     private let foreground: NativeForegroundChatActivity?
     private var foregroundObserver: Task<Void, Never>?
+    private var profileObserver: Task<Void, Never>?
     private var admissions: [String: Admission] = [:]
     private var turns: [Data: Turn] = [:]
     private var observers: [UUID: AsyncStream<Event>.Continuation] = [:]
@@ -189,7 +191,7 @@ actor NativeCompanionChat {
         turns.values.map(\.destination) + (foreground?.activeDestinations() ?? [])
     }
 
-    func events() -> AsyncStream<Event> {
+    func events() async -> AsyncStream<Event> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<Event>.makeStream(bufferingPolicy: .bufferingNewest(4096))
         observers[id] = continuation
@@ -204,10 +206,24 @@ actor NativeCompanionChat {
                 }
             }
         }
+        if profileObserver == nil {
+            let changes = await database.nativeBotProfileChanges()
+            if profileObserver == nil {
+                profileObserver = Task { [weak self] in
+                    for await profile in changes {
+                        guard let self, !Task.isCancelled else { return }
+                        await self.publish(.profile(profile))
+                    }
+                }
+            }
+        }
         return stream
     }
 
-    deinit { foregroundObserver?.cancel() }
+    deinit {
+        foregroundObserver?.cancel()
+        profileObserver?.cancel()
+    }
 
     private func publishForeground(_ event: NativeForegroundChatActivity.Event) {
         switch event {
