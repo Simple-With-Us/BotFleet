@@ -24,10 +24,13 @@ let package = Package(
     ],
     targets: [
         .target(name: "CompanionCore"),
+        // The app and widget compile this shared source directly.  SwiftPM
+        // also builds it in isolation for the file-identity tests.
+        .target(name: "ActivityAvatarFiles", path: "Shared/ActivityAvatarFiles"),
         .executableTarget(name: "BotFleetNativeHost", dependencies: ["CompanionCore"], path: "Scripts/BotFleetNativeHost"),
         .testTarget(
             name: "CompanionCoreTests",
-            dependencies: ["CompanionCore"],
+            dependencies: ["CompanionCore", "ActivityAvatarFiles"],
             resources: [.copy("Fixtures")]
         ),
         // Timing probe.  `swift test` compiles it.  Run the measurement with

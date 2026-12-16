@@ -1,13 +1,6 @@
-// Keeping the Dynamic Island in step with the bots.
-//
-// One Live Activity per bot conversation that is doing something — needs you, working,
-// or has an unread message — started, updated and ended from the same
-// `updates` the pill reads.  Tapping the lock-screen card opens that bot's
-// thread.  The stream is foreground-only and there is no push path yet, so the
-// background lifecycle transition ends the ambient activities.  An activity
-// still waiting on an answer is the exception and stays, because it is the one
-// card that has to be readable and tappable with the phone locked; it is
-// reconciled against current state on the next foreground activation.
+// Foreground reconciliation of Live Activities for exact bot conversations.
+// Backgrounding ends ambient activities and keeps unanswered cards for the
+// Lock Screen. The next fresh paired snapshot reconciles those cards.
 import ActivityKit
 import Combine
 import Foundation
@@ -15,7 +8,7 @@ import CompanionCore
 
 @MainActor
 final class LiveActivityCoordinator {
-    private struct ActivityKey: Hashable, Sendable {
+    struct ActivityKey: Hashable, Sendable {
         let botID: String
         let threadID: String
         let pairingID: String
@@ -28,6 +21,10 @@ final class LiveActivityCoordinator {
             attributes.botId.utf8.elementsEqual(botID.utf8)
                 && attributes.threadId.utf8.elementsEqual(threadID.utf8)
                 && attributes.approvalPairingId?.utf8.elementsEqual(pairingID.utf8) == true
+        }
+
+        func face(for bot: Bot, pending: ChatUpdate.PendingApproval?, in state: CompanionState) -> BotState {
+            pending == nil ? BotState.forBot(bot, last: state.visibleTranscript(forThread: threadID).last) : .thinking
         }
     }
 
@@ -52,7 +49,10 @@ final class LiveActivityCoordinator {
         cancellable = session.$state
             .map { [weak session] _ in session?.liveActivityApprovalStamp }
             .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
-            .sink { [weak self] pairingID in self?.scheduleSync(approvalPairingId: pairingID) }
+            .sink { [weak self, weak session] pairingID in
+                if let session { self?.avatarLoader.discardInvalid(in: session) }
+                self?.scheduleSync(approvalPairingId: pairingID)
+            }
         connectionCancellable = session.$connection
             .map { $0?.id }
             .removeDuplicates()
@@ -61,7 +61,9 @@ final class LiveActivityCoordinator {
                 self?.handlePairingChange(isPaired: connectionId != nil)
             }
         avatarPairingCancellable = session.$liveActivityPairingID
-            .removeDuplicates()
+            .removeDuplicates { previous, next in
+                previous.map { Data($0.utf8) } == next.map { Data($0.utf8) }
+            }
             .sink { [weak self] pairingID in self?.avatarLoader.bind(to: pairingID) }
         avatarAuthorizationCancellable = session.$status
             .filter { $0 == .unauthorized }
@@ -163,8 +165,9 @@ final class LiveActivityCoordinator {
         }
     }
 
-    private func permitsActivityWork(generation: Int, approvalPairingId: String?) -> Bool {
-        lifecycle.permitsUpdates(from: generation) && session?.liveActivityApprovalStamp == approvalPairingId
+    private func permitsActivityWork(generation: Int, approvalPairingId: String) -> Bool {
+        lifecycle.permitsUpdates(from: generation)
+            && session?.liveActivityApprovalStamp?.utf8.elementsEqual(approvalPairingId.utf8) == true
     }
 
     private func scheduleSync(approvalPairingId: String?) {
@@ -188,30 +191,23 @@ final class LiveActivityCoordinator {
               let session, session.status != .unauthorized,
               ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let state = session.state
+        let updates = state.liveActivityUpdates
         var wantedKeys = Set<ActivityKey>()
-        var wantedBots = Set<String>()
+        avatarLoader.retain(Set(updates.map {
+            ActivityKey(botID: $0.chat.id, threadID: $0.threadID, pairingID: approvalPairingId)
+        }))
 
-        for update in state.liveActivityUpdates {
+        for update in updates {
             guard permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId) else { return }
             guard case .bot(let bot) = update.chat else { continue }
             let key = ActivityKey(botID: bot.id, threadID: update.threadID, pairingID: approvalPairingId)
             let pending = update.pendingApproval
             guard permitsContent(key: key, bot: bot, pending: pending, generation: generation),
                   wantedKeys.insert(key).inserted else { continue }
-            wantedBots.insert(bot.id)
 
-            let face = pending == nil
-                ? BotState.forBot(bot, last: state.visibleTranscript(forThread: key.threadID).last)
-                : .thinking
-            // An avatar reference prepared for the primary conversation
-            // cannot be reused under the retained conversation's attributes.
-            let avatar: BotActivityAvatar?
-            if key.threadID.utf8.elementsEqual(bot.threadId.utf8) {
-                avatar = avatarLoader.reference(for: bot, in: session) { [weak self] in
-                    self?.scheduleSync(approvalPairingId: key.pairingID)
-                }
-            } else {
-                avatar = nil
+            let face = key.face(for: bot, pending: pending, in: state)
+            let avatar = avatarLoader.reference(for: key, pending: pending, in: session) { [weak self] in
+                self?.scheduleSync(approvalPairingId: key.pairingID)
             }
             let kind = liveActivityKind(update.kind)
             if since[key]?.kind != kind { since[key] = (kind, Date()) }
@@ -265,10 +261,10 @@ final class LiveActivityCoordinator {
         }
 
         guard permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId) else { return }
-        avatarLoader.retain(botIDs: wantedBots)
         let currentKeys = Set(session.state.liveActivityUpdates.map {
             ActivityKey(botID: $0.chat.id, threadID: $0.threadID, pairingID: approvalPairingId)
         })
+        avatarLoader.retain(currentKeys)
         lastSent = lastSent.filter { currentKeys.contains($0.key) }
         since = since.filter { currentKeys.contains($0.key) }
         for activity in Activity<BotActivityAttributes>.activities {
@@ -286,9 +282,14 @@ final class LiveActivityCoordinator {
 
     private func permitsContent(key: ActivityKey, bot: Bot, pending: ChatUpdate.PendingApproval?, generation: Int) -> Bool {
         guard permitsActivityWork(generation: generation, approvalPairingId: key.pairingID),
-              let session, session.status != .unauthorized else { return false }
-        guard let pending else { return true }
-        return session.state.pendingApproval(matching: pending, in: .bot(bot)) != nil
+              let session, session.status != .unauthorized,
+              let current = session.state.bots.first(where: { $0.id.utf8.elementsEqual(key.botID.utf8) }),
+              current.avatarUrl.map({ Data($0.utf8) }) == bot.avatarUrl.map({ Data($0.utf8) }),
+              current.avatarCrop == bot.avatarCrop,
+              current.color.utf8.elementsEqual(bot.color.utf8) else { return false }
+        guard let pending else { return current.threadId.utf8.elementsEqual(key.threadID.utf8) }
+        return pending.threadID.utf8.elementsEqual(key.threadID.utf8)
+            && session.state.pendingApproval(matching: pending, in: .bot(current)) != nil
     }
 
     // IMPORTANT: Activity.request() performs a synchronous XPC call to
