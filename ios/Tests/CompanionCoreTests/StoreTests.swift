@@ -38,6 +38,72 @@ final class StoreTests: XCTestCase {
         }
     }
 
+    func testOlderPageUsesTheFirstPersistedCursorAndKeepsBrokerCardsInOrder() {
+        let threadID = "fixture-thread"
+        let approval = brokerApproval(at: 20)
+        let recent = message("recent", at: 30)
+        var settled = brokerApproval(requestID: "47344bf9-c7a8-493a-b33b-b1b076a50edc", at: 21)
+        settled.card?.answered = "Deny"
+
+        var state = CompanionState()
+        state.mergeLatestPage(
+            ThreadPage(messages: [approval, settled, recent], hasMore: true), intoThread: threadID
+        )
+        XCTAssertEqual(state.persistedTranscriptCursor(forThread: threadID), recent.id)
+
+        let oldest = message("oldest", at: 10)
+        let between = message("between", at: 25)
+        state.prepend(ThreadPage(messages: [oldest, between], hasMore: false), toThread: threadID)
+        XCTAssertEqual(state.transcript(forThread: threadID), [oldest, approval, settled, between, recent])
+        XCTAssertEqual(state.persistedTranscriptCursor(forThread: threadID), oldest.id)
+        XCTAssertEqual(state.hasMore[threadID], false)
+    }
+
+    func testLatestPageRepairsTheBoundaryWhenOnlyABrokerCardIsHeld() {
+        let threadID = "fixture-thread"
+        let approval = brokerApproval(at: 20)
+        let persisted = message("persisted", at: 30)
+        var state = CompanionState()
+        state.mergeLatestPage(ThreadPage(messages: [approval], hasMore: true), intoThread: threadID)
+        XCTAssertNil(state.persistedTranscriptCursor(forThread: threadID))
+
+        state.mergeLatestPage(
+            ThreadPage(messages: [persisted], hasMore: false), intoThread: threadID
+        )
+        XCTAssertEqual(state.transcript(forThread: threadID), [approval, persisted])
+        XCTAssertEqual(state.persistedTranscriptCursor(forThread: threadID), persisted.id)
+        XCTAssertEqual(state.hasMore[threadID], false)
+    }
+
+    func testCursorKeepsNormalRowsWithSimilarIDs() {
+        let approval = brokerApproval(at: 10)
+        var mismatched = approval
+        mismatched.card?.requestId = "47344bf9-c7a8-493a-b33b-b1b076a50edc"
+        let nonUUID = brokerApproval(requestID: "stored-review", at: 10)
+        let regularText = message(approval.id, at: 10)
+        var userOptions = approval
+        userOptions.role = .user
+
+        for persisted in [mismatched, nonUUID, regularText, userOptions] {
+            var state = CompanionState()
+            state.mergeLatestPage(
+                ThreadPage(messages: [persisted, message("recent", at: 30)], hasMore: true),
+                intoThread: "fixture-thread"
+            )
+            XCTAssertEqual(state.persistedTranscriptCursor(forThread: "fixture-thread"), persisted.id)
+        }
+    }
+
+    private func brokerApproval(
+        requestID: String = "8102a4d5-11c3-4144-8dd3-93ca8b69f70e", at: Double
+    ) -> Message {
+        Message(
+            id: "native-approval-\(requestID)", role: .bot, kind: .options, at: at,
+            card: OptionCard(title: "Approval", subtitle: "Review fixture", options: ["Allow Once", "Deny"],
+                             requestId: requestID, tool: "Fixture Tool")
+        )
+    }
+
     // MARK: - Hydration merges scrollback instead of wiping it (IO12)
 
     func testRehydratingMergesTheFreshPageInsteadOfDiscardingPagedInScrollback() throws {

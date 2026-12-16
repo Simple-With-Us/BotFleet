@@ -49,7 +49,7 @@ private final class FakeEffects: ControlHostsImportEffects, @unchecked Sendable 
     }
 
     func nativeHasCredential(for host: HostRecord) async throws -> Bool {
-        lock.withLock { credentials.contains(host.id) }
+        lock.withLock { credentials.contains(host.credentialAccount) }
     }
 
     func enroll(_ token: String, for host: HostRecord) async throws {
@@ -57,8 +57,8 @@ private final class FakeEffects: ControlHostsImportEffects, @unchecked Sendable 
             enrollments += 1
             let failing = failOnEnrollmentNumber == enrollments
             if !failing {
-                credentials.append(host.id)
-                enrolled.append(host.id)
+                credentials.append(host.credentialAccount)
+                enrolled.append(host.credentialAccount)
             }
             return failing
         }
@@ -455,6 +455,24 @@ struct ControlHostsImportTests {
         //  A seed the owner gave a token is a real host and is imported.
         let tokenSeed = entry(id: "hetzner", name: "Hetzner Server", url: "https://hetzner.botfleet.app", token: "t")
         #expect(!ControlHostsImport.isSyntheticSeed(tokenSeed))
+    }
+
+    @Test("Rolling back a repaired server clears only its replacement account")
+    func testRepairedHostRollback() async throws {
+        var known = existingNative()
+        known[1].hostId = "server:" + UUID().uuidString
+        let account = UUID().uuidString
+        known[1].credentialID = account
+        let fixture = fixtureEntries()
+        let effects = FakeEffects(native: known, controlFile: fixture)
+        effects.failControlWrite = true
+        await #expect(throws: (any Error).self) {
+            _ = try await ControlHostsImport.run(entries: fixture, effects: effects)
+        }
+        #expect(effects.enrolledIDs.contains(account))
+        #expect(!effects.enrolledIDs.contains(known[1].id))
+        #expect(effects.currentNative == known)
+        #expect(effects.credentialIDs.isEmpty)
     }
 
     @Test("A Control file that cannot be rewritten undoes the records and credentials")

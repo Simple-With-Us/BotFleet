@@ -37,6 +37,58 @@ final class SavedHostsTests: XCTestCase {
         do { try await store.upsert(changed); XCTFail("Changing origin must require new enrollment") }
         catch { XCTAssertEqual(error as? SavedHostError, .differentOrigin) }
     }
+
+    func testExplicitAddressRepairKeepsPlacementAndRefusesStaleOrDifferentRecords() async throws {
+        let (file, store) = try temporaryStore()
+        let pinned = HostRecord(name: "Server", origin: try HostOrigin("https://before.test"),
+                                hostId: "server:11111111-1111-4111-8111-111111111111")
+        try await store.upsert(pinned)
+        let placement = PlacementSelection(mode: .serverFirst, serverID: pinned.id)
+        try await store.save(placement)
+        try await store.recordApplied(placement)
+
+        var corrected = pinned
+        let currentPlacement = try await store.settings()
+        corrected.origin = try HostOrigin("https://corrected.test")
+        corrected.credentialID = UUID().uuidString
+        var foreign = corrected
+        foreign.hostId = "server:22222222-2222-4222-8222-222222222222"
+        do {
+            try await store.replaceRemoteOrigin(of: pinned, with: foreign, placement: currentPlacement)
+            XCTFail("Replacing the pinned server identity must fail")
+        } catch { XCTAssertEqual(error as? SavedHostError, .invalidRecord) }
+
+        var reusedCredential = corrected
+        reusedCredential.credentialID = pinned.credentialID
+        do {
+            try await store.replaceRemoteOrigin(of: pinned, with: reusedCredential, placement: currentPlacement)
+            XCTFail("The previous origin’s credential account must remain isolated")
+        } catch { XCTAssertEqual(error as? SavedHostError, .invalidRecord) }
+
+        do {
+            try await store.replaceRemoteOrigin(of: pinned, with: corrected, placement: PlacementSettings())
+            XCTFail("An editor that missed a placement change must refresh first")
+        } catch { XCTAssertEqual(error as? SavedHostError, .storeBusy) }
+        try await store.replaceRemoteOrigin(of: pinned, with: corrected, placement: currentPlacement)
+        XCTAssertNotEqual(corrected.credentialAccount, pinned.credentialAccount)
+        let reopened = HostStore(fileURL: file)
+        let settings = try await reopened.settings()
+        let records = try await reopened.hosts()
+        XCTAssertEqual(records, [.thisMac, corrected])
+        XCTAssertEqual(settings.saved, placement)
+        XCTAssertEqual(settings.applied, placement)
+
+        var stale = corrected
+        stale.origin = try HostOrigin("https://stale.test")
+        stale.credentialID = UUID().uuidString
+        do {
+            try await store.replaceRemoteOrigin(of: pinned, with: stale, placement: currentPlacement)
+            XCTFail("A stale editor must not replace a repaired address")
+        } catch { XCTAssertEqual(error as? SavedHostError, .invalidRecord) }
+        let final = try await reopened.hosts()
+        XCTAssertEqual(final, [.thisMac, corrected])
+    }
+
     func testUnreadableStoreIsPreservedAndCannotBeOverwritten() async throws {
         let (file, store) = try temporaryStore()
         let original = Data("{broken".utf8)

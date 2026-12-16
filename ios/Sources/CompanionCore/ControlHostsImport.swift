@@ -255,7 +255,7 @@ public enum ControlHostsImport {
                         continue
                     }
                     try await effects.enroll(token, for: record)
-                    enrolledExistingRecords.append(record.id)
+                    enrolledExistingRecords.append(record.credentialAccount)
                     stripToken[index] = true
                 case .leftInPlace, .refused:
                     continue

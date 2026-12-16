@@ -5,6 +5,7 @@ public protocol ServersHostStore: Sendable {
     func hosts() async throws -> [HostRecord]
     func settings() async throws -> PlacementSettings
     func upsert(_ host: HostRecord) async throws
+    func replaceRemoteOrigin(of expected: HostRecord, with replacement: HostRecord, placement: PlacementSettings) async throws
     func replaceUntestedAddress(of host: HostRecord, with origin: HostOrigin) async throws -> HostRecord
     func updateThisMacOrigin(_ origin: HostOrigin) async throws
     func remove(id: String, controllerID: String?, leasedHostIDs: Set<String>) async throws
@@ -14,6 +15,10 @@ public protocol ServersHostStore: Sendable {
 extension HostStore: ServersHostStore {}
 
 public extension ServersHostStore {
+    func replaceRemoteOrigin(of expected: HostRecord, with replacement: HostRecord, placement: PlacementSettings) async throws {
+        throw SavedHostError.invalidRecord
+    }
+
     func replaceUntestedAddress(of host: HostRecord, with origin: HostOrigin) async throws -> HostRecord {
         throw SavedHostError.addressEditUnavailable
     }
@@ -25,7 +30,7 @@ private actor ServersCredentials {
     init(_ store: any HostTokenStore) { self.store = store }
     func read(_ host: HostRecord) throws -> HostGateCredential? { try store.read(for: host) }
     func enroll(_ token: RedactedSecret, host: HostRecord) throws { try store.enrollIfAbsent(token, for: host) }
-    func remove(_ id: String) throws { try store.remove(recordID: id) }
+    func remove(_ host: HostRecord) throws { try store.remove(recordID: host.credentialAccount) }
 }
 
 /// Test is enrollment only; this object never activates a mode or a runtime connection.
@@ -39,7 +44,7 @@ public final class ServersCoordinator: ObservableObject {
     @Published public private(set) var isLoaded = false
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var placement = PlacementSettings()
-    public var connectedRecordID: String? = HostRecord.localID
+    @Published public var connectedRecordID: String? = HostRecord.localID
     public var controllerID: String?
     public var leasedHostIDs: Set<String> = []
 
@@ -47,6 +52,7 @@ public final class ServersCoordinator: ObservableObject {
     private let credentials: ServersCredentials
     private let handshake: Handshake
     private let placementClient: PlacementModeClient
+    private var repairingRecordID: String?
     private var generations: [String: UUID] = [:]
     private var tasks: [String: Task<Void, Never>] = [:]
     private var loading: Task<[HostRecord], Error>?
@@ -111,6 +117,86 @@ public final class ServersCoordinator: ObservableObject {
 
     public func canEditAddress(for host: HostRecord) -> Bool {
         canMutate && isUntestedAddressEditable(host)
+    }
+
+    public func addressEditingReason(_ host: HostRecord) -> String? {
+        guard !host.isLocal, hosts.contains(host), !testing.contains(host.id) else {
+            return SavedHostError.addressEditUnavailable.localizedDescription
+        }
+        if connectedRecordID == host.id { return SavedHostError.activeServerAddress.localizedDescription }
+        if let reason = removalReason(host) { return reason }
+        if host.hostId == nil, !isUntestedAddressEditable(host) {
+            return SavedHostError.addressEditUnavailable.localizedDescription
+        }
+        return nil
+    }
+
+    /// An enrolled server may move only after a fresh credential confirms
+    /// the same pinned identity at the explicitly entered origin.
+    @discardableResult
+    public func repairAddress(_ host: HostRecord, origin: String, token: RedactedSecret? = nil) async -> Bool {
+        guard canMutate else { return false }
+        if let reason = addressEditingReason(host) { errorMessage = reason; return false }
+        guard let pinned = host.hostId else {
+            return await updateUntestedAddress(host, origin: origin)
+        }
+        repairingRecordID = host.id
+        isBusy = true
+        defer {
+            repairingRecordID = nil
+            isBusy = false
+        }
+        do {
+            let origin = try HostOrigin(origin)
+            if origin == host.origin { errorMessage = nil; return true }
+            guard let token else {
+                errorMessage = "Enter a fresh server gate token to verify this address."
+                return false
+            }
+            guard try await store.hosts().contains(host) else { throw SavedHostError.invalidRecord }
+            let originalPlacement = try await store.settings()
+            try Task.checkCancellation()
+            guard addressEditingReason(host) == nil else { throw SavedHostError.activeServerAddress }
+            var replacement = host
+            replacement.origin = origin
+            replacement.credentialID = UUID().uuidString
+            let credential = try HostGateCredential(origin: origin, token: token)
+            let verified = try await handshake(replacement, credential)
+            try Task.checkCancellation()
+            guard verified.hostId == pinned else { throw SavedHostError.differentHost }
+            guard addressEditingReason(host) == nil else { throw SavedHostError.activeServerAddress }
+            try await credentials.enroll(token, host: replacement)
+            do {
+                try Task.checkCancellation()
+                guard addressEditingReason(host) == nil else { throw SavedHostError.activeServerAddress }
+                try await store.replaceRemoteOrigin(of: host, with: replacement, placement: originalPlacement)
+            } catch {
+                do { try await credentials.remove(replacement) }
+                catch {
+                    errorMessage = "The previous address is still saved.\u{00A0} The unused credential for the new address could not be cleared."
+                    return false
+                }
+                throw error
+            }
+            #if canImport(Network)
+            await ServerBridgePairingBackend.retireReplacedAddress(host)
+            #endif
+            invalidate(host.id)
+            replace(replacement)
+            controllerEpochs[verified.controllerId] = max(controllerEpochs[verified.controllerId] ?? 0, verified.epoch)
+            statuses[host.id] = ServerTestPresentation.reached(verified, name: host.name)
+            do {
+                try await credentials.remove(host)
+                errorMessage = nil
+            } catch {
+                errorMessage = "The new address is saved.\u{00A0} The previous credential could not be cleared."
+            }
+            return true
+        } catch {
+            errorMessage = (error as? SavedHostError)?.localizedDescription
+                ?? "The new address could not be verified and saved."
+            return false
+        }
     }
 
     @discardableResult
@@ -208,13 +294,32 @@ public final class ServersCoordinator: ObservableObject {
     /// controller holds the record.  A second 409, a false acknowledgement, or
     /// a 400, 403, or 503 leaves applied state unchanged.  This does not start
     /// a worker or open a runtime connection.
+    /// Validates a captured remote record before the window changes its route.
+    public func isCurrentRemoteConnection(_ host: HostRecord) -> Bool {
+        guard !host.isLocal, repairingRecordID != host.id else { return false }
+        return hosts.contains {
+            $0.id == host.id && $0.origin == host.origin && $0.hostId == host.hostId
+                && $0.credentialID == host.credentialID
+        }
+    }
+
+    /// Resolves an open or retry action against the latest verified record.
+    public func remoteChatConnection(id: String) -> HostRecord? {
+        guard connectedRecordID != id,
+              let host = hosts.first(where: { $0.id == id }), host.hostId != nil,
+              isCurrentRemoteConnection(host) else { return nil }
+        return host
+    }
+
     /// The gate credential enrolled for one host, for a client that talks to
     /// that host on its own origin. It is bound to that origin by
     /// `HostGateCredential` and is handed out for no other. A host this
     /// coordinator does not hold has none.
     public func credential(for host: HostRecord) async -> HostGateCredential? {
-        guard let record = hosts.first(where: { $0.id == host.id }) else { return nil }
-        return try? await credentials.read(record)
+        guard !Task.isCancelled, isCurrentRemoteConnection(host) else { return nil }
+        let credential = try? await credentials.read(host)
+        guard !Task.isCancelled, isCurrentRemoteConnection(host) else { return nil }
+        return credential
     }
 
     @discardableResult
@@ -280,8 +385,8 @@ public final class ServersCoordinator: ObservableObject {
             // Read first: an unreadable store or active selection must not delete a token.
             let settings = try await store.settings()
             guard settings.saved.serverID != host.id, settings.applied.serverID != host.id else { throw SavedHostError.hostInUse }
-            _ = try await store.hosts()
-            try await credentials.remove(host.id)
+            guard try await store.hosts().contains(host) else { throw SavedHostError.invalidRecord }
+            try await credentials.remove(host)
             do { try await store.remove(id: host.id, controllerID: controllerID, leasedHostIDs: leasedHostIDs) }
             catch {
                 errorMessage = "The token was deleted, but the saved server remains.\u{00A0} Try Remove again."
@@ -332,7 +437,7 @@ public final class ServersCoordinator: ObservableObject {
             }
             let verified = try await handshake(host, credential)
             guard current(host, generation) else { return }
-            controllerEpochs[verified.controllerId] = verified.epoch
+            controllerEpochs[verified.controllerId] = max(controllerEpochs[verified.controllerId] ?? 0, verified.epoch)
             guard !isBusy else {
                 statuses[host.id] = "Settings changed during this test.\u{00A0} Test the server again."
                 return
@@ -350,7 +455,7 @@ public final class ServersCoordinator: ObservableObject {
                 if host.hostId == nil { try await store.upsert(pinned) }
             } catch {
                 if enrolled {
-                    do { try await credentials.remove(host.id) }
+                    do { try await credentials.remove(pinned) }
                     catch {
                         statuses[host.id] = "Verification was not saved and its token could not be cleared.\u{00A0} Remove this server before enrolling it again."
                         return

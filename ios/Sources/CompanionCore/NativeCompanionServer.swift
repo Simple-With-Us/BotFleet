@@ -666,6 +666,11 @@ public actor NativeCompanionServer {
     private let database: DatabaseService
     private var nativeChat: NativeCompanionChat?
     private var nativeChatObserver: Task<Void, Never>?
+    // A revocation and an in-flight answer must be ordered at the broker's
+    // claim, even when either actor suspended after checking its own state.
+    private var approvalAuthorizations: [String: NativeApprovalAuthorization] = [:]
+    private var latestApprovalSnapshot: (messages: [Data: [Message]], revision: UInt64)?
+    private var approvalDeliveryGeneration: UInt64 = 0
     private var nativeChatDeltaTails: [Data: [String: String]] = [:]
     private static let nativeChatDeltaTailLength = 256
     /// The injecting app composition owns this shared runtime; listener activation does not transfer lifetime ownership.
@@ -790,10 +795,13 @@ public actor NativeCompanionServer {
     private var onDesktopOpen: (@Sendable () async throws -> Void)?
     private var onShutdown: (@Sendable () async -> Void)?
     private let installedMacBuild: MacInstalledBuild?
-    private var listenerGeneration: UInt64 = 0
+    // A replacement may be reserved while the previous listener still owns
+    // the socket. Requests are scoped to the installed listener.
+    private var activeListenerGeneration: UInt64?
 
     #if canImport(Network)
     private var listener: NWListener?
+    private var listenerGeneration: UInt64 = 0
     private var listenerUpdateSequence: UInt64 = 0
     private let listenerQueue = DispatchQueue(label: "app.botfleet.companion-server", qos: .userInitiated)
     #endif
@@ -1156,12 +1164,19 @@ public actor NativeCompanionServer {
     public func revokeDevice(id: String) -> Bool {
         let before = deviceRegistry
         guard deviceRegistry.revoke(id: id) else { return false }
-        do {
-            try persistDevices()
-        } catch {
-            deviceRegistry = before
-            return false
+        func persistRevocation() -> Bool {
+            do {
+                try persistDevices()
+                return true
+            } catch {
+                deviceRegistry = before
+                return false
+            }
         }
+        let revoked = approvalAuthorizations[id]?.revoke(ifPersisted: persistRevocation) ?? persistRevocation()
+        guard revoked else { return false }
+        approvalAuthorizations.removeValue(forKey: id)
+        if let nativeChat { Task { await nativeChat.closeInteractions(deviceID: id) } }
         pairingReplay = nil
         terminateSSEStreams(forDeviceId: id)
         return true
@@ -1439,10 +1454,13 @@ public actor NativeCompanionServer {
     /// Primary HTTP request entrypoint for both `NWConnection` and unit tests.
     /// Every route not explicitly listed on the companion allowlist returns `404 {"error":"no_route"}`.
     public func handleRequest(_ request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
-        await handleRequest(request, listenerGeneration: listenerGeneration)
+        await handleRequest(request, acceptedByListener: nil)
     }
 
-    private func handleRequest(_ request: CompanionHTTPRequest, listenerGeneration generation: UInt64) async -> CompanionHTTPResponse {
+    private func handleRequest(
+        _ request: CompanionHTTPRequest, acceptedByListener generation: UInt64?
+    ) async -> CompanionHTTPResponse {
+        guard generation == nil || generation == activeListenerGeneration else { return .error(404, "no_route") }
         let method = request.method.uppercased()
         let path = request.path
 
@@ -1497,6 +1515,9 @@ public actor NativeCompanionServer {
                     .snapshot(messageLimit: min(limit, 200)).fleet
                 if let nativeChat {
                     Self.projectPairedBusy(await nativeChat.activeDestinations(), into: &fleet)
+                    if limit > 0 {
+                        Self.projectApprovals(await approvalMessages(), into: &fleet)
+                    }
                 }
                 guard authenticatedDevice(request)?.id == device.id else {
                     return .error(401, "pair this device from Phone settings in BotFleet on your computer")
@@ -1569,7 +1590,7 @@ public actor NativeCompanionServer {
         default:
             if let attachment = Self.messageAttachmentRoute(request) {
                 return await handleMessageAttachment(
-                    attachment, request: request, deviceID: device.id, listenerGeneration: generation
+                    attachment, request: request, deviceID: device.id, acceptedByListener: generation
                 )
             }
             if method == "DELETE", let waitId = matchNativeWaitDeleteRoute(path: path) {
@@ -1962,6 +1983,78 @@ public actor NativeCompanionServer {
         return reason
     }
 
+    // Never dispatch an engine's raw permission event. This runs only after
+    // the paired broker has opened an answerable, explicitly scoped card.
+    private func notifyInteraction(_ message: Message, threadID: String, generation: UInt64) async {
+        guard let card = message.card, let requestID = card.requestId,
+              let stored = try? await database.loadThread(id: threadID),
+              stored.id.utf8.elementsEqual(threadID.utf8), let botID = stored.botId,
+              let fleet = try? await NativeDesktopFleetSource(database: database).snapshot(messageLimit: 0).fleet,
+              let bot = fleet.bots.first(where: { $0.id.utf8.elementsEqual(botID.utf8) }),
+              bot.notifications, !bot.isOff,
+              await interactionIsPending(message, threadID: threadID, generation: generation) else { return }
+        let notification = NotificationFrame(
+            kind: card.isPermission ? "approval" : "question",
+            botId: bot.id, botName: "BotFleet", threadId: threadID, title: "BotFleet Needs You",
+            body: card.isPermission ? "Review a pending approval." : "Choose an answer in BotFleet.",
+            requestId: requestID
+        )
+        let seq = broadcastEncodableSSE {
+            SSENotifyFramePayload(kind: "notify", seq: $0, notification: notification)
+        }
+        guard let provider = apnsProvider, !(await provider.isKeyRejected) else { return }
+        let starts = Dictionary(deviceRegistry.liveActivityTokens().map { ($0.deviceId, $0.token) }, uniquingKeysWith: { first, _ in first })
+        let alerts = Dictionary(deviceRegistry.pushTokens().map { ($0.deviceId, $0.token) }, uniquingKeysWith: { first, _ in first })
+        for id in Set(starts.keys).union(alerts.keys) {
+            guard !sseContinuationById.values.contains(where: { $0.deviceId == id }) else { continue }
+            let now = clock()
+            let activity = starts[id].flatMap { _ in
+                NativeApprovalActivity.payload(bot: bot, threadID: threadID, message: message, deviceID: id, now: now)
+            }
+            let live = activity != nil
+            guard let token = live ? starts[id] : alerts[id] else { continue }
+            var payload = activity ?? Self.buildAPNsAlertPayload(notification: notification, seq: seq)
+            if !live, card.isPermission {
+                payload["approvalPairingId"] = id
+            }
+            do {
+                var request = try await provider.buildPushRequest(
+                    deviceToken: token, payload: payload, pushType: live ? "liveactivity" : "alert",
+                    priority: 10, topic: live ? provider.bundleId + ".push-type.liveactivity" : nil, now: now
+                )
+                // A queued alert can outlive the provider's original decision.
+                request.setValue("0", forHTTPHeaderField: "apns-expiration")
+                guard await interactionIsPending(message, threadID: threadID, generation: generation) else { return }
+                let recipients = live ? deviceRegistry.liveActivityTokens() : deviceRegistry.pushTokens()
+                guard recipients.contains(where: { $0.deviceId == id && $0.token == token }),
+                      !sseContinuationById.values.contains(where: { $0.deviceId == id }) else { continue }
+                let (status, data) = try await apnsTransport(request)
+                if (200...299).contains(status) {
+                    await provider.recordSendSuccess(at: clock())
+                    continue
+                }
+                let reason = Self.parseAPNsErrorReason(from: data)
+                let rejected = status == 403 && reason == "InvalidProviderToken"
+                await provider.recordSendFailure(reason: "HTTP \(status)", isKeyRejected: rejected, at: clock())
+                if rejected { return }
+                if status == 410 || (status == 400 && ["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"].contains(reason ?? "")) {
+                    let cleared = live
+                        ? deviceRegistry.clearLiveActivityToken(id: id, rejected: token)
+                        : deviceRegistry.clearPushToken(id: id, rejected: token)
+                    if cleared { persistDevicesBestEffort() }
+                }
+            } catch {
+                await provider.recordSendFailure(reason: "Approval delivery failed", at: clock())
+            }
+        }
+    }
+
+    private func interactionIsPending(_ message: Message, threadID: String, generation: UInt64) async -> Bool {
+        let current = await approvalMessages()[Data(threadID.utf8)] ?? []
+        return approvalDeliveryGeneration == generation && !Task.isCancelled
+            && current.contains { $0.id.utf8.elementsEqual(message.id.utf8) && $0.card == message.card && $0.card?.isPending == true }
+    }
+
     /// Broadcasts a `notify` SSE frame to active streams and dispatches APNs
     /// alerts to paired devices that do not hold an open event stream.
     @discardableResult
@@ -2328,7 +2421,8 @@ public actor NativeCompanionServer {
             }
             if let sendBody {
                 let receipt = try await broker.submit(
-                    destination, text: sendBody.text, requestID: sendBody.requestID, deviceID: deviceID
+                    destination, text: sendBody.text, requestID: sendBody.requestID, deviceID: deviceID,
+                    authorization: actionAuthorization(for: deviceID)
                 )
                 return .json(202, ["threadId": receipt.threadId, "messageId": receipt.messageId])
             }
@@ -2438,6 +2532,29 @@ public actor NativeCompanionServer {
 
     private func broadcastNativeChatEvent(_ event: NativeCompanionChat.Event) async {
         switch event {
+        case .interaction(let frame):
+            // Only the turn broker may mint interactive cards. Preserve the
+            // plain-text-only projection of all raw provider frames below.
+            switch frame {
+            case .message(let threadID, let message), .messagePatch(let threadID, let message):
+                guard message.kind == .options, let card = message.card, let requestID = card.requestId,
+                      message.id.utf8.elementsEqual("native-approval-\(requestID)".utf8) else { return }
+                if card.isPending {
+                    let current = await approvalMessages()[Data(threadID.utf8)] ?? []
+                    guard current.contains(where: { $0.id.utf8.elementsEqual(message.id.utf8) && $0.card == card })
+                    else { return }
+                }
+                let kind = card.isPending ? "message" : "message.patch"
+                broadcastNativeChatPayload(message, kind: kind, key: "message", threadID: threadID)
+                if card.isPending {
+                    let generation = approvalDeliveryGeneration
+                    Task { [weak self] in
+                        await self?.notifyInteraction(message, threadID: threadID, generation: generation)
+                    }
+                }
+            default:
+                break
+            }
         case .foregroundTerminal(let destination, let ending):
             // A replacement already captured by either owner has its own lifecycle.
             guard let nativeChat, await !nativeChat.activeDestinations().contains(destination) else { return }
@@ -2554,13 +2671,14 @@ public actor NativeCompanionServer {
     }
 
     private func handleMessageAttachment(
-        _ attachment: MessageAttachmentRoute, request: CompanionHTTPRequest, deviceID: String, listenerGeneration generation: UInt64
+        _ attachment: MessageAttachmentRoute, request: CompanionHTTPRequest, deviceID: String, acceptedByListener generation: UInt64?
     ) async -> CompanionHTTPResponse {
-        guard generation == listenerGeneration else { return .error(404, "no_route") }
         let file = try? await database.messageAttachment(
             threadId: attachment.threadId, messageId: attachment.messageId, filename: attachment.filename
         )
-        guard !Task.isCancelled, generation == listenerGeneration else { return .error(404, "no_route") }
+        guard !Task.isCancelled, generation == nil || generation == activeListenerGeneration else {
+            return .error(404, "no_route")
+        }
         guard authenticatedDevice(request)?.id.utf8.elementsEqual(deviceID.utf8) == true else {
             return .error(401, "pair this device from Phone settings in BotFleet on your computer")
         }
@@ -2573,7 +2691,96 @@ public actor NativeCompanionServer {
         return CompanionHTTPResponse(statusCode: 200, headers: headers, body: file.data)
     }
 
+    private func actionAuthorization(for deviceID: String) -> NativeApprovalAuthorization {
+        if let current = approvalAuthorizations[deviceID] { return current }
+        let gate = NativeApprovalAuthorization()
+        approvalAuthorizations[deviceID] = gate
+        return gate
+    }
+
+    private func handleApprovalResponse(threadID: String, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
+        guard let nativeChat else { return .error(404, "no_route") }
+        guard let device = authenticatedDevice(request) else { return .error(401, "Pair this device again.") }
+        guard let bytes = request.body, bytes.count <= 16_384,
+              let fields = try? JSONDecoder().decode([String: String].self, from: bytes),
+              let id = fields["requestId"], UUID(uuidString: id) != nil,
+              let behavior = fields["behavior"] else {
+            return .error(400, "A request ID and a response are required.")
+        }
+        let gate = actionAuthorization(for: device.id)
+        let accepted: Bool
+        let outcome: String
+        switch behavior {
+        case "allow", "deny":
+            guard fields.count == 2 else {
+                return .error(400, "An approval takes only its request ID and decision.")
+            }
+            accepted = await nativeChat.respondToApproval(
+                threadId: threadID, requestId: id, allow: behavior == "allow", authorization: gate
+            )
+            outcome = behavior == "allow" ? "allowed-once" : "rejected"
+        case "answer":
+            guard fields.count == 3, let choice = fields["message"],
+                  (1...NativeInteractiveApprovalBroker.Question.maximumChoiceBytes).contains(choice.utf8.count)
+            else { return .error(400, "Choose one of the offered answers.") }
+            accepted = await nativeChat.respondToQuestion(
+                threadId: threadID, requestId: id, answer: choice, authorization: gate
+            )
+            outcome = "answered"
+        default:
+            return .error(400, "Choose Allow, Deny or a listed answer.")
+        }
+        guard authenticatedDevice(request)?.id == device.id, gate.isAuthorized else {
+            return .error(401, "Pair this device again.")
+        }
+        guard accepted else { return .error(409, "That request could not accept this answer.") }
+        struct Receipt: Encodable {
+            let ok: Bool
+            let outcome: String
+        }
+        return .json(200, Receipt(ok: true, outcome: outcome))
+    }
+
+    private func approvalMessages() async -> [Data: [Message]] {
+        guard let nativeChat else { return [:] }
+        let snapshot = await nativeChat.approvalSnapshot()
+        if let latest = latestApprovalSnapshot, latest.revision > snapshot.revision {
+            return latest.messages
+        }
+        latestApprovalSnapshot = snapshot
+        return snapshot.messages
+    }
+
+    // Keep the database page intact so that the oldest persisted row remains a
+    // valid paging cursor. Only the broker supplies these bounded live rows.
+    private static func includingApprovals(_ rows: [Message], _ cards: [Message]) -> [Message] {
+        guard !cards.isEmpty else { return rows }
+        let storedIDs = Set(rows.map { Data($0.id.utf8) })
+        let additions = cards.filter { !storedIDs.contains(Data($0.id.utf8)) }
+        return (rows + additions).sorted { $0.at < $1.at }
+    }
+
+    private static func projectApprovals(_ cards: [Data: [Message]], into fleet: inout Fleet) {
+        guard !cards.isEmpty else { return }
+        for index in fleet.bots.indices {
+            var bot = fleet.bots[index]
+            if let current = cards[Data(bot.threadId.utf8)] {
+                bot.messages = includingApprovals(bot.messages ?? [], current)
+            }
+            if var tasks = bot.tasks {
+                for task in tasks.indices where tasks[task].archivedAt == nil {
+                    guard let latest = cards[Data(tasks[task].threadId.utf8)]?.max(by: { $0.at < $1.at }),
+                          latest.at >= (tasks[task].lastMessage?.at ?? 0) else { continue }
+                    tasks[task].lastMessage = latest
+                }
+                bot.tasks = tasks
+            }
+            fleet.bots[index] = bot
+        }
+    }
+
     private enum ThreadRoute {
+        case respond(String)
         case getThread(String)
         case getThreadMessages(String)
         case exportThread(String)
@@ -2603,6 +2810,9 @@ public actor NativeCompanionServer {
         if segments.count == 2 && segments[1] == "interrupt" && method == "POST" {
             return .interruptThread(threadId)
         }
+        if segments.count == 2 && segments[1] == "respond" && method == "POST", nativeChat != nil {
+            return .respond(threadId)
+        }
         return nil
     }
 
@@ -2631,8 +2841,15 @@ public actor NativeCompanionServer {
         guard before == nil || around == nil else {
             return .error(400, "before and around cannot be combined")
         }
+        let threadKey = Data(threadId.utf8)
+        var focusOnCard = false
+        if let around, around.hasPrefix("native-approval-") {
+            focusOnCard = await approvalMessages()[threadKey]?.contains {
+                $0.id.utf8.elementsEqual(around.utf8)
+            } == true
+        }
         let position = before.map(DatabaseService.MessagePagePosition.before)
-            ?? around.map(DatabaseService.MessagePagePosition.around)
+            ?? (focusOnCard ? nil : around.map(DatabaseService.MessagePagePosition.around))
             ?? .latest
         do {
             switch try await database.loadCompanionMessagePage(forThread: threadId, limit: limit, position: position) {
@@ -2641,7 +2858,15 @@ public actor NativeCompanionServer {
             case .noMessage:
                 return .error(404, "no such message")
             case .page(let page):
-                let messages = page.messages.compactMap(NativeDesktopFleetSource.message(from:))
+                var messages = page.messages.compactMap(NativeDesktopFleetSource.message(from:))
+                if limit > 0, before == nil, around == nil || focusOnCard {
+                    let cards = await approvalMessages()[threadKey] ?? []
+                    if let around, !cards.contains(where: { $0.id.utf8.elementsEqual(around.utf8) }) {
+                        return .error(404, "no such message")
+                    }
+                    messages = Self.includingApprovals(messages, cards)
+                }
+                guard authenticatedDevice(request) != nil else { return .error(401, "Pair this device again.") }
                 return .json(200, ThreadPage(messages: messages, hasMore: page.hasMore))
             }
         } catch {
@@ -2678,6 +2903,8 @@ public actor NativeCompanionServer {
 
     private func handleThreadRoute(_ route: ThreadRoute, request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
         switch route {
+        case .respond(let threadID):
+            return await handleApprovalResponse(threadID: threadID, request: request)
         case .exportThread(let threadId):
             return await handleThreadExport(threadId: threadId, request: request)
 
@@ -2889,6 +3116,7 @@ public actor NativeCompanionServer {
         // become ready while the old listener still owns that address.
         let previous = self.listener
         self.listener = listener
+        activeListenerGeneration = generation
         listenerUpdateSequence = 0
         previous?.cancel()
         // The listener reports each state on its queue.  The first report that
@@ -2942,6 +3170,7 @@ public actor NativeCompanionServer {
             if self.listener === listener {
                 listener.cancel()
                 self.listener = nil
+                activeListenerGeneration = nil
             }
             throw error
         }
@@ -2949,11 +3178,16 @@ public actor NativeCompanionServer {
 
     public func stopListening() async {
         stopListenerSocket()
+        approvalDeliveryGeneration &+= 1
+        for gate in approvalAuthorizations.values { gate.invalidate() }
+        approvalAuthorizations.removeAll()
+        await nativeChat?.closeInteractions()
         await nativeRuntime?.deactivatePolling()
     }
 
     private func stopListenerSocket() {
         listenerGeneration &+= 1
+        activeListenerGeneration = nil
         listener?.cancel()
         listener = nil
     }
@@ -2970,6 +3204,7 @@ public actor NativeCompanionServer {
         if case .failed = update.event {
             changedListener.cancel()
             listener = nil
+            activeListenerGeneration = nil
         }
         await onUpdate(update)
     }
@@ -2983,7 +3218,7 @@ public actor NativeCompanionServer {
     }
 
     private func acceptConnection(_ connection: NWConnection, generation: UInt64) {
-        guard generation == listenerGeneration, listener != nil else { connection.cancel(); return }
+        guard generation == activeListenerGeneration else { connection.cancel(); return }
         connection.start(queue: listenerQueue)
         receiveRequest(on: connection, buffer: Data(), generation: generation)
     }
@@ -2994,6 +3229,7 @@ public actor NativeCompanionServer {
     /// whole request.  The completion runs on the listener queue, so every
     /// step back onto the actor hops through `Task`.
     private func receiveRequest(on connection: NWConnection, buffer: Data, generation: UInt64) {
+        guard generation == activeListenerGeneration else { connection.cancel(); return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             var accumulated = buffer
             if let data, !data.isEmpty {
@@ -3043,6 +3279,7 @@ public actor NativeCompanionServer {
 
     /// Serves one complete request off an accepted socket.
     private func handleIncomingRequest(_ raw: Data, on connection: NWConnection, generation: UInt64) async {
+        guard generation == activeListenerGeneration else { connection.cancel(); return }
         let remoteAddr = Self.extractRemoteAddress(from: connection.endpoint)
         guard let httpReq = Self.parseRawHTTPRequest(raw, remoteAddress: remoteAddr) else {
             connection.cancel()
@@ -3052,10 +3289,10 @@ public actor NativeCompanionServer {
             streamEvents(over: connection, request: httpReq)
             return
         }
-        var response = await handleRequest(httpReq, listenerGeneration: generation)
+        var response = await handleRequest(httpReq, acceptedByListener: generation)
+        guard generation == activeListenerGeneration else { connection.cancel(); return }
         if response.statusCode == 200, Self.messageAttachmentRoute(httpReq) != nil {
-            // Recheck at the socket handoff after the router's async read.
-            guard generation == listenerGeneration, listener != nil else { connection.cancel(); return }
+            // Recheck the device at the socket handoff after the async read.
             if !isAuthenticated(httpReq) {
                 response = .error(401, "pair this device from Phone settings in BotFleet on your computer")
             }
