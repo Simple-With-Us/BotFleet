@@ -361,6 +361,15 @@ function groupPreview(group: Group, bots: Bot[]): string {
   return last.from ? `${last.from.name}: ${text}` : text;
 }
 
+/** A pinned expression wins, then a live tool, then the busy face. Same order as the roster. */
+function stackedBotState(bot: Bot, isWorking: boolean) {
+  return stateForBot({
+    ...bot,
+    busy: isWorking || bot.busy,
+    messages: bot.messages,
+  });
+}
+
 /** Room avatar: 2–3 overlapping bots in the same 56px slot a single bot gets. */
 function StackedBots({ group, members, density }: { group: Group; members: Bot[]; density: SidebarDensity }) {
   const iconOnly = density === "icons";
@@ -396,7 +405,7 @@ function StackedBots({ group, members, density }: { group: Group; members: Bot[]
       <div className={cn("relative flex shrink-0 items-center justify-center", slotSize)}>
         {b ? (
           <div className={cn("relative rounded-full", isWorking && "ring-2 ring-accent")}>
-            <BotAvatar bot={b} state={isWorking ? "working" : stateForBot(b)} size={singleSize} animated={isWorking} />
+            <BotAvatar bot={b} state={stackedBotState(b, isWorking)} size={singleSize} animated={isWorking} />
             {isWorking && (
               <span className="absolute -right-0.5 -top-0.5 size-2.5 rounded-full border-2 border-panel bg-accent animate-pulse" />
             )}
@@ -416,7 +425,7 @@ function StackedBots({ group, members, density }: { group: Group; members: Bot[]
           const isWorking = group.busyBotId === b.id;
           return (
             <div key={b.id} className={cn("relative rounded-full", isWorking && "ring-2 ring-accent")}>
-              <BotAvatar bot={b} state={isWorking ? "working" : stateForBot(b)} size={30} animated={isWorking} />
+              <BotAvatar bot={b} state={stackedBotState(b, isWorking)} size={30} animated={isWorking} />
               {isWorking && (
                 <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full border border-panel bg-accent animate-pulse" />
               )}
