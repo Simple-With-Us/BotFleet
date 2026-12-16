@@ -23,7 +23,13 @@ extension BotState {
     static func forBot(_ bot: Bot, last: Message?) -> BotState {
         if let pinned = normalize(bot.mascotExpression) { return pinned }
 
-        if last?.kind == .activity, last?.tool?.ok == false { return .alerting }
+        if let face = ActivityFace.liveStateName(
+            kind: last?.kind.rawValue ?? "",
+            toolName: last?.tool?.name,
+            ok: last?.tool?.ok
+        ), let state = BotState(rawValue: face) {
+            return state
+        }
         if bot.busy == true { return .working }
         if bot.unread { return .notifying }
         if last?.kind == .options { return .curious }

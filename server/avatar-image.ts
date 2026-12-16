@@ -1,3 +1,4 @@
+import { fetchProvider } from "./drivers/provider-http.ts";
 import { z } from "zod";
 
 import type { BotRecord } from "./store.ts";
@@ -162,7 +163,7 @@ export async function generateAvatarImage(
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   let response: Response;
   try {
-    response = await fetchImpl(url, {
+    response = await fetchProvider(url, {
       method: "POST",
       headers: {
         authorization: `Bearer ${apiKey.trim()}`,
@@ -170,7 +171,7 @@ export async function generateAvatarImage(
       },
       body,
       signal: timeoutSignal,
-    });
+    }, fetchImpl);
   } catch (error) {
     const timedOut = timeoutSignal.aborted || (error instanceof Error && error.name === "TimeoutError");
     throw Object.assign(

@@ -377,7 +377,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             .appendingPathComponent("native", isDirectory: true)
             .appendingPathComponent("companion.sqlite")
         self.nativeAttachmentStore = NativeMacChatAttachmentStore(
-            directory: storeURL.deletingLastPathComponent().appendingPathComponent("attachments", isDirectory: true)
+            directory: storeURL.deletingLastPathComponent().appendingPathComponent("attachments", isDirectory: true),
+            legacyRecordingsDirectory: policyStore.dataDir.appendingPathComponent("attachments", isDirectory: true)
         )
         // The paired fleet's durable home, beside the listener's store:
         // digests only, so a paired phone survives an app restart.
@@ -3309,6 +3310,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 }
             }
         }
+    }
+
+    func savedRecordingData(for reference: MacSavedRecording) async -> Data? {
+        let target = reference.target
+        func current() -> Bool {
+            let row = state.messages[target.threadId]?.first { $0.id == reference.messageID }
+            return !Task.isCancelled && status.isConnected && reference.matches(target: composerTarget, message: row)
+        }
+        guard current() else { return nil }
+        let data: Data?
+        if target.address.host == .nativeThisMac {
+            guard let nativeChat,
+                  let page = try? await nativeChat.transcript(threadId: target.threadId, around: reference.messageID, limit: 1),
+                  reference.matches(target: target, message: page.messages.first(where: { $0.id == reference.messageID })),
+                  current() else { return nil }
+            data = try? await nativeAttachmentStore.recordingData(for: reference)
+        } else if let client = transcriptHarness(for: target) {
+            data = try? await client.recording(for: reference)
+        } else {
+            return nil
+        }
+        return current() ? data : nil
     }
 
     /// Fetch only an image still named by the exact row on the current host.

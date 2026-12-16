@@ -1,3 +1,4 @@
+import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProviderJson } from "./drivers/provider-http.ts";
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -390,13 +391,16 @@ async function fetchOnce(key: string, url: string | undefined, signal: AbortSign
   const base = normalizeBase(url);
   const endpoint = isSecretApiKey(trimmedKey) ? `${base}/account/query_balance` : `${base}/v1/token_plan/remains`;
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetchProvider(endpoint, {
       method: "GET",
       headers: { authorization: `Bearer ${trimmedKey}`, accept: "application/json" },
       signal,
     });
-    if (!response.ok) return emptySnapshot(now, `HTTP ${response.status}`);
-    const body = (await response.json().catch(() => null)) as unknown;
+    if (!response.ok) {
+      cancelProviderBody(response);
+      return emptySnapshot(now, `HTTP ${response.status}`);
+    }
+    const body = await readProviderJson(response, PROVIDER_MODELS_MAX_BYTES).catch(() => null);
     if (!body || typeof body !== "object") return emptySnapshot(now, "malformed response");
     const record = body as Record<string, unknown>;
     const baseResp = record.base_resp as { status_code?: unknown; status_msg?: unknown } | undefined;

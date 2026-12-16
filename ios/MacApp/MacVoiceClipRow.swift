@@ -29,17 +29,18 @@ final class MacClipPlayer: ObservableObject {
     }
 
     /// Plays the clip,  and stops the one that was playing.
-    func play(_ data: Data, index: Int) {
+    @discardableResult
+    func play(_ data: Data, index: Int) -> Bool {
         stop()
         do {
             let clip = try AVAudioPlayer(data: data)
             clip.delegate = finish
-            clip.play()
+            guard clip.play() else { return false }
             player = clip
             playingIndex = index
+            return true
         } catch {
-            player = nil
-            playingIndex = nil
+            return false
         }
     }
 
@@ -48,6 +49,61 @@ final class MacClipPlayer: ObservableObject {
         player?.stop()
         player = nil
         playingIndex = nil
+    }
+}
+
+/// Replay the original audio associated with a saved user message.
+struct MacSavedRecordingRow: View {
+    let reference: MacSavedRecording
+    @EnvironmentObject private var session: MacSession
+    @StateObject private var player = MacClipPlayer()
+    @State private var request: UUID?
+    @State private var unavailable = false
+
+    private var playing: Bool { player.playingIndex != nil }
+    private var action: String {
+        if playing { return "Stop Recording" }
+        return request == nil ? "Play Recording" : "Cancel Playback"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                if playing || request != nil {
+                    reset()
+                } else {
+                    unavailable = false
+                    request = UUID()
+                }
+            } label: {
+                Label(action, systemImage: playing || request != nil ? "stop.fill" : "play.fill")
+            }
+            .buttonStyle(.plain)
+            .help("Play the original recording")
+
+            if unavailable {
+                Text("Recording unavailable")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
+        .task(id: request) { [request] in
+            guard let request else { return }
+            let data = await session.savedRecordingData(for: reference)
+            guard !Task.isCancelled, self.request == request else { return }
+            self.request = nil
+            unavailable = data.map { !player.play($0, index: 0) } ?? true
+        }
+        .onChange(of: reference) { _, _ in reset() }
+        .onChange(of: session.composerTarget) { _, _ in reset() }
+        .onChange(of: session.status.isConnected) { _, _ in reset() }
+        .onDisappear(perform: reset)
+    }
+
+    private func reset() {
+        request = nil
+        unavailable = false
+        player.stop()
     }
 }
 

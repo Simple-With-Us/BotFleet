@@ -1,3 +1,4 @@
+import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProviderJson } from "./drivers/provider-http.ts";
 // Reads the user's DeepSeek account balance and serves it to the Settings →
 // Usage UI.  The key is user-level (not per-instance) and is used ONLY here
 // — it is never injected into any engine's process environment, so a bot
@@ -97,12 +98,13 @@ async function fetchOnce(key: string, url: string, signal: AbortSignal): Promise
   }
   const base = normalizeBase(url);
   try {
-    const response = await fetch(`${base}/user/balance`, {
+    const response = await fetchProvider(`${base}/user/balance`, {
       method: "GET",
       headers: { authorization: `Bearer ${key}`, accept: "application/json" },
       signal,
     });
     if (!response.ok) {
+      cancelProviderBody(response);
       return {
         balanceUsd: null,
         grantedUsd: null,
@@ -112,7 +114,8 @@ async function fetchOnce(key: string, url: string, signal: AbortSignal): Promise
         error: `HTTP ${response.status}`,
       };
     }
-    const body = (await response.json().catch(() => null)) as unknown;
+    const body = await readProviderJson(response, PROVIDER_MODELS_MAX_BYTES).catch(() => null);
+    if (body === null) throw new Error("malformed response");
     const usd = pickUsdEntry(body);
     return {
       balanceUsd: usd.total,
