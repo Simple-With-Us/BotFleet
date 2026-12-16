@@ -1,5 +1,6 @@
 // Double-click a title to rename it in place. Settings still exists for
 // the rest of the profile — this is just the fast path for the name.
+import { keepCompositionKey } from "@/lib/composition-key";
 import { useEffect, useState } from "react";
 import { Pencil } from "lucide-react";
 
@@ -60,7 +61,8 @@ export function RenameTitle({
         onBlur={() => finish(true)}
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+          if (keepCompositionKey(event)) return;
+          if (event.key === "Enter") {
             event.preventDefault();
             event.stopPropagation();
             finish(true);
@@ -139,6 +141,7 @@ export function RenameTitle({
       aria-label={`Rename ${value}`}
       onDoubleClick={startRename}
       onKeyDown={(event) => {
+        if (keepCompositionKey(event)) return;
         if (event.key === "Enter" || event.key === " ") {
           startRename(event);
         }

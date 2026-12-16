@@ -1,6 +1,7 @@
 // ⌘K switcher: bots and rooms from local state, transcript hits from
 // /api/search. Self-contained — owns its open state and its global chord,
 // so App.tsx only mounts it.
+import { isCompositionKey, keepCompositionKey } from "@/lib/composition-key";
 import { useEffect, useRef, useState } from "react";
 import { Bot as BotIcon, MessageSquare, Search, Users } from "lucide-react";
 import { api, getRoomTerminology, useStore, type Bot, type Group } from "@/state/store";
@@ -30,6 +31,7 @@ export function CommandPalette({ onOpenChange }: { onOpenChange?: (open: boolean
   // modifier chord never collides with typing.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isCompositionKey(e)) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setOpen((o) => !o);
@@ -118,6 +120,7 @@ export function CommandPalette({ onOpenChange }: { onOpenChange?: (open: boolean
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    if (keepCompositionKey(e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       // shield the window listeners other modals hang their own Esc on
