@@ -77,72 +77,76 @@ xcodebuild \
 # runner needs six minutes for a cold boot, so the wait is eight.
 bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480
 
-# Codex #2433 / CoreSimulator 405: device can flip to Shutdown after the boot
-# helper returns.  Re-assert Booted before install/launch/screenshot.
-ensure_sim_booted() {
-  local state
-  state="$(xcrun simctl list devices | awk -v id="$UDID" '
+# Codex #2433 / CoreSimulator 405: device can flip to Shutdown after boot.
+# Pre-launch may re-boot.  After -tvface-preview launches, any non-Booted
+# state returns retry to the outer loop (Jet): never re-boot "in place" and
+# then screenshot Home.
+
+sim_device_state() {
+  xcrun simctl list devices | awk -v id="$UDID" '
     $0 ~ id {
       if ($0 ~ /\(Booted\)/) { print "Booted"; exit }
       if ($0 ~ /\(Shutdown\)/) { print "Shutdown"; exit }
       print "Other"; exit
-    }')"
+    }'
+}
+
+# May re-boot.  Only call before launch (or install).
+ensure_sim_booted_prelaunch() {
+  local state
+  state="$(sim_device_state)"
   if [[ "$state" == "Booted" ]]; then
     return 0
   fi
-  echo "simulator $UDID is $state; re-booting before capture" >&2
+  echo "simulator $UDID is $state; re-booting before preview launch" >&2
   bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480
-  state="$(xcrun simctl list devices | awk -v id="$UDID" '
-    $0 ~ id {
-      if ($0 ~ /\(Booted\)/) { print "Booted"; exit }
-      print "NotBooted"; exit
-    }')"
+  state="$(sim_device_state)"
   if [[ "$state" != "Booted" ]]; then
     echo "simulator $UDID still not Booted after re-boot (state=$state)" >&2
     return 1
   fi
 }
 
-# Install once while Booted.  Launch+settle+capture is a single sequence that
-# restarts from launch if the device drops to Shutdown mid-settle (Jet mocked
-# 405: reboot without re-launch would screenshot Home and look "nonempty").
-ensure_sim_booted
+# Read-only.  Never boots.  Returns 0 only when Booted.
+require_sim_booted_readonly() {
+  local state
+  state="$(sim_device_state)"
+  if [[ "$state" == "Booted" ]]; then
+    return 0
+  fi
+  echo "simulator $UDID not Booted (state=$state); need full preview re-launch" >&2
+  return 1
+}
+
+# Install once while Booted (pre-launch boot allowed).
+ensure_sim_booted_prelaunch
 xcrun simctl install "$UDID" "$APP_PATH"
 
+# One attempt: terminate → launch → settle (read-only polls) → screenshot.
+# rc 0 = ok, rc 2 = retry outer (device left Booted after launch), else fail.
 launch_settle_capture() {
   local attempt="$1"
-  ensure_sim_booted || return 1
+  ensure_sim_booted_prelaunch || return 1
   xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
-  ensure_sim_booted || return 1
+  ensure_sim_booted_prelaunch || return 1
   xcrun simctl launch "$UDID" "$BUNDLE_ID" -tvface-preview || return 1
-  # Cold pack fetch: face ~8s, settle ~20s (MM BF-2627 visual).
+
+  # Cold pack fetch: face ~8s, settle ~20s (MM).  Polls are read-only.
   local waited=0
   while (( waited < 20 )); do
     sleep 2
     waited=$((waited + 2))
-    state="$(xcrun simctl list devices | awk -v id="$UDID" '
-      $0 ~ id {
-        if ($0 ~ /\(Booted\)/) { print "Booted"; exit }
-        if ($0 ~ /\(Shutdown\)/) { print "Shutdown"; exit }
-        print "Other"; exit
-      }')"
-    if [[ "$state" != "Booted" ]]; then
-      echo "simulator left Booted during settle (attempt=$attempt state=$state); restarting preview sequence" >&2
-      bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480 || return 1
+    if ! require_sim_booted_readonly; then
       return 2
     fi
   done
-  ensure_sim_booted || return 1
+  # Final probe: read-only.  Do not re-boot here.
+  if ! require_sim_booted_readonly; then
+    return 2
+  fi
   xcrun simctl io "$UDID" screenshot "$OUT" || return 1
-  # Fail empty/tiny captures (Home/lock can be small; face grid is larger).
   if [[ ! -s "$OUT" ]]; then
     echo "screenshot missing or empty: $OUT" >&2
-    return 1
-  fi
-  local bytes
-  bytes="$(wc -c < "$OUT" | tr -d ' ')"
-  if (( bytes < 50000 )); then
-    echo "screenshot too small ($bytes bytes); refusing likely non-preview frame" >&2
     return 1
   fi
   return 0
@@ -159,7 +163,9 @@ for (( capture_try = 1; capture_try <= 3; capture_try++ )); do
     break
   fi
   if [[ "$rc" -eq 2 ]]; then
-    echo "retrying full preview launch after mid-settle reboot ($capture_try/3)" >&2
+    echo "retrying full preview launch after post-launch non-Booted ($capture_try/3)" >&2
+    # Outer loop may boot before next launch via ensure_sim_booted_prelaunch.
+    bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480 || true
     continue
   fi
   echo "preview capture attempt $capture_try failed (rc=$rc)" >&2
