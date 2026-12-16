@@ -146,7 +146,12 @@ struct ChatView: View {
 
     /// True when the composer should be shown for the conversation on screen.
     private var canShowComposerForDisplayedThread: Bool {
-        !viewingOther || viewedThreadSendRoute != .readOnly
+        !displayingArchive && (!viewingOther || viewedThreadSendRoute != .readOnly)
+    }
+
+    private var displayingArchive: Bool {
+        guard case let .bot(bot) = current else { return false }
+        return bot.tasks?.contains(where: { $0.threadId == displayedThreadId && $0.archivedAt != nil }) == true
     }
 
     /// True when the user is viewing a retained (non-active) thread.
@@ -280,7 +285,9 @@ struct ChatView: View {
         case .offline:
             return ("Reconnecting…", "wifi.exclamationmark", .orange, false)
         case .macOffline:
-            return ("Mac offline", "desktopcomputer", .red, false)
+            return session.isUsingDirectServerRoute
+                ? ("Server offline", "server.rack", .red, false)
+                : ("Mac offline", "desktopcomputer", .red, false)
         case .unauthorized:
             return ("Unpaired", "link.badge.plus", .red, false)
         case .unpaired:
@@ -642,7 +649,7 @@ struct ChatView: View {
                                         message: message,
                                         endsRun: endsRun(at: index, in: items, live: live),
                                         threadId: displayedThreadId,
-                                        readOnly: viewingOther
+                                        readOnly: viewingOther || displayingArchive
                                     )
                                 case let .run(_, runMessages):
                                     if runMessages.allSatisfy(isFoldableActivity) {
@@ -660,7 +667,7 @@ struct ChatView: View {
                                                     startsRun: msgIndex == 0,
                                                     endsRun: msgIndex == runMessages.count - 1 && rowEndsRun,
                                                     threadId: displayedThreadId,
-                                                    readOnly: viewingOther
+                                                    readOnly: viewingOther || displayingArchive
                                                 )
                                             }
                                         }
@@ -712,7 +719,11 @@ struct ChatView: View {
                 .safeAreaInset(edge: .top, spacing: 0) {
                     VStack(spacing: 0) {
                         chatHeader
-                        if viewingOther { viewingBanner }
+                        if displayingArchive {
+                            archivedBanner
+                        } else if viewingOther {
+                            viewingBanner
+                        }
                     }
                 }
                 // A conversation grows from the bottom: a transcript shorter
@@ -906,7 +917,7 @@ struct ChatView: View {
                     chat: current,
                     sender: liveSender,
                     text: live == .text ? session.state.streaming[displayedThreadId] : nil,
-                    reasoning: live == .reasoning ? session.state.reasoning[displayedThreadId] : nil
+                    reasoning: live == .reasoning ? session.state.reasoningWindows[displayedThreadId] : nil
                 )
             }
             .id(Self.liveBubbleId)
@@ -1029,6 +1040,28 @@ struct ChatView: View {
         .padding(.bottom, 8)
         .frame(maxWidth: .infinity)
         .background(Color(uiColor: .systemBackground), ignoresSafeAreaEdges: .top)
+    }
+
+    @ViewBuilder
+    private var archivedBanner: some View {
+        if case let .bot(bot) = current {
+            VStack(spacing: 6) {
+                Label("Archived Conversation", systemImage: "archivebox")
+                    .font(.subheadline.weight(.semibold))
+                HStack {
+                    Button("Manage Tasks") { showingTasks = true }
+                    if viewingOther {
+                        Spacer()
+                        Button("Back to Active Thread") { session.showActiveThread(for: bot) }
+                    }
+                }
+                .font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(Color.secondary.opacity(0.08))
+        }
     }
 
     /// The read-only banner over a browsed retained thread: which thread is
@@ -1357,6 +1390,7 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
+        guard !displayingArchive else { return false }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let nativeTurnIsBusy = session.nativeChatTextOnly == true && current.busy && displayedThreadId == current.threadId
         return (!text.isEmpty || !pendingAttachments.isEmpty) && !sending
@@ -1391,6 +1425,7 @@ struct ChatView: View {
 
     @discardableResult
     private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Bool, Never>? {
+        guard !displayingArchive else { return nil }
         // This also cancels an in-flight permission prompt before it can
         // open the microphone after the message has already been sent.
         recordingCapabilityTask?.cancel()
@@ -3754,7 +3789,7 @@ struct LiveReplyRow: View {
     /// The bot typing: the chat's bot, or the room member holding the turn.
     let sender: Bot?
     let text: String?
-    let reasoning: String?
+    let reasoning: ReasoningWindow?
     @EnvironmentObject private var session: Session
 
     /// The settled reply ends its run, so it shows the sender's face with
@@ -3841,7 +3876,7 @@ struct LiveReplyRow: View {
 /// static is honest until then.
 struct StreamingBubble: View {
     let text: String?
-    let reasoning: String?
+    let reasoning: ReasoningWindow?
     var color: String = "blue"
     /// The room member speaking, shown above the text as the settled
     /// bubble will show it.  `nil` in a bot chat.
@@ -3856,9 +3891,9 @@ struct StreamingBubble: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(BotPalette.color(speaker.color))
                 }
-                if let reasoning, !reasoning.isEmpty, text?.isEmpty != false {
+                if let reasoning, reasoning.totalSteps > 0, text?.isEmpty != false {
                     AgentThoughtChamberView(
-                        reasoning: String(reasoning.suffix(2_000)),
+                        window: reasoning,
                         botName: "Bot",
                         mascotColor: BotPalette.color(color),
                         isStreaming: true

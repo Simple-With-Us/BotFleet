@@ -9,8 +9,10 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { JOB_OUTPUT_MAX_BYTES } from "../shared/jobs.ts";
 import type { CapacitySample, ClaimReply, HeartbeatReply, HostId, RegisterReply, ReportMessage, ReportReply } from "../shared/placement.ts";
 import { PlacementReportSpool } from "./placement-report-spool.ts";
+import { redactSecretsInText } from "./redact.ts";
 import type { PayloadReply, StopReceiptReply, WorkerCallOutcome } from "./placement-worker-client.ts";
 import {
   createPlacementWorkerJobs,
@@ -116,7 +118,7 @@ function leaseRecord(lease: { jobId: string; leaseId: string }, fields: Partial<
 function leasedRuntime(
   jobs: PlacementWorkerJobs,
   dataDir: string,
-  payload: { command: string; cwd?: string; timeoutMs?: number },
+  payload: { command: string; cwd?: string; timeoutMs?: number; reportOutput?: true },
   composed: { undeclared?: boolean } = {},
 ) {
   const reports: Array<Omit<ReportMessage, "version" | "controllerId" | "epoch" | "hostId">> = [];
@@ -355,6 +357,42 @@ posix("placement worker jobs: one leased job through the real runner", () => {
 });
 
 posix("placement worker jobs: reports through the worker runtime", () => {
+  it.each([true, false])("preserves merged output only when the controller requests it (%s)", async (requested) => {
+    const { dataDir, workDir } = folder();
+    const jobs = adapter(dataDir);
+    const syntheticValue = "capture-fixture-" + "abc123".repeat(4);
+    const raw = `first\nAPI_TOKEN=${syntheticValue}\nlast`;
+    const { runtime, reports } = leasedRuntime(jobs, dataDir, {
+      command: `printf '%s\\n' first; printf '%s\\n' 'API_TOKEN=${syntheticValue}' >&2; printf '%s' last`,
+      cwd: workDir,
+      timeoutMs: 10_000,
+      reportOutput: requested ? true : undefined,
+    });
+
+    await runtime.pullAssignment();
+    const journal = leaseStoreSchema.parse(JSON.parse(readFileSync(join(dataDir, "placement", "worker-leases.json"), "utf8")));
+    expect(journal["job-1"]?.reportOutput).toBe(requested ? true : undefined);
+    await runtime.waitForJob("job-1");
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.output).toEqual(requested ? { text: redactSecretsInText(raw), truncated: false } : undefined);
+    expect(JSON.stringify(reports[0])).not.toContain(syntheticValue);
+  });
+
+  it("cuts an oversized UTF-8 log at the last complete line", async () => {
+    const { dataDir, workDir } = folder();
+    const jobs = adapter(dataDir);
+    const spawned = await jobs.spawnJob({
+      jobId: "job-long-log",
+      leaseId: "lease-1",
+      command: `"${process.execPath}" -e 'process.stdout.write("Résumé\\n" + "é".repeat(${JOB_OUTPUT_MAX_BYTES}) + "\\n")'`,
+      cwd: workDir,
+      timeoutMs: 10_000,
+      reportOutput: true,
+    });
+
+    expect(await spawned.done).toEqual({ exitCode: 0, signal: null, output: { text: "Résumé\n", truncated: true } });
+  });
+
   it("reports a non-zero exit as failed with its code", async () => {
     const { dataDir, workDir } = folder();
     const jobs = adapter(dataDir);
@@ -379,6 +417,7 @@ posix("placement worker jobs: reports through the worker runtime", () => {
       command: "sleep 30 & echo $!; wait",
       cwd: workDir,
       timeoutMs: 60_000,
+      reportOutput: true,
     });
     await runtime.pullAssignment();
     const grandchild = await until(() => printedPid(jobs.files(lease).logPath));
@@ -392,7 +431,10 @@ posix("placement worker jobs: reports through the worker runtime", () => {
     await runtime.waitForJob("job-1");
 
     expect(client.stopReceipt).toHaveBeenCalledWith({ jobId: "job-1", leaseId: "lease-1" });
-    expect(reports).toEqual([expect.objectContaining({ jobId: "job-1", status: "killed", reason: "stopped by controller" })]);
+    expect(reports).toEqual([expect.objectContaining({
+      jobId: "job-1", status: "killed", reason: "stopped by controller",
+      output: { text: `${grandchild}\n`, truncated: false },
+    })]);
     await until(() => !alive(grandchild));
     expect(jobs.running()).toBe(0);
     expect(existsSync(jobs.files(lease).exitPath)).toBe(false);
@@ -529,9 +571,11 @@ posix("placement worker jobs: a restarted worker", () => {
     const before = adapter(dataDir);
     const lease = { jobId: "job-adopt", leaseId: "lease-adopt" };
     const spawnedAt = Date.now();
-    const spawned = await before.spawnJob({ ...lease, cwd: workDir, timeoutMs: 30_000, command: "sleep 1; exit 4" });
+    const spawned = await before.spawnJob({
+      ...lease, cwd: workDir, timeoutMs: 30_000, command: "sleep 1; printf 'adopted\\n'; exit 4", reportOutput: true,
+    });
     const pid = spawned.pid!;
-    const record = leaseRecord(lease, { spawnedAt, timeoutMs: 30_000, pid });
+    const record = leaseRecord(lease, { spawnedAt, timeoutMs: 30_000, pid, reportOutput: true });
 
     // the restarted worker: a new adapter over the same data folder
     const after = adapter(dataDir);
@@ -543,12 +587,13 @@ posix("placement worker jobs: a restarted worker", () => {
     const watched = after.watchProcess(pid, record);
     expect(after.running()).toBe(1);
     expect(after.isProcessAlive(pid)).toBe(true);
-    expect(await watched).toEqual({ exitCode: 4, signal: null });
+    const result = { exitCode: 4, signal: null, output: { text: "adopted\n", truncated: false } };
+    expect(await watched).toEqual(result);
     expect(after.running()).toBe(0);
     // the first worker's handle has reaped the leader by the time it settles
     await spawned.done;
     expect(after.isProcessAlive(pid, record)).toBe(false);
-    expect(after.readExit(record)).toEqual({ exitCode: 4, signal: null });
+    expect(after.readExit(record)).toEqual(result);
   });
 
   it("cannot observe an adopted job that died without an exit status", async () => {

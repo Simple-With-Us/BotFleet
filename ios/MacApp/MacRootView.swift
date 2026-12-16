@@ -24,7 +24,7 @@ public struct MacRootView: View {
             VStack(spacing: 0) {
                 MacFaultBannerStrip(session: session)
                 HSplitView {
-                    MacDetailChatView(inputText: $session.composerDraft)
+                    MacDetailChatView()
                         .frame(minWidth: 400)
 
                     if session.sideConversation != nil {
@@ -114,11 +114,13 @@ public struct MacRootView: View {
     }
 
     private var statusPillDetail: String? {
-        guard session.status.isConnected else { return session.status.displayText }
-        let servers = session.servers
-        guard let id = servers.connectedRecordID,
-              let host = servers.hosts.first(where: { $0.id == id }) else { return nil }
-        return "Chats From \(host.name)"
+        let hostName = session.shownHost.endpointLabel(thisMacLabel: "This Mac")
+        switch session.status {
+        case .connected: return "Chats From \(hostName)"
+        case .connecting where session.shownHost.isServer: return "Connecting to \(hostName)…"
+        case .disconnected where session.shownHost.isServer: return "Disconnected From \(hostName)"
+        default: return session.status.displayText
+        }
     }
 }
 
@@ -148,7 +150,7 @@ struct MacStatusPillView: View {
     private var helpText: String {
         let label = detailText ?? kind.label
         guard kind == .connected else { return label }
-        return "\(label).\u{00A0} To manage bot execution, go to Settings › Servers › \(PlacementModeAvailability.sectionTitle)."
+        return "\(label).\u{00A0} Open another host’s chats in Settings › Servers."
     }
 
     private var pillColor: Color {
@@ -409,10 +411,7 @@ struct MacBotMenuActions: View {
     }
 }
 
-/// What one conversation in the thread column offers.  Archiving
-/// puts a conversation away from the active list and never stops it; a
-/// thread that is running right now refuses, and the harness says so in
-/// its own words.
+/// A conversation's Archive and Restore actions in the thread column.
 struct MacThreadMenuActions: View {
     @EnvironmentObject private var session: MacSession
     let bot: Bot
@@ -421,14 +420,22 @@ struct MacThreadMenuActions: View {
     let archived: Bool
 
     var body: some View {
+        let route = session.archiveRoute
+        if session.canArchiveThread(bot: bot, threadId: threadId) {
+            archiveButton(on: route)
+        }
+    }
+
+    @ViewBuilder private func archiveButton(on route: UUID) -> some View {
         if archived {
-            Button("Unarchive", systemImage: "archivebox.fill") {
+            Button("Restore", systemImage: "archivebox.fill") {
                 Task {
                     await session.archiveThread(
                         bot: bot,
                         threadId: threadId,
                         archived: false,
-                        notice: "Unarchived \(title)."
+                        notice: "Restored \(title).",
+                        on: route
                     )
                 }
             }
@@ -440,7 +447,8 @@ struct MacThreadMenuActions: View {
                         bot: bot,
                         threadId: threadId,
                         archived: true,
-                        notice: "Archived \(title)."
+                        notice: "Archived \(title).",
+                        on: route
                     )
                 }
             }
@@ -971,7 +979,6 @@ struct MacQueuedSendRow: View {
 
 struct MacDetailChatView: View {
     @EnvironmentObject private var session: MacSession
-    @Binding var inputText: String
     @State private var findTarget: MacSession.ComposerTarget?
     @State private var findRequest: UUID?
     @State private var previousFocus: MacConversationInput?
@@ -990,13 +997,17 @@ struct MacDetailChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let threadId = session.activeThreadId {
+            if let target = session.composerTarget {
+                let inputText = Binding(
+                    get: { session.composerDraft(for: target).text },
+                    set: { session.setComposerText($0, for: target) }
+                )
                 conversationHeader
                 Divider()
                 factsLine
                 Divider()
                 ZStack {
-                    MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
+                    MacConversationTranscriptView(target: target, inputText: inputText)
                         .opacity(visibleFindTarget == nil ? 1 : 0)
                         .allowsHitTesting(visibleFindTarget == nil)
                         .accessibilityHidden(visibleFindTarget != nil)
@@ -1040,7 +1051,8 @@ struct MacDetailChatView: View {
                     if session.isViewingNativeThread
                         || session.viewedThreadSendRoute == .perContext
                         || session.viewedThreadSendRoute == .switchThenSend {
-                        MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
+                        MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus)
+                            .id(target)
                     }
                 } else {
                     if let bot = session.activeBot, session.activeRoom == nil {
@@ -1048,7 +1060,8 @@ struct MacDetailChatView: View {
                     }
 
                     MacQueuedSendsView()
-                    MacComposerBar(inputText: $inputText, inputFocus: $inputFocus)
+                    MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus)
+                        .id(target)
                 }
             } else {
                 ContentUnavailableView(
@@ -1547,7 +1560,7 @@ private struct MacProviderMarkBadge: View {
 
 struct MacMessageBubbleView: View {
     let message: Message
-    let threadId: String
+    let target: MacSession.ComposerTarget
     let senderName: String
     var speakerName: String? = nil
     let renderedBlocks: [MacRenderedMarkdownBlock]
@@ -1560,6 +1573,7 @@ struct MacMessageBubbleView: View {
     var attachedImages: [String] = []
     /// The files the message attached.
     var attachedFiles: [String] = []
+    let onPreviewImage: (Int, String) -> Void
     /// What this message offers, when the window is talking to a harness
     /// that accepts writes.  Nil leaves the bubble with the three text
     /// actions it always had.
@@ -1568,6 +1582,8 @@ struct MacMessageBubbleView: View {
     var onConversationAction: ((MacConversationAction) -> Void)?
 
     @State private var editRequest: MacMessageEditRequest?
+
+    private var threadId: String { target.threadId }
 
     private var isUser: Bool {
         message.role == .user
@@ -1720,8 +1736,10 @@ struct MacMessageBubbleView: View {
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownText(renderedBlocks: renderedBlocks)
-                ForEach(Array(attachedImages.enumerated()), id: \.offset) { _, path in
-                    MacAttachedImageView(path: path)
+                ForEach(Array(attachedImages.enumerated()), id: \.offset) { position, path in
+                    MacAttachedImageView(path: path, messageID: message.id, target: target) {
+                        onPreviewImage(position, path)
+                    }
                 }
                 ForEach(Array(attachedFiles.enumerated()), id: \.offset) { _, path in
                     Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
@@ -1797,12 +1815,13 @@ struct MacStreamingBubbleView: View {
 
 struct MacReasoningChamberView: View {
     let reasoning: String
+    @AppStorage(ChatTextSize.defaultsKey) private var textSizeRaw = ChatTextSize.defaultValue.rawValue
     @State private var isExpanded: Bool = false
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             Text(reasoning)
-                .font(.system(.body, design: .monospaced))
+                .font(ChatTextSize.resolve(textSizeRaw).bodyFont().monospaced())
                 .foregroundColor(.secondary)
                 .padding(.top, 4)
                 .textSelection(.enabled)
@@ -1826,13 +1845,14 @@ struct MacReasoningChamberView: View {
 struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
     @AppStorage(ComposerReturnKey.defaultsKey) private var returnKeyRaw: String = ComposerReturnKey.defaultValue.rawValue
+    let target: MacSession.ComposerTarget
     @Binding var inputText: String
     let inputFocus: FocusState<MacConversationInput?>.Binding
 
     private var canSend: Bool {
-        session.canSubmitMessage && !emptySideQuestion && (
+        session.composerTarget == target && session.canSubmitMessage && !emptySideQuestion && (
             !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !session.pendingAttachments.isEmpty
+                || !session.composerDraft(for: target).attachments.isEmpty
         )
     }
 
@@ -1865,6 +1885,7 @@ struct MacComposerBar: View {
 
     private var sendHelp: String {
         if !session.status.isConnected { return "Reconnect to send messages" }
+        if session.isNativeComposerArchived { return "Restore this conversation before sending" }
         if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
         if emptySideQuestion { return "Add a question after /btw" }
         if sideQuestion != nil {
@@ -1880,22 +1901,17 @@ struct MacComposerBar: View {
     }
 
     private func submitComposer(busyDelivery: BusySendMode? = nil) {
-        guard let target = session.composerTarget else { return }
-        let text = inputText
+        guard let submission = session.composerSubmission(for: target) else { return }
         if let question = sideQuestion {
             Task {
-                let asked = await session.askSideQuestion(question, to: target)
-                if asked, session.composerTarget == target, inputText == text {
-                    inputText = ""
+                if await session.askSideQuestion(question, to: target) {
+                    session.finishSideQuestion(submission)
                 }
             }
             return
         }
         Task {
-            let sent = await session.sendMessage(text, to: target, busyDelivery: busyDelivery)
-            if sent, session.composerTarget == target, inputText == text {
-                inputText = ""
-            }
+            await session.sendMessage(submission, busyDelivery: busyDelivery)
         }
     }
 
@@ -1951,24 +1967,24 @@ struct MacComposerBar: View {
                 .padding(.horizontal, 12)
             }
 
-            if let attachmentError = session.attachmentErrorMessage {
+            if let attachmentError = session.composerDraft(for: target).attachmentError {
                 Text(attachmentError)
                     .font(.caption)
                     .foregroundColor(.red)
                     .padding(.horizontal, 12)
             }
 
-            MacPendingAttachmentStrip()
+            MacPendingAttachmentStrip(target: target)
 
             HStack(alignment: .bottom, spacing: 9) {
-                MacAttachButton()
+                MacAttachButton(target: target)
 
                 composerInput
 
                 let voiceState = session.voiceState
                 let dictationAction = Self.microphoneActionLabel(for: voiceState)
                 Button(action: {
-                    inputText = session.toggleComposerDictation(currentDraft: inputText)
+                    session.toggleComposerDictation(for: target)
                 }) {
                     Image(systemName: microphoneSymbolName)
                         .resizable()
@@ -2080,7 +2096,7 @@ struct MacComposerBar: View {
                     .strokeBorder(inputFocus.wrappedValue == .composer ? Color.accentColor : Color.secondary.opacity(0.25))
                     .allowsHitTesting(false)
             }
-            .modifier(MacAttachmentDropTarget())
+            .modifier(MacAttachmentDropTarget(target: target))
     }
 
     private static func microphoneActionLabel(for state: MacVoiceCaptureState) -> String {

@@ -497,7 +497,7 @@ struct BotFleetMacApp: App {
                             MacServersSettings(
                                 coordinator: session.servers,
                                 shown: session.shownHost,
-                                onLocalSaved: { session.connect(host: $0) },
+                                onLocalSaved: session.localAddressSaved,
                                 onShow: { session.connect(host: $0) }
                             )
                         } else if section == .lifecycle {

@@ -12,6 +12,7 @@
 // not read the text cannot consent to it reaching their bot's prompt.
 import { AlertTriangle, ChevronDown, FolderOpen } from "lucide-react";
 import { useState } from "react";
+import { z } from "zod";
 
 import { api, type Bot } from "@/state/store";
 import { cn } from "@/lib/cn";
@@ -33,6 +34,9 @@ export interface SkillListingRow {
   compatibility?: string;
   warnings: string[];
   skippedFiles: string[];
+  /** Omitted by hosts that do not track skill use. */
+  uses?: number;
+  lastUsedAt?: string;
 }
 
 export const SKILLS_PANEL_TITLE = "Skills";
@@ -72,23 +76,35 @@ export function skillsNotIndexedNotice(notIndexed: string[] | undefined): string
   );
 }
 
-function importedAtLabel(importedAt: string): string {
-  const at = Date.parse(importedAt);
-  if (Number.isNaN(at)) return "an unknown date";
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/Chicago",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZoneName: "short",
-  }).format(at);
+const skillDateFormat = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/Chicago",
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  hour12: true,
+});
+const skillTimestamp = z.iso.datetime({ offset: true });
+
+function skillDateLabel(date?: string): string | null {
+  const parsed = skillTimestamp.safeParse(date);
+  if (!parsed.success) return null;
+  const at = Date.parse(parsed.data);
+  return Number.isNaN(at) ? null : skillDateFormat.format(at);
+}
+
+function skillUsageLabel({ uses, lastUsedAt }: SkillListingRow): string | null {
+  if (uses === undefined || !Number.isSafeInteger(uses) || uses < 0) return null;
+  const count = `Used ${uses} ${uses === 1 ? "time" : "times"}`;
+  const stamp = uses > 0 ? skillDateLabel(lastUsedAt) : null;
+  return stamp ? `${count} · Last used ${stamp}` : count;
 }
 
 export interface SkillRowView {
   /** Sentence case, per the fleet copy rule — this is status, not a heading. */
   status: string;
+  usage: string | null;
   provenance: string;
   actionLabel: string;
   actionDisabled: boolean;
@@ -111,7 +127,8 @@ export function skillRowView(skill: SkillListingRow, opened: boolean, busy = fal
     status: skill.enabled
       ? "Enabled — this bot lists this skill and reads it when a task matches."
       : "Disabled — nothing in this skill reaches this bot yet.",
-    provenance: `Imported from ${skill.source} on ${importedAtLabel(skill.importedAt)}.`,
+    usage: skillUsageLabel(skill),
+    provenance: `Imported from ${skill.source} on ${skillDateLabel(skill.importedAt) ?? "an unknown date"}.`,
     actionLabel: busy ? "Working…" : skill.enabled ? "Disable" : "Enable",
     actionDisabled: busy || Boolean(gateReason),
     gateReason,
@@ -212,6 +229,7 @@ export function SkillRow({
       </div>
 
       <div className="mt-1.5 text-[11.5px] text-ink-secondary">{view.status}</div>
+      {view.usage && <div className="mt-1 text-[11.5px] text-ink-secondary">{view.usage}</div>}
       {view.gateReason && <div className="mt-1 text-[11.5px] text-ink-secondary">{view.gateReason}</div>}
 
       {view.warningsHeading && (

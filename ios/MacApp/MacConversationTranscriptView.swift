@@ -4,14 +4,16 @@ import Observation
 import SwiftUI
 
 struct MacConversationTranscriptView: View {
-    let threadId: String
+    let target: MacSession.ComposerTarget
     @Binding var inputText: String
     @EnvironmentObject private var session: MacSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollTracking = TranscriptScrollTracking()
     @State private var messageToRestore: String?
+    @State private var imagePreview: MacConversationImageGallery.Request?
 
-    private var messages: [Message] { session.state.messages[threadId] ?? [] }
+    private var threadId: String { target.threadId }
+    private var messages: [Message] { session.state.transcript(forThread: threadId) }
     private var reasoning: String? { session.state.reasoning[threadId] }
     private var streaming: String? { session.state.streaming[threadId] }
     private var canStartConversation: Bool {
@@ -20,6 +22,17 @@ struct MacConversationTranscriptView: View {
     }
 
     var body: some View {
+        transcript
+            .sheet(item: $imagePreview) { request in
+                MacConversationImageGallery(request: request)
+            }
+            .onChange(of: session.composerTarget) { _, _ in imagePreview = nil }
+            .onChange(of: session.status.isConnected) { _, connected in
+                if !connected { imagePreview = nil }
+            }
+    }
+
+    @ViewBuilder private var transcript: some View {
         if messages.isEmpty, reasoning?.isEmpty != false, streaming?.isEmpty != false {
             emptyState
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -213,14 +226,17 @@ struct MacConversationTranscriptView: View {
         case .message(let message) where message.kind == .activity:
             MacTranscriptActivityView(message: message)
         case .message(let message) where message.kind == .screen:
-            MacTranscriptScreenshotView(message: message, threadId: threadId)
+            MacTranscriptScreenshotView(message: message, target: target) {
+                openImage(.init(messageID: message.id, origin: .screenshot))
+            }
         case .message(let message):
             // A message that carried files says so in its text,  so the
             // window splits the files out and draws them beside the words.
             let split = ChatAttachments.split(message.text ?? "")
+            let context = actionContext(for: message, versionGroups: versionGroups)
             MacMessageBubbleView(
                 message: message,
-                threadId: threadId,
+                target: target,
                 senderName: message.from?.name ?? session.activeTitle,
                 speakerName: message.from?.name ?? session.activeTitle,
                 renderedBlocks: session.transcriptEngine.renderedBlocks(for: message, text: split.display),
@@ -233,13 +249,20 @@ struct MacConversationTranscriptView: View {
                 displayText: split.display,
                 attachedImages: split.images,
                 attachedFiles: split.files,
-                actionContext: actionContext(for: message, versionGroups: versionGroups),
+                onPreviewImage: { position, path in
+                    openImage(.init(messageID: message.id, origin: .attachment(position: position, path: path)))
+                },
+                actionContext: context,
                 onConversationAction: { action in
-                    let context = actionContext(for: message, versionGroups: versionGroups)
-                    Task { await session.performConversationAction(action, context: context) }
+                    Task { await session.performConversationAction(action, context: context, target: target) }
                 }
             )
         }
+    }
+
+    private func openImage(_ id: ConversationImage.ID) {
+        guard session.conversationImages(for: target).contains(where: { $0.id == id }) else { return }
+        imagePreview = MacConversationImageGallery.Request(target: target, start: id)
     }
 
     /// What one message offers, read from the state the window already holds.

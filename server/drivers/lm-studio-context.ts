@@ -16,7 +16,7 @@ export const LmStudioModelListSchema = z.object({
   data: z.array(V0ModelSchema.optional().catch(undefined)).catch([]),
   models: z.array(V1ModelSchema.optional().catch(undefined)).catch([]),
 });
-type LmStudioModelList = z.output<typeof LmStudioModelListSchema>;
+export type LmStudioModelList = z.infer<typeof LmStudioModelListSchema>;
 
 /** v0 gives a model's maximum. v1 also gives the configured window of each
  * loaded instance, which can be much smaller than the model maximum. */

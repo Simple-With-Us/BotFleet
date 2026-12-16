@@ -808,6 +808,111 @@ public actor DatabaseService {
         guard changed == 1 else { throw DatabaseError.notFound }
     }
 
+    /// Archive metadata follows the task in the bot record.  SQL ownership is
+    /// checked in the same transaction, including for threads created natively
+    /// that do not yet have a task entry in that record.
+    func setDesktopThreadArchived(
+        botId: String, threadId: String, expectedArchivedAt: Double?, archived: Bool,
+        now: Date = Date()
+    ) throws -> BotTask {
+        guard !threadId.isEmpty, !threadId.utf8.contains(0),
+              expectedArchivedAt?.isFinite != false else { throw NativeDesktopThreadArchiveError.unavailable }
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            guard let record = try loadBot(id: botId), record.id.utf8.elementsEqual(botId.utf8),
+                  let thread = try loadThread(id: threadId), thread.id.utf8.elementsEqual(threadId.utf8),
+                  thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
+                throw NativeDesktopThreadArchiveError.unavailable
+            }
+            guard let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                  bot.id.utf8.elementsEqual(botId.utf8),
+                  record.threadId?.utf8.elementsEqual(bot.threadId.utf8) != false,
+                  try loadThreads(forBot: botId, limit: -1).filter({ $0.id == threadId }).count == 1 else {
+                throw NativeDesktopThreadArchiveError.unavailable
+            }
+            let tasks = bot.tasks ?? []
+            // String equality also detects canonically equivalent aliases.  An
+            // alias alone is never taken as the exact task to update.
+            let matches = tasks.indices.filter { tasks[$0].threadId == threadId }
+            guard matches.count <= 1,
+                  matches.first.map({ tasks[$0].threadId.utf8.elementsEqual(threadId.utf8) }) != false else {
+                throw NativeDesktopThreadArchiveError.unavailable
+            }
+            let index = matches.first
+            var task = NativeDesktopFleetSource.task(from: thread, metadata: index.map { tasks[$0] })
+            guard task.archivedAt == expectedArchivedAt else { throw NativeDesktopThreadArchiveError.changed }
+
+            if archived && task.archivedAt == nil {
+                let liveThread = bot.inflightThreadId ?? bot.threadId
+                if (bot.busy == true || bot.inflightThreadId != nil) && liveThread.utf8.elementsEqual(threadId.utf8) {
+                    throw NativeDesktopThreadArchiveError.working
+                }
+                if try hasBlockingDesktopThreadWait(botId: botId, threadId: threadId) {
+                    throw NativeDesktopThreadArchiveError.working
+                }
+                let archivedAt = now.timeIntervalSince1970 * 1000
+                guard archivedAt.isFinite else { throw NativeDesktopThreadArchiveError.unavailable }
+                task.archivedAt = archivedAt
+            } else if !archived {
+                task.archivedAt = nil
+            }
+
+            if task.archivedAt != expectedArchivedAt {
+                let sql: String
+                let value: String?
+                if let index {
+                    let path = "$.tasks[\(index)].archivedAt"
+                    sql = task.archivedAt == nil
+                        ? "UPDATE bots SET raw_json = json_remove(raw_json, '\(path)') WHERE id = ?1;"
+                        : "UPDATE bots SET raw_json = json_set(raw_json, '\(path)', json(?2)) WHERE id = ?1;"
+                    value = task.archivedAt.map { String($0) }
+                } else {
+                    sql = """
+                        UPDATE bots SET raw_json = json_insert(
+                            CASE WHEN json_type(raw_json, '$.tasks') = 'array' THEN raw_json
+                                 ELSE json_set(raw_json, '$.tasks', json_array()) END,
+                            '$.tasks[#]', json(?2)
+                        ) WHERE id = ?1;
+                        """
+                    value = String(decoding: try JSONEncoder().encode(task), as: UTF8.self)
+                }
+                guard try executeBotMutation(sql, id: botId, patch: value) == 1 else {
+                    throw NativeDesktopThreadArchiveError.unavailable
+                }
+            }
+            try execute(sql: "COMMIT;")
+            return task
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func hasBlockingDesktopThreadWait(botId: String, threadId: String) throws -> Bool {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+            SELECT 1 FROM native_event_waits
+            WHERE bot_id = ?1 AND status NOT IN ('completed', 'cancelled', 'expired')
+              AND CASE WHEN json_valid(snapshot_json) THEN
+                    CASE WHEN json_type(snapshot_json, '$.threadId') = 'text'
+                         THEN json_extract(snapshot_json, '$.threadId') = ?2 ELSE 1 END
+                  ELSE 1 END
+            LIMIT 1;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (botId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     /// Only SQL ownership determines which histories go with a bot.  A stale
     /// task reference in an imported profile cannot delete another bot's thread.
     func deleteDesktopBot(id: String) throws {
@@ -1231,6 +1336,122 @@ public actor DatabaseService {
         case SQLITE_ROW: return messageRecord(from: stmt)
         case SQLITE_DONE: return nil
         default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Change just the local user's emoji on an existing, exactly owned row.
+    /// Keep ownership, row verification and the patch under the SQLite write
+    /// lock so a second connection cannot move or replace the target between them.
+    func setNativeDesktopReaction(_ request: NativeDesktopReactionRequest) throws -> Message {
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            guard try ownsDesktopReactionThread(request),
+                  let record = try loadMessage(id: request.message.id),
+                  record.id.utf8.elementsEqual(request.message.id.utf8),
+                  record.threadId.utf8.elementsEqual(request.threadId.utf8),
+                  let current = NativeDesktopFleetSource.message(from: record) else {
+                throw NativeDesktopReactionError.unavailable
+            }
+            guard request.matches(current) else { throw NativeDesktopReactionError.changed }
+
+            let payload = StoredTranscriptMessage(record)
+            let raw = payload.isLegacyEnvelope ? record.content : record.metadataJSON
+            if let raw, StoredTranscriptMessage.object(raw) == nil {
+                throw NativeDesktopReactionError.invalidMetadata
+            }
+            let entries: [[String: Any]]
+            if let reactions = payload.metadata["reactions"], !(reactions is NSNull) {
+                guard let decoded = reactions as? [[String: Any]], decoded.allSatisfy({
+                    $0["emoji"] is String && $0["by"] is String
+                }) else { throw NativeDesktopReactionError.invalidMetadata }
+                entries = decoded
+            } else {
+                entries = []
+            }
+            let matching = entries.indices.filter { index in
+                entries[index]["by"] as? String == "user"
+                    && (entries[index]["emoji"] as? String)?.utf8.elementsEqual(request.emoji.utf8) == true
+            }
+            var result = current
+            if matching.count != (request.isPresent ? 1 : 0) {
+                try Task.checkCancellation()
+                try patchNativeReactionJSON(request, legacyEnvelope: payload.isLegacyEnvelope, retainedIndex: request.isPresent ? matching.first : nil)
+                guard let updated = try loadMessage(id: record.id),
+                      let decoded = NativeDesktopFleetSource.message(from: updated), request.matches(decoded),
+                      request.confirmsDesiredReaction(decoded) else {
+                    throw NativeDesktopReactionError.invalidMetadata
+                }
+                result = decoded
+            }
+            try execute(sql: "COMMIT;")
+            return result
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func ownsDesktopReactionThread(_ request: NativeDesktopReactionRequest) throws -> Bool {
+        guard let thread = try loadThread(id: request.threadId),
+              thread.id.utf8.elementsEqual(request.threadId.utf8) else { return false }
+        switch request.owner {
+        case .bot(let id):
+            guard thread.botId?.utf8.elementsEqual(id.utf8) == true,
+                  let record = try loadBot(id: id),
+                  let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)) else { return false }
+            return bot.id.utf8.elementsEqual(id.utf8)
+                && record.threadId?.utf8.elementsEqual(bot.threadId.utf8) != false
+        case .room(let id):
+            guard thread.botId == nil else { return false }
+            if let native = try loadNativeRoom(id: id) {
+                return native.id.utf8.elementsEqual(id.utf8) && native.threadId.utf8.elementsEqual(thread.id.utf8)
+            }
+            guard let legacy = try loadLegacyRoom(id: id), legacy.threadId.utf8.elementsEqual(thread.id.utf8) else { return false }
+            // Legacy imports did not enforce a unique room per thread.
+            return try loadRooms().filter { $0.threadId.utf8.elementsEqual(thread.id.utf8) }.count == 1
+        }
+    }
+
+    private func patchNativeReactionJSON(
+        _ request: NativeDesktopReactionRequest, legacyEnvelope: Bool, retainedIndex: Int?
+    ) throws {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        // A legacy envelope lives in content and must stay there.  Writing
+        // metadata_json on that row would make the envelope appear as message text.
+        let column = legacyEnvelope ? "content" : "metadata_json"
+        let original = "COALESCE(\(column), '{}')"
+        let expression: String
+        if request.isPresent && retainedIndex == nil {
+            expression = """
+                CASE WHEN json_type(\(original), '$.reactions') = 'array'
+                     THEN json_insert(\(original), '$.reactions[#]', json_object('by', 'user', 'emoji', ?3))
+                     ELSE json_set(\(original), '$.reactions', json_array(json_object('by', 'user', 'emoji', ?3))) END
+                """
+        } else {
+            expression = """
+                json_set(\(original), '$.reactions', json((
+                    SELECT json_group_array(json(value)) FROM (
+                        SELECT entry.value AS value FROM json_each(\(original), '$.reactions') AS entry
+                        WHERE entry.key = ?4 OR NOT (json_extract(entry.value, '$.by') = 'user'
+                                                 AND json_extract(entry.value, '$.emoji') = ?3)
+                        ORDER BY entry.key
+                    )
+                )))
+                """
+        }
+        let sql = "UPDATE messages SET \(column) = \(expression) WHERE id = ?1 AND thread_id = ?2;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (request.message.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (request.threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (request.emoji as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if !request.isPresent || retainedIndex != nil { sqlite3_bind_int64(stmt, 4, Int64(retainedIndex ?? -1)) }
+        guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else {
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
     }
 
@@ -2596,6 +2817,62 @@ public actor DatabaseService {
         case SQLITE_ROW: return storedBot(from: stmt)
         case SQLITE_DONE: return nil
         default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Resolve the exact native thread and read the bot's stored archive
+    /// stamp before accepting an attachment or dispatching a turn.
+    func requireWritableDesktopThread(botId: String, threadId: String) throws {
+        let notOwned = NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        guard !threadId.isEmpty, !botId.isEmpty, !threadId.utf8.contains(0), !botId.utf8.contains(0),
+              let thread = try loadThread(id: threadId), thread.id.utf8.elementsEqual(threadId.utf8),
+              thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
+            throw notOwned
+        }
+        guard let record = try loadBot(id: botId) else { return }
+        guard record.id.utf8.elementsEqual(botId.utf8),
+              let metadata = try? JSONDecoder().decode(DesktopThreadArchiveMetadata.self, from: Data(record.rawJSON.utf8)),
+              metadata.id?.utf8.elementsEqual(botId.utf8) != false else {
+            throw notOwned
+        }
+        if let storedMain = record.threadId, let declaredMain = metadata.threadId,
+           !storedMain.utf8.elementsEqual(declaredMain.utf8) {
+            throw notOwned
+        }
+        if let mainThreadId = metadata.threadId ?? record.threadId {
+            guard !mainThreadId.isEmpty, !mainThreadId.utf8.contains(0) else { throw notOwned }
+            if !mainThreadId.utf8.elementsEqual(threadId.utf8), let main = try loadThread(id: mainThreadId),
+               main.botId?.utf8.elementsEqual(botId.utf8) != true {
+                throw notOwned
+            }
+        }
+        let tasks = metadata.tasks ?? []
+        guard tasks.allSatisfy({ !$0.threadId.isEmpty && !$0.threadId.utf8.contains(0) }) else { throw notOwned }
+        if tasks.contains(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) && $0.archivedAt != nil }) {
+            throw NativeDesktopChatError.threadArchived(threadId: threadId)
+        }
+    }
+
+    /// Old rows can omit bot and task display metadata. The thread and bot
+    /// table still establish ownership, and an identity present in JSON must
+    /// agree with them.
+    private struct DesktopThreadArchiveMetadata: Decodable {
+        struct Task: Decodable {
+            let threadId: String
+            let archivedAt: Double?
+        }
+
+        private enum CodingKeys: String, CodingKey { case id, threadId, tasks }
+
+        let id: String?
+        let threadId: String?
+        let tasks: [Task]?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = container.contains(.id) ? try container.decode(String.self, forKey: .id) : nil
+            threadId = try container.decodeIfPresent(String.self, forKey: .threadId)
+            tasks = try container.decodeIfPresent([Task].self, forKey: .tasks)
         }
     }
 

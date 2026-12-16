@@ -13,6 +13,9 @@ import { cn } from "@/lib/cn";
 import { COMPACT_BUBBLE } from "@/lib/compact-chip";
 import { formatTokens } from "@/lib/format-tokens";
 import { nextRename } from "@/lib/rename";
+import { ArchivedThreads, ThreadArchiveButton } from "./ArchivedThreads";
+import { archiveBlocked, partitionThreadArchive } from "@/lib/thread-archive";
+import { isThreadArchived } from "../../shared/thread-archive";
 
 /** Click-to-switch used to close this menu immediately, which unmounted the
  * row before a double-click (or right-click) could start a rename. Linger
@@ -45,7 +48,9 @@ export function threadPickIntent(input: {
   active: boolean;
   viewing: boolean;
   canView: boolean;
+  archived?: boolean;
 }): "switch" | "view" | "viewActive" | "none" {
+  if (input.archived) return input.canView ? "view" : "none";
   if (input.active) return input.canView && input.viewing ? "viewActive" : "none";
   if (input.busy) return input.canView ? "view" : "none";
   return "switch";
@@ -65,7 +70,7 @@ function TaskUsage({ usage }: { usage: Task["usage"] }) {
   );
 }
 
-type PickerTask = Pick<Task, "threadId" | "title" | "createdAt"> & { usage?: Task["usage"] };
+type PickerTask = Pick<Task, "threadId" | "title" | "createdAt" | "archivedAt" | "supportsThreadArchive"> & { usage?: Task["usage"] };
 
 function ConversationTaskPicker({
   threadId,
@@ -77,6 +82,8 @@ function ConversationTaskPicker({
   onDelete,
   viewedThreadId,
   onView,
+  onArchive,
+  isArchiveBlocked,
 }: {
   threadId: string;
   tasks: PickerTask[];
@@ -89,6 +96,8 @@ function ConversationTaskPicker({
   viewedThreadId?: string | null;
   /** Open a thread for reading only; null returns to the active one. */
   onView?: (threadId: string | null) => void;
+  onArchive?: (threadId: string, archived: boolean) => void;
+  isArchiveBlocked?: (threadId: string) => boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -97,7 +106,11 @@ function ConversationTaskPicker({
   const dismissTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const finishingRename = useRef(false);
 
-  const current = tasks.find((t) => t.threadId === threadId);
+  const shownThreadId = viewedThreadId ?? threadId;
+  const current = tasks.find((t) => t.threadId === shownThreadId);
+  const { visible, archived } = onArchive
+    ? partitionThreadArchive(tasks, shownThreadId)
+    : { visible: tasks, archived: [] };
 
   const clearDismiss = () => {
     if (dismissTimer.current) {
@@ -172,7 +185,8 @@ function ConversationTaskPicker({
 
   // a bot that has only ever done one thing doesn't need a switcher yet —
   // just the button that gives it a second context
-  if (tasks.length <= 1) {
+  const hasArchiveMenu = Boolean(onArchive && (current?.supportsThreadArchive === true || archived.length > 0));
+  if (tasks.length <= 1 && !hasArchiveMenu) {
     return (
       <button
         type="button"
@@ -229,16 +243,18 @@ function ConversationTaskPicker({
       >
         <span className="truncate @max-4xl/chathead:hidden">{current?.title ?? "Task"}</span>
         {/* folded: just the count in the bubble — the title rides the tooltip */}
-        <span className="shrink-0 tabular-nums opacity-60 @max-4xl/chathead:opacity-100">{tasks.length}</span>
+        <span className="shrink-0 tabular-nums opacity-60 @max-4xl/chathead:opacity-100">{visible.length}</span>
         <ChevronDown size={12} className="shrink-0 @max-4xl/chathead:hidden" />
       </button>
 
       {open && (
         <div className="absolute right-0 top-full z-40 mt-1 w-[300px] overflow-hidden rounded-xl border border-hairline/50 bg-card py-1 shadow-2xl shadow-black/50">
           <div className="max-h-[320px] overflow-y-auto">
-            {tasks.map((task) => {
+            {visible.map((task) => {
               const active = task.threadId === threadId;
               const viewed = Boolean(viewedThreadId && task.threadId === viewedThreadId && !active);
+              const taskArchived = Boolean(onArchive) && isThreadArchived(task.archivedAt);
+              const canRename = !taskArchived && renaming === task.threadId;
               return (
                 <div
                   key={task.threadId}
@@ -250,7 +266,7 @@ function ConversationTaskPicker({
                   ) : (
                     <Check size={13} className={cn("shrink-0", active ? "text-accent" : "opacity-0")} />
                   )}
-                  {renaming === task.threadId ? (
+                  {canRename ? (
                     <input
                       autoFocus
                       value={draft}
@@ -286,6 +302,7 @@ function ConversationTaskPicker({
                           active,
                           viewing: Boolean(viewedThreadId && viewedThreadId !== threadId),
                           canView: Boolean(onView),
+                          archived: taskArchived,
                         });
                         if (intent === "switch") onSwitch(task.threadId);
                         else if (intent === "view") onView?.(task.threadId);
@@ -298,25 +315,34 @@ function ConversationTaskPicker({
                       onDoubleClick={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        startRename(task);
+                        if (!taskArchived) startRename(task);
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        startRename(task);
+                        if (!taskArchived) startRename(task);
                       }}
                       className="min-w-0 flex-1 text-left"
-                      title={task.title ? `${task.title} · ${TASK_RENAME_HINT}` : TASK_RENAME_HINT}
+                      title={taskArchived ? `${task.title} · Archived` : task.title ? `${task.title} · ${TASK_RENAME_HINT}` : TASK_RENAME_HINT}
                     >
                       <div className="truncate text-[13px] text-ink">{task.title}</div>
                       <div className="text-[11px] text-ink-secondary">
                         {formatTime(task.createdAt)}
                         <TaskUsage usage={task.usage} />
                         {viewed ? " · Viewing" : null}
+                        {taskArchived ? " · Archived" : null}
                       </div>
                     </button>
                   )}
-                  {renaming !== task.threadId && (
+                  {onArchive && task.supportsThreadArchive === true && !canRename && (
+                    <ThreadArchiveButton
+                      title={task.title}
+                      archived={taskArchived}
+                      blocked={!taskArchived && (isArchiveBlocked?.(task.threadId) ?? (busy && active))}
+                      onClick={() => onArchive(task.threadId, !taskArchived)}
+                    />
+                  )}
+                  {!taskArchived && !canRename && (
                     <button
                       type="button"
                       onClick={() => startRename(task)}
@@ -327,7 +353,7 @@ function ConversationTaskPicker({
                       <Pencil size={13} />
                     </button>
                   )}
-                  <button
+                  {!taskArchived && <button
                     type="button"
                     onClick={() => onDelete(task.threadId)}
                     disabled={busy && active}
@@ -336,10 +362,18 @@ function ConversationTaskPicker({
                     className="rounded p-1 text-ink-secondary opacity-0 hover:bg-raised hover:text-danger group-hover:opacity-100 disabled:opacity-20"
                   >
                     <Trash2 size={13} />
-                  </button>
+                  </button>}
                 </div>
               );
             })}
+            {onArchive && onView && (
+              <ArchivedThreads
+                threads={archived}
+                shownThreadId={shownThreadId}
+                onView={(id) => { onView(id); closeMenu(); }}
+                onRestore={(id) => onArchive(id, false)}
+              />
+            )}
           </div>
           {onNew && (
             <button
@@ -378,6 +412,8 @@ export function TaskPicker({ bot }: { bot: Bot }) {
           : null
       }
       onView={(threadId) => dispatch({ type: "viewThread", botId: bot.id, threadId })}
+      onArchive={(threadId, archived) => dispatch({ type: "archiveTask", botId: bot.id, threadId, archived })}
+      isArchiveBlocked={(threadId) => archiveBlocked(bot, threadId, state.routineRuns)}
     />
   );
 }

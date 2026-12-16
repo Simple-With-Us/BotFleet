@@ -92,6 +92,9 @@ import {
   useSnoozeExpiry,
 } from "@/lib/thread-snooze";
 import { ThreadSnoozeBadge, ThreadWakeButton } from "./SidebarThreadRow";
+import { ArchivedThreads } from "./ArchivedThreads";
+import { archiveBlocked, partitionThreadArchive } from "@/lib/thread-archive";
+import { isThreadArchived } from "../../shared/thread-archive";
 import { ContextFillBadge, contextMeterFor } from "./ContextUsage";
 import { imageAttachmentFromFile, intakeFiles } from "@/lib/composer-attachments";
 import { pathForFile } from "./ComposerAttachments";
@@ -452,6 +455,8 @@ type SidebarThread = {
   createdAt: number;
   lastActivity?: number;
   snoozedUntil?: number;
+  archivedAt?: number;
+  supportsThreadArchive?: true;
   usage?: Task["usage"];
   modelSelection?: ModelSelection;
 };
@@ -513,7 +518,8 @@ function ThreadListItem({
   const active =
     state.activeView === "chat" &&
     state.selectedId === owner.id &&
-    owner.threadId === task.threadId;
+    (owner.kind === "bot" ? state.viewedThreadId ?? owner.threadId : owner.threadId) === task.threadId;
+  const archived = owner.kind === "bot" && isThreadArchived(task.archivedAt);
   // Re-read on every render rather than memoised: the branch above re-renders
   // when the nearest deadline passes, and a stale `asleep` would leave the
   // moon on a row that has already woken.
@@ -538,7 +544,7 @@ function ThreadListItem({
 
   const label = task.title || "New task";
 
-  if (renaming) {
+  if (renaming && !archived) {
     return (
       <div className="flex items-center pl-9 pr-2 py-1">
         <input
@@ -568,7 +574,7 @@ function ThreadListItem({
   return (
     <div className="flex items-center">
       <button
-        draggable={siblingCount > 1}
+        draggable={siblingCount > 1 && !archived}
         onDragStart={(event) => {
           const payload = beginThreadDrag({
             threadId: task.threadId,
@@ -581,6 +587,10 @@ function ThreadListItem({
         }}
         onDragEnd={() => endThreadDrag()}
         onClick={() => {
+          if (archived) {
+            dispatch({ type: "select", id: owner.id, viewedThreadId: task.threadId });
+            return;
+          }
           dispatch({ type: "select", id: owner.id });
           if (owner.threadId === task.threadId) return;
           dispatch(
@@ -591,6 +601,7 @@ function ThreadListItem({
         }}
         onDoubleClick={(event) => {
           event.preventDefault();
+          if (archived) return;
           setDraft(task.title);
           setRenaming(true);
         }}
@@ -610,13 +621,13 @@ function ThreadListItem({
           });
         }}
         onDragEnter={(event) => {
-          if (!threadDragTypes(event)) return;
+          if (archived || !threadDragTypes(event)) return;
           event.preventDefault();
           setIsDragTarget(true);
         }}
         onDragLeave={() => setIsDragTarget(false)}
         onDragOver={(event) => {
-          if (!threadDragTypes(event)) return;
+          if (archived || !threadDragTypes(event)) return;
           event.preventDefault();
           event.dataTransfer.dropEffect = "move";
         }}
@@ -624,6 +635,7 @@ function ThreadListItem({
           event.preventDefault();
           event.stopPropagation();
           setIsDragTarget(false);
+          if (archived) return;
           const dragged = readThreadDragEvent(event);
           if (!dragged || dragged.threadId === task.threadId) return;
           if (dragged.fromKind === "bot" && owner.kind === "bot" && dragged.fromId === owner.id) {
@@ -644,7 +656,7 @@ function ThreadListItem({
             });
           }
         }}
-        title={`${label}\u00a0 — Double-click to rename, drag onto a bot to move, onto a thread to merge`}
+        title={archived ? `${label} · Archived` : `${label}\u00a0 — Double-click to rename, drag onto a bot to move, onto a thread to merge`}
         className={cn(
           "flex w-full min-w-0 items-center gap-2 rounded-lg py-1 pr-2 text-left transition-colors",
           density === "compact" ? "pl-8" : "pl-9",
@@ -657,10 +669,11 @@ function ThreadListItem({
       >
         <span className="size-1.5 shrink-0 rounded-full bg-current opacity-40" />
         <span className={cn("truncate text-[13px]", asleep && "opacity-60")}>{label}</span>
+        {archived && <span className="shrink-0 text-[11px] text-ink-secondary">Archived</span>}
         <ContextFillBadge meter={threadContextMeter(state, owner, task)} />
         <ThreadSnoozeBadge threadId={task.threadId} snoozedUntil={task.snoozedUntil} />
       </button>
-      {asleep && (
+      {asleep && !archived && (
         <ThreadWakeButton
           label={label}
           onWake={() =>
@@ -717,9 +730,14 @@ function ThreadContextMenu({
     };
   }, [onClose]);
 
+  const bot = owner.kind === "bot" ? state.bots.find((b) => b.id === owner.id) : undefined;
+  const thread = bot?.tasks?.find((task) => task.threadId === menu.threadId);
+  const archived = isThreadArchived(thread?.archivedAt);
+  const blocked = Boolean(bot && !archived && archiveBlocked(bot, menu.threadId, state.routineRuns));
+
   // A bot and a channel each keep their last conversation, so with only one
   // there is nowhere for this one to go.
-  const movable = siblingCount > 1;
+  const movable = siblingCount > 1 && !archived;
   const otherRooms = state.groups.filter(
     (g) => !g.dm && !(owner.kind === "group" && g.id === owner.id),
   );
@@ -730,10 +748,7 @@ function ThreadContextMenu({
   // Only a bot thread can sleep: a channel conversation has no per-thread
   // snooze route, and the bot-wide snooze in routines.ts is a wider thing
   // that belongs to the bot's own menu.
-  const snoozeThread =
-    owner.kind === "bot"
-      ? state.bots.find((b) => b.id === owner.id)?.tasks?.find((t) => t.threadId === menu.threadId)
-      : undefined;
+  const snoozeThread = archived ? undefined : thread;
   const asleep = isThreadSnoozed(snoozeThread?.snoozedUntil);
   const snooze = (snoozedUntil: number | null) => {
     dispatch({ type: "snoozeTask", botId: owner.id, threadId: menu.threadId, snoozedUntil });
@@ -775,9 +790,23 @@ function ThreadContextMenu({
       style={{ top, left }}
       className="fixed z-40 w-[228px] rounded-xl border border-hairline/50 bg-card py-1.5 shadow-2xl shadow-black/60"
     >
-      <button type="button" className={itemClass} onClick={() => { onRename(); onClose(); }}>
+      {!archived && <button type="button" className={itemClass} onClick={() => { onRename(); onClose(); }}>
         Rename
-      </button>
+      </button>}
+      {thread?.supportsThreadArchive === true && (
+        <button
+          type="button"
+          className={cn(itemClass, "disabled:opacity-40")}
+          disabled={blocked}
+          title={blocked ? "Finish the turn or answer its request before archiving" : undefined}
+          onClick={() => {
+            dispatch({ type: "archiveTask", botId: owner.id, threadId: menu.threadId, archived: !archived });
+            onClose();
+          }}
+        >
+          {archived ? "Restore Thread" : "Archive Thread"}
+        </button>
+      )}
       {snoozeThread && (
         <>
           <div className="mt-1 flex items-center gap-2 border-t border-hairline/40 px-3 pb-1 pt-2 text-[11px] text-ink-secondary">
@@ -896,7 +925,7 @@ function ThreadContextMenu({
           </div>
         </>
       )}
-      {!movable && (
+      {!movable && !archived && (
         <div className="px-3 py-2 text-[12px] text-ink-secondary">
           {owner.kind === "group" ? `A ${terminology.singular.toLowerCase()}` : "A bot"} keeps its
           last conversation.
@@ -1082,6 +1111,7 @@ function ThreadBranch({
   threadCount: number;
   collapsed: boolean;
 }) {
+  const { state, dispatch } = useStore();
   const [showAll, setShowAll] = useState(false);
   const [threadMenu, setThreadMenu] = useState<{
     ownerId: string;
@@ -1090,6 +1120,10 @@ function ThreadBranch({
     y: number;
   } | null>(null);
   const [renameSignals, setRenameSignals] = useState<Record<string, number>>({});
+  const shownThreadId = state.selectedId === owner.id ? state.viewedThreadId ?? owner.threadId : "";
+  const { visible, archived } = owner.kind === "bot"
+    ? partitionThreadArchive(tasks, shownThreadId)
+    : { visible: tasks, archived: [] };
 
   // A snoozed thread SINKS rather than disappearing, and the moment its
   // deadline passes it is back in plain update order — where update order is
@@ -1097,13 +1131,15 @@ function ThreadBranch({
   // a webhook or a schedule, all of which land as messages.  The thread the
   // person is reading stays put: snoozing the conversation on screen must
   // not yank it out from under them.
-  useSnoozeExpiry(tasks);
+  useSnoozeExpiry(visible);
   const ordered = orderedThreadRows(
-    tasks,
+    visible,
     Date.now(),
     new Set(owner.threadId ? [owner.threadId] : []),
   );
   const shown = showAll ? ordered : ordered.slice(0, threadCount);
+  const shownArchived = archived.find((task) => task.threadId === shownThreadId);
+  if (!showAll && shownArchived && !shown.some((task) => task.threadId === shownThreadId)) shown.push(shownArchived);
   const hidden = ordered.length - shown.length;
   const moreClass = cn(
     "w-full rounded-lg py-1 pr-2 text-left text-[12px] text-ink-secondary hover:bg-raised/50 hover:text-ink",
@@ -1119,7 +1155,7 @@ function ThreadBranch({
           owner={owner}
           task={task}
           density={density}
-          siblingCount={ordered.length}
+          siblingCount={tasks.length}
           onMenu={setThreadMenu}
           renameSignal={renameSignals[task.threadId] ?? 0}
         />
@@ -1134,11 +1170,19 @@ function ThreadBranch({
           Show Fewer
         </button>
       )}
+      {archived.length > 0 && <div className={density === "compact" ? "pl-7" : "pl-8"}>
+        <ArchivedThreads
+          threads={archived}
+          shownThreadId={shownThreadId}
+          onView={(threadId) => dispatch({ type: "select", id: owner.id, viewedThreadId: threadId })}
+          onRestore={(threadId) => dispatch({ type: "archiveTask", botId: owner.id, threadId, archived: false })}
+        />
+      </div>}
       {threadMenu && (
         <ThreadContextMenu
           menu={threadMenu}
           owner={owner}
-          siblingCount={ordered.length}
+          siblingCount={tasks.length}
           onClose={() => setThreadMenu(null)}
           onRename={() =>
             setRenameSignals((current) => ({
@@ -1201,7 +1245,8 @@ function ThreadTree({
 }) {
   // Avatars-only mode has no room for a tree, and one conversation is just
   // the row itself said twice.
-  if (density === "icons" || tasks.length < 2) return <>{children}</>;
+  const hasArchive = owner.kind === "bot" && tasks.some((task) => isThreadArchived(task.archivedAt));
+  if (density === "icons" || (tasks.length < 2 && !hasArchive)) return <>{children}</>;
   return (
     <div>
       <div className="flex items-center">
@@ -1741,6 +1786,7 @@ export function BotContextMenu({
   const canCoordinate = engine?.capabilities?.agentsMcp === true;
   const visibleBotCount = state.bots.filter((candidate) => !candidate.hidden).length;
   const threadCount = bot.tasks?.length ?? 0;
+  const hasArchivedThreads = bot.tasks?.some((task) => isThreadArchived(task.archivedAt));
   const archiveBlocked = Boolean(bot.chiefOfStaff) || visibleBotCount <= 1;
   const archiveHint = bot.chiefOfStaff
     ? "Choose another Chief of Staff first"
@@ -1816,8 +1862,10 @@ export function BotContextMenu({
             onMergeAll(bot.id);
           },
           {
-            disabled: threadCount < 2,
-            hint: threadCount < 2 ? "This bot has one conversation" : undefined,
+            disabled: threadCount < 2 || hasArchivedThreads,
+            hint: hasArchivedThreads
+              ? "Restore archived conversations before merging all threads"
+              : threadCount < 2 ? "This bot has one conversation" : undefined,
             testId: "bot-menu-item-merge",
           },
         ),

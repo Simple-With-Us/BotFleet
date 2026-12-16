@@ -1,5 +1,19 @@
 import Foundation
 
+enum NativeDesktopThreadArchiveError: LocalizedError, Equatable, Sendable {
+    case unavailable
+    case changed
+    case working
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "This conversation is not available for this bot."
+        case .changed: return "This conversation changed.\u{00A0} Try again."
+        case .working: return "Finish active or waiting work before archiving this conversation."
+        }
+    }
+}
+
 /// Why a desktop chat message could not start a native turn.  Every case is
 /// a gate the message stopped at, named so the window can say which one.
 public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
@@ -10,6 +24,7 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
     case botNotRegistered(botId: String)
     /// The thread is missing from the native store or belongs to another bot.
     case threadNotOwned(threadId: String)
+    case threadArchived(threadId: String)
     /// The room has no member the native runtime can answer for.
     case roomWithoutMembers
     /// The room is missing from the native store, or the bot is not a
@@ -38,6 +53,8 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
             return "This room is not available on this Mac."
         case .threadNotOwned:
             return "This conversation is not available for this bot."
+        case .threadArchived:
+            return "Restore this conversation before sending."
         case .held(.waitingForLogin):
             return "This bot needs to be signed in on this Mac before it can reply."
         case .held(.credentialsUnavailable):
@@ -99,6 +116,10 @@ public actor NativeDesktopChatService {
         await engineSwitch.endTurn(botId: botId, turnId: work)
     }
 
+    func setReaction(_ request: NativeDesktopReactionRequest) async throws -> Message {
+        try await database.setNativeDesktopReaction(request)
+    }
+
     func createThread(botId: String) async throws -> BotTask {
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
             throw NativeDesktopChatError.botNotRegistered(botId: botId)
@@ -117,6 +138,26 @@ public actor NativeDesktopChatService {
         }
         await engineSwitch.endTurn(botId: botId, turnId: operationId)
         return NativeDesktopFleetSource.task(from: thread)
+    }
+
+    func setThreadArchived(botId: String, threadId: String, expectedArchivedAt: Double?, archived: Bool) async throws -> BotTask {
+        // An imported conversation may be readable even when its engine has
+        // no native driver.  Registered bots still obey the runtime fence.
+        let context = executionContext
+        let database = database
+        let coordinator = engineCoordinator
+        return try await engineSwitch.updateDesktopThreadArchive(botId: botId, archiving: archived) { owner in
+            if owner != .nativeSwift, await context.registeredProfile(forBotId: botId) != nil {
+                throw NativeDesktopChatError.runtimeNotNative(botId: botId)
+            }
+            if archived, await coordinator.isBotActive(botId: botId) {
+                throw NativeDesktopThreadArchiveError.working
+            }
+            try Task.checkCancellation()
+            return try await database.setDesktopThreadArchived(
+                botId: botId, threadId: threadId, expectedArchivedAt: expectedArchivedAt, archived: archived
+            )
+        }
     }
 
     /// Makes a room in the native store: several bots sharing one
@@ -223,6 +264,7 @@ public actor NativeDesktopChatService {
         } else if thread.botId != botId {
             try await refuse(.threadNotOwned(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
         }
+        if roomId == nil { try await database.requireWritableDesktopThread(botId: botId, threadId: threadId) }
 
         var resolvedOrigin = origin
         if origin.isMacWindow {
@@ -258,6 +300,7 @@ public actor NativeDesktopChatService {
 
         let upstream: AsyncStream<TurnEvent>
         do {
+            if roomId == nil { try await database.requireWritableDesktopThread(botId: botId, threadId: threadId) }
             upstream = try await engineCoordinator.sendTurn(input: input, origin: resolvedOrigin, foreground: foreground)
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
@@ -266,6 +309,7 @@ public actor NativeDesktopChatService {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
             // A refused receipt cannot add a notice to a conversation that changed owners.
             if case .threadNotOwned? = error as? NativeDesktopChatError { throw error }
+            if case .threadArchived? = error as? NativeDesktopChatError { throw error }
             if case .protocolError(code: "duplicate_user_message_id", message: _)? = error as? EngineDriverError {
                 throw error
             }

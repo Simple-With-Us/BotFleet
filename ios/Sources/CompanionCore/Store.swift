@@ -40,6 +40,8 @@ public struct CompanionState: Sendable {
     /// apart from `streaming` because it is not the answer — running them
     /// together reads as the bot contradicting itself mid-sentence.
     public var reasoning: [String: String] = [:]
+    /// A phone can render the latest steps without splitting the entire turn.
+    public internal(set) var reasoningWindows: [String: ReasoningWindow] = [:]
     /// The latest frame of each bot's computer, base64, while something is
     /// watching. Only ever populated when the stream was opened with
     /// `screens=on`, and only the newest frame is kept — these are hundreds
@@ -792,6 +794,7 @@ public struct CompanionState: Sendable {
                 streaming[event.threadId, default: ""] += delta
             case "reasoning_text":
                 reasoning[event.threadId, default: ""] += delta
+                reasoningWindows[event.threadId, default: ReasoningWindow()].append(delta)
             default:
                 // an unknown stream kind is not ours to guess at; dropping it
                 // is better than showing thinking as if it were the answer
@@ -816,6 +819,7 @@ public struct CompanionState: Sendable {
     public mutating func clearStream(_ threadId: String) {
         streaming.removeValue(forKey: threadId)
         reasoning.removeValue(forKey: threadId)
+        reasoningWindows.removeValue(forKey: threadId)
     }
 
     /// Append, unless we already hold it. Replaying a resumed stream can

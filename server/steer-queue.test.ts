@@ -10,7 +10,7 @@
 // queued texts joined with newlines, in ONE turn) and what it was not (the
 // webhook untrusted-data paragraph an attended turn must never get).
 import type { ChildProcess } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,9 +36,12 @@ import {
 } from "./steer-queue.ts";
 import type { BotRecord, Message } from "./store.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { STEER_JOURNAL_FILE } from "./update-drain.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const FAKE_CLI = join(SERVER_DIR, "testing", "fake-acp-cli.ts");
+const FAKE_CLAUDE_CLI = join(SERVER_DIR, "testing", "fake-claude-cli.ts");
+const LATE_STEER = "late note after the provider settles";
 const PORT = 18800 + Math.floor(Math.random() * 10_000);
 const BASE = `http://127.0.0.1:${PORT}`;
 
@@ -398,6 +401,21 @@ describe("steer-queue module", () => {
     expect(run.mock.calls[1][2]).toBe("on the second thread");
   });
 
+  it("rechecks an idle bot without admitting another bot's queued work", () => {
+    const target = fakeBot("recheck-target", "recheck-target-thread", false);
+    const other = fakeBot("recheck-other", "recheck-other-thread", false);
+    const store = fakeStore([target, other]);
+    queueSteeredMessage(other, "unrelated work");
+    queueSteeredMessage(target, "declined steer");
+    const run = vi.fn();
+    drainSteeredMessages(store, run, target.id);
+    expect(run.mock.calls.map(([botId, , prompt]) => ({ botId, prompt })))
+      .toEqual([{ botId: target.id, prompt: "declined steer" }]);
+    expect(_queuedCount(other.threadId)).toBe(1);
+    drainSteeredMessages(store, run);
+    expect(run.mock.calls.map(([botId]) => botId)).toEqual([target.id, other.id]);
+  });
+
   it("commits every waiting batch for an update with no pass cap, and leaves a busy bot's for the caller", () => {
     // Kody 4227445923: the update's commit loop stopped after 100 passes, and
     // every batch past that was never carried: lost with the restart.  150
@@ -533,6 +551,12 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
     return bot;
   };
 
+  const claudeGates = (mode: string) => ({
+    turn: join(home, "gates", `${mode}-claude.gate`),
+    entered: join(home, "gates", `${mode}-late-write-entered`),
+    release: join(home, "gates", `${mode}-late-write-release`),
+  });
+
   beforeAll(async () => {
     chmodSync(FAKE_CLI, 0o755);
     home = mkdtempSync(join(tmpdir(), "omb-steer-test-"));
@@ -541,6 +565,41 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
     drainGate = join(home, "gates", "drain.gate");
     stopGate = join(home, "gates", "stop.gate");
     stopRpcDump = join(home, "gates", "stop.rpc");
+    const bootJournal = join(home, ".botfleet", STEER_JOURNAL_FILE);
+    writeFileSync(bootJournal, JSON.stringify({ version: 1, sends: [], queued: [], rooms: [] }));
+    const lateWriteFixture = join(home, "late-write.mjs");
+    // Hold only the first provider stdin write for this prompt. The harness
+    // still drives the real HTTP route, Claude adapter, and completion fold.
+    writeFileSync(lateWriteFixture, `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { Socket } from "node:net";
+      const originalWrite = Socket.prototype.write;
+      const gates = ${JSON.stringify({
+        [LATE_STEER + " legacy"]: claudeGates("legacy"),
+        [LATE_STEER + " lifecycle"]: claudeGates("lifecycle"),
+      })};
+      const held = new Set();
+      Socket.prototype.write = function (data, ...args) {
+        const prompt = typeof data === "string" && data.startsWith('{"type":"user",')
+          ? JSON.parse(data).message.content
+          : undefined;
+        if (typeof prompt === "string" && Object.hasOwn(gates, prompt) && !held.has(prompt)) {
+          held.add(prompt);
+          const paths = gates[prompt];
+          writeFileSync(paths.entered, "entered");
+          const callback = args.at(-1);
+          const gate = setInterval(() => {
+            if (!existsSync(paths.release)) return;
+            clearInterval(gate);
+            callback(new Error("fixture declined the stdin write"));
+          }, 10);
+          gate.unref();
+          return true;
+        }
+        return originalWrite.call(this, data, ...args);
+      };
+    `);
+    chmodSync(FAKE_CLAUDE_CLI, 0o755);
     writeFileSync(
       join(home, ".botfleet", "config.json"),
       JSON.stringify({
@@ -549,6 +608,18 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
             driver: "grokAgent",
             environment: { FAKE_ACP_MODE: "echo-gated", FAKE_ACP_GATE_FILE: drainGate },
             config: { cli: FAKE_CLI, fullAuto: true },
+          },
+          legacy: {
+            driver: "claudeAgent",
+            // Legacy result frames report the provider's queued count. A
+            // write still awaiting its callback does not change that count.
+            environment: { FAKE_CLAUDE_MODE: "queued-steer", FAKE_CLAUDE_GATE: claudeGates("legacy").turn, FAKE_CLAUDE_LIFECYCLE: "0" },
+            config: { cli: FAKE_CLAUDE_CLI },
+          },
+          lifecycle: {
+            driver: "claudeAgent",
+            environment: { FAKE_CLAUDE_MODE: "queued-steer", FAKE_CLAUDE_GATE: claudeGates("lifecycle").turn },
+            config: { cli: FAKE_CLAUDE_CLI },
           },
           // the RPC dump lets the interrupt test wait for session/prompt to
           // be in flight — interrupting earlier would be a no-op on a turn
@@ -574,7 +645,7 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
     if (process.env.PATH) env.PATH = process.env.PATH;
     // Without SystemRoot, winsock fails to initialize in the child.
     if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
-    child = spawnDetached(process.execPath, [join(SERVER_DIR, "index.ts")], {
+    child = spawnDetached(process.execPath, ["--import", lateWriteFixture, join(SERVER_DIR, "index.ts")], {
       cwd: join(SERVER_DIR, ".."),
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -592,12 +663,62 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
       if (child.exitCode !== null) throw new Error(`server exited ${child.exitCode}. stderr:\n${stderr}`);
       await new Promise((r) => setTimeout(r, 150));
     }
+    // Let boot recovery's own queue drain finish before the tests exercise
+    // settlement. The empty fixture journal is removed only at that point.
+    await until(async () => !existsSync(bootJournal), "the boot journal cleanup");
   }, 30_000);
 
   afterAll(async () => {
     await waitForExit(child, { signal: "SIGTERM" });
     rmSync(home, { recursive: true, force: true });
   });
+
+  it.each(["legacy", "lifecycle"])("drains a declined late steer once (%s Claude)", async (mode) => {
+    const gates = claudeGates(mode);
+    const text = `${LATE_STEER} ${mode}`;
+    const instance = (await api("GET", "/api/instances")).body.instances
+      .find((candidate: any) => candidate.instanceId === mode);
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    expect((await api("PATCH", `/api/bots/${bot.id}`, {
+      modelSelection: { instanceId: mode, model: instance.models.default },
+    })).status).toBe(200);
+    const sendPath = `/api/bots/${bot.id}/messages`;
+    expect((await api("POST", sendPath, { text: "original Claude turn" })).status).toBe(202);
+    await until(async () => (await botById(bot.id)).busy, "the gated original turn");
+
+    const send = { text, busyDelivery: "steer", idempotencyKey: "late-steer-fixture" };
+    const pending = api("POST", sendPath, send);
+    try {
+      await until(async () => existsSync(gates.entered), "the pending steer write", 5_000);
+      writeFileSync(gates.turn, "settle first");
+      const nativeLog = join(home, ".botfleet", "native", `${bot.threadId}.ndjson`);
+      await until(async () => existsSync(nativeLog) && readFileSync(nativeLog, "utf8").includes('"type":"result"'),
+        "the original provider result before the declined write", 5_000);
+      const snapshot = await botById(bot.id);
+      // The lifecycle-aware driver waits on the pending write UUID. The
+      // legacy driver already reported the bot idle on the same result.
+      expect(snapshot.busy).toBe(mode === "lifecycle");
+      expect(snapshot.messages.some((message: Message) => message.text === text)).toBe(false);
+    } finally {
+      writeFileSync(gates.turn, "settle first");
+      writeFileSync(gates.release, "decline write");
+    }
+    const receipt = await pending;
+    expect(receipt).toMatchObject({ status: 202, body: { queued: true, threadId: bot.threadId } });
+    expect((await botById(bot.id)).messages).toContainEqual(expect.objectContaining({ text, queueId: receipt.body.queueId }));
+    const retry = await api("POST", sendPath, send);
+    expect(retry).toMatchObject({ status: 202, body: { queueId: receipt.body.queueId, replayed: true } });
+    await until(async () => {
+      const snapshot = await botById(bot.id);
+      return !snapshot.busy && snapshot.messages.some((message: Message) =>
+        message.role === "bot" && message.text?.includes(text));
+    }, "the declined steer follow-up", 5_000);
+    const { messages } = await botById(bot.id);
+    expect(messages.filter((message: Message) => message.role === "user" && message.text === text))
+      .toEqual([expect.objectContaining({ queueId: receipt.body.queueId })]);
+    expect(messages.filter((message: Message) => message.role === "bot" && message.text?.includes(text)))
+      .toHaveLength(1);
+  }, 30_000);
 
   it(
     "queues sends while busy and drains them into exactly one attended turn",

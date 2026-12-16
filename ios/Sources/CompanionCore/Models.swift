@@ -518,6 +518,8 @@ public struct BotTask: Codable, Hashable, Sendable {
     /// hides ONE conversation from the active list and never stops it.
     /// See `shared/thread-archive.ts` and BF-2769.
     public var archivedAt: Double? = nil
+    /// Old hosts can treat an unknown PATCH as an empty rename.
+    public var supportsThreadArchive: Bool? = nil
 
     /// Asleep right now.  Narrower than the bot-wide snooze: the bot keeps
     /// working its other threads while this one is quiet.
@@ -786,8 +788,8 @@ public struct PairResponse: Codable, Sendable {
     /// older builds and from the server's bridge, and left alone then: the
     /// phone keeps what it last read.
     public var placement: NativePlacementMode?
-    /// True when it was the server's companion bridge that answered. Such a
-    /// pairing belongs beside a Mac pairing, not in its place.
+    /// True when the server's companion bridge answered. It can be the
+    /// primary pairing or an additional pairing alongside a Mac.
     public var isBridge: Bool
 
     private enum CodingKeys: String, CodingKey {

@@ -491,7 +491,7 @@ struct ChatListView: View {
             // sighted person nothing about what it did; it now carries the
             // words "Open on Mac", and the words stand in for the confirmation
             // a tap no longer implies by itself.
-            if sessionIsLive, session.connection != nil {
+            if sessionIsLive, session.supportsMacHostControls {
                 Button {
                     confirmingOpenMacApp = true
                 } label: {
@@ -535,7 +535,7 @@ struct ChatListView: View {
         case .live: return "\(name) · connected"
         case .connecting: return "\(name) · connecting…"
         case .offline: return "\(name) · offline"
-        case .macOffline: return "Mac offline"
+        case .macOffline: return session.isUsingDirectServerRoute ? "Server offline" : "Mac offline"
         case .unauthorized: return "\(name) · unpaired"
         case .unpaired: return "Not paired"
         }
@@ -1445,12 +1445,13 @@ struct StatusBanner: View {
                         systemImage: "wifi.slash",
                         tint: .orange
                     )
-                    if !session.isUsingDirectServerRoute {
-                        openMacBanner
-                    }
+                    openMacBanner
                 }
             case .unauthorized:
-                banner("This phone was unpaired on the computer.", systemImage: "lock.slash", tint: .red)
+                banner(
+                    session.isUsingDirectServerRoute ? "This phone was unpaired on the server." : "This phone was unpaired on the computer.",
+                    systemImage: "lock.slash", tint: .red
+                )
             }
         }
         .animation(.default, value: session.status)
@@ -1478,7 +1479,7 @@ struct StatusBanner: View {
     /// launch was refused when the harness says so.
     @ViewBuilder
     private var openMacBanner: some View {
-        if session.connection != nil {
+        if session.supportsMacHostControls {
             if isOpening {
                 banner("Opening BotFleet on Mac…", systemImage: "arrow.triangle.2.circlepath", tint: .secondary)
             } else if let openError {
