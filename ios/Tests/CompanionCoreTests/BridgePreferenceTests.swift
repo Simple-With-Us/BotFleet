@@ -193,7 +193,8 @@ struct BridgePreferenceTests {
 
         var rotation = CandidateRotation(endpoints: restored.syncEndpoints)
         let primary = try #require(rotation.currentEndpoint)
-        let next = try #require(rotation.advanceEndpoint(after: URLError(.cannotConnectToHost)))
+        let advanced = rotation.advanceEndpoint(after: URLError(.cannotConnectToHost))
+        let next = try #require(advanced)
         #expect(primary.url == Routes.server.url)
         #expect(next.url == fallback.url)
         for endpoint in [primary, next] {
