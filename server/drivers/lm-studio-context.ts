@@ -3,22 +3,24 @@ import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProvi
 
 export const LmStudioContextLengthSchema = z.number().int().positive().optional().catch(undefined);
 const ModelIdSchema = z.string().min(1);
-const V0ModelSchema = z.object({
+// LM Studio can extend either metadata format independently. Preserve
+// vendor fields throughout the response and use only typed fields below.
+const V0ModelSchema = z.looseObject({
   id: ModelIdSchema,
   max_context_length: LmStudioContextLengthSchema,
   state: z.string().optional(),
   loaded: z.boolean().optional(),
 });
-const LoadedInstanceSchema = z.object({
+const LoadedInstanceSchema = z.looseObject({
   id: ModelIdSchema,
-  config: z.object({ context_length: LmStudioContextLengthSchema }),
+  config: z.looseObject({ context_length: LmStudioContextLengthSchema }),
 });
-const V1ModelSchema = z.object({
+const V1ModelSchema = z.looseObject({
   key: ModelIdSchema,
   max_context_length: LmStudioContextLengthSchema,
   loaded_instances: z.array(LoadedInstanceSchema.optional().catch(undefined)).catch([]),
 });
-export const LmStudioModelListSchema = z.object({
+export const LmStudioModelListSchema = z.looseObject({
   data: z.array(V0ModelSchema).optional(),
   models: z.array(V1ModelSchema).optional(),
 }).refine((value) => value.data !== undefined || value.models !== undefined);

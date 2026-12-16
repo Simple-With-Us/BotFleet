@@ -1,8 +1,22 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { fetchLmStudioContextWindows } from "./lm-studio-context.ts";
+import { fetchLmStudioContextWindows, lmStudioContextWindows, LmStudioModelListSchema } from "./lm-studio-context.ts";
 import { probeLocalInjects } from "./local-inject.ts";
 
 afterEach(() => { vi.unstubAllGlobals(); });
+
+it("preserves vendor extensions without using them as context limits", () => {
+  const metadata = {
+    format: "extended",
+    data: [{ id: "legacy", max_context_length: 4096, vendor_limit: 99 }],
+    models: [{
+      key: "recent", family: "fixture",
+      loaded_instances: [{ id: "loaded", revision: 3, config: { context_length: 2048, extra: true } }],
+    }],
+  };
+  const parsed = LmStudioModelListSchema.parse(metadata);
+  expect(parsed).toEqual(metadata);
+  expect(Object.fromEntries(lmStudioContextWindows(parsed))).toEqual({ legacy: 4096, recent: 2048, loaded: 2048 });
+});
 
 it.each([null, {}, { models: "not-an-array" }, { models: [{ key: 3 }] }])(
   "stops at a malformed native response without another authenticated probe (%j)",
