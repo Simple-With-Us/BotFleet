@@ -2718,18 +2718,56 @@ public actor DatabaseService {
     /// Resolve the exact native thread and read the bot's stored archive
     /// stamp before accepting an attachment or dispatching a turn.
     func requireWritableDesktopThread(botId: String, threadId: String) throws {
-        guard !threadId.utf8.contains(0), !botId.utf8.contains(0),
+        let notOwned = NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        guard !threadId.isEmpty, !botId.isEmpty, !threadId.utf8.contains(0), !botId.utf8.contains(0),
               let thread = try loadThread(id: threadId), thread.id.utf8.elementsEqual(threadId.utf8),
               thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
-            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+            throw notOwned
         }
         guard let record = try loadBot(id: botId) else { return }
-        let bot = try JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8))
-        guard record.id.utf8.elementsEqual(botId.utf8), bot.id.utf8.elementsEqual(botId.utf8) else {
-            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        guard record.id.utf8.elementsEqual(botId.utf8),
+              let metadata = try? JSONDecoder().decode(DesktopThreadArchiveMetadata.self, from: Data(record.rawJSON.utf8)),
+              metadata.id?.utf8.elementsEqual(botId.utf8) != false else {
+            throw notOwned
         }
-        if MacThreadArchive.isArchived(threadId: threadId, of: bot) {
+        if let storedMain = record.threadId, let declaredMain = metadata.threadId,
+           !storedMain.utf8.elementsEqual(declaredMain.utf8) {
+            throw notOwned
+        }
+        if let mainThreadId = metadata.threadId ?? record.threadId {
+            guard !mainThreadId.isEmpty, !mainThreadId.utf8.contains(0) else { throw notOwned }
+            if !mainThreadId.utf8.elementsEqual(threadId.utf8), let main = try loadThread(id: mainThreadId),
+               main.botId?.utf8.elementsEqual(botId.utf8) != true {
+                throw notOwned
+            }
+        }
+        let tasks = metadata.tasks ?? []
+        guard tasks.allSatisfy({ !$0.threadId.isEmpty && !$0.threadId.utf8.contains(0) }) else { throw notOwned }
+        if tasks.contains(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) && $0.archivedAt != nil }) {
             throw NativeDesktopChatError.threadArchived(threadId: threadId)
+        }
+    }
+
+    /// Old rows can omit bot and task display metadata. The thread and bot
+    /// table still establish ownership, and an identity present in JSON must
+    /// agree with them.
+    private struct DesktopThreadArchiveMetadata: Decodable {
+        struct Task: Decodable {
+            let threadId: String
+            let archivedAt: Double?
+        }
+
+        private enum CodingKeys: String, CodingKey { case id, threadId, tasks }
+
+        let id: String?
+        let threadId: String?
+        let tasks: [Task]?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = container.contains(.id) ? try container.decode(String.self, forKey: .id) : nil
+            threadId = try container.decodeIfPresent(String.self, forKey: .threadId)
+            tasks = try container.decodeIfPresent([Task].self, forKey: .tasks)
         }
     }
 

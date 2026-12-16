@@ -452,6 +452,71 @@ struct NativeDesktopChatServiceTests {
         #expect(try await fixture.database.loadMessages(forThread: "thread-a").isEmpty)
     }
 
+    @Test("An exactly owned legacy thread can send without bot display metadata", arguments: [
+        "{}",
+        #"{"id":"bot-a","threadId":null,"tasks":[{"threadId":"another-thread","archivedAt":100}]}"#,
+    ])
+    func legacyThreadWithoutArchiveMetadataCanSend(_ rawJSON: String) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.database.upsertBot(.init(id: "bot-a", name: "Fixture", createdAt: 1, rawJSON: rawJSON))
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+
+        try await fixture.database.requireWritableDesktopThread(botId: "bot-a", threadId: "thread-a")
+        for await _ in try await fixture.service.send(botId: "bot-a", threadId: "thread-a", text: "Hello") {}
+        #expect(await fixture.engine.prompts == ["Hello"])
+        #expect(try await fixture.database.loadMessages(forThread: "thread-a").contains {
+            $0.role == "user" && $0.content == "Hello"
+        })
+    }
+
+    @Test("Minimal archive metadata fences the exact thread before staging or dispatch")
+    func legacyArchiveStampRefusesWritableThread() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.database.upsertBot(.init(
+            id: "bot-a", name: "Fixture", createdAt: 1,
+            rawJSON: #"{"tasks":[{"threadId":"thread-a","archivedAt":100}]}"#
+        ))
+        try await fixture.switchBotToNative()
+        try await fixture.context.register(
+            MacBotExecutionProfile(id: "bot-a", threadId: "thread-a", engineId: "desktop-fixture")
+        )
+
+        let archived = NativeDesktopChatError.threadArchived(threadId: "thread-a")
+        await #expect(throws: archived) {
+            try await fixture.database.requireWritableDesktopThread(botId: "bot-a", threadId: "thread-a")
+        }
+        await #expect(throws: archived) {
+            _ = try await fixture.service.send(botId: "bot-a", threadId: "thread-a", text: "Hello")
+        }
+        #expect(await fixture.engine.prompts.isEmpty)
+        #expect(try await fixture.database.loadMessages(forThread: "thread-a").isEmpty)
+    }
+
+    @Test("Malformed and conflicting archive metadata fail closed", arguments: [
+        #"{"id":"bot-b"}"#,
+        #"{"id":null}"#,
+        #"{"threadId":"thread-b"}"#,
+        #"{"tasks":[{"threadId":"thread-a","archivedAt":"100"}]}"#,
+        #"{"tasks":[{"archivedAt":100}]}"#,
+        "[]",
+    ])
+    func invalidArchiveMetadataRefusesWritableThread(_ rawJSON: String) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.database.upsertBot(.init(
+            id: "bot-a", name: "Fixture", threadId: "thread-a", createdAt: 1, rawJSON: rawJSON
+        ))
+
+        await #expect(throws: NativeDesktopChatError.threadNotOwned(threadId: "thread-a")) {
+            try await fixture.database.requireWritableDesktopThread(botId: "bot-a", threadId: "thread-a")
+        }
+    }
+
     @Test("Missing engine credentials hold the message instead of running it")
     func missingCredentialsHeld() async throws {
         let fixture = try await makeFixture(credentials: UnavailableNativeServiceCredentials())
