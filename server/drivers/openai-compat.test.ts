@@ -716,6 +716,16 @@ describe("OpenAICompatDriver tool steps", () => {
   });
 
   it.each([
+    ["a blank tool call ID", [
+      { index: 0, id: "  ", function: { name: "list_bots", arguments: "{}" } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["the same tool call ID on separate calls", [
+      { index: 0, id: "shared", function: { name: "list_bots", arguments: "{}" } },
+      { index: 1, id: "shared", function: { name: "list_bots", arguments: "{}" } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["an array in place of a tool argument object", [
+      { index: 0, id: "first", function: { name: "list_bots", arguments: "[]" } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
     ["an invalid field after valid arguments", [
       { index: 0, id: "first", function: { name: "list_bots", arguments: "{}" } },
       { index: 0, function: { arguments: { marker: "private fixture detail" } } },
