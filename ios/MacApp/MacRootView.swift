@@ -411,10 +411,7 @@ struct MacBotMenuActions: View {
     }
 }
 
-/// What one conversation in the thread column offers.  Archiving
-/// puts a conversation away from the active list and never stops it; a
-/// thread that is running right now refuses, and the harness says so in
-/// its own words.
+/// A conversation's Archive and Restore actions in the thread column.
 struct MacThreadMenuActions: View {
     @EnvironmentObject private var session: MacSession
     let bot: Bot
@@ -423,14 +420,22 @@ struct MacThreadMenuActions: View {
     let archived: Bool
 
     var body: some View {
+        let route = session.archiveRoute
+        if session.canArchiveThread(bot: bot, threadId: threadId) {
+            archiveButton(on: route)
+        }
+    }
+
+    @ViewBuilder private func archiveButton(on route: UUID) -> some View {
         if archived {
-            Button("Unarchive", systemImage: "archivebox.fill") {
+            Button("Restore", systemImage: "archivebox.fill") {
                 Task {
                     await session.archiveThread(
                         bot: bot,
                         threadId: threadId,
                         archived: false,
-                        notice: "Unarchived \(title)."
+                        notice: "Restored \(title).",
+                        on: route
                     )
                 }
             }
@@ -442,7 +447,8 @@ struct MacThreadMenuActions: View {
                         bot: bot,
                         threadId: threadId,
                         archived: true,
-                        notice: "Archived \(title)."
+                        notice: "Archived \(title).",
+                        on: route
                     )
                 }
             }

@@ -1,6 +1,9 @@
 // attachments.ts: save + read-back, the mime allowlist, size ceiling, and
 // the name-lock that keeps the serving route inside the attachments dir.
-import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
+import { once } from "node:events";
+import { buffer } from "node:stream/consumers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -16,6 +19,7 @@ const {
   FILE_MAX_BYTES,
   IMAGE_MAX_BYTES,
   extensionForMime,
+  openAttachmentStream,
   readAttachment,
   saveAttachment,
   saveImage,
@@ -128,6 +132,106 @@ describe("readAttachment name lock", () => {
     expect(readAttachment("a/b.png")).toBeNull();
     expect(readAttachment("no-extension")).toBeNull();
     expect(readAttachment("uuid.jpeg")).toBeNull(); // saved as .jpg
+  });
+});
+
+describe("streamed attachment downloads", () => {
+  afterEach(() => {
+    rmSync(ATTACHMENTS_DIR, { recursive: true, force: true });
+  });
+
+  it("uses the verified descriptor and caps the response at its original length", async () => {
+    const body = Buffer.alloc(512 * 1024, 17);
+    const { path } = saveAttachment(body, "text/plain");
+    const download = await openAttachmentStream(path.slice(ATTACHMENTS_DIR.length + 1));
+    expect(download).toMatchObject({ mime: "text/plain", size: body.length });
+    expect(download!.stream.bytesRead).toBe(0);
+    appendFileSync(path, "late append");
+    renameSync(path, path + ".old");
+    writeFileSync(path, "replacement");
+    expect((await buffer(download!.stream)).equals(body)).toBe(true);
+    expect(download!.stream.closed).toBe(true);
+  });
+
+  it("stops a cancelled read without closing another reader or loading the entire file", async () => {
+    const body = Buffer.alloc(2 * 1024 * 1024, 46);
+    const { path } = saveAttachment(body, "application/pdf");
+    const name = path.slice(ATTACHMENTS_DIR.length + 1);
+    const [slow, other] = await Promise.all([openAttachmentStream(name), openAttachmentStream(name)]);
+    const reader = slow!.stream;
+    await once(reader, "readable");
+    expect(reader.bytesRead).toBeLessThan(body.length);
+    const closed = once(reader, "close");
+    reader.destroy();
+    await closed;
+    expect(reader.closed).toBe(true);
+    expect((await buffer(other!.stream)).equals(body)).toBe(true);
+  });
+
+  it("refuses symlinks, oversized files and non-store names", async () => {
+    const { path } = saveAttachment(Buffer.from("sample"), "audio/mpeg");
+    symlinkSync(path, join(ATTACHMENTS_DIR, "link.mp3"));
+    expect(await openAttachmentStream("link.mp3")).toBeNull();
+    truncateSync(path, FILE_MAX_BYTES + 1);
+    expect(await openAttachmentStream(path.slice(ATTACHMENTS_DIR.length + 1))).toBeNull();
+    for (const name of ["../file", "missing.txt", "a/b.png", "uuid.jpeg", ".env"]) {
+      expect(await openAttachmentStream(name)).toBeNull();
+    }
+  });
+
+  it("refuses a stored name hard-linked to a file outside the attachment directory", async () => {
+    const { path } = saveAttachment(Buffer.from("fixture"), "text/plain");
+    const outside = join(DATA_ROOT, "outside.txt");
+    writeFileSync(outside, "fixture outside the attachment directory");
+    try {
+      const name = "hardlink.txt";
+      linkSync(outside, join(ATTACHMENTS_DIR, name));
+      expect(statSync(join(ATTACHMENTS_DIR, name)).nlink).toBe(2);
+      const download = await openAttachmentStream(name);
+      download?.stream.destroy();
+      expect(download).toBeNull();
+      expect(readAttachment(path.slice(ATTACHMENTS_DIR.length + 1))?.bytes.toString()).toBe("fixture");
+    } finally {
+      rmSync(outside, { force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("refuses an attachment through a user-owned ancestor link", async () => {
+    const { path } = saveAttachment(Buffer.from("fixture"), "text/plain");
+    const moved = join(DATA_ROOT, "moved-attachments");
+    renameSync(ATTACHMENTS_DIR, moved);
+    try {
+      symlinkSync(moved, ATTACHMENTS_DIR, "dir");
+      const download = await openAttachmentStream(path.slice(ATTACHMENTS_DIR.length + 1));
+      download?.stream.destroy();
+      expect(download).toBeNull();
+    } finally {
+      rmSync(moved, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses and closes a descriptor whose listed path changed after open", async () => {
+    const { path } = saveAttachment(Buffer.from("first fixture"), "text/plain");
+    const name = path.slice(ATTACHMENTS_DIR.length + 1);
+    let opened: FileHandle | undefined;
+    const stale = await openAttachmentStream(name, async (...args) => {
+      const handle = await open(...args);
+      try {
+        renameSync(path, `${path}.old`);
+        writeFileSync(path, "replacement");
+        opened = handle;
+        return handle;
+      } catch (error) {
+        await handle.close();
+        throw error;
+      }
+    });
+
+    stale?.stream.destroy();
+    expect(stale).toBeNull();
+    expect(opened?.fd).toBe(-1);
+    const replacement = await openAttachmentStream(name);
+    expect((await buffer(replacement!.stream)).toString()).toBe("replacement");
   });
 });
 

@@ -2185,6 +2185,45 @@ describe("harness HTTP API", () => {
     expect(tooBig.status).toBe(413);
   });
 
+  it("streams a download through cancellation and keeps the response policies", async () => {
+    const receipt = z.object({
+      path: z.string().min(1).refine((path) =>
+        dirname(path) === join(home, ".botfleet", "attachments") &&
+        /[\\/][a-f0-9-]{36}\.(pdf|svg)$/.test(path)),
+      mime: z.string().min(1),
+      bytes: z.number().int().positive(),
+    });
+    const body = Buffer.alloc(3 * 1024 * 1024, 97);
+    const upload = await fetch(`${BASE}/api/attachments`, {
+      method: "POST",
+      headers: { "content-type": "application/pdf" },
+      body,
+    });
+    expect(upload.status).toBe(201);
+    const { path } = receipt.parse(await upload.json());
+    const target = `${BASE}/api/attachments/${path.split(/[\\/]/).pop()}`;
+    const [slow, complete] = await Promise.all([fetch(target), fetch(target)]);
+    const reader = slow.body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    await reader.cancel();
+    expect(complete.headers.get("content-length")).toBe(String(body.length));
+    expect(complete.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(complete.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(Buffer.from(await complete.arrayBuffer()).equals(body)).toBe(true);
+    symlinkSync(path, join(dirname(path), "alias.pdf"));
+    expect((await fetch(`${BASE}/api/attachments/alias.pdf`)).status).toBe(404);
+    const vector = await fetch(`${BASE}/api/attachments`, {
+      method: "POST",
+      headers: { "content-type": "image/svg+xml" },
+      body: "<svg/>",
+    });
+    expect(vector.status).toBe(201);
+    const svg = receipt.parse(await vector.json()).path.split(/[\\/]/).pop();
+    const preview = await fetch(`${BASE}/api/attachments/${svg}`);
+    expect(preview.headers.get("content-security-policy")).toBe("default-src 'none'; style-src 'unsafe-inline'; sandbox");
+    expect(await preview.text()).toBe("<svg/>");
+  });
+
   it("persists only app-owned bot avatars and supported crop shapes", async () => {
     const created = await api("POST", "/api/bots");
     const bot = created.body.bot;
@@ -5340,7 +5379,8 @@ describe("harness HTTP API", () => {
       // The operation is registered before any awaited provider setup. Polling
       // and structural guards therefore cannot see a false idle window.
       const immediate = (await api("GET", "/api/bots?messages=0")).body;
-      expect(immediate.groups.find((group: { id: string }) => group.id === room.id)?.working).toBe(true);
+      expect(immediate.groups.find((group: { id: string }) => group.id === room.id))
+        .toMatchObject({ working: true, workingThreadIds: [room.threadId] });
       expect((await api("POST", `/api/groups/${room.id}/tasks`, { title: "Too soon" })).status).toBe(409);
       expect((await api("PATCH", `/api/groups/${room.id}`, { memberIds: [first.id] })).status).toBe(409);
 
@@ -5353,6 +5393,7 @@ describe("harness HTTP API", () => {
         const currentRoom = state.groups.find((group: { id: string }) => group.id === room.id);
         return {
           working: currentRoom?.working,
+          workingThreadIds: currentRoom?.workingThreadIds,
           busyBotId: currentRoom?.busyBotId,
           busyBots: state.bots
             .filter((bot: { id: string; busy: boolean }) =>
@@ -5360,7 +5401,7 @@ describe("harness HTTP API", () => {
             )
             .map((bot: { id: string }) => bot.id),
         };
-      }, { timeout: 5_000 }).toEqual({ working: false, busyBotId: null, busyBots: [] });
+      }, { timeout: 5_000 }).toEqual({ working: false, workingThreadIds: [], busyBotId: null, busyBots: [] });
 
       // Cancellation must be durable for the queued remainder, not merely
       // interrupt whichever responder happened to own the process.

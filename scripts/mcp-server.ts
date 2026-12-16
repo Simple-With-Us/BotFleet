@@ -1311,11 +1311,13 @@ export async function handleToolCall(
           };
         };
 
-        // Historical tasks cannot be running: all provider turns are bound
-        // to the owner's active thread, and task switching is blocked while busy.
-        if (target.threadId !== taskId) return terminal("settled");
-
         if (targetType === "bot") {
+          const liveTaskId = target.activity === "waiting-on-you" && target.waitingThreadId
+            ? target.waitingThreadId
+            : target.inflightThreadId ?? target.threadId;
+          // A retained turn can be working while another task stays selected.
+          // Attribute busy and attention only to the thread the bot is on.
+          if (liveTaskId !== taskId) return terminal("settled");
           const busyChannel = records(state.groups).find((channel) => channel.busyBotId === targetId);
           if (busyChannel) {
             throw new Error(`Bot '${targetId}' is working in channel '${busyChannel.id}'; wait on that channel instead`);
@@ -1330,14 +1332,21 @@ export async function handleToolCall(
           if (tail.raw.some(messageNeedsInput)) {
             return terminal("needs-user", tail);
           }
-          const channelWorking = target.working === true || Boolean(target.busyBotId);
+          const busyBotId = target.busyBotId;
+          const speaker = busyBotId ? records(state.bots).find((bot) => bot.id === busyBotId) : undefined;
+          const speakerThread = speaker?.inflightThreadId ?? target.threadId;
+          const exactOperations = Array.isArray(target.workingThreadIds);
+          const speakerOnTask = Boolean(busyBotId) && speakerThread === taskId;
+          const channelWorking = exactOperations
+            ? target.workingThreadIds.includes(taskId) || speakerOnTask
+            : speakerOnTask || (target.threadId === taskId && target.working === true);
           if (channelWorking) {
             sawBusy = true;
-            const busyBotId = target.busyBotId;
-            if (busyBotId) {
-              const speaker = records(state.bots).find((bot) => bot.id === busyBotId);
+            if (speakerOnTask) {
               if (!speaker) return terminal("stalled");
-              if (speaker.activity === "waiting-on-you") return terminal("needs-user");
+              if (speaker.activity === "waiting-on-you" && (speaker.waitingThreadId ?? speakerThread) === taskId) {
+                return terminal("needs-user", tail);
+              }
               if (speaker.activity === "dead") return terminal("failed");
               if (speaker.activity === "no-signal") return terminal("stalled");
             }
@@ -1347,7 +1356,7 @@ export async function handleToolCall(
             // channel send. The short grace remains only for older servers
             // that have no operation-level field and report a user message
             // just before their first speaker becomes busy.
-            if (sawBusy || target.working === false || latest?.role !== "user") {
+            if (sawBusy || exactOperations || target.threadId !== taskId || target.working === false || latest?.role !== "user") {
               return terminal("settled", tail);
             }
             if (Date.now() >= startupGraceDeadline) {

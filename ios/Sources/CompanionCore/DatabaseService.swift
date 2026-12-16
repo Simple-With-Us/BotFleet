@@ -808,6 +808,111 @@ public actor DatabaseService {
         guard changed == 1 else { throw DatabaseError.notFound }
     }
 
+    /// Archive metadata follows the task in the bot record.  SQL ownership is
+    /// checked in the same transaction, including for threads created natively
+    /// that do not yet have a task entry in that record.
+    func setDesktopThreadArchived(
+        botId: String, threadId: String, expectedArchivedAt: Double?, archived: Bool,
+        now: Date = Date()
+    ) throws -> BotTask {
+        guard !threadId.isEmpty, !threadId.utf8.contains(0),
+              expectedArchivedAt?.isFinite != false else { throw NativeDesktopThreadArchiveError.unavailable }
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            guard let record = try loadBot(id: botId), record.id.utf8.elementsEqual(botId.utf8),
+                  let thread = try loadThread(id: threadId), thread.id.utf8.elementsEqual(threadId.utf8),
+                  thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
+                throw NativeDesktopThreadArchiveError.unavailable
+            }
+            guard let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                  bot.id.utf8.elementsEqual(botId.utf8),
+                  record.threadId?.utf8.elementsEqual(bot.threadId.utf8) != false,
+                  try loadThreads(forBot: botId, limit: -1).filter({ $0.id == threadId }).count == 1 else {
+                throw NativeDesktopThreadArchiveError.unavailable
+            }
+            let tasks = bot.tasks ?? []
+            // String equality also detects canonically equivalent aliases.  An
+            // alias alone is never taken as the exact task to update.
+            let matches = tasks.indices.filter { tasks[$0].threadId == threadId }
+            guard matches.count <= 1,
+                  matches.first.map({ tasks[$0].threadId.utf8.elementsEqual(threadId.utf8) }) != false else {
+                throw NativeDesktopThreadArchiveError.unavailable
+            }
+            let index = matches.first
+            var task = NativeDesktopFleetSource.task(from: thread, metadata: index.map { tasks[$0] })
+            guard task.archivedAt == expectedArchivedAt else { throw NativeDesktopThreadArchiveError.changed }
+
+            if archived && task.archivedAt == nil {
+                let liveThread = bot.inflightThreadId ?? bot.threadId
+                if (bot.busy == true || bot.inflightThreadId != nil) && liveThread.utf8.elementsEqual(threadId.utf8) {
+                    throw NativeDesktopThreadArchiveError.working
+                }
+                if try hasBlockingDesktopThreadWait(botId: botId, threadId: threadId) {
+                    throw NativeDesktopThreadArchiveError.working
+                }
+                let archivedAt = now.timeIntervalSince1970 * 1000
+                guard archivedAt.isFinite else { throw NativeDesktopThreadArchiveError.unavailable }
+                task.archivedAt = archivedAt
+            } else if !archived {
+                task.archivedAt = nil
+            }
+
+            if task.archivedAt != expectedArchivedAt {
+                let sql: String
+                let value: String?
+                if let index {
+                    let path = "$.tasks[\(index)].archivedAt"
+                    sql = task.archivedAt == nil
+                        ? "UPDATE bots SET raw_json = json_remove(raw_json, '\(path)') WHERE id = ?1;"
+                        : "UPDATE bots SET raw_json = json_set(raw_json, '\(path)', json(?2)) WHERE id = ?1;"
+                    value = task.archivedAt.map { String($0) }
+                } else {
+                    sql = """
+                        UPDATE bots SET raw_json = json_insert(
+                            CASE WHEN json_type(raw_json, '$.tasks') = 'array' THEN raw_json
+                                 ELSE json_set(raw_json, '$.tasks', json_array()) END,
+                            '$.tasks[#]', json(?2)
+                        ) WHERE id = ?1;
+                        """
+                    value = String(decoding: try JSONEncoder().encode(task), as: UTF8.self)
+                }
+                guard try executeBotMutation(sql, id: botId, patch: value) == 1 else {
+                    throw NativeDesktopThreadArchiveError.unavailable
+                }
+            }
+            try execute(sql: "COMMIT;")
+            return task
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func hasBlockingDesktopThreadWait(botId: String, threadId: String) throws -> Bool {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+            SELECT 1 FROM native_event_waits
+            WHERE bot_id = ?1 AND status NOT IN ('completed', 'cancelled', 'expired')
+              AND CASE WHEN json_valid(snapshot_json) THEN
+                    CASE WHEN json_type(snapshot_json, '$.threadId') = 'text'
+                         THEN json_extract(snapshot_json, '$.threadId') = ?2 ELSE 1 END
+                  ELSE 1 END
+            LIMIT 1;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (botId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     /// Only SQL ownership determines which histories go with a bot.  A stale
     /// task reference in an imported profile cannot delete another bot's thread.
     func deleteDesktopBot(id: String) throws {

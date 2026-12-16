@@ -57,6 +57,7 @@ import { applyBotPatch, createBotPatchQueue, type BotUpdatePatch } from "./bot-p
 import { voiceForDevice, type BotVoices } from "../../shared/bot-voice";
 import { skillRecorderEnabled } from "@/lib/feature-flags";
 import { attachedDocuments, createDocumentFeedbackSession, FileCommentRefused, type DocumentFeedbackSubmission } from "@/lib/document-feedback";
+import { archiveBlocked, createThreadArchiveClient } from "@/lib/thread-archive";
 import { isThreadArchived } from "../../shared/thread-archive";
 import type { FileComment } from "../../shared/file-comment";
 
@@ -334,6 +335,8 @@ export interface Task {
   snoozedUntil?: number;
   /** Present while this conversation is in the archive. */
   archivedAt?: number;
+  /** Advertised by hosts that implement the archive-only task PATCH. */
+  supportsThreadArchive?: true;
 }
 
 /** Mirror of the server's `TaskStats`: running timing totals for a task,
@@ -1285,6 +1288,8 @@ export type Action =
    * field means "leave it alone" on the harness route, and `0` is the real
    * until-activity sentinel rather than an empty value. */
   | { type: "snoozeTask"; botId: string; threadId: string; snoozedUntil: number | null }
+  | { type: "archiveTask"; botId: string; threadId: string; archived: boolean }
+  | { type: "taskArchiveConfirmed"; botId: string; threadId: string; archivedAt?: number; previousArchivedAt?: number }
   | { type: "deleteTask"; botId: string; threadId: string }
   | { type: "newBot" }
   | { type: "botAdded"; bot: Bot }
@@ -1352,6 +1357,12 @@ export function openNotificationTarget(
 
 function updateBot(state: AppState, botId: string, fn: (b: Bot) => Bot): AppState {
   return { ...state, bots: state.bots.map((b) => (b.id === botId ? fn(b) : b)) };
+}
+
+function archivedSendTarget(state: AppState, botId: string): boolean {
+  const bot = state.bots.find((candidate) => candidate.id === botId);
+  const threadId = state.selectedId === botId ? state.viewedThreadId ?? bot?.threadId : bot?.threadId;
+  return isThreadArchived(bot?.tasks?.find((task) => task.threadId === threadId)?.archivedAt);
 }
 
 function bumpEpoch(map: Record<string, number>, id: string): Record<string, number> {
@@ -2294,6 +2305,7 @@ export function reducer(state: AppState, action: Action): AppState {
     case "newTask":
       return { ...state, taskCreationBotId: null };
     case "switchTask":
+    case "archiveTask":
     case "deleteTask":
     case "newGroupTask":
     case "switchGroupTask":
@@ -2318,6 +2330,19 @@ export function reducer(state: AppState, action: Action): AppState {
           return action.snoozedUntil === null ? awake : { ...task, snoozedUntil: action.snoozedUntil };
         }),
       }));
+    case "taskArchiveConfirmed": {
+      const task = state.bots.find((bot) => bot.id === action.botId)?.tasks?.find((entry) => entry.threadId === action.threadId);
+      if (task?.supportsThreadArchive !== true || task.archivedAt === action.archivedAt || task.archivedAt !== action.previousArchivedAt) return state;
+      const next = updateBot(state, action.botId, (bot) => ({
+        ...bot,
+        tasks: (bot.tasks ?? []).map((entry) => {
+          if (entry.threadId !== action.threadId) return entry;
+          const { archivedAt: _archivedAt, ...restored } = entry;
+          return action.archivedAt === undefined ? restored : { ...restored, archivedAt: action.archivedAt };
+        }),
+      }));
+      return { ...next, botEpoch: bumpEpoch(next.botEpoch, action.botId) };
+    }
     case "renameGroupTask":
       return {
         ...state,
@@ -3151,6 +3176,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       },
     };
   }, []);
+  const threadArchive = useMemo(() => createThreadArchiveClient(), []);
   // per-frame stream-delta batching (see the "runtime" SSE case); stream
   // state is intentionally OUTSIDE the reducer so token frames re-render
   // only StreamContext consumers
@@ -3320,6 +3346,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
 
     const wrapped: React.Dispatch<Action> = (action) => {
+      if (
+        (action.type === "send" || action.type === "editMessage" || action.type === "switchBranch")
+        && archivedSendTarget(stateRef.current, action.botId)
+      ) {
+        const error = "Restore this conversation before making changes.";
+        rawDispatch({ type: "error", message: error });
+        if (action.type === "send") action.onError?.(error);
+        return;
+      }
       const botBeforeUpdate =
         action.type === "updateBot" || action.type === "setModel" || action.type === "markUnread"
           ? stateRef.current.bots.find((candidate) => candidate.id === action.botId)
@@ -3743,11 +3778,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             .then((r: any) => r?.bot && dispatch({ type: "taskSwitched", bot: r.bot }))
             .catch(showError);
           break;
-        case "switchTask":
+        case "switchTask": {
+          const bot = stateRef.current.bots.find((candidate) => candidate.id === action.botId);
+          if (isThreadArchived(bot?.tasks?.find((task) => task.threadId === action.threadId)?.archivedAt)) {
+            if (stateRef.current.selectedId !== action.botId) wrapped({ type: "select", id: action.botId });
+            wrapped({ type: "viewThread", botId: action.botId, threadId: action.threadId });
+            break;
+          }
           api(`/api/bots/${action.botId}/tasks/${action.threadId}`, { method: "POST" })
             .then((r: any) => r?.bot && dispatch({ type: "taskSwitched", bot: r.bot }))
             .catch(showError);
           break;
+        }
         case "renameTask":
           api(`/api/bots/${action.botId}/tasks/${action.threadId}`, {
             method: "PATCH",
@@ -3763,6 +3805,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             body: JSON.stringify({ snoozedUntil: action.snoozedUntil }),
           }).catch(showError);
           break;
+        case "archiveTask": {
+          const { botId, threadId, archived } = action;
+          const bot = stateRef.current.bots.find((candidate) => candidate.id === botId);
+          const task = bot?.tasks?.find((candidate) => candidate.threadId === threadId);
+          if (!bot || !task || isThreadArchived(task.archivedAt) === archived) break;
+          if (archived && archiveBlocked(bot, threadId, stateRef.current.routineRuns)) {
+            showError(new Error("Finish the turn or answer its request before archiving this conversation."));
+            break;
+          }
+          const previousArchivedAt = task.archivedAt;
+          void threadArchive.setArchived(botId, task, archived).then((receipt) => {
+            if (receipt) rawDispatch({
+              type: "taskArchiveConfirmed", botId, threadId, archivedAt: receipt.archivedAt, previousArchivedAt,
+            });
+          }).catch(showError);
+          break;
+        }
         case "deleteTask":
           api(`/api/bots/${action.botId}/tasks/${action.threadId}`, { method: "DELETE" })
             .then((r: any) => r?.bot && dispatch({ type: "taskSwitched", bot: r.bot }))
@@ -3804,7 +3863,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             body: JSON.stringify({ mergeInto: action.intoThreadId }),
           }).then(() => rawDispatch(action)).catch(showError);
           break;
-        case "mergeAllBotTasks":
+        case "mergeAllBotTasks": {
+          const bot = stateRef.current.bots.find((candidate) => candidate.id === action.botId);
+          if (bot?.tasks?.some((task) => isThreadArchived(task.archivedAt))) {
+            const error = "Restore archived conversations before merging all threads.";
+            showError(new Error(error));
+            action.onSettled?.(null, error);
+            break;
+          }
           api(`/api/bots/${action.botId}/merge-threads`, {
             method: "POST",
             body: JSON.stringify({ intoThreadId: action.intoThreadId }),
@@ -3891,6 +3957,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
                 });
             });
           break;
+        }
         case "moveTaskToBot":
           api(`/api/bots/${action.botId}/tasks/${action.threadId}`, {
             method: "PATCH",
@@ -3982,7 +4049,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     };
     return wrapped;
-  }, [botPatchQueue]);
+  }, [botPatchQueue, threadArchive]);
 
   // ── initial load + SSE fold ──────────────────────────────────────────
   useEffect(() => {
@@ -4117,6 +4184,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     es.onopen = () => rawDispatch({ type: "connected", value: true });
     es.onerror = () => {
       documentFeedback.reconnect();
+      threadArchive.reset();
       rawDispatch({ type: "connected", value: false });
     };
     handleFrame = (frame) => {
@@ -4329,6 +4397,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         clearTimeout(hydrationFallback);
         if (frame.resumed !== true) {
           documentFeedback.reconnect();
+          threadArchive.reset();
           // The events missed while disconnected are not coming back over the
           // stream: an open Trajectory tab re-reads its thread's log.
           publishRuntimeGap();
@@ -4356,11 +4425,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     return () => {
       alive = false;
       documentFeedback.reconnect();
+      threadArchive.reset();
       clearTimeout(hydrationFallback);
       if (hydrationRetry) clearTimeout(hydrationRetry);
       es.close();
     };
-  }, [documentFeedback]);
+  }, [documentFeedback, threadArchive]);
 
   // Re-probe the engines on demand. A CLI installed while the app is running
   // is invisible until something asks again — the setup screens expose this

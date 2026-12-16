@@ -33,6 +33,18 @@ struct LocalVmView: View {
     }
 
     var body: some View {
+        if session.supportsMacHostControls {
+            controls
+        } else {
+            ContentUnavailableView(
+                "VM Controls Unavailable", systemImage: "desktopcomputer",
+                description: Text("VM and Mac SSH controls are available from a Mac pairing.")
+            )
+            .navigationTitle("Virtual Machines")
+        }
+    }
+
+    private var controls: some View {
         List {
             Section("Connection") {
                 LabeledContent("BotFleet host", value: hostName)

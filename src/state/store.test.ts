@@ -1467,11 +1467,31 @@ describe("browsing a retained thread while the bot works", () => {
     modelSelection: { instanceId: "codex", model: "gpt" },
     messages: [message("a1")],
     tasks: [
-      { threadId: "thread-a", title: "Active", createdAt: 1 },
-      { threadId: "thread-b", title: "Retained", createdAt: 2 },
+      { threadId: "thread-a", title: "Active", createdAt: 1, supportsThreadArchive: true },
+      { threadId: "thread-b", title: "Retained", createdAt: 2, supportsThreadArchive: true },
     ],
   } satisfies Bot;
   const open = { ...initialState, bots: [busyBot], selectedId: "worker" };
+
+  it("folds a confirmed archive and restore without moving either conversation", () => {
+    const viewed = reducer(open, { type: "viewThread", botId: "worker", threadId: "thread-b" });
+    expect(reducer(viewed, { type: "archiveTask", botId: "worker", threadId: "thread-b", archived: true })).toBe(viewed);
+    const archived = reducer(viewed, { type: "taskArchiveConfirmed", botId: "worker", threadId: "thread-b", archivedAt: 10 });
+    expect(archived.viewedThreadId).toBe("thread-b");
+    expect(archived.bots[0]?.threadId).toBe("thread-a");
+    expect(archived.bots[0]?.busy).toBe(true);
+    expect(archived.bots[0]?.messages).toBe(busyBot.messages);
+    expect(archived.bots[0]?.tasks?.[0]).toBe(busyBot.tasks[0]);
+    expect(archived.bots[0]?.tasks?.[1]?.archivedAt).toBe(10);
+    expect(reducer(archived, {
+      type: "taskArchiveConfirmed", botId: "worker", threadId: "thread-b", archivedAt: 2,
+    })).toBe(archived);
+    const restored = reducer(archived, {
+      type: "taskArchiveConfirmed", botId: "worker", threadId: "thread-b", previousArchivedAt: 10,
+    });
+    expect(restored.bots[0]?.tasks?.[1]).toEqual(busyBot.tasks[1]);
+    expect(restored.viewedThreadId).toBe("thread-b");
+  });
 
   it("views thread B without moving the execution target or its transcript", () => {
     const viewed = reducer(open, { type: "viewThread", botId: "worker", threadId: "thread-b" });

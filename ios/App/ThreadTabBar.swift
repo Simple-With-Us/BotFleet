@@ -12,7 +12,7 @@ struct ThreadTabBar: View {
     /// never moves — a tab bar that reshuffles under the tab being read is
     /// worse than one that is slightly out of order.
     private var tasks: [BotTask] {
-        ThreadSnooze.ordered(current.tasks ?? [], keepInPlace: [current.threadId])
+        PhoneThreadArchive(bot: current, viewing: viewedThreadId).visible
     }
 
     /// The thread open for reading when it is not the active one. Both the
@@ -23,7 +23,8 @@ struct ThreadTabBar: View {
     }
 
     private func intent(for task: BotTask) -> ThreadViewIntent {
-        threadPickIntent(
+        if task.archivedAt != nil { return .none }
+        return threadPickIntent(
             busy: current.busy == true,
             active: task.threadId == current.threadId,
             viewing: viewedThreadId != nil,
@@ -48,6 +49,10 @@ struct ThreadTabBar: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 3) {
+                                    if task.archivedAt != nil {
+                                        Image(systemName: "archivebox")
+                                            .accessibilityLabel("Archived")
+                                    }
                                     if task.isSnoozed() {
                                         Image(systemName: "moon.zzz.fill")
                                             .font(.system(size: 9))
@@ -86,7 +91,7 @@ struct ThreadTabBar: View {
                         // only a busy non-active tab with nowhere to view is off.
                         .disabled(intent(for: task) == .none && task.threadId != current.threadId)
                         .accessibilityAddTraits(task.threadId == current.threadId || viewed ? .isSelected : [])
-                        .accessibilityLabel(Self.tabLabel(task) + (viewed ? ", viewing" : ""))
+                        .accessibilityLabel(Self.tabLabel(task) + (viewed ? ", viewing" : "") + (task.archivedAt != nil ? ", archived" : ""))
                     }
                     if session.config?.allowsMultipleBotThreads == true {
                         Button {

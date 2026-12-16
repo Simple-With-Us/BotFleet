@@ -12,8 +12,11 @@ import { cn } from "@/lib/cn";
 import { nextRename } from "@/lib/rename";
 import { TASK_RENAME_HINT, taskPickerPointerIntent, threadPickIntent } from "./TaskPicker";
 import { formatTokens } from "@/lib/format-tokens";
+import { ArchivedThreads, ThreadArchiveButton } from "./ArchivedThreads";
+import { archiveBlocked, partitionThreadArchive } from "@/lib/thread-archive";
+import { isThreadArchived } from "../../shared/thread-archive";
 
-type TabTask = Pick<Task, "threadId" | "title" | "createdAt"> & {
+type TabTask = Pick<Task, "threadId" | "title" | "createdAt" | "archivedAt" | "supportsThreadArchive"> & {
   lastActivity?: number;
   usage?: Task["usage"];
 };
@@ -29,6 +32,8 @@ export function ConversationThreadTabs({
   onMerge,
   viewedThreadId,
   onView,
+  onArchive,
+  isArchiveBlocked,
 }: {
   threadId: string;
   tasks: TabTask[];
@@ -42,6 +47,8 @@ export function ConversationThreadTabs({
   viewedThreadId?: string | null;
   /** Open a thread for reading only; null returns to the active one. */
   onView?: (threadId: string | null) => void;
+  onArchive?: (threadId: string, archived: boolean) => void;
+  isArchiveBlocked?: (threadId: string) => boolean;
 }) {
   const [renaming, setRenaming] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -51,6 +58,12 @@ export function ConversationThreadTabs({
   const [pendingMerge, setPendingMerge] = useState<{ from: string; into: string } | null>(null);
 
   const current = tasks.find((task) => task.threadId === threadId);
+  const shownThreadId = viewedThreadId ?? threadId;
+  const { visible, archived } = onArchive
+    ? partitionThreadArchive(tasks, shownThreadId)
+    : { visible: tasks, archived: [] };
+  const mergeable = (id: string) => visible.some((task) => task.threadId === id && (!onArchive || !isThreadArchived(task.archivedAt)));
+  const mergeablePicks = picked.filter(mergeable);
 
   useEffect(() => {
     const el = scroller.current?.querySelector("[data-active-thread='true']");
@@ -75,16 +88,19 @@ export function ConversationThreadTabs({
   return (
     <div
       className="flex min-w-0 items-stretch gap-0 border-b border-hairline/40 bg-app"
-      role="tablist"
-      aria-label="Threads"
     >
       <div
         ref={scroller}
+        role="tablist"
+        aria-label="Threads"
         className="flex min-w-0 flex-1 items-stretch gap-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        {tasks.map((task) => {
+        {visible.map((task) => {
           const active = task.threadId === threadId;
           const viewed = Boolean(viewedThreadId && task.threadId === viewedThreadId && !active);
+          const taskArchived = Boolean(onArchive) && isThreadArchived(task.archivedAt);
+          const canMerge = Boolean(onMerge) && !taskArchived;
+          const canRename = !taskArchived && renaming === task.threadId;
           const usage = task.usage;
           const usageLabel = usage ? formatTokens(usage.input + usage.output) : null;
           return (
@@ -102,7 +118,7 @@ export function ConversationThreadTabs({
                 picked.includes(task.threadId) && "bg-accent/15",
               )}
             >
-              {renaming === task.threadId ? (
+              {canRename ? (
                 <input
                   autoFocus
                   value={draft}
@@ -129,10 +145,10 @@ export function ConversationThreadTabs({
                   role="tab"
                   aria-selected={active || viewed}
                   disabled={busy && !active && !onView}
-                  title={`${task.title || "Untitled"}${viewed ? " · Viewing" : ""} · ${TASK_RENAME_HINT}${usageLabel ? ` · ${usageLabel}` : ""}`}
+                  title={`${task.title || "Untitled"}${viewed ? " · Viewing" : ""} · ${taskArchived ? "Archived" : TASK_RENAME_HINT}${usageLabel ? ` · ${usageLabel}` : ""}`}
                   onClick={(e) => {
                     if (taskPickerPointerIntent("click", e.detail) !== "select") return;
-                    if (e.metaKey || e.ctrlKey) {
+                    if ((e.metaKey || e.ctrlKey) && !taskArchived) {
                       e.preventDefault();
                       setPicked((current) =>
                         current.includes(task.threadId)
@@ -147,38 +163,39 @@ export function ConversationThreadTabs({
                       active,
                       viewing: Boolean(viewedThreadId && viewedThreadId !== threadId),
                       canView: Boolean(onView),
+                      archived: taskArchived,
                     });
                     if (intent === "switch") onSwitch(task.threadId);
                     else if (intent === "view") onView?.(task.threadId);
                     else if (intent === "viewActive") onView?.(null);
                   }}
-                  draggable={Boolean(onMerge)}
+                  draggable={canMerge}
                   onDragStart={(event) => {
-                    if (!onMerge) return;
+                    if (!canMerge) return;
                     event.dataTransfer.setData("text/plain", task.threadId);
                     event.dataTransfer.effectAllowed = "move";
                   }}
                   onDragOver={(event) => {
-                    if (!onMerge) return;
+                    if (!canMerge) return;
                     event.preventDefault();
                     event.dataTransfer.dropEffect = "move";
                   }}
                   onDrop={(event) => {
-                    if (!onMerge) return;
+                    if (!canMerge) return;
                     event.preventDefault();
                     const from = event.dataTransfer.getData("text/plain");
-                    if (!from || from === task.threadId) return;
+                    if (!from || from === task.threadId || !mergeable(from)) return;
                     setPendingMerge({ from, into: task.threadId });
                   }}
                   onDoubleClick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    startRename(task);
+                    if (!taskArchived) startRename(task);
                   }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    startRename(task);
+                    if (!taskArchived) startRename(task);
                   }}
                   className={cn(
                     "min-w-0 flex-1 truncate px-2 py-2 text-left text-[13px]",
@@ -190,10 +207,19 @@ export function ConversationThreadTabs({
                   <span className="block truncate text-[10.5px] font-normal text-ink-secondary">
                     {formatTime(task.lastActivity ?? task.createdAt)}
                     {viewed ? " · Viewing" : null}
+                    {taskArchived ? " · Archived" : null}
                   </span>
                 </button>
               )}
-              {tasks.length > 1 && renaming !== task.threadId && (
+              {onArchive && task.supportsThreadArchive === true && !canRename && (
+                <ThreadArchiveButton
+                  title={task.title}
+                  archived={taskArchived}
+                  blocked={!taskArchived && (isArchiveBlocked?.(task.threadId) ?? (busy && active))}
+                  onClick={() => onArchive(task.threadId, !taskArchived)}
+                />
+              )}
+              {tasks.length > 1 && !taskArchived && !canRename && (
                 <button
                   type="button"
                   onClick={() => onDelete(task.threadId)}
@@ -209,12 +235,12 @@ export function ConversationThreadTabs({
           );
         })}
       </div>
-      {onMerge && picked.length >= 2 && (
+      {onMerge && mergeablePicks.length >= 2 && (
         <button
           type="button"
           onClick={() => {
-            const into = picked.includes(threadId) ? threadId : picked[0];
-            const rest = picked.filter((id) => id !== into);
+            const into = mergeablePicks.includes(threadId) ? threadId : mergeablePicks[0];
+            const rest = mergeablePicks.filter((id) => id !== into);
             const first = rest[0];
             if (first) setPendingMerge({ from: first, into });
           }}
@@ -223,6 +249,15 @@ export function ConversationThreadTabs({
           <GitMerge size={14} />
           <span className="hidden sm:inline">Merge Threads</span>
         </button>
+      )}
+      {onArchive && onView && (
+        <ArchivedThreads
+          threads={archived}
+          shownThreadId={shownThreadId}
+          onView={onView}
+          onRestore={(id) => onArchive(id, false)}
+          popover
+        />
       )}
       {onNew && (
         <button
@@ -238,7 +273,7 @@ export function ConversationThreadTabs({
         </button>
       )}
       {current ? <span className="sr-only">Current thread: {current.title}</span> : null}
-      {pendingMerge && onMerge && (
+      {pendingMerge && onMerge && mergeable(pendingMerge.from) && mergeable(pendingMerge.into) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4" role="dialog" aria-labelledby="merge-threads-title">
           <div className="w-full max-w-sm rounded-2xl bg-card p-4 shadow-2xl">
             <div id="merge-threads-title" className="text-[15px] font-semibold text-ink">Merge Threads?</div>
@@ -291,6 +326,8 @@ export function ThreadTabs({ bot }: { bot: Bot }) {
             : null
         }
         onView={(threadId) => dispatch({ type: "viewThread", botId: bot.id, threadId })}
+        onArchive={(threadId, archived) => dispatch({ type: "archiveTask", botId: bot.id, threadId, archived })}
+        isArchiveBlocked={(threadId) => archiveBlocked(bot, threadId, state.routineRuns)}
       />
       {context && (
         <TaskWorkspaceLabel
