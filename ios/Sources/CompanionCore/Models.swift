@@ -87,25 +87,24 @@ public struct OptionCard: Codable, Hashable, Sendable {
         return options.contains { $0.count > stackedChoiceLength }
     }
 
-    /// The wire API accepts an approval behavior rather than the button's
-    /// display text. Treat the one refusal as deny and every other offered
-    /// permission choice as allow: providers may say "Approve", "Yes", or
-    /// "Always allow", and none of those should accidentally become a deny.
-    public func responseBehavior(for choice: String) -> String {
+    /// Interpret an in-app option as a one-time wire verdict or a free-text answer.
+    public func responseBehavior(for choice: String) -> String? {
         Self.responseBehavior(for: choice, isPermission: isPermission)
     }
 
-    /// The ID-only form is used by Live Activity buttons, which carry the
-    /// card kind but not the full card payload.
-    public static func responseBehavior(for choice: String, isPermission: Bool) -> String {
+    /// Unknown permission labels cannot authorize a request.
+    public static func responseBehavior(for choice: String, isPermission: Bool) -> String? {
         guard isPermission else { return "answer" }
-        return isRefusal(choice) ? "deny" : "allow"
+        return switch choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "allow", "allow once", "approve", "approve once", "yes", "always allow": "allow"
+        case "deny", "deny once", "reject", "reject once", "no": "deny"
+        default: nil
+        }
     }
 
-    /// Shared by all of the app's card surfaces and by Live Activities.
+    /// Keep in-app card styling in agreement with the wire verdict.
     public static func isRefusal(_ choice: String) -> Bool {
-        choice.trimmingCharacters(in: .whitespacesAndNewlines)
-            .caseInsensitiveCompare("Deny") == .orderedSame
+        responseBehavior(for: choice, isPermission: true) == "deny"
     }
 
     /// A provider can call its positive choice "Always allow", but the paired

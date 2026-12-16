@@ -873,7 +873,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let offered = target.card.options.contains { $0.utf8.elementsEqual(choice.utf8) }
         let answer = offered ? choice : choice.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !answer.isEmpty, !target.card.isPermission || offered else { return false }
-        let behavior = target.card.responseBehavior(for: answer)
+        guard let behavior = target.card.responseBehavior(for: answer) else {
+            fleetActionErrorMessage = "This permission choice isn’t supported by BotFleet."
+            return false
+        }
 
         transcriptCardReplies[address] = .sending
         do {

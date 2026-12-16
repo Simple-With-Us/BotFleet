@@ -2557,7 +2557,8 @@ final class Session: ObservableObject {
     }
 
     func answer(chat: Chat, card: OptionCard, choice: String) async {
-        guard let requestId = card.requestId else { return }
+        guard card.isPending, let requestId = card.requestId,
+              !card.isPermission || card.options.contains(where: { $0.utf8.elementsEqual(choice.utf8) }) else { return }
         await answer(
             threadId: chat.threadId,
             requestId: requestId,
@@ -2611,10 +2612,11 @@ final class Session: ObservableObject {
     ) async -> Bool {
         let route = verifiesDelivery ? transcriptRoute : nil
         guard !verifiesDelivery || route != nil else { return false }
+        guard let behavior = OptionCard.responseBehavior(for: choice, isPermission: isPermission) else {
+            if !quietly { actionError = "This permission choice isn’t supported by BotFleet." }
+            return false
+        }
         return await perform(quietly: quietly, from: route) {
-            // Permission cards answer allow/deny; a question answers with
-            // the chosen text. The harness tells them apart by `behavior`.
-            let behavior = OptionCard.responseBehavior(for: choice, isPermission: isPermission)
             try await $0.respond(
                 threadId: threadId, requestId: requestId, behavior: behavior,
                 message: behavior == "answer" ? choice : nil, verifiesDelivery: verifiesDelivery
