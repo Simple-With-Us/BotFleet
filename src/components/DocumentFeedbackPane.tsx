@@ -119,14 +119,14 @@ export function DocumentFeedbackPane({
   const send = async () => {
     if (!session || !canComment || !comment || selectionTooLong || pendingSend.current) return;
     const request = new AbortController();
-    const signal = session.signal(request.signal);
-    const requestId = draft.requestId ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
-    const submitted = { ...draft, requestId };
     pendingSend.current = request;
-    saveDraft(submitted);
-    setSending(true);
-    setStatus("");
     try {
+      const signal = session.signal(request.signal);
+      const requestId = draft.requestId ?? crypto.getRandomValues(new Uint32Array(4)).join("-");
+      const submitted = { ...draft, requestId };
+      saveDraft(submitted);
+      setSending(true);
+      setStatus("");
       await session.submit({ target, comment, requestId, signal });
       signal.throwIfAborted();
       if (!request.signal.aborted && session.drafts.get(draftKey) === submitted) {
@@ -135,7 +135,7 @@ export function DocumentFeedbackPane({
       }
     } catch (error) {
       if (!request.signal.aborted) {
-        if (error instanceof FileCommentRefused) saveDraft({ note: submitted.note, selection: submitted.selection });
+        if (error instanceof FileCommentRefused) saveDraft({ note: draft.note, selection: draft.selection });
         setStatus(errorMessage(error instanceof Error ? error : undefined, "Could not send feedback."));
       }
     } finally {
@@ -177,7 +177,11 @@ export function DocumentFeedbackPane({
         />
       )}
       {canComment && (
-        <form className="flex shrink-0 flex-col gap-2" onSubmit={(event) => { event.preventDefault(); void send(); }}>
+        <form className="flex shrink-0 flex-col gap-2" onSubmit={(event) => {
+          event.preventDefault();
+          // A failure in setup or error handling must never expose the draft in a log.
+          void send().catch(() => setStatus("Could not send feedback."));
+        }}>
           <div className="min-w-0 text-[12px] text-ink-secondary" aria-live="polite">
             {selectionTooLong ? "Select a shorter passage." : draft.selection ? (
               <blockquote className="line-clamp-2 whitespace-pre-wrap border-l border-hairline pl-2 [overflow-wrap:anywhere]">{draft.selection.quote}</blockquote>

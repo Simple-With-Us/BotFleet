@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileComment } from "../../shared/file-comment";
+import { DocumentFeedbackPane } from "../components/DocumentFeedbackPane";
 import { StoreProvider, useStore, type Bot, type Group, type Message } from "./store";
 
 const name = "123e4567-e89b-42d3-a456-426614174000.txt";
@@ -58,6 +59,33 @@ describe("sending document feedback through the renderer store", () => {
     if (!feedback) throw new Error("Document feedback transport missing");
     return feedback.submit({ target: { kind: "bot", id: bot.id, threadId }, comment, requestId: "test-once", signal: new AbortController().signal });
   };
+
+  it("keeps feedback editable and retries after a request ID setup failure", async () => {
+    seed();
+    const key = JSON.stringify(["bot", bot.id, "active", path]);
+    const draft = { note: "Check this", selection: { offset: 2, length: 3, quote: "😀a" } };
+    store.documentFeedback!.drafts.set(key, draft);
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("ab😀a", { headers: { "content-type": "text/plain" } }));
+    await act(async () => root.render(<StoreProvider>
+      <DocumentFeedbackPane target={{ kind: "bot", id: bot.id, threadId: "active" }}
+        document={{ name, path }} documents={[{ name, path }]} canComment onChoose={vi.fn()} onClose={vi.fn()} />
+    </StoreProvider>));
+    const button = container.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    expect(button.disabled).toBe(false);
+    const random = vi.spyOn(crypto, "getRandomValues").mockImplementationOnce(() => { throw new Error("ID unavailable"); });
+    try {
+      await act(async () => button.click());
+      expect(container.textContent).toContain("ID unavailable");
+      expect(store.documentFeedback!.drafts.get(key)).toEqual(draft);
+      expect(button.disabled).toBe(false);
+      expect(posts).not.toHaveBeenCalled();
+    } finally {
+      random.mockRestore();
+    }
+    await act(async () => button.click());
+    expect(posts).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Feedback Submitted");
+  });
 
   it("includes the original thread id and queue mode on the active route", async () => {
     seed();
