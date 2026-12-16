@@ -43,20 +43,20 @@ struct MacAttachmentDropTarget: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                guard session.canStageAttachments(for: target) else { return false }
-                load(providers)
+                guard let ticket = session.beginAttachmentImport(to: target) else { return false }
+                load(providers, for: ticket)
                 return true
             }
             .onPasteCommand(of: [.fileURL]) { providers in
-                guard session.canStageAttachments(for: target) else { return }
-                load(providers)
+                guard let ticket = session.beginAttachmentImport(to: target) else { return }
+                load(providers, for: ticket)
             }
     }
 
-    private func load(_ providers: [NSItemProvider]) {
+    private func load(_ providers: [NSItemProvider], for ticket: MacComposerAttachmentImport) {
         Task {
             let urls = await MacAttachmentFiles.urls(from: providers)
-            session.addPendingAttachments(urls, to: target)
+            await session.addPendingAttachments(urls, for: ticket)
         }
     }
 }
@@ -82,14 +82,15 @@ struct MacAttachButton: View {
     }
 
     private func pickFiles() {
-        guard session.canAttachFiles(for: target) else { return }
+        guard session.canAttachFiles(for: target), let ticket = session.beginAttachmentImport(to: target) else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.prompt = "Attach"
         guard panel.runModal() == .OK else { return }
-        session.addPendingAttachments(panel.urls, to: target)
+        let urls = panel.urls
+        Task { await session.addPendingAttachments(urls, for: ticket) }
     }
 }
 
@@ -106,6 +107,15 @@ struct MacPendingAttachmentStrip: View {
                     ForEach(attachments) { item in
                         MacPendingAttachmentChip(attachment: item) {
                             session.removePendingAttachment(item, from: target)
+                        }
+                        .contextMenu {
+                            if session.pendingAttachmentPath(item.id, for: target) != nil {
+                                Button("Copy Full Path") {
+                                    guard let path = session.pendingAttachmentPath(item.id, for: target) else { return }
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(path, forType: .string)
+                                }
+                            }
                         }
                     }
                 }
@@ -156,20 +166,37 @@ struct MacPendingAttachmentChip: View {
     }
 }
 
-/// A picture a message attached,  fetched from the harness the same way
-/// the phone fetches it.
+/// A picture named by the stored message on the current host.
 struct MacAttachedImageView: View {
     let path: String
+    let messageID: String
+    let threadID: String
     @EnvironmentObject private var session: MacSession
+    @State private var loaded: Request?
     @State private var picture: NSImage?
+
+    private struct Request: Equatable {
+        let target: MacSession.ComposerTarget
+        let messageID: String
+        let path: String
+    }
+
+    private var request: Request? {
+        guard let target = session.composerTarget, target.threadId.utf8.elementsEqual(threadID.utf8) else { return nil }
+        return Request(target: target, messageID: messageID, path: path)
+    }
 
     var body: some View {
         Group {
-            if let picture {
+            if loaded == request, let picture {
                 Image(nsImage: picture)
                     .resizable()
                     .scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if loaded != nil && loaded == request {
+                Text("Attachment Unavailable")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.secondary.opacity(0.13))
@@ -178,12 +205,12 @@ struct MacAttachedImageView: View {
             }
         }
         .frame(maxWidth: 280)
-        .task {
-            guard picture == nil else { return }
-            if let data = await session.attachedImageData(at: path),
-               let decoded = NSImage(data: data) {
-                picture = decoded
-            }
+        .task(id: request) {
+            guard let request, loaded != request else { return }
+            let data = await session.attachedImageData(at: request.path, messageID: request.messageID, for: request.target)
+            guard !Task.isCancelled, self.request == request else { return }
+            loaded = request
+            picture = data.flatMap(NSImage.init(data:))
         }
     }
 }

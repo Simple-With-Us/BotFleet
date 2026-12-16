@@ -1729,7 +1729,7 @@ struct MacMessageBubbleView: View {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownText(renderedBlocks: renderedBlocks)
                 ForEach(Array(attachedImages.enumerated()), id: \.offset) { _, path in
-                    MacAttachedImageView(path: path)
+                    MacAttachedImageView(path: path, messageID: message.id, threadID: threadId)
                 }
                 ForEach(Array(attachedFiles.enumerated()), id: \.offset) { _, path in
                     Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
@@ -1874,6 +1874,7 @@ struct MacComposerBar: View {
 
     private var sendHelp: String {
         if !session.status.isConnected { return "Reconnect to send messages" }
+        if session.isNativeComposerArchived { return "Restore this conversation before sending" }
         if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
         if emptySideQuestion { return "Add a question after /btw" }
         if sideQuestion != nil {

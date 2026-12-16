@@ -2715,6 +2715,24 @@ public actor DatabaseService {
         }
     }
 
+    /// Resolve the exact native thread and read the bot's stored archive
+    /// stamp before accepting an attachment or dispatching a turn.
+    func requireWritableDesktopThread(botId: String, threadId: String) throws {
+        guard !threadId.utf8.contains(0), !botId.utf8.contains(0),
+              let thread = try loadThread(id: threadId), thread.id.utf8.elementsEqual(threadId.utf8),
+              thread.botId?.utf8.elementsEqual(botId.utf8) == true else {
+            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        }
+        guard let record = try loadBot(id: botId) else { return }
+        let bot = try JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8))
+        guard record.id.utf8.elementsEqual(botId.utf8), bot.id.utf8.elementsEqual(botId.utf8) else {
+            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+        }
+        if MacThreadArchive.isArchived(threadId: threadId, of: bot) {
+            throw NativeDesktopChatError.threadArchived(threadId: threadId)
+        }
+    }
+
     private func storedBot(from stmt: OpaquePointer?) -> StoredBotRecord {
         let id = String(cString: sqlite3_column_text(stmt, 0))
         let name = String(cString: sqlite3_column_text(stmt, 1))

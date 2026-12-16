@@ -469,6 +469,65 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["hello"])
     }
 
+    #if os(macOS)
+    @Test("A standalone Mac sends only its saved attachment paths to the exact native thread")
+    func macWindowAttachmentPromptStaysInItsOwnConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let store = NativeMacChatAttachmentStore(directory: fixture.base.appendingPathComponent("attachments", isDirectory: true))
+        let data = Data("fixture contents".utf8)
+        let batch = try await store.save([PendingChatAttachment(name: "fixture.txt", mime: "text/plain", data: data)])
+        let prompt = ChatAttachments.composeMessage(text: "Read the file", attachments: batch.attachments)
+        let generatedPath = try #require(ChatAttachments.split(prompt).files.first)
+
+        await #expect(throws: NativeDesktopChatError.self) {
+            _ = try await chat.sendFromMacWindow(
+                botId: "bot-a", threadId: "thread-b", text: prompt, presetQuestions: NativeMacPresetQuestions()
+            )
+        }
+        #expect(await fixture.engine.prompts.isEmpty)
+        for await _ in try await chat.sendFromMacWindow(
+            botId: "bot-a", threadId: "thread-a", text: prompt, presetQuestions: NativeMacPresetQuestions()
+        ) {}
+
+        #expect(await fixture.engine.prompts == [prompt])
+        #expect(try await chat.hasStoredAttachmentPrompt(prompt, threadId: "thread-a"))
+        #expect(try await !chat.hasStoredAttachmentPrompt(prompt, threadId: "thread-b"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: generatedPath)) == data)
+    }
+
+    @Test("The Mac attachment check and dispatcher both refuse a stored archived conversation")
+    func archivedMacConversationRefusesStagingAndDispatch() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let record = try #require(try await fixture.database.loadBot(id: "bot-a"))
+        var bot = try JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8))
+        bot.tasks = [BotTask(threadId: "thread-a", title: "Archived conversation", createdAt: 1, archivedAt: 2)]
+        try await fixture.database.upsertBot(.init(
+            id: record.id, name: record.name, threadId: record.threadId, createdAt: record.createdAt,
+            rawJSON: String(decoding: try JSONEncoder().encode(bot), as: UTF8.self)
+        ))
+
+        let archived = NativeDesktopChatError.threadArchived(threadId: "thread-a")
+        await #expect(throws: archived) {
+            try await chat.requireWritableThread(botId: "bot-a", threadId: "thread-a")
+        }
+        await #expect(throws: archived) {
+            _ = try await chat.sendFromMacWindow(
+                botId: "bot-a", threadId: "thread-a", text: "Do not dispatch", presetQuestions: NativeMacPresetQuestions()
+            )
+        }
+        #expect(await fixture.engine.prompts.isEmpty)
+        #expect(try await fixture.database.loadRecentMessages(forThread: "thread-a").messages.isEmpty)
+    }
+    #endif
+
     @Test("A turn the engine cannot start stays in the conversation with a plain explanation")
     func missingEngineIsExplainedInTheConversation() async throws {
         let fixture = try await makeFixture()

@@ -1,0 +1,166 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+
+public enum MacAttachmentFileError: LocalizedError {
+    case notRegularFile, tooLarge(Int), refused(String), unavailableStore
+
+    public var errorDescription: String? {
+        switch self {
+        case .notRegularFile: return "Choose a regular file."
+        case .tooLarge(let bytes): return "The file is larger than \(bytes / (1_024 * 1_024)) MB."
+        case .refused(let message): return message
+        case .unavailableStore: return "This Mac could not use its attachment folder."
+        }
+    }
+}
+
+/// Reads only the explicit file URLs handed over by the picker, paste or drop.
+public enum MacSelectedAttachment {
+    @concurrent public static func load(_ url: URL, copyContext: String? = nil) async throws -> PendingChatAttachment {
+        try Task.checkCancellation()
+        #if os(macOS)
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        #endif
+        let name = url.lastPathComponent
+        let data = try readRegularFile(url, limit: MacAttachmentRules.ceiling(forName: name))
+        try Task.checkCancellation()
+        let source = copyContext.flatMap { PendingChatAttachment.LocalSource(fileURL: url, context: $0) }
+        let item = PendingChatAttachment(
+            name: name, mime: MacAttachmentRules.mime(forName: name, bytes: data), data: data, localSource: source
+        )
+        try check(item)
+        return item
+    }
+
+    fileprivate static func check(_ item: PendingChatAttachment) throws {
+        let candidate = MacAttachmentCandidate(name: item.name, mime: item.mime, byteCount: item.data.count)
+        if case .refused(let message) = MacAttachmentRules.assess(candidate) {
+            throw MacAttachmentFileError.refused(message)
+        }
+    }
+
+    fileprivate static func readRegularFile(_ url: URL, limit: Int) throws -> Data {
+        guard url.isFileURL, !url.path.utf8.contains(0),
+              url.host == nil || url.host == "" || url.host == "localhost" else {
+            throw MacAttachmentFileError.notRegularFile
+        }
+        // Check the open descriptor, so a changed file or FIFO cannot bypass
+        // the size limit or make the composer wait for a special file.
+        let descriptor = url.withUnsafeFileSystemRepresentation { path in
+            path.map { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) } ?? -1
+        }
+        guard descriptor >= 0 else { throw MacAttachmentFileError.notRegularFile }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0, metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw MacAttachmentFileError.notRegularFile
+        }
+        guard metadata.st_size <= off_t(limit) else { throw MacAttachmentFileError.tooLarge(limit) }
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw MacAttachmentFileError.tooLarge(limit) }
+        return data
+    }
+}
+
+/// The native window's private store, next to its SQLite database. Only a
+/// saved batch can be rolled back, and preview reads use generated IDs.
+public struct NativeMacChatAttachmentStore: Sendable {
+    public struct Batch: Sendable {
+        public let attachments: [ChatPromptAttachment]
+        fileprivate let files: [URL]
+    }
+
+    private let directory: URL
+
+    public init(directory: URL) {
+        self.directory = directory.standardizedFileURL
+    }
+
+    private static let extensionsByMIME = [
+        "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp",
+        "image/heic": "heic", "image/heif": "heif", "image/avif": "avif", "image/bmp": "bmp",
+        "image/svg+xml": "svg", "application/pdf": "pdf", "text/plain": "txt", "text/markdown": "md",
+        "text/csv": "csv", "application/json": "json", "application/zip": "zip", "application/gzip": "gz",
+        "audio/mpeg": "mp3", "audio/wav": "wav", "audio/ogg": "ogg", "audio/opus": "opus", "audio/mp4": "m4a",
+        "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/webm": "webm", "video/mp4": "mp4",
+        "application/msword": "doc", "application/vnd.ms-excel": "xls",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    ]
+
+    @concurrent public func save(_ items: [PendingChatAttachment]) async throws -> Batch {
+        // Validate the entire selection before creating anything. Retain the
+        // composer's in-memory copies until its exact send is accepted.
+        for item in items { try MacSelectedAttachment.check(item) }
+        try Task.checkCancellation()
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try checkDirectory()
+        var files: [URL] = []
+        var attachments: [ChatPromptAttachment] = []
+        do {
+            for item in items {
+                try Task.checkCancellation()
+                let mime = ChatAttachments.normalizeMIME(item.mime)
+                let ext = Self.extensionsByMIME[mime] ?? "bin"
+                let url = directory.appendingPathComponent("\(UUID().uuidString.lowercased()).\(ext)")
+                try write(item.data, to: url)
+                files.append(url)
+                attachments.append(ChatPromptAttachment(kind: item.kind, path: url.path))
+            }
+            try Task.checkCancellation()
+            return Batch(attachments: attachments, files: files)
+        } catch {
+            for file in files { try? FileManager.default.removeItem(at: file) }
+            throw error
+        }
+    }
+
+    @concurrent public func discard(_ batch: Batch) async {
+        guard (try? checkDirectory()) != nil else { return }
+        for file in batch.files where file.deletingLastPathComponent() == directory {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    @concurrent public func imageData(at path: String) async throws -> Data? {
+        let name = ChatAttachments.attachmentBasename(path)
+        let file = directory.appendingPathComponent(name)
+        let stem = (name as NSString).deletingPathExtension
+        guard file.path.utf8.elementsEqual(path.utf8), UUID(uuidString: stem) != nil,
+              ChatAttachments.isRenderableImageName(name) else { return nil }
+        try checkDirectory()
+        try Task.checkCancellation()
+        let data = try MacSelectedAttachment.readRegularFile(file, limit: ChatAttachments.imageMaxBytes)
+        guard let mime = ChatAttachments.sniffImageMIME(data), ChatAttachments.isDisplayImageMIME(mime) else { return nil }
+        return data
+    }
+
+    private func checkDirectory() throws {
+        let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard values.isDirectory == true, values.isSymbolicLink != true else { throw MacAttachmentFileError.unavailableStore }
+    }
+
+    private func write(_ data: Data, to url: URL) throws {
+        let descriptor = url.withUnsafeFileSystemRepresentation { path in
+            path.map { open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600)) } ?? -1
+        }
+        guard descriptor >= 0 else { throw MacAttachmentFileError.unavailableStore }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+}

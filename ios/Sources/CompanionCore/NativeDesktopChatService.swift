@@ -10,6 +10,7 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
     case botNotRegistered(botId: String)
     /// The thread is missing from the native store or belongs to another bot.
     case threadNotOwned(threadId: String)
+    case threadArchived(threadId: String)
     /// The room has no member the native runtime can answer for.
     case roomWithoutMembers
     /// The room is missing from the native store, or the bot is not a
@@ -38,6 +39,8 @@ public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
             return "This room is not available on this Mac."
         case .threadNotOwned:
             return "This conversation is not available for this bot."
+        case .threadArchived:
+            return "Restore this conversation before sending."
         case .held(.waitingForLogin):
             return "This bot needs to be signed in on this Mac before it can reply."
         case .held(.credentialsUnavailable):
@@ -227,6 +230,7 @@ public actor NativeDesktopChatService {
         } else if thread.botId != botId {
             try await refuse(.threadNotOwned(threadId: threadId), on: threadId, botId: botId, roomId: roomId)
         }
+        if roomId == nil { try await database.requireWritableDesktopThread(botId: botId, threadId: threadId) }
 
         var resolvedOrigin = origin
         if origin.isMacWindow {
@@ -262,6 +266,7 @@ public actor NativeDesktopChatService {
 
         let upstream: AsyncStream<TurnEvent>
         do {
+            if roomId == nil { try await database.requireWritableDesktopThread(botId: botId, threadId: threadId) }
             upstream = try await engineCoordinator.sendTurn(input: input, origin: resolvedOrigin, foreground: foreground)
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
@@ -270,6 +275,7 @@ public actor NativeDesktopChatService {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
             // A refused receipt cannot add a notice to a conversation that changed owners.
             if case .threadNotOwned? = error as? NativeDesktopChatError { throw error }
+            if case .threadArchived? = error as? NativeDesktopChatError { throw error }
             if case .protocolError(code: "duplicate_user_message_id", message: _)? = error as? EngineDriverError {
                 throw error
             }
