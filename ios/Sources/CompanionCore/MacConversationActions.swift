@@ -8,7 +8,7 @@
 // part that decides WHICH actions a message offers -- the rules, not the
 // buttons -- so the rules can be unit-tested without an app or a harness.
 //
-// The harness is the only place these writes exist:
+// Reactions also have a local SQLite path.  The paired routes remain:
 //   - POST /api/threads/:tid/messages/:mid/reactions toggles a reaction
 //     and answers with the patched message.
 //   - POST /api/bots/:bid/messages/:mid/edit forks the turn at that
@@ -50,6 +50,92 @@ public struct MacReactionGroup: Equatable, Identifiable, Sendable {
 
     /// The chip's label: the emoji and its count.
     public var label: String { "\(emoji) \(count)" }
+}
+
+/// A local reaction writes the state implied by the original click, so a
+/// retry of that click cannot toggle the reaction back.
+public struct NativeDesktopReactionRequest: Sendable {
+    public enum Owner: Sendable {
+        case bot(String)
+        case room(String)
+
+        var id: String {
+            switch self {
+            case .bot(let id), .room(let id): return id
+            }
+        }
+    }
+
+    public let owner: Owner
+    public let threadId: String
+    public let message: Message
+    public let emoji: String
+    public let isPresent: Bool
+
+    public init?(owner: Owner, threadId: String, message: Message, emoji: String) {
+        guard [owner.id, threadId, message.id].allSatisfy({ !$0.isEmpty && !$0.utf8.contains(0) }),
+              Self.canReact(to: message),
+              !emoji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              emoji.utf16.count <= 8,
+              !emoji.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        self.owner = owner
+        self.threadId = threadId
+        self.message = message
+        self.emoji = emoji
+        isPresent = !(message.reactions ?? []).contains { Self.isOwnReaction($0, emoji: emoji) }
+    }
+
+    static func canReact(to message: Message) -> Bool {
+        (message.kind == .text || message.kind == .options) && message.queued != true && message.queueId != message.id
+    }
+
+    public func matches(_ row: Message) -> Bool {
+        row.id.utf8.elementsEqual(message.id.utf8) && Self.canReact(to: row)
+            && row.kind == message.kind && row.role == message.role && row.at == message.at
+            && Self.sameText(row.text, message.text) && Self.sameText(row.parentId, message.parentId)
+    }
+
+    func confirmsDesiredReaction(_ row: Message) -> Bool {
+        (row.reactions ?? []).filter { Self.isOwnReaction($0, emoji: emoji) }.count == (isPresent ? 1 : 0)
+    }
+
+    /// Apply only this user's emoji to the displayed row.  Other reaction
+    /// writes and message patches may already have reached the window.
+    public func applyingReceipt(_ receipt: Message, to row: Message) -> Message? {
+        guard matches(receipt), matches(row), confirmsDesiredReaction(receipt) else { return nil }
+        var updated = row
+        var reactions = row.reactions ?? []
+        let target = reactions.firstIndex { Self.isOwnReaction($0, emoji: emoji) }
+        reactions.removeAll { Self.isOwnReaction($0, emoji: emoji) }
+        if let confirmed = receipt.reactions?.first(where: { Self.isOwnReaction($0, emoji: emoji) }) {
+            reactions.insert(confirmed, at: target ?? reactions.endIndex)
+        }
+        updated.reactions = reactions.isEmpty ? nil : reactions
+        return updated
+    }
+
+    private static func isOwnReaction(_ reaction: Reaction, emoji: String) -> Bool {
+        reaction.by == "user" && reaction.emoji.utf8.elementsEqual(emoji.utf8)
+    }
+
+    private static func sameText(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        return lhs.utf8.elementsEqual(rhs.utf8)
+    }
+}
+
+enum NativeDesktopReactionError: LocalizedError, Equatable, Sendable {
+    case unavailable
+    case changed
+    case invalidMetadata
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "This message is no longer available in this conversation."
+        case .changed: return "This message changed.\u{00A0} Open its menu again to react."
+        case .invalidMetadata: return "The message’s reactions could not be read."
+        }
+    }
 }
 
 /// The conversation actions one message can offer.
@@ -168,9 +254,10 @@ public struct MacConversationActionContext: Equatable, Sendable {
     /// The bot whose ACTIVE thread is this one.  Nil for a room, and for a
     /// thread the window is only reading.
     public var bot: Bot?
-    /// False when the conversation is not backed by a harness that accepts
-    /// writes: a native conversation, or a client that is not connected.
+    /// The harness can accept full conversation writes.
     public var canWrite: Bool
+    /// An independent local capability that permits just a reaction.
+    public var canWriteLocalReactions: Bool
     /// False when the conversation keeps one chronological transcript and has
     /// no branches to switch between, which is what the state says for a
     /// fleet that reports a chronological transcript.
@@ -191,13 +278,15 @@ public struct MacConversationActionContext: Equatable, Sendable {
         bot: Bot?,
         canWrite: Bool,
         supportsBranches: Bool = true,
-        versionGroups: MacVersionGroups? = nil
+        versionGroups: MacVersionGroups? = nil,
+        canWriteLocalReactions: Bool = false
     ) {
         self.message = message
         self.threadId = threadId
         self.transcript = transcript
         self.bot = bot
         self.canWrite = canWrite
+        self.canWriteLocalReactions = canWriteLocalReactions
         self.supportsBranches = supportsBranches
         self.versionGroups = versionGroups
     }
@@ -289,7 +378,7 @@ public struct MacConversationActionContext: Equatable, Sendable {
     /// Reactions are a write against the thread on screen, and a queued
     /// line has not landed yet, so it has nothing to react to.
     public var canReact: Bool {
-        canWrite && message.queued != true
+        (canWrite && message.queued != true) || (canWriteLocalReactions && NativeDesktopReactionRequest.canReact(to: message))
     }
 
     /// Editing rewrites a message the person sent and runs the turn from

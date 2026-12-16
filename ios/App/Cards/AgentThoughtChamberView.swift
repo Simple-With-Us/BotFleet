@@ -17,7 +17,7 @@ public struct AgentThoughtChamberView: View {
         }
     }
 
-    public let reasoning: String
+    public let window: ReasoningWindow
     public let botName: String
     public let mascotColor: Color
     public let isStreaming: Bool
@@ -32,14 +32,14 @@ public struct AgentThoughtChamberView: View {
         mascotColor: Color = .purple,
         isStreaming: Bool = false
     ) {
-        self.reasoning = reasoning
+        self.init(window: ReasoningWindow(reasoning), botName: botName, mascotColor: mascotColor, isStreaming: isStreaming)
+    }
+
+    public init(window: ReasoningWindow, botName: String, mascotColor: Color, isStreaming: Bool) {
+        self.window = window
         self.botName = botName
         self.mascotColor = mascotColor
         self.isStreaming = isStreaming
-    }
-    
-    private var steps: [String] {
-        reasoning.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
     
     public var body: some View {
@@ -95,7 +95,7 @@ public struct AgentThoughtChamberView: View {
 
                 Spacer()
 
-                Text("\(steps.count) \(steps.count == 1 ? "step" : "steps")")
+                Text("\(window.totalSteps) \(window.totalSteps == 1 ? "step" : "steps")")
                     .font(.scaled(9.5, weight: .medium, design: .monospaced, relativeTo: .caption2))
                     .foregroundColor(isDark ? Color(hex: "#94A3B8") : Color(hex: "#64748B"))
 
@@ -119,8 +119,13 @@ public struct AgentThoughtChamberView: View {
         VStack(alignment: .leading, spacing: 6) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
-                        stepRow(index: idx, step: step, isDark: isDark)
+                    if window.clipped {
+                        Text("Showing the latest part of this turn.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(window.steps) { step in
+                        stepRow(number: step.id, step: step.text, isDark: isDark)
                     }
                 }
             }
@@ -137,9 +142,9 @@ public struct AgentThoughtChamberView: View {
     }
     
     @ViewBuilder
-    private func stepRow(index: Int, step: String, isDark: Bool) -> some View {
+    private func stepRow(number: Int, step: String, isDark: Bool) -> some View {
         HStack(alignment: .top, spacing: 6) {
-            Text(String(index + 1) + ".")
+            Text(String(number) + ".")
                 .font(fonts.thoughtMarker)
                 .foregroundColor(mascotColor)
             

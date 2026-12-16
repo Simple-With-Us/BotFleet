@@ -1,5 +1,6 @@
 import { EFFORT_LEVELS, type CloudBackend, type ModelSelection, type EffortLevel } from "./contracts.ts";
 import { modelEffortLevels } from "../src/lib/model-effort.ts";
+import type { FallbackAttemptReceipt, RunningLocalVm } from "./turn-attempt-evidence.ts";
 
 /** The bot's computer settings as they were when a turn was dispatched, which
  * is what that turn mounted.  A later bot edit changes the stored grants but
@@ -26,6 +27,8 @@ export interface ActiveTurnOwner {
   botId: string;
   selection: ModelSelection;
   fallbackPolicy: ModelSelection;
+  fallbackReceipt?: FallbackAttemptReceipt;
+  localVm?: RunningLocalVm;
   computerInputs?: TurnComputerInputs;
   /** What started the turn when nobody typed it: `job` is a background
    *  job's wake, whose cost is counted on its own (server/jobs/wake-usage.ts). */
@@ -156,7 +159,14 @@ export class ActiveTurnOwners {
     return owner;
   }
 
+  failFallback(threadId: string, reason: string, botId?: string): void {
+    for (const owner of this.byThread.get(threadId)?.values() ?? []) {
+      if (!botId || owner.botId === botId) owner.fallbackReceipt?.fail(reason);
+    }
+  }
+
   clearThread(threadId: string): void {
+    this.failFallback(threadId, "The fallback was interrupted before a reply returned");
     this.byThread.delete(threadId);
   }
 }

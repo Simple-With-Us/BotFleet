@@ -15,6 +15,7 @@ import {
   type ThreadRuntimeInstance,
 } from "./turn-safety.ts";
 import { vpsAliasChangeError, VPS_ALIAS_CHANGE_ERROR } from "./cloud-backend.ts";
+import { FallbackAttemptReceipt } from "./turn-attempt-evidence.ts";
 
 const candidate = (
   instanceId: string,
@@ -27,6 +28,26 @@ const candidate = (
 });
 
 describe("active turn ownership", () => {
+  it("fails only the stopped room member's fallback and preserves the other member's receipt", () => {
+    const owners = new ActiveTurnOwners();
+    const first = vi.fn();
+    const second = vi.fn();
+    const firstReceipt = new FallbackAttemptReceipt({ name: "First fallback" }, first);
+    const secondReceipt = new FallbackAttemptReceipt({ name: "Second fallback" }, second);
+    const firstSelection = { instanceId: "first", model: "m" };
+    const secondSelection = { instanceId: "second", model: "m" };
+    owners.claim("room", { botId: "first", selection: firstSelection, fallbackPolicy: firstSelection, fallbackReceipt: firstReceipt });
+    owners.claim("room", { botId: "second", selection: secondSelection, fallbackPolicy: secondSelection, fallbackReceipt: secondReceipt });
+
+    owners.failFallback("room", "Cancelled", "first");
+    firstReceipt.observeReply("late", "Late answer");
+    owners.settle("room", "first")?.fallbackReceipt?.complete("late", true, "Execution host: host");
+    expect(first).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ok: false, detail: expect.stringContaining("Cancelled") }));
+    expect(second).not.toHaveBeenCalled();
+    owners.clearThread("room");
+    expect(second).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ok: false }));
+  });
+
   it("measures each dispatch with a monotonic clock, even on a shared room thread", () => {
     let clock = 100;
     const owners = new ActiveTurnOwners(() => clock);
