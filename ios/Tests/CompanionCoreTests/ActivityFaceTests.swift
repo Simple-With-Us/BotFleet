@@ -46,7 +46,7 @@ final class ActivityFaceTests: XCTestCase {
     }
 
     /// git, fleet and webhook are real state names. The one-file registry has
-    /// no pack for them, so the Mac player draws the idle pack next.
+    /// no pack for them. Mac asks for the situation still before the idle pack.
     func testGitFleetAndWebhookHaveNoOneFilePack() {
         XCTAssertEqual(
             ActivityFace.liveStateName(kind: "activity", toolName: "git status", ok: nil),

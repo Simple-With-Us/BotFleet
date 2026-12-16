@@ -1,14 +1,17 @@
 // TV-Face one-file avatar for BotFleetMac.
 //
 // Uses the shared AnimatedWebPAvatar + CompanionCore pack registry.  Multi-GIF
-// FleetLink packs stay on the phone; the Mac path is one-file only so we never
-// pull 480×480 GIF trees into the desktop sidebar.  Pack load failures fall
-// through to the SF Symbol mascot so the sidebar never shows an empty face.
+// trees stay on the phone.  A state with no one-file pack (git, fleet, webhook,
+// routine, screen) shows that situation's PNG still first, then the idle pack,
+// then the SF Symbol, so the sidebar never downloads a 480×480 GIF tree and
+// never shows an empty face.
 //
 // Failures are tracked per resolved URL (not one view-wide latch).  Candidate
 // order is state-across-hosts then idle/default (see TVFaceOneFilePacks).
 
 import SwiftUI
+import AppKit
+import ImageIO
 import CompanionCore
 
 struct MacTVFaceAvatar: View {
@@ -20,6 +23,7 @@ struct MacTVFaceAvatar: View {
     var companionBase: URL? = nil
 
     @State private var failedURLs: Set<String> = []
+    @State private var stillFailed = false
 
     private var hostChain: [TVFaceOneFilePacks.AssetHost] {
         var hosts: [TVFaceOneFilePacks.AssetHost] = []
@@ -38,9 +42,21 @@ struct MacTVFaceAvatar: View {
         candidateURLs.first { !failedURLs.contains($0.absoluteString) }
     }
 
+    /// Situation still for the five states that have no one-file pack.
+    /// Cleared after a failed load so the idle pack can take over.
+    private var situationStill: URL? {
+        guard !stillFailed else { return nil }
+        return TVFaceOneFilePacks.situationStillURL(color: color, state: state)
+    }
+
     var body: some View {
         Group {
-            if let url = packURL {
+            if let still = situationStill {
+                SituationStillView(url: still, size: size) {
+                    stillFailed = true
+                }
+                .id(still.absoluteString)
+            } else if let url = packURL {
                 AnimatedWebPAvatar(
                     url: url,
                     state: state,
@@ -56,9 +72,74 @@ struct MacTVFaceAvatar: View {
             }
         }
         .frame(width: size, height: size)
-        .onChange(of: color) { _, _ in failedURLs = [] }
-        .onChange(of: companionBase?.absoluteString) { _, _ in failedURLs = [] }
+        .onChange(of: color) { _, _ in resetFallbacks() }
+        .onChange(of: state) { _, _ in resetFallbacks() }
+        .onChange(of: companionBase?.absoluteString) { _, _ in resetFallbacks() }
         .accessibilityHidden(true)
+    }
+
+    private func resetFallbacks() {
+        failedURLs = []
+        stillFailed = false
+    }
+
+    /// One situation PNG, decoded to the sidebar size. A failed load hands
+    /// the face back to the idle one-file pack.
+    private struct SituationStillView: View {
+        let url: URL
+        let size: CGFloat
+        let onFailure: () -> Void
+        @State private var image: NSImage?
+
+        var body: some View {
+            Group {
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.medium)
+                        .scaledToFit()
+                } else {
+                    ProgressView()
+                }
+            }
+            .task(id: url.absoluteString) {
+                await load()
+            }
+        }
+
+        private func load() async {
+            image = nil
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 12
+            request.setValue("BotFleetMac-TVFace/1.0", forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if Task.isCancelled { return }
+                guard let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode),
+                      let thumb = Self.thumbnail(data: data, maxPixel: max(16, Int(size * 3)))
+                else {
+                    onFailure()
+                    return
+                }
+                image = thumb
+            } catch {
+                if Task.isCancelled { return }
+                onFailure()
+            }
+        }
+
+        private static func thumbnail(data: Data, maxPixel: Int) -> NSImage? {
+            let opts = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let src = CGImageSourceCreateWithData(data as CFData, opts) else { return nil }
+            let thumbOpts = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+            ] as CFDictionary
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts) else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
     }
 
     private var symbolFallback: some View {

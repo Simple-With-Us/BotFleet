@@ -131,10 +131,7 @@ states (`multiGifOnly` / `MULTI_GIF_ONLY_STATES`).
 | Platform | What the user sees for multiGifOnly |
 |----------|-------------------------------------|
 | **iOS** | multi-GIF CDN still for that exact situation (`includeIdleAndDefaultFallback: false`) |
-| **Mac** | idle/default **color shell** pack (sidebar never blank; same color, idle frame) until those stems are expanded into one-file packs or Mac gains multi-GIF |
+| **Mac** | situation PNG still for that exact state, then the idle color shell if the still fails |
 | **Web** | multi-GIF / situation path per `tvFaceOneFilePackUrl` null |
 
-This is intentional on #2440.  BF-2802 can resolve the *name* `git`; Mac still
-draws idle pack art for that name until pack art ships.  Do not claim pixel
-parity across platforms for multiGifOnly until Mac either embeds those states
-or uses multi-GIF.
+BF-2818 draws that still on the Mac for those five names.  The one-file candidate chain is unchanged, so a missing still still draws the idle pack.  The sidebar does not download the GIF tree.  Do not claim the Mac animates those five the way the iPhone does.
