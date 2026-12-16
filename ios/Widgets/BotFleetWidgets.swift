@@ -179,8 +179,8 @@ private func backgroundChoices(_ options: [String], isPermission: Bool) -> [Stri
         guard !label.isEmpty, option.utf8.count <= 4096 else { return [] }
         if isPermission {
             switch label.lowercased() {
-            case "allow", "allow once", "approve", "yes": approvals += 1
-            case "deny": denials += 1
+            case "allow", "allow once", "approve", "approve once", "yes": approvals += 1
+            case "deny", "deny once", "reject", "reject once", "no": denials += 1
             case "always allow":
                 hasStandingGrant = true
                 continue
@@ -227,7 +227,8 @@ private struct AnswerButtons: View {
         HStack(spacing: 8) {
             ForEach(options, id: \.self) { option in
                 let normalized = option.trimmingCharacters(in: .whitespacesAndNewlines)
-                let refusal = normalized.caseInsensitiveCompare("Deny") == .orderedSame
+                let refusal = context.state.isPermission
+                    && ["deny", "deny once", "reject", "reject once", "no"].contains(normalized.lowercased())
                 Button(intent: AnswerApprovalIntent(
                     botId: context.attributes.botId,
                     threadId: context.attributes.threadId,

@@ -116,9 +116,14 @@ public struct LiveActivityApprovalTarget: Sendable {
         case allowOnce, alwaysAllow, deny
 
         init?(_ choice: String) {
-            switch choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "allow", "allow once", "approve", "yes": self = .allowOnce
-            case "always allow": self = .alwaysAllow
+            // Keep the in-app refusal vocabulary, but never downgrade a
+            // standing grant to an ordinary background approval.
+            if choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "always allow" {
+                self = .alwaysAllow
+                return
+            }
+            switch OptionCard.responseBehavior(for: choice, isPermission: true) {
+            case "allow": self = .allowOnce
             case "deny": self = .deny
             default: return nil
             }
@@ -193,7 +198,11 @@ public struct LiveActivityApprovalTarget: Sendable {
         // A display alias cannot authorize an option that was not offered.
         let options = card.options.filter { same($0, choice) }
         guard options.count == 1, let original = options.first else { return nil }
-        return isPermission ? Self.backgroundPermissionAnswer(for: original) : .answer(original)
+        guard isPermission else { return .answer(original) }
+        let recognized = card.options.compactMap(PermissionChoice.init)
+        guard recognized.count == card.options.count, let selected = Self.backgroundPermissionAnswer(for: original),
+              recognized.filter({ $0.answer == selected }).count == 1 else { return nil }
+        return selected
     }
 
     fileprivate func key(pairedConnectionID: String) -> [Data] {

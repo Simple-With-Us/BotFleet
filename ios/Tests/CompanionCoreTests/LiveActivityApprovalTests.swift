@@ -211,16 +211,40 @@ final class LiveActivityApprovalTests: XCTestCase {
             approvalPairing: .local("saved-at-launch")
         ))
         let notification = try XCTUnwrap(target.approvalTarget(approve: true))
-        for unknown in ["Deny and stop", "No", "Cancel"] {
+        for unknown in ["Deny and stop", "Not now", "Cancel"] {
             card.card?.options = [unknown, "Deny"]
             XCTAssertNil(try makeTarget(bot: bot, choice: unknown).answer(fleet: fleet, messages: [card]))
             XCTAssertNil(notification.answer(fleet: fleet, messages: [card]))
         }
-        for label in ["Allow", "Allow once", "Approve", "Yes"] {
+        for label in ["Allow", "Allow once", "Approve", "Approve once", "Yes"] {
             XCTAssertEqual(LiveActivityApprovalTarget.backgroundPermissionAnswer(for: label), .allow)
         }
         XCTAssertNil(LiveActivityApprovalTarget.backgroundPermissionAnswer(for: " Always ALLOW "))
         XCTAssertEqual(LiveActivityApprovalTarget.backgroundPermissionAnswer(for: " dENY "), .deny)
+    }
+
+    func testPushedAndLocalPermissionAliasesKeepTheirOriginalMeaning() throws {
+        var fleet = try fixtureFleet()
+        var card = pendingCard()
+        fleet.bots[0].activeLeafId = card.id
+        let bot = fleet.bots[0]
+        let notification = try XCTUnwrap(NotificationTarget(
+            botId: bot.id, threadId: bot.threadId, requestId: "ask", kind: "approval",
+            approvalPairing: .remote("device")
+        ))
+        let approve = try XCTUnwrap(notification.approvalTarget(approve: true))
+        let refuse = try XCTUnwrap(notification.approvalTarget(approve: false))
+        for label in ["Reject", " Reject once ", "No", "Deny once"] {
+            card.card?.options = ["Allow", "Always allow", label]
+            XCTAssertEqual(try makeTarget(bot: bot, choice: label).answer(fleet: fleet, messages: [card]), .deny)
+            XCTAssertNil(try makeTarget(bot: bot, choice: "Deny").answer(fleet: fleet, messages: [card]))
+            XCTAssertEqual(approve.answer(fleet: fleet, messages: [card]), .allow)
+            XCTAssertEqual(refuse.answer(fleet: fleet, messages: [card]), .deny)
+            XCTAssertNil(try makeTarget(bot: bot, choice: "Always allow").answer(fleet: fleet, messages: [card]))
+            card.card?.options = ["Allow", label, "Deny"]
+            XCTAssertNil(try makeTarget(bot: bot, choice: label).answer(fleet: fleet, messages: [card]))
+            XCTAssertNil(refuse.answer(fleet: fleet, messages: [card]))
+        }
     }
 
     func testOnlyMatchingFreshServerReceiptConfirmsDelivery() throws {
