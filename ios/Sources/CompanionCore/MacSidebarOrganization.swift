@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import SwiftUI
 
 public struct MacSidebarPreferences: Equatable, Sendable {
     public var sectionOrder: [String]
@@ -68,6 +69,18 @@ public struct MacSidebarGroup: Identifiable, Equatable, Sendable {
 /// Mac window can show the same groups from the same rules instead of a flat
 /// list of bots and a flat list of rooms.
 public enum MacSidebarOrganization {
+    /// Apply drag offsets only to the same named sections the list displayed.
+    public static func sectionOrderAfterMove(
+        displayed: [String], current: [String], from source: IndexSet, to destination: Int
+    ) -> [String]? {
+        guard displayed.elementsEqual(current, by: { $0.utf8.elementsEqual($1.utf8) }),
+              !source.isEmpty, source.allSatisfy(current.indices.contains),
+              (0...current.count).contains(destination) else { return nil }
+        var order = current
+        order.move(fromOffsets: source, toOffset: destination)
+        return order == current ? nil : order
+    }
+
     /// The groups the sidebar shows, in order.
     ///
     /// Bots and rooms that name the same section share a group, and the

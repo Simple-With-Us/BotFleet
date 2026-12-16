@@ -54,7 +54,7 @@ public struct MacQueuedSendTarget: Hashable, Sendable {
 
 public struct MacQueuedThreadStopTarget: Hashable, Sendable {
     public let conversation: MacComposerTarget
-    private let queueIDs: [String]
+    let queueIDs: [String]
 
     public init?(conversation: MacComposerTarget, entries: [QueuedSend], runningThreadID: String?) {
         let ownerID: String

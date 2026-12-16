@@ -415,7 +415,7 @@ export interface RoutineManagerOptions {
     runOn: RoutineRunOn,
     triggerSource: RoutineRunTrigger,
     onDispatchError: (message: string) => void,
-    turnOpts?: { ephemeralDispatch?: boolean; toolPolicy?: ToolPolicy },
+    turnOpts?: { ephemeralDispatch?: boolean; toolPolicy?: ToolPolicy; routineRunId?: string },
   ) => Promise<void>;
   interruptTurn?: (botId: string, threadId: string, runOn: RoutineRunOn) => Promise<void>;
   onRunFailed?: (run: RoutineRun) => void;
@@ -1356,6 +1356,24 @@ export class RoutineManager {
     let run = this.runs.find((r) => r.id === id);
     if (run?.coalescedInto) run = this.runs.find((r) => r.id === run!.coalescedInto);
     if (!run || !["queued", "running", "waiting"].includes(run.status)) return null;
+    this.markRunCancelled(run);
+    if (run.threadId) await this.options.interruptTurn?.(run.botId, run.threadId, normalizeRunOn(run.runOn)).catch(() => {});
+    queueMicrotask(() => void this.tick());
+    return { ...run };
+  }
+
+  /** Receipt the captured dispatch while its caller stops the actual provider. */
+  cancelRunForScopedStop(id: string, botId: string, threadId: string): boolean {
+    if (this.passive) return false;
+    const run = this.runs.find((r) => r.id === id);
+    if (!run || run.coalescedInto || run.botId !== botId || run.threadId !== threadId ||
+        (run.status !== "running" && run.status !== "waiting")) return false;
+    this.markRunCancelled(run);
+    queueMicrotask(() => void this.tick());
+    return true;
+  }
+
+  private markRunCancelled(run: RoutineRun): void {
     this.leaveQueued(run, "cancelled");
     run.outcomeCode = "cancelled";
     run.failurePhase = "lifecycle";
@@ -1365,9 +1383,6 @@ export class RoutineManager {
     // The later turn.completed cannot close the check-in: handleRuntimeEvent
     // only matches running/waiting runs, and this one is now cancelled.
     if (run.sentryCheckInId) this.closeCheckIn(run, run.sentryCheckInId, false);
-    if (run.threadId) await this.options.interruptTurn?.(run.botId, run.threadId, normalizeRunOn(run.runOn)).catch(() => {});
-    queueMicrotask(() => void this.tick());
-    return { ...run };
   }
 
   markSeen(id: string): RoutineRun | null {
@@ -1854,7 +1869,7 @@ export class RoutineManager {
             normalizeRunOn(run.runOn),
             scheduledTriggerSource,
             (message) => this.failThread(threadId, message, "dispatch_failed"),
-            { ephemeralDispatch: Boolean(run.ownerThreadId), toolPolicy },
+            { ephemeralDispatch: Boolean(run.ownerThreadId), toolPolicy, routineRunId: run.id },
           );
         } catch (error) {
           this.failThread(threadId, error instanceof Error ? error.message : String(error), "dispatch_failed");

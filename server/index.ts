@@ -481,6 +481,7 @@ import {
   queuedMessageCountFor,
   queuedMessageIds,
   queuedMessageIdsForBot,
+  queuedStopMatchesDispatch,
   restoreJobNotices,
   drainEveryReadyBatch,
   restoreSteeredEntries,
@@ -4102,58 +4103,88 @@ type InterruptBotOutcome =
   | { ok: true; stopped: boolean; refused: boolean; cancelledRuns: number }
   | { ok: false; status: 409; error: string };
 
+function latchBotStop(botId: string, threadId: string): void {
+  const turnKey = `${botId}:${threadId}`;
+  stoppedTurns.add(turnKey);
+  fallbackAttemptByTurn.delete(turnKey);
+  clearCredentialFallback(turnKey, "The fallback was cancelled");
+  activeTurnOwners.failFallback(threadId, "The fallback was cancelled", botId);
+  pendingMemberFallback.delete(threadId);
+}
+
+/** Stop one conversation and leave other routine and room work in place. */
+async function interruptBotThread(
+  bot: BotRecord,
+  threadId: string,
+  expectedQueueIds?: readonly string[],
+): Promise<InterruptBotOutcome> {
+  const busyGroup = store.groups.find((group) => group.busyBotId === bot.id);
+  if ((busyGroup?.threadId ?? bot.inflightThreadId ?? bot.threadId) !== threadId) {
+    return {
+      ok: false,
+      status: 409,
+      error: busyGroup
+        ? `this bot is working in channel ${busyGroup.id}`
+        : "the bot switched tasks before it could be interrupted",
+    };
+  }
+  const owner = activeTurnOwners.forEvent(threadId);
+  if (expectedQueueIds && (
+    !bot.busy || busyGroup || owner?.botId !== bot.id ||
+    !queuedStopMatchesDispatch(bot.id, threadId, expectedQueueIds, owner.dispatchId)
+  )) {
+    return { ok: false, status: 409, error: "The queued messages or their running turn changed." };
+  }
+  if ((owner && owner.botId !== bot.id) || (!owner && activeTurnOwners.instancesOn(threadId).length > 0)) {
+    return { ok: false, status: 409, error: "The running turn is no longer available to stop." };
+  }
+  const pending = owner || busyGroup ? undefined : pendingCredentialFallback.get(`${bot.id}:${threadId}`);
+  if (!owner && !pending) return { ok: true, stopped: false, refused: false, cancelledRuns: 0 };
+  const instance = owner ? registry.get(owner.selection.instanceId) : undefined;
+  if (owner && !instance) return { ok: false, status: 409, error: "The running turn is no longer available to stop." };
+  let cancelledRuns = 0;
+  try {
+    const hasSession = instance?.adapter.hasSession(threadId) === true;
+    if (!hasSession && (expectedQueueIds || busyGroup || owner?.driverLaunchStarted)) {
+      return { ok: false, status: 409, error: "The running turn is not available to stop yet." };
+    }
+
+    // Cancel only the scheduler receipt attached to the original dispatch.
+    // The scheduler does not call the provider in this path.
+    const routineRunId = owner?.routineRunId ?? pending?.routineRunId;
+    if (routineRunId && routines?.cancelRunForScopedStop(routineRunId, bot.id, threadId)) cancelledRuns = 1;
+    if (owner && !hasSession) owner.stoppedBeforeLaunch = true;
+    latchBotStop(bot.id, threadId);
+    closeOpenApprovals(threadId);
+    jobHost?.stopThread(bot.id, threadId);
+    if (owner && instance && hasSession) {
+      if (activeTurnOwners.forEvent(threadId, instance.instanceId)?.dispatchId !== owner.dispatchId) {
+        return { ok: false, status: 409, error: "The running turn changed before it could be stopped." };
+      }
+      await instance.adapter.interruptTurn(threadId);
+    }
+    return { ok: true, stopped: true, refused: false, cancelledRuns };
+  } catch (error) {
+    console.error(`scoped interrupt failed for thread ${threadId}:`, error);
+    return { ok: true, stopped: cancelledRuns > 0, refused: true, cancelledRuns };
+  }
+}
+
 /** Stop everything a bot is doing: the live turn on its in-flight thread (or
  * the room thread it is busy in), its open approvals, and its queued and
  * running routine runs.  Stop is this turn only: it latches nothing, so a
  * bot's next trigger or message starts work again (server/bot-stop-policy.ts).
- * The Stop button's route, the typed /stop and the iMessage /stop all
- * come through here so they cannot drift apart.
- *
- * With `expectedThreadId`, a stale request is refused before anything changes:
- * a Stop aimed at a task the bot has since left must not cancel unrelated
- * automation. */
-async function interruptBot(
-  bot: BotRecord,
-  options: { expectedThreadId?: string } = {},
-): Promise<InterruptBotOutcome> {
-  const expectedThreadId = options.expectedThreadId;
+ * The unscoped route and both typed /stop surfaces use this behavior.
+ */
+async function interruptBot(bot: BotRecord): Promise<InterruptBotOutcome> {
   let stopped = false;
   let refused = false;
   let cancelledRunCount = 0;
-  // Validate the target thread before mutating anything: a stale Stop
-  // request must not cancel unrelated automation or snooze the bot.  The
-  // live thread is the room thread when the bot is busy in a group,
-  // otherwise the bot's in-flight (or visible) thread.
   const interruptBusyGroup = store.groups.find((g) => g.busyBotId === bot.id);
   const interruptLiveThreadId = interruptBusyGroup
     ? interruptBusyGroup.threadId
     : (bot.inflightThreadId ?? bot.threadId);
-  if (expectedThreadId !== undefined && interruptLiveThreadId !== expectedThreadId) {
-    return {
-      ok: false,
-      status: 409,
-      error: interruptBusyGroup
-        ? `this bot is working in channel ${interruptBusyGroup.id}`
-        : "the bot switched tasks before it could be interrupted",
-    };
-  }
   if (routines) {
-    // Validate routine conflicts before mutating anything: cancelling
-    // first and rejecting after would leave the manual turn the user tried
-    // to stop still running while unrelated automation was already
-    // cancelled.
-    if (expectedThreadId !== undefined) {
-      const botRuns = routines.listRuns().filter(
-        (run) =>
-          !run.coalescedInto &&
-          run.botId === bot.id &&
-          ["queued", "running", "waiting"].includes(run.status),
-      );
-      const runInOtherThread = botRuns.find((run) => run.threadId && run.threadId !== expectedThreadId);
-      if (runInOtherThread && !botRuns.some((run) => run.threadId === expectedThreadId)) {
-        return { ok: false, status: 409, error: "this bot is running a routine in another conversation" };
-      }
-    }
     // Cancel all active and queued routine runs for this bot.  Stop is
     // this turn: nothing is latched, so the next schedule or webhook starts
     // the bot again exactly as it would have before the Stop.
@@ -4165,26 +4196,11 @@ async function interruptBot(
     }
   }
   if (!routines) jobHost?.stopThread(bot.id, interruptLiveThreadId);
-  // Latch the stop before anything is awaited.  The driver may settle the
-  // turn the instant it is killed, so the turn.completed fold can run
-  // before this handler resumes — if the latch were set after the await,
-  // the fold would already have failed over to the next engine.
-  const latchStop = (threadId: string) => {
-    const turnKey = `${bot.id}:${threadId}`;
-    stoppedTurns.add(turnKey);
-    // the user ended this request, so the next message starts the saved
-    // chain from the top rather than resuming mid-chain
-    fallbackAttemptByTurn.delete(turnKey);
-    clearCredentialFallback(turnKey, "The fallback was cancelled");
-    activeTurnOwners.failFallback(threadId, "The fallback was cancelled", bot.id);
-    pendingMemberFallback.delete(threadId);
-  };
-  // a bot busy in a ROOM is running on the room's thread — stopping it
-  // from its own chat must reach that turn, not just the 1:1 thread
-  // (interruptBusyGroup was already validated against expectedThreadId above)
+  // Latch each interruption before calling its provider, which may settle
+  // the turn immediately and otherwise trigger a fallback.
   const busyGroup = interruptBusyGroup;
   if (busyGroup) {
-    latchStop(busyGroup.threadId);
+    latchBotStop(bot.id, busyGroup.threadId);
     const groupOutcome = await interruptThreadEverywhere(busyGroup.threadId);
     if (groupOutcome.stopped) stopped = true;
     if (groupOutcome.refused) refused = true;
@@ -4193,7 +4209,7 @@ async function interruptBot(
   // A turn started on one task keeps running while the user reads another,
   // so the live thread — not the visible one — is what has to be stopped.
   const liveThreadId = bot.inflightThreadId ?? bot.threadId;
-  latchStop(liveThreadId);
+  latchBotStop(bot.id, liveThreadId);
   const liveOutcome = await interruptThreadEverywhere(liveThreadId);
   if (liveOutcome.stopped) stopped = true;
   if (liveOutcome.refused) refused = true;
@@ -4509,6 +4525,7 @@ type PendingCredentialFallback = {
   userMessage: Message;
   selection: ModelSelection;
   runOn?: RoutineRunOn;
+  routineRunId?: string;
   receipt: FallbackAttemptReceipt;
 };
 const pendingCredentialFallback = new Map<string, PendingCredentialFallback>();
@@ -5500,9 +5517,10 @@ async function launchFallbackTurn(input: {
   pick: TurnFallbackPick;
   chain: ModelSelection[] | undefined;
   runOn: RoutineRunOn | undefined;
+  routineRunId?: string;
   receipt: FallbackAttemptReceipt;
 }): Promise<void> {
-  const { botId, threadId, userMessage, chain, runOn } = input;
+  const { botId, threadId, userMessage, chain, runOn, routineRunId } = input;
   const key = `${botId}:${threadId}`;
   const text = userMessage.text || "";
   const note = (name: string) =>
@@ -5573,12 +5591,13 @@ async function launchFallbackTurn(input: {
         automationSource: userMessage.automationSource,
         unattended: isUnattended(botId),
         runOn,
+        routineRunId,
         fallbackReceipt: receipt,
         onDispatchError: (message) => advance(message, true),
       });
     } catch (error) {
       if (isExternalCredentialPendingError(error)) {
-        waitForFallbackCredential({ botId, threadId, text, userMessage, selection, runOn, receipt });
+        waitForFallbackCredential({ botId, threadId, text, userMessage, selection, runOn, receipt, routineRunId });
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
@@ -6727,6 +6746,7 @@ bus.subscribe((event: RuntimeEvent) => {
             pick: fallbackPick,
             chain: fallbackChain,
             runOn: settledOwner?.computerInputs?.runOn,
+            routineRunId: settledOwner?.routineRunId,
             receipt: openFallbackReceipt(event.threadId, fallbackLabel),
           });
         } else if (routineRun?.status !== "failed" && !commandTurn && (
@@ -7468,6 +7488,7 @@ async function startTurn(
     /** Cloud routines run the whole agent inside the bot's Box VM instead
      * of merely mounting that VM's computer tools on the bot's provider. */
     runOn?: RoutineRunOn;
+    routineRunId?: string;
     /** Lets the system prompt put externally supplied payloads behind an
      * explicit untrusted-data boundary without changing ordinary chat. */
     automationSource?: TurnAutomationSource;
@@ -7934,6 +7955,7 @@ async function startTurn(
     fallbackReceipt: opts?.fallbackReceipt,
     computerInputs: turnComputerInputs(bot, opts?.runOn),
     automationSource: opts?.automationSource,
+    routineRunId: opts?.routineRunId,
   });
   turnUsage.delete(threadId);
   turnStats.begin(threadId);
@@ -7962,6 +7984,7 @@ async function startTurn(
     const dispatchStillCurrent = (): boolean => {
       const owner = activeTurnOwners.forEvent(threadId, instanceId);
       if (owner?.dispatchId !== dispatchOwner.dispatchId) return false;
+      if (owner.stoppedBeforeLaunch) throw new Error("The turn was stopped before launch");
       // A provider this turn holds was turned off before it reached the
       // engine.  The interrupt had no session to reach, so stop here; the
       // catch below unwinds the turn, since no turn.completed will follow.
@@ -8795,6 +8818,7 @@ async function startTurn(
       }
       attemptLocation = turnAttemptLocation(instance.driverKind, dispatchOwner.localVm);
       dispatchOwner.fallbackReceipt?.recordLocation(attemptLocation);
+      dispatchOwner.driverLaunchStarted = true;
       const started = await instance.adapter.sendTurn(turnInput);
       awaitingCompletion = started.dispatched !== false;
       // The engine's turn id is known only now, so the mounted job turn is
@@ -9059,6 +9083,7 @@ routines = new RoutineManager({
       threadId,
       runOn,
       automationSource: triggerSource,
+      routineRunId: turnOpts?.routineRunId,
       onDispatchError,
       ephemeralDispatch: turnOpts?.ephemeralDispatch,
       toolPolicy: turnOpts?.toolPolicy,
@@ -12691,6 +12716,7 @@ function drainCredentialFallbacks(): void {
       threadId: entry.threadId,
       modelSelection: entry.selection,
       runOn: entry.runOn,
+      routineRunId: entry.routineRunId,
       fallbackReceipt: entry.receipt,
       automationSource: entry.userMessage.automationSource,
       unattended: isUnattended(entry.botId),
@@ -17692,6 +17718,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           }
           const queued = queueSteeredMessage(bot, text, {
             threadId: expectedThreadId,
+            stopDispatchId: activeTurnOwners.forEvent(expectedThreadId)?.dispatchId,
             clientNonce,
             replyToId: replyTo?.id,
             prompt: turnPrompt,
@@ -17846,6 +17873,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         if (bot.busy || holdForUpdate) {
           const queued = queueSteeredMessage(bot, text, {
             threadId: targetThreadId,
+            stopDispatchId: activeTurnOwners.forEvent(targetThreadId)?.dispatchId,
             clientNonce,
             replyToId: replyTo?.id,
             prompt: turnPrompt,
@@ -18138,18 +18166,31 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
     m = path.match(/^\/api\/bots\/([\w-]+)\/interrupt$/);
     if (m && method === "POST") {
+      const rawBody = await readBody(req);
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
-      const rawBody = await readBody(req);
       if (rawBody !== null && (typeof rawBody !== "object" || Array.isArray(rawBody))) {
         return json(res, 400, { error: "body must be a JSON object" });
       }
       const body = rawBody ?? {};
-      const expectedThreadId = body.threadId;
-      if (expectedThreadId !== undefined && (typeof expectedThreadId !== "string" || !/^[\w-]+$/.test(expectedThreadId))) {
-        return json(res, 400, { error: "threadId must be a task id" });
+      const id = z.string().regex(/^[\w-]+$/);
+      const target = z.union([
+        id,
+        // A host that only knows the string form refuses this body before Stop.
+        z.object({
+          id,
+          expectedQueueIds: z.array(id).nonempty().refine((ids) => new Set(ids).size === ids.length),
+        }).strict(),
+      ]).optional().safeParse(body.threadId);
+      if (!target.success) return json(res, 400, { error: "Stop needs a task ID or a task with distinct queue IDs." });
+      let outcome: InterruptBotOutcome;
+      if (typeof target.data === "object") {
+        outcome = await interruptBotThread(bot, target.data.id, target.data.expectedQueueIds);
+      } else if (target.data !== undefined) {
+        outcome = await interruptBotThread(bot, target.data);
+      } else {
+        outcome = await interruptBot(bot);
       }
-      const outcome = await interruptBot(bot, { expectedThreadId });
       if (!outcome.ok) return json(res, outcome.status, { error: outcome.error });
       // refused only matters when nothing stopped: a driver that threw while another
       // owner succeeded is not something to put in front of the user.

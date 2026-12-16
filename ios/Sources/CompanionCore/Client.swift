@@ -1997,7 +1997,7 @@ public struct CompanionClient: Sendable {
         ))
     }
 
-    /// Stops the captured conversation. The host drains its own queue order.
+    /// Stops the captured bot turn so its queue can drain in order.
     public func stopTurnForQueuedMessages(_ target: MacQueuedThreadStopTarget) async throws {
         struct StopReceipt: Decodable {
             let ok: Bool
@@ -2005,13 +2005,13 @@ public struct CompanionClient: Sendable {
             let refused: Bool
         }
         let conversation = target.conversation
-        let path: String
-        switch conversation.destination {
-        case .bot(let id): path = "/api/bots/\(id)/interrupt"
-        case .room(let id): path = "/api/groups/\(id)/interrupt"
+        guard case .bot(let id) = conversation.destination else {
+            throw APIError.transport("Stopping for queued messages is available for bot conversations.")
         }
+        // Hosts that only accept a string threadId refuse this object before stopping.
+        let thread: [String: Any] = ["id": conversation.threadId, "expectedQueueIds": target.queueIDs]
         let receipt = try await send(
-            try makeRequest("POST", path, body: ["threadId": conversation.threadId]),
+            try makeRequest("POST", "/api/bots/\(id)/interrupt", body: ["threadId": thread]),
             as: StopReceipt.self
         )
         guard receipt.ok, receipt.stopped, !receipt.refused else {

@@ -100,6 +100,23 @@ final class MacSidebarOrganizationTests: XCTestCase {
         XCTAssertTrue(groups.isEmpty)
     }
 
+    func testSectionDragRequiresTheSameDisplayedNamesInTheSameOrder() {
+        let shown = ["Work", "Home", "Inbox"]
+        let first = IndexSet(integer: 0)
+        XCTAssertEqual(
+            MacSidebarOrganization.sectionOrderAfterMove(displayed: shown, current: shown, from: first, to: 3),
+            ["Home", "Inbox", "Work"]
+        )
+        for changed in [["New", "Work", "Home", "Inbox"], ["Home", "Work", "Inbox"], ["Team", "Home", "Inbox"]] {
+            XCTAssertNil(MacSidebarOrganization.sectionOrderAfterMove(displayed: shown, current: changed, from: first, to: 3))
+        }
+        XCTAssertNil(MacSidebarOrganization.sectionOrderAfterMove(
+            displayed: shown, current: shown, from: IndexSet(integer: 3), to: 0
+        ))
+        XCTAssertNil(MacSidebarOrganization.sectionOrderAfterMove(displayed: shown, current: shown, from: first, to: 4))
+        XCTAssertNil(MacSidebarOrganization.sectionOrderAfterMove(displayed: shown, current: shown, from: first, to: 1))
+    }
+
     func testNativePreferencesRestoreManualBotAndSectionOrderOnReopen() throws {
         let suite = "MacSidebarOrganizationTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

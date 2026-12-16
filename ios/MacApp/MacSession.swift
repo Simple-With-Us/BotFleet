@@ -3856,9 +3856,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard let bot = activeBot, bot.id.utf8.elementsEqual(botID.utf8), bot.busy == true,
                   !state.rooms.contains(where: { $0.busyBotId?.utf8.elementsEqual(botID.utf8) == true }) else { return nil }
             return bot.inflightThreadId ?? bot.threadId
-        case .room(let roomID):
-            guard let room = activeRoom, room.id.utf8.elementsEqual(roomID.utf8), room.isWorking else { return nil }
-            return room.threadId
+        case .room:
+            // Room sends do not return a host queue snapshot for a guarded
+            // stop. The regular conversation Stop remains available.
+            return nil
         }
     }
 
@@ -4269,11 +4270,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Drag the sidebar's sections into a new order and save it.  Only the
     /// named sections move: the plain Bots and Rooms groups keep their
     /// places after them, so a drag that starts or ends there is refused.
-    func moveSidebarSections(from source: IndexSet, to destination: Int) async {
-        let sectionCount = sidebarSectionNames.count
-        guard source.allSatisfy({ $0 < sectionCount }), (0...sectionCount).contains(destination) else { return }
-        var names = sidebarSectionNames
-        names.move(fromOffsets: source, toOffset: destination)
+    func moveSidebarSections(from source: IndexSet, to destination: Int, displayed: [String]) async {
+        guard let names = MacSidebarOrganization.sectionOrderAfterMove(
+            displayed: displayed, current: sidebarSectionNames, from: source, to: destination
+        ) else { return }
         await saveSidebarSectionOrder(names)
     }
 

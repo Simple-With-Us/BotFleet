@@ -172,9 +172,11 @@ struct MacSidebarView: View {
     #endif
 
     var body: some View {
+        let groups = session.sidebarGroups
+        let displayedSections = groups.filter { $0.id.hasPrefix("section:") }.map(\.title)
         VStack(spacing: 0) {
             List(selection: $session.selection) {
-                if session.sidebarGroups.isEmpty {
+                if groups.isEmpty {
                     Section("Bots") {
                         Text("No bots loaded")
                             .font(.subheadline)
@@ -186,7 +188,7 @@ struct MacSidebarView: View {
                 // The groups are the shared ones:  the phone and the desktop
                 // app put bots and rooms in sections too, and the rules that
                 // decide it live in CompanionCore, so every surface agrees.
-                ForEach(session.sidebarGroups) { group in
+                ForEach(groups) { group in
                     Section {
                         ForEach(group.bots) { bot in
                             // The pill and the mascot expression come from ONE
@@ -241,7 +243,9 @@ struct MacSidebarView: View {
                     }
                 }
                 .onMove { source, destination in
-                    session.withCurrentSidebar { await $0.moveSidebarSections(from: source, to: destination) }
+                    session.withCurrentSidebar {
+                        await $0.moveSidebarSections(from: source, to: destination, displayed: displayedSections)
+                    }
                 }
             }
             .listStyle(.sidebar)

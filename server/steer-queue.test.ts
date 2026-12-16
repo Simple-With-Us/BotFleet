@@ -25,6 +25,7 @@ import {
   dropSteeredMessagesForBot,
   queueSteeredMessage,
   queuedMessageIdsForBot,
+  queuedStopMatchesDispatch,
   restoreSteeredEntries,
   setSteerQueueObserver,
   snapshotSteerQueue,
@@ -35,6 +36,7 @@ import {
   type SteerStore,
 } from "./steer-queue.ts";
 import type { BotRecord, Message } from "./store.ts";
+import type { JsonObject } from "./schema.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
@@ -82,6 +84,30 @@ function fakeStore(bots: BotRecord[]): SteerStore & { messages: Message[] } {
 }
 
 describe("steer-queue module", () => {
+  it("only lets a captured queue id stop the dispatch it waited behind", () => {
+    const bot = fakeBot("captured-bot", "captured-thread", true);
+    const store = fakeStore([bot]);
+    const lead = queueSteeredMessage(bot, "first batch", { linqChatId: "fixture-chat", stopDispatchId: 7 });
+    const tail = queueSteeredMessage(bot, "still queued", { stopDispatchId: 7 });
+    try {
+      expect(queuedStopMatchesDispatch(bot.id, bot.threadId, [lead.id, tail.id], 7)).toBe(true);
+      expect(queuedStopMatchesDispatch("other-bot", bot.threadId, [tail.id], 7)).toBe(false);
+      expect(queuedStopMatchesDispatch(bot.id, "other-thread", [tail.id], 7)).toBe(false);
+      bot.busy = false;
+      const start = vi.fn(() => { bot.busy = true; });
+      drainSteeredMessages(store, start);
+      expect(start).toHaveBeenCalledOnce();
+      expect(queuedMessageIdsForBot(bot.id)).toEqual([tail.id]);
+      expect(queuedStopMatchesDispatch(bot.id, bot.threadId, [lead.id, tail.id], 7)).toBe(false);
+      expect(queuedStopMatchesDispatch(bot.id, bot.threadId, [tail.id], 8)).toBe(false);
+      restoreSteeredEntries(takeSteeredEntries((botId) => botId === bot.id));
+      expect(queuedMessageIdsForBot(bot.id)).toEqual([tail.id]);
+      expect(queuedStopMatchesDispatch(bot.id, bot.threadId, [tail.id], 7)).toBe(false);
+    } finally {
+      dropSteeredMessagesForBot(bot.id);
+    }
+  });
+
   it("asks the user what to do only once the backlog reaches the threshold", () => {
     expect(steerBacklogInstruction(0)).toBeNull();
     expect(steerBacklogInstruction(STEER_BACKLOG_THRESHOLD - 1)).toBeNull();
@@ -500,10 +526,11 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
   let stopGate: string;
   let stopRpcDump: string;
 
-  /** the flat command payloads these tests POST/PATCH */
-  type ApiBody = Record<string, string | boolean | { instanceId: string; model: string }>;
-
-  const api = async (method: string, path: string, body?: ApiBody): Promise<{ status: number; body: any }> => {
+  const api = async (
+    method: string,
+    path: string,
+    body?: JsonObject,
+  ): Promise<{ status: number; body: any }> => {
     const res = await fetch(`${BASE}${path}`, {
       method,
       headers: body ? { "content-type": "application/json" } : undefined,
@@ -544,6 +571,7 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
     writeFileSync(
       join(home, ".botfleet", "config.json"),
       JSON.stringify({
+        conversationMode: "projects",
         instances: {
           steer: {
             driver: "grokAgent",
@@ -704,4 +732,118 @@ describe("steer-queue e2e (fake ACP fleet)", () => {
     },
     60_000,
   );
+
+  it.each(["same", "other"] as const)(
+    "keeps the replacement on the %s thread running after a stale queued Stop",
+    async (destination) => {
+      rmSync(stopGate, { force: true });
+      rmSync(stopRpcDump, { force: true });
+      const bot = await newBot("steerStop", "Guarded Stop");
+      const base = `/api/bots/${bot.id}`;
+      const created = await api("POST", `${base}/tasks`, { title: "Current Conversation" });
+      expect(created.status).toBe(201);
+      const threadId: string = created.body.task.threadId;
+      const otherThread: string = bot.threadId;
+      const messages = `${base}/messages`;
+      const interrupt = `${base}/interrupt`;
+      const replacementText = `follow-up on the ${destination} thread`;
+      try {
+        expect((await api("POST", messages, { text: "original held turn" })).status).toBe(202);
+        await until(async () => {
+          try {
+            return readFileSync(stopRpcDump, "utf8").includes("session/prompt");
+          } catch {
+            return false;
+          }
+        }, "the original prompt");
+
+        if (destination === "other") {
+          const other = await api("POST", `${base}/threads/${otherThread}/messages`, { text: replacementText });
+          expect(other.body).toMatchObject({ queued: true, threadId: otherThread });
+        }
+        const queued = await api("POST", messages, {
+          text: destination === "same" ? replacementText : "follow-up still waiting on original thread",
+          busyDelivery: "queue",
+        });
+        expect(queued.body).toMatchObject({ queued: true, threadId, queueId: expect.any(String) });
+        const guarded = { threadId: { id: threadId, expectedQueueIds: [queued.body.queueId] } };
+        expect((await api("POST", interrupt, {
+          threadId: { id: threadId, expectedQueueIds: [queued.body.queueId, queued.body.queueId] },
+        })).status).toBe(400);
+        expect((await api("POST", interrupt, guarded)).body).toMatchObject({ ok: true, stopped: true });
+
+        const replacementThread = destination === "same" ? threadId : otherThread;
+        await until(async () => {
+          const snapshot = await botById(bot.id);
+          if (!snapshot.busy || snapshot.inflightThreadId !== replacementThread) return false;
+          return destination === "other" || snapshot.messages.some(
+            (message: Message) => message.role === "user" && message.text === replacementText,
+          );
+        }, "the replacement turn");
+        const stale = await api("POST", interrupt, guarded);
+        expect(stale.status).toBe(409);
+        expect(await botById(bot.id)).toMatchObject({ busy: true, inflightThreadId: replacementThread });
+
+        writeFileSync(stopGate, "open");
+        await until(async () => !(await botById(bot.id)).busy, "the replacement reply");
+        const transcript = await api("GET", `/api/threads/${replacementThread}/messages?limit=200`);
+        const replies = echoes(transcript.body);
+        expect(replies).toHaveLength(1);
+        expect(replies[0].text).toContain(replacementText);
+      } finally {
+        writeFileSync(stopGate, "open");
+        await api("DELETE", base);
+      }
+    },
+    60_000,
+  );
+
+  it("cancels the scoped routine receipt and lets another routine on the same thread run", async () => {
+    rmSync(stopGate, { force: true });
+    rmSync(stopRpcDump, { force: true });
+    const bot = await newBot("steerStop", "Routine Stop");
+    const routineIds: string[] = [];
+    const runRoutine = async (name: string) => {
+      const make = await api("POST", "/api/routines", {
+        name, prompt: name, botId: bot.id, runOn: "bot", enabled: false,
+        schedule: { type: "daily", time: "10:00", weekdays: [1] },
+      });
+      expect(make.status).toBe(201);
+      routineIds.push(make.body.routine.id);
+      const run = await api("POST", `/api/routines/${make.body.routine.id}/run`, {});
+      expect(run.status).toBe(201);
+      return String(run.body.run.id);
+    };
+    const runById = async (id: string) => (await api("GET", "/api/routines")).body.runs.find(
+      (run: { id: string }) => run.id === id,
+    );
+    try {
+      const first = await runRoutine("Original scoped routine");
+      await until(async () => {
+        try {
+          return readFileSync(stopRpcDump, "utf8").includes("session/prompt");
+        } catch {
+          return false;
+        }
+      }, "the original routine prompt");
+      const original = await runById(first);
+      const second = await runRoutine("Unrelated queued routine");
+      expect(await runById(second)).toMatchObject({ status: "queued" });
+
+      const stopped = await api("POST", `/api/bots/${bot.id}/interrupt`, { threadId: original.threadId });
+      expect(stopped.body).toMatchObject({ ok: true, stopped: true });
+      expect(await runById(first)).toMatchObject({
+        status: "cancelled", outcomeCode: "cancelled", failurePhase: "lifecycle",
+      });
+      await until(async () => (await runById(second)).status === "running", "the unrelated routine starting");
+      const successor = await runById(second);
+      expect(successor.threadId).toBe(original.threadId);
+      writeFileSync(stopGate, "open");
+      await until(async () => (await runById(second)).status === "completed", "the unrelated routine completing");
+    } finally {
+      writeFileSync(stopGate, "open");
+      for (const id of routineIds) await api("DELETE", `/api/routines/${id}`);
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  }, 60_000);
 });

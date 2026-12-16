@@ -97,6 +97,8 @@ class JournaledQueues extends Map<string, QueueEntry> {
 }
 
 const queues = new JournaledQueues(); // threadId → waiting sends
+// A restored send remains queued, but its original live dispatch cannot be stopped.
+const queuedBehindDispatch = new WeakMap<QueuedItem, number>();
 
 let onQueueChanged: (() => void) | null = null;
 /** While a drain pass runs, the journal is written once at its end: a send
@@ -158,6 +160,7 @@ export function queueSteeredMessage(
     threadId?: string;
     automationSource?: Message["automationSource"];
     relayed?: boolean;
+    stopDispatchId?: number;
   } = {},
 ): { id: string } {
   // A per-context send holds its words against its own thread, not the
@@ -179,9 +182,25 @@ export function queueSteeredMessage(
   if (options.fileComments?.length) item.fileComments = options.fileComments;
   if (options.clientNonce) item.clientNonce = options.clientNonce;
   if (options.relayed) item.relayed = true;
+  if (options.stopDispatchId !== undefined) queuedBehindDispatch.set(item, options.stopDispatchId);
   items.push(item);
   queues.set(threadId, { botId: bot.id, items });
   return { id };
+}
+
+/** Every captured id must still be waiting behind the exact dispatch. */
+export function queuedStopMatchesDispatch(
+  botId: string,
+  threadId: string,
+  expectedIds: readonly string[],
+  dispatchId: number,
+): boolean {
+  const entry = queues.get(threadId);
+  if (!entry || entry.botId !== botId || !expectedIds.length) return false;
+  const matchingIds = new Set(
+    entry.items.filter((item) => queuedBehindDispatch.get(item) === dispatchId).map((item) => item.messageId),
+  );
+  return expectedIds.every((id) => matchingIds.has(id));
 }
 
 /** Pending sends at which a drained turn stops guessing an order.  Under it a
