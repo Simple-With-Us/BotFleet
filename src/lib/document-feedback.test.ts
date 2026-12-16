@@ -41,6 +41,8 @@ describe("attachments eligible for document feedback", () => {
       "/api/attachments/report.txt",
       route.replace(".txt", ".svg"),
       route.replace(".txt", ".pdf"),
+      ...["\t", "\r", "\n", "\u0085", "\u2028", "\u2029"].map((separator) =>
+        path.replace("store", "sto" + separator + "re")),
     ];
     expect(attachedDocuments(unsafe.map(prompt))).toEqual([]);
   });

@@ -13,7 +13,7 @@ export const MAX_DOCUMENT_BYTES = 256 * 1024;
 export type AttachedDocument = { path: string; name: string };
 
 function documentName(path: string): string | undefined {
-  if (path.length > 4096 || /[\r\n\t]/.test(path)) return;
+  if (path.length > 4096 || /[\p{Cc}\u2028\u2029]/u.test(path)) return;
   if (path.startsWith(DOCUMENT_ROUTE)) {
     const name = path.slice(DOCUMENT_ROUTE.length);
     return DOCUMENT_NAME.test(name) ? name : undefined;
