@@ -40,7 +40,7 @@ cutover (BF-2498), signing/TCC (BF-2499).
 |---|---|
 | `server/drivers/claude.ts`, `codex.ts`, `pi.ts`, `antigravity.ts`, `droid` (acp), `cursor` (acp), `kimi` (acp), `qwen` (acp), `hermes` (acp), `deepseek` (acp) | Native runners BF-2482; quirks actors BF-2505 |
 | `server/drivers/acp/core.ts`, `init-deadline.ts`, `prompt-budget.ts`, `turn-mcp.ts`, `dsh-acp-bridge.ts`, `opencode-go.ts`, `muse-msp-bridge.ts`, `muse.ts` (acp), `mcode.ts` (acp), `grok.ts` (acp), `dsh.ts`, `dsh-mcp.ts`, `native.ts` | `ACPActor` BF-2505 |
-| `server/drivers/minimax.ts`, `openai-compat.ts`, `model-discovery.ts`, `chat-completions/{credentials,errors,loop,pricing,replay-cap,usage}.ts`, `local-inject.ts`, `grok.ts` (chat-completions replay), `boxagent.ts` | Direct LLM clients BF-2506; chat-completions loop → `EngineDriver` BF-2504 |
+| `server/drivers/minimax.ts`, `openai-compat.ts`, `model-discovery.ts`, `chat-completions/{credentials,errors,loop,pricing,replay-cap,sse,usage}.ts`, `local-inject.ts`, `lm-studio-context.ts`, `grok.ts` (chat-completions replay), `boxagent.ts` | Direct LLM clients BF-2506; chat-completions loop → `EngineDriver` BF-2504 |
 | `server/drivers/antigravity-models.ts`, `claude-models.ts`, `codex-catalog.ts`, `engine-command-{allowlists,discovery,commands,cache}.ts`, `cursor-engine-commands.ts`, `prompt-split.ts`, `retry.ts`, `builtIn.ts` | `EngineDriver` support BF-2504; catalogs → model metadata BF-2507 |
 | `server/drivers/{agents-proxy,dweb-proxy,phone-proxy,qdrant-proxy}.ts` | MCP-lane proxies → `EngineDriver` tool lane BF-2504; `phone-proxy` (Android USB) retired, no Mac story |
 | `server/drivers/cli-wrapper.ts` | Generic CLI wrapper → `EngineDriver` BF-2507 |
