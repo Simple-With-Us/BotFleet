@@ -12,35 +12,16 @@ public enum ChatAttachmentKind: String, Sendable, Equatable {
 
 /// One file waiting to be uploaded, then folded into the prompt.
 public struct PendingChatAttachment: Sendable, Identifiable, Equatable, Hashable {
-    public struct LocalSource: Sendable {
-        private let path: String
-        private let context: String
-
-        public init?(fileURL: URL, context: String) {
-            let host = fileURL.host?.lowercased() ?? ""
-            guard fileURL.isFileURL, host.isEmpty || host == "localhost",
-                  fileURL.path.hasPrefix("/"), !fileURL.path.utf8.contains(0), !context.isEmpty else { return nil }
-            path = fileURL.path
-            self.context = context
-        }
-
-        public func path(in context: String) -> String? {
-            self.context.utf8.elementsEqual(context.utf8) ? path : nil
-        }
-    }
-
     public let id: UUID
     public var name: String
     public var mime: String
     public var data: Data
-    public let localSource: LocalSource?
 
-    public init(id: UUID = UUID(), name: String, mime: String, data: Data, localSource: LocalSource? = nil) {
+    public init(id: UUID = UUID(), name: String, mime: String, data: Data) {
         self.id = id
         self.name = name
         self.mime = mime
         self.data = data
-        self.localSource = localSource
     }
 
     public var kind: ChatAttachmentKind {

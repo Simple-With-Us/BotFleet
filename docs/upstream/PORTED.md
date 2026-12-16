@@ -120,10 +120,10 @@ The [published desktop changelog](https://docs.openmausbot.com/docs/changelog) l
 | Published Versions | BotFleet Change | Limits and Evidence |
 |---|---|---|
 | 0.1.140, 0.1.141, 0.1.158, 0.1.178 | Input methods keep control of candidate confirmation and dismissal in Find, the command palette, renaming and chat composition. | `CompositionKeys.test.tsx` exercises both active composition and the WebKit confirmation key.  Ordinary keys still dispatch actions. |
-| 0.1.201 | Previous and Next follow the current conversation’s images. | Desktop and web use stored attachment references.  Mac and iPhone also use available transcript screenshots.  The native Mac can show inline screenshots offline.  A paired image still requires its owning host. |
+| 0.1.201 | Previous and Next follow the current conversation’s images. | Web and Electron use stored attachment references.  iPhone also uses available transcript screenshots.  BF-2800 covers native Mac previews and their local store.  A paired image still requires its owning host. |
 | 0.1.202–0.1.204 | Preserve the native context window for an exact LM Studio model and identify throttled usage reads. | Additional model discovery stays on the local LM Studio listener.  A provider’s HTTP 429 on a balance request gives no evidence that the account is empty. |
 | 0.1.205 | Read compatible provider streams with split UTF-8 data, mixed line endings, single-line events and multiline payloads. | Isolated byte streams cover completion, cancellation and oversized frames.  No provider account is required. |
-| 0.1.206 | Copy Full Path is available for files the user explicitly chose on Mac. | The action only copies local picker metadata in the originating conversation.  A remote attachment or pasted string cannot become a local file reference. |
+| 0.1.206 | BF-2800 tracks Copy Full Path for files chosen on Mac. | The action must only copy local picker metadata in the originating conversation.  A remote attachment or pasted string cannot become a local file reference. |
 
 Other product decisions remain separate.  Ad placements, automatic app permissions, account integrations, hosted workspaces and paid media are outside these changes.  Native diagram rendering, full localization, shared plan pages, reusable skill review, cross-bot routines and standalone Mac attachment transport still need individual implementation or acceptance evidence.
 

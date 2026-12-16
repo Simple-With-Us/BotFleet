@@ -40,20 +40,6 @@ final class ConversationImageReliabilityTests: XCTestCase {
         }
     }
 
-    func testLocalFileCopyScopeSurvivesRestoringTheAttachmentDraft() throws {
-        let source = try XCTUnwrap(PendingChatAttachment.LocalSource(
-            fileURL: URL(fileURLWithPath: "/Users/example/Selected Notes.txt"), context: "local/room/alpha"
-        ))
-        let item = PendingChatAttachment(name: "Selected Notes.txt", mime: "text/plain", data: Data([65]), localSource: source)
-        let restored = ComposerSendRecovery.restoredQueuedAttachments(current: [], restored: [item])
-        XCTAssertEqual(restored.first?.localSource?.path(in: "local/room/alpha"), "/Users/example/Selected Notes.txt")
-        XCTAssertNil(restored.first?.localSource?.path(in: "remote/room/alpha"))
-        XCTAssertNil(restored.first?.localSource?.path(in: "local/room/beta"))
-        XCTAssertNil(PendingChatAttachment.LocalSource(
-            fileURL: try XCTUnwrap(URL(string: "https://example.invalid/notes.txt")), context: "local/room/alpha"
-        ))
-    }
-
     func testDeepSeekReadThrottleUsesOnlyAnExactProviderStatus() throws {
         let decoder = JSONDecoder()
         let quota = try decoder.decode(QuotasSnapshot.self, from: Data(#"{"deepseek":{"availability":"unknown","httpStatus":429}}"#.utf8))

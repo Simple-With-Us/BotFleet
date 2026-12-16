@@ -6,7 +6,6 @@ import UniformTypeIdentifiers
 struct MacTranscriptScreenshotView: View {
     var message: Message
     var threadId: String
-    let onPreview: () -> Void
     @EnvironmentObject private var session: MacSession
     @State private var isExpanded = false
 
@@ -15,7 +14,7 @@ struct MacTranscriptScreenshotView: View {
             DisclosureGroup(isExpanded: $isExpanded) {
                 if isExpanded {
                     if let target = session.composerTarget, target.threadId == threadId {
-                        ScreenshotDetail(message: message, target: target, isExpanded: $isExpanded, onPreview: onPreview)
+                        ScreenshotDetail(message: message, target: target, isExpanded: $isExpanded)
                             .id(target)
                     } else {
                         Text("Screenshot Unavailable").foregroundStyle(.secondary)
@@ -51,7 +50,6 @@ private struct ScreenshotDetail: View {
     var message: Message
     var target: MacSession.ComposerTarget
     @Binding var isExpanded: Bool
-    let onPreview: () -> Void
     @EnvironmentObject private var session: MacSession
     @State private var phase = Phase.loading
     @State private var attempt = 0
@@ -66,14 +64,10 @@ private struct ScreenshotDetail: View {
         VStack(alignment: .leading, spacing: 6) {
             switch phase {
             case .ready(let pixels):
-                Button(action: onPreview) {
-                    Image(pixels.thumbnail, scale: 1, label: Text("Captured screenshot"))
-                        .resizable()
-                        .scaledToFit()
-                        .frame(maxHeight: 380)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open Screenshot Preview")
+                Image(pixels.thumbnail, scale: 1, label: Text("Captured screenshot"))
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: 380)
                 Button("Copy Image", systemImage: "doc.on.doc") {
                     guard isExpanded, session.composerTarget == target else { return }
                     let pasteboard = NSPasteboard.general

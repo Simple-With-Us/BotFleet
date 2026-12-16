@@ -589,15 +589,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation: UUID
         let destination: SidebarSelection
         let threadId: String
-
-        var attachmentContext: String {
-            let owner: String
-            switch destination {
-            case .bot(let id): owner = "bot/\(id)"
-            case .room(let id): owner = "room/\(id)"
-            }
-            return "\(generation.uuidString)/\(owner)/\(threadId)"
-        }
     }
 
     var composerTarget: ComposerTarget? {
@@ -845,36 +836,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let data = try await client.image(threadId: target.threadId, messageId: messageID, usesCache: false)
         guard composerTarget == target && !Task.isCancelled else { return nil }
         historicalImageCache[cacheKey] = data
-        return data
-    }
-
-    func conversationImages(for target: ComposerTarget) -> [ConversationImage] {
-        guard composerTarget == target, status.isConnected else { return [] }
-        let leaf = activeBot.flatMap { $0.threadId == target.threadId ? $0.activeLeafId : nil }
-        let transcript = state.visibleTranscript(forThread: target.threadId, activeLeafId: leaf)
-        return ConversationImage.ordered(in: transcript, includesHostedImages: transcriptHarness(for: target) != nil)
-    }
-
-    func conversationImageData(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
-        guard !Task.isCancelled, conversationImages(for: target).contains(reference),
-              let row = state.messages[target.threadId]?.first(where: { $0.id == reference.id.messageID }),
-              ConversationImage.references(in: row, includesHostedImages: transcriptHarness(for: target) != nil).contains(reference) else { return nil }
-        let data: Data?
-        switch reference.id.origin {
-        case .screenshot:
-            if let png = row.png, png.utf8.count <= ChatAttachments.imageMaxBytes * 2,
-               let inline = Data(base64Encoded: png) {
-                data = inline
-            } else {
-                data = try? await historicalTranscriptImage(messageID: row.id, for: target)
-            }
-        case .attachment(_, let path):
-            guard let client = transcriptHarness(for: target),
-                  let fetch = ConversationImage.attachmentFetchPath(path) else { return nil }
-            data = try? await client.avatar(path: fetch)
-        }
-        guard !Task.isCancelled, conversationImages(for: target).contains(reference),
-              let data, data.count <= ChatAttachments.imageMaxBytes else { return nil }
         return data
     }
 
@@ -2982,14 +2943,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     ///
     /// A file the chat cannot carry is refused in words,  and the files that
     /// were accepted stay held,  so one bad file does not lose the others.
-    func addPendingAttachments(_ urls: [URL], for target: ComposerTarget) async {
-        guard composerTarget == target, canAttachFiles else { return }
+    func addPendingAttachments(_ urls: [URL]) async {
         attachmentErrorMessage = nil
         for url in urls {
-            guard let source = PendingChatAttachment.LocalSource(fileURL: url, context: target.attachmentContext) else {
-                attachmentErrorMessage = "Choose a file on this Mac."
-                continue
-            }
             let name = url.lastPathComponent
             do {
                 let values = try url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
@@ -3014,7 +2970,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 )
                 switch assessment {
                 case .accepted:
-                    pendingAttachments.append(PendingChatAttachment(name: name, mime: mime, data: data, localSource: source))
+                    pendingAttachments.append(PendingChatAttachment(name: name, mime: mime, data: data))
                 case .refused(let reason):
                     attachmentErrorMessage = reason
                 }
@@ -3027,12 +2983,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Takes one file off the shelf.
     func removePendingAttachment(_ attachment: PendingChatAttachment) {
         pendingAttachments.removeAll { $0.id == attachment.id }
-    }
-
-    func pendingAttachmentPath(_ attachmentID: UUID, for target: ComposerTarget) -> String? {
-        guard status.isConnected, composerTarget == target else { return nil }
-        let attachment = pendingAttachments.first { $0.id == attachmentID }
-        return attachment?.localSource?.path(in: target.attachmentContext)
     }
 
     /// The bytes of one clip of a reply,  fetched from the harness.
