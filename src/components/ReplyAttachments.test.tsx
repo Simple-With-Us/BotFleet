@@ -54,6 +54,8 @@ describe("reply attachment chips", () => {
       expect(container.textContent).toContain("Here are the results.");
       if (threadId === group.threadId) expect(container.textContent).toContain("Scout");
       const downloads = [...container.querySelectorAll("a[download]")];
+      expect(downloads.map((link) => link.textContent)).toEqual([pdf, csv]);
+      expect(downloads.map((link) => link.querySelector("span.shrink-0")?.textContent)).toEqual([".pdf", ".csv"]);
       expect(downloads.map((link) => [link.getAttribute("download"), link.getAttribute("href")])).toEqual(
         [pdf, csv].map((name) => [name, `/api/threads/${threadId}/messages/${reply.id}/attachments/${name}`]),
       );

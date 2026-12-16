@@ -160,7 +160,16 @@ export function AttachedFileChips({ paths, className, reply }: {
       {paths.map((path) => {
         const name = attachmentBasename(path) || "File";
         const href = reply ? replyAttachmentUrl(reply, name) : attachmentFileUrl(path);
-        const inner = (
+        const extensionStart = name.lastIndexOf(".");
+        const inner = reply && href ? (
+          <>
+            <Download size={16} className="shrink-0 text-ink-secondary" aria-hidden="true" />
+            <span className="flex min-w-0 text-[13px] font-medium text-ink" title={name}>
+              <span className="truncate">{name.slice(0, extensionStart)}</span>
+              <span className="shrink-0">{name.slice(extensionStart)}</span>
+            </span>
+          </>
+        ) : (
           <>
             <FileIcon size={16} className="shrink-0 text-ink-secondary" />
             <span className="min-w-0 truncate text-[13px] font-medium text-ink" title={name}>{name}</span>
