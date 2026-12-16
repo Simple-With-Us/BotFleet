@@ -1691,7 +1691,7 @@ describe("watchHarnessNotifications", () => {
   });
 
   it("starts an island on a blocking frame for a disconnected phone that registered one", async () => {
-    const sent: { token: string; event: string; headline?: string }[] = [];
+    const sent: { token: string; event: string; headline?: string; approvalPairingId?: string }[] = [];
     const banners: string[] = [];
     const watch = watchHarnessNotifications({
       harnessPort: 1,
@@ -1700,6 +1700,7 @@ describe("watchHarnessNotifications", () => {
       liveActivityTokensForDisconnected: () => [
         { deviceId: "streaming", token: "11".repeat(32) },
         { deviceId: "island", token: "22".repeat(32) },
+        { deviceId: "other-island", token: "33".repeat(32) },
       ],
       config: testConfig(),
       fetchImpl: async () =>
@@ -1712,16 +1713,23 @@ describe("watchHarnessNotifications", () => {
         return { ok: true, status: 200, attempts: 1 };
       },
       sendLiveActivity: async (_config, token, push) => {
-        sent.push({ token, event: push.event, headline: push.state.headline });
+        sent.push({
+          token, event: push.event, headline: push.state.headline,
+          approvalPairingId: liveActivityPayload(push.event, push.attributes, push.state, push.alert).aps.attributes?.approvalPairingId,
+        });
         return { ok: true, status: 200, attempts: 1 };
       },
     });
-    expect(await waitFor(() => sent.length > 0 && banners.length > 0)).toBe(true);
+    expect(await waitFor(() => sent.length === 2 && banners.length > 0)).toBe(true);
     watch.stop();
     // Both surfaces, as intended: the banner for a closed app and the island
     // to answer from.  A phone already streaming gets no island — the socket
     // is the banner, and a second copy would be noise.
-    expect(sent).toEqual([{ token: "22".repeat(32), event: "start", headline: "Scout finished needs you" }]);
+    expect(sent).toHaveLength(2);
+    expect(sent).toEqual(expect.arrayContaining([
+      { token: "22".repeat(32), event: "start", headline: "Scout finished needs you", approvalPairingId: "island" },
+      { token: "33".repeat(32), event: "start", headline: "Scout finished needs you", approvalPairingId: "other-island" },
+    ]));
     expect(banners).toEqual(["aa".repeat(32)]);
   });
 

@@ -1153,7 +1153,7 @@ describe("live companion endpoint refresh", () => {
         // A successful response with no harness on this port also proves the
         // sidecar terminated the route locally.
         harnessPort: 1,
-        authenticate: (token) => token === TOKEN ? { cloudDesktopAccess: false } : null,
+        authenticate: (token) => token === TOKEN ? { id: "endpoint-pairing", cloudDesktopAccess: false } : null,
         redeem: () => ({ error: "not used" }),
         serverName: () => "Test computer",
         endpoints: () => endpoints,
@@ -1176,6 +1176,7 @@ describe("live companion endpoint refresh", () => {
       expect(direct.status).toBe(200);
       expect(await direct.json()).toEqual({
         serverName: "Test computer",
+        approvalPairingId: "endpoint-pairing",
         endpoints: [{ kind: "lan", priority: 200, url: "http://192.168.1.42:8810" }],
       });
       expect(direct.headers.get("cache-control")).toBe("private, no-store");
@@ -1186,12 +1187,14 @@ describe("live companion endpoint refresh", () => {
       ];
       expect(await (await load(TOKEN)).json()).toEqual({
         serverName: "Test computer",
+        approvalPairingId: "endpoint-pairing",
         endpoints,
       });
 
       endpoints = [{ kind: "lan", priority: 200, url: "http://192.168.1.42:8810" }];
       expect(await (await load(TOKEN)).json()).toEqual({
         serverName: "Test computer",
+        approvalPairingId: "endpoint-pairing",
         endpoints,
       });
 

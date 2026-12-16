@@ -1530,7 +1530,7 @@ public actor NativeCompanionServer {
             return await handlePushHealth()
 
         case ("GET", "/api/companion/endpoints"):
-            return handleCompanionEndpoints()
+            return handleCompanionEndpoints(deviceId: device.id)
 
         case ("POST", "/api/desktop/open"):
             return await handleDesktopOpen(request)
@@ -1742,16 +1742,18 @@ public actor NativeCompanionServer {
     /// alone, in the shape the phone decodes as `CompanionConnectionMetadata`.
     /// Nothing here reads the request, so a forged `Host` or
     /// `X-Forwarded-Host` cannot steer a phone to another address.
-    private func handleCompanionEndpoints() -> CompanionHTTPResponse {
+    private func handleCompanionEndpoints(deviceId: String) -> CompanionHTTPResponse {
         struct EndpointSnapshot: Encodable {
             let serverName: String
             let endpoints: [CompanionEndpoint]
             let placement: NativePlacementMode?
+            let approvalPairingId: String
         }
         return .json(200, EndpointSnapshot(
             serverName: endpointAdvertisement.serverName,
             endpoints: endpointAdvertisement.endpoints,
-            placement: appliedPlacement
+            placement: appliedPlacement,
+            approvalPairingId: deviceId
         ))
     }
 

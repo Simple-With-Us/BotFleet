@@ -181,6 +181,7 @@ final class Session: ObservableObject {
                 }
             }
             if hostChanged {
+                resetAvatarCache()
                 vmHostGeneration &+= 1
                 localVmStatus = nil
                 remoteVmStatus = nil
@@ -212,6 +213,9 @@ final class Session: ObservableObject {
             let name = client?.connection.name
             if dialedHostName != name {
                 dialedHostName = name
+            }
+            if liveActivityPairingID != nextPairing {
+                liveActivityPairingID = nextPairing
             }
         }
     }
@@ -433,7 +437,7 @@ final class Session: ObservableObject {
         let request: Int
     }
 
-    fileprivate struct SendPairing: Hashable {
+    fileprivate struct SendPairing: Hashable, Sendable {
         let id: String
         let generation: Int
         let bridgeGeneration: Int?
@@ -475,6 +479,7 @@ final class Session: ObservableObject {
     }
 
     var transcriptPairingID: String? { client?.connection.id }
+    @Published private(set) var liveActivityPairingID: String?
 
     private var notificationOpenContext: NotificationOpenContext {
         NotificationOpenContext(
@@ -2580,17 +2585,14 @@ final class Session: ObservableObject {
         return await perform { _ = try await $0.approveAll(threadId: threadId) }
     }
 
-    /// The same answer, from something that only has the ids — the Live
-    /// Activity's buttons.  Returns whether it reached the harness; the
-    /// intent ignores that, a notification action does not.
+    /// Answer an in-app card or a notification action that has its IDs.
     ///
     /// `quietly` is for the callers with no screen to show a banner on.  A
     /// lock-screen Approve or Deny that fails is reported by its own
     /// follow-up notification, and writing `actionError` as well would raise
     /// the app-wide "Something went wrong" modal the next time the app is
     /// opened — over, and in place of, whatever message the user may have
-    /// been reading.  It defaults to the existing behaviour so the in-app
-    /// cards, the Live Activity and `AnswerApprovalIntent` are unchanged.
+    /// been reading. Use the existing banner behavior for in-app cards.
     @discardableResult
     func answer(
         threadId: String,
@@ -2615,47 +2617,102 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Answer from a Live Activity's own buttons — the Lock Screen card or the
-    /// Dynamic Island — which is the one place an approval can be given
-    /// without the app ever being opened.
-    ///
-    /// Two things differ from an in-app card.  The system may have cold-launched
-    /// this process to run the intent, so the client is rebuilt on demand
-    /// first, on the same bounded round trip a notification action uses.  And
-    /// the answer is quiet: there is no screen to put an error on, and the
-    /// person tapping is looking at the Lock Screen, not at this thread.
-    ///
-    /// `requestId` and `isPermission` come from the card that drew the buttons,
-    /// so nothing is re-resolved here.  Picking "whatever is pending on this
-    /// thread" instead is the bug PR #383's review caught — it answers a
-    /// different card than the one the person was looking at.
-    @discardableResult
-    func answerFromLiveActivity(
-        threadId: String,
-        requestId: String,
-        choice: String,
-        isPermission: Bool
-    ) async -> Bool {
-        let attempt: @MainActor @Sendable () async throws -> Bool = {
-            while self.client == nil {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                self.connect()
+    private var liveActivityApprovalAttempts = LiveActivityApprovalAttempts()
+
+    /// Local cards name the saved pairing slot. Remote cards name the
+    /// server-issued device ID returned by that pairing's authenticated route.
+    var liveActivityApprovalStamp: String? {
+        client.map { LiveActivityApprovalTarget.localPairingID($0.connection.id) }
+    }
+
+    private struct LiveActivityPairedClient: Sendable {
+        let client: CompanionClient
+        let pairing: SendPairing
+    }
+
+    private func liveActivityClient(for target: LiveActivityApprovalTarget) async throws -> LiveActivityPairedClient {
+        while !launchRestoreSettled || restorePending {
+            scheduleLaunchRestore(yieldsFirst: false)
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard let primary = connection else { throw ApprovalActionFailed() }
+        let stored = [primary] + [primary.bridgeConnection].compactMap { $0 }
+        var candidates: [LiveActivityPairedClient] = []
+        for saved in stored {
+            if target.isLocal,
+               !target.pairingID.utf8.elementsEqual(LiveActivityApprovalTarget.localPairingID(saved.id).utf8) { continue }
+            let isBridgeSlot = saved.id == primary.bridgeConnection?.id
+            let pairing = SendPairing(id: saved.id, generation: pairingGeneration,
+                                      bridgeGeneration: isBridgeSlot ? bridgeSendGeneration : nil)
+            if let client, client.connection.id == saved.id {
+                candidates.append(LiveActivityPairedClient(client: client, pairing: pairing))
+                continue
             }
-            return await self.answer(
-                threadId: threadId,
-                requestId: requestId,
-                choice: choice,
-                isPermission: isPermission,
-                quietly: true
-            )
+            let remembered = isBridgeSlot ? bridgeToken : token
+            let credential: String
+            if let remembered {
+                credential = remembered
+            } else {
+                let id = saved.id
+                let restored = await Task.detached(priority: .userInitiated) { Self.readLaunchToken(id) }.value
+                guard case .token(let value) = restored, holdsSendPairing(pairing) else { continue }
+                credential = value
+            }
+            guard let route = saved.automaticEndpoints.first, let dial = saved.dialingOwnRoute(route) else { continue }
+            candidates.append(LiveActivityPairedClient(
+                client: CompanionClient(connection: dial, token: credential), pairing: pairing
+            ))
+        }
+        if target.isLocal, candidates.count == 1, let candidate = candidates.first {
+            return candidate
+        }
+        if !target.isLocal {
+            // Read only from pairings already authorized on this phone. A
+            // remote card can be the first launch after upgrading either side.
+            let matches = await withTaskGroup(of: LiveActivityPairedClient?.self) { group in
+                for candidate in candidates {
+                    group.addTask {
+                        guard let deviceID = try? await candidate.client.liveActivityApprovalPairingId(),
+                              deviceID.utf8.elementsEqual(target.pairingID.utf8) else { return nil }
+                        return candidate
+                    }
+                }
+                var matching: [LiveActivityPairedClient] = []
+                for await result in group {
+                    if let result { matching.append(result) }
+                }
+                return matching
+            }
+            if matches.count == 1, let match = matches.first { return match }
+        }
+        throw ApprovalActionFailed()
+    }
+
+    /// Cold launches can answer directly from the saved pairing without a scene
+    /// or an event stream. A failed or duplicate tap leaves the card visible.
+    func answerFromLiveActivity(_ target: LiveActivityApprovalTarget) async -> Bool {
+        let attempt: @MainActor @Sendable () async throws -> Bool = {
+            let route = try await self.liveActivityClient(for: target)
+            try Task.checkCancellation()
+            guard self.holdsSendPairing(route.pairing),
+                  self.liveActivityApprovalAttempts.begin(target, pairedConnectionID: route.pairing.id) else { return false }
+            var confirmed = false
+            defer {
+                self.liveActivityApprovalAttempts.finish(target, pairedConnectionID: route.pairing.id, confirmed: confirmed)
+            }
+            async let fleet = route.client.fleet(messages: 0)
+            async let page = route.client.messages(threadId: target.threadID, limit: 200)
+            let (snapshot, transcript) = try await (fleet, page)
+            try Task.checkCancellation()
+            guard self.holdsSendPairing(route.pairing),
+                  let answer = target.answer(fleet: snapshot, messages: transcript.messages) else { return false }
+            confirmed = try await route.client.respondToLiveActivity(target, answer: answer)
+            return confirmed && self.holdsSendPairing(route.pairing)
         }
         let bounded = await BackgroundRefreshCoordinator.run(
             timeoutNanoseconds: Self.liveActivityActionTimeoutNanoseconds
         ) { try await attempt() }
-        switch bounded {
-        case .newData: return true
-        case .noData, .failed: return false
-        }
+        return bounded == .newData
     }
 
     /// A bare notification-action background launch gets a much smaller
@@ -2711,9 +2768,8 @@ final class Session: ObservableObject {
     /// permission card.  Rebuilds the client first if the action
     /// cold-launched the process, the same bootstrap `openNotification`
     /// below already relies on, and bounds the whole attempt so the
-    /// notification's completion handler is never left hanging.  Either way
-    /// this defers to the same `answer(threadId:requestId:choice:isPermission:)`
-    /// above, the one `AnswerApprovalIntent` calls — quietly, because a
+    /// notification's completion handler is never left hanging. It uses
+    /// `answer(threadId:requestId:choice:isPermission:)` quietly because a
     /// notification action has no screen to show an error on and must not
     /// clear a message the user may be looking at.
     @discardableResult

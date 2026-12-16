@@ -1799,6 +1799,25 @@ public struct CompanionClient: Sendable {
         try await send(try makeRequest("POST", "/api/threads/\(threadId)/respond", body: body))
     }
 
+    /// A background answer needs a positive receipt before its card disappears.
+    public func respondToLiveActivity(_ target: LiveActivityApprovalTarget, answer: LiveActivityApprovalAnswer) async throws -> Bool {
+        var body: [String: Any] = ["requestId": target.requestID, "behavior": answer.behavior]
+        if let message = answer.message { body["message"] = message }
+        let receipt = try await send(
+            try makeRequest("POST", "/api/threads/\(target.threadID)/respond", body: body),
+            as: LiveActivityApprovalReceipt.self
+        )
+        return answer.confirmed(by: receipt)
+    }
+
+    /// Identify an APNs card's pairing without changing token registrations.
+    public func liveActivityApprovalPairingId() async throws -> String? {
+        struct Identity: Decodable { let approvalPairingId: String? }
+        var request = try makeRequest("GET", "/api/companion/endpoints")
+        request.timeoutInterval = 5
+        return try await send(request, as: Identity.self).approvalPairingId
+    }
+
     /// Allow every permission request waiting in a thread (the desktop's
     /// "Approve All").  Returns how many the harness approved, which can be
     /// fewer than the card count the phone showed when one was answered

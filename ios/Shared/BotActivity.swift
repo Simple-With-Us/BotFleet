@@ -25,10 +25,16 @@ struct BotActivityAttributes: ActivityAttributes {
         var isPermission: Bool
         /// When this kind began — the island's timer and ring count from it.
         var since: Date
+        /// Local prepared still; absent on legacy and push-to-start content.
+        var avatar: BotActivityAvatar? = nil
+        /// The current mascot color, which can change after the activity starts.
+        var avatarColor: String? = nil
+        var messageId: String? = nil
     }
 
     var botId: String
     var threadId: String
+    var approvalPairingId: String? = nil
     var name: String
     /// BotPalette colour name.
     var color: String
@@ -40,26 +46,43 @@ struct BotActivityAttributes: ActivityAttributes {
 struct AnswerApprovalIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Answer"
     static var isDiscoverable = false
+    static var supportedModes: IntentModes { .background }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
 
+    @Parameter(title: "Bot") var botId: String
     @Parameter(title: "Thread") var threadId: String
     @Parameter(title: "Request") var requestId: String
     @Parameter(title: "Choice") var choice: String
     @Parameter(title: "Permission") var isPermission: Bool
+    @Parameter(title: "Pairing") var pairingId: String
+    @Parameter(title: "Message") var messageId: String?
 
     init() {}
-    init(threadId: String, requestId: String, choice: String, isPermission: Bool) {
+    init(botId: String, threadId: String, requestId: String, choice: String, isPermission: Bool,
+         pairingId: String, messageId: String? = nil) {
+        self.botId = botId
         self.threadId = threadId
         self.requestId = requestId
         self.choice = choice
         self.isPermission = isPermission
+        self.pairingId = pairingId
+        self.messageId = messageId
     }
 
     /// Set by the app at launch. Nil in the widget extension.
-    nonisolated(unsafe) static var handler: ((_ threadId: String, _ requestId: String, _ choice: String, _ isPermission: Bool) async -> Void)?
+    @MainActor static var handler: ((_ botId: String, _ threadId: String, _ requestId: String,
+                                     _ choice: String, _ isPermission: Bool, _ pairingId: String,
+                                     _ messageId: String?) async throws -> Void)?
 
+    @MainActor
     func perform() async throws -> some IntentResult {
-        await Self.handler?(threadId, requestId, choice, isPermission)
+        guard let handler = Self.handler else { throw AnswerUnavailable() }
+        try await handler(botId, threadId, requestId, choice, isPermission, pairingId, messageId)
         return .result()
+    }
+
+    private struct AnswerUnavailable: LocalizedError {
+        var errorDescription: String? { "BotFleet couldn’t deliver that answer." }
     }
 }
 #endif

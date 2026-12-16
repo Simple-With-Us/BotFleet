@@ -1,6 +1,6 @@
 // Keeping the Dynamic Island in step with the bots.
 //
-// One Live Activity per bot that is doing something — needs you, working,
+// One Live Activity per bot conversation that is doing something — needs you, working,
 // or has an unread message — started, updated and ended from the same
 // `updates` the pill reads.  Tapping the lock-screen card opens that bot's
 // thread.  The stream is foreground-only and there is no push path yet, so the
@@ -15,24 +15,44 @@ import CompanionCore
 
 @MainActor
 final class LiveActivityCoordinator {
+    private struct ActivityKey: Hashable, Sendable {
+        let botID: String
+        let threadID: String
+        let pairingID: String
+
+        private var bytes: [Data] { [botID, threadID, pairingID].map { Data($0.utf8) } }
+        static func == (left: Self, right: Self) -> Bool { left.bytes == right.bytes }
+        func hash(into hasher: inout Hasher) { hasher.combine(bytes) }
+
+        func matches(_ attributes: BotActivityAttributes) -> Bool {
+            attributes.botId.utf8.elementsEqual(botID.utf8)
+                && attributes.threadId.utf8.elementsEqual(threadID.utf8)
+                && attributes.approvalPairingId?.utf8.elementsEqual(pairingID.utf8) == true
+        }
+    }
+
     private var cancellable: AnyCancellable?
-    private var lastSent: [String: BotActivityAttributes.ContentState] = [:]
-    /// When each bot's current kind began, so an update does not reset the clock.
-    private var since: [String: (kind: String, at: Date)] = [:]
+    private var lastSent: [ActivityKey: BotActivityAttributes.ContentState] = [:]
+    /// When each activity's current kind began, so updates do not reset the clock.
+    private var since: [ActivityKey: (kind: String, at: Date)] = [:]
     private var lifecycle = LiveActivityLifecycle()
     /// ActivityKit mutations run in order.  Background teardown therefore
     /// finishes before a rapid foreground return can recreate an activity.
     private var activityWork: Task<Void, Never>?
     private var resumeRefresh: Task<Void, Never>?
     private var connectionCancellable: AnyCancellable?
+    private var avatarPairingCancellable: AnyCancellable?
+    private var avatarAuthorizationCancellable: AnyCancellable?
+    private let avatarLoader = LiveActivityAvatarLoader()
     private weak var session: Session?
 
     func attach(to session: Session) {
         self.session = session
         observePushToStartToken(on: session)
         cancellable = session.$state
+            .map { [weak session] _ in session?.liveActivityApprovalStamp }
             .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
-            .sink { [weak self] state in self?.scheduleSync(state) }
+            .sink { [weak self] pairingID in self?.scheduleSync(approvalPairingId: pairingID) }
         connectionCancellable = session.$connection
             .map { $0?.id }
             .removeDuplicates()
@@ -40,6 +60,12 @@ final class LiveActivityCoordinator {
             .sink { [weak self] connectionId in
                 self?.handlePairingChange(isPaired: connectionId != nil)
             }
+        avatarPairingCancellable = session.$liveActivityPairingID
+            .removeDuplicates()
+            .sink { [weak self] pairingID in self?.avatarLoader.bind(to: pairingID) }
+        avatarAuthorizationCancellable = session.$status
+            .filter { $0 == .unauthorized }
+            .sink { [weak self] _ in self?.avatarLoader.invalidate() }
     }
 
     func transition(to phase: LiveActivityLifecyclePhase) {
@@ -47,6 +73,7 @@ final class LiveActivityCoordinator {
     }
 
     private func handlePairingChange(isPaired: Bool) {
+        avatarLoader.invalidate()
         handle(lifecycle.pairingChanged(isPaired: isPaired))
     }
 
@@ -71,11 +98,11 @@ final class LiveActivityCoordinator {
         resumeRefresh?.cancel()
         guard let session else { return }
         resumeRefresh = Task { [weak self, weak session] in
-            guard let freshState = await session?.refreshLiveActivityState() else { return }
+            guard await session?.refreshLiveActivityState() != nil else { return }
             guard !Task.isCancelled, let self,
                   self.lifecycle.acceptFreshState(for: generation)
             else { return }
-            self.scheduleSync(freshState)
+            self.scheduleSync(approvalPairingId: session?.liveActivityApprovalStamp)
         }
     }
 
@@ -126,19 +153,25 @@ final class LiveActivityCoordinator {
                 guard !LiveActivityRetention.shouldRetain(
                     kind: state.kind, requestId: state.requestId, options: state.options
                 ) else { continue }
-                self.lastSent.removeValue(forKey: activity.attributes.botId)
-                self.since.removeValue(forKey: activity.attributes.botId)
+                if let pairingID = activity.attributes.approvalPairingId {
+                    let key = ActivityKey(botID: activity.attributes.botId, threadID: activity.attributes.threadId, pairingID: pairingID)
+                    self.lastSent.removeValue(forKey: key)
+                    self.since.removeValue(forKey: key)
+                }
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
         }
     }
 
-    private func scheduleSync(_ state: CompanionState) {
+    private func permitsActivityWork(generation: Int, approvalPairingId: String?) -> Bool {
+        lifecycle.permitsUpdates(from: generation) && session?.liveActivityApprovalStamp == approvalPairingId
+    }
+
+    private func scheduleSync(approvalPairingId: String?) {
         let generation = lifecycle.generation
-        guard lifecycle.permitsUpdates(from: generation) else { return }
+        guard let approvalPairingId, permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId) else { return }
         enqueueActivityWork { [weak self] in
-            guard let self, self.lifecycle.permitsUpdates(from: generation) else { return }
-            await self.sync(state, generation: generation)
+            await self?.sync(generation: generation, approvalPairingId: approvalPairingId)
         }
     }
 
@@ -150,97 +183,112 @@ final class LiveActivityCoordinator {
         }
     }
 
-    private func sync(_ state: CompanionState, generation: Int) async {
-        guard lifecycle.permitsUpdates(from: generation) else { return }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let wanted = state.updates.filter { if case .bot = $0.chat { return true } else { return false } }
-        var wantedIds = Set<String>()
+    private func sync(generation: Int, approvalPairingId: String) async {
+        guard permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId),
+              let session, session.status != .unauthorized,
+              ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let state = session.state
+        var wantedKeys = Set<ActivityKey>()
+        var wantedBots = Set<String>()
 
-        for update in wanted {
-            guard lifecycle.permitsUpdates(from: generation) else { return }
-            guard case let .bot(bot) = update.chat else { continue }
-            wantedIds.insert(bot.id)
-            let face = BotState.forBot(bot, last: state.visibleTranscript(forThread: bot.threadId).last)
+        for update in state.liveActivityUpdates {
+            guard permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId) else { return }
+            guard case .bot(let bot) = update.chat else { continue }
+            let key = ActivityKey(botID: bot.id, threadID: update.threadID, pairingID: approvalPairingId)
+            let pending = update.pendingApproval
+            guard permitsContent(key: key, bot: bot, pending: pending, generation: generation),
+                  wantedKeys.insert(key).inserted else { continue }
+            wantedBots.insert(bot.id)
+
+            let face = pending == nil
+                ? BotState.forBot(bot, last: state.visibleTranscript(forThread: key.threadID).last)
+                : .thinking
+            // An avatar reference prepared for the primary conversation
+            // cannot be reused under the retained conversation's attributes.
+            let avatar: BotActivityAvatar?
+            if key.threadID.utf8.elementsEqual(bot.threadId.utf8) {
+                avatar = avatarLoader.reference(for: bot, in: session) { [weak self] in
+                    self?.scheduleSync(approvalPairingId: key.pairingID)
+                }
+            } else {
+                avatar = nil
+            }
             let kind = liveActivityKind(update.kind)
-            if since[bot.id]?.kind != kind { since[bot.id] = (kind, Date()) }
+            if since[key]?.kind != kind { since[key] = (kind, Date()) }
             let content = BotActivityAttributes.ContentState(
                 face: face.rawValue,
                 kind: kind,
                 headline: liveActivityHeadline(bot.name, kind: update.kind),
-                line: update.line.isEmpty ? (update.card?.title ?? "") : update.line,
-                requestId: update.card?.isPending == true ? update.card?.requestId : nil,
-                options: update.card?.isPending == true
-                    ? (update.card?.options.map { update.card?.displayChoice(for: $0) ?? $0 } ?? [])
-                    : [],
-                isPermission: update.card?.isPermission ?? false,
-                since: since[bot.id]?.at ?? Date()
+                line: update.line.isEmpty ? (pending?.card.title ?? "") : update.line,
+                requestId: pending?.requestID,
+                options: pending.map { approval in approval.card.options.map { approval.card.displayChoice(for: $0) } } ?? [],
+                isPermission: pending?.card.isPermission ?? false,
+                since: since[key]?.at ?? Date(),
+                avatar: avatar,
+                avatarColor: String(bot.color.prefix(32)),
+                messageId: pending?.messageID
             )
-            let previousContent = lastSent[bot.id]
-            let existingActivity = Activity<BotActivityAttributes>.activities.first {
-                $0.attributes.botId == bot.id
-            }
-            if previousContent == content, existingActivity?.attributes.threadId == bot.threadId {
-                continue
+            let matches = Activity<BotActivityAttributes>.activities.filter { key.matches($0.attributes) }
+            let existing = matches.first { activity in
+                let current = activity.content.state
+                return current.requestId.map { Data($0.utf8) } == content.requestId.map { Data($0.utf8) }
+                    && current.messageId.map { Data($0.utf8) } == content.messageId.map { Data($0.utf8) }
             }
 
-            // A bot stopping for you is worth an alert: the island pops open
-            // on its own and the lock screen lights up.  Working and unread
-            // are not — unread dismisses itself once the thread is read.
-            let alert: AlertConfiguration? = update.kind == .needsYou
-                ? AlertConfiguration(
-                    title: LocalizedStringResource(stringLiteral: content.headline),
-                    body: LocalizedStringResource(stringLiteral: content.line),
-                    sound: .default
-                )
-                : nil
-            if let activity = existingActivity {
-                if activity.attributes.threadId != bot.threadId {
-                    await activity.end(nil, dismissalPolicy: .immediate)
-                    guard lifecycle.permitsUpdates(from: generation) else { return }
-                    await requestActivity(
-                        bot: bot,
-                        content: content,
-                        alert: nil,
-                        shouldAlert: false,
-                        generation: generation
-                    )
-                    guard lifecycle.permitsUpdates(from: generation) else { return }
-                    lastSent[bot.id] = content
-                    continue
-                }
-                let newAsk = update.kind == .needsYou
-                    && previousContent != nil
-                    && previousContent?.requestId != content.requestId
-                await activity.update(.init(state: content, staleDate: nil), alertConfiguration: newAsk ? alert : nil)
-            } else {
-                let newAsk = update.kind == .needsYou
-                    && previousContent != nil
-                    && previousContent?.requestId != content.requestId
-                await requestActivity(
-                    bot: bot,
-                    content: content,
-                    alert: alert,
-                    shouldAlert: newAsk,
-                    generation: generation
-                )
+            // After a replacement, an ActivityKit button from the old card
+            // cannot acquire the new request by reusing the same activity ID.
+            for stale in matches where stale.id != existing?.id {
+                guard permitsContent(key: key, bot: bot, pending: pending, generation: generation) else { break }
+                await stale.end(nil, dismissalPolicy: .immediate)
             }
-            guard lifecycle.permitsUpdates(from: generation) else { return }
-            lastSent[bot.id] = content
+            guard permitsContent(key: key, bot: bot, pending: pending, generation: generation) else { continue }
+            if existing?.content.state == content { continue }
+
+            let previous = lastSent[key]
+            let newAsk = pending != nil && previous != nil && (
+                previous?.requestId.map { Data($0.utf8) } != content.requestId.map { Data($0.utf8) }
+                    || previous?.messageId.map { Data($0.utf8) } != content.messageId.map { Data($0.utf8) }
+            )
+            let alert = newAsk ? AlertConfiguration(
+                title: LocalizedStringResource(stringLiteral: content.headline),
+                body: LocalizedStringResource(stringLiteral: content.line),
+                sound: .default
+            ) : nil
+            if let existing {
+                await existing.update(.init(state: content, staleDate: nil), alertConfiguration: alert)
+            } else {
+                await requestActivity(bot: bot, key: key, pending: pending, content: content, alert: alert, generation: generation)
+            }
+            if permitsContent(key: key, bot: bot, pending: pending, generation: generation) {
+                lastSent[key] = content
+            }
         }
 
-        // bots that went quiet or whose unread was opened: let the island go
-        for activity in Activity<BotActivityAttributes>.activities where !wantedIds.contains(activity.attributes.botId) {
+        guard permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId) else { return }
+        avatarLoader.retain(botIDs: wantedBots)
+        let currentKeys = Set(session.state.liveActivityUpdates.map {
+            ActivityKey(botID: $0.chat.id, threadID: $0.threadID, pairingID: approvalPairingId)
+        })
+        lastSent = lastSent.filter { currentKeys.contains($0.key) }
+        since = since.filter { currentKeys.contains($0.key) }
+        for activity in Activity<BotActivityAttributes>.activities {
             #if DEBUG
-            // The `-live-activity-preview` fixture has no bot behind it, so
-            // reconciliation would end the very card it exists to show.
             if Self.isPreviewFixture(activity) { continue }
             #endif
-            guard lifecycle.permitsUpdates(from: generation) else { return }
-            lastSent.removeValue(forKey: activity.attributes.botId)
-            since.removeValue(forKey: activity.attributes.botId)
+            guard permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId) else { return }
+            let attributes = activity.attributes
+            guard attributes.approvalPairingId?.utf8.elementsEqual(approvalPairingId.utf8) == true else { continue }
+            let key = ActivityKey(botID: attributes.botId, threadID: attributes.threadId, pairingID: approvalPairingId)
+            guard !currentKeys.contains(key) else { continue }
             await activity.end(nil, dismissalPolicy: .immediate)
-            guard lifecycle.permitsUpdates(from: generation) else { return }
         }
+    }
+
+    private func permitsContent(key: ActivityKey, bot: Bot, pending: ChatUpdate.PendingApproval?, generation: Int) -> Bool {
+        guard permitsActivityWork(generation: generation, approvalPairingId: key.pairingID),
+              let session, session.status != .unauthorized else { return false }
+        guard let pending else { return true }
+        return session.state.pendingApproval(matching: pending, in: .bot(bot)) != nil
     }
 
     // IMPORTANT: Activity.request() performs a synchronous XPC call to
@@ -250,15 +298,18 @@ final class LiveActivityCoordinator {
     // check the lifecycle guard and fire the alerting update.
     private nonisolated func requestActivity(
         bot: Bot,
+        key: ActivityKey,
+        pending: ChatUpdate.PendingApproval?,
         content: BotActivityAttributes.ContentState,
         alert: AlertConfiguration?,
-        shouldAlert: Bool,
         generation: Int
     ) async {
         // Check the lifecycle gate before touching ActivityKit (main-actor).
-        guard await lifecycle.permitsUpdates(from: generation) else { return }
+        guard await permitsContent(key: key, bot: bot, pending: pending, generation: generation) else { return }
 
-        let attributes = BotActivityAttributes(botId: bot.id, threadId: bot.threadId, name: bot.name, color: bot.color)
+        let attributes = BotActivityAttributes(
+            botId: key.botID, threadId: key.threadID, approvalPairingId: key.pairingID, name: bot.name, color: bot.color
+        )
 
         // Activity.request() does a synchronous XPC round-trip; run it on a
         // background executor so it never touches the main thread directly.
@@ -278,13 +329,13 @@ final class LiveActivityCoordinator {
 
         // Back on a background thread — do the lifecycle check and any
         // alerting update (both are async, not main-actor bound).
-        guard await lifecycle.permitsUpdates(from: generation) else {
+        guard await permitsContent(key: key, bot: bot, pending: pending, generation: generation) else {
             await activity.end(nil, dismissalPolicy: .immediate)
             return
         }
         // A fresh activity cannot alert on request; one immediate alerting
         // update does it.  Only trigger for a genuinely new ask.
-        if shouldAlert, let alert {
+        if let alert {
             await activity.update(.init(state: content, staleDate: nil), alertConfiguration: alert)
         }
     }
@@ -323,27 +374,38 @@ func liveActivityHeadline(_ name: String, kind: ChatUpdate.Kind) -> String {
 @MainActor
 enum LiveActivityApprovalRoute {
     static func install(session: Session) {
-        AnswerApprovalIntent.handler = { [weak session] threadId, requestId, choice, isPermission in
-            guard let session else { return }
-            let sent = await session.answerFromLiveActivity(
-                threadId: threadId,
-                requestId: requestId,
-                choice: choice,
-                isPermission: isPermission
-            )
-            guard sent else { return }
-            await dismissCard(threadId: threadId, requestId: requestId)
+        AnswerApprovalIntent.handler = { [weak session] botId, threadId, requestId, choice, isPermission, pairingId, messageId in
+            guard let session, let target = LiveActivityApprovalTarget(
+                pairingID: pairingId, botID: botId, threadID: threadId,
+                requestID: requestId, choice: choice, isPermission: isPermission, messageID: messageId
+            ) else { throw DeliveryFailed() }
+            let originalIDs = Set(matchingActivities(target).map(\.id))
+            guard !originalIDs.isEmpty else { throw DeliveryFailed() }
+            guard await session.answerFromLiveActivity(target) else { throw DeliveryFailed() }
+            for id in originalIDs {
+                if let activity = matchingActivities(target).first(where: { $0.id == id }) {
+                    await activity.end(nil, dismissalPolicy: .immediate)
+                }
+            }
         }
     }
 
-    /// End only the card that was just answered, never every activity: the
-    /// Lock Screen can be showing several bots at once and the others are
-    /// still true.
-    static func dismissCard(threadId: String, requestId: String) async {
-        let answered = Activity<BotActivityAttributes>.activities.first {
-            $0.attributes.threadId == threadId && $0.content.state.requestId == requestId
+    private static func matchingActivities(_ target: LiveActivityApprovalTarget) -> [Activity<BotActivityAttributes>] {
+        Activity<BotActivityAttributes>.activities.filter { activity in
+            let state = activity.content.state
+            return activity.attributes.botId.utf8.elementsEqual(target.botID.utf8)
+                && activity.attributes.threadId.utf8.elementsEqual(target.threadID.utf8)
+                && activity.attributes.approvalPairingId?.utf8.elementsEqual(target.pairingID.utf8) == true
+                && state.requestId?.utf8.elementsEqual(target.requestID.utf8) == true
+                && state.messageId.map { Data($0.utf8) } == target.messageID.map { Data($0.utf8) }
+                && state.kind == "needsYou"
+                && state.isPermission == target.isPermission
+                && state.options.contains { $0.utf8.elementsEqual(target.choice.utf8) }
         }
-        await answered?.end(nil, dismissalPolicy: .immediate)
+    }
+
+    private struct DeliveryFailed: LocalizedError {
+        var errorDescription: String? { "BotFleet couldn’t deliver that answer." }
     }
 }
 
@@ -367,13 +429,15 @@ extension LiveActivityCoordinator {
             requestId: "preview-request",
             options: ["Allow", "Deny"],
             isPermission: true,
-            since: Date()
+            since: Date(),
+            messageId: "preview-message"
         )
         Task.detached(priority: .userInitiated) {
             try? Activity.request(
                 attributes: BotActivityAttributes(
                     botId: previewBotId,
                     threadId: "preview-thread",
+                    approvalPairingId: "fixture-preview-pairing",
                     name: "Forge",
                     color: "coral"
                 ),

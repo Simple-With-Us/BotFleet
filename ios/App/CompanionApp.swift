@@ -10,6 +10,16 @@ import CompanionCore
 import UIKit
 import UserNotifications
 
+/// Let the approval use the space beneath the camera while it is showing.
+/// Removing the banner from layout does not dismiss the available update.
+struct ApprovalIslandPresentedKey: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 @main
 struct CompanionApp: App {
     @UIApplicationDelegateAdaptor(CompanionAppDelegate.self) private var appDelegate
@@ -17,6 +27,7 @@ struct CompanionApp: App {
     @StateObject private var testFlightUpdate = TestFlightUpdateMonitor()
     @Environment(\.scenePhase) private var scenePhase
     @State private var liveActivities = LiveActivityCoordinator()
+    @State private var approvalIslandPresented = false
 
     init() {
         SentryTelemetry.start()
@@ -47,8 +58,11 @@ struct CompanionApp: App {
                 // Brightness system toggle.
                 .environmentObject(session)
                 .environmentObject(testFlightUpdate)
+                .onPreferenceChange(ApprovalIslandPresentedKey.self) { approvalIslandPresented = $0 }
                 .safeAreaInset(edge: .top) {
-                    TestFlightUpdateBanner(monitor: testFlightUpdate)
+                    if !approvalIslandPresented {
+                        TestFlightUpdateBanner(monitor: testFlightUpdate)
+                    }
                 }
                 .onAppear {
                     session.connect()

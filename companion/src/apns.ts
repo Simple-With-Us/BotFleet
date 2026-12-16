@@ -638,6 +638,8 @@ export type LiveActivityFace = string;
 export interface LiveActivityAttributes {
   botId: string;
   threadId: string;
+  /** Recipient's own per-pairing ID, resolved only when dispatching a start. */
+  approvalPairingId?: string;
   name: string;
   /** A `BotPalette` name.  An unknown name falls back to neutral grey in the
    * widget rather than failing the decode. */
@@ -3118,7 +3120,7 @@ export function watchHarnessNotifications(options: {
         if (connected.has(row.deviceId)) continue;
         enqueueLiveActivity(row.deviceId, row.token, {
           event: "start",
-          attributes: content.attributes,
+          attributes: { ...content.attributes, approvalPairingId: row.deviceId },
           state: content.state,
           alert: content.alert,
           timestamp: Math.floor(now() / 1000),
