@@ -595,6 +595,8 @@ struct CompanionSyncContractsTests {
 
         try await client.registerPushToken(alertToken)
         try await client.registerLiveActivityToken(liveToken, kind: .pushToStart)
+        let approvalPairingId = try await client.liveActivityApprovalPairingId()
+        #expect(approvalPairingId == paired.response.device.id)
 
         let maxPaddedHex = "  \(String(repeating: "ab", count: 256)) \n"
         let paddedResp = await server.handleRequest(CompanionHTTPRequest(

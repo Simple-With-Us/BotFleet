@@ -1,0 +1,147 @@
+import Foundation
+
+public struct LiveActivityApprovalTarget: Sendable {
+    public let pairingID: String
+    public let botID: String
+    public let threadID: String
+    public let requestID: String
+    public let messageID: String?
+    public let choice: String
+    public let isPermission: Bool
+    public var isLocal: Bool { pairingID.hasPrefix("local:") }
+
+    public static func localPairingID(_ savedConnectionID: String) -> String {
+        "local:" + savedConnectionID
+    }
+
+    public init?(pairingID: String, botID: String, threadID: String, requestID: String,
+                 choice: String, isPermission: Bool, messageID: String? = nil) {
+        guard !pairingID.isEmpty, pairingID.utf8.count <= 256, !requestID.isEmpty, requestID.utf8.count <= 512,
+              !choice.isEmpty, choice.utf8.count <= 4096,
+              ConversationImage.isRouteID(botID), ConversationImage.isRouteID(threadID),
+              messageID.map(ConversationImage.isRouteID) != false else { return nil }
+        self.pairingID = pairingID
+        self.botID = botID
+        self.threadID = threadID
+        self.requestID = requestID
+        self.messageID = messageID
+        self.choice = choice
+        self.isPermission = isPermission
+    }
+
+    /// Validate against the paired host's current transcript and roster.
+    public func answer(fleet: Fleet, messages: [Message]) -> LiveActivityApprovalAnswer? {
+        let bots = fleet.bots.filter { bot in
+            same(bot.threadId, threadID) || bot.tasks?.contains(where: { same($0.threadId, threadID) }) == true
+        }
+        let rooms = fleet.groups.filter { room in
+            same(room.threadId, threadID) || room.tasks?.contains(where: { same($0.threadId, threadID) }) == true
+        }
+        guard bots.count + rooms.count == 1 else { return nil }
+        let matches = messages.filter { row in
+            row.card?.requestId.map { same($0, requestID) } == true
+        }
+        guard matches.count == 1, let message = matches.first, message.role == .bot, message.kind == .options,
+              messageID.map({ same($0, message.id) }) != false,
+              let card = message.card, card.isPending, card.isPermission == isPermission else { return nil }
+
+        if let bot = bots.first {
+            guard same(bot.id, botID), message.from.map({ same($0.botId, botID) }) != false,
+                  bot.tasks?.contains(where: { same($0.threadId, threadID) && $0.archivedAt != nil }) != true
+            else { return nil }
+            if !fleet.usesChronologicalTranscript {
+                if same(bot.threadId, threadID), let leaf = bot.activeLeafId {
+                    guard Self.reaches(message: message.id, from: leaf, in: messages) else { return nil }
+                } else if !same(bot.threadId, threadID) {
+                    guard bot.busy == true, bot.inflightThreadId.map({ same($0, threadID) }) == true else { return nil }
+                }
+            }
+        } else if let room = rooms.first {
+            guard room.memberIds.contains(where: { same($0, botID) }),
+                  message.from.map({ same($0.botId, botID) }) == true,
+                  room.tasks?.contains(where: { same($0.threadId, threadID) && $0.archivedAt != nil }) != true
+            else { return nil }
+        }
+
+        let options = card.options.filter { same($0, choice) || same(card.displayChoice(for: $0), choice) }
+        guard options.count == 1, let original = options.first else { return nil }
+        switch card.responseBehavior(for: original) {
+        case "allow": return .allow
+        case "deny": return .deny
+        default: return .answer(original)
+        }
+    }
+
+    fileprivate func key(pairedConnectionID: String) -> [Data] {
+        [pairedConnectionID, botID, threadID, requestID].map { Data($0.utf8) }
+    }
+
+    private static func reaches(message: String, from leaf: String, in messages: [Message]) -> Bool {
+        let byID = Dictionary(grouping: messages, by: { Data($0.id.utf8) })
+        let target = Data(message.utf8)
+        var current = Data(leaf.utf8)
+        var visited = Set<Data>()
+        while visited.insert(current).inserted, let rows = byID[current], rows.count == 1, let row = rows.first {
+            if current == target { return true }
+            guard let parent = row.parentId else { return false }
+            current = Data(parent.utf8)
+        }
+        return false
+    }
+}
+
+public enum LiveActivityApprovalAnswer: Equatable, Sendable {
+    case allow, deny, answer(String)
+
+    var behavior: String {
+        switch self {
+        case .allow: return "allow"
+        case .deny: return "deny"
+        case .answer: return "answer"
+        }
+    }
+
+    var message: String? {
+        if case .answer(let choice) = self { return choice }
+        return nil
+    }
+
+    func confirmed(by receipt: LiveActivityApprovalReceipt) -> Bool {
+        guard receipt.ok, receipt.alreadySettled != true else { return false }
+        switch self {
+        case .allow: return receipt.outcome == "allowed-once"
+        case .deny: return receipt.outcome == "rejected"
+        case .answer: return receipt.outcome == "answered"
+        }
+    }
+}
+
+struct LiveActivityApprovalReceipt: Decodable {
+    let ok: Bool
+    let outcome: String?
+    let alreadySettled: Bool?
+}
+
+/// One active answer per card, independent of which button was tapped.
+public struct LiveActivityApprovalAttempts {
+    private var inFlight = Set<[Data]>()
+    private var delivered: [[Data]] = []
+
+    public init() {}
+
+    public mutating func begin(_ target: LiveActivityApprovalTarget, pairedConnectionID: String) -> Bool {
+        let key = target.key(pairedConnectionID: pairedConnectionID)
+        return !delivered.contains(key) && inFlight.insert(key).inserted
+    }
+
+    public mutating func finish(_ target: LiveActivityApprovalTarget, pairedConnectionID: String, confirmed: Bool) {
+        let key = target.key(pairedConnectionID: pairedConnectionID)
+        guard inFlight.remove(key) != nil, confirmed else { return }
+        delivered.append(key)
+        if delivered.count > 64 { delivered.removeFirst() }
+    }
+}
+
+private func same(_ lhs: String, _ rhs: String) -> Bool {
+    lhs.utf8.elementsEqual(rhs.utf8)
+}

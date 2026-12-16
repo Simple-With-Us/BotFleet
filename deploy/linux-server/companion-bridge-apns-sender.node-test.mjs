@@ -110,6 +110,7 @@ test('sendAlert and sendLiveActivity enforce the one-sender rule and APNs header
   const liveBody = JSON.parse(sent[1].body);
   assert.equal(liveBody.aps['attributes-type'], 'BotActivityAttributes');
   assert.equal(liveBody.aps.event, 'start');
+  assert.equal(liveBody.aps.attributes.approvalPairingId, 'd-1');
 
   // Cached token is reused before TTL and refreshed after TTL.
   const firstAuth = sent[0].headers.authorization;
@@ -192,6 +193,7 @@ test('dispatchHarnessNotification skips foreground SSE devices and sends Live Ac
   const targets = [
     { deviceId: 'online-phone', pushToken: '1'.repeat(64), liveActivityToken: '2'.repeat(64) },
     { deviceId: 'bg-phone', pushToken: '3'.repeat(64), liveActivityToken: '4'.repeat(64) },
+    { deviceId: 'other-bg-phone', liveActivityToken: '5'.repeat(64) },
   ];
 
   const outcomes = await sender.dispatchHarnessNotification({
@@ -209,12 +211,20 @@ test('dispatchHarnessNotification skips foreground SSE devices and sends Live Ac
     activeDeviceIds: ['online-phone'],
   });
 
-  assert.equal(outcomes.length, 2);
+  assert.equal(outcomes.length, 3);
   assert.deepEqual(outcomes.map((o) => [o.channel, o.deviceId, o.ok]), [
     ['alert', 'bg-phone', true],
     ['liveactivity', 'bg-phone', true],
+    ['liveactivity', 'other-bg-phone', true],
   ]);
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3);
+  const starts = sent.filter((req) => req.headers['apns-push-type'] === 'liveactivity');
+  assert.equal(starts.length, 2);
+  for (const [digit, deviceId] of [['4', 'bg-phone'], ['5', 'other-bg-phone']]) {
+    const start = starts.find((req) => req.path === `/3/device/${digit.repeat(64)}`);
+    assert.ok(start);
+    assert.equal(JSON.parse(start.body).aps.attributes.approvalPairingId, deviceId);
+  }
 });
 
 test('invalid device tokens fail before HTTP/2, transport breaker sheds load and recovers, and dispatch fans out concurrently', async () => {
