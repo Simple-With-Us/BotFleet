@@ -868,6 +868,9 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         behavior: "allow" | "deny" | "cancel",
         source?: "user" | "timeout" | "system",
       ) => Promise<RequestOutcome>;
+      // Listeners can throw during shutdown. Keep their potentially sensitive
+      // exception text out of logs and finish draining the remaining asks.
+      const reportCleanupFailure = () => console.warn("[acp] Permission cleanup failed");
       interface Turn {
         stop: () => void;
         interrupt: () => void;
@@ -1526,7 +1529,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           for (const cancel of deliveries.values()) cancel();
           retryState.delete(threadId);
           if (interruptTimer) clearTimeout(interruptTimer);
-          for (const finish of [...asks.values()]) void finish("cancel", "system");
+          for (const finish of [...asks.values()]) void finish("cancel", "system").catch(reportCleanupFailure);
           for (const p of rpcPending.values()) {
             if (p.timer) clearTimeout(p.timer);
             p.clearIdle();
@@ -1587,7 +1590,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           // Retire the failed attempt: no card, no pending RPC, and no child
           // may outlive it into the relaunch.
           if (interruptTimer) clearTimeout(interruptTimer);
-          for (const finish of [...asks.values()]) void finish("cancel", "system");
+          for (const finish of [...asks.values()]) void finish("cancel", "system").catch(reportCleanupFailure);
           asks.clear();
           for (const cancel of deliveries.values()) cancel();
           for (const p of rpcPending.values()) {
@@ -1814,7 +1817,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             return behavior === "allow" ? "allowed-once" : "rejected";
           };
           const timer = setTimeout(() => {
-            void finish("deny", "timeout");
+            void finish("deny", "timeout").catch(reportCleanupFailure);
           }, 15 * 60_000);
           timer.unref?.();
           asks.set(requestId, finish);
