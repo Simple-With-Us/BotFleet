@@ -435,6 +435,28 @@ struct NativeMacSendQueueTests {
         #expect(try await database.loadNativeMacQueue(id: second.entry.id)?.outcome == .completed)
     }
 
+    @Test("A queued response redacts credentials across deltas before transcript storage")
+    func redactsQueuedOutput() async throws {
+        let database = try DatabaseService()
+        try await QueueDatabaseFixture.populate(database)
+        let queued = try await seed(database, thread: "thread-b", text: "send once")
+        _ = try await database.claimNativeMacSend(botId: "bot-a")
+        let driver = QueueTestDriver(engineId: "primary", events: [
+            .textDelta("Stored npm_"),
+            .textDelta(String(repeating: "g", count: 20) + " safely"),
+            .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil)
+        ])
+        let dispatcher = TurnDispatcherActor(database: database, maxRetriesPerEngine: 0)
+        let events = try await dispatcher.dispatchTurn(
+            input: TurnInput(threadId: "thread-b", botId: "bot-a", prompt: queued.prompt),
+            fallbackChain: [driver],
+            origin: .queuedMac(userMessageId: queued.entry.id, authorization: NativeMacQueueAuthorization())
+        )
+        for await _ in events {}
+        let replies = try await database.loadMessages(forThread: "thread-b").filter { $0.role == "assistant" }
+        #expect(replies.map(\.content) == ["Stored «redacted 24 chars» safely"])
+    }
+
     @Test("An admitted queue turn never retries or fails over after a driver attempt")
     func avoidsAnAmbiguousSecondDriverAttempt() async throws {
         let database = try DatabaseService()

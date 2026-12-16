@@ -1246,7 +1246,7 @@ public actor TurnDispatcherActor {
                                     threadId: input.threadId,
                                     role: "assistant",
                                     kind: "text",
-                                    content: origin.userMessageId != nil && !origin.isQueuedMac
+                                    content: origin.userMessageId != nil
                                         ? Redact.redactSecretsInText(accumulatedText) : accumulatedText,
                                     createdAt: Date().timeIntervalSince1970,
                                     model: input.modelId
