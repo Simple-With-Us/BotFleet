@@ -140,7 +140,7 @@ struct NativeDesktopReactionTests {
         for suffix in ["a", "b"] {
             let bot = "bot-\(suffix)"
             let thread = "thread-\(suffix)"
-            let raw = #"{"id":"\#(bot)","threadId":"\#(thread)","name":"Fixture","title":"Assistant","description":"","notifications":false,"color":"#332255","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}"#
+            let raw = ##"{"id":"\##(bot)","threadId":"\##(thread)","name":"Fixture","title":"Assistant","description":"","notifications":false,"color":"#332255","unread":false,"modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}"##
             try await database.upsertBot(.init(id: bot, name: "Fixture", threadId: thread, createdAt: 1, rawJSON: raw))
             try await database.upsertThread(.init(id: thread, title: "Fixture", botId: bot))
         }
