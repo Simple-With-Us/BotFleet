@@ -1,3 +1,4 @@
+import { cancelProviderBody, fetchProvider } from "../drivers/provider-http.ts";
 import type { Audio, VerifyResult, Voice } from "./types.ts";
 import { recordSpeechUsage } from "./usage.ts";
 
@@ -32,7 +33,7 @@ export async function verifyKey(key: string, region: string): Promise<VerifyResu
   const area = region.trim();
   if (!secret || !area) return { ok: false, message: "Add an Azure Speech key and region in Connections." };
   try {
-    const response = await fetch(endpoint(area), {
+    const response = await fetchProvider(endpoint(area), {
       method: "POST",
       headers: {
         "Ocp-Apim-Subscription-Key": secret,
@@ -42,6 +43,7 @@ export async function verifyKey(key: string, region: string): Promise<VerifyResu
       body: ssml("ok", DEFAULT_VOICE),
       signal: AbortSignal.timeout(15_000),
     });
+    cancelProviderBody(response);
     if (response.status === 401 || response.status === 403) {
       return { ok: false, message: "Azure Speech rejected this API key." };
     }
@@ -67,7 +69,7 @@ export async function synthesize(
   const voice = voiceId.trim() || DEFAULT_VOICE;
   const useOpus = options.format === "opus";
   const outputFormat = useOpus ? OPUS_AZURE_OUTPUT_FORMAT : DEFAULT_AZURE_OUTPUT_FORMAT;
-  const response = await fetch(endpoint(area), {
+  const response = await fetchProvider(endpoint(area), {
     method: "POST",
     headers: {
       "Ocp-Apim-Subscription-Key": secret,
@@ -78,6 +80,7 @@ export async function synthesize(
     signal: AbortSignal.timeout(60_000),
   });
   if (!response.ok) {
+    cancelProviderBody(response);
     if (response.status === 401 || response.status === 403) throw new Error("Azure Speech rejected this API key.");
     throw new Error(`Azure Speech failed (HTTP ${response.status}).`);
   }

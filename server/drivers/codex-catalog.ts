@@ -11,6 +11,7 @@ import { z } from "zod";
 import { isEffortLevel, type EffortLevel, type ModelCatalog } from "../contracts.ts";
 import { killCliTree, spawnCli } from "../procs.ts";
 import { mergeLocalInject } from "./local-inject.ts";
+import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProviderJson } from "./provider-http.ts";
 
 /** Chip shown on every row of the built-in fallback.  A list BotFleet wrote
  *  down is not a list Codex confirmed, so the picker says so instead of
@@ -465,9 +466,12 @@ async function probeProviderModels(
   const timer = setTimeout(() => controller.abort(), 1000);
   timer.unref?.();
   try {
-    const response = await fetchImpl(url, { signal: controller.signal, headers });
-    if (!response.ok) return [];
-    return idsFromModelsPayload(await response.json());
+    const response = await fetchProvider(url, { signal: controller.signal, headers }, fetchImpl);
+    if (!response.ok) {
+      cancelProviderBody(response);
+      return [];
+    }
+    return idsFromModelsPayload(await readProviderJson(response, PROVIDER_MODELS_MAX_BYTES));
   } catch {
     return [];
   } finally {

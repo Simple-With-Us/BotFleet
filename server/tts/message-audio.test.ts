@@ -372,7 +372,7 @@ describe("GET /audio/:i", () => {
     const result = await clip;
     expect(result.status).toBe(200);
     expect(clipText(result)).toBe("vA|Second sentence here.");
-    expect(result.kind === "clip" && result.headers).toMatchObject({ "content-type": "audio/mpeg", "cache-control": "private, no-cache" });
+    expect(result.kind === "clip" && result.headers).toMatchObject({ "content-type": "audio/mpeg", "cache-control": "no-store" });
     await fixture.release(1);
   });
 

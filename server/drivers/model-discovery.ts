@@ -19,6 +19,7 @@
 //   3. A removed id stays removed.  Nothing here re-aliases a retired id to
 //      its replacement, per docs/rollouts/2026-09-18-latest-model-ids.md.
 import type { ModelCatalog } from "../contracts.ts";
+import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProviderJson } from "./provider-http.ts";
 
 export interface ModelDiscoveryInput {
   /** Base URL with no trailing slash and no `/chat/completions` suffix;
@@ -59,12 +60,15 @@ export async function fetchProviderModels(input: ModelDiscoveryInput): Promise<M
   try {
     const requestHeaders = new Headers(headers);
     if (apiKey) requestHeaders.set("authorization", `Bearer ${apiKey}`);
-    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, {
+    const res = await fetchProvider(`${baseUrl.replace(/\/+$/, "")}/models`, {
       headers: requestHeaders,
       signal: AbortSignal.timeout(timeoutMs ?? DEFAULT_TIMEOUT_MS),
     });
-    if (!res.ok) return { ok: false, status: res.status };
-    const payload: unknown = await res.json().catch(() => null);
+    if (!res.ok) {
+      cancelProviderBody(res);
+      return { ok: false, status: res.status };
+    }
+    const payload = await readProviderJson(res, PROVIDER_MODELS_MAX_BYTES);
     return { ok: true, status: res.status, rows: rowsFromModelsPayload(payload) };
   } catch {
     return { ok: false };

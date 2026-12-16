@@ -24,6 +24,7 @@ import { appendNative } from "./native.ts";
 import { toolFields } from "../tool-fields.ts";
 import { captureInput } from "../../shared/item-io.ts";
 import { isFiniteJsonNumber, isJsonObject, type JsonObject, type JsonValue } from "../schema.ts";
+import { fetchProvider, PROVIDER_COMPLETION_MAX_BYTES, PROVIDER_ERROR_MAX_BYTES, readProviderJson } from "./provider-http.ts";
 
 const DRIVER_KIND = "boxAgent";
 const BOX_API = "https://ascii.dev/api/box/v1";
@@ -82,12 +83,17 @@ export const BoxAgentDriver: ProviderDriver<BoxAgentConfig> = {
     });
 
     const api = async (path: string, opts: RequestInit = {}) => {
-      const res = await fetch(`${BOX_API}${path}`, {
+      const signal = opts.signal ?? AbortSignal.timeout(30_000);
+      const res = await fetchProvider(`${BOX_API}${path}`, {
         ...opts,
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...opts.headers },
-        signal: (opts as any).signal ?? AbortSignal.timeout(30_000),
+        signal,
       });
-      const body: any = await res.json().catch(() => null);
+      const body: any = await readProviderJson(res, res.ok ? PROVIDER_COMPLETION_MAX_BYTES : PROVIDER_ERROR_MAX_BYTES).catch((error) => {
+        signal.throwIfAborted();
+        if (error instanceof SyntaxError || !res.ok) return null;
+        throw error;
+      });
       if (!res.ok || body?.ok === false) {
         throw new Error(body?.code ?? body?.error ?? `box HTTP ${res.status}`);
       }

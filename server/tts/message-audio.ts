@@ -719,10 +719,9 @@ export class MessageAudio {
     if (!name) return null;
     const audio = this.deps.readClip(clip);
     if (!audio || !SUPPORTED_MIME.has(audio.mime)) return null;
-    // The same URL can name a different clip later (a device's voice
-    // changed), so clients revalidate instead of caching for a year.
+    // Keep conditional requests working for older clients with an existing clip.
     const etag = `"${name}"`;
-    const headers = { "cache-control": "private, no-cache", etag, "x-content-type-options": "nosniff" };
+    const headers = { "cache-control": "no-store", etag, "x-content-type-options": "nosniff" };
     if (ifNoneMatch && ifNoneMatch.split(",").some((tag) => tag.trim() === etag)) {
       return { kind: "clip", status: 304, headers };
     }

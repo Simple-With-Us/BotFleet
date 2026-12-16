@@ -2170,6 +2170,22 @@ describe("harness HTTP API", () => {
     expect(tooBig.status).toBe(413);
   });
 
+  it("prevents storage of private API data, errors and event streams", async () => {
+    for (const [path, status] of [
+      ["/api/config", 200],
+      ["/api/attachments/00000000-0000-0000-0000-000000000000.pdf", 404],
+      ["/api/events", 200],
+    ] as const) {
+      const response = await fetch(BASE + path);
+      try {
+        expect(response.status, path).toBe(status);
+        expect(response.headers.get("cache-control"), path).toBe("no-store");
+      } finally {
+        await response.body?.cancel();
+      }
+    }
+  });
+
   it("streams a download through cancellation and keeps the response policies", async () => {
     const receipt = z.object({
       path: z.string().min(1).refine((path) =>
@@ -2193,7 +2209,7 @@ describe("harness HTTP API", () => {
     await reader.cancel();
     expect(complete.headers.get("content-length")).toBe(String(body.length));
     expect(complete.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(complete.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(complete.headers.get("cache-control")).toBe("no-store");
     expect(Buffer.from(await complete.arrayBuffer()).equals(body)).toBe(true);
     symlinkSync(path, join(dirname(path), "alias.pdf"));
     expect((await fetch(`${BASE}/api/attachments/alias.pdf`)).status).toBe(404);

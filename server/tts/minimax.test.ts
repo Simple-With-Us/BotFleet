@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { dataDir } from "../data-dir.ts";
+import { PROVIDER_ERROR_MAX_BYTES, PROVIDER_MODELS_MAX_BYTES } from "../drivers/provider-http.ts";
 
 let server: ReturnType<typeof import("node:http").createServer>;
 const seen: Array<{ method: string; url: string; headers: Record<string, string>; body: string }> = [];
@@ -74,6 +75,24 @@ afterAll(() => new Promise<void>((r) => server.close(() => r())));
 const driver = () => import("./minimax.ts");
 
 describe("verifyKey", () => {
+  it("cancels a successful voice catalog that exceeds the JSON budget", async () => {
+    const { verifyKey } = await driver();
+    const cancel = vi.fn();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(PROVIDER_MODELS_MAX_BYTES));
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel,
+    })));
+    try {
+      expect(await verifyKey(testKey)).toMatchObject({ ok: false });
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it("returns ok against a real /v1/get_voice probe", async () => {
     refuse = null;
     seen.length = 0;
@@ -185,6 +204,59 @@ describe("listVoices", () => {
 });
 
 describe("synthesize", () => {
+  it("decodes a streamed hex response larger than the non-audio JSON budget", async () => {
+    const { synthesize } = await driver();
+    const encoder = new TextEncoder();
+    const repetitions = PROVIDER_MODELS_MAX_BYTES / 2;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"data":{"audio":"' + MP3_HEX));
+        controller.enqueue(encoder.encode("ab".repeat(repetitions)));
+        controller.enqueue(encoder.encode('"},"base_resp":{"status_code":0}}'));
+        controller.close();
+      },
+    })));
+    try {
+      const audio = await synthesize("A long clip", "English_Graceful_Lady", testKey);
+      expect(audio.mime).toBe("audio/mpeg");
+      expect(audio.bytes.byteLength).toBe(MP3_BYTES.byteLength + repetitions);
+      expect(audio.bytes.at(-1)).toBe(0xab);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("cancels oversized HTTP errors using the smaller budget even for synthesis", async () => {
+    const { synthesize } = await driver();
+    const cancel = vi.fn();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(PROVIDER_ERROR_MAX_BYTES));
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel,
+    }), { status: 402 }));
+    try {
+      await expect(synthesize("Read this", "English_Graceful_Lady", testKey)).rejects.toThrow("out of credit");
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("rejects malformed hex instead of returning a truncated clip", async () => {
+    const { synthesize } = await driver();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+      data: { audio: MP3_HEX + "zz" },
+      base_resp: { status_code: 0 },
+    }));
+    try {
+      await expect(synthesize("Read this", "English_Graceful_Lady", testKey)).rejects.toThrow("invalid hex audio");
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it("POSTs the native /v1/t2a_v2 shape and returns decoded mp3 bytes", async () => {
     refuse = null;
     seen.length = 0;

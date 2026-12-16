@@ -28,6 +28,14 @@ import { runTurnLoop, type TurnLoopDeps, type TurnUsage } from "./chat-completio
 import { toTurnUsage } from "./chat-completions/usage.ts";
 import { httpErrorFor } from "./chat-completions/errors.ts";
 import { capReplayedTranscript } from "./chat-completions/replay-cap.ts";
+import {
+  fetchProvider,
+  PROVIDER_COMPLETION_MAX_BYTES,
+  PROVIDER_ERROR_MAX_BYTES,
+  readProviderJson,
+  readProviderSseLines,
+  readProviderText,
+} from "./provider-http.ts";
 
 const DRIVER_KIND = "grok";
 const DEFAULT_URL = "https://api.x.ai/v1";
@@ -120,7 +128,8 @@ export const GrokDriver: ProviderDriver<GrokConfig> = {
       model: string,
       opts: { stream: boolean; tools?: any[]; signal?: AbortSignal; onChunk?: () => void; onUsage?: (usage: TurnUsage) => void; onDelta?: (d: string, streamKind?: string) => void; onToolCallDelta?: (index: number, id?: string, name?: string, args?: string) => void; maxOutputTokens?: number },
     ): Promise<{ text: string; tool_calls?: any[]; usage: TurnUsage | null }> => {
-      const res = await fetch(`${config.url}/chat/completions`, {
+      const signal = opts.signal ?? AbortSignal.timeout(180_000);
+      const res = await fetchProvider(`${config.url}/chat/completions`, {
         method: "POST",
         headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
         // max_completion_tokens, never the deprecated max_tokens (xAI docs,
@@ -134,16 +143,17 @@ export const GrokDriver: ProviderDriver<GrokConfig> = {
         // and then failed as a provider_error, which paged.  Only a caller
         // with no signal (generateText) needs a ceiling of its own — the
         // same pattern minimax.ts and openai-compat.ts use.
-        signal: opts.signal ?? AbortSignal.timeout(180_000),
+        signal,
       });
       if (!res.ok) {
-        const body = await res.text().catch(() => "");
+        const body = await readProviderText(res, PROVIDER_ERROR_MAX_BYTES).catch(() => "");
+        signal.throwIfAborted();
         throw httpErrorFor(res.status, body ? body.slice(0, 200) : "");
       }
       // headers are progress too: the socket answered
       opts.onChunk?.();
       if (!opts.stream) {
-        const json: any = await res.json();
+        const json: any = await readProviderJson(res, PROVIDER_COMPLETION_MAX_BYTES);
         return {
           text: json.choices?.[0]?.message?.content ?? "",
           tool_calls: json.choices?.[0]?.message?.tool_calls,
@@ -155,9 +165,6 @@ export const GrokDriver: ProviderDriver<GrokConfig> = {
       let text = "";
       let usage: TurnUsage | null = null;
       let streamToolCalls: any[] = [];
-      const reader = res.body!.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
       const takeSseLine = (line: string) => {
         if (!line.startsWith("data:")) return;
         const data = line.slice(5).trim();
@@ -204,30 +211,7 @@ export const GrokDriver: ProviderDriver<GrokConfig> = {
           throw new Error("upstream reported a streaming error");
         }
       };
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) {
-            buf += decoder.decode();
-            if (buf.trim()) takeSseLine(buf.trim());
-            break;
-          }
-          // Any bytes at all keep the round's idle clock alive — a
-          // reasoning model can stream keep-alives or frames this reader
-          // never turns into a delta for a long time before it answers.
-          opts.onChunk?.();
-          buf += decoder.decode(value, { stream: true });
-          let nl;
-          while ((nl = buf.indexOf("\n")) !== -1) {
-            const line = buf.slice(0, nl).trim();
-            buf = buf.slice(nl + 1);
-            takeSseLine(line);
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => {});
-        reader.releaseLock();
-      }
+      await readProviderSseLines(res.body, takeSseLine, opts.onChunk);
       return { text, usage, tool_calls: streamToolCalls.length > 0 ? streamToolCalls : undefined };
     };
 
