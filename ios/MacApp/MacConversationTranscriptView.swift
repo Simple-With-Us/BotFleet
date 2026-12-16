@@ -6,6 +6,7 @@ import SwiftUI
 struct MacConversationTranscriptView: View {
     let threadId: String
     @Binding var inputText: String
+    let onReadDocument: (MacSession.DocumentFeedbackTarget) -> Void
     @EnvironmentObject private var session: MacSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollTracking = TranscriptScrollTracking()
@@ -233,6 +234,10 @@ struct MacConversationTranscriptView: View {
                 displayText: split.display,
                 attachedImages: split.images,
                 attachedFiles: split.files,
+                readableDocuments: split.files.compactMap {
+                    session.documentFeedbackTarget(message: message, threadID: threadId, path: $0)
+                },
+                onReadDocument: onReadDocument,
                 actionContext: actionContext(for: message, versionGroups: versionGroups),
                 onConversationAction: { action in
                     let context = actionContext(for: message, versionGroups: versionGroups)

@@ -974,6 +974,7 @@ struct MacDetailChatView: View {
     @Binding var inputText: String
     @State private var findTarget: MacSession.ComposerTarget?
     @State private var findRequest: UUID?
+    @State private var documentTarget: MacSession.DocumentFeedbackTarget?
     @State private var previousFocus: MacConversationInput?
     @FocusState private var inputFocus: MacConversationInput?
 
@@ -988,6 +989,11 @@ struct MacDetailChatView: View {
         return "Main Thread"
     }
 
+    private var visibleDocumentTarget: MacSession.DocumentFeedbackTarget? {
+        guard let documentTarget, session.isDocumentFeedbackCurrent(documentTarget) else { return nil }
+        return documentTarget
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let threadId = session.activeThreadId {
@@ -995,15 +1001,26 @@ struct MacDetailChatView: View {
                 Divider()
                 factsLine
                 Divider()
-                ZStack {
-                    MacConversationTranscriptView(threadId: threadId, inputText: $inputText)
+                HSplitView {
+                    ZStack {
+                        MacConversationTranscriptView(threadId: threadId, inputText: $inputText) { target in
+                            guard session.isDocumentFeedbackCurrent(target),
+                                  documentTarget?.refersToSameDocument(as: target) != true else { return }
+                            documentTarget = target
+                        }
                         .opacity(visibleFindTarget == nil ? 1 : 0)
                         .allowsHitTesting(visibleFindTarget == nil)
                         .accessibilityHidden(visibleFindTarget != nil)
-                    if let target = visibleFindTarget {
-                        MacConversationFindView(target: target, focusRequest: findRequest, inputFocus: $inputFocus) {
-                            closeFind(restoreFocus: true)
+                        if let target = visibleFindTarget {
+                            MacConversationFindView(target: target, focusRequest: findRequest, inputFocus: $inputFocus) {
+                                closeFind(restoreFocus: true)
+                            }
                         }
+                    }
+                    if let target = visibleDocumentTarget {
+                        MacDocumentFeedbackPane(target: target) { documentTarget = nil }
+                            .id(target.id)
+                            .frame(minWidth: 250, idealWidth: 350)
                     }
                 }
                 .id(session.composerTarget)
@@ -1060,9 +1077,18 @@ struct MacDetailChatView: View {
             }
         }
         .focusedSceneValue(\.findConversation, session.canFindConversation ? requestFind : nil)
-        .onChange(of: session.composerTarget) { _, _ in closeFind(restoreFocus: false) }
+        .onChange(of: session.composerTarget) { _, _ in
+            documentTarget = nil
+            closeFind(restoreFocus: false)
+        }
+        .onChange(of: visibleDocumentTarget) { _, target in
+            if target == nil { documentTarget = nil }
+        }
         .onChange(of: session.status.isConnected) { _, connected in
-            if !connected { closeFind(restoreFocus: false) }
+            if !connected {
+                documentTarget = nil
+                closeFind(restoreFocus: false)
+            }
         }
     }
 
@@ -1560,6 +1586,8 @@ struct MacMessageBubbleView: View {
     var attachedImages: [String] = []
     /// The files the message attached.
     var attachedFiles: [String] = []
+    var readableDocuments: [MacSession.DocumentFeedbackTarget] = []
+    var onReadDocument: ((MacSession.DocumentFeedbackTarget) -> Void)?
     /// What this message offers, when the window is talking to a harness
     /// that accepts writes.  Nil leaves the bubble with the three text
     /// actions it always had.
@@ -1724,9 +1752,21 @@ struct MacMessageBubbleView: View {
                     MacAttachedImageView(path: path)
                 }
                 ForEach(Array(attachedFiles.enumerated()), id: \.offset) { _, path in
-                    Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
+                    if let target = readableDocuments.first(where: { $0.attachment.path.utf8.elementsEqual(path.utf8) }),
+                       let onReadDocument {
+                        Button {
+                            onReadDocument(target)
+                        } label: {
+                            Label(target.attachment.name, systemImage: "doc.text")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Read This Document")
+                    } else {
+                        Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

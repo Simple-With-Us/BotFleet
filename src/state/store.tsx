@@ -56,6 +56,9 @@ import { voiceScriptKind } from "../../shared/voice-summary";
 import { applyBotPatch, createBotPatchQueue, type BotUpdatePatch } from "./bot-patch-queue";
 import { voiceForDevice, type BotVoices } from "../../shared/bot-voice";
 import { skillRecorderEnabled } from "@/lib/feature-flags";
+import { attachedDocuments, createDocumentFeedbackSession, FileCommentRefused, type DocumentFeedbackSubmission } from "@/lib/document-feedback";
+import { isThreadArchived } from "../../shared/thread-archive";
+import type { FileComment } from "../../shared/file-comment";
 
 export type { BotColor, MausColor } from "@/lib/mascot";
 
@@ -117,6 +120,7 @@ export interface Message {
   /** A "Job Finished" row: a background job of the bot's ended. */
   job?: import("../../shared/jobs").JobRowData;
   text?: string;
+  fileComments?: FileComment[];
   /** The model that actually generated this reply; absent on legacy rows. */
   modelSelection?: { instanceId: string; model: string };
   audio?: Array<{ path: string; mime: string }>;
@@ -216,6 +220,7 @@ export type GroupDefaultResponder =
 export interface Group {
   id: string;
   threadId: string;
+  supportsFileComments?: true;
   name: string;
   avatarUrl?: string | null;
   avatarCrop?: BotAvatarCrop | null;
@@ -327,6 +332,8 @@ export interface Task {
    * window left open across one is not, which is why the sidebar checks the
    * clock too.  See `shared/thread-snooze.ts`. */
   snoozedUntil?: number;
+  /** Present while this conversation is in the archive. */
+  archivedAt?: number;
 }
 
 /** Mirror of the server's `TaskStats`: running timing totals for a task,
@@ -362,6 +369,7 @@ export interface TaskUsage {
 export interface Bot {
   id: string;
   threadId: string;
+  supportsFileComments?: true;
   /** Server-stamped create time. Used as the roster fallback when a bot
    * has no messages and no task activity yet. */
   createdAt?: number;
@@ -483,7 +491,7 @@ export interface Bot {
 
 /** The visible conversation: walk parentId links from the active leaf back
  * to the root. Falls back to the flat list for pre-branching payloads. */
-export function visibleMessages(bot: Bot): Message[] {
+export function visibleMessages(bot: Pick<Bot, "activeLeafId" | "messages">): Message[] {
   const leafId = bot.activeLeafId;
   if (!leafId) return bot.messages;
   const byId = new Map(bot.messages.map((m) => [m.id, m]));
@@ -3066,9 +3074,35 @@ export function useStreaming() {
   return useContext(StreamContext);
 }
 
+function fileCommentTarget(state: AppState, submission: DocumentFeedbackSubmission) {
+  const { target: { kind, id, threadId }, comment } = submission;
+  const bot = kind === "bot" ? state.bots.find((candidate) => candidate.id === id) : undefined;
+  const owner = kind === "bot" ? bot : state.groups.find((candidate) => candidate.id === id);
+  const shownThreadId = kind === "bot" ? state.viewedThreadId ?? owner?.threadId : owner?.threadId;
+  if (!owner || state.selectedId !== id || shownThreadId !== threadId) {
+    throw new FileCommentRefused("Open the conversation this document came from before sending feedback.");
+  }
+  if (state.hydration.status !== "ready") throw new FileCommentRefused("Wait for this conversation to reconnect before sending feedback.");
+  if (owner.supportsFileComments !== true) throw new FileCommentRefused("This BotFleet host does not support document feedback.");
+  const active = threadId === owner.threadId;
+  const task = bot?.tasks?.find((candidate) => candidate.threadId === threadId);
+  if ((!active && !task) || isThreadArchived(task?.archivedAt)) {
+    throw new FileCommentRefused("This conversation is unavailable for feedback.");
+  }
+  const messages = active ? visibleMessages(owner) : state.threadTranscripts[threadId] ?? [];
+  const document = attachedDocuments(messages).find((candidate) => candidate.path === comment.path);
+  if (!document || document.name !== comment.name) throw new FileCommentRefused("This document is no longer attached to the conversation.");
+  return active;
+}
+
+type DocumentFeedbackTransport = ReturnType<typeof createDocumentFeedbackSession> & {
+  submit: (submission: DocumentFeedbackSubmission) => Promise<void>;
+};
+
 export const StoreContext = createContext<{
   state: AppState;
   dispatch: React.Dispatch<Action>;
+  documentFeedback?: DocumentFeedbackTransport;
   /** Commit any debounced profile edits before an operation reads the bot. */
   flushBotPatches: (botId: string) => Promise<void>;
   /** Re-fetch engine availability — after an install, without a restart.
@@ -3080,6 +3114,43 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [state, rawDispatch] = useReducer(reducer, initialState);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const documentFeedback = useMemo((): DocumentFeedbackTransport => {
+    const session = createDocumentFeedbackSession();
+    return {
+      ...session,
+      async submit(submission) {
+        const { target: { kind, id, threadId }, comment, requestId } = submission;
+        const signal = session.signal(submission.signal);
+        signal.throwIfAborted();
+        const active = fileCommentTarget(stateRef.current, submission);
+        const base = `/api/${kind === "bot" ? "bots" : "groups"}/${encodeURIComponent(id)}`;
+        const route = active ? `${base}/messages` : `${base}/threads/${encodeURIComponent(threadId)}/messages`;
+        const text = `File comment on ${comment.name}`;
+        const payload = {
+          text,
+          fileComments: [comment],
+          idempotencyKey: requestId,
+          ...(active && { threadId }),
+          ...(active && kind === "bot" && { busyDelivery: "queue" }),
+        };
+        let body: unknown;
+        try {
+          body = await api(route, { method: "POST", body: JSON.stringify(payload), signal, mode: "same-origin", redirect: "error" });
+        } catch (error) {
+          if (error instanceof ApiError && error.status >= 400 && error.status < 500) throw new FileCommentRefused(error.message);
+          throw error;
+        }
+        signal.throwIfAborted();
+        const parsed = MessagePostResponseSchema.safeParse(body);
+        if (!parsed.success || "ignored" in parsed.data || ("queued" in parsed.data && parsed.data.threadId !== threadId)) {
+          throw new Error("The host did not confirm the document feedback.");
+        }
+        if ("queued" in parsed.data) {
+          rawDispatch({ type: "pendingQueued", threadId, queueId: parsed.data.queueId, text });
+        }
+      },
+    };
+  }, []);
   // per-frame stream-delta batching (see the "runtime" SSE case); stream
   // state is intentionally OUTSIDE the reducer so token frames re-render
   // only StreamContext consumers
@@ -4044,7 +4115,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // server replays what we missed when it can, and re-downloading every
     // transcript on a reconnect it already covered is pure waste.
     es.onopen = () => rawDispatch({ type: "connected", value: true });
-    es.onerror = () => rawDispatch({ type: "connected", value: false });
+    es.onerror = () => {
+      documentFeedback.reconnect();
+      rawDispatch({ type: "connected", value: false });
+    };
     handleFrame = (frame) => {
       switch (frame.kind) {
         case "message": {
@@ -4254,6 +4328,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (frame.kind === "hello") {
         clearTimeout(hydrationFallback);
         if (frame.resumed !== true) {
+          documentFeedback.reconnect();
           // The events missed while disconnected are not coming back over the
           // stream: an open Trajectory tab re-reads its thread's log.
           publishRuntimeGap();
@@ -4280,11 +4355,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
     return () => {
       alive = false;
+      documentFeedback.reconnect();
       clearTimeout(hydrationFallback);
       if (hydrationRetry) clearTimeout(hydrationRetry);
       es.close();
     };
-  }, []);
+  }, [documentFeedback]);
 
   // Re-probe the engines on demand. A CLI installed while the app is running
   // is invisible until something asks again — the setup screens expose this
@@ -4327,8 +4403,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [botPatchQueue],
   );
   const value = useMemo(
-    () => ({ state, dispatch, flushBotPatches, refreshInstances }),
-    [state, dispatch, flushBotPatches, refreshInstances],
+    () => ({ state, dispatch, documentFeedback, flushBotPatches, refreshInstances }),
+    [state, dispatch, documentFeedback, flushBotPatches, refreshInstances],
   );
   return (
     <StoreContext.Provider value={value}>

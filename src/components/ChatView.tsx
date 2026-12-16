@@ -42,6 +42,7 @@ import {
 import { BotAvatar, BotMascot } from "./Avatar";
 import { BotOffBadge } from "./BotOffBadge";
 import { usePageVisible } from "@/lib/page-visible";
+import { AttachedDocumentsButton, DocumentFeedbackPane, FileCommentText, useConversationDocuments } from "./DocumentFeedbackPane";
 import { ProviderMark } from "./ProviderIcons";
 import { DispatchedModelMark } from "./DispatchedModelMark";
 import { TurnPresence } from "./TurnPresence";
@@ -78,6 +79,7 @@ import {
   useContextSession,
 } from "./ContextUsage";
 import { ThreadTabs } from "./ThreadTabs";
+import { isThreadArchived } from "../../shared/thread-archive";
 import { ThreadViewSwitch } from "./ThreadViewSwitch";
 import { TrajectoryView } from "./TrajectoryView";
 import { requestTrajectorySearch } from "@/lib/trajectory-search";
@@ -599,6 +601,7 @@ function Bubble({
               >
                 <MentionText text={visibleText} />
               </div>
+              <FileCommentText comments={message.fileComments} />
               {message.recording && (
                 <div className="mt-2 rounded-lg border border-hairline/40 p-2 text-[12px]" onClick={(event) => event.stopPropagation()}>
                   <button type="button" onClick={playRecording} className="font-medium text-accent">
@@ -1275,6 +1278,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
   // cost.
   const pendingQueued = state.pendingQueued[bot.threadId] ?? NO_QUEUE;
   const serverMessages = useMemo(() => visibleMessages(bot), [bot]);
+  const documentView = useConversationDocuments(serverMessages, bot.threadId);
   const messages = useMemo(() => {
     if (!pendingQueued.length) return serverMessages;
     const queued: Message[] = pendingQueued.map((entry) => ({
@@ -1635,6 +1639,9 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
           >
             <Search size={18} aria-hidden="true" />
           </button>
+          {documentView.enabled && !trajectoryOpen && (
+            <AttachedDocumentsButton open={Boolean(documentView.opened)} onClick={documentView.toggle} />
+          )}
           {/* Background jobs, left of Stop.  Stop ends the turn, never a job. */}
           <JobsMenu threadId={bot.threadId} helperCount={helperCount} />
           {bot.busy && (
@@ -1780,6 +1787,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
           this the containing block for any `fixed`-positioned descendant —
           today that's only ChatMarkdown's file-link menu backdrop, which
           still covers the whole transcript, just not the sidebar/header. */}
+      <div className={cn("relative flex min-h-0 flex-1 @container/chat-document", trajectoryOpen && "hidden")}>
       <div className={cn("relative min-h-0 flex-1 @container/chat", trajectoryOpen && "hidden")}>
       <TurnErrorAnnouncement
         key={`${bot.threadId}:${errorBranchKey}`}
@@ -1977,6 +1985,18 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
       <ThreadStatsBar stats={activeTask?.stats} usage={activeTask?.usage} />
       </div>
       </div>
+      </div>
+      {documentView.opened && !trajectoryOpen && (
+        <DocumentFeedbackPane
+          key={JSON.stringify([bot.id, bot.threadId, documentView.opened.path])}
+          target={{ kind: "bot", id: bot.id, threadId: bot.threadId }}
+          document={documentView.opened}
+          documents={documentView.documents}
+          canComment={bot.supportsFileComments === true && !isThreadArchived(activeTask?.archivedAt)}
+          onChoose={documentView.choose}
+          onClose={documentView.close}
+        />
+      )}
       </div>
 
     </main>

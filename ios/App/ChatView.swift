@@ -42,6 +42,7 @@ struct ChatView: View {
     @State private var sending = false
     @State private var recordingCapabilityTask: Task<Void, Never>?
     @State private var shareFile: ShareFile?
+    @State private var documentFeedback: Session.DocumentFeedbackTarget?
     @State private var transcriptShareTask: Task<Void, Never>?
     @State private var composerFocusAfterPlusDismiss = false
     @State private var composerFocused = false
@@ -521,12 +522,25 @@ struct ChatView: View {
                 if shareFile?.id == file.id { shareFile = nil }
             }
         }
+        .sheet(item: $documentFeedback) { target in
+            DocumentFeedbackView(target: target)
+        }
         .modifier(CloseWhenGone(isGone: chatIsGone, waiting: showingProfile, close: { closeIfGone() }))
     }
 
     /// Deleted or archived, here or on another device.  Read from the id the
     /// screen was opened with, because `current` falls back to that snapshot.
     private var chatIsGone: Bool { chat.isGone(in: session.state) }
+
+    private func openDocument(_ message: Message, _ attachment: DocumentFeedbackAttachment) {
+        guard let target = session.documentFeedbackTarget(
+            for: current, threadID: displayedThreadId, messageID: message.id, attachment: attachment
+        ) else {
+            session.actionError = "This attachment is no longer available in the current conversation."
+            return
+        }
+        documentFeedback = target
+    }
 
     /// Back to the chat list once the chat is gone.  On iPad the chat is the
     /// detail column's root, with nothing to go back from, so the list lets go
@@ -628,7 +642,8 @@ struct ChatView: View {
                                         message: message,
                                         endsRun: endsRun(at: index, in: items, live: live),
                                         threadId: displayedThreadId,
-                                        readOnly: viewingOther
+                                        readOnly: viewingOther,
+                                        openDocument: openDocument
                                     )
                                 case let .run(_, runMessages):
                                     if runMessages.allSatisfy(isFoldableActivity) {
@@ -646,7 +661,8 @@ struct ChatView: View {
                                                     startsRun: msgIndex == 0,
                                                     endsRun: msgIndex == runMessages.count - 1 && rowEndsRun,
                                                     threadId: displayedThreadId,
-                                                    readOnly: viewingOther
+                                                    readOnly: viewingOther,
+                                                    openDocument: openDocument
                                                 )
                                             }
                                         }
@@ -2334,6 +2350,7 @@ struct MessageRow: View {
     /// retries, pins and recording reviews all target the thread on screen,
     /// which is not the execution target.
     var readOnly = false
+    var openDocument: ((Message, DocumentFeedbackAttachment) -> Void)? = nil
     /// The thread every lookup and action in this row uses.
     private var tid: String { threadId ?? chat.threadId }
     @EnvironmentObject private var session: Session
@@ -3034,12 +3051,20 @@ struct TextBubble: View {
                     ForEach(Array(split.images.enumerated()), id: \.offset) { _, path in
                         AttachedImageView(path: path)
                     }
+                    let documents = !split.files.isEmpty && mine && message.kind == .text && message.queueId != message.id && openDocument != nil
+                        ? DocumentFeedbackAttachment.referenced(in: message.text ?? "") : []
                     ForEach(Array(split.files.enumerated()), id: \.offset) { _, path in
-                        Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
+                        let document = documents.first { $0.path.utf8.elementsEqual(path.utf8) }
+                        let label = Label(ChatAttachments.attachmentBasename(path), systemImage: document == nil ? "doc" : "doc.text.magnifyingglass")
                             .font(.footnote.weight(.medium))
-                            // Full white, not a faded one: the faded white sat
-                            // under 4.5:1 against the bubble fill.
                             .foregroundStyle(mine ? BubbleColor.mineText : Color.secondary)
+                        if let openDocument, let document {
+                            Button { openDocument(message, document) } label: { label }
+                                .buttonStyle(.plain)
+                                .accessibilityHint("Opens the attached text document")
+                        } else {
+                            label
+                        }
                     }
                 }
             }

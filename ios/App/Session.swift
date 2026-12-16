@@ -3180,6 +3180,80 @@ final class Session: ObservableObject {
         }
     }
 
+    struct DocumentFeedbackTarget: Hashable, Identifiable {
+        fileprivate let transcript: TranscriptTarget
+        fileprivate let messageID: String
+        let attachment: DocumentFeedbackAttachment
+        var id: Self { self }
+    }
+
+    func documentFeedbackTarget(
+        for chat: Chat, threadID: String, messageID: String, attachment: DocumentFeedbackAttachment
+    ) -> DocumentFeedbackTarget? {
+        guard let transcript = transcriptTarget(for: chat, threadID: threadID) else { return nil }
+        let target = DocumentFeedbackTarget(transcript: transcript, messageID: messageID, attachment: attachment)
+        return isCurrentDocumentFeedback(target) ? target : nil
+    }
+
+    func isCurrentDocumentFeedback(_ target: DocumentFeedbackTarget) -> Bool {
+        let transcript = target.transcript
+        // A route change can briefly leave a previous host's transcript on
+        // screen. Require this pairing's hydrated roster and exact row.
+        guard isCurrentTranscript(transcript), transcriptExportRosterAuthority == transcript.route.authority else {
+            return false
+        }
+        if case .bot(let id) = transcript.owner {
+            guard let bot = state.bot(id),
+                  (state.viewingThreadId(forBotId: id) ?? bot.threadId) == transcript.threadID else { return false }
+        }
+        guard let message = state.visibleTranscript(forThread: transcript.threadID).first(where: { $0.id == target.messageID })
+        else { return false }
+        return target.attachment.isReferenced(in: message)
+    }
+
+    private func documentFeedbackDestination(for target: DocumentFeedbackTarget) -> DocumentFeedbackDestination? {
+        guard isCurrentDocumentFeedback(target) else { return nil }
+        let transcript = target.transcript
+        switch transcript.owner {
+        case .bot(let id):
+            guard let bot = state.bot(id), bot.supportsFileComments == true, !bot.isOff,
+                  bot.tasks?.contains(where: { $0.threadId == transcript.threadID && $0.archivedAt != nil }) != true
+            else { return nil }
+            return bot.threadId == transcript.threadID ? .activeBot(id) : .retainedBot(id)
+        case .room(let id):
+            guard let room = state.rooms.first(where: { $0.id == id }), room.supportsFileComments == true,
+                  room.tasks?.contains(where: { $0.threadId == transcript.threadID && $0.archivedAt != nil }) != true
+            else { return nil }
+            return .room(id)
+        }
+    }
+
+    func canSendDocumentFeedback(in target: DocumentFeedbackTarget) -> Bool {
+        documentFeedbackDestination(for: target) != nil
+    }
+
+    func loadDocumentFeedbackText(in target: DocumentFeedbackTarget) async throws -> String {
+        guard isCurrentDocumentFeedback(target), let client else { throw CancellationError() }
+        let text = try await client.documentText(for: target.attachment)
+        guard isCurrentDocumentFeedback(target) else { throw CancellationError() }
+        return text
+    }
+
+    func sendDocumentFeedback(
+        _ submission: DocumentFeedbackDraft.Submission, in target: DocumentFeedbackTarget
+    ) async throws {
+        guard isCurrentDocumentFeedback(target), let client,
+              submission.comment.path.utf8.elementsEqual(target.attachment.path.utf8) else { throw CancellationError() }
+        guard let destination = documentFeedbackDestination(for: target) else {
+            throw APIError.transport("This conversation cannot receive document feedback.")
+        }
+        try await client.sendDocumentFeedback(
+            submission.comment, to: destination, threadID: target.transcript.threadID,
+            idempotencyKey: submission.idempotencyKey
+        )
+        guard isCurrentDocumentFeedback(target) else { throw CancellationError() }
+    }
+
     func loadOlder(in target: TranscriptTarget) async -> Bool {
         guard isCurrentTranscript(target), let oldest = state.transcript(forThread: target.threadID).first else { return false }
         return await loadTranscriptPage(in: target, before: oldest.id)

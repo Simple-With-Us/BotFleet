@@ -34,6 +34,7 @@ import { ConnectorCard } from "./ConnectorCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { SignInRequestCard } from "./SignInRequestCard";
 import { AttachedFileChips, AttachedImageGallery } from "./AttachmentPreview";
+import { AttachedDocumentsButton, DocumentFeedbackPane, FileCommentText, useConversationDocuments } from "./DocumentFeedbackPane";
 import { GroupCallButton, GroupCallOverlay } from "./GroupCallView";
 import { ReactionBar, ReactionChips } from "./Reactions";
 import { CopyButton } from "./CopyButton";
@@ -220,6 +221,7 @@ function GroupTextRow({
                 <AttachedFileChips paths={attachedImages.files} />
               )}
               <MentionText text={attachedImages?.display ?? m.text ?? ""} />
+              <FileCommentText comments={m.fileComments} />
             </>
           ) : (
             <ChatMarkdown text={m.text ?? ""} />
@@ -976,6 +978,7 @@ function formatHoverTime(at: number) {
 
 export function GroupView({ group }: { group: Group }) {
   const { state, dispatch } = useStore();
+  const documentView = useConversationDocuments(group.messages, group.threadId);
   const { capabilities } = useDesktopCapabilities();
   const macInset = capabilities.windowChrome === "mac-inset";
   const dragStyle: (React.CSSProperties & { WebkitAppRegion: "drag" }) | undefined = macInset
@@ -1356,6 +1359,7 @@ export function GroupView({ group }: { group: Group }) {
           >
             <Search size={18} />
           </button>
+          {documentView.enabled && <AttachedDocumentsButton open={Boolean(documentView.opened)} onClick={documentView.toggle} />}
           {/* Members' background jobs on this room's thread: notices only, never a wake. */}
           <JobsMenu threadId={group.threadId} room helperCount={helperCount} />
           <GroupCallButton group={group} members={members} />
@@ -1479,7 +1483,8 @@ export function GroupView({ group }: { group: Group }) {
         );
       })()}
 
-      <div className="relative min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1 @container/chat-document">
+      <div className="relative min-h-0 min-w-0 flex-1">
       <TurnErrorAnnouncement
         key={group.threadId}
         latestMessage={latestTurnErrorMessage(group.messages)}
@@ -1645,6 +1650,18 @@ export function GroupView({ group }: { group: Group }) {
       />
       </div>
       </div>
+      </div>
+      {documentView.opened && (
+        <DocumentFeedbackPane
+          key={JSON.stringify([group.id, group.threadId, documentView.opened.path])}
+          target={{ kind: "room", id: group.id, threadId: group.threadId }}
+          document={documentView.opened}
+          documents={documentView.documents}
+          canComment={group.supportsFileComments === true && !setupPending}
+          onChoose={documentView.choose}
+          onClose={documentView.close}
+        />
+      )}
       </div>
     </main>
   );
