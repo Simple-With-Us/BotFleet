@@ -9,6 +9,32 @@ import Glibc
 import Network
 #endif
 
+/// Linearizes a profile commit with persisted revocation of its paired device.
+final class NativeBotProfileAuthorization: @unchecked Sendable {
+    struct Revoked: Error {}
+    private let lock = NSLock()
+    private var revoked = false
+
+    func perform<T>(_ action: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !revoked else { throw Revoked() }
+        return try action()
+    }
+
+    func revoke(ifPersisted persist: () -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard persist() else { return false }
+        revoked = true
+        return true
+    }
+
+    func invalidate() {
+        lock.withLock { revoked = true }
+    }
+}
+
 /// Represents an incoming HTTP request to the native companion server.
 /// Used both by the `NWListener` wire parser and by direct unit tests.
 public struct CompanionHTTPRequest: Sendable, Equatable {
@@ -682,6 +708,7 @@ public actor NativeCompanionServer {
     /// `companion/src/devices.ts` keeps it; without one it is memory-only,
     /// which is what direct unit tests get.
     private var deviceRegistry: CompanionDeviceRegistry
+    private var profileAuthorizations: [String: NativeBotProfileAuthorization] = [:]
     private let deviceStoreURL: URL?
     /// When `lastSeenAt` last reached disk (ms), and whether fresher
     /// sightings are waiting.  Sightings from every device share one
@@ -797,7 +824,7 @@ public actor NativeCompanionServer {
     private let installedMacBuild: MacInstalledBuild?
     // A replacement may be reserved while the previous listener still owns
     // the socket. Requests are scoped to the installed listener.
-    private var activeListenerGeneration: UInt64?
+    private(set) var activeListenerGeneration: UInt64?
 
     #if canImport(Network)
     private var listener: NWListener?
@@ -1162,9 +1189,9 @@ public actor NativeCompanionServer {
     /// just-minted token out again.
     @discardableResult
     public func revokeDevice(id: String) -> Bool {
-        let before = deviceRegistry
-        guard deviceRegistry.revoke(id: id) else { return false }
         func persistRevocation() -> Bool {
+            let before = deviceRegistry
+            guard deviceRegistry.revoke(id: id) else { return false }
             do {
                 try persistDevices()
                 return true
@@ -1173,8 +1200,14 @@ public actor NativeCompanionServer {
                 return false
             }
         }
-        let revoked = approvalAuthorizations[id]?.revoke(ifPersisted: persistRevocation) ?? persistRevocation()
+        // Hold both gates across the single persisted revocation. A failed
+        // write leaves the registry and both outstanding authorizations valid.
+        func revokeApprovalAccess() -> Bool {
+            approvalAuthorizations[id]?.revoke(ifPersisted: persistRevocation) ?? persistRevocation()
+        }
+        let revoked = profileAuthorizations[id]?.revoke(ifPersisted: revokeApprovalAccess) ?? revokeApprovalAccess()
         guard revoked else { return false }
+        profileAuthorizations.removeValue(forKey: id)
         approvalAuthorizations.removeValue(forKey: id)
         if let nativeChat { Task { await nativeChat.closeInteractions(deviceID: id) } }
         pairingReplay = nil
@@ -1457,7 +1490,7 @@ public actor NativeCompanionServer {
         await handleRequest(request, acceptedByListener: nil)
     }
 
-    private func handleRequest(
+    func handleRequest(
         _ request: CompanionHTTPRequest, acceptedByListener generation: UInt64?
     ) async -> CompanionHTTPResponse {
         guard generation == nil || generation == activeListenerGeneration else { return .error(404, "no_route") }
@@ -1510,6 +1543,7 @@ public actor NativeCompanionServer {
                     let usesChronologicalTranscript: Bool
                     let supportsDirectConversationSend: Bool?
                     let nativeChatTextOnly: Bool?
+                    let supportsNativeBotProfile: Bool?
                 }
                 var fleet = try await NativeDesktopFleetSource(database: database)
                     .snapshot(messageLimit: min(limit, 200)).fleet
@@ -1525,7 +1559,8 @@ public actor NativeCompanionServer {
                 let pairedWrites = nativeChat == nil ? nil : true
                 return .json(200, FleetEnvelope(
                     bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true,
-                    supportsDirectConversationSend: pairedWrites, nativeChatTextOnly: pairedWrites
+                    supportsDirectConversationSend: pairedWrites, nativeChatTextOnly: pairedWrites,
+                    supportsNativeBotProfile: pairedWrites
                 ))
             } catch {
                 return .error(500, "failed_to_load_fleet")
@@ -1593,6 +1628,14 @@ public actor NativeCompanionServer {
                     attachment, request: request, deviceID: device.id, acceptedByListener: generation
                 )
             }
+            if method == "PATCH", nativeChat != nil, let botId = matchNativeBotProfile(path) {
+                guard generation == nil || generation == activeListenerGeneration else {
+                    return .error(503, "Reconnect to the Mac to edit bot settings.")
+                }
+                return await handleNativeBotProfile(
+                    botId: botId, request: request, deviceId: device.id, acceptedByListener: generation
+                )
+            }
             if method == "DELETE", let waitId = matchNativeWaitDeleteRoute(path: path) {
                 return await handleCancelNativeWait(id: waitId)
             }
@@ -1608,6 +1651,68 @@ public actor NativeCompanionServer {
     }
 
     // MARK: - Route Handlers
+
+    private func matchNativeBotProfile(_ path: String) -> String? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0].isEmpty, parts[1] == "api", parts[2] == "bots", parts[4] == "profile",
+              let id = String(parts[3]).removingPercentEncoding,
+              NativeBotProfile.isValidBotId(id) else { return nil }
+        return id
+    }
+
+    private func handleNativeBotProfile(
+        botId: String, request: CompanionHTTPRequest, deviceId: String, acceptedByListener generation: UInt64?
+    ) async -> CompanionHTTPResponse {
+        struct Fields: Decodable {
+            let name: String?
+            let title: String?
+            let description: String?
+            let notifications: Bool?
+            // Write validation uses the raw string. AvatarCrop's tolerant wire
+            // decoder defaults new or unknown values for roster reads.
+            let avatarCrop: String?
+        }
+        guard request.queryItems.isEmpty, let body = request.body, body.count <= 32_768,
+              let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+              !object.isEmpty, !object.values.contains(where: { $0 is NSNull }),
+              Set(object.keys).isSubset(of: ["name", "title", "description", "notifications", "avatarCrop"]),
+              let fields = try? JSONDecoder().decode(Fields.self, from: body) else {
+            return .error(400, "Edit only a bot’s name, title, description, notifications, or built-in avatar.")
+        }
+        let avatarCrop = fields.avatarCrop.flatMap(AvatarCrop.init(rawValue:))
+        guard fields.avatarCrop == nil || avatarCrop?.isNativeProfileChoice == true else {
+            return .error(400, "Choose Mascot or TV-Face for the bot’s avatar.")
+        }
+        let authorization = profileAuthorizations[deviceId] ?? NativeBotProfileAuthorization()
+        profileAuthorizations[deviceId] = authorization
+        do {
+            let bot = try await database.updatePairedBotProfile(
+                id: botId, patch: BotProfilePatch(
+                    name: fields.name, title: fields.title, description: fields.description,
+                    notifications: fields.notifications, avatarCrop: avatarCrop
+                ), authorization: authorization
+            )
+            guard authenticatedDevice(request)?.id == deviceId else {
+                return .error(401, "Pair this device again.")
+            }
+            guard profileAuthorizations[deviceId] === authorization,
+                  generation == nil || generation == activeListenerGeneration else {
+                return .error(503, "Reconnect to the Mac to edit bot settings.")
+            }
+            struct Response: Encodable { let bot: Bot }
+            return .json(200, Response(bot: bot))
+        } catch is NativeBotProfileAuthorization.Revoked {
+            return authenticatedDevice(request)?.id == deviceId
+                ? .error(503, "Reconnect to the Mac to edit bot settings.")
+                : .error(401, "Pair this device again.")
+        } catch let error as NativeDesktopBotManagementError {
+            return .error(400, error.localizedDescription)
+        } catch DatabaseError.notFound {
+            return .error(404, "No such bot.")
+        } catch {
+            return .error(500, "The Mac couldn’t save the bot settings.")
+        }
+    }
 
     /// A successful redemption that named a `pairRequestId`.  The credential
     /// is kept only as its digest; the token is the raw bearer held only in
@@ -2532,6 +2637,10 @@ public actor NativeCompanionServer {
 
     private func broadcastNativeChatEvent(_ event: NativeCompanionChat.Event) async {
         switch event {
+        case .profile(let profile):
+            broadcastNativeChatPayload(RuntimeEvent(
+                type: RuntimeEvent.nativeBotProfileChanged, threadId: profile.threadId, nativeBotProfile: profile
+            ), kind: "runtime", key: "event")
         case .interaction(let frame):
             // Only the turn broker may mint interactive cards. Preserve the
             // plain-text-only projection of all raw provider frames below.
@@ -3109,12 +3218,13 @@ public actor NativeCompanionServer {
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { return }
             Task {
-                await self.acceptConnection(connection, generation: generation)
+                await self.acceptConnection(connection, listenerGeneration: generation)
             }
         }
         // A replacement on the same port needs a bind handoff: it cannot
         // become ready while the old listener still owns that address.
         let previous = self.listener
+        if previous != nil { retireListenerProfileAccess() }
         self.listener = listener
         activeListenerGeneration = generation
         listenerUpdateSequence = 0
@@ -3168,6 +3278,7 @@ public actor NativeCompanionServer {
             // Only this start's listener is torn down: a stop that ran while
             // the start waited has already cleared or replaced it.
             if self.listener === listener {
+                retireListenerProfileAccess()
                 listener.cancel()
                 self.listener = nil
                 activeListenerGeneration = nil
@@ -3187,9 +3298,15 @@ public actor NativeCompanionServer {
 
     private func stopListenerSocket() {
         listenerGeneration &+= 1
-        activeListenerGeneration = nil
+        retireListenerProfileAccess()
         listener?.cancel()
         listener = nil
+    }
+
+    private func retireListenerProfileAccess() {
+        activeListenerGeneration = nil
+        for authorization in profileAuthorizations.values { authorization.invalidate() }
+        profileAuthorizations.removeAll()
     }
 
     private func listenerChanged(
@@ -3202,6 +3319,7 @@ public actor NativeCompanionServer {
         guard listener === changedListener, update.sequence > listenerUpdateSequence else { return }
         listenerUpdateSequence = update.sequence
         if case .failed = update.event {
+            retireListenerProfileAccess()
             changedListener.cancel()
             listener = nil
             activeListenerGeneration = nil
@@ -3217,10 +3335,13 @@ public actor NativeCompanionServer {
         return listener.port?.rawValue
     }
 
-    private func acceptConnection(_ connection: NWConnection, generation: UInt64) {
-        guard generation == activeListenerGeneration else { connection.cancel(); return }
+    private func acceptConnection(_ connection: NWConnection, listenerGeneration generation: UInt64) {
+        guard activeListenerGeneration == generation else {
+            connection.cancel()
+            return
+        }
         connection.start(queue: listenerQueue)
-        receiveRequest(on: connection, buffer: Data(), generation: generation)
+        receiveRequest(on: connection, buffer: Data(), listenerGeneration: generation)
     }
 
     /// Reads one HTTP request off the socket.  A body may arrive in more than
@@ -3228,7 +3349,7 @@ public actor NativeCompanionServer {
     /// `Content-Length` has arrived instead of taking the first segment as the
     /// whole request.  The completion runs on the listener queue, so every
     /// step back onto the actor hops through `Task`.
-    private func receiveRequest(on connection: NWConnection, buffer: Data, generation: UInt64) {
+    private func receiveRequest(on connection: NWConnection, buffer: Data, listenerGeneration generation: UInt64) {
         guard generation == activeListenerGeneration else { connection.cancel(); return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             var accumulated = buffer
@@ -3254,7 +3375,7 @@ public actor NativeCompanionServer {
             }
             if Self.requestBodyIsComplete(accumulated) {
                 Task {
-                    await self?.handleIncomingRequest(accumulated, on: connection, generation: generation)
+                    await self?.handleIncomingRequest(accumulated, on: connection, listenerGeneration: generation)
                 }
                 return
             }
@@ -3263,7 +3384,7 @@ public actor NativeCompanionServer {
                 return
             }
             Task {
-                await self?.receiveRequest(on: connection, buffer: accumulated, generation: generation)
+                await self?.receiveRequest(on: connection, buffer: accumulated, listenerGeneration: generation)
             }
         }
     }
@@ -3278,7 +3399,7 @@ public actor NativeCompanionServer {
     }
 
     /// Serves one complete request off an accepted socket.
-    private func handleIncomingRequest(_ raw: Data, on connection: NWConnection, generation: UInt64) async {
+    private func handleIncomingRequest(_ raw: Data, on connection: NWConnection, listenerGeneration generation: UInt64) async {
         guard generation == activeListenerGeneration else { connection.cancel(); return }
         let remoteAddr = Self.extractRemoteAddress(from: connection.endpoint)
         guard let httpReq = Self.parseRawHTTPRequest(raw, remoteAddress: remoteAddr) else {

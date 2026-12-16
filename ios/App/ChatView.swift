@@ -35,6 +35,7 @@ struct ChatView: View {
     @State private var showingVoiceCall = false
     @State private var showingPlus = false
     @State private var showingProfile = false
+    @State private var botProfilePresentation: BotProfilePresentation?
     @State private var showCommandHUD = false
     @State private var pickingPhoto = false
     @State private var photoItem: PhotosPickerItem?
@@ -198,6 +199,20 @@ struct ChatView: View {
             task: task,
             startedText: started
         )
+    }
+
+    private struct BotProfilePresentation {
+        let bot: Bot
+        let target: Session.BotProfileTarget?
+    }
+
+    private func openProfile() {
+        if case .bot(let bot) = current {
+            botProfilePresentation = BotProfilePresentation(bot: bot, target: session.botProfileTarget(for: bot))
+        } else {
+            botProfilePresentation = nil
+        }
+        showingProfile = true
     }
 
     /// Unread elsewhere — what the back pill's badge counts, like Messages.
@@ -398,7 +413,7 @@ struct ChatView: View {
             }
 #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-open-plus") { showingPlus = true }
-            if ProcessInfo.processInfo.arguments.contains("-open-profile") { showingProfile = true }
+            if ProcessInfo.processInfo.arguments.contains("-open-profile") { openProfile() }
             // Opens the voice call screen directly (with -voice-fixture, on
             // the scripted session) for layout verification without tapping
             // through chat.
@@ -518,9 +533,12 @@ struct ChatView: View {
         }
         // Deleting the chat from its profile closes the sheet first; the
         // chat itself closes once the sheet is gone.
-        .sheet(isPresented: $showingProfile, onDismiss: { closeIfGone() }) {
-            if case let .bot(bot) = current {
-                AgentProfileView(bot: bot)
+        .sheet(isPresented: $showingProfile, onDismiss: {
+            botProfilePresentation = nil
+            closeIfGone()
+        }) {
+            if let presentation = botProfilePresentation {
+                AgentProfileView(bot: presentation.bot, target: presentation.target)
             } else if case let .room(room) = current {
                 GroupProfileView(room: room)
             }
@@ -991,7 +1009,7 @@ struct ChatView: View {
 
                 Spacer(minLength: 4)
 
-                Button { showingProfile = true } label: {
+                Button(action: openProfile) {
                     HStack(spacing: 8) {
                         ChatAvatarView(
                             chat: current,
