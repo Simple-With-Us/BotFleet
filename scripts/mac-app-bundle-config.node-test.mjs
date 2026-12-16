@@ -52,8 +52,8 @@ describe("BotFleetMac app icon and Settings scene wiring", () => {
     assert.match(rootView, /@Environment\(\\\.openSettings\)\s+private\s+var\s+openSettings/);
     assert.match(rootView, /session\.registerSettingsSceneOpener\s*\{\s*openSettings\(\)\s*\}/);
 
-    // The Settings scene can arrive one main-queue turn later.  Verify
-    // both methods instead of cutting off the asynchronous path at 800 bytes.
+    // Check both complete methods because the Settings scene may arrive
+    // one main-queue turn later.
     const bodyOf = (signature) => {
       const start = macSession.indexOf(signature + " {");
       assert.notEqual(start, -1, signature);
