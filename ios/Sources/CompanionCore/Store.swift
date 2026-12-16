@@ -104,6 +104,12 @@ public struct CompanionState: Sendable {
         messages[threadId] ?? []
     }
 
+    /// The earliest held message that can serve as a persisted page boundary.
+    /// A broker approval is displayed in place without becoming a database cursor.
+    public func persistedTranscriptCursor(forThread threadId: String) -> String? {
+        transcript(forThread: threadId).first(where: { !$0.isNativeApprovalProjection })?.id
+    }
+
     /// The active branch of a bot conversation. Rooms and legacy linear
     /// threads return their full transcript.
     public func visibleTranscript(forThread threadId: String) -> [Message] {
@@ -505,8 +511,10 @@ public struct CompanionState: Sendable {
         // the whole held scrollback.  A person who already paged further
         // back than this window resolved that boundary themselves; a
         // 50-message re-hydrate must not un-learn it.
-        let existingOldest = existing.map(\.at).min() ?? .greatestFiniteMagnitude
-        let freshOldest = page.map(\.at).min() ?? .greatestFiniteMagnitude
+        let existingOldest = existing.lazy.filter { !$0.isNativeApprovalProjection }.map(\.at).min()
+            ?? .greatestFiniteMagnitude
+        let freshOldest = page.lazy.filter { !$0.isNativeApprovalProjection }.map(\.at).min()
+            ?? .greatestFiniteMagnitude
         if existingOldest >= freshOldest {
             hasMore[threadId] = newHasMore ?? false
         }
@@ -556,7 +564,14 @@ public struct CompanionState: Sendable {
         hydrationRevision &+= 1
         let existing = messages[threadId] ?? []
         let known = Set(existing.map(\.id))
-        messages[threadId] = page.messages.filter { !known.contains($0.id) } + existing
+        let combined = page.messages.filter { !known.contains($0.id) } + existing
+        if existing.first?.isNativeApprovalProjection == true {
+            // The older database page may contain rows on both sides of the
+            // approval, so keep the card in chronological position.
+            messages[threadId] = combined.sorted { $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at }
+        } else {
+            messages[threadId] = combined
+        }
         hasMore[threadId] = page.hasMore ?? false
         reconcilePendingSends(with: page.messages, threadId: threadId)
     }
@@ -883,5 +898,13 @@ extension CompanionState {
     public mutating func advance(to seq: Int?) {
         guard let seq, let cursor, let streamId = cursor.split(separator: ":").first else { return }
         self.cursor = "\(streamId):\(seq)"
+    }
+}
+
+private extension Message {
+    var isNativeApprovalProjection: Bool {
+        guard role == .bot, kind == .options, let requestID = card?.requestId,
+              UUID(uuidString: requestID) != nil else { return false }
+        return id.utf8.elementsEqual("native-approval-\(requestID)".utf8)
     }
 }

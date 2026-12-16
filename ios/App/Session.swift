@@ -3296,8 +3296,9 @@ final class Session: ObservableObject {
     }
 
     func loadOlder(in target: TranscriptTarget) async -> Bool {
-        guard isCurrentTranscript(target), let oldest = state.transcript(forThread: target.threadID).first else { return false }
-        return await loadTranscriptPage(in: target, before: oldest.id)
+        guard isCurrentTranscript(target), !state.transcript(forThread: target.threadID).isEmpty else { return false }
+        // A page containing only broker cards needs a fresh persisted boundary.
+        return await loadTranscriptPage(in: target, before: state.persistedTranscriptCursor(forThread: target.threadID))
     }
 
     /// Fetch the newest page of messages for a thread that was hydrated
