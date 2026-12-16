@@ -854,8 +854,10 @@ public struct CompanionConnectionMetadata: Decodable, Sendable {
     public var placement: NativePlacementMode?
     /// True when the server's companion bridge answered.
     public var isBridge: Bool
+    /// The device authenticated for this response. Kept in memory by the caller.
+    public private(set) var approvalPairingId: String?
 
-    private enum CodingKeys: String, CodingKey { case serverName, hosts, endpoints, placement, isBridge }
+    private enum CodingKeys: String, CodingKey { case serverName, hosts, endpoints, placement, isBridge, approvalPairingId }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -863,6 +865,7 @@ public struct CompanionConnectionMetadata: Decodable, Sendable {
         hosts = try container.decodeIfPresent([String].self, forKey: .hosts)
         placement = try? container.decode(NativePlacementMode.self, forKey: .placement)
         isBridge = (try? container.decode(Bool.self, forKey: .isBridge)) ?? false
+        approvalPairingId = try? container.decode(String.self, forKey: .approvalPairingId)
 
         // Endpoint metadata is a replacement snapshot, not an optional hint.
         // Keep a future malformed kind from discarding valid routes beside it,

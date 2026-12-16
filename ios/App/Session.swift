@@ -480,6 +480,17 @@ final class Session: ObservableObject {
 
     var transcriptPairingID: String? { client?.connection.id }
     @Published private(set) var liveActivityPairingID: String?
+    struct VerifiedLiveActivityPairing: Equatable {
+        fileprivate let route: TranscriptRoute
+        let alias: LiveActivityPairingAlias
+    }
+    @Published private(set) var liveActivityPairing: VerifiedLiveActivityPairing?
+
+    var verifiedLiveActivityPairing: VerifiedLiveActivityPairing? {
+        guard status != .unauthorized, let liveActivityPairing,
+              isCurrentTranscriptRoute(liveActivityPairing.route) else { return nil }
+        return liveActivityPairing
+    }
 
     private var notificationOpenContext: NotificationOpenContext {
         NotificationOpenContext(
@@ -1949,6 +1960,9 @@ final class Session: ObservableObject {
                 }
                 self.connection = updated
                 CompanionConnectionStore.saveConnectionData(try? JSONEncoder().encode(updated))
+                self.liveActivityPairing = metadata.approvalPairingId
+                    .flatMap { LiveActivityPairingAlias(savedConnectionID: sourceClient.connection.id, authenticatedDeviceID: $0) }
+                    .map { VerifiedLiveActivityPairing(route: route, alias: $0) }
 
                 // Keep the currently live route first until this stream ends.
                 // CandidateRotation applies the same no-downgrade policy used

@@ -91,6 +91,54 @@ final class LiveActivityApprovalTests: XCTestCase {
         XCTAssertTrue(attempts.begin(remote, pairedConnectionID: "other-saved-pairing"))
     }
 
+    func testVerifiedAliasOnlyJoinsItsExactActiveSavedProfileAndRemoteDevice() throws {
+        let local = LiveActivityApprovalTarget.localPairingID("saved")
+        let otherLocal = LiveActivityApprovalTarget.localPairingID("other-saved")
+        let alias = try XCTUnwrap(LiveActivityPairingAlias(savedConnectionID: "saved", authenticatedDeviceID: "device"))
+        XCTAssertTrue(alias.connects(local, "device", activeLocalStamp: local))
+        XCTAssertTrue(alias.connects("device", local, activeLocalStamp: local))
+        XCTAssertFalse(alias.connects(otherLocal, "device", activeLocalStamp: otherLocal))
+        XCTAssertFalse(alias.connects(local, "Device", activeLocalStamp: local))
+        XCTAssertFalse(alias.connects(local, "other-device", activeLocalStamp: local))
+        XCTAssertFalse(alias.connects(local, local, activeLocalStamp: local))
+
+        let replacement = try XCTUnwrap(LiveActivityPairingAlias(
+            savedConnectionID: "saved", authenticatedDeviceID: "replacement-device"
+        ))
+        XCTAssertFalse(replacement.connects(local, "device", activeLocalStamp: local))
+        XCTAssertTrue(replacement.connects(local, "replacement-device", activeLocalStamp: local))
+        XCTAssertNil(LiveActivityPairingAlias(savedConnectionID: "saved", authenticatedDeviceID: local))
+    }
+
+    func testVerifiedRemoteActivityStillRequiresExactRequestAndKnownRow() {
+        func identity(
+            bot: String = "bot", thread: String = "thread", request: String = "ask",
+            message: String? = "message", permission: Bool = true
+        ) -> LiveActivityApprovalCardIdentity {
+            .init(botID: bot, threadID: thread, requestID: request, messageID: message, isPermission: permission)
+        }
+        let expected = identity()
+        XCTAssertTrue(expected.matches(identity()))
+        XCTAssertFalse(expected.matches(identity(message: nil)))
+        XCTAssertTrue(expected.matches(identity(message: nil), allowingMissingMessageID: true))
+        XCTAssertFalse(expected.matches(identity(bot: "other"), allowingMissingMessageID: true))
+        XCTAssertFalse(expected.matches(identity(thread: "other"), allowingMissingMessageID: true))
+        XCTAssertFalse(expected.matches(identity(request: "earlier", message: nil), allowingMissingMessageID: true))
+        XCTAssertFalse(expected.matches(identity(message: "other"), allowingMissingMessageID: true))
+        XCTAssertFalse(expected.matches(identity(message: nil, permission: false), allowingMissingMessageID: true))
+    }
+
+    func testEndpointMetadataSuppliesOptionalVerifiedRemoteDeviceIdentity() throws {
+        let modern = try JSONDecoder().decode(CompanionConnectionMetadata.self, from: Data(
+            #"{"serverName":"Mac","endpoints":[{"url":"https://mac.example","kind":"hosted","priority":0}],"approvalPairingId":"remote-device"}"#.utf8
+        ))
+        let legacy = try JSONDecoder().decode(CompanionConnectionMetadata.self, from: Data(
+            #"{"serverName":"Mac","endpoints":[{"url":"https://mac.example","kind":"hosted","priority":0}]}"#.utf8
+        ))
+        XCTAssertEqual(modern.approvalPairingId, "remote-device")
+        XCTAssertNil(legacy.approvalPairingId)
+    }
+
     func testColdFallbackResolvesTheExactPairedCardWithOneOfferedVerdict() throws {
         var fleet = try fixtureFleet()
         let bot = try XCTUnwrap(fleet.bots.first)

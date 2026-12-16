@@ -75,6 +75,7 @@ interface FakeStep {
   kind?: string;
   rawInput?: Record<string, string>;
   options?: Array<{ optionId: string; kind: string }>;
+  bridge?: "confirmed" | "superseded" | "silent" | "failed";
 }
 
 /** `policy`: omitted runs the test allowlist;  null runs an ordinary turn. */
@@ -526,23 +527,60 @@ posix("turns without an allowlist", () => {
       answerPermissions: async (threadId) => {
         const answered = new Set<string>();
         for (const { behavior, receipt } of cases) {
+          if (receipt === "unavailable") continue;
           const ask = await recorder!.until((event) =>
             event.type === "request.opened" && event.threadId === threadId && !answered.has(event.requestId ?? ""));
           if (!ask.requestId) throw new Error("Permission request did not carry an ID");
           answered.add(ask.requestId);
+          expect(ask).toMatchObject({ choices: [behavior === "allow" ? "Allow" : "Deny"] });
           expect(await instance!.adapter.respondToRequest(threadId, ask.requestId, { behavior })).toBe(receipt);
           expect(await recorder!.until((event) => event.type === "request.resolved" && event.requestId === ask.requestId))
             .toMatchObject({
               behavior: receipt === "allowed-once" ? "allow" : "deny",
-              source: receipt === "unavailable" ? "unavailable" : "user",
+              source: "user",
             });
           expect(await instance!.adapter.respondToRequest(threadId, ask.requestId, { behavior })).toBe("unavailable");
         }
       },
     });
     expect(done.ok).toBe(true);
+    expect(recorder!.events.filter((event) => event.type === "request.opened")).toHaveLength(2);
     expect(seen.results.map((step: { outcome: unknown }) => step.outcome)).toEqual(cases.map((entry) =>
       "optionId" in entry ? { outcome: "selected", optionId: entry.optionId } : { outcome: "cancelled" }));
+  });
+
+  it("waits for the bridge to forward the exact decision and leaves the refreshed ask open", async () => {
+    await grok(false);
+    const { done, dump: seen } = await runTurn([
+      { type: "permission", bridge: "superseded" },
+      { type: "permission", bridge: "confirmed" },
+    ], {
+      policy: null,
+      answerPermissions: async (threadId) => {
+        const first = await recorder!.until((event) => event.type === "request.opened" && event.threadId === threadId);
+        if (!first.requestId) throw new Error("Missing first approval");
+        expect(await instance!.adapter.respondToRequest(threadId, first.requestId, { behavior: "allow" })).toBe("unavailable");
+        const second = await recorder!.until((event) =>
+          event.type === "request.opened" && event.threadId === threadId && event.requestId !== first.requestId);
+        if (!second.requestId) throw new Error("Missing replacement approval");
+        expect(await instance!.adapter.respondToRequest(threadId, second.requestId, { behavior: "deny" })).toBe("rejected");
+      },
+    });
+    expect(done.ok).toBe(true);
+    expect(seen.results.map((step: { echoed: boolean }) => step.echoed)).toEqual([true, true]);
+  });
+
+  it.each(["silent", "failed"] as const)("closes an unconfirmed bridge delivery (%s)", async (bridge) => {
+    await grok(false);
+    const { done } = await runTurn([{ type: "permission", bridge }], {
+      policy: null,
+      answerPermissions: async (threadId) => {
+        const ask = await recorder!.until((event) => event.type === "request.opened" && event.threadId === threadId);
+        if (!ask.requestId) throw new Error("Missing approval");
+        expect(await instance!.adapter.respondToRequest(threadId, ask.requestId, { behavior: "allow" })).toBe("unavailable");
+      },
+    });
+    expect(done).toMatchObject({ ok: false, stopReason: "permission_reply_unavailable" });
   });
 
   it("returns unavailable when Stop has already claimed the turn", async () => {
