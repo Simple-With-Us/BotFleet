@@ -227,7 +227,7 @@ struct MacChatFileLibraryView: View {
             }
         } catch {
             guard !Task.isCancelled, isCurrent, pending?.id == request.id else { return }
-            error = if case .open = request.action {
+            self.error = if case .open = request.action {
                 "The attachment’s original message is unavailable."
             } else {
                 "Could not load messages for that conversation."
