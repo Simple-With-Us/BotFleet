@@ -21,6 +21,7 @@ import {
   type ClaimReply,
   type HeartbeatReply,
   type HostId,
+  type PlacementJobOutput,
   type RegisterReply,
   type ReportMessage,
   type ReportReply,
@@ -49,6 +50,7 @@ export interface WorkerLocalLeaseRecord {
   command: string;
   cwd?: string;
   timeoutMs?: number;
+  reportOutput?: true;
   spawnedAt: number;
   pid?: number | null;
 }
@@ -64,6 +66,7 @@ const leaseRecordSchema = z.object({
   command: z.string().min(1),
   cwd: z.string().optional(),
   timeoutMs: z.number().optional(),
+  reportOutput: z.literal(true).optional(),
   spawnedAt: z.number().int().nonnegative(),
   pid: z.number().int().nullable().optional(),
 }).strict();
@@ -80,6 +83,7 @@ export interface WorkerJobExit {
   /** Why it ended, when the status alone does not say (a run limit, say).
    *  A controller stop and an unobserved exit keep their own reasons. */
   reason?: string;
+  output?: PlacementJobOutput;
 }
 
 export interface WorkerSpawnResult {
@@ -87,6 +91,8 @@ export interface WorkerSpawnResult {
   /** Promise that resolves when the spawned process exits. */
   done: Promise<WorkerJobExit>;
 }
+
+type WorkerJobSpec = Pick<WorkerLocalLeaseRecord, "jobId" | "leaseId" | "command" | "cwd" | "timeoutMs" | "reportOutput">;
 
 export interface PlacementWorkerRuntimeDeps {
   client: PlacementWorkerClientLike;
@@ -96,7 +102,7 @@ export interface PlacementWorkerRuntimeDeps {
   dataDir: string;
   sampleProvider: () => CapacitySample;
   admissionProvider: () => AdmissionVerdict;
-  spawnJob: (job: { jobId: string; leaseId: string; command: string; cwd?: string; timeoutMs?: number }) => Promise<WorkerSpawnResult>;
+  spawnJob: (job: WorkerJobSpec) => Promise<WorkerSpawnResult>;
   stopJob: (jobId: string, signal?: NodeJS.Signals) => Promise<void>;
   /** Whether `pid` is still the process a lease started.  The restart
    *  reconciliation and the fallback poll both pass the lease record, so a
@@ -111,7 +117,7 @@ export interface PlacementWorkerRuntimeDeps {
    *  With it, a job that ended while nothing watched it (the worker was
    *  down, or its adopted process was never observed) is reported completed
    *  or failed from that status instead of lost. */
-  readExit?: (record: WorkerLocalLeaseRecord) => { exitCode: number; signal: NodeJS.Signals | null } | null;
+  readExit?: (record: WorkerLocalLeaseRecord) => (WorkerJobExit & { exitCode: number }) | null;
   /** Set when this worker's process handling may start and signal nothing
    *  (the read-only rollback build, #1556).  The worker then tells the
    *  controller it admits no work, with this reason, pulls no assignment, and
@@ -202,7 +208,7 @@ export class PlacementWorkerRuntime {
 
   private spoolTerminal(
     record: WorkerLocalLeaseRecord,
-    fields: { status: ReportMessage["status"]; exitCode: number | null; signal: string | null; reason?: string },
+    fields: WorkerJobExit & { status: ReportMessage["status"] },
   ): void {
     const report: ReportMessage = {
       version: PLACEMENT_WIRE_VERSION,
@@ -217,6 +223,7 @@ export class PlacementWorkerRuntime {
       endedAt: this.now(),
       reason: fields.reason,
     };
+    if (record.reportOutput && fields.output !== undefined) report.output = fields.output;
     try {
       this.deps.spool.add(report);
     } catch {
@@ -253,7 +260,7 @@ export class PlacementWorkerRuntime {
 
   /** The status a job left on disk.  An unreadable status is no status:
    *  the job is then reported lost, never completed. */
-  private exitOnDisk(record: WorkerLocalLeaseRecord): { exitCode: number; signal: NodeJS.Signals | null } | null {
+  private exitOnDisk(record: WorkerLocalLeaseRecord): (WorkerJobExit & { exitCode: number }) | null {
     try {
       return this.deps.readExit?.(record) ?? null;
     } catch {
@@ -330,7 +337,7 @@ export class PlacementWorkerRuntime {
       : !exit.observed
         ? "adopted process exited without an observed status"
         : exit.reason;
-    this.spoolTerminal(record, { status, exitCode: exit.exitCode, signal: exit.signal, reason });
+    this.spoolTerminal(record, { ...exit, status, reason });
     this.removeLeaseRecord(record.jobId);
     await settlePendingReports(this.deps.spool, this.deps.client);
     if (this.running) void this.drainAssignments();
@@ -355,9 +362,8 @@ export class PlacementWorkerRuntime {
         const written = this.exitOnDisk(record);
         if (written) {
           this.spoolTerminal(record, {
+            ...written,
             status: written.exitCode === 0 ? "completed" : "failed",
-            exitCode: written.exitCode,
-            signal: written.signal,
           });
         } else {
           this.spoolTerminal(record, {
@@ -477,17 +483,22 @@ export class PlacementWorkerRuntime {
       return { polled: true, keepPulling: false };
     }
 
-    const { command, cwd, timeoutMs } = payloadOutcome.reply;
+    const { command, cwd, timeoutMs, reportOutput } = payloadOutcome.reply;
 
-    // Record lease locally BEFORE spawning.
-    const record: WorkerLocalLeaseRecord = {
+    const job: WorkerJobSpec = {
       jobId: lease.jobId,
       leaseId: lease.leaseId,
-      controllerId: lease.controllerId,
-      epoch: lease.epoch,
       command,
       cwd,
       timeoutMs,
+    };
+    if (reportOutput) job.reportOutput = reportOutput;
+
+    // Record lease locally BEFORE spawning.
+    const record: WorkerLocalLeaseRecord = {
+      ...job,
+      controllerId: lease.controllerId,
+      epoch: lease.epoch,
       spawnedAt: this.now(),
       pid: null,
     };
@@ -495,13 +506,7 @@ export class PlacementWorkerRuntime {
 
     let spawnResult: WorkerSpawnResult;
     try {
-      spawnResult = await this.deps.spawnJob({
-        jobId: lease.jobId,
-        leaseId: lease.leaseId,
-        command,
-        cwd,
-        timeoutMs,
-      });
+      spawnResult = await this.deps.spawnJob(job);
     } catch (error) {
       // Failed to spawn: record terminal failure.
       const report: ReportMessage = {
