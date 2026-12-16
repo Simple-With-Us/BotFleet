@@ -231,6 +231,8 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     /// as `queueId`; drain stamps the same value on the real user line so
     /// the pending chip can retire. Absent on ordinary messages.
     public var queueId: String? = nil
+    /// Originating request correlation. Older hosts and imported rows omit it.
+    public var clientNonce: String? = nil
     /// Client-only: this row is still waiting in the in-memory steer-queue
     /// and has not been appended to the transcript yet.
     public var queued: Bool? = nil
@@ -241,6 +243,11 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     public var command: MessageCommand? = nil
 
     public var date: Date { Date(timeIntervalSince1970: at / 1000) }
+
+    public func acknowledgesSend(_ identifier: String) -> Bool {
+        role == .user && !identifier.isEmpty
+            && (clientNonce == identifier || id == identifier || queueId == identifier)
+    }
 }
 
 /// One send the phone is holding until the stream appends it.
@@ -255,6 +262,8 @@ public struct QueuedSend: Hashable, Sendable {
     }
 
     public var queueId: String
+    /// Keep the request correlation after a 202 assigns a queue or message ID.
+    public var clientNonce: String?
     /// Wire prompt (`composeMessage`), shown on the pill and sent to the harness.
     public var text: String
     /// Composer text before attachment tags were folded in; used when editing
@@ -277,7 +286,8 @@ public struct QueuedSend: Hashable, Sendable {
         attachments: [PendingChatAttachment] = [],
         queued: Bool = true,
         at: Double = Date().timeIntervalSince1970 * 1000,
-        delivery: Delivery? = nil
+        delivery: Delivery? = nil,
+        clientNonce: String? = nil
     ) {
         self.queueId = queueId
         self.text = text
@@ -286,6 +296,7 @@ public struct QueuedSend: Hashable, Sendable {
         self.queued = queued
         self.at = at
         self.delivery = delivery
+        self.clientNonce = clientNonce
     }
 }
 
@@ -518,6 +529,8 @@ public struct BotTask: Codable, Hashable, Sendable {
     /// hides ONE conversation from the active list and never stops it.
     /// See `shared/thread-archive.ts` and BF-2769.
     public var archivedAt: Double? = nil
+    /// Old hosts can treat an unknown PATCH as an empty rename.
+    public var supportsThreadArchive: Bool? = nil
 
     /// Asleep right now.  Narrower than the bot-wide snooze: the bot keeps
     /// working its other threads while this one is quiet.
@@ -786,8 +799,8 @@ public struct PairResponse: Codable, Sendable {
     /// older builds and from the server's bridge, and left alone then: the
     /// phone keeps what it last read.
     public var placement: NativePlacementMode?
-    /// True when it was the server's companion bridge that answered. Such a
-    /// pairing belongs beside a Mac pairing, not in its place.
+    /// True when the server's companion bridge answered. It can be the
+    /// primary pairing or an additional pairing alongside a Mac.
     public var isBridge: Bool
 
     private enum CodingKeys: String, CodingKey {

@@ -111,6 +111,11 @@ struct BotSkillsView: View {
             Text(view.status)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+            if let usage = view.usage {
+                Text(usage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             if let gate = view.gateReason {
                 Text(gate)
                     .font(.footnote)

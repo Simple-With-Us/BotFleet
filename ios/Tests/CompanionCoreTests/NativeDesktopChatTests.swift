@@ -469,6 +469,65 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["hello"])
     }
 
+    #if os(macOS)
+    @Test("A standalone Mac sends only its saved attachment paths to the exact native thread")
+    func macWindowAttachmentPromptStaysInItsOwnConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let store = NativeMacChatAttachmentStore(directory: fixture.base.appendingPathComponent("attachments", isDirectory: true))
+        let data = Data("fixture contents".utf8)
+        let batch = try await store.save([PendingChatAttachment(name: "fixture.txt", mime: "text/plain", data: data)])
+        let prompt = ChatAttachments.composeMessage(text: "Read the file", attachments: batch.attachments)
+        let generatedPath = try #require(ChatAttachments.split(prompt).files.first)
+
+        await #expect(throws: NativeDesktopChatError.self) {
+            _ = try await chat.sendFromMacWindow(
+                botId: "bot-a", threadId: "thread-b", text: prompt, presetQuestions: NativeMacPresetQuestions()
+            )
+        }
+        #expect(await fixture.engine.prompts.isEmpty)
+        for await _ in try await chat.sendFromMacWindow(
+            botId: "bot-a", threadId: "thread-a", text: prompt, presetQuestions: NativeMacPresetQuestions()
+        ) {}
+
+        #expect(await fixture.engine.prompts == [prompt])
+        #expect(try await chat.hasStoredAttachmentPrompt(prompt, threadId: "thread-a"))
+        #expect(try await !chat.hasStoredAttachmentPrompt(prompt, threadId: "thread-b"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: generatedPath)) == data)
+    }
+
+    @Test("The Mac attachment check and dispatcher both refuse a stored archived conversation")
+    func archivedMacConversationRefusesStagingAndDispatch() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let record = try #require(try await fixture.database.loadBot(id: "bot-a"))
+        var bot = try JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8))
+        bot.tasks = [BotTask(threadId: "thread-a", title: "Archived conversation", createdAt: 1, archivedAt: 2)]
+        try await fixture.database.upsertBot(.init(
+            id: record.id, name: record.name, threadId: record.threadId, createdAt: record.createdAt,
+            rawJSON: String(decoding: try JSONEncoder().encode(bot), as: UTF8.self)
+        ))
+
+        let archived = NativeDesktopChatError.threadArchived(threadId: "thread-a")
+        await #expect(throws: archived) {
+            try await chat.requireWritableThread(botId: "bot-a", threadId: "thread-a")
+        }
+        await #expect(throws: archived) {
+            _ = try await chat.sendFromMacWindow(
+                botId: "bot-a", threadId: "thread-a", text: "Do not dispatch", presetQuestions: NativeMacPresetQuestions()
+            )
+        }
+        #expect(await fixture.engine.prompts.isEmpty)
+        #expect(try await fixture.database.loadRecentMessages(forThread: "thread-a").messages.isEmpty)
+    }
+    #endif
+
     @Test("A turn the engine cannot start stays in the conversation with a plain explanation")
     func missingEngineIsExplainedInTheConversation() async throws {
         let fixture = try await makeFixture()
@@ -776,6 +835,81 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["secondary"])
     }
 
+    @Test("The Mac archives and restores a native conversation across SQLite reopen without activating it")
+    func archiveAndRestoreNativeThread() async throws {
+        let fixture = try await makeFixture(persistentStore: true)
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let created = try await chat.createThread(botId: "bot-a")
+        try await fixture.database.insertMessage(.init(
+            id: "secondary-message", threadId: created.threadId, role: "user", kind: "text",
+            content: "keep this history", createdAt: 2, model: nil
+        ))
+
+        let archived = try await chat.setThreadArchived(
+            botId: "bot-a", threadId: created.threadId, expectedArchivedAt: nil, archived: true
+        )
+        let stamp = try #require(archived.archivedAt)
+        #expect(archived.supportsThreadArchive == nil)
+        let reopened = try DatabaseService(path: fixture.base.appendingPathComponent("native.sqlite").path)
+        let source = NativeDesktopFleetSource(database: reopened)
+        let bot = try #require(try await source.botSummary(id: "bot-a"))
+        #expect(bot.threadId == "thread-a")
+        #expect(bot.tasks?.first { $0.threadId == created.threadId }?.archivedAt == stamp)
+        #expect(try await source.recentTranscript(threadId: created.threadId).messages.map(\.text) == ["keep this history"])
+
+        await #expect(throws: NativeDesktopThreadArchiveError.changed) {
+            _ = try await chat.setThreadArchived(
+                botId: "bot-a", threadId: created.threadId, expectedArchivedAt: nil, archived: false
+            )
+        }
+        let restored = try await chat.setThreadArchived(
+            botId: "bot-a", threadId: created.threadId, expectedArchivedAt: stamp, archived: false
+        )
+        #expect(restored.archivedAt == nil)
+        let settled = try #require(try await source.botSummary(id: "bot-a"))
+        let thread = try #require(settled.tasks?.first { $0.threadId == created.threadId })
+        #expect(thread.archivedAt == nil)
+        #expect(settled.threadId == "thread-a")
+    }
+
+    @Test("The Mac refuses to archive live or waiting work on its native runtime")
+    func archiveRefusesActiveAndWaitingWork() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let switcher = await fixture.runtime.runtime.engineSwitch
+        try await switcher.beginTurn(botId: "bot-a", callerRuntime: .nativeSwift, turnId: "live-archive-fixture")
+        await #expect(throws: NativeDesktopThreadArchiveError.working) {
+            _ = try await chat.setThreadArchived(botId: "bot-a", threadId: "thread-a", expectedArchivedAt: nil, archived: true)
+        }
+        await switcher.endTurn(botId: "bot-a", turnId: "live-archive-fixture")
+
+        let wait = NativeEventWait(
+            id: "archive-fixture-wait", botId: "bot-a", threadId: "thread-a", prompt: "continue",
+            predicate: .botIdle, createdAt: 1, deadlineAt: 2, status: .held
+        )
+        try await fixture.database.saveNativeEventWait(wait)
+        await #expect(throws: NativeDesktopThreadArchiveError.working) {
+            _ = try await chat.setThreadArchived(botId: "bot-a", threadId: "thread-a", expectedArchivedAt: nil, archived: true)
+        }
+        try await fixture.database.deleteNativeEventWait(id: wait.id)
+        let archived = try await chat.setThreadArchived(
+            botId: "bot-a", threadId: "thread-a", expectedArchivedAt: nil, archived: true
+        )
+        let stamp = try #require(archived.archivedAt)
+        try await fixture.database.saveNativeEventWait(wait)
+        let restored = try await chat.setThreadArchived(
+            botId: "bot-a", threadId: "thread-a", expectedArchivedAt: stamp, archived: false
+        )
+        #expect(restored.archivedAt == nil)
+        #expect(try await fixture.database.loadNativeEventWaits() == [wait])
+    }
+
     @Test func nativeProfilePatchesPreserveUnknownSettingsAndConversations() async throws {
         let fixture = try await makeFixture(persistentStore: true)
         defer { fixture.cleanup() }
@@ -793,7 +927,7 @@ struct NativeDesktopChatTests {
         let renamed = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Ada", title: "Editor", notifications: true))
         #expect(renamed.name == "Ada" && renamed.title == "Editor" && renamed.notifications)
         #expect(renamed.id == "bot-a" && renamed.threadId == "thread-a")
-        #expect(renamed.tasks?.map(\.threadId) == [other.threadId])
+        #expect(Set(renamed.tasks?.map(\.threadId) ?? []) == ["thread-a", other.threadId])
         #expect(renamed.messages == nil)
         let updated = try await chat.updateProfile(botId: "bot-a", patch: .init(description: "Checks drafts"))
         #expect(updated.name == "Ada" && updated.description == "Checks drafts")

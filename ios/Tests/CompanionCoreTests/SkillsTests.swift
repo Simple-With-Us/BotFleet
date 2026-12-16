@@ -54,9 +54,10 @@ final class SkillsTests: XCTestCase {
     private let listing = """
     {"skills":[
       {"name":"pdf-tools","description":"Fill and read PDFs","enabled":false,"source":"anthropics/skills","sha256":"abc",
-       "importedAt":"2026-10-09T20:15:00.000Z","license":"MIT","warnings":["mentions curl"],"skippedFiles":["run.sh"]},
+       "importedAt":"2026-10-09T20:15:00.000Z","license":"MIT","warnings":["mentions curl"],"skippedFiles":["run.sh"],
+       "uses":3,"lastUsedAt":"2026-10-10T20:15:00.000Z","lastBotId":"bot_1"},
       {"name":"sql-helper","description":"Write SQL","enabled":true,"source":"~/.claude/skills/sql-helper","sha256":"def",
-       "importedAt":"2026-09-01T12:00:00.000Z","warnings":[],"skippedFiles":[]}],
+       "importedAt":"2026-09-01T12:00:00.000Z","warnings":[],"skippedFiles":[],"uses":0}],
      "notIndexed":["sql-helper"]}
     """
 
@@ -68,6 +69,8 @@ final class SkillsTests: XCTestCase {
         XCTAssertEqual(response.skills.first?.warnings, ["mentions curl"])
         XCTAssertEqual(response.skills.first?.skippedFiles, ["run.sh"])
         XCTAssertEqual(response.skills.first?.enabled, false)
+        XCTAssertEqual(response.skills.first?.uses, 3)
+        XCTAssertEqual(response.skills.first?.lastUsedAt, "2026-10-10T20:15:00.000Z")
         XCTAssertEqual(response.notIndexed, ["sql-helper"])
     }
 
@@ -80,6 +83,39 @@ final class SkillsTests: XCTestCase {
         XCTAssertEqual(response.skills.first?.enabled, false, "an unknown state reads as the safe one")
         XCTAssertEqual(response.skills.first?.warnings, [])
         XCTAssertEqual(response.notIndexed, [])
+    }
+
+    func testAnUnsupportedResponseIsNotAnEmptySkillList() throws {
+        let decoder = JSONDecoder()
+        XCTAssertThrowsError(try decoder.decode(SkillsResponse.self, from: Data(#"{"ok":true}"#.utf8)))
+        let supported = try decoder.decode(SkillsResponse.self, from: Data(#"{"skills":[]}"#.utf8))
+        XCTAssertTrue(supported.skills.isEmpty)
+    }
+
+    func testRowsShowRecordedUsageAndSupportHostsWithoutCounts() throws {
+        let response = try JSONDecoder().decode(SkillsResponse.self, from: Data(listing.utf8))
+        let used = try XCTUnwrap(response.skills.first)
+        let unused = try XCTUnwrap(response.skills.last)
+        XCTAssertEqual(
+            SkillsDisplay.rowView(used, opened: false, busy: false).usage,
+            "Used 3 times · Last used Oct 10, 2026, 3:15 PM"
+        )
+        XCTAssertEqual(SkillsDisplay.rowView(unused, opened: false, busy: false).usage, "Used 0 times")
+
+        let older = try JSONDecoder().decode(SkillListing.self, from: Data(#"{"name":"old"}"#.utf8))
+        XCTAssertNil(older.uses)
+        XCTAssertNil(SkillsDisplay.rowView(older, opened: false, busy: false).usage)
+    }
+
+    func testInvalidUsageMetadataDoesNotHideTheSkill() throws {
+        let skill = try JSONDecoder().decode(
+            SkillListing.self,
+            from: Data(#"{"name":"skill","uses":"unknown","lastUsedAt":42}"#.utf8)
+        )
+        XCTAssertEqual(skill.name, "skill")
+        XCTAssertNil(SkillsDisplay.rowView(skill, opened: false, busy: false).usage)
+        let countOnly = SkillListing(name: "counted", uses: 1, lastUsedAt: "invalid")
+        XCTAssertEqual(SkillsDisplay.rowView(countOnly, opened: false, busy: false).usage, "Used 1 time")
     }
 
     // MARK: - The gate (BotSkillsPanel.tsx)
@@ -165,8 +201,11 @@ final class SkillsTests: XCTestCase {
         SkillsRequestStub.responseBody = Data(listing.utf8)
         let response = try await client().botSkills(botId: "bot_1")
         XCTAssertEqual(response.skills.count, 2)
-        XCTAssertEqual(SkillsRequestStub.capturedRequest?.httpMethod, "GET")
-        XCTAssertEqual(SkillsRequestStub.capturedRequest?.url?.path, "/api/bots/bot_1/skills")
+        let list = try XCTUnwrap(SkillsRequestStub.capturedRequest)
+        XCTAssertEqual(list.httpMethod, "GET")
+        XCTAssertEqual(list.url?.host, "192.168.1.5")
+        XCTAssertEqual(list.url?.path, "/api/bots/bot_1/skills")
+        XCTAssertEqual(list.value(forHTTPHeaderField: "Authorization"), "Bearer \(TestFixtures.fakeCompanionToken)")
 
         SkillsRequestStub.responseBody = Data(##"{"text":"# PDF tools"}"##.utf8)
         let text = try await client().skillText(botId: "bot_1", name: "pdf-tools")
@@ -176,9 +215,10 @@ final class SkillsTests: XCTestCase {
     }
 
     func testTurningASkillOnPatchesOnlyTheEnabledFlag() async throws {
-        SkillsRequestStub.responseBody = Data(#"{"skill":{"name":"pdf-tools","description":"d","enabled":true,"source":"s","importedAt":"2026-10-09T20:15:00.000Z","warnings":[],"skippedFiles":[]}}"#.utf8)
+        SkillsRequestStub.responseBody = Data(#"{"skill":{"name":"pdf-tools","description":"d","enabled":true,"source":"s","importedAt":"2026-10-09T20:15:00.000Z","warnings":[],"skippedFiles":[],"uses":3}}"#.utf8)
         let skill = try await client().setSkillEnabled(botId: "bot_1", name: "pdf-tools", enabled: true)
         XCTAssertTrue(skill.enabled)
+        XCTAssertEqual(skill.uses, 3)
         XCTAssertEqual(SkillsRequestStub.capturedRequest?.httpMethod, "PATCH")
         XCTAssertEqual(SkillsRequestStub.capturedRequest?.url?.path, "/api/bots/bot_1/skills/pdf-tools")
         let sent = try XCTUnwrap(SkillsRequestStub.capturedBody)

@@ -14,71 +14,74 @@ final class MacLocalConnectionBootstrapTests: XCTestCase {
         let load = SuspendedHostLoad()
         var generation = UUID()
         let captured = generation
-        var connected: [HostRecord] = []
+        var opened: [MacWindowConnectionTarget] = []
         let launch = Task {
             await MacLocalConnectionBootstrap.run(loadHosts: { await load.load() },
-                isCurrent: { generation == captured }, connect: { connected.append($0) })
+                isCurrent: { generation == captured }, open: { opened.append($0) })
         }
         for _ in 0..<500 { if await load.started() { break }; await Task.yield() }
         generation = UUID()
         await load.finish([.thisMac])
         await launch.value
-        XCTAssertTrue(connected.isEmpty)
+        XCTAssertTrue(opened.isEmpty)
     }
     func testSuspendedStartupSelectsOnlyTheSavedThisMacOrigin() async throws {
         let load = SuspendedHostLoad()
-        var connected: [HostRecord] = []
+        var opened: [MacWindowConnectionTarget] = []
         let remote = HostRecord(name: "Fixture", origin: try HostOrigin("https://fixture.test"))
         var local = HostRecord.thisMac; local.origin = try HostOrigin("http://127.0.0.1:17893")
         let launch = Task {
             await MacLocalConnectionBootstrap.run(loadHosts: { await load.load() },
-                isCurrent: { true }, connect: { connected.append($0) })
+                isCurrent: { true }, open: { opened.append($0) })
         }
         for _ in 0..<500 { if await load.started() { break }; await Task.yield() }
         await load.finish([remote, local])
         await launch.value
-        XCTAssertEqual(connected, [local])
+        XCTAssertEqual(opened, [.connect(local)])
     }
     // BF-2721: startup may show a server instead of This Mac.
-    func testStartupShowsThePreferredServerWhenItDials() async throws {
-        let remote = HostRecord(name: "Fixture", origin: try HostOrigin("https://fixture.test"))
-        var local = HostRecord.thisMac; local.origin = try HostOrigin("http://127.0.0.1:17893")
-        var connected: [HostRecord] = []
-        await MacLocalConnectionBootstrap.run(loadHosts: { [remote, local] }, isCurrent: { true },
-            prefer: { hosts in hosts.first { $0.id == remote.id } },
-            connect: { connected.append($0) })
-        XCTAssertEqual(connected, [remote])
+    func testServerFirstStartupConnectsOnlyTheSelectedServerWithoutALoopbackRecord() async throws {
+        let remote = HostRecord(name: "Fixture", origin: try HostOrigin("https://fixture.test"),
+                                hostId: "server:\(UUID().uuidString)")
+        var placement = PlacementSettings()
+        placement.applied = PlacementSelection(mode: .serverFirst, serverID: remote.id)
+        var opened: [MacWindowConnectionTarget] = []
+        await MacLocalConnectionBootstrap.run(loadHosts: { [remote] }, isCurrent: { true },
+            select: { MacWindowRoute.launchTarget(hosts: $0, placement: placement) },
+            open: { opened.append($0) })
+        XCTAssertEqual(opened, [.connect(remote)])
     }
-    func testAPreferredRecordThatCannotDialFallsBackToThisMac() async throws {
-        // A remote record needs a UUID id to dial; this one cannot.
-        let broken = HostRecord(id: "not-a-uuid", name: "Broken", origin: try HostOrigin("https://broken.test"))
-        var local = HostRecord.thisMac; local.origin = try HostOrigin("http://127.0.0.1:17893")
-        var connected: [HostRecord] = []
-        await MacLocalConnectionBootstrap.run(loadHosts: { [broken, local] }, isCurrent: { true },
-            prefer: { _ in broken },
-            connect: { connected.append($0) })
-        XCTAssertEqual(connected, [local])
+    func testUnavailableServerStartupDoesNotConnectToAnAvailableMac() async throws {
+        let missing = UUID().uuidString
+        let other = HostRecord(name: "Other", origin: try HostOrigin("https://other.test"),
+                               hostId: "server:\(UUID().uuidString)")
+        var opened: [MacWindowConnectionTarget] = []
+        await MacLocalConnectionBootstrap.run(loadHosts: { [other, .thisMac] }, isCurrent: { true },
+            select: { MacWindowRoute.launchTarget(hosts: $0, placement: PlacementSettings(), startup: .server(id: missing)) },
+            open: { opened.append($0) })
+        XCTAssertEqual(opened, [.unavailableServer(.server(id: missing, name: "Selected Server"),
+                                                   reason: MacServerWindowPolicy.recordMissing(name: "Selected Server"))])
     }
     func testNoPreferenceStillShowsThisMac() async throws {
         let remote = HostRecord(name: "Fixture", origin: try HostOrigin("https://fixture.test"))
-        var connected: [HostRecord] = []
+        var opened: [MacWindowConnectionTarget] = []
         await MacLocalConnectionBootstrap.run(loadHosts: { [remote, .thisMac] }, isCurrent: { true },
-            prefer: { _ in nil }, connect: { connected.append($0) })
-        XCTAssertEqual(connected, [.thisMac])
+            open: { opened.append($0) })
+        XCTAssertEqual(opened, [.connect(.thisMac)])
     }
     func testFailedOrAnchorlessLoadAndCancelledStartupRemainDisconnected() async throws {
         let remote = HostRecord(name: "Fixture", origin: try HostOrigin("https://fixture.test"))
         let cases: [[HostRecord]?] = [nil, [remote]]
         for records in cases {
             var connected = false
-            await MacLocalConnectionBootstrap.run(loadHosts: { records }, isCurrent: { true }, connect: { _ in connected = true })
+            await MacLocalConnectionBootstrap.run(loadHosts: { records }, isCurrent: { true }, open: { _ in connected = true })
             XCTAssertFalse(connected)
         }
         let load = SuspendedHostLoad()
         var connected = false
         let launch = Task {
             await MacLocalConnectionBootstrap.run(loadHosts: { await load.load() },
-                isCurrent: { true }, connect: { _ in connected = true })
+                isCurrent: { true }, open: { _ in connected = true })
         }
         for _ in 0..<500 { if await load.started() { break }; await Task.yield() }
         launch.cancel(); await load.finish([.thisMac]); await launch.value

@@ -191,6 +191,7 @@ function readyInspect(overrides: Record<string, unknown> = {}) {
     {
       Config: {
         Image: IMAGE,
+        Hostname: "fixture-guest",
         Labels: {
           [MANAGED_LABEL]: "1",
           [DRIVER_LABEL]: CUA_DRIVER_VERSION,
@@ -244,6 +245,21 @@ function perBotReadyInspect(botId: string, viewerPort: number, targetLabel?: str
 }
 
 describe("containerComputerStatus", () => {
+  it("reports the running container image, even when it differs from the prepared image tag", async () => {
+    const runningImage = `sha256:${"b".repeat(64)}`;
+    const fake = runner({
+      "/usr/bin/which docker": "docker\n",
+      "/usr/bin/which podman": new Error("missing"),
+      "docker info --format {{.ServerVersion}}": "29\n",
+      [`docker image inspect ${IMAGE}`]: preparedImageInspect(),
+      [`docker inspect ${CONTAINER}`]: readyInspect({ Image: runningImage }),
+    });
+    const status = await containerComputerStatus(fake.run, "linux");
+    expect(status.imageMatches).toBe(false);
+    expect(status.running_vm).toEqual({ guest: "fixture-guest", imageId: runningImage });
+    expect(fake.calls.some((call) => call.startsWith("docker exec"))).toBe(false);
+  });
+
   it("prefers the supported Podman image store when Docker is also healthy on Windows", async () => {
     const fake = runner({
       "where.exe podman": "C:\\Program Files\\RedHat\\Podman\\podman.exe\n",

@@ -10,13 +10,15 @@ struct TaskManagerView: View {
     @State private var showingNewTask = false
     @State private var taskToRename: BotTask?
     @State private var title = ""
+    @State private var archiveError: String?
+    @State private var saving: Set<Session.TranscriptTarget> = []
 
     private var current: Bot { session.state.bot(bot.id) ?? bot }
     /// A snoozed thread SINKS rather than disappearing, and the one the
     /// person has open stays where it is — snoozing the conversation you are
     /// reading must not move it out from under the tap that snoozed it.
-    private var tasks: [BotTask] {
-        ThreadSnooze.ordered(current.tasks ?? [], keepInPlace: [current.threadId])
+    private var conversations: PhoneThreadArchive {
+        PhoneThreadArchive(bot: current, viewing: session.state.viewingThreadId(forBotId: current.id))
     }
 
     var body: some View {
@@ -36,9 +38,13 @@ struct TaskManagerView: View {
                 }
 
                 Section("Tasks") {
-                    ForEach(tasks, id: \.threadId) { task in
+                    ForEach(conversations.visible, id: \.threadId) { task in
                     let viewed = session.state.viewingThreadId(forBotId: current.id) == task.threadId
                     Button {
+                        if task.archivedAt != nil {
+                            readArchived(task)
+                            return
+                        }
                         Task {
                             // While the bot works, a non-active thread opens
                             // for reading only; switching stays gated on the
@@ -67,7 +73,11 @@ struct TaskManagerView: View {
                                 // The badge replaces the stamp while a thread
                                 // sleeps: when it wakes is the more useful
                                 // fact than when it started.
-                                if let snoozed = task.snoozeLabel() {
+                                if task.archivedAt != nil {
+                                    Label("Archived", systemImage: "archivebox")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else if let snoozed = task.snoozeLabel() {
                                     Label(snoozed, systemImage: "moon.zzz")
                                         .font(.caption)
                                         .foregroundStyle(Color.secondary)
@@ -86,6 +96,7 @@ struct TaskManagerView: View {
                         }
                     }
                     .contextMenu {
+                        archiveAction(task)
                         Button("Rename", systemImage: "pencil") {
                             title = task.title
                             taskToRename = task
@@ -111,8 +122,26 @@ struct TaskManagerView: View {
                         Button(role: .destructive) {
                             Task { await session.deleteTask(task, for: current) }
                         } label: { Label("Delete", systemImage: "trash") }
-                        .disabled(tasks.count <= 1 || current.busy == true)
+                        .disabled((current.tasks?.count ?? 0) <= 1 || current.busy == true)
                     }
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        archiveAction(task)
+                    }
+                    }
+                }
+                if !conversations.archived.isEmpty {
+                    Section("Archived") {
+                        ForEach(conversations.archived, id: \.threadId) { task in
+                            HStack {
+                                Button { readArchived(task) } label: {
+                                    Label(task.title.isEmpty ? "Untitled task" : task.title, systemImage: "archivebox")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                }
+                                archiveAction(task)
+                            }
+                            .buttonStyle(.borderless)
+                        }
                     }
                 }
             }
@@ -129,6 +158,12 @@ struct TaskManagerView: View {
                 }
             }
         }
+        .alert("Could Not Update Conversation", isPresented: Binding(
+            get: { archiveError != nil },
+            set: { if !$0 { archiveError = nil } }
+        )) {
+            Button("OK") { archiveError = nil }
+        } message: { Text(archiveError ?? "") }
         .alert("New task", isPresented: $showingNewTask) {
             TextField("Title (optional)", text: $title)
             Button("Cancel", role: .cancel) {}
@@ -150,6 +185,37 @@ struct TaskManagerView: View {
                 Task { await session.renameTask(task, for: current, title: title) }
                 taskToRename = nil
             }
+        }
+    }
+
+    private func readArchived(_ task: BotTask) {
+        let owner = current
+        guard let target = session.transcriptTarget(for: .bot(owner), threadID: task.threadId) else { return }
+        Task {
+            guard session.isCurrentTranscript(target), let live = session.state.bot(owner.id) else { return }
+            await session.viewThread(task, for: live)
+            if session.isCurrentTranscript(target) { dismiss() }
+        }
+    }
+
+    @ViewBuilder
+    private func archiveAction(_ task: BotTask) -> some View {
+        let owner = current
+        if task.supportsThreadArchive == true,
+           let target = session.transcriptTarget(for: .bot(owner), threadID: task.threadId) {
+            let archive = task.archivedAt == nil
+            Button(archive ? "Archive" : "Restore", systemImage: archive ? "archivebox" : "arrow.uturn.backward") {
+                guard saving.insert(target).inserted else { return }
+                Task {
+                    defer { saving.remove(target) }
+                    do {
+                        try await session.setThreadArchived(archive, task: task, bot: owner, target: target)
+                    } catch {
+                        if session.isCurrentTranscript(target) { archiveError = error.localizedDescription }
+                    }
+                }
+            }
+            .disabled(saving.contains(target) || (archive && owner.busy == true && task.threadId == owner.threadId))
         }
     }
 

@@ -7,6 +7,11 @@
 // rather than present and failing at runtime.
 import Foundation
 
+public enum CompanionHostKind: String, Codable, Hashable, Sendable {
+    case mac
+    case server
+}
+
 /// Where a companion connects, and with what. The token is *not* held here
 /// — it lives in the keychain and is handed to the client at construction,
 /// so a `Connection` can be written to disk without writing a credential.
@@ -53,6 +58,9 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
     /// Owner override on iPhone to prefer the direct server connection even
     /// when the paired Mac is asleep or not advertising `serverFirst`.
     public var preferDirectServer: Bool?
+    /// What answered the pairing request. Older saved pairings omit it and
+    /// can learn it from the same authorized host after a successful sync.
+    public var pairedHostKind: CompanionHostKind?
 
     public init(
         id: String = UUID().uuidString,
@@ -66,7 +74,8 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
         allowedLocalRouteURLs: Set<String>? = nil,
         placement: NativePlacementMode? = nil,
         bridge: Connection? = nil,
-        preferDirectServer: Bool? = nil
+        preferDirectServer: Bool? = nil,
+        pairedHostKind: CompanionHostKind? = nil
     ) {
         self.id = id
         self.name = name
@@ -80,6 +89,7 @@ public struct Connection: Codable, Hashable, Identifiable, Sendable {
         self.placement = placement
         self.bridge = CompanionBridgePairing.holding(bridge)
         self.preferDirectServer = preferDirectServer
+        self.pairedHostKind = pairedHostKind
     }
 
     /// The representation `URLComponents.host` accepts for a literal IPv6
@@ -214,6 +224,7 @@ public indirect enum CompanionBridgePairing: Codable, Hashable, Sendable {
     static func holding(_ connection: Connection?) -> CompanionBridgePairing? {
         guard var connection else { return nil }
         connection.bridge = nil
+        connection.pairedHostKind = .server
         return .paired(connection)
     }
 
@@ -231,6 +242,7 @@ public indirect enum CompanionBridgePairing: Codable, Hashable, Sendable {
         self = .paired(try Connection(from: decoder))
         // Whatever was written under the server holds no server of its own.
         connection.bridge = nil
+        connection.pairedHostKind = .server
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -374,7 +386,9 @@ public struct PairingOutcome: Sendable {
 
     public init(response: PairResponse, connection: Connection) {
         self.response = response
-        self.connection = connection
+        var paired = connection
+        paired.pairedHostKind = response.isBridge ? .server : .mac
+        self.connection = paired
     }
 }
 
@@ -424,6 +438,14 @@ public enum APIError: Error, LocalizedError, Sendable {
     public var isUnauthorized: Bool {
         if case let .status(code, _) = self { return code == 401 }
         return false
+    }
+
+    /// The request could have reached the host before the response failed.
+    public var isAmbiguousSendFailure: Bool {
+        switch self {
+        case .transport, .status(code: 502, message: _), .status(code: 504, message: _): return true
+        default: return false
+        }
     }
 
     public var isNotFound: Bool {
@@ -1662,9 +1684,11 @@ public struct CompanionClient: Sendable {
         idempotencyKey: String,
         recording: IncomingRecording? = nil,
         busyDelivery: String? = nil,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         if let busyDelivery { body["busyDelivery"] = busyDelivery }
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
@@ -1688,9 +1712,11 @@ public struct CompanionClient: Sendable {
         toBot botId: String,
         otherThread threadId: String,
         idempotencyKey: String,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
-        let body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        var body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         return try await sendIdempotent(
             try makeRequest("POST", "/api/bots/\(botId)/threads/\(threadId)/messages", body: body),
             as: SendMessageResult.self,
@@ -1746,9 +1772,11 @@ public struct CompanionClient: Sendable {
         threadId: String,
         idempotencyKey: String,
         recording: IncomingRecording? = nil,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
                                  "transcript": recording.transcript, "engine": recording.engine]
@@ -1895,10 +1923,14 @@ public struct CompanionClient: Sendable {
     /// running right now refuses with the harness's own sentence.
     /// Unarchiving is always allowed.
     public func archiveTask(botId: String, threadId: String, archived: Bool) async throws -> BotTask {
-        try await send(
+        let reply = try await send(
             try makeRequest("PATCH", "/api/bots/\(botId)/tasks/\(threadId)", body: ["archived": archived]),
             as: TaskResponse.self
         ).task
+        guard reply.threadId == threadId, (reply.archivedAt != nil) == archived else {
+            throw APIError.transport("The host did not confirm the requested archive change.")
+        }
+        return reply
     }
 
     /// Set one thread's own model selection, or clear it back to the bot's

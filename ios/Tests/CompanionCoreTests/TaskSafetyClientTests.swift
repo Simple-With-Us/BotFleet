@@ -232,21 +232,43 @@ final class TaskSafetyClientTests: XCTestCase {
     }
 
     func testSendCanSurfaceALostResponseWithoutASecondPost() async throws {
-        TaskSafetyRequestStub.reset(failFirstTransport: true)
-        do {
-            _ = try await client.send(
-                text: "Could have arrived",
-                toBot: "bot-1",
-                threadId: "task-visible",
-                idempotencyKey: "single-attempt",
-                retryOnTransportFailure: false
-            )
-            XCTFail("expected the original transport error")
-        } catch let error as APIError {
-            guard case .transport = error else { return XCTFail("expected a transport error") }
+        let sends: [(String, (CompanionClient, String, String?) async throws -> SendMessageResult)] = [
+            ("/api/bots/bot-1/messages", { client, requestID, nonce in
+                try await client.send(
+                    text: "Could have arrived", toBot: "bot-1", threadId: "active", idempotencyKey: requestID,
+                    clientNonce: nonce, retryOnTransportFailure: false
+                )
+            }),
+            ("/api/bots/bot-1/threads/retained/messages", { client, requestID, nonce in
+                try await client.send(
+                    text: "Could have arrived", toBot: "bot-1", otherThread: "retained", idempotencyKey: requestID,
+                    clientNonce: nonce, retryOnTransportFailure: false
+                )
+            }),
+            ("/api/groups/room-1/messages", { client, requestID, nonce in
+                try await client.send(
+                    text: "Could have arrived", toRoom: "room-1", threadId: "room-thread", idempotencyKey: requestID,
+                    clientNonce: nonce, retryOnTransportFailure: false
+                )
+            }),
+        ]
+        for (path, send) in sends {
+            let requestID = UUID().uuidString
+            for nonce in [nil, requestID] {
+                TaskSafetyRequestStub.reset(failFirstTransport: true)
+                do {
+                    _ = try await send(client, requestID, nonce)
+                    XCTFail("expected the original transport error")
+                } catch let error as APIError {
+                    XCTAssertTrue(error.isAmbiguousSendFailure)
+                }
+                let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+                let body = try json(request.body)
+                XCTAssertEqual(request.path, path)
+                XCTAssertEqual(body["idempotencyKey"], requestID)
+                XCTAssertEqual(body["clientNonce"], nonce)
+            }
         }
-        let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
-        XCTAssertEqual(try json(request.body)["idempotencyKey"], "single-attempt")
     }
 
     func testQueueCancellationRequiresAnAffirmativeReceipt() async throws {

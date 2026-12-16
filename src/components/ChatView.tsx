@@ -78,6 +78,7 @@ import {
   useContextSession,
 } from "./ContextUsage";
 import { ThreadTabs } from "./ThreadTabs";
+import { isThreadArchived } from "../../shared/thread-archive";
 import { ThreadViewSwitch } from "./ThreadViewSwitch";
 import { TrajectoryView } from "./TrajectoryView";
 import { requestTrajectorySearch } from "@/lib/trajectory-search";
@@ -286,6 +287,7 @@ function Bubble({
   onRegenerate,
   replyTarget,
   onReply,
+  archived,
 }: {
   bot: Bot;
   message: Message;
@@ -297,6 +299,7 @@ function Bubble({
   onRegenerate?: () => void;
   replyTarget?: Message;
   onReply: () => void;
+  archived: boolean;
 }) {
   const { state, dispatch } = useStore();
   // Two independent questions, deliberately kept apart: which side of the
@@ -429,6 +432,7 @@ function Bubble({
               hasAudio={Boolean(message.audio?.length)}
             />
           )}
+          {!archived && <>
           <button
             type="button"
             onClick={onReply}
@@ -457,6 +461,7 @@ function Bubble({
           >
             {bot.pinnedMessageId === message.id ? <PinOff size={17} aria-hidden="true" /> : <Pin size={17} aria-hidden="true" />}
           </button>
+          </>}
 
           {isLastBotText && !bot.busy && onRegenerate && (
             <button
@@ -471,7 +476,7 @@ function Bubble({
         </div>
         {/* Reactions and the model recorded at dispatch. */}
         <div className="flex items-center gap-1.5">
-          {message.kind === "text" && <ReactionBar threadId={bot.threadId} message={message} />}
+          {!archived && message.kind === "text" && <ReactionBar threadId={bot.threadId} message={message} />}
           <DispatchedModelMark
             message={message}
             instances={state.instances}
@@ -512,7 +517,7 @@ function Bubble({
                   reply to or react to your own message today, so row 3 is
                   simply empty. */}
               <div className="flex items-center gap-1.5">
-                {message.kind === "text" && !message.recording && !bot.busy && (
+                {!archived && message.kind === "text" && !message.recording && !bot.busy && (
                   <button
                     onClick={onStartEdit}
                     aria-label="Edit Message"
@@ -534,7 +539,7 @@ function Bubble({
                   }}
                 />
 
-                <button
+                {!archived && <button
                   onClick={() =>
                     dispatch({
                       type: "updateBot",
@@ -551,7 +556,7 @@ function Bubble({
                   }
                 >
                   {bot.pinnedMessageId === message.id ? <PinOff size={17} aria-hidden="true" /> : <Pin size={17} aria-hidden="true" />}
-                </button>
+                </button>}
               </div>
             </div>
           </div>
@@ -608,12 +613,12 @@ function Bubble({
                   {message.recordingReview?.correction && <p>Correction: {message.recordingReview.correction}</p>}
                   {message.recordingReview?.comment && <p>Note: {message.recordingReview.comment}</p>}
                   {message.translation ? <p>Translation ({message.translation.language}): {message.translation.text}</p> : <p className="text-ink-secondary">Translation not configured</p>}
-                  <button type="button" onClick={() => {
+                  {!archived && <button type="button" onClick={() => {
                     setReviewCorrection(message.recordingReview?.correction ?? "");
                     setReviewComment(message.recordingReview?.comment ?? "");
                     setReviewOpen(!reviewOpen);
-                  }} className="mt-1 text-accent">Correct or add a note</button>
-                  {reviewOpen && <div className="mt-2 space-y-2">
+                  }} className="mt-1 text-accent">Correct or add a note</button>}
+                  {!archived && reviewOpen && <div className="mt-2 space-y-2">
                     <label className="block">Correction (keeps the original)
                       <textarea value={reviewCorrection} onChange={(event) => setReviewCorrection(event.target.value)} maxLength={12000} className="mt-1 block w-full rounded border border-hairline bg-inset p-2 text-ink" />
                     </label>
@@ -664,8 +669,8 @@ function Bubble({
           <span>Queued — sends when this turn finishes</span>
         </div>
       )}
-      <ReactionChips threadId={bot.threadId} message={message} align={alignRight ? "right" : "left"} />
-      {versions.length > 1 && (
+      {!archived && <ReactionChips threadId={bot.threadId} message={message} align={alignRight ? "right" : "left"} />}
+      {!archived && versions.length > 1 && (
         <div className="mt-1 flex items-center gap-0.5 pr-1 text-[12px] text-ink-secondary">
           <button
             onClick={() => switchTo(versions[versionIndex - 1])}
@@ -808,6 +813,7 @@ const MessagesList = memo(function MessagesList({
   onSubmitEdit,
   onRegenerate,
   onReply,
+  archived,
 }: {
   bot: Bot;
   messages: Message[];
@@ -824,6 +830,7 @@ const MessagesList = memo(function MessagesList({
   onSubmitEdit: (id: string, text: string) => void;
   onRegenerate: () => void;
   onReply: (message: Message) => void;
+  archived: boolean;
 }) {
   recordMessagesListBody();
   const { state, dispatch } = useStore();
@@ -890,7 +897,7 @@ const MessagesList = memo(function MessagesList({
         }
         const m = item.message;
         if (m.id === emergingId) return null;
-        const row = (() => {
+        const content = (() => {
           switch (m.kind) {
             case "secret":
               return m.secret ? <SecretRequestCard botId={bot.id} threadId={bot.threadId} message={m} /> : null;
@@ -955,7 +962,7 @@ const MessagesList = memo(function MessagesList({
               // Legacy delegation starters were stored as user messages but
               // now render as cards. Keep their editor and branches reachable.
               const cardStarter = m.role === "system" || Boolean(delegationView);
-              const systemEditing = cardStarter && editingId === m.id;
+              const systemEditing = !archived && cardStarter && editingId === m.id;
               const systemVersions = cardStarter ? messageVersions(bot, m) : [m];
               const systemVersionIndex = systemVersions.findIndex((v) => v.id === m.id);
               const withSystemChrome = (card: ReactNode) => {
@@ -974,7 +981,7 @@ const MessagesList = memo(function MessagesList({
                 return (
                   <div className="flex flex-col items-start gap-0.5">
                     {card}
-                    {systemVersions.length > 1 && (
+                    {!archived && systemVersions.length > 1 && (
                       <div className="flex items-center gap-0.5 pl-1 text-[12px] text-ink-secondary">
                         <button
                           onClick={() =>
@@ -1068,20 +1075,25 @@ const MessagesList = memo(function MessagesList({
                 <Bubble
                   bot={bot}
                   message={m}
-                  editing={editingId === m.id}
+                  editing={!archived && editingId === m.id}
                   isLastBotText={m.id === lastBotTextId}
                   onStartEdit={() => onStartEdit(m.id)}
                   onCancelEdit={onCancelEdit}
                   onSubmitEdit={(text) => onSubmitEdit(m.id, text)}
-                  onRegenerate={onRegenerate}
+                  onRegenerate={archived ? undefined : onRegenerate}
                   replyTarget={m.replyToId ? bot.messages.find((candidate) => candidate.id === m.replyToId) : undefined}
                   onReply={() => onReply(m)}
+                  archived={archived}
                 />
               );
             }
           }
         })();
-        if (!row) return null;
+        if (!content) return null;
+        const requestCard = m.kind === "options" || m.kind === "secret" || m.kind === "sign-in" || m.kind === "connector";
+        const row = archived && requestCard
+          ? <fieldset disabled className="min-w-0 border-0 p-0">{content}</fieldset>
+          : content;
         return (
           <div key={m.id} className="contents" data-mid={m.id}>
             {newDay && <DaySeparator at={m.at} />}
@@ -1113,7 +1125,7 @@ function PinnedBanner({
   pinnedId?: string;
   messages: Message[];
   onJump: (messageId: string) => void;
-  onUnpin: () => void;
+  onUnpin?: () => void;
 }) {
   const pinned = messages.find((m) => m.id === pinnedId);
   if (!pinned || pinned.kind !== "text") return null;
@@ -1135,14 +1147,14 @@ function PinnedBanner({
           <span className="shrink-0 text-[11.5px] font-medium text-accent">{sender}</span>
           <span className="truncate text-[12.5px] text-ink-secondary" title={text}>{text}</span>
         </button>
-        <button
+        {onUnpin && <button
           onClick={onUnpin}
           aria-label="Unpin Message"
           title="Unpin"
           className="shrink-0 rounded p-0.5 text-ink-secondary hover:bg-raised hover:text-ink"
         >
           <X size={13} aria-hidden="true" />
-        </button>
+        </button>}
       </div>
     </div>
   );
@@ -1199,6 +1211,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
   const scrollRef = useRef<HTMLDivElement>(null);
   // the open thread's task: its banked usage and timing feed the footer chips
   const activeTask = bot.tasks?.find((t) => t.threadId === bot.threadId);
+  const archived = isThreadArchived(activeTask?.archivedAt);
   const activeSelection = activeTask?.modelSelection ?? bot.modelSelection;
   const catalogWindow = state.instances
     .find((instance) => instance.instanceId === activeSelection.instanceId)
@@ -1214,7 +1227,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
     used: contextMeter.used,
     window: contextMeter.window,
     busy: Boolean(bot.busy),
-    viewingOther,
+    viewingOther: viewingOther || archived,
   });
   // Chat or Trajectory, remembered per thread.  The chat pane below stays
   // mounted (just not shown) in Trajectory, so its scroll position, draft and
@@ -1345,7 +1358,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
 
   // one message at a time may be in edit mode
   const [editingId, setEditingId] = useState<string | null>(null);
-  useEffect(() => setEditingId(null), [bot.id]);
+  useEffect(() => setEditingId(null), [bot.id, bot.threadId, archived]);
   // stable handler identities — MessagesList is memo'd on them
   const startEdit = useCallback((id: string) => setEditingId(id), []);
   const cancelEdit = useCallback(() => setEditingId(null), []);
@@ -1563,7 +1576,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-app">
       {/* Call mode covers the thread while the bot is on the line */}
-      <CallOverlay bot={bot} />
+      {!archived && <CallOverlay bot={bot} />}
       {/* Header */}
       <div
         style={dragStyle}
@@ -1636,8 +1649,8 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
             <Search size={18} aria-hidden="true" />
           </button>
           {/* Background jobs, left of Stop.  Stop ends the turn, never a job. */}
-          <JobsMenu threadId={bot.threadId} helperCount={helperCount} />
-          {bot.busy && (
+          {!archived && <JobsMenu threadId={bot.threadId} helperCount={helperCount} />}
+          {!archived && bot.busy && (
             <button
               onClick={() => dispatch({ type: "interrupt", botId: bot.id })}
               className={cn(
@@ -1652,7 +1665,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
             </button>
           )}
           {/* Quick toggle: speak replies aloud */}
-          <label
+          {!archived && <label
             className={cn(
               "flex items-center gap-1.5 rounded-full border border-hairline/40 px-2.5 py-1 text-[13px] transition-colors cursor-pointer select-none",
               COMPACT_BUBBLE,
@@ -1691,10 +1704,10 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
               className="size-3.5 rounded border-hairline text-accent accent-accent focus:ring-accent cursor-pointer"
             />
             <span className="@max-4xl/chathead:hidden">Speak replies aloud</span>
-          </label>
-          <ModelPicker bot={bot} />
-          <CallButton bot={bot} />
-          <ChatHeaderOverflowMenu bot={bot} />
+          </label>}
+          {!archived && <ModelPicker bot={bot} />}
+          {!archived && <CallButton bot={bot} />}
+          {!archived && <ChatHeaderOverflowMenu bot={bot} />}
         </div>
       </div>
 
@@ -1703,7 +1716,28 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
       {/* Browsing a retained thread is read-only: the bot keeps working
           in its active thread, and becoming the execution target stays
           gated on the turn finishing, exactly as tab switching was. */}
-      {viewingOther && explicitThreadId && (
+      {archived && (
+        <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-hairline/40 bg-raised/40 px-4 py-1.5 text-[12.5px] text-ink-secondary">
+          <span>Archived Conversation</span>
+          {activeTask?.supportsThreadArchive === true && (
+            <button type="button"
+              onClick={() => dispatch({ type: "archiveTask", botId: bot.id, threadId: bot.threadId, archived: false })}
+              className="rounded-full border border-hairline/40 px-2.5 py-0.5 text-ink hover:bg-raised"
+            >
+              Restore Thread
+            </button>
+          )}
+          {viewingOther && (
+            <button type="button"
+              onClick={() => dispatch({ type: "viewThread", botId: originalBot.id, threadId: null })}
+              className="ml-auto rounded-full border border-hairline/40 px-2.5 py-0.5 text-ink hover:bg-raised"
+            >
+              Back to Active Thread
+            </button>
+          )}
+        </div>
+      )}
+      {!archived && viewingOther && explicitThreadId && (
         <div
           role="status"
           className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-hairline/40 bg-raised/40 px-4 py-1.5 text-[12.5px] text-ink-secondary"
@@ -1752,7 +1786,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
           onJump={(messageId) =>
             dispatch({ type: "focusMessage", threadId: bot.threadId, messageId })
           }
-          onUnpin={() =>
+          onUnpin={archived ? undefined : () =>
             dispatch({ type: "updateBot", botId: bot.id, patch: { pinnedMessageId: "" } })
           }
         />
@@ -1842,15 +1876,16 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
             editingId={editingId}
             lastBotTextId={lastBotTextId}
             emergingId={popping?.id}
-            canRetryLast={!bot.busy && Boolean(lastUserMessage)}
+            canRetryLast={!archived && !bot.busy && Boolean(lastUserMessage)}
             engine={state.instances.find((i) => i.instanceId === (bot.activeModelSelection ?? bot.modelSelection).instanceId)}
             onStartEdit={startEdit}
             onCancelEdit={cancelEdit}
             onSubmitEdit={submitEdit}
             onRegenerate={regenerate}
             onReply={setReplyTo}
+            archived={archived}
           />
-          {laterCount === 0 && contextSession.note.show ? (
+          {!archived && laterCount === 0 && contextSession.note.show ? (
             <ContextNote
               pending={contextSession.pending}
               disabledReason={contextSession.offer.state === "disabled" ? contextSession.offer.reason : null}
@@ -1951,7 +1986,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
           <ArrowDown size={13} aria-hidden="true" /> Jump to Latest
         </button>
       )}
-      <div className="w-full">
+      {!archived && <div className="w-full">
       <UpdateDrainNotice />
       <Composer
         key={`${bot.id}:${bot.threadId}`}
@@ -1975,7 +2010,7 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
         onCompact={contextSession.compact}
       />
       <ThreadStatsBar stats={activeTask?.stats} usage={activeTask?.usage} />
-      </div>
+      </div>}
       </div>
       </div>
 

@@ -23,6 +23,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createProxyHandler } from "../companion/src/proxy.ts";
+import { handleToolCall } from "../scripts/mcp-server.ts";
 import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts";
 import {
   startFakeOpenAiServer,
@@ -193,7 +194,7 @@ posixOnly("explicit per-context send", () => {
     await removeTempDir(home);
   });
 
-  it("dispatches to an idle non-active thread without moving bot.threadId", async () => {
+  it("dispatches and passively waits on a non-active thread without moving bot.threadId", async () => {
     const botId = await makeBot();
     const active = (await rosterBot(botId))?.threadId;
     expect(active).toBeTruthy();
@@ -201,12 +202,39 @@ posixOnly("explicit per-context send", () => {
     expect(other).not.toBe(active);
     await activateTask(botId, active!);
 
-    engine.queueCompletion(says("hello from the side thread"));
+    const requestCount = engine.requests.length;
+    engine.queueCompletion(heldUntilReleased("hello-side", says("hello from the side thread")));
     const sent = await api("POST", `/api/bots/${botId}/threads/${other}/messages`, { text: "hello side" });
     expect(sent.status).toBe(202);
 
+    const fetcher = async (path: string) => (await api("GET", path)).body;
+    let signalPoll = () => {};
+    const polledWhileRunning = new Promise<boolean>((resolve) => { signalPoll = () => resolve(true); });
+    let statusReads = 0;
+    const wait = handleToolCall("wait_for_conversation", {
+      target_type: "bot", target_id: botId, task_id: other, timeout_seconds: 10,
+    }, async (path) => {
+      const state = await fetcher(path);
+      if (path === "/api/bots?messages=0" && ++statusReads === 2) signalPoll();
+      return state;
+    });
+    try {
+      const waiting = await Promise.race([polledWhileRunning, wait.then(() => false)]);
+      expect(waiting).toBe(true);
+      const selected = await handleToolCall("wait_for_conversation", {
+        target_type: "bot", target_id: botId, timeout_seconds: 1,
+      }, fetcher);
+      expect(selected).toMatchObject({ status: "settled", taskId: active });
+    } finally {
+      engine.releaseGate("hello-side");
+    }
+    await expect(wait).resolves.toMatchObject({
+      status: "settled", taskId: other,
+      messages: expect.arrayContaining([expect.objectContaining({ text: "hello from the side thread" })]),
+    });
+    expect(engine.requests.slice(requestCount).filter((request) => request.method === "POST")).toHaveLength(1);
+
     await expect(waitForText(other, "hello side")).resolves.not.toBeNull();
-    await expect(waitForText(other, "hello from the side thread")).resolves.not.toBeNull();
     // The parent's targeting never moved and its transcript is untouched.
     expect((await rosterBot(botId))?.threadId).toBe(active);
     expect(await texts(active!)).not.toContain("hello side");
@@ -275,27 +303,31 @@ posixOnly("explicit per-context send", () => {
       }
 
       engine.queueCompletion(heldUntilReleased("receipt-active", says("direct fixture answer")));
-      const first = { text: "direct fixture answer", clientNonce: randomUUID().toUpperCase(), idempotencyKey: "receipt-active", threadId: active };
+      const pairedPrompt = (text: string) => {
+        const requestID = randomUUID().toUpperCase();
+        return { text, idempotencyKey: requestID, clientNonce: requestID };
+      };
+      const first = { ...pairedPrompt("direct fixture answer"), threadId: active };
       await loseReply(directPath, first);
-      const activeRow = await observed(active, first.clientNonce);
+      const activeRow = await observed(active, first.idempotencyKey);
       expect(activeRow.id).toBeTruthy();
-      expect(activeRow.id).not.toBe(first.clientNonce);
+      expect(activeRow.id).not.toBe(first.idempotencyKey);
       expect(await waitForBotBusy(botId)).not.toBeNull();
       const retried = await post(directPath, { ...first, clientNonce: randomUUID() });
       expect(retried.status).toBe(202);
       expect(await retried.json()).toEqual({ ok: true, replayed: true });
 
-      const queued = [0, 1].map((i) => ({ text: "two identical sends", clientNonce: randomUUID(), idempotencyKey: `receipt-queued-${i}` }));
+      const queued = Array.from({ length: 2 }, () => pairedPrompt("two identical sends"));
       for (const send of queued) await loseReply(retainedPath, send);
       expect(await texts(other)).not.toContain(queued[0]!.text);
       engine.queueCompletion(says("queued fixture answer"));
       engine.releaseGate("receipt-active");
-      const drained = await Promise.all(queued.map((send) => observed(other, send.clientNonce)));
+      const drained = await Promise.all(queued.map((send) => observed(other, send.idempotencyKey)));
       expect(new Set(drained.map((row) => row.id)).size).toBe(2);
       expect(new Set(drained.map((row) => row.queueId)).size).toBe(2);
       for (const [i, row] of drained.entries()) {
         expect(row.queueId).toBeTruthy();
-        expect(row.queueId).not.toBe(queued[i]!.clientNonce);
+        expect(row.queueId).not.toBe(queued[i]!.idempotencyKey);
         expect(row.id).not.toBe(row.queueId);
         const retry = await post(retainedPath, queued[i]!);
         expect(retry.status).toBe(202);
@@ -304,16 +336,16 @@ posixOnly("explicit per-context send", () => {
       expect(await waitForBotIdle(botId)).not.toBeNull();
 
       engine.queueCompletion(says("retained fixture answer"));
-      const retained = { text: "retained fixture answer", clientNonce: randomUUID(), idempotencyKey: "receipt-retained" };
+      const retained = pairedPrompt("retained fixture answer");
       await loseReply(retainedPath, retained);
-      expect((await observed(other, retained.clientNonce)).queueId).toBeUndefined();
+      expect((await observed(other, retained.idempotencyKey)).queueId).toBeUndefined();
       expect((await rosterBot(botId))?.threadId).toBe(active);
 
       engine.queueCompletion(says("room fixture answer"));
-      const roomSend = { text: "room fixture answer", clientNonce: randomUUID(), idempotencyKey: "receipt-room", threadId: room.threadId };
+      const roomSend = { ...pairedPrompt("room fixture answer"), threadId: room.threadId };
       await loseReply(roomPath, roomSend);
-      const roomRow = await observed(room.threadId, roomSend.clientNonce);
-      expect(roomRow.id).not.toBe(roomSend.clientNonce);
+      const roomRow = await observed(room.threadId, roomSend.idempotencyKey);
+      expect(roomRow.id).not.toBe(roomSend.idempotencyKey);
 
       for (const [path, threadId, send] of [
         [directPath, active, first], [retainedPath, other, retained], [roomPath, room.threadId, roomSend],
@@ -330,7 +362,8 @@ posixOnly("explicit per-context send", () => {
         }
       }
       for (const [threadId, nonces] of [
-        [active, [first.clientNonce]], [other, [...queued.map((send) => send.clientNonce), retained.clientNonce]], [room.threadId, [roomSend.clientNonce]],
+        [active, [first.idempotencyKey]], [other, [...queued.map((send) => send.idempotencyKey), retained.idempotencyKey]],
+        [room.threadId, [roomSend.idempotencyKey]],
       ] as const) {
         const history = await fetch(`${phone}/api/threads/${threadId}/messages?limit=100`, { headers: authorization });
         expect(history.status).toBe(200);
@@ -338,6 +371,20 @@ posixOnly("explicit per-context send", () => {
         const { messages: rows } = await history.json() as { messages: WireMessage[] };
         expect(rows.filter((row) => row.role === "user").map((row) => row.clientNonce)).toEqual(nonces);
       }
+
+      expect(await waitForBotIdle(botId)).not.toBeNull();
+      const ownerText = "ordinary owner send";
+      engine.queueCompletion(says("ordinary owner answer"));
+      expect((await api("POST", directPath, { text: ownerText, idempotencyKey: randomUUID(), threadId: active })).status).toBe(202);
+      const ownerRow = await waitFor(async () => (await messages(active)).find((row) => row.role === "user" && row.text === ownerText) ?? null, 30_000);
+      expect(ownerRow).toBeTruthy();
+      expect(ownerRow).not.toHaveProperty("clientNonce");
+
+      expect(await waitForBotIdle(botId)).not.toBeNull();
+      engine.queueCompletion(says("explicit receipt answer"));
+      const explicit = { text: "explicit receipt send", idempotencyKey: randomUUID(), clientNonce: randomUUID(), threadId: active };
+      await loseReply(directPath, explicit);
+      expect((await observed(active, explicit.clientNonce)).clientNonce).toBe(explicit.clientNonce);
     } finally {
       engine.releaseGate("receipt-active");
       stream?.close();

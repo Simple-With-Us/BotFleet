@@ -31,11 +31,15 @@ public struct SkillListing: Codable, Hashable, Identifiable, Sendable {
     public var warnings: [String]
     /// Files the import left where they were (scripts, binaries).
     public var skippedFiles: [String]
+    /// Omitted by hosts that do not track skill use.
+    public var uses: Int?
+    public var lastUsedAt: String?
 
     public var id: String { name }
 
     private enum CodingKeys: String, CodingKey {
         case name, description, enabled, source, importedAt, license, compatibility, warnings, skippedFiles
+        case uses, lastUsedAt
     }
 
     public init(
@@ -47,7 +51,9 @@ public struct SkillListing: Codable, Hashable, Identifiable, Sendable {
         license: String? = nil,
         compatibility: String? = nil,
         warnings: [String] = [],
-        skippedFiles: [String] = []
+        skippedFiles: [String] = [],
+        uses: Int? = nil,
+        lastUsedAt: String? = nil
     ) {
         self.name = name
         self.description = description
@@ -58,6 +64,8 @@ public struct SkillListing: Codable, Hashable, Identifiable, Sendable {
         self.compatibility = compatibility
         self.warnings = warnings
         self.skippedFiles = skippedFiles
+        self.uses = uses
+        self.lastUsedAt = lastUsedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -71,6 +79,8 @@ public struct SkillListing: Codable, Hashable, Identifiable, Sendable {
         compatibility = try? container.decodeIfPresent(String.self, forKey: .compatibility)
         warnings = (try? container.decodeIfPresent([String].self, forKey: .warnings)) ?? []
         skippedFiles = (try? container.decodeIfPresent([String].self, forKey: .skippedFiles)) ?? []
+        uses = try? container.decodeIfPresent(Int.self, forKey: .uses)
+        lastUsedAt = try? container.decodeIfPresent(String.self, forKey: .lastUsedAt)
     }
 }
 
@@ -84,7 +94,7 @@ public struct SkillsResponse: Decodable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        skills = (try? container.decodeIfPresent([Lossy<SkillListing>].self, forKey: .skills))?.compactMap(\.value) ?? []
+        skills = try container.decode([Lossy<SkillListing>].self, forKey: .skills).compactMap(\.value)
         notIndexed = (try? container.decodeIfPresent([String].self, forKey: .notIndexed)) ?? []
     }
 }
@@ -103,6 +113,7 @@ public struct SkillTextResponse: Decodable, Sendable {
 public struct SkillRowView: Hashable, Sendable {
     /// Sentence case: it is status, not a heading.
     public var status: String
+    public var usage: String?
     public var provenance: String
     public var actionLabel: String
     public var actionDisabled: Bool
@@ -149,6 +160,13 @@ public enum SkillsDisplay {
         OwnerClock.stamp(iso: importedAt) ?? "an unknown date"
     }
 
+    private static func usageLabel(_ skill: SkillListing) -> String? {
+        guard let uses = skill.uses, uses >= 0 else { return nil }
+        let count = "Used \(uses) \(uses == 1 ? "time" : "times")"
+        guard uses > 0, let stamp = skill.lastUsedAt.flatMap(OwnerClock.stamp(iso:)) else { return count }
+        return "\(count) · Last used \(stamp)"
+    }
+
     /// The three states the harness can hand back (enabled, disabled with scan
     /// warnings, disabled and clean) as one function's output.  `opened` is
     /// whether this session has fetched that skill's SKILL.md.
@@ -160,6 +178,7 @@ public enum SkillsDisplay {
             status: skill.enabled
                 ? "Enabled \u{2014} this bot lists this skill and reads it when a task matches."
                 : "Disabled \u{2014} nothing in this skill reaches this bot yet.",
+            usage: usageLabel(skill),
             provenance: "Imported from \(skill.source) on \(importedAtLabel(skill.importedAt)).",
             actionLabel: busy ? "Working\u{2026}" : (skill.enabled ? "Disable" : "Enable"),
             actionDisabled: busy || gateReason != nil,

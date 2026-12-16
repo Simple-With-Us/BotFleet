@@ -56,7 +56,7 @@ struct SettingsView: View {
                         ConnectionSecurityView()
                     } label: {
                         ComputerSettingsRow(
-                            name: session.isUsingDirectServerRoute ? (connection.bridgeConnection?.name ?? connection.name) : connection.name,
+                            name: session.selectedHostName ?? connection.name,
                             status: session.isUsingDirectServerRoute && session.status == .live ? "Connected directly to server" : statusText,
                             connected: session.status == .live
                         )
@@ -75,7 +75,7 @@ struct SettingsView: View {
                 }
             }
 
-            if session.connection != nil {
+            if session.supportsMacHostControls {
                 MacUpdateSection()
             }
 
@@ -143,19 +143,21 @@ struct SettingsView: View {
                         }
                     }
 
-                    NavigationLink {
-                        LocalVmView(vmHostGeneration: session.vmHostGeneration)
-                            .id(session.vmHostGeneration)
-                    } label: {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Virtual Machines & Mac SSH")
-                                Text(session.vmControllerLabel)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                    if session.supportsMacHostControls {
+                        NavigationLink {
+                            LocalVmView(vmHostGeneration: session.vmHostGeneration)
+                                .id(session.vmHostGeneration)
+                        } label: {
+                            Label {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Virtual Machines & Mac SSH")
+                                    Text(session.vmControllerLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                SettingsIcon(symbol: "desktopcomputer", color: .teal)
                             }
-                        } icon: {
-                            SettingsIcon(symbol: "desktopcomputer", color: .teal)
                         }
                     }
 
@@ -838,9 +840,10 @@ struct ConnectionSecurityView: View {
             if let connection = session.connection {
                 Section {
                     HStack(spacing: 14) {
-                        ProfileAvatar(name: connection.name, size: 46)
+                        let hostName = session.selectedHostName ?? connection.name
+                        ProfileAvatar(name: hostName, size: 46)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(connection.name)
+                            Text(hostName)
                                 .font(.headline)
                             Label(session.status.settingsText(directServer: session.isUsingDirectServerRoute),
                                   systemImage: session.status == .live ? "checkmark.circle.fill" : "circle.dotted")
@@ -853,7 +856,7 @@ struct ConnectionSecurityView: View {
                 }
 
                 Section {
-                    DisclosureGroup("Connection details") {
+                    DisclosureGroup(connection.isServerPairing ? "Server Address" : "Mac Address") {
                         VStack(alignment: .leading, spacing: 12) {
                             Group {
                                 if showingFullAddress {
@@ -893,7 +896,9 @@ struct ConnectionSecurityView: View {
                 }
 
                 Section("Direct Server Connection") {
-                    if let server = connection.bridgeConnection {
+                    if connection.isServerPairing {
+                        Label("Primary Server Pairing", systemImage: "server.rack")
+                    } else if let server = connection.bridgeConnection {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Text(server.name)
@@ -978,17 +983,19 @@ struct ConnectionSecurityView: View {
         .navigationTitle("Connection & Security")
         .navigationBarTitleDisplayMode(.inline)
         .alert("Edit address", isPresented: $editingAddress) {
-            TextField("Computer address", text: $addressText)
+            TextField(session.connection?.isServerPairing == true ? "Server address" : "Computer address", text: $addressText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("Save") {
                 if !session.updateAddress(addressText) {
-                    session.actionError = "That address doesn't look right. Copy it from Phone settings and try again."
+                    session.actionError = "Enter a valid BotFleet pairing address."
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Use the address shown in Phone settings on your computer. Your pairing is kept.")
+            Text(session.connection?.isServerPairing == true
+                 ? "Use your BotFleet server’s phone pairing address."
+                 : "Use the address shown in Phone settings on your computer.")
         }
         .confirmationDialog(
             "Remove this connection?",
@@ -1001,7 +1008,9 @@ struct ConnectionSecurityView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes the connection from this iPhone only. It does not revoke this phone on your Mac. To remove Mac-side access, open BotFleet → Settings → Phone and remove this device.")
+            Text(session.connection?.isServerPairing == true
+                 ? "This removes the connection from this iPhone.\u{00A0} The server keeps this iPhone listed until you remove it there."
+                 : "This removes the connection from this iPhone.\u{00A0} To revoke access on your Mac, open BotFleet → Settings → Phone and remove this device.")
         }
         .confirmationDialog(
             "Remove the server pairing?",
