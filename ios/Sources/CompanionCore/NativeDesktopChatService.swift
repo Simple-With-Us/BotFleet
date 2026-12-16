@@ -99,6 +99,10 @@ public actor NativeDesktopChatService {
         await engineSwitch.endTurn(botId: botId, turnId: work)
     }
 
+    func setReaction(_ request: NativeDesktopReactionRequest) async throws -> Message {
+        try await database.setNativeDesktopReaction(request)
+    }
+
     func createThread(botId: String) async throws -> BotTask {
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
             throw NativeDesktopChatError.botNotRegistered(botId: botId)
