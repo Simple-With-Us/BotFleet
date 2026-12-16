@@ -42,12 +42,12 @@ struct ChatListView: View {
     /// The chat Move To Section is choosing a section for.
     @State private var sectionTarget: Chat?
     @State private var showingArchived = false
-    /// DEBUG `-store-preview -open-settings`: land on Settings, for the
-    /// screenshot harness.
-    @State private var showingDebugSettings = false
-    /// DEBUG `-store-preview -open-connection-security`: land on Connection
-    /// & Security, for the screenshot harness.
-    @State private var showingDebugConnection = false
+#if DEBUG
+    // Keep launch previews on the same value-based stack as chat. A second
+    // Boolean navigation binding can re-enter presentation during first layout.
+    private enum PreviewDestination: Hashable { case settings, connection }
+    @State private var openedPreview = false
+#endif
 
     /// Room for the floating bar, so the last row can scroll clear of it.
     private static let barClearance: CGFloat = 96
@@ -89,8 +89,14 @@ struct ChatListView: View {
                 NavigationStack(path: $path) {
                     roster
                         .navigationDestination(for: Chat.self) { ChatView(chat: $0) }
-                        .navigationDestination(isPresented: $showingDebugSettings) { SettingsView() }
-                        .navigationDestination(isPresented: $showingDebugConnection) { ConnectionSecurityView() }
+#if DEBUG
+                        .navigationDestination(for: PreviewDestination.self) { destination in
+                            switch destination {
+                            case .settings: SettingsView()
+                            case .connection: ConnectionSecurityView()
+                            }
+                        }
+#endif
                 }
             }
         }
@@ -118,15 +124,15 @@ struct ChatListView: View {
         // screenshot harness and for looking at the chat screen without
         // a pairing.
         .task {
-            if ProcessInfo.processInfo.arguments.contains("-open-first"),
-               let first = chats.first {
+            let arguments = ProcessInfo.processInfo.arguments
+            guard arguments.contains("-store-preview"), !openedPreview, path.isEmpty else { return }
+            openedPreview = true
+            if !usesSplitView && arguments.contains("-open-connection-security") {
+                path.append(PreviewDestination.connection)
+            } else if !usesSplitView && arguments.contains("-open-settings") {
+                path.append(PreviewDestination.settings)
+            } else if arguments.contains("-open-first"), let first = chats.first {
                 open(first.chat)
-            }
-            if ProcessInfo.processInfo.arguments.contains("-open-settings") {
-                showingDebugSettings = true
-            }
-            if ProcessInfo.processInfo.arguments.contains("-open-connection-security") {
-                showingDebugConnection = true
             }
         }
 #endif
