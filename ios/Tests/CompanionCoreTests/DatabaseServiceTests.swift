@@ -170,8 +170,9 @@ struct DatabaseServiceTests {
             query: "zirconium", inThread: nil, limit: 50, snippetStart: start, snippetEnd: end
         )
         let ranked = try await db.search(query: "zirconium")
-        #expect(search.results == ranked)
-        let expected: Set<String> = ["main", "typed", "legacy", "visible-envelope"]
+        #expect(search.results.map(\.id) == ranked.map(\.id).filter { $0 != "hidden-envelope" })
+        #expect(search.results.first(where: { $0.id == "visible-envelope" })?.content == "Visible zirconium")
+        let expected: Set<String> = ["main", "typed", "legacy", "visible-envelope", "detached"]
         #expect(search.hits.map(\.message.id) == ranked.map(\.id).filter(expected.contains))
         #expect(Set(search.hits.map(\.message.id)) == expected)
 

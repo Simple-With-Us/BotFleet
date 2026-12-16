@@ -98,3 +98,43 @@ Failures are tracked **per resolved pack URL**, not as one view-wide latch:
 ## Color shells expanded (2026-12-15)
 
 All shipped color packs were rebuilt from multi-GIF skins via magick 256×256 + AVAT embed (same plan as default).  fleet/routine/screen/git/webhook remain multi-GIF-only until added to the expand plan.
+
+
+### iOS preview harness (MM visual follow-up)
+
+`TVFacePreviewHarness` (DEBUG, `-tvface-preview`) must exercise:
+
+1. One-file packs (orange working, blue speaking via GitHub raw)
+2. Multi-GIF fallback (white fleet, black git — multiGifOnly states)
+
+`scripts/ios-tvface-screenshot.sh` settles **20s** after launch so cold pack
+fetches finish (MM measured face ~8s, settle ~20s; 4s was spinner-only).
+
+
+### iOS vs Mac pack candidates (Jet #2440)
+
+`TVFaceOneFilePacks.candidateURLs(..., includeIdleAndDefaultFallback:)`:
+
+- **iOS (`false`)**: only the requested state across hosts.  If
+  `packBasename` is nil (`fleet` / `routine` / `screen` / `git` / `webhook`),
+  candidates are empty and multi-GIF keeps the exact situation.
+- **Mac (`true`)**: after state, also idle shell + default pack so the sidebar
+  still shows a same-color TV when the exact state is multi-GIF-only.
+
+
+### Mac multi-GIF tool states (render-time with BF-2802 / activity face)
+
+Activity-face resolvers (web + iOS + Mac) can ask for `git`, `fleet`, `webhook`,
+`routine`, or `screen`.  The one-file registry has **no** basename for those
+states (`multiGifOnly` / `MULTI_GIF_ONLY_STATES`).
+
+| Platform | What the user sees for multiGifOnly |
+|----------|-------------------------------------|
+| **iOS** | multi-GIF CDN still for that exact situation (`includeIdleAndDefaultFallback: false`) |
+| **Mac** | idle/default **color shell** pack (sidebar never blank; same color, idle frame) until those stems are expanded into one-file packs or Mac gains multi-GIF |
+| **Web** | multi-GIF / situation path per `tvFaceOneFilePackUrl` null |
+
+This is intentional on #2440.  BF-2802 can resolve the *name* `git`; Mac still
+draws idle pack art for that name until pack art ships.  Do not claim pixel
+parity across platforms for multiGifOnly until Mac either embeds those states
+or uses multi-GIF.

@@ -1,4 +1,50 @@
+import CryptoKit
 import Foundation
+import SwiftUI
+
+public struct MacSidebarPreferences: Equatable, Sendable {
+    public var sectionOrder: [String]
+    public var sortMode: BotListSortMode
+    public var botOrder: [String]
+
+    public init(sectionOrder: [String] = [], sortMode: BotListSortMode = .defaultValue, botOrder: [String] = []) {
+        self.sectionOrder = sectionOrder
+        self.sortMode = sortMode
+        self.botOrder = botOrder
+    }
+}
+
+/// Window preferences for an app-owned SQLite store. Paired fleets keep their
+/// own order on the server, even when they use the same bot IDs as This Mac.
+public struct MacSidebarPreferencesStore {
+    private let defaults: UserDefaults
+    private let key: String
+
+    public init(nativeStoreURL: URL, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let identity = Data(nativeStoreURL.standardizedFileURL.path.utf8)
+        let digest = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+        key = "botfleet.mac.nativeSidebar.\(digest)"
+    }
+
+    public func load() -> MacSidebarPreferences {
+        let saved = defaults.dictionary(forKey: key) ?? [:]
+        return MacSidebarPreferences(
+            sectionOrder: saved["sectionOrder"] as? [String] ?? [],
+            sortMode: BotListSortMode(configValue: saved["sortMode"] as? String),
+            botOrder: saved["botOrder"] as? [String] ?? []
+        )
+    }
+
+    public func save(_ preferences: MacSidebarPreferences) {
+        let snapshot: [String: Any] = [
+            "sectionOrder": preferences.sectionOrder,
+            "sortMode": preferences.sortMode.rawValue,
+            "botOrder": preferences.botOrder,
+        ]
+        defaults.set(snapshot, forKey: key)
+    }
+}
 
 /// One group of the Mac's sidebar:  a section's bots and rooms, or the plain
 /// Bots and Rooms the window showed before anything was sectioned.
@@ -23,6 +69,18 @@ public struct MacSidebarGroup: Identifiable, Equatable, Sendable {
 /// Mac window can show the same groups from the same rules instead of a flat
 /// list of bots and a flat list of rooms.
 public enum MacSidebarOrganization {
+    /// Apply drag offsets only to the same named sections the list displayed.
+    public static func sectionOrderAfterMove(
+        displayed: [String], current: [String], from source: IndexSet, to destination: Int
+    ) -> [String]? {
+        guard displayed.elementsEqual(current, by: { $0.utf8.elementsEqual($1.utf8) }),
+              !source.isEmpty, source.allSatisfy(current.indices.contains),
+              (0...current.count).contains(destination) else { return nil }
+        var order = current
+        order.move(fromOffsets: source, toOffset: destination)
+        return order == current ? nil : order
+    }
+
     /// The groups the sidebar shows, in order.
     ///
     /// Bots and rooms that name the same section share a group, and the

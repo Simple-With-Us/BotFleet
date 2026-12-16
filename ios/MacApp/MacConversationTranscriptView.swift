@@ -6,14 +6,16 @@ import SwiftUI
 struct MacConversationTranscriptView: View {
     let target: MacSession.ComposerTarget
     @Binding var inputText: String
+    let onReadDocument: (MacSession.DocumentFeedbackTarget) -> Void
     @EnvironmentObject private var session: MacSession
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollTracking = TranscriptScrollTracking()
     @State private var messageToRestore: String?
     @State private var imagePreview: MacConversationImageGallery.Request?
+    @State private var retrying = false
+    @State private var loadingVersion: String?
 
     private var threadId: String { target.threadId }
-    private var messages: [Message] { session.state.transcript(forThread: threadId) }
     private var reasoning: String? { session.state.reasoning[threadId] }
     private var streaming: String? { session.state.streaming[threadId] }
     private var canStartConversation: Bool {
@@ -33,7 +35,20 @@ struct MacConversationTranscriptView: View {
     }
 
     @ViewBuilder private var transcript: some View {
-        if messages.isEmpty, reasoning?.isEmpty != false, streaming?.isEmpty != false {
+        let projection = session.state.macConversationProjection(for: threadId)
+        let messages = projection.visible
+        if let leaf = projection.missingActiveLeaf {
+            VStack(spacing: 8) {
+                Label("Selected Version Is Unavailable", systemImage: "point.3.connected.trianglepath.dotted")
+                Button("Load Version") {
+                    Task { await loadVersion(leaf) }
+                }
+                .disabled(!session.status.isConnected || loadingVersion == leaf)
+                historyControl(oldest: projection.all.first?.id, newest: nil)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task(id: leaf) { await loadVersion(leaf) }
+        } else if messages.isEmpty, reasoning?.isEmpty != false, streaming?.isEmpty != false {
             emptyState
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -44,12 +59,14 @@ struct MacConversationTranscriptView: View {
             )
             // The sibling versions of the whole transcript, indexed once for
             // this render rather than rescanned for every row.
-            let versionGroups = MacVersionGroups(transcript: messages)
+            let versionGroups = MacVersionGroups(transcript: projection.supportsVersions ? projection.all : [])
+            let oldest = messages.first?.id
+            let newest = BottomFollow.newestSettledId(in: messages)
             GeometryReader { available in
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 14) {
-                            historyControl
+                            historyControl(oldest: oldest, newest: newest)
                             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                                 VStack(spacing: 12) {
                                     if transcriptRowStartsAStretch(at: index, in: items) {
@@ -61,6 +78,7 @@ struct MacConversationTranscriptView: View {
                                     transcriptRow(
                                         item,
                                         messageIndices: messageIndices,
+                                        projection: projection,
                                         versionGroups: versionGroups
                                     )
                                 }
@@ -91,7 +109,7 @@ struct MacConversationTranscriptView: View {
                         .background(alignment: .topLeading) {
                             if #unavailable(macOS 15.0) {
                                 MacTranscriptLiveScroll { driver in
-                                    updateLegacyScrollPhase(driver, proxy: proxy)
+                                    updateLegacyScrollPhase(driver, newest: newest, proxy: proxy)
                                 }
                                 .frame(width: 0, height: 0)
                                 .allowsHitTesting(false)
@@ -101,10 +119,10 @@ struct MacConversationTranscriptView: View {
                     }
                     .coordinateSpace(name: TranscriptScrollSpace.viewport)
                     .modifier(MacTranscriptScrollAnchors { driver, settled in
-                        updateScrollPhase(driver, settled: settled, proxy: proxy)
+                        updateScrollPhase(driver, settled: settled, newest: newest, proxy: proxy)
                     })
                     .onPreferenceChange(TranscriptViewportKey.self) { viewport in
-                        updateViewport(viewport, proxy: proxy)
+                        updateViewport(viewport, oldest: oldest, newest: newest, proxy: proxy)
                     }
                     .task {
                         // A bottom anchor can reapply when the lazy stack grows.
@@ -123,7 +141,7 @@ struct MacConversationTranscriptView: View {
                     }
                     .onDisappear {
                         if #unavailable(macOS 15.0) {
-                            updateScrollPhase(.system, settled: nil, proxy: proxy)
+                            updateScrollPhase(.system, settled: nil, newest: newest, proxy: proxy)
                         } else {
                             cancelPendingFollow()
                         }
@@ -134,11 +152,24 @@ struct MacConversationTranscriptView: View {
                             scrollTracking.historyRestore = nil
                             messageToRestore = nil
                             scrollTracking.follow.resume()
-                            scrollToLatest(proxy, animated: true)
+                            scrollToLatest(proxy, animated: true, newest: newest)
                         }
                     }
                 }
             }
+        }
+    }
+
+    private func loadVersion(_ leaf: String) async {
+        guard loadingVersion != leaf else { return }
+        loadingVersion = leaf
+        defer { if loadingVersion == leaf { loadingVersion = nil } }
+        do {
+            try await session.loadMissingConversationVersion(leaf, target: target)
+            if session.composerTarget == target, !Task.isCancelled { session.conversationActionErrorMessage = nil }
+        } catch {
+            guard session.composerTarget == target, loadingVersion == leaf, !Task.isCancelled else { return }
+            session.conversationActionErrorMessage = error.localizedDescription
         }
     }
 
@@ -158,7 +189,7 @@ struct MacConversationTranscriptView: View {
     }
 
     @ViewBuilder
-    private var historyControl: some View {
+    private func historyControl(oldest: String?, newest: String?) -> some View {
         if session.state.hasMore[threadId] == true {
             VStack(spacing: 6) {
                 if let error = session.olderTranscriptErrors[threadId] {
@@ -171,18 +202,22 @@ struct MacConversationTranscriptView: View {
                         .controlSize(.small)
                 } else {
                     Button("Load Earlier Messages", systemImage: "arrow.up") {
-                        guard let target = session.composerTarget, target.threadId == threadId,
-                              let oldest = messages.first?.id, scrollTracking.historyRestore == nil,
+                        guard session.composerTarget == target,
+                              let oldest, scrollTracking.historyRestore == nil,
                               !session.loadingOlderTranscripts.contains(threadId) else { return }
                         let pending = TranscriptHistoryRestore(messageId: oldest, top: scrollTracking.viewport?.top)
                         scrollTracking.historyRestore = pending
-                        scrollTracking.follow.leaveBottom(newestSettledId: BottomFollow.newestSettledId(in: messages))
+                        scrollTracking.follow.leaveBottom(newestSettledId: newest)
                         cancelPendingFollow()
+                        let leaf = session.conversationBot(forThread: threadId)?.activeLeafId
                         Task {
                             let anchor = await session.loadOlderTranscript(for: target)
                             guard scrollTracking.historyRestore?.id == pending.id else { return }
                             scrollTracking.historyRestore = nil
-                            messageToRestore = anchor
+                            if anchor != nil, session.composerTarget == target,
+                               session.conversationBot(forThread: threadId)?.activeLeafId == leaf {
+                                messageToRestore = oldest
+                            }
                         }
                     }
                     .buttonStyle(.bordered)
@@ -218,13 +253,30 @@ struct MacConversationTranscriptView: View {
     private func transcriptRow(
         _ item: TranscriptItem,
         messageIndices: [String: Int],
+        projection: MacConversationProjection,
         versionGroups: MacVersionGroups
     ) -> some View {
         switch item {
         case .run(_, let messages):
             MacTranscriptActivityRunView(messages: messages)
         case .message(let message) where message.kind == .activity:
-            MacTranscriptActivityView(message: message)
+            let context = session.conversationContext(for: message, threadId: threadId, projection: projection)
+            VStack(alignment: .leading, spacing: 4) {
+                MacTranscriptActivityView(message: message)
+                if context.canRetry {
+                    Button(MacConversationAction.retryTurn.title) {
+                        guard !retrying else { return }
+                        retrying = true
+                        Task {
+                            await session.performConversationAction(.retryTurn, context: context, target: target)
+                            retrying = false
+                        }
+                    }
+                    .font(.caption)
+                    .help(MacConversationAction.retryTurn.help)
+                    .disabled(retrying)
+                }
+            }
         case .message(let message) where message.kind == .screen:
             MacTranscriptScreenshotView(message: message, target: target) {
                 openImage(.init(messageID: message.id, origin: .screenshot))
@@ -233,7 +285,9 @@ struct MacConversationTranscriptView: View {
             // A message that carried files says so in its text,  so the
             // window splits the files out and draws them beside the words.
             let split = ChatAttachments.split(message.text ?? "")
-            let context = actionContext(for: message, versionGroups: versionGroups)
+            let context = session.conversationContext(
+                for: message, threadId: threadId, projection: projection, versionGroups: versionGroups
+            )
             MacMessageBubbleView(
                 message: message,
                 target: target,
@@ -241,7 +295,7 @@ struct MacConversationTranscriptView: View {
                 speakerName: message.from?.name ?? session.activeTitle,
                 renderedBlocks: session.transcriptEngine.renderedBlocks(for: message, text: split.display),
                 compactSettled: messageIndices[message.id].map {
-                    MacContextFill.compactSettled(message, in: messages, at: $0)
+                    MacContextFill.compactSettled(message, in: projection.visible, at: $0)
                 } ?? false,
                 onQuoteInReply: { text in
                     inputText = MacTranscriptContextMenuBuilder.applyQuoteInReply(text, to: inputText)
@@ -252,6 +306,10 @@ struct MacConversationTranscriptView: View {
                 onPreviewImage: { position, path in
                     openImage(.init(messageID: message.id, origin: .attachment(position: position, path: path)))
                 },
+                readableDocuments: split.files.compactMap {
+                    session.documentFeedbackTarget(message: message, threadID: threadId, path: $0)
+                },
+                onReadDocument: onReadDocument,
                 actionContext: context,
                 onConversationAction: { action in
                     Task { await session.performConversationAction(action, context: context, target: target) }
@@ -265,24 +323,16 @@ struct MacConversationTranscriptView: View {
         imagePreview = MacConversationImageGallery.Request(target: target, start: id)
     }
 
-    /// What one message offers, read from the state the window already holds.
-    private func actionContext(
-        for message: Message,
-        versionGroups: MacVersionGroups
-    ) -> MacConversationActionContext {
-        session.conversationContext(for: message, threadId: threadId, versionGroups: versionGroups)
-    }
-
     private var isRestoringHistory: Bool {
         scrollTracking.historyRestore != nil || messageToRestore != nil
     }
 
-    private func updateViewport(_ next: TranscriptViewport?, proxy: ScrollViewProxy) {
+    private func updateViewport(_ next: TranscriptViewport?, oldest: String?, newest: String?, proxy: ScrollViewProxy) {
         guard let next else { return }
         let previous = scrollTracking.viewport
         scrollTracking.viewport = next
         if let restoring = scrollTracking.historyRestore, let origin = restoring.top,
-           messages.first?.id == restoring.messageId, abs(next.top - origin) > 40 {
+           oldest == restoring.messageId, abs(next.top - origin) > 40 {
             // Leave a later scroll where the reader put it.  Small layout
             // shifts, such as swapping the load button for progress, are fine.
             scrollTracking.historyRestore = nil
@@ -308,7 +358,7 @@ struct MacConversationTranscriptView: View {
             nextFollow.observe(
                 from: from, to: sample, driver: driver,
                 gestureNewestOffset: scrollTracking.motion.gestureNewestOffset,
-                newestSettledId: BottomFollow.newestSettledId(in: messages)
+                newestSettledId: newest
             )
         }
         if nextFollow != scrollTracking.follow { scrollTracking.follow = nextFollow }
@@ -318,7 +368,9 @@ struct MacConversationTranscriptView: View {
         }
     }
 
-    private func updateScrollPhase(_ driver: TranscriptScrollDriver, settled: TranscriptScrollSample?, proxy: ScrollViewProxy) {
+    private func updateScrollPhase(
+        _ driver: TranscriptScrollDriver, settled: TranscriptScrollSample?, newest: String?, proxy: ScrollViewProxy
+    ) {
         let previous = scrollTracking.driver
         scrollTracking.driver = driver
         if driver == .finger && previous != .finger {
@@ -340,20 +392,20 @@ struct MacConversationTranscriptView: View {
         guard !isRestoringHistory else { return }
         var nextFollow = scrollTracking.follow
         if unasked {
-            nextFollow.unaskedScrollEnded(at: settled, newestSettledId: BottomFollow.newestSettledId(in: messages))
+            nextFollow.unaskedScrollEnded(at: settled, newestSettledId: newest)
         }
         nextFollow.settled(at: settled)
         if nextFollow != scrollTracking.follow { scrollTracking.follow = nextFollow }
         if nextFollow.shouldRepin(at: settled, driver: .system) { scheduleFollow(proxy) }
     }
 
-    private func updateLegacyScrollPhase(_ driver: TranscriptScrollDriver, proxy: ScrollViewProxy) {
+    private func updateLegacyScrollPhase(_ driver: TranscriptScrollDriver, newest: String?, proxy: ScrollViewProxy) {
         if driver == .system {
             // A delayed wheel settlement cannot end a newer Jump to Latest.
             guard scrollTracking.driver == .finger || scrollTracking.driver == .momentum else { return }
-            updateScrollPhase(.system, settled: scrollTracking.viewport?.sample, proxy: proxy)
+            updateScrollPhase(.system, settled: scrollTracking.viewport?.sample, newest: newest, proxy: proxy)
         } else if driver != scrollTracking.driver {
-            updateScrollPhase(driver, settled: nil, proxy: proxy)
+            updateScrollPhase(driver, settled: nil, newest: newest, proxy: proxy)
         }
     }
 
@@ -388,7 +440,7 @@ struct MacConversationTranscriptView: View {
         scrollTracking.pendingFollow = nil
     }
 
-    private func scrollToLatest(_ proxy: ScrollViewProxy, animated: Bool = false) {
+    private func scrollToLatest(_ proxy: ScrollViewProxy, animated: Bool = false, newest: String? = nil) {
         let now = ProcessInfo.processInfo.systemUptime
         scrollTracking.lastFollow = now
         // Putting the final marker at the top clamps to the actual bottom
@@ -401,13 +453,13 @@ struct MacConversationTranscriptView: View {
             if #available(macOS 15.0, *) {
                 withAnimation(.smooth(duration: duration), scroll)
             } else {
-                updateScrollPhase(.animation, settled: nil, proxy: proxy)
+                updateScrollPhase(.animation, settled: nil, newest: newest, proxy: proxy)
                 withAnimation(.smooth(duration: duration), scroll)
                 // A SwiftUI transaction completion can precede the native scroll.
                 Task { @MainActor in
                     try? await Task.sleep(for: .seconds(duration))
                     guard scrollTracking.driver == .animation, scrollTracking.appJumpUntil == jumpUntil else { return }
-                    updateScrollPhase(.system, settled: scrollTracking.viewport?.sample, proxy: proxy)
+                    updateScrollPhase(.system, settled: scrollTracking.viewport?.sample, newest: newest, proxy: proxy)
                 }
             }
         } else {

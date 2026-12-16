@@ -5,6 +5,74 @@ import Testing
 @Suite("Native Mac Codex preset questions", .timeLimit(.minutes(1)))
 struct CodexAppServerRunnerQuestionTests {
     @Test(arguments: [false, true])
+    func pairedPresetReceiptReflectsActualStdinDelivery(revokeBeforeWrite: Bool) async throws {
+        let writeGate = PresetSuspensionFixture()
+        let fixture = CodexPresetFixture(questionWriterGate: writeGate)
+        let broker = NativeInteractiveApprovalBroker()
+        let deviceGate = NativeApprovalAuthorization()
+        let input = CodexPresetFixture.input
+        let turn = try #require(await broker.openTurn(
+            threadID: input.threadId, botID: input.botId, generation: UUID(),
+            authorization: nil, deviceAuthorization: deviceGate
+        ))
+        let observation = await broker.observation()
+        var events = observation.events.makeAsyncIterator()
+        var stdin = fixture.stdin.makeAsyncIterator()
+        var writeStarted = writeGate.started.makeAsyncIterator()
+        var writes = writeGate.writeResults.makeAsyncIterator()
+        let runner = CodexAppServerRunner(launcher: fixture)
+        let stream = try await turn.withProviderContext { try await runner.sendTurn(input: input) }
+        let terminal = Task {
+            var events: [TurnEvent] = []
+            for await event in stream { events.append(event) }
+            return events
+        }
+        try await fixture.handshake(in: &stdin, experimental: true)
+        fixture.ask(rawID: #""paired-7""#)
+        guard case .opened(let request) = await events.next(), case .question(let question) = request.kind else {
+            Issue.record("Expected a paired preset")
+            fixture.finish()
+            return
+        }
+        let choice = try #require(question.choices.first?.label)
+        let answer = Task {
+            await broker.answerAndWaitForDelivery(
+                threadID: input.threadId, requestID: request.id, generation: turn.generation,
+                choice: choice, authorization: deviceGate
+            )
+        }
+        _ = await writeStarted.next()
+        let pending = await broker.pendingRequests()
+        #expect(pending.isEmpty)
+        #expect(!(await broker.answerAndWaitForDelivery(
+            threadID: input.threadId, requestID: request.id, generation: turn.generation,
+            choice: choice, authorization: deviceGate
+        )))
+        if revokeBeforeWrite { deviceGate.invalidate() }
+        await writeGate.release()
+        #expect(await writes.next() == !revokeBeforeWrite)
+        #expect(await answer.value == !revokeBeforeWrite)
+        #expect(await events.next() == .questionSettled(request, revokeBeforeWrite ? nil : choice))
+        if !revokeBeforeWrite {
+            let reply = try await fixture.read(from: &stdin)
+            #expect(reply["id"] as? String == "paired-7")
+            #expect(try #require(answers(reply)["opaque.provider.id"]?["answers"]?.first)
+                .utf8.elementsEqual(choice.utf8))
+            fixture.complete()
+        }
+        let observed = await terminal.value
+        #expect(observed.contains(.questionPresented))
+        if revokeBeforeWrite {
+            #expect(observed.last == .error(
+                code: "codex_error", message: "Codex stopped accepting the question response"
+            ))
+        } else {
+            #expect(observed.last == .completed(stopReason: "completed", inputTokens: nil, outputTokens: nil))
+        }
+        await broker.closeTurn(turn)
+    }
+
+    @Test(arguments: [false, true])
     func directStoredMacConversationAnswersOnce(taskThread: Bool) async throws {
         let fixture = CodexPresetFixture()
         let mailbox = NativeMacPresetQuestions()

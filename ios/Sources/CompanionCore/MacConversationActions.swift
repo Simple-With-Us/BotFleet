@@ -155,6 +155,8 @@ public enum MacConversationAction: Equatable, Sendable {
     case regenerate
     /// Run a failed turn again.
     case retryTurn
+    /// Copy an original plain prompt into an empty local draft.
+    case reusePrompt
 
     /// The menu item's label.
     public var title: String {
@@ -171,6 +173,8 @@ public enum MacConversationAction: Equatable, Sendable {
             return "Regenerate"
         case .retryTurn:
             return "Retry Turn"
+        case .reusePrompt:
+            return "Reuse Prompt"
         }
     }
 
@@ -189,8 +193,42 @@ public enum MacConversationAction: Equatable, Sendable {
             return "Ask the bot to answer again"
         case .retryTurn:
             return "Run this failed turn again"
+        case .reusePrompt:
+            return "Copy this prompt into your draft"
         }
     }
+}
+
+/// Keep the loaded siblings for version controls while drawing the selected branch.
+public struct MacConversationProjection: Sendable {
+    public let all: [Message]
+    public let visible: [Message]
+    public let supportsVersions: Bool
+    public let missingActiveLeaf: String?
+}
+
+public extension CompanionState {
+    func macConversationProjection(for threadId: String) -> MacConversationProjection {
+        let all = transcript(forThread: threadId)
+        let activeBot = bots.first { $0.threadId.utf8.elementsEqual(threadId.utf8) }
+        // Old hosts and imported linear histories can have an active id without
+        // any parent links. A list of those rows cannot identify sibling versions.
+        let supportsVersions = conversationBranchesSupported && activeBot != nil && all.contains { $0.parentId != nil }
+        guard supportsVersions, let leaf = activeBot?.activeLeafId else {
+            return MacConversationProjection(all: all, visible: all, supportsVersions: false, missingActiveLeaf: nil)
+        }
+        guard all.contains(where: { $0.id.utf8.elementsEqual(leaf.utf8) }) else {
+            return MacConversationProjection(all: all, visible: [], supportsVersions: true, missingActiveLeaf: leaf)
+        }
+        let visible = visibleTranscript(forThread: threadId, activeLeafId: leaf)
+        // Mac displays queued sends in a separate composer strip.
+        let settled = visible.dropLast(pendingQueued[threadId]?.count ?? 0)
+        return MacConversationProjection(all: all, visible: Array(settled), supportsVersions: true, missingActiveLeaf: nil)
+    }
+}
+
+public extension MacComposerDraft {
+    var canAcceptReusedPrompt: Bool { text.isEmpty && attachments.isEmpty }
 }
 
 /// Where a message sits among the sibling versions of its turn.
@@ -251,6 +289,8 @@ public struct MacConversationActionContext: Equatable, Sendable {
     /// The whole thread, not only the branch on screen: a sibling version
     /// can sit outside the branch the reader is looking at.
     public var transcript: [Message]
+    /// Only the displayed branch can supply a mutation target.
+    public var visibleTranscript: [Message]
     /// The bot whose ACTIVE thread is this one.  Nil for a room, and for a
     /// thread the window is only reading.
     public var bot: Bot?
@@ -258,6 +298,7 @@ public struct MacConversationActionContext: Equatable, Sendable {
     public var canWrite: Bool
     /// An independent local capability that permits just a reaction.
     public var canWriteLocalReactions: Bool
+    public var canReuseLocalPrompt: Bool
     /// False when the conversation keeps one chronological transcript and has
     /// no branches to switch between, which is what the state says for a
     /// fleet that reports a chronological transcript.
@@ -279,14 +320,18 @@ public struct MacConversationActionContext: Equatable, Sendable {
         canWrite: Bool,
         supportsBranches: Bool = true,
         versionGroups: MacVersionGroups? = nil,
-        canWriteLocalReactions: Bool = false
+        canWriteLocalReactions: Bool = false,
+        visibleTranscript: [Message]? = nil,
+        canReuseLocalPrompt: Bool = false
     ) {
         self.message = message
         self.threadId = threadId
         self.transcript = transcript
+        self.visibleTranscript = visibleTranscript ?? transcript
         self.bot = bot
         self.canWrite = canWrite
         self.canWriteLocalReactions = canWriteLocalReactions
+        self.canReuseLocalPrompt = canReuseLocalPrompt
         self.supportsBranches = supportsBranches
         self.versionGroups = versionGroups
     }
@@ -387,7 +432,8 @@ public struct MacConversationActionContext: Equatable, Sendable {
     /// iMessage row: those were never written by the person.
     public var canEdit: Bool {
         guard canWrite, bot != nil, isActiveThread, !isBusy else { return false }
-        guard message.kind == .text, message.recording == nil else { return false }
+        guard message.kind == .text, message.recording == nil,
+              message.queued != true, message.queueId != message.id else { return false }
         guard message.role == .user || (message.role == .system && message.automationSource == "delegation") else {
             return false
         }
@@ -396,23 +442,28 @@ public struct MacConversationActionContext: Equatable, Sendable {
         return true
     }
 
-    /// The turn starter a rerun forks: the newest person message or
-    /// auto-delivered instruction in the thread, which is the row the web
-    /// app reruns.
+    /// The latest prompt preceding this reply or error on the visible branch.
     public var turnStarter: Message? {
-        transcript.last(where: { ($0.role == .user || $0.role == .system) && $0.kind == .text })
+        guard let index = visibleTranscript.firstIndex(where: { $0.id.utf8.elementsEqual(message.id.utf8) }) else {
+            return nil
+        }
+        return visibleTranscript.prefix(index).last(where: Self.isTurnStarter)
+    }
+
+    private static func isTurnStarter(_ row: Message) -> Bool {
+        (row.role == .user || row.role == .system) && row.kind == .text && row.queued != true && row.queueId != row.id
     }
 
     /// A rerun needs a turn starter with text to fork.
     public var canRerun: Bool {
-        guard let starter = turnStarter, let text = starter.text else { return false }
+        guard let starter = turnStarter, starter.recording == nil, let text = starter.text else { return false }
         return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// The newest bot reply in the thread.
     public var isNewestBotReply: Bool {
         guard message.role == .bot, message.kind == .text else { return false }
-        return transcript.last(where: { $0.role == .bot && $0.kind == .text })?.id == message.id
+        return visibleTranscript.last(where: { ($0.role == .bot && $0.kind == .text) || Self.isTurnStarter($0) })?.id == message.id
     }
 
     /// Regenerate asks the bot to answer again.   It reruns the turn the
@@ -420,14 +471,14 @@ public struct MacConversationActionContext: Equatable, Sendable {
     /// an older answer is not the one the reader is looking at.
     public var canRegenerate: Bool {
         guard canWrite, bot != nil, isActiveThread, !isBusy else { return false }
-        guard isNewestBotReply else { return false }
+        guard isNewestBotReply, failedTurnRow == nil else { return false }
         return canRerun
     }
 
     /// A failed turn is an error row at the end of the thread.   The retry
     /// belongs on that row, because that is the turn that failed.
     public var failedTurnRow: Message? {
-        guard let last = transcript.last,
+        guard let last = visibleTranscript.last, last.role == .bot,
               last.kind == .activity,
               last.tool?.name.hasPrefix("error:") == true else { return nil }
         return last
@@ -437,8 +488,23 @@ public struct MacConversationActionContext: Equatable, Sendable {
     /// Regenerate is: the harness forks the turn starter and runs it again.
     public var canRetry: Bool {
         guard canWrite, bot != nil, isActiveThread, !isBusy else { return false }
-        guard failedTurnRow != nil else { return false }
+        guard failedTurnRow?.id.utf8.elementsEqual(message.id.utf8) == true,
+              let nearest = visibleTranscript.last(where: { Self.isTurnStarter($0) || ($0.role == .bot && $0.kind == .text) }),
+              Self.isTurnStarter(nearest) else { return false }
         return canRerun
+    }
+
+    public var reusablePrompt: String? {
+        guard canReuseLocalPrompt, message.role == .user, message.kind == .text,
+              message.queued != true, message.queueId != message.id, message.steered != true,
+              message.command == nil, message.recording == nil, message.automationSource == nil, message.comm == nil,
+              message.card == nil, message.tool == nil, message.audio == nil,
+              let text = message.text, !text.utf8.contains(0),
+              WebhookMessageView.parse(text) == nil, ImessageMessageView.parse(text) == nil else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"), !text.contains("<attached-"),
+              !text.contains("<file-comments>") else { return nil }
+        return text
     }
 
     /// Switching versions moves the bot's active branch, so it needs the
@@ -480,6 +546,9 @@ public struct MacConversationActionContext: Equatable, Sendable {
         }
         if canRetry {
             actions.append(.retryTurn)
+        }
+        if reusablePrompt != nil {
+            actions.append(.reusePrompt)
         }
         return actions
     }

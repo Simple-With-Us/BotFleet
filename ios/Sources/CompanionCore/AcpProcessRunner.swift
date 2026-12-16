@@ -269,6 +269,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
     /// Identifies the turn that owns each registered session, so a turn that is winding down cannot
     /// clear a newer turn's session for the same thread.
     private var activeSessionTokens: [String: UUID] = [:]
+    private var activeApprovalGates: [String: NativeApprovalAuthorization] = [:]
 
     public init(
         harnessKind: AcpHarnessKind,
@@ -348,15 +349,20 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
             launchPlan: launchPlan,
             input: input
         )
+        let approvalTurn = harnessKind == .muse ? nil : NativeInteractiveApprovalBroker.providerTurn.flatMap {
+            $0.matches(input) ? $0 : nil
+        }
         let session: EngineProcessSession
         do {
             try Task.checkCancellation()
-            session = try await launcher.launchTurn(
-                spec: spec,
-                threadId: input.threadId,
-                engineId: engineId,
-                botId: input.botId
-            )
+            session = try await NativeCodexQuestionWrite.$requiresNonblockingStdin.withValue(approvalTurn != nil) {
+                try await launcher.launchTurn(
+                    spec: spec,
+                    threadId: input.threadId,
+                    engineId: engineId,
+                    botId: input.botId
+                )
+            }
         } catch {
             reservedThreads.remove(input.threadId)
             throw error
@@ -380,6 +386,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         let turnEngineId = engineId
         let turnDeadlines = deadlines
         let permHandler = permissionHandler
+        let approvalGate = approvalTurn.map { _ in NativeApprovalAuthorization() }
+        activeApprovalGates[threadId] = approvalGate
         let ownFilePolicy = ownFileReadPolicy
         let turnBotId = input.botId
         let turnCwd = input.workingDirectory ?? "/"
@@ -397,6 +405,8 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                 deadlines: turnDeadlines,
                 continuation: continuation,
                 permissionHandler: permHandler,
+                approvalTurn: approvalTurn,
+                approvalGate: approvalGate,
                 ownFileReadPolicy: ownFilePolicy,
                 botId: turnBotId,
                 workingDirectory: turnCwd
@@ -601,7 +611,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
                 }
 
                 // 4. Open Gate 1 (`promptSent = true`) immediately before sending `session/prompt`.
-                await coordinator.markPromptSent()
+                await coordinator.markPromptSent(sessionId: sessionId)
 
                 let promptResult = try await coordinator.sendRequest(
                     method: "session/prompt",
@@ -664,6 +674,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
 
     public func cancelTurn(threadId: String) async {
         guard let session = activeSessions.removeValue(forKey: threadId) else { return }
+        activeApprovalGates.removeValue(forKey: threadId)?.invalidate()
         activeSessionTokens.removeValue(forKey: threadId)
         quietEvidenceByThread.removeValue(forKey: threadId)
         let sessionId = activeSessionIds.removeValue(forKey: threadId)
@@ -704,6 +715,7 @@ public actor AcpProcessRunner: EngineQuietActivityReporting {
         // Only the turn that registered the session may clear it: a cancelled turn winds down after the
         // cancel, and by then a newer turn may already own the thread.
         guard activeSessionTokens[threadId] == token else { return }
+        activeApprovalGates.removeValue(forKey: threadId)?.invalidate()
         activeSessions.removeValue(forKey: threadId)
         activeSessionIds.removeValue(forKey: threadId)
         activeSessionTokens.removeValue(forKey: threadId)
@@ -964,6 +976,8 @@ private actor AcpRpcSessionCoordinator {
     private let deadlines: AcpRpcDeadlines
     private let continuation: AsyncStream<TurnEvent>.Continuation
     private let permissionHandler: AcpProcessRunner.PermissionHandler?
+    private let approvalTurn: NativeInteractiveApprovalBroker.Turn?
+    private let approvalGate: NativeApprovalAuthorization?
     private let ownFileReadPolicy: NativeOwnFileReadPolicy?
     private let botId: String
     private let workingDirectory: String
@@ -976,6 +990,9 @@ private actor AcpRpcSessionCoordinator {
     private var activePromptIdleTask: Task<Void, Never>?
     private var promptIdleGeneration: UInt64 = 0
     private var permissionWaitDepth: Int = 0
+    private var promptSessionId: String?
+    private var seenPairedApprovalIDs: Set<NativeApprovalWireID> = []
+    private var pairedApprovals: [NativeApprovalWireID: Task<Void, Never>] = [:]
     private var promptSent: Bool = false
     private var settled: Bool = false
     private var lastUsageUpdateInputTokens: Int?
@@ -988,6 +1005,8 @@ private actor AcpRpcSessionCoordinator {
         deadlines: AcpRpcDeadlines,
         continuation: AsyncStream<TurnEvent>.Continuation,
         permissionHandler: AcpProcessRunner.PermissionHandler?,
+        approvalTurn: NativeInteractiveApprovalBroker.Turn?,
+        approvalGate: NativeApprovalAuthorization?,
         ownFileReadPolicy: NativeOwnFileReadPolicy? = nil,
         botId: String = "",
         workingDirectory: String = "/"
@@ -998,12 +1017,15 @@ private actor AcpRpcSessionCoordinator {
         self.deadlines = deadlines
         self.continuation = continuation
         self.permissionHandler = permissionHandler
+        self.approvalTurn = approvalTurn
+        self.approvalGate = approvalGate
         self.ownFileReadPolicy = ownFileReadPolicy
         self.botId = botId
         self.workingDirectory = workingDirectory
     }
 
-    func markPromptSent() {
+    func markPromptSent(sessionId: String) {
+        promptSessionId = sessionId
         promptSent = true
     }
 
@@ -1235,6 +1257,7 @@ private actor AcpRpcSessionCoordinator {
     func completeWithPromptResult(_ result: [String: Any]) {
         guard !settled else { return }
         settled = true
+        cancelPairedApprovals()
         let stopReason = (result["stopReason"] as? String) ?? "end_turn"
         let usage = result["usage"] as? [String: Any]
         let inputTokens = (usage?["inputTokens"] as? Int)
@@ -1251,10 +1274,12 @@ private actor AcpRpcSessionCoordinator {
     func emitTerminalError(code: String, message: String) {
         guard !settled else { return }
         settled = true
+        cancelPairedApprovals()
         continuation.yield(.error(code: code, message: message))
     }
 
     func handleStdoutEOF() {
+        cancelPairedApprovals()
         cancelAllTimers()
         let remaining = pendingRequests
         pendingRequests.removeAll()
@@ -1319,10 +1344,20 @@ private actor AcpRpcSessionCoordinator {
     }
 
     private func handleServerRequest(msg: [String: Any], method: String) async {
+        guard !settled else { return }
         let rawId = msg["id"] ?? 0
         guard method == "session/request_permission" else {
             await sendRawResponse(id: rawId, error: ["code": -32601, "message": "method not found"])
             return
+        }
+        if approvalTurn != nil {
+            let wireId = NativeApprovalWireID(rawId)
+            if let wireId, seenPairedApprovalIDs.contains(wireId) { return }
+            guard let wireId, seenPairedApprovalIDs.count < 256 else {
+                await sendRawResponse(id: rawId, result: ["outcome": ["outcome": "cancelled"]])
+                return
+            }
+            seenPairedApprovalIDs.insert(wireId)
         }
 
         let params = (msg["params"] as? [String: Any]) ?? [:]
@@ -1346,7 +1381,15 @@ private actor AcpRpcSessionCoordinator {
             ?? toolName
         let reqId = (toolCall["toolCallId"] as? String) ?? "perm-\( rawId )"
 
-        continuation.yield(.permissionRequest(id: reqId, tool: toolName, description: description))
+        if approvalTurn != nil {
+            continuation.yield(.permissionRequest(
+                id: NativeInteractiveApprovalBroker.displayText(reqId, maximumBytes: 512),
+                tool: NativeInteractiveApprovalBroker.displayText(toolName, maximumBytes: 512),
+                description: NativeInteractiveApprovalBroker.displayText(description, maximumBytes: 4_096)
+            ))
+        } else {
+            continuation.yield(.permissionRequest(id: reqId, tool: toolName, description: description))
+        }
 
         // Own-file reads never wait for the person when a policy is injected
         // (upstream #3791); every other ask keeps the fail-closed handler path.
@@ -1367,6 +1410,10 @@ private actor AcpRpcSessionCoordinator {
         let decision: AcpPermissionDecision
         if isOwnFileRead {
             decision = .allow
+        } else if let approvalTurn, let approvalGate {
+            await handlePairedApproval(rawId: rawId, params: params, turn: approvalTurn,
+                                       gate: approvalGate, toolName: toolName, description: description)
+            return
         } else if let permissionHandler {
             permissionWaitDepth += 1
             promptIdleGeneration &+= 1
@@ -1401,6 +1448,65 @@ private actor AcpRpcSessionCoordinator {
         }
 
         await sendRawResponse(id: rawId, result: resultPayload)
+    }
+
+    private func handlePairedApproval(
+        rawId: Any, params: [String: Any], turn: NativeInteractiveApprovalBroker.Turn,
+        gate: NativeApprovalAuthorization, toolName: String, description: String
+    ) async {
+        let options = (params["options"] as? [[String: Any]]) ?? []
+        guard let wireId = NativeApprovalWireID(rawId), activePromptRequestId != nil, let promptSessionId,
+              let candidate = params["sessionId"] as? String, candidate.utf8.elementsEqual(promptSessionId.utf8),
+              gate.isAuthorized,
+              let allow = Self.oneShotOptionID(kind: "allow_once", options: options) else {
+            await sendRawResponse(id: rawId, result: ["outcome": ["outcome": "cancelled"]])
+            return
+        }
+        let reject = Self.oneShotOptionID(kind: "reject_once", options: options)
+        permissionWaitDepth += 1
+        armPromptIdleTimer()
+        pairedApprovals[wireId] = Task {
+            let response = await turn.requestForDelivery(tool: toolName, description: description, providerGate: gate)
+            defer { response?.recordDelivery(false) }
+            guard pairedApprovals[wireId] != nil, activePromptRequestId != nil,
+                  !settled, !Task.isCancelled, gate.isAuthorized else { return }
+            defer {
+                if pairedApprovals.removeValue(forKey: wireId) != nil {
+                    permissionWaitDepth -= 1
+                    armPromptIdleTimer()
+                }
+            }
+            if let response, response.canDeliver {
+                let option = response.value == .allowOnce ? allow : reject
+                let outcome = option.map { ["outcome": "selected", "optionId": $0] } ?? ["outcome": "cancelled"]
+                let delivered = await response.write {
+                    await self.sendRawResponse(id: wireId.jsonValue, result: ["outcome": outcome])
+                }
+                response.recordDelivery(delivered)
+                if !delivered, gate.isAuthorized, !Task.isCancelled, let promptId = activePromptRequestId {
+                    failPendingRequest(id: promptId, error: EngineDriverError.stdinWriteFailed(
+                        "ACP stopped accepting the permission response"
+                    ))
+                }
+            } else {
+                await sendRawResponse(id: wireId.jsonValue, result: ["outcome": ["outcome": "cancelled"]])
+            }
+        }
+    }
+
+    private static func oneShotOptionID(kind: String, options: [[String: Any]]) -> String? {
+        let candidates = options.filter { $0["kind"] as? String == kind }
+        guard candidates.count == 1, let id = candidates.first?["optionId"] as? String,
+              !id.isEmpty, id.utf8.count <= 512,
+              options.filter({ $0["optionId"] as? String == id }).count == 1 else { return nil }
+        return id
+    }
+
+    private func cancelPairedApprovals() {
+        approvalGate?.invalidate()
+        permissionWaitDepth -= pairedApprovals.count
+        for task in pairedApprovals.values { task.cancel() }
+        pairedApprovals.removeAll()
     }
 
     private func handleNotification(msg: [String: Any], method: String) {
@@ -1471,7 +1577,8 @@ private actor AcpRpcSessionCoordinator {
         }
     }
 
-    private func sendRawResponse(id: Any, result: [String: Any]? = nil, error: [String: Any]? = nil) async {
+    @discardableResult
+    private func sendRawResponse(id: Any, result: [String: Any]? = nil, error: [String: Any]? = nil) async -> Bool {
         var payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": id
@@ -1481,9 +1588,14 @@ private actor AcpRpcSessionCoordinator {
         } else if let error {
             payload["error"] = error
         }
-        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
-           let json = String(data: data, encoding: .utf8) {
-            try? await session.writeStdinLine(json)
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else { return false }
+        do {
+            try NativeCodexQuestionWrite.checkIfScoped()
+            try await session.writeStdinLine(json)
+            return true
+        } catch {
+            return false
         }
     }
 

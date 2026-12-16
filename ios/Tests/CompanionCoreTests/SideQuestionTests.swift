@@ -157,6 +157,44 @@ final class SideQuestionClientTests: XCTestCase {
 
     // MARK: - Wire
 
+    func testSkillReviewSendsOnlySelectedPlainTextAndDecodesATextOnlyAnswer() async throws {
+        SideQuestionStub.reset(responseBody: Data(#"{"text":"Skill draft."}"#.utf8))
+        let text = "Check Cafe\u{301}\nThen compare revisions"
+        let prompt = MacConversationSkillReview.Prompt(id: Data("prompt-1".utf8), text: text)
+
+        let answer = try await client.reviewSelectedSkillPrompts(botId: "bot-1", threadId: "thread-1", prompts: [prompt])
+
+        XCTAssertEqual(answer, "Skill draft.")
+        let requests = SideQuestionStub.captured()
+        XCTAssertEqual(requests.count, 1)
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.path, "/api/side-question")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.body)) as? [String: Any])
+        XCTAssertEqual(body.keys.sorted(), ["botId", "skillReview", "text", "threadId"])
+        XCTAssertEqual(body["botId"] as? String, "bot-1")
+        XCTAssertEqual(body["threadId"] as? String, "thread-1")
+        XCTAssertEqual(body["text"] as? String, "Review selected prompts")
+        let selected = try XCTUnwrap(body["skillReview"] as? [[String: String]])
+        XCTAssertEqual(selected.count, 1)
+        XCTAssertEqual(selected.first?["id"], "prompt-1")
+        let selectedText = try XCTUnwrap(selected.first?["text"])
+        XCTAssertEqual(Data(selectedText.utf8), Data(text.utf8))
+    }
+
+    func testSkillReviewDoesNotFallBackAfterARefusalOrLegacyReply() async throws {
+        let prompt = MacConversationSkillReview.Prompt(id: Data("prompt-1".utf8), text: "Compare revisions")
+        for (status, body) in [(400, #"{"error":"Unknown field."}"#), (200, #"{"text":"Legacy summary","sideId":"side-1"}"#)] {
+            SideQuestionStub.reset(statusCode: status, responseBody: Data(body.utf8))
+            do {
+                _ = try await client.reviewSelectedSkillPrompts(botId: "bot-1", threadId: "thread-1", prompts: [prompt])
+                XCTFail("Expected the unsupported reply to be refused")
+            } catch {
+                XCTAssertEqual(SideQuestionStub.captured().count, 1)
+            }
+        }
+    }
+
     func testAQuestionCarriesOnlyTheThreeFieldsTheHarnessReads() async throws {
         SideQuestionStub.reset(responseBody: Data(#"{"sideId":"side-1","text":"It is the router."}"#.utf8))
 

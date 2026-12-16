@@ -4,7 +4,7 @@ import Darwin
 
 public enum SavedHostError: Error, LocalizedError, Equatable {
     case invalidOrigin, invalidRecord, unreadableStore, storeBusy, localAnchor, hostInUse, credentialUnavailable
-    case credentialExists, addressEditUnavailable
+    case credentialExists, addressEditUnavailable, activeServerAddress
     case differentOrigin, authentication, invalidResponse, differentHost, missingPlacementRoutes, incompatibleVersion
     case placementNotSaved, placementUnacknowledged
 
@@ -19,6 +19,7 @@ public enum SavedHostError: Error, LocalizedError, Equatable {
         case .credentialUnavailable: return "The server credential is unavailable."
         case .credentialExists: return "A credential already exists for this record.\u{00A0} Remove the server and add it again to enroll a fresh token."
         case .addressEditUnavailable: return "This server’s address can only be edited before it is verified or in use."
+        case .activeServerAddress: return "Switch to another fleet before editing this server’s address."
         case .differentOrigin: return "The server credential belongs to a different origin."
         case .authentication: return "The server did not accept this credential."
         case .invalidResponse: return "The server did not return a valid BotFleet host response."
@@ -76,6 +77,10 @@ public struct HostRecord: Codable, Equatable, Identifiable, Sendable {
     public var origin: HostOrigin
     /// Pinned after explicit enrollment; a subsequent different id is refused.
     public var hostId: String?
+    /// Stage a new credential without replacing a working account.  Older
+    /// records continue to use their original local record identifier.
+    var credentialID: String?
+    var credentialAccount: String { credentialID ?? id }
     public var isLocal: Bool { id == Self.localID }
     public static let localID = "this-mac"
     public static let thisMac = HostRecord(id: localID, name: "This Mac", origin: try! HostOrigin("http://127.0.0.1:8799"))
@@ -91,7 +96,8 @@ public struct HostRecord: Codable, Equatable, Identifiable, Sendable {
 
     func validate() throws {
         guard (isLocal || UUID(uuidString: id) != nil), !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              hostId == nil || Self.validHostId(hostId!), !isLocal || origin.url.scheme == "http" && HostOrigin.thisMacLoopback(origin)
+              hostId == nil || Self.validHostId(hostId!), !isLocal || origin.url.scheme == "http" && HostOrigin.thisMacLoopback(origin),
+              credentialID.map({ !isLocal && hostId != nil && UUID(uuidString: $0)?.uuidString == $0 }) ?? true
         else { throw SavedHostError.invalidRecord }
     }
 }
@@ -128,12 +134,40 @@ public actor HostStore {
         try host.validate()
         try mutate { file in
         if let index = file.hosts.firstIndex(where: { $0.id == host.id }) {
-            // Changing an origin requires a new record and fresh credential enrollment.
+            // Only a verified repair can change the origin or credential account.
             guard file.hosts[index].origin == host.origin else { throw SavedHostError.differentOrigin }
+            guard file.hosts[index].credentialID == host.credentialID else { throw SavedHostError.invalidRecord }
             guard file.hosts[index].hostId == nil || file.hosts[index].hostId == host.hostId else { throw SavedHostError.differentHost }
             file.hosts[index] = host
         }
-        else { file.hosts.append(host) }
+        else {
+            guard host.credentialID == nil, !file.hosts.contains(where: {
+                $0.credentialAccount.caseInsensitiveCompare(host.id) == .orderedSame
+            }) else { throw SavedHostError.invalidRecord }
+            file.hosts.append(host)
+        }
+        }
+    }
+
+    /// The caller verified the pinned host at the new origin and enrolled a
+    /// new account.  Replace only the exact record the editor originally saw.
+    public func replaceRemoteOrigin(
+        of expected: HostRecord, with replacement: HostRecord, placement: PlacementSettings
+    ) async throws {
+        try replacement.validate()
+        guard !expected.isLocal, expected.hostId != nil,
+              replacement.id == expected.id, replacement.hostId == expected.hostId,
+              replacement.name.utf8.elementsEqual(expected.name.utf8), replacement.origin != expected.origin,
+              let account = replacement.credentialID else { throw SavedHostError.invalidRecord }
+        try mutate { file in
+            guard file.placement == placement else { throw SavedHostError.storeBusy }
+            guard let index = file.hosts.firstIndex(of: expected),
+                  file.hosts[index].name.utf8.elementsEqual(expected.name.utf8),
+                  !file.hosts.contains(where: {
+                      $0.id.caseInsensitiveCompare(account) == .orderedSame ||
+                          $0.credentialAccount.caseInsensitiveCompare(account) == .orderedSame
+                  }) else { throw SavedHostError.invalidRecord }
+            file.hosts[index] = replacement
         }
     }
     /// Compare and replace under the store lock so a stale editor cannot overwrite a
@@ -199,9 +233,12 @@ public actor HostStore {
             original = data
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   Set(json.keys).isSubset(of: ["schema", "hosts", "placement"]),
-                  let hosts = json["hosts"] as? [[String: Any]], hosts.allSatisfy({ Set($0.keys).isSubset(of: ["id", "name", "origin", "hostId"]) })
+                  let hosts = json["hosts"] as? [[String: Any]],
+                  hosts.allSatisfy({ Set($0.keys).isSubset(of: ["id", "name", "origin", "hostId", "credentialID"]) })
             else { throw SavedHostError.unreadableStore }
             let file = try JSONDecoder().decode(File.self, from: data)
+            let accounts = file.hosts.map(\.id) + file.hosts.compactMap(\.credentialID)
+            guard Set(accounts.map { $0.uppercased() }).count == accounts.count else { throw SavedHostError.unreadableStore }
             guard file.schema == 1, file.hosts.filter(\.isLocal).count == 1, Set(file.hosts.map(\.id)).count == file.hosts.count else { throw SavedHostError.unreadableStore }
             try file.hosts.forEach { try $0.validate() }
             try validate(file.placement.saved, hosts: file.hosts); try validate(file.placement.applied, hosts: file.hosts)
@@ -294,7 +331,7 @@ public struct KeychainHostTokenStore: HostTokenStore {
         }
     }
     static func query(recordID: String) throws -> [String: Any] {
-        // The account is the saved-record UUID, not the remote's mac:/server: identity pin.
+        // The account is a local UUID, independent of the remote identity pin.
         guard UUID(uuidString: recordID) != nil else { throw SavedHostError.invalidRecord }
         return [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "app.botfleet.macos.saved-host", kSecAttrAccount as String: recordID]
     }
@@ -321,7 +358,7 @@ public struct KeychainHostTokenStore: HostTokenStore {
     }
     public func read(for host: HostRecord) throws -> HostGateCredential? {
         try host.validate()
-        var query = try Self.query(recordID: host.id); query[kSecReturnData as String] = true; query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var query = try Self.query(recordID: host.credentialAccount); query[kSecReturnData as String] = true; query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
@@ -330,7 +367,7 @@ public struct KeychainHostTokenStore: HostTokenStore {
     }
     public func write(_ token: RedactedSecret, for host: HostRecord) throws {
         let data = try Self.encode(token, for: host)
-        let query = try Self.query(recordID: host.id)
+        let query = try Self.query(recordID: host.credentialAccount)
         var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var add = query; add[kSecValueData as String] = data
@@ -340,7 +377,7 @@ public struct KeychainHostTokenStore: HostTokenStore {
         guard status == errSecSuccess else { throw SavedHostError.credentialUnavailable }
     }
     public func enrollIfAbsent(_ token: RedactedSecret, for host: HostRecord) throws {
-        var add = try Self.query(recordID: host.id)
+        var add = try Self.query(recordID: host.credentialAccount)
         add[kSecValueData as String] = try Self.encode(token, for: host)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(add as CFDictionary, nil)
