@@ -48,6 +48,7 @@
 //
 // stdout is the ACP channel — never console.log here.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import readline from "node:readline";
 
 /** ACP `sessionUpdate` variants this bridge emits.  Deliberately few:  a
@@ -91,6 +92,16 @@ interface PermissionOption {
 interface PermissionOutcome {
   outcome?: string;
   optionId?: string;
+}
+
+interface PermissionReceiptMetadata {
+  botfleetPermissionReceipt?: string;
+}
+
+interface PermissionDelivery {
+  receipt: string;
+  requestId: string;
+  optionId: string | null;
 }
 
 /** One server-minted menu entry.  `choiceId` is what `approval/decide` must
@@ -147,6 +158,12 @@ interface RpcParams {
   update?: SessionUpdate;
   options?: PermissionOption[];
   toolCall?: { toolCallId: string; title: string; kind: string; rawInput?: { command?: string } };
+  _meta?: PermissionReceiptMetadata;
+  receipt?: string;
+  requestId?: string;
+  optionId?: string | null;
+  delivered?: boolean;
+  reason?: "failed";
 }
 
 interface RpcResult {
@@ -154,6 +171,7 @@ interface RpcResult {
   session?: { sessionId?: string };
   outcome?: PermissionOutcome;
   stopReason?: string;
+  _meta?: PermissionReceiptMetadata;
 }
 
 type JsonRpcMessage = {
@@ -181,6 +199,7 @@ interface PendingApproval {
   availableChoices: ApprovalChoice[];
   /** The exact MSP choice IDs offered on the ACP presentation. */
   presentedChoices: PresentedChoice[];
+  receipt: string;
   /** Titles we showed, so `approval/resolved` can close the right tool call. */
   toolCallId: string;
   title: string;
@@ -236,6 +255,11 @@ interface PendingPrompt {
 let pendingPrompt: PendingPrompt | null = null;
 
 const approvals = new Map<string, PendingApproval>();
+// Retain unanswered presentations briefly after resolution so their late
+// responses can get a negative receipt without addressing a replacement.
+const MAX_PERMISSION_RECEIPTS = 512;
+const permissionReceipts = new Map<string, string>();
+const awaitingMspWrite = new Set<(delivered: boolean) => void>();
 
 /**
  * ACP ids and MSP ids are DIFFERENT ID SPACES, and must never be mixed.
@@ -324,9 +348,15 @@ function permissionWireId(pending: PendingApproval): string {
 }
 
 function permissionRequestMessage(pending: PendingApproval): JsonRpcMessage {
+  const id = permissionWireId(pending);
+  permissionReceipts.set(pending.receipt, id);
+  if (permissionReceipts.size > MAX_PERMISSION_RECEIPTS) {
+    const oldest = permissionReceipts.keys().next().value;
+    if (oldest !== undefined) permissionReceipts.delete(oldest);
+  }
   return {
     jsonrpc: "2.0",
-    id: permissionWireId(pending),
+    id,
     method: "session/request_permission",
     params: {
       sessionId: pending.sessionId,
@@ -337,6 +367,7 @@ function permissionRequestMessage(pending: PendingApproval): JsonRpcMessage {
         rawInput: pending.rawArgs,
       },
       options: pending.presentedChoices.map((choice) => choice.option),
+      _meta: { botfleetPermissionReceipt: pending.receipt },
     },
   };
 }
@@ -534,6 +565,7 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
         supersededRequirement: null,
         availableChoices: choices,
         presentedChoices: offeredChoices(choices),
+        receipt: randomUUID(),
         toolCallId,
         title,
         sessionId,
@@ -624,17 +656,38 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
 // Wiring
 // ---------------------------------------------------------------------------
 
-function sendToMcp(message: JsonRpcMessage): void {
-  if (!child?.stdin?.writable) {
+function sendToMcp(message: JsonRpcMessage, didWrite?: (delivered: boolean) => void): void {
+  const input = child?.stdin;
+  if (!input?.writable || input.destroyed) {
     log("no child stdin to write to");
+    didWrite?.(false);
     return;
   }
-  child.stdin.write(`${JSON.stringify(message)}\n`);
+  const finish = (delivered: boolean) => {
+    if (awaitingMspWrite.delete(finish)) didWrite?.(delivered);
+  };
+  if (didWrite) awaitingMspWrite.add(finish);
+  try {
+    const line = `${JSON.stringify(message)}\n`;
+    if (didWrite) input.write(line, (error) => finish(!error));
+    else input.write(line);
+  } catch {
+    finish(false);
+    log("could not write to child stdin");
+  }
 }
 
 interface PermissionAnswerEffect {
   toMsp: JsonRpcMessage[];
   toAcp: JsonRpcMessage[];
+  receiptAfterWrite?: PermissionDelivery;
+}
+
+function deliveryMessage(delivery: PermissionDelivery, delivered: boolean, reason?: "failed"): JsonRpcMessage {
+  return {
+    jsonrpc: "2.0", method: "_botfleet/permission_delivery",
+    params: reason ? { ...delivery, delivered, reason } : { ...delivery, delivered },
+  };
 }
 
 /** The human answered a permission we posed.
@@ -644,22 +697,40 @@ interface PermissionAnswerEffect {
  *  asked is not decided:  the new requirement is presented instead. */
 export function translatePermissionAnswer(approvalId: string, message: JsonRpcMessage): PermissionAnswerEffect {
   const pending = approvals.get(approvalId);
-  if (!pending || message.id !== permissionWireId(pending)) return { toMsp: [], toAcp: [] };
+  const outcome = message.error ? undefined : message.result?.outcome;
+  const selectedId = outcome?.outcome === "selected" ? outcome.optionId : undefined;
+  const incomingReceipt = message.result?._meta?.botfleetPermissionReceipt;
+  const expectedRequest = incomingReceipt === undefined ? undefined : permissionReceipts.get(incomingReceipt);
+  let delivery: PermissionDelivery | undefined;
+  if (incomingReceipt !== undefined && expectedRequest !== undefined && expectedRequest === message.id) {
+    permissionReceipts.delete(incomingReceipt);
+    delivery = {
+      receipt: incomingReceipt,
+      requestId: expectedRequest,
+      // The ACP envelope is decoded from external JSON.
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof
+      optionId: typeof selectedId === "string" ? selectedId : null,
+    };
+  }
+  const refused = delivery ? [deliveryMessage(delivery, false)] : [];
+  if (!pending || message.id !== permissionWireId(pending)
+    || (incomingReceipt !== undefined && (!delivery || incomingReceipt !== pending.receipt))) {
+    return { toMsp: [], toAcp: refused };
+  }
+  permissionReceipts.delete(pending.receipt);
   if (pending.supersededRequirement !== null) {
     pending.requirementId = pending.supersededRequirement;
     pending.supersededRequirement = null;
     pending.generation += 1;
     pending.decisionStatus = null;
     pending.presentedChoices = offeredChoices(pending.availableChoices);
-    return { toMsp: [], toAcp: [permissionRequestMessage(pending)] };
+    pending.receipt = randomUUID();
+    return { toMsp: [], toAcp: [...refused, permissionRequestMessage(pending)] };
   }
-  if (pending.decisionStatus) return { toMsp: [], toAcp: [] };
+  if (pending.decisionStatus) return { toMsp: [], toAcp: refused };
 
-  const outcome = message.result?.outcome;
   const current = offeredChoices(pending.availableChoices);
-  const presented = outcome?.outcome === "selected"
-    ? pending.presentedChoices.find((choice) => choice.option.optionId === outcome.optionId)
-    : undefined;
+  const presented = pending.presentedChoices.find((choice) => choice.option.optionId === selectedId);
   const selected = presented && current.find((choice) =>
     choice.choiceId === presented.choiceId && choice.option.optionId === presented.option.optionId);
   const choice = selected ?? current.find(({ option }) => option.kind === "reject_once");
@@ -668,17 +739,17 @@ export function translatePermissionAnswer(approvalId: string, message: JsonRpcMe
   const sessionId = pending.sessionId;
   if (!sessionId) {
     pending.decisionStatus = "failed";
-    if (!pendingPrompt || pendingPrompt !== pending.prompt) return { toMsp: [], toAcp: [] };
+    if (!pendingPrompt || pendingPrompt !== pending.prompt) return { toMsp: [], toAcp: refused };
     const { id } = pendingPrompt;
     pendingPrompt = null;
     return {
       toMsp: [],
-      toAcp: [{ jsonrpc: "2.0", id, error: { code: -32603, message: "Muse approval has no session identity" } }],
+      toAcp: [...refused, { jsonrpc: "2.0", id, error: { code: -32603, message: "Muse approval has no session identity" } }],
     };
   }
   if (!choice) {
     // The existing MSP cancel command ends the waiting turn without inventing a choice ID.
-    return { toMsp: translateAcpToMsp({ method: "session/cancel", params: { sessionId } }), toAcp: [] };
+    return { toMsp: translateAcpToMsp({ method: "session/cancel", params: { sessionId } }), toAcp: refused };
   }
   return {
     toMsp: [
@@ -697,15 +768,21 @@ export function translatePermissionAnswer(approvalId: string, message: JsonRpcMe
         },
       },
     ],
-    toAcp: [],
+    toAcp: selected ? [] : refused,
+    receiptAfterWrite: selected ? delivery : undefined,
   };
 }
 
 /** An ACP `session/request_permission` answer became an MSP decision. */
 function handlePermissionAnswer(approvalId: string, message: JsonRpcMessage): void {
   const effect = translatePermissionAnswer(approvalId, message);
-  for (const outbound of effect.toMsp) sendToMcp(outbound);
   for (const outbound of effect.toAcp) out(outbound);
+  for (const outbound of effect.toMsp) {
+    const receipt = effect.receiptAfterWrite;
+    sendToMcp(outbound, receipt && outbound.method === "approval/decide"
+      ? (delivered) => out(deliveryMessage(receipt, delivered, delivered ? undefined : "failed"))
+      : undefined);
+  }
 }
 
 /** A response to something we asked MSP, turned into the ACP message the
@@ -794,7 +871,12 @@ function main(): void {
   const args = argv.slice(sep + 2);
 
   child = spawn(command, args, { stdio: ["pipe", "pipe", "inherit"] });
+  const failMspWrites = () => {
+    for (const finish of awaitingMspWrite) finish(false);
+  };
+  child.stdin?.on("error", failMspWrites);
   child.on("exit", (code, signal) => {
+    failMspWrites();
     log(`muse serve exited code=${code} signal=${signal}`);
     const action = childExitAction(code, signal);
     if (action.kind === "signal") {
@@ -807,6 +889,7 @@ function main(): void {
     process.exit(action.code);
   });
   child.on("error", (err) => {
+    failMspWrites();
     log(`spawn failed: ${err.message}`);
     process.exit(1);
   });

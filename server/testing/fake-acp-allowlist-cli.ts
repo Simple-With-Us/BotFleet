@@ -128,8 +128,10 @@ async function runStep(step: Json): Promise<Json> {
       return { step: step.type, hook: decision.decision === "deny" ? "deny" : "allow" };
     }
     case "permission": {
+      const receipt = step.bridge ? crypto.randomUUID() : undefined;
       const answer = await call("session/request_permission", {
         sessionId: "fake-al",
+        _meta: receipt ? { botfleetPermissionReceipt: receipt } : undefined,
         toolCall: { toolCallId: id, kind: step.kind, rawInput: step.rawInput ?? {} },
         options: step.options ?? [
           { optionId: "allow-always", kind: "allow_always", name: "Always" },
@@ -138,6 +140,23 @@ async function runStep(step: Json): Promise<Json> {
           { optionId: "reject-once", kind: "reject_once", name: "No" },
         ],
       });
+      if (receipt) {
+        const echoed = answer.result?._meta?.botfleetPermissionReceipt;
+        const optionId = answer.result?.outcome?.optionId;
+        const delivery = (params: Json) => out({ jsonrpc: "2.0", method: "_botfleet/permission_delivery", params });
+        const valid = { requestId: answer.id, receipt: echoed, optionId, delivered: true };
+        delivery({ ...valid, requestId: String(answer.id) });
+        delivery({ ...valid, receipt: crypto.randomUUID() });
+        delivery({ ...valid, optionId: "wrong" });
+        if (step.bridge === "silent") await new Promise((resolve) => setTimeout(resolve, 3_000));
+        if (step.bridge === "confirmed") delivery(valid);
+        if (step.bridge === "superseded") delivery({ ...valid, delivered: false, optionId: null });
+        if (step.bridge === "failed") {
+          delivery({ ...valid, delivered: false, optionId: null, reason: "failed" });
+          await new Promise((resolve) => setTimeout(resolve, 3_000));
+        }
+        return { step: step.type, outcome: answer.result?.outcome, echoed: receipt === echoed };
+      }
       return { step: step.type, outcome: answer.result?.outcome };
     }
     case "raw-terminal": {

@@ -1,5 +1,54 @@
 import Foundation
 
+/// Two stamps for the same authenticated saved profile: locally created
+/// activities use its local stamp and pushed activities use its device ID.
+public struct LiveActivityPairingAlias: Equatable, Sendable {
+    private let localStamp: String
+    private let remoteStamp: String
+
+    public init?(savedConnectionID: String, authenticatedDeviceID: String) {
+        guard ConversationImage.isRouteID(savedConnectionID), ConversationImage.isRouteID(authenticatedDeviceID)
+              && savedConnectionID.utf8.count <= 250 && authenticatedDeviceID.utf8.count <= 256
+        else { return nil }
+        localStamp = LiveActivityApprovalTarget.localPairingID(savedConnectionID)
+        remoteStamp = authenticatedDeviceID
+    }
+
+    public func matchesRemote(_ stamp: String?, activeLocalStamp: String) -> Bool {
+        same(localStamp, activeLocalStamp) && stamp.map { same(remoteStamp, $0) } == true
+    }
+
+    public func connects(_ first: String, _ second: String, activeLocalStamp: String) -> Bool {
+        (same(first, activeLocalStamp) && matchesRemote(second, activeLocalStamp: activeLocalStamp))
+            || (same(second, activeLocalStamp) && matchesRemote(first, activeLocalStamp: activeLocalStamp))
+    }
+}
+
+public struct LiveActivityApprovalCardIdentity: Sendable {
+    private let botID: String
+    private let threadID: String
+    private let requestID: String
+    private let messageID: String?
+    private let isPermission: Bool
+
+    public init(botID: String, threadID: String, requestID: String, messageID: String?, isPermission: Bool) {
+        self.botID = botID
+        self.threadID = threadID
+        self.requestID = requestID
+        self.messageID = messageID
+        self.isPermission = isPermission
+    }
+
+    /// Old push payloads omit the row ID. Callers must verify the remote
+    /// pairing before using the exact request ID to associate these cards.
+    public func matches(_ other: Self, allowingMissingMessageID: Bool = false) -> Bool {
+        guard same(botID, other.botID), same(threadID, other.threadID),
+              !requestID.isEmpty, same(requestID, other.requestID), isPermission == other.isPermission else { return false }
+        if allowingMissingMessageID, messageID == nil || other.messageID == nil { return true }
+        return messageID.map { Data($0.utf8) } == other.messageID.map { Data($0.utf8) }
+    }
+}
+
 public struct LiveActivityApprovalTarget: Sendable {
     public let pairingID: String
     public let botID: String
@@ -9,6 +58,9 @@ public struct LiveActivityApprovalTarget: Sendable {
     public let choice: String
     public let isPermission: Bool
     public var isLocal: Bool { pairingID.hasPrefix("local:") }
+    public var cardIdentity: LiveActivityApprovalCardIdentity {
+        .init(botID: botID, threadID: threadID, requestID: requestID, messageID: messageID, isPermission: isPermission)
+    }
     private let verdict: LiveActivityApprovalAnswer?
 
     public static func localPairingID(_ savedConnectionID: String) -> String {

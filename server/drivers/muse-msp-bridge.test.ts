@@ -14,7 +14,11 @@
 //      `approval/request` is a presentation receipt, and the decision travels
 //      separately as `approval/decide` carrying the `requirementId` in force
 //      when the human was asked.
-import { describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   childExitAction,
@@ -677,6 +681,168 @@ describe("MSP to ACP", () => {
   it("ignores MSP traffic it does not translate", () => {
     expect(translateMspToAcp({ jsonrpc: "2.0", method: "session/contextUsage", params: {} })).toEqual([]);
     expect(translateMspToAcp({ jsonrpc: "2.0", method: "workflow/childControl", params: {} })).toEqual([]);
+  });
+});
+
+describe("permission delivery receipts", () => {
+  const requireReceipt = (receipt?: string) => {
+    if (!receipt) throw new Error("Missing permission receipt");
+    return receipt;
+  };
+  const ask = (approvalId: string) => translateMspToAcp({
+    method: "approval/request",
+    params: {
+      sessionId: "receipt-session",
+      approvalId,
+      currentRequirementId: "stage-1",
+      availableChoices: [
+        { choiceId: "opaque-once", decision: "approved", scope: "once" },
+        { choiceId: "opaque-deny", decision: "denied", scope: "once" },
+      ],
+    },
+  })[1];
+  const answer = (id: string | number | null | undefined, receipt?: string, optionId = "allow") => ({
+    id,
+    result: {
+      outcome: { outcome: "selected", optionId },
+      _meta: receipt === undefined ? undefined : { botfleetPermissionReceipt: receipt },
+    },
+  });
+  const negative = (receipt: string, requestId: string | number | null | undefined, optionId: string | null) => ({
+    jsonrpc: "2.0", method: "_botfleet/permission_delivery", params: { receipt, requestId, optionId, delivered: false },
+  });
+
+  it("binds the write to one presentation and sends the old negative before a re-ask", () => {
+    const approvalId = "receipt-reask";
+    const initial = ask(approvalId);
+    const receipt = requireReceipt(initial.params?._meta?.botfleetPermissionReceipt);
+    expect(receipt).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+    expect(JSON.stringify(initial.params?._meta)).toBe(JSON.stringify({ botfleetPermissionReceipt: receipt }));
+    translateMspToAcp({
+      method: "approval/updated",
+      params: {
+        approvalId, currentRequirementId: "stage-2",
+        availableChoices: [{ choiceId: "stage-two-once", decision: "approved", scope: "once" }],
+      },
+    });
+    const stale = translatePermissionAnswer(approvalId, answer(initial.id, receipt));
+    expect(stale.toMsp).toEqual([]);
+    expect(stale.toAcp[0]).toEqual(negative(receipt, initial.id, "allow"));
+    const next = stale.toAcp[1];
+    expect(next.method).toBe("session/request_permission");
+    const nextReceipt = requireReceipt(next.params?._meta?.botfleetPermissionReceipt);
+    expect(nextReceipt).not.toBe(receipt);
+    expect(translatePermissionAnswer(approvalId, answer(initial.id, receipt))).toEqual({ toMsp: [], toAcp: [] });
+    const forwarded = translatePermissionAnswer(approvalId, answer(next.id, nextReceipt));
+    expect(forwarded.toMsp[0]?.params?.choiceId).toBe("stage-two-once");
+    expect(forwarded.toAcp).toEqual([]);
+    expect(forwarded.receiptAfterWrite).toEqual({ receipt: nextReceipt, requestId: next.id, optionId: "allow" });
+    expect(translatePermissionAnswer(approvalId, answer(next.id, nextReceipt))).toEqual({ toMsp: [], toAcp: [] });
+  });
+
+  it("does not apply mismatched, substituted, cancelled or stale answers as delivered selections", () => {
+    const first = ask("receipt-first");
+    const second = ask("receipt-second");
+    const firstReceipt = requireReceipt(first.params?._meta?.botfleetPermissionReceipt);
+    const secondReceipt = requireReceipt(second.params?._meta?.botfleetPermissionReceipt);
+    expect(translatePermissionAnswer("receipt-first", answer(first.id, secondReceipt))).toEqual({ toMsp: [], toAcp: [] });
+
+    const substitute = translatePermissionAnswer("receipt-first", answer(first.id, firstReceipt, "allow-session"));
+    expect(substitute.toMsp[0]?.params?.choiceId).toBe("opaque-deny");
+    expect(substitute.toAcp).toEqual([negative(firstReceipt, first.id, "allow-session")]);
+    expect(substitute.receiptAfterWrite).toBeUndefined();
+
+    const cancelled = translatePermissionAnswer("receipt-second", {
+      id: second.id,
+      result: { outcome: { outcome: "cancelled" }, _meta: { botfleetPermissionReceipt: secondReceipt } },
+    });
+    expect(cancelled.toMsp[0]?.params?.choiceId).toBe("opaque-deny");
+    expect(cancelled.toAcp).toEqual([negative(secondReceipt, second.id, null)]);
+
+    const gone = ask("receipt-gone");
+    const goneReceipt = requireReceipt(gone.params?._meta?.botfleetPermissionReceipt);
+    translateMspToAcp({ method: "approval/resolved", params: { approvalId: "receipt-gone" } });
+    expect(translatePermissionAnswer("receipt-gone", answer(gone.id, goneReceipt))).toEqual({
+      toMsp: [], toAcp: [negative(goneReceipt, gone.id, "allow")],
+    });
+  });
+
+  it("leaves legacy approvals without an outbound receipt", () => {
+    const request = ask("receipt-legacy");
+    const legacy = translatePermissionAnswer("receipt-legacy", answer(request.id));
+    expect(legacy.toMsp[0]?.params?.choiceId).toBe("opaque-once");
+    expect(legacy.toAcp).toEqual([]);
+    expect(legacy.receiptAfterWrite).toBeUndefined();
+  });
+
+  it.each([true, false])("reports the actual MSP child pipe outcome (%s)", async (writable) => {
+    const fixture = `
+      const { createInterface } = require("node:readline");
+      const write = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+      const ask = () => write({
+        method: "approval/request",
+        params: {
+          sessionId: "fixture-session", approvalId: "fixture-approval", currentRequirementId: "fixture-stage",
+          availableChoices: [{ choiceId: "server-once", decision: "approved", scope: "once" }]
+        }
+      });
+      if (${writable}) {
+        createInterface({ input: process.stdin }).on("line", (line) => {
+          const message = JSON.parse(line);
+          if (message.method === "approval/decide") {
+            write({ method: "item/delta", params: { sessionId: "fixture-session", delta: message.params.choiceId } });
+          }
+        });
+        ask();
+      } else {
+        const parent = process.ppid;
+        require("node:fs").closeSync(0);
+        ask();
+        const quit = setInterval(() => { if (process.ppid !== parent) process.exit(0); }, 25);
+        process.on("exit", () => clearInterval(quit));
+      }
+    `;
+    const script = fileURLToPath(new URL("./muse-msp-bridge.ts", import.meta.url));
+    const bridge = spawn(process.execPath, [script, "--", process.execPath, "-e", fixture], { stdio: ["pipe", "pipe", "ignore"] });
+    const lines = createInterface({ input: bridge.stdout });
+    interface Frame {
+      id?: string;
+      method?: string;
+      params?: { receipt?: string; _meta?: { botfleetPermissionReceipt?: string }; update?: { content?: { text?: string } } };
+    }
+    const frames: Frame[] = [];
+    lines.on("line", (line) => {
+      // SAFETY: this fixture reads only the bridge's own stdout JSON into its minimal observation shape.
+      frames.push(JSON.parse(line) as Frame);
+    });
+    const waitFor = (method: string) => vi.waitFor(() => {
+      const frame = frames.find((value) => value.method === method);
+      if (!frame) throw new Error(`The bridge did not emit ${method}`);
+      return frame;
+    }, { timeout: 2_000 });
+    try {
+      const request = await waitFor("session/request_permission");
+      const receipt = requireReceipt(request.params?._meta?.botfleetPermissionReceipt);
+      expect(receipt).toBeTruthy();
+      bridge.stdin.write(JSON.stringify(answer(request.id, receipt)) + "\n");
+      expect(await waitFor("_botfleet/permission_delivery")).toEqual({
+        jsonrpc: "2.0", method: "_botfleet/permission_delivery",
+        params: {
+          receipt, requestId: request.id, optionId: "allow", delivered: writable,
+          reason: writable ? undefined : "failed",
+        },
+      });
+      if (writable) {
+        await vi.waitFor(() => expect(frames.some((frame) => frame.params?.update?.content?.text === "server-once")).toBe(true));
+      }
+    } finally {
+      lines.close();
+      if (bridge.exitCode === null && bridge.signalCode === null) {
+        const exited = once(bridge, "exit");
+        bridge.kill();
+        await exited;
+      }
+    }
   });
 });
 

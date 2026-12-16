@@ -6,6 +6,17 @@ import Combine
 import Foundation
 import CompanionCore
 
+private extension Activity where Attributes == BotActivityAttributes {
+    var approvalIdentity: LiveActivityApprovalCardIdentity? {
+        let state = content.state
+        guard state.kind == "needsYou", let requestID = state.requestId else { return nil }
+        return .init(
+            botID: attributes.botId, threadID: attributes.threadId, requestID: requestID,
+            messageID: state.messageId, isPermission: state.isPermission
+        )
+    }
+}
+
 @MainActor
 final class LiveActivityCoordinator {
     struct ActivityKey: Hashable, Sendable {
@@ -46,12 +57,12 @@ final class LiveActivityCoordinator {
     func attach(to session: Session) {
         self.session = session
         observePushToStartToken(on: session)
-        cancellable = session.$state
-            .map { [weak session] _ in session?.liveActivityApprovalStamp }
+        cancellable = session.$state.combineLatest(session.$liveActivityPairing)
             .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
-            .sink { [weak self, weak session] pairingID in
-                if let session { self?.avatarLoader.discardInvalid(in: session) }
-                self?.scheduleSync(approvalPairingId: pairingID)
+            .sink { [weak self, weak session] _ in
+                guard let session else { return }
+                self?.avatarLoader.discardInvalid(in: session)
+                self?.scheduleSync(approvalPairingId: session.liveActivityApprovalStamp)
             }
         connectionCancellable = session.$connection
             .map { $0?.id }
@@ -190,6 +201,11 @@ final class LiveActivityCoordinator {
         guard permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId),
               let session, session.status != .unauthorized,
               ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let verifiedPairing = session.verifiedLiveActivityPairing
+        func isVerifiedRemote(_ activity: Activity<BotActivityAttributes>) -> Bool {
+            guard let verifiedPairing, session.verifiedLiveActivityPairing == verifiedPairing else { return false }
+            return verifiedPairing.alias.matchesRemote(activity.attributes.approvalPairingId, activeLocalStamp: approvalPairingId)
+        }
         let state = session.state
         let updates = state.liveActivityUpdates
         var wantedKeys = Set<ActivityKey>()
@@ -226,8 +242,23 @@ final class LiveActivityCoordinator {
                 avatarColor: String(bot.color.prefix(32)),
                 messageId: pending?.messageID
             )
-            let matches = Activity<BotActivityAttributes>.activities.filter { key.matches($0.attributes) }
-            let existing = matches.first { activity in
+            let activities = Activity<BotActivityAttributes>.activities
+            let local = activities.filter { key.matches($0.attributes) }
+            let remote: [Activity<BotActivityAttributes>]
+            if let pending {
+                let expected = LiveActivityApprovalCardIdentity(
+                    botID: key.botID, threadID: key.threadID, requestID: pending.requestID,
+                    messageID: pending.messageID, isPermission: pending.card.isPermission
+                )
+                remote = activities.filter {
+                    isVerifiedRemote($0) && $0.approvalIdentity?.matches(expected, allowingMissingMessageID: true) == true
+                }
+            } else {
+                remote = []
+            }
+            // Keep the pushed card when it represents this exact approval. Its
+            // authenticated stamp stays intact while the phone prepares its art.
+            let existing = remote.first ?? local.first { activity in
                 let current = activity.content.state
                 return current.requestId.map { Data($0.utf8) } == content.requestId.map { Data($0.utf8) }
                     && current.messageId.map { Data($0.utf8) } == content.messageId.map { Data($0.utf8) }
@@ -235,15 +266,16 @@ final class LiveActivityCoordinator {
 
             // After a replacement, an ActivityKit button from the old card
             // cannot acquire the new request by reusing the same activity ID.
-            for stale in matches where stale.id != existing?.id {
+            for stale in local + remote where stale.id != existing?.id {
                 guard permitsContent(key: key, bot: bot, pending: pending, generation: generation) else { break }
+                guard key.matches(stale.attributes) || isVerifiedRemote(stale) else { continue }
                 await stale.end(nil, dismissalPolicy: .immediate)
             }
             guard permitsContent(key: key, bot: bot, pending: pending, generation: generation) else { continue }
             if existing?.content.state == content { continue }
 
             let previous = lastSent[key]
-            let newAsk = pending != nil && previous != nil && (
+            let newAsk = remote.isEmpty && pending != nil && previous != nil && (
                 previous?.requestId.map { Data($0.utf8) } != content.requestId.map { Data($0.utf8) }
                     || previous?.messageId.map { Data($0.utf8) } != content.messageId.map { Data($0.utf8) }
             )
@@ -253,6 +285,7 @@ final class LiveActivityCoordinator {
                 sound: .default
             ) : nil
             if let existing {
+                guard key.matches(existing.attributes) || isVerifiedRemote(existing) else { continue }
                 await existing.update(.init(state: content, staleDate: nil), alertConfiguration: alert)
             } else {
                 await requestActivity(bot: bot, key: key, pending: pending, content: content, alert: alert, generation: generation)
@@ -275,11 +308,42 @@ final class LiveActivityCoordinator {
             #endif
             guard permitsActivityWork(generation: generation, approvalPairingId: approvalPairingId) else { return }
             let attributes = activity.attributes
+            if isVerifiedRemote(activity) {
+                if Self.isSettled(activity, in: session.state) {
+                    await activity.end(nil, dismissalPolicy: .immediate)
+                }
+                continue
+            }
             guard attributes.approvalPairingId?.utf8.elementsEqual(approvalPairingId.utf8) == true else { continue }
             let key = ActivityKey(botID: attributes.botId, threadID: attributes.threadId, pairingID: approvalPairingId)
             guard !currentKeys.contains(key) else { continue }
             await activity.end(nil, dismissalPolicy: .immediate)
         }
+    }
+
+    private static func isSettled(_ activity: Activity<BotActivityAttributes>, in state: CompanionState) -> Bool {
+        let attributes = activity.attributes
+        guard let expected = activity.approvalIdentity, let requestID = activity.content.state.requestId else { return false }
+        let rows = state.transcript(forThread: attributes.threadId).filter {
+            $0.card?.requestId?.utf8.elementsEqual(requestID.utf8) == true
+        }
+        guard rows.count == 1, let row = rows.first, row.role == .bot, row.kind == .options,
+              let card = row.card, !card.isPending else { return false }
+        func exactThread(_ id: String) -> Bool { id.utf8.elementsEqual(attributes.threadId.utf8) }
+        let bots = state.bots.filter { exactThread($0.threadId) || $0.tasks?.contains(where: { exactThread($0.threadId) }) == true }
+        let rooms = state.rooms.filter { exactThread($0.threadId) || $0.tasks?.contains(where: { exactThread($0.threadId) }) == true }
+        guard bots.count + rooms.count == 1 else { return false }
+        let senderMatches = row.from?.botId.utf8.elementsEqual(attributes.botId.utf8)
+        if let bot = bots.first {
+            guard bot.id.utf8.elementsEqual(attributes.botId.utf8), senderMatches != false else { return false }
+        } else if let room = rooms.first {
+            guard room.memberIds.contains(where: { $0.utf8.elementsEqual(attributes.botId.utf8) }),
+                  senderMatches == true else { return false }
+        }
+        return expected.matches(.init(
+            botID: attributes.botId, threadID: attributes.threadId, requestID: requestID,
+            messageID: row.id, isPermission: card.isPermission
+        ), allowingMissingMessageID: true)
     }
 
     private func permitsContent(key: ActivityKey, bot: Bot, pending: ChatUpdate.PendingApproval?, generation: Int) -> Bool {
@@ -382,28 +446,38 @@ enum LiveActivityApprovalRoute {
                 pairingID: pairingId, botID: botId, threadID: threadId,
                 requestID: requestId, choice: choice, isPermission: isPermission, messageID: messageId
             ) else { throw DeliveryFailed() }
-            let originalIDs = Set(matchingActivities(target).map(\.id))
-            guard !originalIDs.isEmpty else { throw DeliveryFailed() }
+            guard !matchingActivities(target).isEmpty else { throw DeliveryFailed() }
+            let pairing = session.verifiedLiveActivityPairing
+            let localStamp = session.liveActivityApprovalStamp
+            let originalIDs = Set(matchingActivities(target, alias: pairing?.alias, localStamp: localStamp).map(\.id))
             guard await session.answerFromLiveActivity(target) else { throw DeliveryFailed() }
             for id in originalIDs {
-                if let activity = matchingActivities(target).first(where: { $0.id == id }) {
+                let alias = session.verifiedLiveActivityPairing == pairing ? pairing?.alias : nil
+                if let activity = matchingActivities(target, alias: alias, localStamp: localStamp).first(where: { $0.id == id }) {
                     await activity.end(nil, dismissalPolicy: .immediate)
                 }
             }
         }
     }
 
-    private static func matchingActivities(_ target: LiveActivityApprovalTarget) -> [Activity<BotActivityAttributes>] {
+    private static func matchingActivities(
+        _ target: LiveActivityApprovalTarget, alias: LiveActivityPairingAlias? = nil, localStamp: String? = nil
+    ) -> [Activity<BotActivityAttributes>] {
         Activity<BotActivityAttributes>.activities.filter { activity in
-            let state = activity.content.state
-            return activity.attributes.botId.utf8.elementsEqual(target.botID.utf8)
-                && activity.attributes.threadId.utf8.elementsEqual(target.threadID.utf8)
-                && activity.attributes.approvalPairingId?.utf8.elementsEqual(target.pairingID.utf8) == true
-                && state.requestId?.utf8.elementsEqual(target.requestID.utf8) == true
-                && state.messageId.map { Data($0.utf8) } == target.messageID.map { Data($0.utf8) }
-                && state.kind == "needsYou"
-                && state.isPermission == target.isPermission
-                && state.options.contains { $0.utf8.elementsEqual(target.choice.utf8) }
+            guard let stamp = activity.attributes.approvalPairingId, let identity = activity.approvalIdentity,
+                  activity.content.state.options.contains(where: { $0.utf8.elementsEqual(target.choice.utf8) })
+            else { return false }
+            if stamp.utf8.elementsEqual(target.pairingID.utf8) {
+                // The exact pushed activity can gain a row ID while its tap
+                // is in flight. Initial tap validation still requires equality.
+                let upgradedRemote = target.messageID == nil && localStamp.map {
+                    alias?.matchesRemote(stamp, activeLocalStamp: $0) == true
+                } == true
+                return identity.matches(target.cardIdentity, allowingMissingMessageID: upgradedRemote)
+            }
+            guard let alias, let localStamp, alias.connects(stamp, target.pairingID, activeLocalStamp: localStamp)
+            else { return false }
+            return identity.matches(target.cardIdentity, allowingMissingMessageID: true)
         }
     }
 

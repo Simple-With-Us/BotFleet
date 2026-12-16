@@ -1261,6 +1261,9 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           text: "",
         };
         const asks = new Map<string, FinishPermission>();
+        // A bridge can consume an ACP answer locally (for example to re-ask a
+        // superseded Muse requirement). Its stdin alone is not the final hop.
+        const deliveries = new Map<string, (params?: unknown) => void>();
         // Tool calls that started but have not reported completed/failed yet.
         // A long quiet build is work, not a wedge — the idle guard consults
         // this the same way it consults `asks`.
@@ -1328,6 +1331,34 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
               resolve(written);
             });
           });
+        const sendBridgeDecision = (
+          id: string | number, optionId: string, receipt: string,
+        ) => new Promise<"sent" | "declined" | "unconfirmed">((resolve) => {
+          if (deliveries.has(receipt)) return resolve("unconfirmed");
+          const finishDelivery = (status: "sent" | "declined" | "unconfirmed") => {
+            if (deliveries.get(receipt) !== accept) return;
+            deliveries.delete(receipt);
+            clearTimeout(timer);
+            resolve(status);
+          };
+          const accept = (params?: unknown) => {
+            if (params === undefined) return finishDelivery("unconfirmed");
+            const parsed = z.object({
+              requestId: z.union([z.string(), z.number()]),
+              delivered: z.boolean(), optionId: z.string().nullable(), reason: z.literal("failed").optional(),
+            }).safeParse(params);
+            if (!parsed.success || parsed.data.requestId !== id) return;
+            if (parsed.data.reason === "failed") return finishDelivery("unconfirmed");
+            if (!parsed.data.delivered) return finishDelivery("declined");
+            if (parsed.data.optionId === optionId) finishDelivery("sent");
+          };
+          const timer = setTimeout(() => finishDelivery("unconfirmed"), PERMISSION_REPLY_WRITE_TIMEOUT_MS);
+          deliveries.set(receipt, accept);
+          send({
+            jsonrpc: "2.0", id,
+            result: { outcome: { outcome: "selected", optionId }, _meta: { botfleetPermissionReceipt: receipt } },
+          }, (ok) => { if (!ok) finishDelivery("unconfirmed"); });
+        });
         const request = (method: string, params: unknown, timeoutMs?: number, idleMs?: number) =>
           new Promise<any>((resolve, reject) => {
             const id = nextId++;
@@ -1492,6 +1523,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const settle = (ok: boolean, stopReason: string | null) => {
           if (state.settled || state.retrying) return;
           state.settled = true;
+          for (const cancel of deliveries.values()) cancel();
           retryState.delete(threadId);
           if (interruptTimer) clearTimeout(interruptTimer);
           for (const finish of [...asks.values()]) void finish("cancel", "system");
@@ -1557,6 +1589,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           if (interruptTimer) clearTimeout(interruptTimer);
           for (const finish of [...asks.values()]) void finish("cancel", "system");
           asks.clear();
+          for (const cancel of deliveries.values()) cancel();
           for (const p of rpcPending.values()) {
             if (p.timer) clearTimeout(p.timer);
             p.clearIdle();
@@ -1734,6 +1767,15 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             return options.filter((option) => option?.optionId === id).length === 1 ? id : null;
           };
           const canAnswer = () => !state.settled && !state.retrying && !state.deadlineTerminating && !retry.cancelled;
+          const choices = [
+            ...(onceOption("allow_once") ? ["Allow"] : []),
+            ...(onceOption("reject_once") ? ["Deny"] : []),
+          ];
+          const receipt = params._meta?.botfleetPermissionReceipt;
+          if (!choices.length || (receipt !== undefined && !z.uuid().safeParse(receipt).success)) {
+            missing("usable one-time");
+            return send({ jsonrpc: "2.0", id: msg.id, result: cancelled });
+          }
           const finish: FinishPermission = async (behavior, source = "user") => {
             if (!asks.delete(requestId)) return "unavailable";
             clearTimeout(timer);
@@ -1753,14 +1795,16 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
                 message: `${DRIVER_KIND} offered no unambiguous "${optionKind}" permission option — cancelling the request`,
               });
             }
-            const written = await sendAndFlush({
-              jsonrpc: "2.0", id: msg.id,
-              result: optionId ? { outcome: { outcome: "selected", optionId } } : cancelled,
-            });
+            const delivery = optionId && receipt !== undefined
+              ? await sendBridgeDecision(msg.id, optionId, receipt)
+              : await sendAndFlush({
+                jsonrpc: "2.0", id: msg.id,
+                result: optionId ? { outcome: { outcome: "selected", optionId } } : cancelled,
+              }) ? "sent" : "unconfirmed";
             if (!canAnswer()) return "unavailable";
-            if (!written || !optionId) {
+            if (delivery !== "sent" || !optionId) {
               resolved("deny", "unavailable");
-              if (!written) {
+              if (delivery === "unconfirmed") {
                 emit({ ...base(threadId, turnId), type: "runtime.error", message: `${DRIVER_KIND} could not confirm the permission reply was written` });
                 settle(false, "permission_reply_unavailable");
               }
@@ -1782,6 +1826,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             // carried, so the auto-review step watch leaves it to the card
             itemId: z.string().min(1).safeParse(toolCall.toolCallId).data,
             requestType: "permission",
+            choices,
             tool,
             summary,
             approvalScope,
@@ -1793,6 +1838,10 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
          *  lands so a late chunk is swallowed rather than leaked. */
         const summarySessions = new Map<string, { text: string }>();
         const handleNotification = (msg: any) => {
+          if (msg.method === "_botfleet/permission_delivery") {
+            deliveries.get(msg.params?.receipt)?.(msg.params);
+            return;
+          }
           // Vendor side-channels (e.g. grok's `_x.ai/*`) are teed to the
           // native log but never normalized: the prompt result is the settle.
           if (msg.method !== "session/update") return;
