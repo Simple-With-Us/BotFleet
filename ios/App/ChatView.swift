@@ -145,7 +145,12 @@ struct ChatView: View {
 
     /// True when the composer should be shown for the conversation on screen.
     private var canShowComposerForDisplayedThread: Bool {
-        !viewingOther || viewedThreadSendRoute != .readOnly
+        !displayingArchive && (!viewingOther || viewedThreadSendRoute != .readOnly)
+    }
+
+    private var displayingArchive: Bool {
+        guard case let .bot(bot) = current else { return false }
+        return bot.tasks?.contains(where: { $0.threadId == displayedThreadId && $0.archivedAt != nil }) == true
     }
 
     /// True when the user is viewing a retained (non-active) thread.
@@ -628,7 +633,7 @@ struct ChatView: View {
                                         message: message,
                                         endsRun: endsRun(at: index, in: items, live: live),
                                         threadId: displayedThreadId,
-                                        readOnly: viewingOther
+                                        readOnly: viewingOther || displayingArchive
                                     )
                                 case let .run(_, runMessages):
                                     if runMessages.allSatisfy(isFoldableActivity) {
@@ -646,7 +651,7 @@ struct ChatView: View {
                                                     startsRun: msgIndex == 0,
                                                     endsRun: msgIndex == runMessages.count - 1 && rowEndsRun,
                                                     threadId: displayedThreadId,
-                                                    readOnly: viewingOther
+                                                    readOnly: viewingOther || displayingArchive
                                                 )
                                             }
                                         }
@@ -698,7 +703,11 @@ struct ChatView: View {
                 .safeAreaInset(edge: .top, spacing: 0) {
                     VStack(spacing: 0) {
                         chatHeader
-                        if viewingOther { viewingBanner }
+                        if displayingArchive {
+                            archivedBanner
+                        } else if viewingOther {
+                            viewingBanner
+                        }
                     }
                 }
                 // A conversation grows from the bottom: a transcript shorter
@@ -1015,6 +1024,28 @@ struct ChatView: View {
         .padding(.bottom, 8)
         .frame(maxWidth: .infinity)
         .background(Color(uiColor: .systemBackground), ignoresSafeAreaEdges: .top)
+    }
+
+    @ViewBuilder
+    private var archivedBanner: some View {
+        if case let .bot(bot) = current {
+            VStack(spacing: 6) {
+                Label("Archived Conversation", systemImage: "archivebox")
+                    .font(.subheadline.weight(.semibold))
+                HStack {
+                    Button("Manage Tasks") { showingTasks = true }
+                    if viewingOther {
+                        Spacer()
+                        Button("Back to Active Thread") { session.showActiveThread(for: bot) }
+                    }
+                }
+                .font(.footnote.weight(.semibold))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(Color.secondary.opacity(0.08))
+        }
     }
 
     /// The read-only banner over a browsed retained thread: which thread is
@@ -1343,6 +1374,7 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
+        guard !displayingArchive else { return false }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let nativeTurnIsBusy = session.nativeChatTextOnly == true && current.busy && displayedThreadId == current.threadId
         return (!text.isEmpty || !pendingAttachments.isEmpty) && !sending
@@ -1377,6 +1409,7 @@ struct ChatView: View {
 
     @discardableResult
     private func submit(_ explicitText: String? = nil, busyDelivery: String? = nil) -> Task<Bool, Never>? {
+        guard !displayingArchive else { return nil }
         // This also cancels an in-flight permission prompt before it can
         // open the microphone after the message has already been sent.
         recordingCapabilityTask?.cancel()

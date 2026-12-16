@@ -178,7 +178,7 @@ public struct NativeDesktopChat: Sendable {
         self.runtime = runtime
         self.registration = registration
         self.service = runtime.makeDesktopChatService()
-        self.source = NativeDesktopFleetSource(database: database)
+        self.source = NativeDesktopFleetSource(database: database, includeMainTask: true)
     }
 
     /// One stored conversation's newest messages, in the window's shape, for
@@ -344,6 +344,14 @@ public struct NativeDesktopChat: Sendable {
     /// Creates a conversation in the native store without changing the bot's main thread.
     public func createThread(botId: String) async throws -> BotTask {
         try await service.createThread(botId: botId)
+    }
+
+    /// Updates the locally owned conversation without activating it.
+    public func setThreadArchived(botId: String, threadId: String, expectedArchivedAt: Double?, archived: Bool) async throws -> BotTask {
+        _ = await registration()
+        return try await service.setThreadArchived(
+            botId: botId, threadId: threadId, expectedArchivedAt: expectedArchivedAt, archived: archived
+        )
     }
 
     /// Runs `text` on the bot's thread as a native turn and returns the

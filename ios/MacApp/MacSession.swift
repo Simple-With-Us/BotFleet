@@ -3342,16 +3342,22 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     // MARK: - Thread Archive (BF-2769)
     //
-    // Archiving puts ONE conversation away from the active list and never
-    // stops it: the transcript stays, the bot keeps working it, and
-    // nothing brings it back on its own.  Only a harness can do it -- the
-    // native engine has no archive route and its conversations carry
-    // no archive stamp -- so the action is off there.
+    // Both routes keep a conversation open while it is being read.  Only the
+    // standalone This Mac route can use the native SQLite operation.
 
-    /// Whether a conversation can be put away or brought back.  Only
-    /// a harness can: the native engine has no thread archive route.
     public var canArchiveThreads: Bool {
-        harnessClient != nil && activeBot?.tasks?.contains(where: { $0.supportsThreadArchive == true }) == true
+        guard let tasks = activeBot?.tasks, !tasks.isEmpty else { return false }
+        return nativeThreadArchiveChat != nil || (harnessClient != nil && tasks.contains { $0.supportsThreadArchive == true })
+    }
+
+    private var nativeThreadArchiveChat: NativeDesktopChat? {
+        guard shownHost == .thisMac, status.isConnected, isNativeConnection else { return nil }
+        return nativeChat
+    }
+
+    func canArchiveThread(bot: Bot, threadId: String) -> Bool {
+        guard let task = bot.tasks?.first(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) }) else { return false }
+        return nativeThreadArchiveChat != nil || (harnessClient != nil && task.supportsThreadArchive == true)
     }
 
     var archiveRoute: UUID { connectionGeneration }
@@ -3371,7 +3377,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return MacThreadArchive.archivedThreads(of: bot, keepInPlace: viewedOtherThreadId)
     }
 
-    /// The bot's own conversation when the harness has put it away and the
+    /// The bot's own conversation when it has been put away and the
     /// window lists it under Archived: it stays under Conversations while it
     /// is the conversation on screen.
     public var archivedMainThread: BotTask? {
@@ -3380,7 +3386,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     /// Whether the bot's own conversation has been put away, wherever the
-    /// window lists it.  The row's own action is Unarchive
+    /// window lists it.  The row's own action is Restore
     /// when it has.
     public var isMainThreadArchived: Bool {
         guard let bot = activeBot else { return false }
@@ -3920,20 +3926,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// Put one conversation away, or bring it back.  The harness's
-    /// answer is folded into the roster at once, so the row moves without
-    /// waiting for the bot frame that follows it.  A refusal -- a thread
-    /// that is running right now -- is shown in the harness's own words.
+    /// Fold the reply into the roster without activating the conversation.
     func archiveThread(bot: Bot, threadId: String, archived: Bool, notice: String, on generation: UUID) async {
-        guard generation == connectionGeneration, let client = harnessClient,
-              let original = bot.tasks?.first(where: { $0.threadId == threadId }),
-              original.supportsThreadArchive == true,
-              let live = state.bot(bot.id)?.tasks?.first(where: { $0.threadId == threadId }),
-              live.supportsThreadArchive == true, live.archivedAt == original.archivedAt else { return }
+        guard generation == connectionGeneration, canArchiveThread(bot: bot, threadId: threadId),
+              let original = bot.tasks?.first(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) }),
+              let current = state.bot(bot.id), current.id.utf8.elementsEqual(bot.id.utf8),
+              canArchiveThread(bot: current, threadId: threadId),
+              let live = current.tasks?.first(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) }),
+              live.archivedAt == original.archivedAt else { return }
         do {
             try requireBotConnection(generation)
-            let updated = try await client.archiveTask(botId: bot.id, threadId: threadId, archived: archived)
+            let updated: BotTask
+            if let native = nativeThreadArchiveChat {
+                updated = try await native.setThreadArchived(
+                    botId: bot.id, threadId: threadId, expectedArchivedAt: original.archivedAt, archived: archived
+                )
+            } else if let client = harnessClient {
+                updated = try await client.archiveTask(botId: bot.id, threadId: threadId, archived: archived)
+            } else {
+                throw MacBotActionError.connectionChanged
+            }
             try requireBotConnection(generation)
+            guard updated.threadId.utf8.elementsEqual(threadId.utf8), (updated.archivedAt != nil) == archived else { return }
             let applied = state.applyArchiveReply(updated, botID: bot.id, original: original, archived: archived)
             guard applied || state.bot(bot.id)?.tasks?.contains(where: {
                 $0.threadId == threadId && $0.archivedAt == updated.archivedAt
