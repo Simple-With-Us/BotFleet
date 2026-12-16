@@ -165,6 +165,8 @@ The app asks for a specific state for as long as that step is still running.  A
 
 Name those states in the manifest when the face should change for them.  A state you leave out falls through to the wildcard, so an avatar that only draws a working loop still has a face.
 
+The Mac one-file player has no pack for git, fleet or webhook.  It keeps that state name and draws the idle pack, so those steps play the idle pack's wildcard.  The iPhone app can still show the multi-GIF sheet for those three states.
+
 ### Ranges are inclusive on both ends
 
 `{ "from": 30, "to": 69 }` is forty frames: 30, 31, and so on up to 69.  The last frame

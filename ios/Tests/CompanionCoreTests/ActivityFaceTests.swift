@@ -44,4 +44,26 @@ final class ActivityFaceTests: XCTestCase {
         XCTAssertNil(ActivityFace.liveStateName(kind: "activity", toolName: "Bash", ok: true))
         XCTAssertNil(ActivityFace.liveStateName(kind: "text", toolName: "Bash", ok: nil))
     }
+
+    /// git, fleet and webhook are real state names. The one-file registry has
+    /// no pack for them, so the Mac player draws the idle pack next.
+    func testGitFleetAndWebhookHaveNoOneFilePack() {
+        XCTAssertEqual(
+            ActivityFace.liveStateName(kind: "activity", toolName: "git status", ok: nil),
+            "git"
+        )
+        XCTAssertEqual(
+            ActivityFace.liveStateName(kind: "activity", toolName: "webhook", ok: nil),
+            "webhook"
+        )
+        XCTAssertEqual(
+            ActivityFace.liveStateName(kind: "activity", toolName: "Delegated", ok: nil),
+            "fleet"
+        )
+        for state in ["git", "fleet", "webhook"] {
+            XCTAssertNil(TVFaceOneFilePacks.packBasename(color: "orange", state: state), state)
+            XCTAssertNil(TVFaceOneFilePacks.packBasename(color: "blue", state: state), state)
+        }
+        XCTAssertNotNil(TVFaceOneFilePacks.packBasename(color: "orange", state: "idle"))
+    }
 }
