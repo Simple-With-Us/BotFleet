@@ -183,7 +183,7 @@ struct BotFleetMacApp: App {
                 Button("Chat Files…") {
                     session.isPresentingChatFiles = true
                 }
-                .disabled(session.chatFileConnection == nil)
+                .disabled(session.chatFileConnection == nil || session.fleetSearchPresentation != nil)
                 .help("Find attachments in bot conversations")
                 Divider()
                 Button("Open Data Folder") {
@@ -193,6 +193,10 @@ struct BotFleetMacApp: App {
             }
 
             CommandMenu("Bot") {
+                Button("Review Conversation for Skills…", action: session.presentSkillReview)
+                    .disabled(!session.canReviewConversationSkills)
+                    .help("Open /refine for the current conversation")
+                Divider()
                 Button("Bot Settings…") {
                     if let bot = session.activeBot { session.presentBotSettings(bot) }
                 }
@@ -225,6 +229,8 @@ struct BotFleetMacApp: App {
             }
 
             CommandMenu("Fleet") {
+                MacFleetSearchCommand()
+                Divider()
                 Button("Reconnect") {
                     session.reconnect()
                 }

@@ -175,6 +175,8 @@ final class Session: ObservableObject {
                 resetChatCapabilities()
                 notificationRouteGeneration &+= 1
                 clearNotificationFocus()
+                if searchFocusedTarget != nil { focusedMessageId = nil }
+                searchFocusedTarget = nil
                 if !hostChanged {
                     // Another address of this pairing resumes its own reply and cursor.
                     flushDeltas()
@@ -418,6 +420,7 @@ final class Session: ObservableObject {
     @Published private var notificationRouteGeneration = 0
     private var notificationOpenGeneration = 0
     private var notificationFocusedMessageID: String?
+    private var searchFocusedTarget: TranscriptTarget?
     private var notificationRetry: (request: ChatOpenRequest, context: NotificationOpenContext)?
     private var linkedTranscriptTarget: TranscriptTarget?
     private var transcriptExportRosterAuthority: TranscriptAuthority?
@@ -3297,8 +3300,9 @@ final class Session: ObservableObject {
     }
 
     func loadOlder(in target: TranscriptTarget) async -> Bool {
-        guard isCurrentTranscript(target), let oldest = state.transcript(forThread: target.threadID).first else { return false }
-        return await loadTranscriptPage(in: target, before: oldest.id)
+        guard isCurrentTranscript(target), !state.transcript(forThread: target.threadID).isEmpty else { return false }
+        // A page containing only broker cards needs a fresh persisted boundary.
+        return await loadTranscriptPage(in: target, before: state.persistedTranscriptCursor(forThread: target.threadID))
     }
 
     /// Fetch the newest page of messages for a thread that was hydrated
@@ -3368,48 +3372,88 @@ final class Session: ObservableObject {
         try? await client?.image(threadId: threadId, messageId: messageId)
     }
 
-    func search(_ query: String) async -> [SearchHit] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, let client else { return [] }
-        do { return try await client.search(trimmed) }
-        catch {
-            recordActionError(error)
-            return []
-        }
+    struct SearchRoute: Hashable {
+        fileprivate let transcript: TranscriptRoute
     }
 
-    /// Resolve a SQLite search hit into the live task/branch, load a page
-    /// around it, and hand navigation the current chat record.
-    func open(_ hit: SearchHit) async -> Chat? {
-        guard let client else { return nil }
-        do {
-            if let botId = hit.botId, var bot = state.bot(botId) {
-                if bot.threadId != hit.threadId {
-                    bot = try await client.switchTask(botId: bot.id, threadId: hit.threadId)
-                    state.apply(.bot(bot))
-                }
-                if !hit.onActivePath {
-                    let leaf = try await client.setActiveBranch(botId: bot.id, messageId: hit.messageId)
-                    state.apply(.thread(threadId: hit.threadId, activeLeafId: leaf))
-                }
-                let page = try await client.messages(threadId: hit.threadId, around: hit.messageId)
-                state.merge(page, intoThread: hit.threadId)
-                focusedMessageId = hit.messageId
-                return state.bot(bot.id).map(Chat.bot)
-            }
-            if let groupId = hit.groupId,
-               let room = state.rooms.first(where: { $0.id == groupId }) {
-                let page = try await client.messages(threadId: hit.threadId, around: hit.messageId)
-                state.merge(page, intoThread: hit.threadId)
-                focusedMessageId = hit.messageId
-                return .room(room)
-            }
-        } catch { recordActionError(error) }
-        return nil
+    var searchRoute: SearchRoute? {
+        guard let route = transcriptRoute, transcriptExportRosterAuthority == route.authority,
+              status != .unauthorized else { return nil }
+        return SearchRoute(transcript: route)
+    }
+
+    struct SearchLanding: Identifiable {
+        let route: SearchRoute
+        let transcript: SearchTranscript
+        let messages: [Message]
+
+        var id: Data { Data(transcript.hit.id.utf8) }
+        var hit: SearchHit { transcript.hit }
+    }
+
+    func search(_ query: String, on route: SearchRoute) async throws -> [SearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, trimmed.utf8.count <= CompanionFieldLimits.searchQuery else { return [] }
+        guard route == searchRoute, !Task.isCancelled, let client else { throw CancellationError() }
+        let hits = try await client.search(trimmed)
+        guard route == searchRoute, !Task.isCancelled else { throw CancellationError() }
+        return hits
+    }
+
+    func canDisplaySearchHit(_ hit: SearchHit, on route: SearchRoute) -> Bool {
+        guard route == searchRoute, let pairingID = transcriptPairingID else { return false }
+        return SearchTranscript(hit: hit, pairingID: pairingID).owner(in: state, pairingID: pairingID) != nil
+    }
+
+    func loadSearchHit(_ hit: SearchHit, on route: SearchRoute) async throws -> SearchLanding {
+        guard route == searchRoute, !Task.isCancelled, let client, let pairingID = transcriptPairingID
+        else { throw CancellationError() }
+        let transcript = SearchTranscript(hit: hit, pairingID: pairingID)
+        guard transcript.owner(in: state, pairingID: pairingID) != nil else {
+            throw APIError.status(code: 404, message: "That conversation is no longer available.")
+        }
+        let page = try await client.messages(threadId: hit.threadId, around: hit.messageId, limit: 25)
+        guard route == searchRoute, !Task.isCancelled else { throw CancellationError() }
+        guard transcript.owner(in: state, pairingID: transcriptPairingID) != nil,
+              transcript.containsAnchor(in: page.messages) else {
+            throw APIError.status(code: 404, message: "That message is no longer available.")
+        }
+        return SearchLanding(route: route, transcript: transcript, messages: page.messages)
+    }
+
+    func canPresentSearchLanding(_ landing: SearchLanding) -> Bool {
+        landing.route == searchRoute
+            && landing.transcript.owner(in: state, pairingID: transcriptPairingID) != nil
+    }
+
+    /// Only scroll a held active transcript. An isolated result window has
+    /// its own read-only presentation and never changes the task or draft.
+    func openSearchHitInActiveChat(_ landing: SearchLanding) -> Chat? {
+        guard landing.route == searchRoute, !Task.isCancelled,
+              let owner = landing.transcript.owner(in: state, pairingID: transcriptPairingID),
+              landing.transcript.hasUnambiguousScrollAnchor(in: landing.messages),
+              landing.transcript.canScrollInPlace(in: state, owner: owner) else { return nil }
+        let chat: Chat
+        switch owner {
+        case .bot(let bot): chat = .bot(bot)
+        case .room(let room): chat = .room(room)
+        }
+        guard let target = transcriptTarget(for: chat, threadID: landing.hit.threadId) else { return nil }
+        searchFocusedTarget = target
+        focusedMessageId = landing.hit.messageId
+        return chat
+    }
+
+    func focusedMessage(in target: TranscriptTarget?) -> String? {
+        if let searchFocusedTarget, target != searchFocusedTarget { return nil }
+        return focusedMessageId
     }
 
     func consumeFocus(_ messageId: String) {
-        if focusedMessageId == messageId { focusedMessageId = nil }
+        if focusedMessageId == messageId {
+            focusedMessageId = nil
+            searchFocusedTarget = nil
+        }
         if notificationFocusedMessageID == messageId { notificationFocusedMessageID = nil }
     }
 
@@ -3628,6 +3672,7 @@ final class Session: ObservableObject {
 
     /// Bring one message of the open chat into view, as a search hit does.
     func focus(_ messageId: String) {
+        searchFocusedTarget = nil
         focusedMessageId = messageId
     }
 
@@ -5418,6 +5463,7 @@ final class Session: ObservableObject {
             guard isCurrent() else { return }
             if let messageID {
                 notificationFocusedMessageID = messageID
+                searchFocusedTarget = nil
                 focusedMessageId = messageID
             }
         } catch {

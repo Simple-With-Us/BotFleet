@@ -13,7 +13,7 @@ public struct MacRootView: View {
 
     public init() {}
 
-    public var body: some View {
+    private var navigation: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             MacSidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
@@ -40,6 +40,19 @@ public struct MacRootView: View {
             }
         }
         .navigationTitle(session.activeTitle)
+    }
+
+    private var searchFleetAction: (() -> Void)? {
+        guard session.canPresentFleetSearch else { return nil }
+        return { session.presentFleetSearch() }
+    }
+
+    public var body: some View {
+        navigation
+        .focusedSceneValue(\.searchFleet, searchFleetAction)
+        .sheet(item: $session.fleetSearchPresentation) { target in
+            MacFleetSearchView(target: target)
+        }
         .sheet(isPresented: $session.isPresentingChatFiles) {
             if let connection = session.chatFileConnection {
                 MacChatFileLibraryView(connection: connection)
@@ -81,6 +94,12 @@ public struct MacRootView: View {
         }
         .sheet(item: $session.teamImportTarget) { target in
             MacImportBotsSheet(target: target)
+        }
+        .sheet(item: Binding(
+            get: { session.skillReview },
+            set: { if $0 == nil { session.dismissSkillReview() } }
+        )) { review in
+            MacConversationSkillReviewSheet(review: review)
         }
         .onAppear {
             #if os(macOS)
@@ -1016,6 +1035,8 @@ struct MacDetailChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let target = session.composerTarget {
+                let fleetMatch = session.visibleFleetSearchMatch
+                let showingMatch = fleetMatch != nil || visibleFindTarget != nil
                 let inputText = Binding(
                     get: { session.composerDraft(for: target).text },
                     set: { session.setComposerText($0, for: target) }
@@ -1031,10 +1052,13 @@ struct MacDetailChatView: View {
                                   documentTarget?.refersToSameDocument(as: target) != true else { return }
                             documentTarget = target
                         }
-                        .opacity(visibleFindTarget == nil ? 1 : 0)
-                        .allowsHitTesting(visibleFindTarget == nil)
-                        .accessibilityHidden(visibleFindTarget != nil)
-                        if let target = visibleFindTarget {
+                        .opacity(showingMatch ? 0 : 1)
+                        .allowsHitTesting(!showingMatch)
+                        .accessibilityHidden(showingMatch)
+                        if let fleetMatch {
+                            fleetMatchContent(fleetMatch)
+                                .id(fleetMatch.id)
+                        } else if let target = visibleFindTarget {
                             MacConversationFindView(target: target, focusRequest: findRequest, inputFocus: $inputFocus) {
                                 closeFind(restoreFocus: true)
                             }
@@ -1105,6 +1129,14 @@ struct MacDetailChatView: View {
         .onChange(of: session.composerTarget) { _, _ in
             documentTarget = nil
             closeFind(restoreFocus: false)
+            if session.visibleFleetSearchMatch == nil { session.closeFleetSearchMatch() }
+        }
+        .onChange(of: session.visibleFleetSearchMatch?.id) { _, matchID in
+            if matchID == nil {
+                session.closeFleetSearchMatch()
+            } else {
+                closeFind(restoreFocus: false)
+            }
         }
         .onChange(of: visibleDocumentTarget) { _, target in
             if target == nil { documentTarget = nil }
@@ -1113,12 +1145,28 @@ struct MacDetailChatView: View {
             if !connected {
                 documentTarget = nil
                 closeFind(restoreFocus: false)
+                session.closeFleetSearchMatch()
             }
         }
     }
 
+    private func fleetMatchContent(_ match: MacSession.FleetSearchMatch) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Button("Back to Conversation", action: session.closeFleetSearchMatch)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(10)
+            Divider()
+            MacConversationMatchContext(messages: match.messages, matchId: match.hit.messageId, senderName: match.hit.name)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
     private func requestFind() {
         guard session.canFindConversation, let target = session.composerTarget else { return }
+        session.closeFleetSearchMatch()
         if findTarget != target { previousFocus = inputFocus }
         findTarget = target
         findRequest = UUID()
@@ -1908,10 +1956,18 @@ struct MacComposerBar: View {
     let onFind: () -> Void
 
     private var canSend: Bool {
-        !showsCommands && session.composerTarget == target && session.canSubmitMessage && !emptySideQuestion && (
+        guard !showsCommands, session.composerTarget == target else { return false }
+        if let skillReviewCommand {
+            return skillReviewCommand == .review && session.canReviewConversationSkills
+        }
+        return session.canSubmitMessage && !emptySideQuestion && (
             !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !session.composerDraft(for: target).attachments.isEmpty
         )
+    }
+
+    private var skillReviewCommand: MacConversationSkillReview.Command? {
+        MacConversationSkillReview.command(in: inputText)
     }
 
     /// The question a `/btw ` line carries, when the window can ask one.
@@ -1928,6 +1984,7 @@ struct MacComposerBar: View {
     }
 
     private var sendLabel: String {
+        if skillReviewCommand != nil { return "Review Conversation for Skills" }
         if sideQuestion != nil { return "Ask Side Question" }
         if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
             return session.busySendMode == .steer ? "Steer Turn" : "Queue Message"
@@ -1942,6 +1999,8 @@ struct MacComposerBar: View {
     }
 
     private var sendHelp: String {
+        if skillReviewCommand == .review { return "Open the skill review for this conversation" }
+        if skillReviewCommand == .hasArguments { return "Use /refine on its own" }
         if !session.status.isConnected { return "Reconnect to send messages" }
         if session.isNativeComposerArchived { return "Restore this conversation before sending" }
         if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
@@ -1959,7 +2018,12 @@ struct MacComposerBar: View {
     }
 
     private func submitComposer(busyDelivery: BusySendMode? = nil) {
-        guard !showsCommands, let submission = session.composerSubmission(for: target) else { return }
+        guard !showsCommands, session.composerTarget == target else { return }
+        if let skillReviewCommand {
+            if skillReviewCommand == .review { session.presentSkillReview(for: target) }
+            return
+        }
+        guard let submission = session.composerSubmission(for: target) else { return }
         if let question = sideQuestion {
             Task {
                 if await session.askSideQuestion(question, to: target) {
@@ -1993,6 +2057,18 @@ struct MacComposerBar: View {
                 Text("Add a question after /btw to ask beside the conversation.")
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .padding(.horizontal, 12)
+            }
+
+            if skillReviewCommand == .hasArguments {
+                Text("Use /refine on its own to open the skill review.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+            } else if skillReviewCommand == .review, !session.canReviewConversationSkills {
+                Text("Skill review is unavailable in this conversation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
             }
 
@@ -2082,7 +2158,7 @@ struct MacComposerBar: View {
                 .disabled(!canSend)
                 .keyboardShortcut(.return, modifiers: [.command])
                 .contextMenu {
-                    if canSend, session.canActOnQueuedSends, session.activeRoom == nil {
+                    if canSend, skillReviewCommand == nil, session.canActOnQueuedSends, session.activeRoom == nil {
                         if session.viewedThread == nil {
                             Button {
                                 submitComposer(busyDelivery: .steer)

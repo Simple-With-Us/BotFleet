@@ -157,18 +157,30 @@ final class NativeCodexQuestionValidity: @unchecked Sendable {
     }
 
     func ifActive(_ action: () -> Bool) -> Bool { lock.withLock { active && action() } }
+
+    func whileActive<Result>(_ action: () throws -> Result) throws -> Result {
+        try lock.withLock {
+            guard active else { throw CancellationError() }
+            try Task.checkCancellation()
+            return try action()
+        }
+    }
+
     func invalidate() { lock.withLock { active = false } }
 }
 
-/// A scoped response remains revocable until the session starts writing the
-/// JSON-RPC line to stdin.
+/// A scoped response remains revocable before each nonblocking stdin write.
 enum NativeCodexQuestionWrite {
     @TaskLocal static var validity: NativeCodexQuestionValidity?
+    @TaskLocal static var requiresNonblockingStdin = false
 
     static func checkIfScoped() throws {
-        guard let validity else { return }
-        try Task.checkCancellation()
-        guard validity.ifActive({ true }) else { throw CancellationError() }
+        try whileValid {}
+    }
+
+    static func whileValid<Result>(_ write: () throws -> Result) throws -> Result {
+        guard let validity else { return try write() }
+        return try validity.whileActive(write)
     }
 }
 

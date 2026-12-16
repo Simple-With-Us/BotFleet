@@ -27,8 +27,18 @@ struct MacPhoneSettings: View {
     @ObservedObject var session: MacSession
     @ObservedObject private var servers: ServersCoordinator
 
-    @State private var serverBackend: ServerBridgePairingBackend?
-    @State private var serverLabel: String = ""
+    @State private var serverPairing: ServerPairingTarget?
+
+    private struct ServerPairingTarget {
+        let host: HostRecord
+        let backend: ServerBridgePairingBackend
+    }
+
+    private struct ServerPairingRoute: Equatable {
+        let hosts: [HostRecord]
+        let placedServerID: String?
+        let isAvailable: Bool
+    }
 
     init(session: MacSession) {
         self.session = session
@@ -77,8 +87,9 @@ struct MacPhoneSettings: View {
                         .foregroundColor(.secondary)
                 }
 
-                if let serverBackend {
-                    ServerPairingCard(backend: serverBackend, title: serverLabel)
+                if let serverPairing, isCurrentPairingHost(serverPairing.host) {
+                    ServerPairingCard(backend: serverPairing.backend, title: serverPairing.host.name)
+                        .id(ObjectIdentifier(serverPairing.backend))
                 } else if servers.isLoaded {
                     Text("No server to pair a phone with.\u{00A0} Add one under Servers.")
                         .font(.caption)
@@ -94,7 +105,21 @@ struct MacPhoneSettings: View {
             .padding(24)
         }
         .task(id: session.companionListenerEnabled) { await reload() }
-        .task(id: servers.hosts) { await prepareServerPairing() }
+        .task(id: ServerPairingRoute(
+            hosts: servers.hosts, placedServerID: servers.placement.saved.serverID,
+            isAvailable: preferredPairingHost.map(isCurrentPairingHost) == true
+        )) {
+            await prepareServerPairing()
+        }
+    }
+
+    private var preferredPairingHost: HostRecord? {
+        let remote = servers.hosts.filter { !$0.isLocal }
+        return remote.first(where: { $0.id == servers.placement.saved.serverID }) ?? remote.first
+    }
+
+    private func isCurrentPairingHost(_ host: HostRecord) -> Bool {
+        preferredPairingHost?.id == host.id && servers.isCurrentRemoteConnection(host)
     }
 
     /// The server a phone can pair with: the one the saved placement names,
@@ -106,17 +131,19 @@ struct MacPhoneSettings: View {
     /// that was not read leaves them all where they are.
     private func prepareServerPairing() async {
         await servers.load()
+        guard !Task.isCancelled else { return }
         await ServerBridgePairingBackend.retainOnly(servers.enrolledServerIDs)
-        let remote = servers.hosts.filter { !$0.isLocal }
-        let placed = servers.placement.saved.serverID
-        guard let server = remote.first(where: { $0.id == placed }) ?? remote.first else {
-            serverBackend = nil
-            serverLabel = ""
+        guard !Task.isCancelled else { return }
+        guard let server = preferredPairingHost else {
+            serverPairing = nil
             return
         }
+        guard isCurrentPairingHost(server) else { return }
         let credential = await servers.credential(for: server)
-        serverBackend = await ServerBridgePairingBackend.shared(host: server, credential: credential)
-        serverLabel = server.name
+        guard let backend = await ServerBridgePairingBackend.sharedIfCurrent(
+            host: server, credential: credential, isCurrent: { isCurrentPairingHost(server) }
+        ), !Task.isCancelled, isCurrentPairingHost(server) else { return }
+        serverPairing = ServerPairingTarget(host: server, backend: backend)
     }
 
     private var pairingCard: some View {
