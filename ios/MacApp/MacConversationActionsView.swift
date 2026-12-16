@@ -125,13 +125,13 @@ enum MacConversationActionMenu {
             }
             .help("Ask the bot to answer again")
         }
-        if context.canRetry {
+        if context.reusablePrompt != nil {
             Button {
-                onAction(.retryTurn)
+                onAction(.reusePrompt)
             } label: {
-                Text("Retry Turn")
+                Text(MacConversationAction.reusePrompt.title)
             }
-            .help("Run this failed turn again")
+            .help(MacConversationAction.reusePrompt.help)
         }
     }
 }
@@ -199,18 +199,23 @@ extension MacSession {
     func conversationContext(
         for message: Message,
         threadId: String,
+        projection: MacConversationProjection,
         versionGroups: MacVersionGroups? = nil
     ) -> MacConversationActionContext {
-        MacConversationActionContext(
+        let currentTarget = composerTarget
+        let local = nativeReactionChat != nil && currentTarget?.threadId.utf8.elementsEqual(threadId.utf8) == true
+        let draft = currentTarget.map { composerDraft(for: $0) }
+        return MacConversationActionContext(
             message: message,
             threadId: threadId,
-            transcript: state.transcript(forThread: threadId),
+            transcript: projection.all,
             bot: conversationBot(forThread: threadId),
             canWrite: harnessClient != nil,
-            supportsBranches: state.conversationBranchesSupported,
+            supportsBranches: projection.supportsVersions,
             versionGroups: versionGroups,
-            canWriteLocalReactions: nativeReactionChat != nil
-                && composerTarget?.threadId.utf8.elementsEqual(threadId.utf8) == true
+            canWriteLocalReactions: local,
+            visibleTranscript: projection.visible,
+            canReuseLocalPrompt: local && !isNativeComposerArchived && draft?.canAcceptReusedPrompt == true
         )
     }
 
@@ -229,11 +234,18 @@ extension MacSession {
             await setNativeConversationReaction(emoji, context: context, target: target, chat: native)
             return
         }
+        if case .reusePrompt = action, let native = nativeReactionChat {
+            await reuseNativePrompt(context, target: target, chat: native)
+            return
+        }
+        let projection = state.macConversationProjection(for: target.threadId)
+        guard let row = projection.visible.first(where: { $0.id.utf8.elementsEqual(context.message.id.utf8) }) else { return }
+        let current = conversationContext(for: row, threadId: target.threadId, projection: projection)
         guard let client = harnessClient else { return }
         do {
             switch action {
             case .toggleReaction(let emoji):
-                guard context.canReact else { return }
+                guard current.canReact else { return }
                 let patched = try await client.toggleReaction(
                     threadId: context.threadId,
                     messageId: context.message.id,
@@ -243,15 +255,22 @@ extension MacSession {
                       patched.id.utf8.elementsEqual(context.message.id.utf8) else { return }
                 state.apply(.messagePatch(threadId: context.threadId, message: patched))
             case .previousVersion(let messageId), .nextVersion(let messageId):
-                guard let bot = context.bot else { return }
+                let expected: Message?
+                if case .previousVersion = action { expected = current.previousVersionTarget }
+                else { expected = current.nextVersionTarget }
+                guard current.canSwitchVersion, expected?.id.utf8.elementsEqual(messageId.utf8) == true,
+                      let bot = current.bot else { return }
                 let leaf = try await client.setActiveBranch(
                     botId: bot.id,
                     messageId: messageId
                 )
-                guard isCurrentConversationAction(target, context: context) else { return }
+                guard isCurrentConversationAction(target, context: context),
+                      let latestBot = conversationBot(forThread: target.threadId), latestBot.id == bot.id,
+                      latestBot.activeLeafId == bot.activeLeafId || latestBot.activeLeafId == leaf else { return }
                 state.apply(.thread(threadId: bot.threadId, activeLeafId: leaf))
             case .editMessage(let text):
-                guard let bot = context.bot else { return }
+                guard current.canEdit, let bot = current.bot,
+                      (context.message.text ?? "").utf8.elementsEqual((current.message.text ?? "").utf8) else { return }
                 try await client.edit(
                     botId: bot.id,
                     messageId: context.message.id,
@@ -261,14 +280,18 @@ extension MacSession {
                 // Both rerun the turn that started the exchange: the harness
                 // forks the turn starter and runs it again, and the old
                 // answer stays reachable through the version switcher.
-                guard let bot = context.bot,
-                      let starter = context.turnStarter,
-                      let text = starter.text else { return }
+                let allowed = action == .retryTurn ? current.canRetry : current.canRegenerate
+                guard allowed, let bot = current.bot, let starter = current.turnStarter,
+                      let prior = context.turnStarter, starter.id.utf8.elementsEqual(prior.id.utf8),
+                      let text = starter.text, let oldText = prior.text,
+                      text.utf8.elementsEqual(oldText.utf8) else { return }
                 try await client.edit(
                     botId: bot.id,
                     messageId: starter.id,
                     text: text
                 )
+            case .reusePrompt:
+                return
             }
             guard isCurrentConversationAction(target, context: context) else { return }
             conversationActionErrorMessage = nil
@@ -279,16 +302,47 @@ extension MacSession {
         }
     }
 
+    func loadMissingConversationVersion(_ leaf: String, target: ComposerTarget) async throws {
+        guard composerTarget == target, status.isConnected, !Task.isCancelled,
+              state.macConversationProjection(for: target.threadId).missingActiveLeaf == leaf,
+              let client = harnessClient else { return }
+        var page = try await client.messages(threadId: target.threadId, around: leaf)
+        guard composerTarget == target, status.isConnected, !Task.isCancelled,
+              state.macConversationProjection(for: target.threadId).missingActiveLeaf == leaf else { return }
+        guard page.messages.contains(where: { $0.id.utf8.elementsEqual(leaf.utf8) }) else {
+            throw ConversationVersionError.unavailable
+        }
+        page.hasMore = nil
+        state.merge(page, intoThread: target.threadId)
+    }
+
+    private enum ConversationVersionError: LocalizedError {
+        case unavailable
+
+        var errorDescription: String? { "This version could not be loaded." }
+    }
+
     private func isCurrentConversationAction(_ target: ComposerTarget, context: MacConversationActionContext) -> Bool {
-        guard !Task.isCancelled, status.isConnected, let current = composerTarget,
-              current.generation == target.generation,
-              current.threadId.utf8.elementsEqual(target.threadId.utf8),
-              context.threadId.utf8.elementsEqual(target.threadId.utf8) else { return false }
-        switch (current.destination, target.destination) {
-        case let (.bot(currentID), .bot(expectedID)), let (.room(currentID), .room(expectedID)):
-            return currentID.utf8.elementsEqual(expectedID.utf8)
-        default:
-            return false
+        !Task.isCancelled && status.isConnected && composerTarget == target
+            && context.threadId.utf8.elementsEqual(target.threadId.utf8)
+    }
+
+    private func reuseNativePrompt(
+        _ context: MacConversationActionContext, target: ComposerTarget, chat: NativeDesktopChat
+    ) async {
+        guard let original = context.reusablePrompt else { return }
+        do {
+            let page = try await chat.transcript(threadId: target.threadId, around: context.message.id, limit: 1)
+            guard isCurrentConversationAction(target, context: context),
+                  let persisted = page.messages.first(where: { $0.id.utf8.elementsEqual(context.message.id.utf8) }) else { return }
+            let projection = state.macConversationProjection(for: target.threadId)
+            guard projection.visible.contains(where: { $0.id.utf8.elementsEqual(persisted.id.utf8) }),
+                  let text = conversationContext(for: persisted, threadId: target.threadId, projection: projection).reusablePrompt,
+                  text.utf8.elementsEqual(original.utf8) else { return }
+            setComposerText(text, for: target)
+        } catch {
+            guard isCurrentConversationAction(target, context: context) else { return }
+            conversationActionErrorMessage = error.localizedDescription
         }
     }
 

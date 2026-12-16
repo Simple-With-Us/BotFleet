@@ -476,14 +476,14 @@ struct BotFleetMacApp: App {
                                     Picker("Sort Bots", selection: Binding(
                                         get: { session.botListSortMode },
                                         set: { newMode in
-                                            Task { await session.saveBotListSortMode(newMode) }
+                                            session.withCurrentSidebar { await $0.saveBotListSortMode(newMode) }
                                         }
                                     )) {
                                         ForEach(BotListSortMode.allCases, id: \.rawValue) { mode in
                                             Text(mode.displayTitle).tag(mode)
                                         }
                                     }
-                                    Text("Manual Order lets you drag bots in the sidebar into your own order.\u{00A0} Most Recent Message puts the bot whose thread was active last on top.\u{00A0} The choice is shared with the phone.")
+                                    Text("Manual Order lets you drag bots into place.\u{00A0} Most Recent Message puts the last active bot first.\u{00A0} This Mac saves its own order.\u{00A0} A paired server shares its order with the phone.")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
