@@ -416,6 +416,9 @@ final class ServerBridgePairingTests: XCTestCase {
         XCTAssertTrue(backend === (try XCTUnwrap(continued)))
         let retainedWindow = await backend.activePairingWindow()
         XCTAssertEqual(retainedWindow?.code, window?.code)
+        // Finish the fixture request before XCTest invalidates its session.
+        // Explicit removal and its asynchronous close are tested separately.
+        await backend.closePairingWindow()
         await ServerBridgePairingBackend.retainOnly([])
     }
 
