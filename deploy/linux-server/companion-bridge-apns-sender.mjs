@@ -359,7 +359,7 @@ export function createBridgeApnsSender({
         topic: bundleId,
         pushType: 'alert',
         priority: '10',
-        payload: buildBridgeAlertEnvelope({ title, body, threadId, botId, kind, requestId, tool, seq }),
+        payload: buildBridgeAlertEnvelope({ title, body, threadId, botId, kind, requestId, tool, seq }, deviceId),
         serverOwnsPairing,
         macOwnsPairing,
         onInvalidToken,

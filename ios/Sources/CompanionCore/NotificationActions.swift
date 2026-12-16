@@ -130,7 +130,28 @@ public extension NotificationTarget {
         var info = ["botId": botId, "threadId": threadId]
         info["requestId"] = requestId
         info["kind"] = kind
+        switch approvalPairing {
+        case .local(let savedID): info["localPairingId"] = savedID
+        case .remote(let deviceID): info["approvalPairingId"] = deviceID
+        case nil: break
+        }
         return info
+    }
+
+    /// A legacy banner with no authenticated pairing or exact request can
+    /// still be opened explicitly. It cannot authorize a background verdict.
+    func approvalTarget(approve: Bool) -> LiveActivityApprovalTarget? {
+        guard kind == "approval", let requestId, let approvalPairing else { return nil }
+        let pairingID: String
+        switch approvalPairing {
+        case .local(let savedID): pairingID = LiveActivityApprovalTarget.localPairingID(savedID)
+        case .remote(let deviceID):
+            guard !deviceID.hasPrefix("local:") else { return nil }
+            pairingID = deviceID
+        }
+        return LiveActivityApprovalTarget(
+            pairingID: pairingID, botID: botId, threadID: threadId, requestID: requestId, approve: approve
+        )
     }
 
     /// Resolve only an unambiguous pending card in the conversation that
@@ -161,13 +182,15 @@ public extension NotificationTarget {
     static func actionRoute(
         actionIdentifier: String,
         userInfo: [AnyHashable: Any],
-        textInputBody: String? = nil
+        textInputBody: String? = nil,
+        acceptsLocalPairing: Bool = false
     ) -> NotificationActionRoute {
+        let target = fromRemoteUserInfo(userInfo, acceptsLocalPairing: acceptsLocalPairing)
         switch actionIdentifier {
         case NotificationActionIdentifier.approve:
-            return fromRemoteUserInfo(userInfo).map(NotificationActionRoute.approve) ?? .ignore
+            return target.map(NotificationActionRoute.approve) ?? .ignore
         case NotificationActionIdentifier.deny:
-            return fromRemoteUserInfo(userInfo).map(NotificationActionRoute.deny) ?? .ignore
+            return target.map(NotificationActionRoute.deny) ?? .ignore
         case NotificationActionIdentifier.reply:
             // Empty input is treated as a dismiss: the user opened the
             // notification, saw the text field, and backed out.  Sending
@@ -175,9 +198,9 @@ public extension NotificationTarget {
             // a malformed empty choice — both worse than letting it go.
             let trimmed = textInputBody?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !trimmed.isEmpty else { return .dismiss }
-            return fromRemoteUserInfo(userInfo).map { .reply($0, message: trimmed) } ?? .ignore
+            return target.map { .reply($0, message: trimmed) } ?? .ignore
         case NotificationActionIdentifier.open, UNNotificationDefaultActionIdentifier:
-            return fromRemoteUserInfo(userInfo).map(NotificationActionRoute.open) ?? .ignore
+            return target.map(NotificationActionRoute.open) ?? .ignore
         case UNNotificationDismissActionIdentifier:
             return .dismiss
         default:

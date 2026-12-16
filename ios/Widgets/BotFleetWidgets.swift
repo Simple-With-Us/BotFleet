@@ -149,7 +149,7 @@ private struct AnswerButtons: View {
             if let pairingId = context.attributes.approvalPairingId, !pairingId.isEmpty,
                context.state.options.count <= 3,
                Set(context.state.options).count == context.state.options.count,
-               context.state.options.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+               context.state.options.allSatisfy(canAnswerInBackground) {
                 ViewThatFits(in: .horizontal) {
                     choices(requestId: requestId, pairingId: pairingId)
                     openForDetails
@@ -157,6 +157,18 @@ private struct AnswerButtons: View {
             } else {
                 openForDetails
             }
+        }
+    }
+
+    // The widget has no CompanionCore dependency. Match the app's permission
+    // vocabulary so an unfamiliar verdict never appears as an approval.
+    private func canAnswerInBackground(_ option: String) -> Bool {
+        let label = option.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, option.utf8.count <= 4096 else { return false }
+        guard context.state.isPermission else { return true }
+        switch label.lowercased() {
+        case "allow", "allow once", "approve", "always allow", "yes", "deny": return true
+        default: return false
         }
     }
 

@@ -512,10 +512,7 @@ final class Session: ObservableObject {
         NotificationCoordinator.shared.approvalActionHandler = { [weak self] target, approve in
             _ = await self?.answerPendingRequest(target: target, approve: approve)
         }
-        // Text-input reply on a question notification.  Same hydrate-and-
-        // resolve plumbing as Approve/Deny, because we still need to know
-        // which concrete request the body answers; only the leaf call is
-        // different (typed text, not a button).
+        // Text input keeps the existing free-text question route.
         NotificationCoordinator.shared.replyActionHandler = { [weak self] target, message in
             _ = await self?.replyToPendingRequest(target: target, message: message)
         }
@@ -1463,7 +1460,9 @@ final class Session: ObservableObject {
                         playVoice(message, threadId: threadId)
                     }
                     if case let .notify(notification) = frame.frame {
-                        NotificationCoordinator.shared.deliver(notification, sequence: frame.seq)
+                        NotificationCoordinator.shared.deliver(
+                            notification, sequence: frame.seq, localPairingID: client.connection.id
+                        )
                     }
                     NotificationCoordinator.shared.setBadge(state.unreadCount)
                     state.advance(to: frame.seq)
@@ -2630,20 +2629,23 @@ final class Session: ObservableObject {
         let pairing: SendPairing
     }
 
-    private func liveActivityClient(for target: LiveActivityApprovalTarget) async throws -> LiveActivityPairedClient {
+    private func liveActivityClient(for target: LiveActivityApprovalTarget) async throws -> LiveActivityPairedClient? {
         while !launchRestoreSettled || restorePending {
             scheduleLaunchRestore(yieldsFirst: false)
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        guard let primary = connection else { throw ApprovalActionFailed() }
+        guard let primary = connection else { return nil }
+        let primaryGeneration = pairingGeneration
+        let secondaryGeneration = bridgeSendGeneration
         let stored = [primary] + [primary.bridgeConnection].compactMap { $0 }
         var candidates: [LiveActivityPairedClient] = []
         for saved in stored {
-            if target.isLocal,
-               !target.pairingID.utf8.elementsEqual(LiveActivityApprovalTarget.localPairingID(saved.id).utf8) { continue }
+            if target.isLocal, !target.matchesPairing(savedConnectionID: saved.id) { continue }
             let isBridgeSlot = saved.id == primary.bridgeConnection?.id
-            let pairing = SendPairing(id: saved.id, generation: pairingGeneration,
-                                      bridgeGeneration: isBridgeSlot ? bridgeSendGeneration : nil)
+            let pairing = SendPairing(
+                id: saved.id, generation: primaryGeneration, bridgeGeneration: isBridgeSlot ? secondaryGeneration : nil
+            )
+            guard holdsSendPairing(pairing) else { continue }
             if let client, client.connection.id == saved.id {
                 candidates.append(LiveActivityPairedClient(client: client, pairing: pairing))
                 continue
@@ -2673,7 +2675,8 @@ final class Session: ObservableObject {
                 for candidate in candidates {
                     group.addTask {
                         guard let deviceID = try? await candidate.client.liveActivityApprovalPairingId(),
-                              deviceID.utf8.elementsEqual(target.pairingID.utf8) else { return nil }
+                              target.matchesPairing(savedConnectionID: candidate.pairing.id, authenticatedDeviceID: deviceID)
+                        else { return nil }
                         return candidate
                     }
                 }
@@ -2685,14 +2688,20 @@ final class Session: ObservableObject {
             }
             if matches.count == 1, let match = matches.first { return match }
         }
-        throw ApprovalActionFailed()
+        return nil
     }
 
     /// Cold launches can answer directly from the saved pairing without a scene
     /// or an event stream. A failed or duplicate tap leaves the card visible.
     func answerFromLiveActivity(_ target: LiveActivityApprovalTarget) async -> Bool {
+        await performBackgroundApproval(target, timeout: Self.liveActivityActionTimeoutNanoseconds) == .newData
+    }
+
+    private func performBackgroundApproval(
+        _ target: LiveActivityApprovalTarget, timeout: UInt64
+    ) async -> BackgroundRefreshOutcome {
         let attempt: @MainActor @Sendable () async throws -> Bool = {
-            let route = try await self.liveActivityClient(for: target)
+            guard let route = try await self.liveActivityClient(for: target) else { return false }
             try Task.checkCancellation()
             guard self.holdsSendPairing(route.pairing),
                   self.liveActivityApprovalAttempts.begin(target, pairedConnectionID: route.pairing.id) else { return false }
@@ -2709,10 +2718,7 @@ final class Session: ObservableObject {
             confirmed = try await route.client.respondToLiveActivity(target, answer: answer)
             return confirmed && self.holdsSendPairing(route.pairing)
         }
-        let bounded = await BackgroundRefreshCoordinator.run(
-            timeoutNanoseconds: Self.liveActivityActionTimeoutNanoseconds
-        ) { try await attempt() }
-        return bounded == .newData
+        return await BackgroundRefreshCoordinator.run(timeoutNanoseconds: timeout) { try await attempt() }
     }
 
     /// A bare notification-action background launch gets a much smaller
@@ -2760,73 +2766,17 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Approve or deny from a notification action — Approve/Deny on a lock
-    /// screen banner, or the equivalent remote push.  Resolves which request
-    /// to answer with `ApprovalResolver` — never by picking "whatever is
-    /// pending on this thread", the bug PR #383's review caught, which can
-    /// send a permission deny for a question or a text answer for a
-    /// permission card.  Rebuilds the client first if the action
-    /// cold-launched the process, the same bootstrap `openNotification`
-    /// below already relies on, and bounds the whole attempt so the
-    /// notification's completion handler is never left hanging. It uses
-    /// `answer(threadId:requestId:choice:isPermission:)` quietly because a
-    /// notification action has no screen to show an error on and must not
-    /// clear a message the user may be looking at.
+    /// Resolve a fallback alert with the same exact, bounded route as a
+    /// Live Activity. This path can send an answer without changing the
+    /// selected host, current chat, or in-memory transcript.
     @discardableResult
     func answerPendingRequest(target: NotificationTarget, approve: Bool) async -> ApprovalActionOutcome {
-        if client == nil { connect() }
-
-        let threadId = target.threadId
-        let choice = approve ? "Approve" : "Deny"
-        // Declared with the same shape as `CompanionAppDelegate.onRemoteRefresh`,
-        // and reached the same way: `run` takes a plain `@Sendable` closure,
-        // which is NOT isolated to anything, and `state` and `client` belong
-        // to this main-actor type.  Naming the isolation here is what lets
-        // the body read them at all.
-        let attempt: @MainActor @Sendable () async throws -> Bool = {
-            // Poll rather than fail on the first check: a cold launch may
-            // still be rebuilding the client — the keychain read runs off
-            // the main thread — and one moment later it may well exist.
-            // No inner cap of its own: `run`'s 8 s deadline above is the
-            // only timeout, and cancelling this sleep when that deadline
-            // hits is what reaches `.failed` correctly.
-            while self.client == nil {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                self.connect()
-            }
-            guard let client = self.client else { throw ApprovalActionFailed() }
-
-            var candidates = self.pendingApprovalRecords()
-            if candidates.first(where: { $0.threadId == threadId }) == nil {
-                // Nothing usable yet — an older harness never named the
-                // request, or this is the first thing the session has
-                // heard about it after a cold launch.
-                _ = try? await self.hydrateSnapshot(using: client)
-                candidates = self.pendingApprovalRecords()
-            }
-
-            switch ApprovalResolver.resolve(
-                threadId: threadId, requestId: target.requestId, kind: target.kind, pending: candidates
-            ) {
-            case let .answer(requestId, isPermission):
-                let sent = await self.answer(
-                    threadId: threadId,
-                    requestId: requestId,
-                    choice: choice,
-                    isPermission: isPermission,
-                    // No screen to report on, and `ApprovalActionOutcome`
-                    // already carries the failure to the follow-up banner.
-                    quietly: true
-                )
-                if !sent { throw ApprovalActionFailed() }
-                return true
-            case .openApp:
-                return false
-            }
+        let bounded: BackgroundRefreshOutcome
+        if let addressed = target.approvalTarget(approve: approve) {
+            bounded = await performBackgroundApproval(addressed, timeout: Self.approvalActionTimeoutNanoseconds)
+        } else {
+            bounded = .noData
         }
-        let bounded = await BackgroundRefreshCoordinator.run(
-            timeoutNanoseconds: Self.approvalActionTimeoutNanoseconds
-        ) { try await attempt() }
 
         let outcome: ApprovalActionOutcome
         switch bounded {
@@ -2839,9 +2789,6 @@ final class Session: ObservableObject {
         case .delivered:
             break
         case .needsAppOpened:
-            // The same destination the explicit Open action already lands
-            // on — prepared now so it is there the moment the app opens.
-            await openNotification(target)
             NotificationCoordinator.shared.deliverFollowUp(
                 title: "Open BotFleet to Answer",
                 body: "Open the app to answer this request.",
@@ -2859,13 +2806,8 @@ final class Session: ObservableObject {
 
     /// Reply on a question notification, from a `UNTextInputNotificationAction`.
     ///
-    /// Mirrors `answerPendingRequest(target:approve:)` exactly — the
-    /// hydrate-or-poll-for-client dance, the `ApprovalResolver` lookup,
-    /// the bounded background deadline, and the three follow-up banners
-    /// are all the same problem under the hood.  Only the leaf call
-    /// differs: we always send `behavior: "answer"` with the user's
-    /// typed text, because a reply action is always free text on a
-    /// question.
+    /// The reply uses the question's free-text route and carries the typed
+    /// body through unchanged.
     @discardableResult
     func replyToPendingRequest(target: NotificationTarget, message: String) async -> ApprovalActionOutcome {
         if client == nil { connect() }
@@ -5286,6 +5228,16 @@ final class Session: ObservableObject {
             bot.threadId == target.threadId || bot.tasks?.contains(where: { $0.threadId == target.threadId }) == true
         }
         do {
+            if let addressed = target.approvalTarget(approve: true) {
+                let deviceID: String? = if addressed.isLocal { nil } else {
+                    try await client.liveActivityApprovalPairingId()
+                }
+                guard isCurrent() else { return }
+                guard addressed.matchesPairing(savedConnectionID: client.connection.id, authenticatedDeviceID: deviceID) else {
+                    actionError = "Open the pairing that sent this approval to see its conversation."
+                    return
+                }
+            }
             var bot = state.bot(target.botId)
             let roomIsKnown = state.rooms.contains { $0.threadId == target.threadId }
             if !roomIsKnown, bot == nil || (wantsExactCard && bot.map(ownsTarget) != true) {

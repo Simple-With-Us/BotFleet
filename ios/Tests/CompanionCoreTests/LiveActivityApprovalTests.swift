@@ -68,6 +68,57 @@ final class LiveActivityApprovalTests: XCTestCase {
         XCTAssertTrue(attempts.begin(remote, pairedConnectionID: "other-saved-pairing"))
     }
 
+    func testColdFallbackResolvesTheExactPairedCardWithOneOfferedVerdict() throws {
+        var fleet = try fixtureFleet()
+        let bot = try XCTUnwrap(fleet.bots.first)
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo([
+            "botId": bot.id, "threadId": bot.threadId, "requestId": "ask", "kind": "approval",
+            "approvalPairingId": "origin-device"
+        ]))
+        let allow = try XCTUnwrap(target.approvalTarget(approve: true))
+        let deny = try XCTUnwrap(target.approvalTarget(approve: false))
+        let candidates = [("currently-selected", "different-device"), ("saved-at-launch", "origin-device")]
+        let matching = candidates.filter { allow.matchesPairing(savedConnectionID: $0.0, authenticatedDeviceID: $0.1) }
+        XCTAssertEqual(matching.map { $0.0 }, ["saved-at-launch"])
+
+        var card = pendingCard()
+        card.card?.options = ["Allow Once", "Deny"]
+        fleet.bots[0].activeLeafId = card.id
+        XCTAssertEqual(allow.answer(fleet: fleet, messages: [card]), .allow)
+        XCTAssertEqual(deny.answer(fleet: fleet, messages: [card]), .deny)
+
+        card.card?.options.append("Always Allow")
+        XCTAssertNil(allow.answer(fleet: fleet, messages: [card]))
+        XCTAssertEqual(deny.answer(fleet: fleet, messages: [card]), .deny)
+        card.card?.options.append("deny")
+        XCTAssertNil(deny.answer(fleet: fleet, messages: [card]))
+        card.card?.options = ["Deny"]
+        XCTAssertNil(allow.answer(fleet: fleet, messages: [card]))
+        card.card?.tool = nil
+        XCTAssertNil(deny.answer(fleet: fleet, messages: [card]))
+    }
+
+    func testBackgroundPermissionRejectsUnknownLabels() throws {
+        var fleet = try fixtureFleet()
+        let bot = try XCTUnwrap(fleet.bots.first)
+        var card = pendingCard()
+        fleet.bots[0].activeLeafId = card.id
+        let target = try XCTUnwrap(NotificationTarget(
+            botId: bot.id, threadId: bot.threadId, requestId: "ask", kind: "approval",
+            approvalPairing: .local("saved-at-launch")
+        ))
+        let notification = try XCTUnwrap(target.approvalTarget(approve: true))
+        for unknown in ["Deny and stop", "No", "Cancel"] {
+            card.card?.options = [unknown, "Deny"]
+            XCTAssertNil(try makeTarget(bot: bot, choice: unknown).answer(fleet: fleet, messages: [card]))
+            XCTAssertNil(notification.answer(fleet: fleet, messages: [card]))
+        }
+        for label in ["Allow", "Allow once", "Approve", "Always allow", "Yes"] {
+            XCTAssertEqual(LiveActivityApprovalTarget.backgroundPermissionAnswer(for: label), .allow)
+        }
+        XCTAssertEqual(LiveActivityApprovalTarget.backgroundPermissionAnswer(for: " dENY "), .deny)
+    }
+
     func testOnlyMatchingFreshServerReceiptConfirmsDelivery() throws {
         func receipt(_ json: String) throws -> LiveActivityApprovalReceipt {
             try JSONDecoder().decode(LiveActivityApprovalReceipt.self, from: Data(json.utf8))

@@ -93,6 +93,7 @@ test('sendAlert and sendLiveActivity enforce the one-sender rule and APNs header
   assert.equal(sent[0].headers['apns-priority'], '10');
   const alertBody = JSON.parse(sent[0].body);
   assert.equal(alertBody.aps.category, 'BOTFLEET_APPROVAL');
+  assert.equal(alertBody.approvalPairingId, 'd-1');
   assert.equal(alertBody.seq, 42);
 
   const okLive = await sender.sendLiveActivity({
@@ -194,6 +195,7 @@ test('dispatchHarnessNotification skips foreground SSE devices and sends Live Ac
     { deviceId: 'online-phone', pushToken: '1'.repeat(64), liveActivityToken: '2'.repeat(64) },
     { deviceId: 'bg-phone', pushToken: '3'.repeat(64), liveActivityToken: '4'.repeat(64) },
     { deviceId: 'other-bg-phone', liveActivityToken: '5'.repeat(64) },
+    { deviceId: 'alert-only-phone', pushToken: '6'.repeat(64) },
   ];
 
   const outcomes = await sender.dispatchHarnessNotification({
@@ -205,25 +207,52 @@ test('dispatchHarnessNotification skips foreground SSE devices and sends Live Ac
       botId: 'bot-1',
       botName: 'Forge',
       requestId: 'req-9',
+      approvalPairingId: 'from-harness',
     },
     seq: 88,
     targets,
     activeDeviceIds: ['online-phone'],
   });
 
-  assert.equal(outcomes.length, 3);
+  assert.equal(outcomes.length, 4);
   assert.deepEqual(outcomes.map((o) => [o.channel, o.deviceId, o.ok]), [
     ['alert', 'bg-phone', true],
+    ['alert', 'alert-only-phone', true],
     ['liveactivity', 'bg-phone', true],
     ['liveactivity', 'other-bg-phone', true],
   ]);
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 4);
+  const alerts = sent.filter((req) => req.headers['apns-push-type'] === 'alert');
+  assert.equal(alerts.length, 2);
+  for (const [digit, deviceId] of [['3', 'bg-phone'], ['6', 'alert-only-phone']]) {
+    const token = digit.repeat(64);
+    const alert = alerts.find((req) => req.path === `/3/device/${token}`);
+    assert.ok(alert);
+    const payload = JSON.parse(alert.body);
+    assert.equal(payload.approvalPairingId, deviceId);
+    assert.equal(payload.requestId, 'req-9');
+    assert.equal(alert.body.includes(token), false);
+  }
   const starts = sent.filter((req) => req.headers['apns-push-type'] === 'liveactivity');
   assert.equal(starts.length, 2);
   for (const [digit, deviceId] of [['4', 'bg-phone'], ['5', 'other-bg-phone']]) {
     const start = starts.find((req) => req.path === `/3/device/${digit.repeat(64)}`);
     assert.ok(start);
     assert.equal(JSON.parse(start.body).aps.attributes.approvalPairingId, deviceId);
+  }
+
+  for (const [kind, requestId] of [['approval', undefined], ['question', 'req-10'], ['done', 'req-11']]) {
+    const count = sent.length;
+    await sender.dispatchHarnessNotification({
+      notification: { kind, requestId, approvalPairingId: 'from-harness' },
+      targets: [targets[3]],
+    });
+    const deliveries = sent.slice(count);
+    assert.equal(deliveries.length, 1);
+    const payload = JSON.parse(deliveries[0].body);
+    assert.equal(payload.kind, kind);
+    assert.equal(payload.requestId, requestId);
+    assert.equal(Object.hasOwn(payload, 'approvalPairingId'), false);
   }
 });
 

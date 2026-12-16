@@ -1986,9 +1986,13 @@ public actor NativeCompanionServer {
         let targets = deviceRegistry.pushTokens().filter { !connectedDeviceIds.contains($0.deviceId) }
         guard !targets.isEmpty else { return seq }
 
-        let payload = Self.buildAPNsAlertPayload(notification: notification, seq: seq)
+        let basePayload = Self.buildAPNsAlertPayload(notification: notification, seq: seq)
         let priority = notification.isBlocking ? 10 : 5
         for entry in targets {
+            var payload = basePayload
+            if notification.kind == "approval", notification.requestId?.isEmpty == false {
+                payload["approvalPairingId"] = entry.deviceId
+            }
             do {
                 let request = try await provider.buildPushRequest(
                     deviceToken: entry.token,
