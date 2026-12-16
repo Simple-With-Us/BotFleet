@@ -1514,7 +1514,8 @@ public struct CompanionClient: Sendable {
         else {
             throw APIError.transport("That Live Activity token is not usable.")
         }
-        try await send(
+        // A redirect must never forward the device's start token.
+        try await approvalClient(dialing: connection).send(
             try makeRequest(
                 "POST",
                 "/api/companion/live-activity-token",

@@ -58,6 +58,7 @@ final class LiveActivityCoordinator {
     /// ActivityKit grants a short background window for a pushed activity's
     /// assets. An existing activity may already be present at cold launch.
     func observePushedActivities(session: Session) {
+        observePushToStartToken(on: session)
         Task { [weak self, weak session] in
             let updates = Activity<BotActivityAttributes>.activityUpdates
             for activity in Activity<BotActivityAttributes>.activities {
@@ -112,7 +113,6 @@ final class LiveActivityCoordinator {
 
     func attach(to session: Session) {
         self.session = session
-        observePushToStartToken(on: session)
         cancellable = session.$state.combineLatest(session.$liveActivityPairing)
             .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
             .sink { [weak self, weak session] _ in
@@ -181,17 +181,18 @@ final class LiveActivityCoordinator {
     /// running: the sidecar uses it to start an ActivityKit activity from an
     /// APNs push, which is the only way a Lock Screen card appears for a phone
     /// whose app has been killed.  ActivityKit mints it whether or not an
-    /// activity is running, so this is observed once at attach rather than per
-    /// activity.
-    ///
-    /// The sequence re-emits on rotation, so every value is posted and the last
-    /// one wins on the sidecar.
+    /// activity is running. Subscribe once at launch, including a launch
+    /// with no scene, and seed the session with the current system value.
     private func observePushToStartToken(on session: Session) {
         Task { [weak session] in
-            for await tokenData in Activity<BotActivityAttributes>.pushToStartTokenUpdates {
+            let updates = Activity<BotActivityAttributes>.pushToStartTokenUpdates
+            if let current = Activity<BotActivityAttributes>.pushToStartToken {
+                await session?.synchronizePushToStartToken(current.map { String(format: "%02x", $0) }.joined())
+            }
+            for await tokenData in updates {
                 guard let session else { return }
                 let hex = tokenData.map { String(format: "%02x", $0) }.joined()
-                await session.registerLiveActivityToken(hex, kind: .pushToStart)
+                await session.synchronizePushToStartToken(hex)
             }
         }
     }

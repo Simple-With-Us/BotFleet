@@ -513,6 +513,7 @@ final class Session: ObservableObject {
     private static let postedPushTokenKey = "companion.pushToken.postedByPairing"
     private static let legacyPostedPushTokenKey = "companion.pushToken.posted"
     private var devicePushToken: String?
+    private let pushToStartRegistration = PushToStartRegistration()
     private var pushRegistrationRunning = false
     private var pushRegistrationRequested = false
 
@@ -1449,6 +1450,7 @@ final class Session: ObservableObject {
                         status = .live
                         retryNotificationOnReadyRoute(route.transport)
                         Task { await self.registerDevicePushTokenIfNeeded() }
+                        Task { await self.synchronizePushToStartToken() }
                         // Remember what actually carried the stream for
                         // display and legacy ordering. Typed routes retain
                         // their explicit security priority next launch.
@@ -2495,15 +2497,12 @@ final class Session: ObservableObject {
         }
     }
 
-    /// Hand a Live Activity token to the sidecar.
-    ///
-    /// Quietly, and deliberately without the dedupe the device token gets.
-    /// ActivityKit's push-to-start sequence re-emits on rotation rather than
-    /// once per launch, so the repetition here is rotation being reported, not
-    /// a redundant POST — and a token the sidecar has not been told about is
-    /// an app that cannot be reached while it is dead.
-    func registerLiveActivityToken(_ hex: String, kind: LiveActivityTokenKind) async {
-        await perform(quietly: true) { try await $0.registerLiveActivityToken(hex, kind: kind) }
+    func synchronizePushToStartToken(_ token: String? = nil) async {
+        await pushToStartRegistration.synchronize(token: token) { hex in
+            guard self.status == .live, let client = self.client,
+                  self.hasPushTokenPairing(client.connection.id) else { return }
+            try await client.registerLiveActivityToken(hex, kind: .pushToStart)
+        }
     }
 
     private func rememberRejectedDraft(_ draft: RejectedSendDraft?, in origin: SendDestination) {

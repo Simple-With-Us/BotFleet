@@ -464,6 +464,57 @@ describe("MSP to ACP", () => {
   });
 
   it.each([
+    ["null entry", null],
+    ["primitive entry", "reject"],
+    ["missing ID", { decision: "denied" }],
+    ["numeric ID", { choiceId: 7, decision: "denied" }],
+    ["non-string decision", { choiceId: "other", decision: { kind: "denied" } }],
+    ["null scope", { choiceId: "other", decision: "approved", scope: null }],
+    ["conflicting aliases", { choiceId: "other", id: "deny", decision: "denied" }],
+    ["conflicting scope", { choiceId: "other", decision: "approved", scope: "session" }],
+    ["duplicate ID", { id: "server-allow", decision: "denied" }],
+  ] as const)("cancels the full menu when a valid Allow is mixed with a %s", (title, invalid) => {
+    const approvalId = `invalid-${title}`;
+    const [, request] = translateMspToAcp({
+      method: "approval/request",
+      params: {
+        sessionId: "affected-session", turnId: "affected-turn", approvalId, currentRequirementId: "current",
+        availableChoices: [{ choiceId: "server-allow", decision: "approved", scope: "once" }, invalid],
+      },
+    });
+    expect(request.params?.options).toEqual([]);
+    // The empty presentation tells ACP to cancel. A selected outcome must
+    // still be unable to authorize even if received for the empty menu.
+    const effect = translatePermissionAnswer(approvalId, {
+      id: request.id, result: { outcome: { outcome: "selected", optionId: "allow" } },
+    });
+    expect(effect.toMsp).toHaveLength(1);
+    expect(effect.toMsp[0]).toMatchObject({
+      method: "turn/cancel", params: { sessionId: "affected-session", turnId: "affected-turn" },
+    });
+    expect(effect.receiptAfterWrite).toBeUndefined();
+  });
+
+  it("accepts real choice metadata and does not infer a verdict from an unfamiliar decision", () => {
+    const approvalId = "sdk-choice-metadata";
+    const [, request] = translateMspToAcp({
+      method: "approval/request",
+      params: {
+        sessionId: "s", approvalId, currentRequirementId: "r",
+        availableChoices: [
+          { choiceId: "opaque-allow", decision: "approved", scope: "once", label: "Allow", acceptsFeedback: true },
+          { choiceId: "opaque-unsup", decision: "deniedPolicyAmendment", scope: "localPersistent", label: "Never Allow", rulePreview: "fixture" },
+        ],
+      },
+    });
+    expect(request.params?.options).toEqual([{ optionId: "allow", name: "Allow once", kind: "allow_once" }]);
+    const [decision] = translatePermissionAnswer(approvalId, {
+      id: request.id, result: { outcome: { outcome: "selected", optionId: "allow" } },
+    }).toMsp;
+    expect(decision?.params?.choiceId).toBe("opaque-allow");
+  });
+
+  it.each([
     ["missing menu", [], "allow"],
     ["description only", [{ choiceId: "opaque", label: "Allow once" }], "allow"],
     ["conflicting scope", [{ choiceId: "opaque", decision: "approved", scope: "session" }], "allow"],
@@ -738,6 +789,42 @@ describe("permission delivery receipts", () => {
     expect(forwarded.toAcp).toEqual([]);
     expect(forwarded.receiptAfterWrite).toEqual({ receipt: nextReceipt, requestId: next.id, optionId: "allow" });
     expect(translatePermissionAnswer(approvalId, answer(next.id, nextReceipt))).toEqual({ toMsp: [], toAcp: [] });
+  });
+
+  it.each([
+    { menu: null },
+    { menu: {} },
+    { menu: [{ choiceId: "opaque-once", decision: "approved", scope: "once" }, false] },
+  ])("cancels a malformed refresh and refuses the old receipt (%j)", ({ menu }) => {
+    const approvalId = "receipt-malformed-refresh";
+    const initial = ask(approvalId);
+    const initialReceipt = requireReceipt(initial.params?._meta?.botfleetPermissionReceipt);
+    const [cancel] = translateMspToAcp({
+      method: "approval/updated",
+      params: { approvalId, currentRequirementId: "stage-2", availableChoices: menu },
+    });
+    expect(cancel.id).not.toBe(initial.id);
+    expect(cancel.params?.options).toEqual([]);
+    const receipt = requireReceipt(cancel.params?._meta?.botfleetPermissionReceipt);
+    expect(translatePermissionAnswer(approvalId, answer(initial.id, initialReceipt))).toEqual({
+      toMsp: [], toAcp: [negative(initialReceipt, initial.id, "allow")],
+    });
+    expect(translateMspToAcp({
+      method: "approval/updated",
+      params: { approvalId, currentRequirementId: "stage-2", availableChoices: [{ id: "allow" }] },
+    })).toEqual([]);
+    const effect = translatePermissionAnswer(approvalId, {
+      id: cancel.id, result: { outcome: { outcome: "cancelled" }, _meta: { botfleetPermissionReceipt: receipt } },
+    });
+    expect(effect.toMsp).toHaveLength(1);
+    expect(effect.toMsp[0]).toMatchObject({ method: "turn/cancel", params: { sessionId: "receipt-session" } });
+    expect(effect.toAcp).toEqual([negative(receipt, cancel.id, null)]);
+    expect(effect.receiptAfterWrite).toBeUndefined();
+    // A replay of the original request cannot resurrect the invalid menu.
+    // Finish this presentation before the fixture reuses the same ID.
+    expect(ask(approvalId)).toBeUndefined();
+    const [closed] = translateMspToAcp({ method: "approval/resolved", params: { approvalId } });
+    expect(closed.params?.update).toMatchObject({ status: "failed" });
   });
 
   it("does not apply mismatched, substituted, cancelled or stale answers as delivered selections", () => {

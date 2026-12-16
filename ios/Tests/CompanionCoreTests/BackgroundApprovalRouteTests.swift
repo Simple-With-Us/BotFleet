@@ -75,6 +75,17 @@ final class BackgroundApprovalRouteTests: XCTestCase {
     }
 
     #if canImport(Network)
+    func testLiveActivityTokenRefusesRedirectFromForegroundClient() async throws {
+        let path = "/api/companion/live-activity-token"
+        let fixture = try ApprovalLoopbackServer(redirecting: [path])
+        defer { fixture.stop() }
+        let client = try await loopbackClient(fixture)
+        await expectRedirectRefused {
+            try await client.registerLiveActivityToken(String(repeating: "01", count: 32), kind: .pushToStart)
+        }
+        XCTAssertEqual(fixture.requests, [.init(method: "POST", path: path, authenticated: true)])
+    }
+
     func testBackgroundHealthProbeRejectsARealRedirect() async throws {
         let redirecting = try ApprovalLoopbackServer(redirecting: ["/api/health"])
         defer { redirecting.stop() }

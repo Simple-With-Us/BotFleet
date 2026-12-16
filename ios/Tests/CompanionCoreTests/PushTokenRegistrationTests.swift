@@ -4,6 +4,53 @@ import XCTest
 final class PushTokenRegistrationTests: XCTestCase {
     private let deviceToken = String(repeating: "ab", count: 32)
 
+    @MainActor
+    func testPushToStartBeforePairingReplaysOnConnectAndAfterFailure() async {
+        let registration = PushToStartRegistration()
+        var host: String?
+        var sent: [String] = []
+        func post(_ value: String) async throws {
+            guard let host else { return }
+            XCTAssertEqual(value, deviceToken)
+            sent.append(host)
+            if sent.count == 1 { throw URLError(.timedOut) }
+        }
+        await registration.synchronize(postToLivePairing: post)
+        await registration.synchronize(token: deviceToken, postToLivePairing: post)
+        XCTAssertTrue(sent.isEmpty)
+        host = "mac"
+        await registration.synchronize(postToLivePairing: post)
+        XCTAssertEqual(sent, ["mac"])
+        await registration.synchronize(postToLivePairing: post)
+        host = "server"
+        await registration.synchronize(postToLivePairing: post)
+        XCTAssertEqual(sent, ["mac", "mac", "server"])
+    }
+
+    @MainActor
+    func testPushToStartCoalescesRotationAndRechecksLiveHostAfterOldUnauthorizedResponse() async {
+        let registration = PushToStartRegistration()
+        let newest = String(repeating: "cd", count: 32)
+        var host = "mac"
+        var sent: [String] = []
+        await registration.synchronize(token: deviceToken) { value in
+            sent.append(host)
+            if sent.count == 1 {
+                XCTAssertEqual(value, deviceToken)
+                host = "server"
+                await registration.synchronize { _ in XCTFail("Parallel reconnect") }
+                await registration.synchronize(token: String(repeating: "99", count: 32)) { _ in
+                    XCTFail("Parallel rotation")
+                }
+                await registration.synchronize(token: newest) { _ in XCTFail("Parallel rotation") }
+                throw APIError.status(code: 401, message: "Former pairing")
+            }
+            XCTAssertEqual(value, newest)
+        }
+        XCTAssertEqual(sent, ["mac", "server"])
+        await registration.synchronize(token: newest) { _ in XCTFail("Duplicate initial token") }
+    }
+
     func testMacAndBridgeEachNeedOneSuccessfulRegistrationAcrossLaunches() throws {
         let mac = Connection(id: "mac", name: "Mac", host: "mac.example", port: 8810)
         let serverEndpoint = try XCTUnwrap(CompanionEndpoint.direct(host: "server.example", port: 8810, priority: 0))
