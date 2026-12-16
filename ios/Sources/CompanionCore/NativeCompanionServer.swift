@@ -2015,7 +2015,10 @@ public actor NativeCompanionServer {
             }
             let live = activity != nil
             guard let token = live ? starts[id] : alerts[id] else { continue }
-            let payload = activity ?? Self.buildAPNsAlertPayload(notification: notification, seq: seq)
+            var payload = activity ?? Self.buildAPNsAlertPayload(notification: notification, seq: seq)
+            if !live, card.isPermission {
+                payload["approvalPairingId"] = id
+            }
             do {
                 var request = try await provider.buildPushRequest(
                     deviceToken: token, payload: payload, pushType: live ? "liveactivity" : "alert",

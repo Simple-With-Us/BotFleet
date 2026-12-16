@@ -182,6 +182,7 @@ struct NativePairedApprovalRouteTests {
             #expect(fallback.pushType == "alert")
             let fallbackPayload = try #require(try JSONSerialization.jsonObject(with: fallback.body) as? [String: Any])
             #expect(fallbackPayload["requestId"] as? String == requestID)
+            #expect(fallbackPayload["approvalPairingId"] as? String == alertOnly.device.id)
 
             try await fixture.client.interrupt(botId: Self.botID, threadId: Self.threadID)
             try await fixture.waitUntilClosed(requestID)
