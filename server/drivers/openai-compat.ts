@@ -629,7 +629,12 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
       }
       if (options.length) catalog = stampMaxOutput({ default: options[0].id, options });
     };
-    if (apiKey || isCustomInstance) void fetchModels();
+    if (apiKey || isCustomInstance) {
+      void fetchModels().catch(() => {
+        // Keep the existing catalog and avoid logging provider request material.
+        console.warn("[openai-compat] Initial model discovery failed.");
+      });
+    }
 
     const sendTurn = async (turn: SendTurnInput) => {
       const { threadId } = turn;

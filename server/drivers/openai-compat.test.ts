@@ -682,6 +682,26 @@ describe("OpenAICompatDriver tool steps", () => {
     await inst.dispose();
   });
 
+  it("contains an unexpected startup discovery failure without logging request material", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(AbortSignal, "timeout").mockImplementationOnce(() => {
+      throw new Error("private provider details");
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [{ id: "recovered" }] })));
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "fixture-discovery", displayName: "Local Fixture", enabled: true,
+      config: { url: "http://127.0.0.1:1234/v1", apiKeyEnv: "FIXTURE_KEY" }, environment: {},
+    });
+    try {
+      await vi.waitFor(() => expect(warning).toHaveBeenCalledWith("[openai-compat] Initial model discovery failed."));
+      expect(JSON.stringify(warning.mock.calls)).not.toContain("private provider details");
+      await instance.refreshModels?.();
+      expect(instance.models.options.map((option) => option.id)).toEqual(["recovered"]);
+    } finally {
+      await instance.dispose();
+    }
+  });
+
   it("preserves native LM Studio windows under the exact compatible model IDs", async () => {
     const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
