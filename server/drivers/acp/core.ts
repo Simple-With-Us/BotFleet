@@ -111,6 +111,27 @@ import {
 
 const acpNonemptyString = z.string().min(1);
 
+// Validate the transport envelope before logging, rearming timers or
+// dispatching. Vendor-specific payloads are checked by their own handlers.
+const acpIncomingFrame = z.object({
+  jsonrpc: z.literal("2.0").optional(),
+  id: z.union([z.string().min(1).max(4096), z.number().int()]).optional(),
+  method: z.string().min(1).max(256).optional(),
+  params: z.object({ _meta: z.object({ isReplay: z.boolean().optional() }).passthrough().nullish() })
+    .passthrough().nullish(),
+  result: z.unknown().optional(),
+  error: z.object({
+    message: z.string().optional(), code: z.union([z.number(), z.string()]).optional(), data: z.unknown().optional(),
+  }).passthrough().nullish(),
+}).passthrough().refine((frame) => frame.method !== undefined
+  ? frame.result === undefined && frame.error === undefined
+  : frame.id !== undefined && (frame.result !== undefined) !== (frame.error != null));
+const acpPermissionDelivery = z.object({
+  receipt: z.uuid(), requestId: z.union([z.string(), z.number()]),
+  delivered: z.boolean(), optionId: z.string().nullable(), reason: z.literal("failed").optional(),
+});
+type AcpPermissionDelivery = z.infer<typeof acpPermissionDelivery>;
+
 const acpSessionSetModelParams = z.object({ modelId: acpNonemptyString }).passthrough();
 /** A session/update notification's envelope.  Bounded on the fields the
  *  handler reads straight off the wire (sessionId, sessionUpdate,
@@ -1266,7 +1287,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const asks = new Map<string, FinishPermission>();
         // A bridge can consume an ACP answer locally (for example to re-ask a
         // superseded Muse requirement). Its stdin alone is not the final hop.
-        const deliveries = new Map<string, (params?: unknown) => void>();
+        const deliveries = new Map<string, (params?: AcpPermissionDelivery) => void>();
         // Tool calls that started but have not reported completed/failed yet.
         // A long quiet build is work, not a wedge — the idle guard consults
         // this the same way it consults `asks`.
@@ -1344,16 +1365,12 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             clearTimeout(timer);
             resolve(status);
           };
-          const accept = (params?: unknown) => {
+          const accept = (params?: AcpPermissionDelivery) => {
             if (params === undefined) return finishDelivery("unconfirmed");
-            const parsed = z.object({
-              requestId: z.union([z.string(), z.number()]),
-              delivered: z.boolean(), optionId: z.string().nullable(), reason: z.literal("failed").optional(),
-            }).safeParse(params);
-            if (!parsed.success || parsed.data.requestId !== id) return;
-            if (parsed.data.reason === "failed") return finishDelivery("unconfirmed");
-            if (!parsed.data.delivered) return finishDelivery("declined");
-            if (parsed.data.optionId === optionId) finishDelivery("sent");
+            if (params.requestId !== id) return;
+            if (params.reason === "failed") return finishDelivery("unconfirmed");
+            if (!params.delivered) return finishDelivery("declined");
+            if (params.optionId === optionId) finishDelivery("sent");
           };
           const timer = setTimeout(() => finishDelivery("unconfirmed"), PERMISSION_REPLY_WRITE_TIMEOUT_MS);
           deliveries.set(receipt, accept);
@@ -1840,9 +1857,10 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
          *  sessionId → collected reply text.  Entries stay after the summary
          *  lands so a late chunk is swallowed rather than leaked. */
         const summarySessions = new Map<string, { text: string }>();
-        const handleNotification = (msg: any) => {
+        const handleNotification = (msg: z.infer<typeof acpIncomingFrame>) => {
           if (msg.method === "_botfleet/permission_delivery") {
-            deliveries.get(msg.params?.receipt)?.(msg.params);
+            const delivery = acpPermissionDelivery.safeParse(msg.params);
+            if (delivery.success) deliveries.get(delivery.data.receipt)?.(delivery.data);
             return;
           }
           // Vendor side-channels (e.g. grok's `_x.ai/*`) are teed to the
@@ -2084,9 +2102,11 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             const line = buf.slice(0, nl);
             buf = buf.slice(nl + 1);
             if (!line.trim()) continue;
-            let msg: any;
+            let msg: z.infer<typeof acpIncomingFrame>;
             try {
-              msg = JSON.parse(line);
+              const frame = acpIncomingFrame.safeParse(JSON.parse(line));
+              if (!frame.success) continue;
+              msg = frame.data;
             } catch {
               continue;
             }
@@ -2102,9 +2122,14 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             // idle deadline restarts here; only total silence trips one.
             for (const pend of rpcPending.values()) pend.armIdle();
             if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
-              const pend = rpcPending.get(msg.id);
+              // Outbound requests use numeric IDs. Never coerce a provider's
+              // string ID into the ID of an unrelated pending request.
+              const response = z.number().safeParse(msg.id);
+              if (!response.success) continue;
+              const responseID = response.data;
+              const pend = rpcPending.get(responseID);
               if (pend) {
-                rpcPending.delete(msg.id);
+                rpcPending.delete(responseID);
                 if (pend.timer) clearTimeout(pend.timer);
                 pend.clearIdle();
                 if (msg.error) {

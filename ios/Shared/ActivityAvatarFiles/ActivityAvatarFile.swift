@@ -5,44 +5,186 @@ import Darwin
 import Glibc
 #endif
 
-/// Both the widget and the app use this reader for the pairing marker and stills.
-/// Pin the cache directory and reject substitutions before reading any bytes.
-enum ActivityAvatarFile {
-    static func read(_ url: URL, limit: Int) -> Data? {
-        guard url.isFileURL, (1...65_536).contains(limit) else { return nil }
-        let parent = url.deletingLastPathComponent().path
-        let name = url.lastPathComponent
-        guard !name.isEmpty, !name.contains("/"), !name.utf8.contains(0), !parent.utf8.contains(0) else { return nil }
-        let directory = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard directory >= 0 else { return nil }
-        defer { close(directory) }
+/// Keeps avatar reads and cleanup within the cache under the system's app-group root.
+struct ActivityAvatarFile {
+    static let directoryName = "live-activity-avatars-v1"
+    static let markerName = "active.json"
 
-        var listed = stat()
-        guard fstatat(directory, name, &listed, AT_SYMLINK_NOFOLLOW) == 0,
-              listed.st_mode & S_IFMT == S_IFREG, listed.st_nlink == 1,
-              listed.st_size > 0, listed.st_size <= limit else { return nil }
-        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    let container: URL
+
+    var directory: URL { container.appendingPathComponent(Self.directoryName, isDirectory: true) }
+
+    func prepareDirectory() -> Bool {
+        withDirectory(create: true) { _ in true } ?? false
+    }
+
+    func read(_ name: String, limit: Int) -> Data? {
+        guard name == Self.markerName || Self.isAvatarName(name), (1...65_536).contains(limit) else { return nil }
+        return withDirectory { cache in
+            guard let entry = cache.list(name), entry.info.st_size > 0, entry.info.st_size <= limit else { return nil }
+            return cache.withFile(entry) { fd in
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                guard let data = try? handle.read(upToCount: limit + 1), data.count == entry.info.st_size,
+                      cache.hasCurrentIdentity(entry, opened: fd) else { return nil }
+                return data
+            }
+        }
+    }
+
+    func removeAvatar(_ name: String) {
+        guard Self.isAvatarName(name) else { return }
+        _ = withDirectory { cache in cache.list(name).map { cache.remove($0) } }
+    }
+
+    func trim(keeping limit: Int) {
+        _ = withDirectory { cache in
+            let oldest = cache.images().sorted { $0.modified < $1.modified }
+            for entry in oldest.prefix(max(0, oldest.count - max(0, limit))) { _ = cache.remove(entry) }
+            return true
+        }
+    }
+
+    @discardableResult
+    func deactivate() -> Bool {
+        withDirectory { cache in
+            // Revoke readers before unlinking the known image names. Leave
+            // the directory and any unrelated entries in place.
+            if let marker = cache.list(Self.markerName) {
+                guard cache.remove(marker) else { return false }
+            } else {
+                var existing = stat()
+                guard fstatat(cache.fd, Self.markerName, &existing, AT_SYMLINK_NOFOLLOW) != 0,
+                      errno == ENOENT else { return false }
+            }
+            for entry in cache.images() { _ = cache.remove(entry) }
+            return cache.isCurrent()
+        } ?? false
+    }
+
+    private static func isAvatarName(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        guard bytes.count == 142, bytes[36] == 45, bytes[73] == 45, bytes.suffix(4).elementsEqual(".png".utf8)
+        else { return false }
+        let generation = String(decoding: bytes[0..<36], as: UTF8.self)
+        let id = String(decoding: bytes[37..<73], as: UTF8.self)
+        return UUID(uuidString: generation)?.uuidString == generation && UUID(uuidString: id)?.uuidString == id
+            && bytes[74..<138].allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private func withDirectory<T>(create: Bool = false, _ action: (Directory) -> T?) -> T? {
+        guard container.isFileURL, let root = Self.openContainer(container.path) else { return nil }
+        defer { close(root) }
+        if create, mkdirat(root, Self.directoryName, mode_t(S_IRWXU)) != 0, errno != EEXIST { return nil }
+        let fd = openat(root, Self.directoryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close() }
+        defer { close(fd) }
+        let cache = Directory(containerPath: container.path, root: root, fd: fd)
+        guard cache.isCurrent() else { return nil }
+        return action(cache)
+    }
 
-        func isCurrentFile() -> Bool {
-            var opened = stat()
-            var current = stat()
+    private static func openContainer(_ path: String) -> Int32? {
+        // The app-group API supplies the root. Only the cache and its entries
+        // live under writable app control. Never resolve a link at the root.
+        let parts = path.split(separator: "/")
+        guard path.hasPrefix("/"), !parts.isEmpty, !path.utf8.contains(0),
+              parts.allSatisfy({ $0 != "." && $0 != ".." }) else { return nil }
+        let fd = open("/" + parts.joined(separator: "/"), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var folder = stat()
+        guard fstat(fd, &folder) == 0, folder.st_uid == geteuid() else {
+            close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    private struct Entry {
+        let name: String
+        let info: stat
+
+        var modified: TimeInterval {
+            #if canImport(Darwin)
+            let stamp = info.st_mtimespec
+            #else
+            let stamp = info.st_mtim
+            #endif
+            return TimeInterval(stamp.tv_sec) + TimeInterval(stamp.tv_nsec) / 1_000_000_000
+        }
+    }
+
+    private struct Directory {
+        let containerPath: String
+        let root: Int32
+        let fd: Int32
+
+        func isCurrent() -> Bool {
+            guard let reopened = ActivityAvatarFile.openContainer(containerPath) else { return false }
+            defer { close(reopened) }
+            var oldRoot = stat()
+            var currentRoot = stat()
             var folder = stat()
             var currentFolder = stat()
-            return fstat(fd, &opened) == 0 && fstat(directory, &folder) == 0
-                && lstat(parent, &currentFolder) == 0
-                && currentFolder.st_dev == folder.st_dev && currentFolder.st_ino == folder.st_ino
-                && fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) == 0
-                && opened.st_mode & S_IFMT == S_IFREG && opened.st_nlink == 1
-                && opened.st_dev == listed.st_dev && opened.st_ino == listed.st_ino
-                && opened.st_dev == current.st_dev && opened.st_ino == current.st_ino
-                && opened.st_size == listed.st_size && current.st_nlink == 1
+            return fstat(root, &oldRoot) == 0 && fstat(reopened, &currentRoot) == 0
+                && sameIdentity(oldRoot, currentRoot)
+                && fstat(fd, &folder) == 0 && folder.st_uid == geteuid()
+                && fstatat(root, ActivityAvatarFile.directoryName, &currentFolder, AT_SYMLINK_NOFOLLOW) == 0
+                && currentFolder.st_mode & S_IFMT == S_IFDIR && sameIdentity(folder, currentFolder)
         }
 
-        guard isCurrentFile(), let data = try? handle.read(upToCount: limit + 1),
-              data.count == listed.st_size, isCurrentFile() else { return nil }
-        return data
+        func list(_ name: String) -> Entry? {
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, isOwnedFile(info) else { return nil }
+            return Entry(name: name, info: info)
+        }
+
+        func images() -> [Entry] {
+            let iteratorFD = dup(fd)
+            guard iteratorFD >= 0 else { return [] }
+            guard let iterator = fdopendir(iteratorFD) else {
+                close(iteratorFD)
+                return []
+            }
+            defer { closedir(iterator) }
+            var entries: [Entry] = []
+            while let row = readdir(iterator) {
+                let name = withUnsafeBytes(of: &row.pointee.d_name) { buffer in
+                    String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+                }
+                if ActivityAvatarFile.isAvatarName(name), let entry = list(name) { entries.append(entry) }
+            }
+            return entries
+        }
+
+        func withFile<T>(_ entry: Entry, _ action: (Int32) -> T?) -> T? {
+            let opened = openat(fd, entry.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard opened >= 0 else { return nil }
+            defer { close(opened) }
+            guard hasCurrentIdentity(entry, opened: opened) else { return nil }
+            return action(opened)
+        }
+
+        func hasCurrentIdentity(_ entry: Entry, opened: Int32) -> Bool {
+            var actual = stat()
+            guard isCurrent(), fstat(opened, &actual) == 0, isOwnedFile(actual),
+                  sameIdentity(entry.info, actual), entry.info.st_size == actual.st_size,
+                  let current = list(entry.name) else { return false }
+            return sameIdentity(actual, current.info) && current.info.st_size == actual.st_size
+        }
+
+        func remove(_ entry: Entry) -> Bool {
+            // The final identity check is adjacent to descriptor-relative
+            // unlink. Even a late substitution cannot cause link traversal
+            // or recursive removal of a directory.
+            withFile(entry) { _ in unlinkat(fd, entry.name, 0) == 0 } ?? false
+        }
+
+        private func isOwnedFile(_ file: stat) -> Bool {
+            file.st_mode & S_IFMT == S_IFREG && file.st_uid == geteuid() && file.st_nlink == 1
+        }
+
+        private func sameIdentity(_ lhs: stat, _ rhs: stat) -> Bool {
+            lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino
+        }
     }
 }

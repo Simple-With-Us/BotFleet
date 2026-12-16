@@ -145,6 +145,12 @@ async function runStep(step: Json): Promise<Json> {
         const optionId = answer.result?.outcome?.optionId;
         const delivery = (params: Json) => out({ jsonrpc: "2.0", method: "_botfleet/permission_delivery", params });
         const valid = { requestId: answer.id, receipt: echoed, optionId, delivered: true };
+        // These malformed frames must not acknowledge or consume the real ask.
+        out(null);
+        out({ jsonrpc: "2.0", method: ["_botfleet/permission_delivery"], params: valid });
+        out({ jsonrpc: "1.0", method: "_botfleet/permission_delivery", params: valid });
+        out({ jsonrpc: "2.0", method: "_botfleet/permission_delivery", params: valid, result: {} });
+        delivery({ ...valid, delivered: "true" });
         delivery({ ...valid, requestId: String(answer.id) });
         delivery({ ...valid, receipt: crypto.randomUUID() });
         delivery({ ...valid, optionId: "wrong" });
@@ -202,6 +208,10 @@ rl.on("line", async (line) => {
     case "initialize":
       dump.clientCapabilities = msg.params?.clientCapabilities ?? null;
       save();
+      // Neither a mismatched ID type nor a contradictory response may
+      // consume the real initialize request.
+      out({ jsonrpc: "2.0", id: String(msg.id), error: { code: -32600, message: "wrong ID type" } });
+      out({ jsonrpc: "2.0", id: msg.id, result: {}, error: { code: -32600, message: "ambiguous response" } });
       out({
         jsonrpc: "2.0",
         id: msg.id,
