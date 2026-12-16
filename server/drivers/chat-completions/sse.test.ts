@@ -55,6 +55,11 @@ describe("chat-completions SSE framing", () => {
     expect((await collect(fromChunks([encoder.encode(text)]))).frames).toEqual([{ last: true }]);
   });
 
+  it("delivers only validated objects after invalid and non-object input", async () => {
+    const text = 'data: {bad}\n\ndata: []\n\ndata: null\n\ndata: 42\n\ndata: {"ok":true}\n\n';
+    expect((await collect(fromChunks([encoder.encode(text)]))).frames).toEqual([{ ok: true }]);
+  });
+
   it("settles on the done sentinel even when the upstream socket stays open", async () => {
     const cancel = vi.fn();
     const body = new ReadableStream<Uint8Array>({

@@ -27,6 +27,9 @@ describe("conversation image order and attachment trust", () => {
   });
 
   it("never turns remote URLs, unsafe paths or arbitrary filenames into local image reads", () => {
+    for (const separator of ["\u0085", "\u2028", "\u2029"]) {
+      expect(messageImages("one", ["/disk" + separator + "/attachments/" + png])).toEqual([]);
+    }
     const paths = [
       `https://example.invalid/attachments/${png}`,
       `//example.invalid/attachments/${png}`,

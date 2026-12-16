@@ -6,11 +6,13 @@ import { z } from "zod";
 const MAX_FRAME_CHARS = 1_048_576;
 
 const FrameSchema = z.looseObject({});
-type Frame = z.output<typeof FrameSchema>;
+type Frame = z.infer<typeof FrameSchema>;
 
 function parseFrame(data: string): Frame | undefined {
   try {
-    return FrameSchema.safeParse(JSON.parse(data)).data;
+    const parsed = FrameSchema.safeParse(JSON.parse(data));
+    if (!parsed.success) return undefined;
+    return parsed.data;
   } catch {
     // A malformed frame contributes no provider output.
   }

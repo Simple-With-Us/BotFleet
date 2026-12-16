@@ -42,7 +42,9 @@ public struct ConversationImage: Hashable, Identifiable, Sendable {
     /// Restrict new previews to stored attachment paths rather than letting a
     /// URL or an unrelated disk path name an image with the same basename.
     public static func attachmentFetchPath(_ path: String) -> String? {
-        guard !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        guard !path.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0) || [0x85, 0x2028, 0x2029].contains($0.value)
+        }) else { return nil }
         let normalized: String
         if path.hasPrefix("/"), !path.contains("\\") {
             normalized = path

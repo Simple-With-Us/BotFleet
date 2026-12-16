@@ -6,7 +6,7 @@ const GENERATED_IMAGE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-
 export type ConversationImage = { id: string; src: string; name: string };
 
 function storedImage(path: string) {
-  if (path.length > 4096 || /[\r\n\t]/.test(path)) return;
+  if (path.length > 4096 || /[\p{Cc}\u2028\u2029]/u.test(path)) return;
   const normal = path.replaceAll("\\", "/");
   if (!/^(?:[A-Za-z]:)?\/(?!\/)/.test(normal)) return;
   const parts = normal.split("/");

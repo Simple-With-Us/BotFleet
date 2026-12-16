@@ -33,6 +33,9 @@ final class ConversationImageReliabilityTests: XCTestCase {
     func testPreviewsUseRegisteredAttachmentNamesAndNeverUseURLOrTraversal() {
         let name = "6ed0427d-39d9-4bab-9ad5-49a6c38fc624.png"
         XCTAssertEqual(ConversationImage.attachmentFetchPath(image), "/api/attachments/\(name)")
+        for separator in ["\u{85}", "\u{2028}", "\u{2029}"] {
+            XCTAssertNil(ConversationImage.attachmentFetchPath("/fixture\(separator)/attachments/\(name)"))
+        }
         XCTAssertEqual(ConversationImage.attachmentFetchPath("C:\\BotFleet\\attachments\\\(name)"), "/api/attachments/\(name)")
         for path in ["https://example.invalid/attachments/\(name)", "//example/attachments/\(name)",
                      "/fixture/../attachments/\(name)", "/fixture/photos/\(name)", "/fixture/attachments/logo.png"] {
