@@ -82,6 +82,12 @@ public struct MacRootView: View {
         .sheet(item: $session.teamImportTarget) { target in
             MacImportBotsSheet(target: target)
         }
+        .sheet(item: Binding(
+            get: { session.skillReview },
+            set: { if $0 == nil { session.dismissSkillReview() } }
+        )) { review in
+            MacConversationSkillReviewSheet(review: review)
+        }
         .onAppear {
             #if os(macOS)
             session.registerSettingsSceneOpener { openSettings() }
@@ -1859,10 +1865,18 @@ struct MacComposerBar: View {
     let onFind: () -> Void
 
     private var canSend: Bool {
-        !showsCommands && session.composerTarget == target && session.canSubmitMessage && !emptySideQuestion && (
+        guard !showsCommands, session.composerTarget == target else { return false }
+        if let skillReviewCommand {
+            return skillReviewCommand == .review && session.canReviewConversationSkills
+        }
+        return session.canSubmitMessage && !emptySideQuestion && (
             !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !session.composerDraft(for: target).attachments.isEmpty
         )
+    }
+
+    private var skillReviewCommand: MacConversationSkillReview.Command? {
+        MacConversationSkillReview.command(in: inputText)
     }
 
     /// The question a `/btw ` line carries, when the window can ask one.
@@ -1879,6 +1893,7 @@ struct MacComposerBar: View {
     }
 
     private var sendLabel: String {
+        if skillReviewCommand != nil { return "Review Conversation for Skills" }
         if sideQuestion != nil { return "Ask Side Question" }
         if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
             return session.busySendMode == .steer ? "Steer Turn" : "Queue Message"
@@ -1893,6 +1908,8 @@ struct MacComposerBar: View {
     }
 
     private var sendHelp: String {
+        if skillReviewCommand == .review { return "Open the skill review for this conversation" }
+        if skillReviewCommand == .hasArguments { return "Use /refine on its own" }
         if !session.status.isConnected { return "Reconnect to send messages" }
         if session.isNativeComposerArchived { return "Restore this conversation before sending" }
         if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
@@ -1910,7 +1927,12 @@ struct MacComposerBar: View {
     }
 
     private func submitComposer(busyDelivery: BusySendMode? = nil) {
-        guard !showsCommands, let submission = session.composerSubmission(for: target) else { return }
+        guard !showsCommands, session.composerTarget == target else { return }
+        if let skillReviewCommand {
+            if skillReviewCommand == .review { session.presentSkillReview(for: target) }
+            return
+        }
+        guard let submission = session.composerSubmission(for: target) else { return }
         if let question = sideQuestion {
             Task {
                 if await session.askSideQuestion(question, to: target) {
@@ -1944,6 +1966,18 @@ struct MacComposerBar: View {
                 Text("Add a question after /btw to ask beside the conversation.")
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .padding(.horizontal, 12)
+            }
+
+            if skillReviewCommand == .hasArguments {
+                Text("Use /refine on its own to open the skill review.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+            } else if skillReviewCommand == .review, !session.canReviewConversationSkills {
+                Text("Skill review is unavailable in this conversation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
             }
 
@@ -2033,7 +2067,7 @@ struct MacComposerBar: View {
                 .disabled(!canSend)
                 .keyboardShortcut(.return, modifiers: [.command])
                 .contextMenu {
-                    if canSend, session.canActOnQueuedSends, session.activeRoom == nil {
+                    if canSend, skillReviewCommand == nil, session.canActOnQueuedSends, session.activeRoom == nil {
                         if session.viewedThread == nil {
                             Button {
                                 submitComposer(busyDelivery: .steer)
