@@ -1689,6 +1689,10 @@ struct MacMessageBubbleView: View {
                             )
                         }
                     }
+                if let reference = MacSavedRecording(message: message, target: target) {
+                    MacSavedRecordingRow(reference: reference)
+                        .padding(.horizontal, isUser ? 11 : 13)
+                }
                 if let clips = message.audio, !clips.isEmpty {
                     MacVoiceClipRow(threadId: threadId, messageId: message.id, clips: clips)
                         .padding(.horizontal, isUser ? 11 : 13)
