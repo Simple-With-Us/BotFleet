@@ -9,7 +9,7 @@ struct AcpProcessRunnerDeadlineTests {
         case silentOnInitialize
         case hangOnSessionNew
         case hangOnPrompt
-        case streamChunksThenComplete(count: Int, intervalSeconds: TimeInterval)
+        case streamChunksThenComplete(count: Int, arms: AsyncStream<UInt64>, cancellations: AsyncStream<Void>)
     }
 
     private actor SessionLifecycleState {
@@ -129,16 +129,21 @@ struct AcpProcessRunnerDeadlineTests {
             case (.streamChunksThenComplete, "session/new"):
                 stdoutCont.yield(#"{"jsonrpc":"2.0","id":\#(id),"result":{"sessionId":"sess-stream-ok"}}"#)
 
-            case (.streamChunksThenComplete(let count, let intervalSeconds), "session/prompt"):
-                let sleepNs = UInt64(max(1_000_000, (intervalSeconds * 1_000_000_000).rounded()))
+            case (.streamChunksThenComplete(let count, let arms, let cancellations), "session/prompt"):
                 Task {
+                    var timers = arms.makeAsyncIterator()
+                    var cancelled = cancellations.makeAsyncIterator()
                     for index in 1...count {
-                        try? await Task.sleep(nanoseconds: sleepNs)
+                        guard let interval = await timers.next() else { return }
+                        if index > 1, await cancelled.next() == nil { return }
+                        #expect(interval == 140_000_000)
                         stdoutCont.yield(
                             #"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"chunk-\#(index) "}}}}"#
                         )
                     }
-                    try? await Task.sleep(nanoseconds: sleepNs)
+                    // Even the last chunk must have replaced the idle deadline.
+                    guard let finalInterval = await timers.next(), await cancelled.next() != nil else { return }
+                    #expect(finalInterval == 140_000_000)
                     stdoutCont.yield(#"{"jsonrpc":"2.0","id":\#(id),"result":{"stopReason":"end_turn"}}"#)
                 }
 
@@ -254,16 +259,23 @@ struct AcpProcessRunnerDeadlineTests {
 
     @Test("Streaming session/prompt renews its idle deadline across multiple chunks and completes cleanly")
     func streamingPromptRenewsIdleDeadline() async throws {
-        // 3 chunks spaced 0.06s apart (~0.24s total) exceeds the 0.14s idle bound,
-        // proving each inbound chunk resets the renewable idle timer.
+        // Release one chunk per timer arm, including the initial arm.  Missing
+        // any renewal prevents completion and the independent wall limit fails
+        // the test, regardless of how quickly the host schedules the producer.
+        let (arms, arm) = AsyncStream<UInt64>.makeStream()
+        let (cancellations, cancelled) = AsyncStream<Void>.makeStream()
+        defer {
+            arm.finish()
+            cancelled.finish()
+        }
         let launcher = ScriptedDeadlineLauncher(
-            mode: .streamChunksThenComplete(count: 3, intervalSeconds: 0.06)
+            mode: .streamChunksThenComplete(count: 3, arms: arms, cancellations: cancellations)
         )
         let deadlines = AcpRpcDeadlines(
-            initializeSeconds: 0.5,
-            sessionHandshakeSeconds: 0.5,
+            initializeSeconds: 10,
+            sessionHandshakeSeconds: 10,
             promptIdleSeconds: 0.14,
-            promptWallSeconds: 2.0
+            promptWallSeconds: 10
         )
         let runner = AcpProcessRunner(
             harnessKind: .mcode,
@@ -271,9 +283,21 @@ struct AcpProcessRunnerDeadlineTests {
             deadlines: deadlines
         )
 
-        let stream = try await runner.sendTurn(
-            input: TurnInput(threadId: "t-prompt-stream", botId: "bot-mcode", prompt: "hello")
-        )
+        let stream = try await AcpPromptIdleTimer.$sleep.withValue({ interval in
+            arm.yield(interval)
+            // Renewal cancels the previous wait.  The silent-child test above
+            // exercises actual expiration with the production sleeper.
+            await withTaskCancellationHandler {
+                // Simulate a sleeper that can return normally after cancellation.
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+            } onCancel: {
+                cancelled.yield(())
+            }
+        }) {
+            try await runner.sendTurn(
+                input: TurnInput(threadId: "t-prompt-stream", botId: "bot-mcode", prompt: "hello")
+            )
+        }
         var events: [TurnEvent] = []
         for await event in stream {
             events.append(event)

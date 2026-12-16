@@ -2,6 +2,17 @@ import XCTest
 @testable import CompanionCore
 
 final class CrossPlatformProfileSettingsTests: XCTestCase {
+    func testLocalComputerBypassKeepsAnExplicitOffDistinctFromNoChange() throws {
+        let fields = CrossPlatformProfileSettings.companionPatchFields
+        XCTAssertTrue(fields.contains("bypassLocalComputer"))
+        XCTAssertFalse(fields.contains("section"))
+        for value in [true, false, nil] as [Bool?] {
+            let data = try JSONEncoder().encode(BotProfilePatch(bypassLocalComputer: value))
+            let body = try JSONDecoder().decode([String: Bool].self, from: data)
+            XCTAssertEqual(body, value.map { ["bypassLocalComputer": $0] } ?? [:])
+        }
+    }
+
     func testComputerGrantRowsAreReadOnlyOnPhone() {
         let rows = CrossPlatformProfileSettings.computerGrantRows(computers: ["local", "cloud"])
         XCTAssertEqual(rows.count, 3)

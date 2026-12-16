@@ -3979,6 +3979,34 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         fleetActionErrorMessage = nil
     }
 
+    private func skillAccess(for target: MacBotEditorTarget) -> Result<(CompanionClient, String), MacBotActionError> {
+        guard connectionGeneration == target.generation, status.isConnected else {
+            return .failure(.connectionChanged)
+        }
+        guard let botId = target.bot?.id, state.bot(botId) != nil else {
+            return .failure(.botUnavailable)
+        }
+        guard let harnessClient else { return .failure(.skillsUnavailable) }
+        return .success((harnessClient, botId))
+    }
+
+    func botSkillsUnavailableReason(for target: MacBotEditorTarget) -> String? {
+        if case .failure(let error) = skillAccess(for: target) { return error.localizedDescription }
+        return nil
+    }
+
+    func withBotSkills<Value>(
+        for target: MacBotEditorTarget,
+        _ operation: (CompanionClient, String) async throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        let (client, botId) = try skillAccess(for: target).get()
+        let value = try await operation(client, botId)
+        try Task.checkCancellation()
+        _ = try skillAccess(for: target).get()
+        return value
+    }
+
     /// Change the model for the conversation on screen, from its header.
     /// When the thread carries its own selection, the choice rewrites that
     /// override through the task route; otherwise it writes the bot's saved
