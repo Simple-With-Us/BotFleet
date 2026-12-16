@@ -67,7 +67,7 @@ import { ReplyQuote } from "./ReplyQuote";
 import { ConnectorCard } from "./ConnectorCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { SignInRequestCard } from "./SignInRequestCard";
-import { AttachedFileChips, AttachedImageGallery } from "./AttachmentPreview";
+import { AttachedFileChips, AttachedImageGallery, ConversationImagePreview } from "./AttachmentPreview";
 import { ModelPicker } from "./ModelPicker";
 import { RenameTitle } from "./RenameTitle";
 import { ThreadStatsBar } from "./ThreadStatsBar";
@@ -354,7 +354,7 @@ function Bubble({
   const voiceSections = message.role === "bot" && message.kind === "text" ? splitVoiceSummary(text) : null;
   const cleanWritten = message.role === "bot" && message.kind === "text" ? stripVoiceSummaryTags(text) : text;
   const toImessageBody = !humanTyped && message.role === "bot" ? stripToImessagePrefix(cleanWritten) : null;
-  const attachedImages = humanTyped ? splitAttachedImages(text) : null;
+  const attachedImages = humanTyped && message.kind === "text" ? splitAttachedImages(text) : null;
   const visibleText = attachedImages?.display ?? cleanWritten;
   const copyContent = humanTyped ? visibleText : (toImessageBody ?? cleanWritten);
   const requestId = message.card?.requestId;
@@ -590,7 +590,7 @@ function Bubble({
           {humanTyped ? (
             <>
               {attachedImages && attachedImages.images.length > 0 && (
-                <AttachedImageGallery paths={attachedImages.images} />
+                <AttachedImageGallery messageId={message.id} paths={attachedImages.images} standalone={message.queued} />
               )}
               {attachedImages && attachedImages.files.length > 0 && (
                 <AttachedFileChips paths={attachedImages.files} />
@@ -1836,21 +1836,23 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
               </button>
             </div>
           )}
-          <MessagesList
-            bot={bot}
-            messages={windowedMessages}
-            transcript={messages}
-            editingId={editingId}
-            lastBotTextId={lastBotTextId}
-            emergingId={popping?.id}
-            canRetryLast={!bot.busy && Boolean(lastUserMessage)}
-            engine={state.instances.find((i) => i.instanceId === (bot.activeModelSelection ?? bot.modelSelection).instanceId)}
-            onStartEdit={startEdit}
-            onCancelEdit={cancelEdit}
-            onSubmitEdit={submitEdit}
-            onRegenerate={regenerate}
-            onReply={setReplyTo}
-          />
+          <ConversationImagePreview key={bot.threadId} messages={serverMessages} visible={!trajectoryOpen}>
+            <MessagesList
+              bot={bot}
+              messages={windowedMessages}
+              transcript={messages}
+              editingId={editingId}
+              lastBotTextId={lastBotTextId}
+              emergingId={popping?.id}
+              canRetryLast={!bot.busy && Boolean(lastUserMessage)}
+              engine={state.instances.find((i) => i.instanceId === (bot.activeModelSelection ?? bot.modelSelection).instanceId)}
+              onStartEdit={startEdit}
+              onCancelEdit={cancelEdit}
+              onSubmitEdit={submitEdit}
+              onRegenerate={regenerate}
+              onReply={setReplyTo}
+            />
+          </ConversationImagePreview>
           {laterCount === 0 && contextSession.note.show ? (
             <ContextNote
               pending={contextSession.pending}

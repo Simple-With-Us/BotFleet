@@ -34,7 +34,7 @@ import { ReplyQuote } from "./ReplyQuote";
 import { ConnectorCard } from "./ConnectorCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { SignInRequestCard } from "./SignInRequestCard";
-import { AttachedFileChips, AttachedImageGallery } from "./AttachmentPreview";
+import { AttachedFileChips, AttachedImageGallery, ConversationImagePreview } from "./AttachmentPreview";
 import { GroupCallButton, GroupCallOverlay } from "./GroupCallView";
 import { ReactionBar, ReactionChips } from "./Reactions";
 import { CopyButton } from "./CopyButton";
@@ -215,7 +215,7 @@ function GroupTextRow({
           {user ? (
             <>
               {attachedImages && attachedImages.images.length > 0 && (
-                <AttachedImageGallery paths={attachedImages.images} />
+                <AttachedImageGallery messageId={m.id} paths={attachedImages.images} standalone={m.queued} />
               )}
               {attachedImages && attachedImages.files.length > 0 && (
                 <AttachedFileChips paths={attachedImages.files} />
@@ -325,7 +325,7 @@ const Transcript = memo(function Transcript({
         const m = item.message;
         if (m.id === emergingId) return null;
         const user = m.role === "user" && !m.from?.botId;
-        const attachedImages = user && m.text ? splitAttachedImages(m.text) : null;
+        const attachedImages = user && m.kind === "text" && m.text ? splitAttachedImages(m.text) : null;
         const newCluster = !prev || prev.role !== m.role || prev.from?.botId !== m.from?.botId || newDay;
         const row =
           // a member can hit a permission ask mid-turn; without this the
@@ -1562,14 +1562,16 @@ export function GroupView({ group }: { group: Group }) {
               </button>
             </div>
           )}
-          <Transcript
-            group={group}
-            members={members}
-            messages={windowedMessages}
-            transcript={group.messages}
-            emergingId={popping?.id}
-            onReply={setReplyTo}
-          />
+          <ConversationImagePreview key={group.threadId} messages={group.messages}>
+            <Transcript
+              group={group}
+              members={members}
+              messages={windowedMessages}
+              transcript={group.messages}
+              emergingId={popping?.id}
+              onReply={setReplyTo}
+            />
+          </ConversationImagePreview>
           {laterCount > 0 && (
             <div className="flex justify-center">
               <button

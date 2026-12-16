@@ -507,12 +507,8 @@ export function splitAttachedImages(text: string): { display: string; images: st
     else files.push(path);
   };
   const display = text
-    .replace(/<attached-image\s+path="([^"]*)"\s*\/?>(?:\s*\n)?/g, (_match, raw: string) => {
-      take("image", unescapeAttachmentPath(raw));
-      return "";
-    })
-    .replace(/<attached-file\s+path="([^"]*)"\s*\/?>(?:\s*\n)?/g, (_match, raw: string) => {
-      take("file", unescapeAttachmentPath(raw));
+    .replace(/<attached-(image|file)\s+path="([^"]*)"\s*\/?>(?:\s*\n)?/g, (_match, kind: "image" | "file", raw: string) => {
+      take(kind, unescapeAttachmentPath(raw));
       return "";
     });
   return { display: display.trim(), images, files };
