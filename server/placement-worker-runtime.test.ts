@@ -567,7 +567,7 @@ describe("PlacementWorkerRuntime", () => {
 
   // A worker-leases.json exactly as the runtime wrote it before exit-file
   // settlement existed: the record gained no field, so it must still parse.
-  function orphanLease(jobId: string, pid: number | null) {
+  function orphanLease(jobId: string, pid: number | null, reportOutput?: true) {
     return {
       [jobId]: {
         jobId,
@@ -577,6 +577,7 @@ describe("PlacementWorkerRuntime", () => {
         command: "run-something",
         cwd: "/tmp",
         timeoutMs: 60_000,
+        reportOutput,
         spawnedAt: 500,
         pid,
       },
@@ -612,10 +613,12 @@ describe("PlacementWorkerRuntime", () => {
     return { ...env, runtime, remaining, spawnJob, stopJob };
   }
 
-  it("settles a dead lease from its exit file on restart: status 0 is completed", async () => {
+  it.each([true, false])("settles a dead lease with status 0 and includes output only with its stored grant (%s)", async (granted) => {
     const seen: Array<{ pid: number; jobId?: string }> = [];
-    const readExit = vi.fn(() => ({ exitCode: 0, signal: null }));
-    const { runtime, mockClient, spool, remaining } = restartedRuntime(orphanLease("job-done", 88888), {
+    const output = { text: "completed before the worker restarted\n", truncated: false };
+    const readExit = vi.fn(() => ({ exitCode: 0, signal: null, output }));
+    const stored = orphanLease("job-done", 88888, granted ? true : undefined);
+    const { runtime, mockClient, spool, remaining } = restartedRuntime(stored, {
       readExit,
       isProcessAlive: (pid, record) => {
         seen.push({ pid, jobId: record?.jobId });
@@ -637,6 +640,7 @@ describe("PlacementWorkerRuntime", () => {
       signal: null,
       endedAt: 2000,
       reason: undefined,
+      output: granted ? output : undefined,
     });
     expect(remaining()).toEqual([]);
     expect(spool.pending()).toEqual([]);
