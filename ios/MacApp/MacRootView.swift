@@ -40,6 +40,13 @@ public struct MacRootView: View {
             }
         }
         .navigationTitle(session.activeTitle)
+        .sheet(isPresented: $session.isPresentingChatFiles) {
+            if let connection = session.chatFileConnection {
+                MacChatFileLibraryView(connection: connection)
+                    .id(connection)
+            }
+        }
+        .onChange(of: session.chatFileConnection) { _, _ in session.isPresentingChatFiles = false }
         .sheet(isPresented: $session.isPresentingNewRoom) {
             MacNewRoomSheet()
         }
