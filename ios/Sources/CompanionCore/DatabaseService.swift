@@ -1813,27 +1813,33 @@ public actor DatabaseService {
         let groupId: String?
         let name: String
         var exportTitle: String? = nil
+        var taskTitle: String? = nil
     }
 
     typealias CompanionSearchHit = (message: Message, threadId: String, snippet: String, owner: CompanionSearchOwner)
+    private typealias ReadableSearchMatch = (record: MessageRecord, message: Message, snippet: String)
 
-    /// Keep the original ranked page for existing clients. The phone uses its
+    /// Keep the original ranked window for existing clients. The phone uses its
     /// openable rows, with bounded lookahead when filtering consumes that page.
     func companionSearch(
         query: String, inThread threadId: String?, limit: Int, snippetStart: String, snippetEnd: String
     ) throws -> (results: [DatabaseSearchResult], hits: [CompanionSearchHit]) {
+        try Task.checkCancellation()
         let search = try performSearch(
             query: query, inThread: threadId, limit: limit, snippetStart: snippetStart, snippetEnd: snippetEnd
         )
-        let results = search.matches.map { record, snippet in
+        let readable = try readableSearchMatches(
+            search.matches, query: query, snippetStart: snippetStart, snippetEnd: snippetEnd
+        )
+        let results = readable.map { record, message, snippet in
             DatabaseSearchResult(
                 id: record.id, threadId: record.threadId,
                 snippet: snippet.replacingOccurrences(of: snippetStart, with: "<b>")
                     .replacingOccurrences(of: snippetEnd, with: "</b>"),
-                content: record.content, createdAt: record.createdAt
+                content: message.text ?? "", createdAt: record.createdAt
             )
         }
-        let hits = try companionSearchHits(search.matches, query: query, snippetStart: snippetStart, snippetEnd: snippetEnd)
+        let hits = try companionSearchHits(readable)
         if hits.count == limit || search.matches.count < limit { return (results, hits) }
 
         // Global legacy search sorts by rank alone. Restart with a row ID
@@ -1849,7 +1855,10 @@ public actor DatabaseService {
                 query: query, inThread: threadId, limit: batchSize, snippetStart: snippetStart,
                 snippetEnd: snippetEnd, after: cursor, stableOrder: true
             )
-            let pageHits = try companionSearchHits(page.matches, query: query, snippetStart: snippetStart, snippetEnd: snippetEnd)
+            let readable = try readableSearchMatches(
+                page.matches, query: query, snippetStart: snippetStart, snippetEnd: snippetEnd
+            )
+            let pageHits = try companionSearchHits(readable)
             phoneHits.append(contentsOf: pageHits.prefix(limit - phoneHits.count))
             scanned += page.matches.count
             guard page.matches.count == batchSize, let next = page.last else { break }
@@ -1858,22 +1867,14 @@ public actor DatabaseService {
         return (results, phoneHits)
     }
 
-    private func companionSearchHits(
+    private func readableSearchMatches(
         _ matches: [(record: MessageRecord, snippet: String)], query: String, snippetStart: String, snippetEnd: String
-    ) throws -> [CompanionSearchHit] {
-        guard !matches.isEmpty else { return [] }
-        let threads = Dictionary(
-            matches.map { (Data($0.record.threadId.utf8), $0.record.threadId) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let owners = try companionConversationOwners(threadIDs: Array(threads.values))
+    ) throws -> [ReadableSearchMatch] {
         let candidates = matches.compactMap { record, snippet
-            -> (message: Message, threadId: String, snippet: String?, owner: CompanionSearchOwner)? in
-            guard NativeCompanionServer.isValidIdentifier(record.threadId), !record.id.isEmpty,
-                  !record.id.utf8.contains(0), record.id.utf8.count <= CompanionFieldLimits.messageId,
-                  let owner = owners[Data(record.threadId.utf8)],
-                  let message = NativeDesktopFleetSource.message(from: record) else { return nil }
-            return (message, record.threadId, message.text == record.content ? snippet : nil, owner)
+            -> (record: MessageRecord, message: Message, snippet: String?)? in
+            guard let message = NativeDesktopFleetSource.message(from: record),
+                  message.text?.isEmpty == false else { return nil }
+            return (record, message, message.text?.utf8.elementsEqual(record.content.utf8) == true ? snippet : nil)
         }
         // Imported rows can index a whole JSON envelope. Recheck its visible text
         // so the phone cannot display or match metadata that is not in the chat.
@@ -1884,9 +1885,25 @@ public actor DatabaseService {
         let visibleSnippets = try visibleTranscriptSnippets(
             query: query, candidates: legacyText, snippetStart: snippetStart, snippetEnd: snippetEnd
         )
-        return candidates.enumerated().compactMap { index, candidate -> CompanionSearchHit? in
+        return candidates.enumerated().compactMap { index, candidate -> ReadableSearchMatch? in
             guard let snippet = candidate.snippet ?? visibleSnippets[index] else { return nil }
-            return (candidate.message, candidate.threadId, snippet, candidate.owner)
+            return (candidate.record, candidate.message, snippet)
+        }
+    }
+
+    private func companionSearchHits(_ matches: [ReadableSearchMatch]) throws -> [CompanionSearchHit] {
+        guard !matches.isEmpty else { return [] }
+        let threads = Dictionary(
+            matches.map { (Data($0.record.threadId.utf8), $0.record.threadId) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let owners = try companionConversationOwners(threadIDs: Array(threads.values))
+        return matches.compactMap { record, message, snippet in
+            guard NativeCompanionServer.isValidIdentifier(record.threadId),
+                  record.threadId.utf8.count <= CompanionFieldLimits.searchThreadId, !record.id.isEmpty,
+                  !record.id.utf8.contains(0), record.id.utf8.count <= CompanionFieldLimits.messageId,
+                  let owner = owners[Data(record.threadId.utf8)] else { return nil }
+            return (message, record.threadId, snippet, owner)
         }
     }
 
@@ -1895,12 +1912,6 @@ public actor DatabaseService {
     ) throws -> [Data: CompanionSearchOwner] {
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
         let slots = threadIDs.indices.map { "?\($0 + 1)" }.joined(separator: ", ")
-        let retainedBots = forExport ? """
-            UNION ALL
-            SELECT threads.id, bots.id, bots.name, bots.raw_json, 'retainedBot', 1
-            FROM threads JOIN bots ON threads.bot_id = bots.id
-            WHERE threads.id IN (\(slots)) AND (bots.thread_id IS NULL OR bots.thread_id <> threads.id)
-            """ : ""
         let sql = """
         WITH owners AS (
             SELECT thread_id, id, name, raw_json AS payload, 'bot' AS kind, 1 AS unique_id
@@ -1913,7 +1924,10 @@ public actor DatabaseService {
             SELECT thread_id, id, '', settings_json, 'nativeRoom',
                 NOT EXISTS (SELECT 1 FROM rooms WHERE rooms.id = native_rooms.id)
             FROM native_rooms WHERE thread_id IN (\(slots))
-            \(retainedBots)
+            UNION ALL
+            SELECT threads.id, bots.id, bots.name, bots.raw_json, 'retainedBot', 1
+            FROM threads JOIN bots ON threads.bot_id = bots.id
+            WHERE threads.id IN (\(slots)) AND (bots.thread_id IS NULL OR bots.thread_id <> threads.id)
         )
         SELECT owners.*, threads.id IS NOT NULL, threads.bot_id, threads.title
         FROM owners LEFT JOIN threads ON threads.id = owners.thread_id;
@@ -1942,10 +1956,10 @@ public actor DatabaseService {
             let uniqueID = sqlite3_column_int(stmt, 5) != 0
             let hasThread = sqlite3_column_int(stmt, 6) != 0
             let threadBotID = sqlite3_column_text(stmt, 7).map { String(cString: $0) }
-            let storedTitle = forExport ? sqlite3_column_text(stmt, 8).flatMap { column -> String? in
+            let storedTitle = sqlite3_column_text(stmt, 8).flatMap { column -> String? in
                 let title = String(cString: column)
                 return title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title
-            } : nil
+            }
             step = sqlite3_step(stmt)
             guard seen.insert(key).inserted else {
                 owners.removeValue(forKey: key)
@@ -1958,10 +1972,13 @@ public actor DatabaseService {
                       let bot = try? decoder.decode(Bot.self, from: payload),
                       bot.id.utf8.elementsEqual(id.utf8),
                       kind == "retainedBot" || bot.threadId.utf8.elementsEqual(threadID.utf8) else { continue }
-                let title = forExport ? Self.exportTaskTitle(threadID, tasks: bot.tasks) : nil
-                let retainedTitle = kind == "retainedBot" && storedTitle != threadID ? storedTitle : nil
+                let title = Self.exportTaskTitle(threadID, tasks: bot.tasks)
+                let retainedTitle = kind == "retainedBot"
+                    && storedTitle?.utf8.elementsEqual(threadID.utf8) != true ? storedTitle : nil
+                let taskTitle = title ?? retainedTitle
                 owners[key] = CompanionSearchOwner(
-                    botId: id, groupId: nil, name: name, exportTitle: title ?? retainedTitle
+                    botId: id, groupId: nil, name: name,
+                    exportTitle: forExport ? taskTitle : nil, taskTitle: taskTitle
                 )
             case "room":
                 guard threadBotID == nil, let room = try? decoder.decode(Room.self, from: payload),
@@ -1975,7 +1992,7 @@ public actor DatabaseService {
                 guard hasThread, threadBotID == nil,
                       let settings = try? decoder.decode(NativeRoomSettings.self, from: payload) else { continue }
                 owners[key] = CompanionSearchOwner(
-                    botId: nil, groupId: id, name: settings.name, exportTitle: storedTitle
+                    botId: nil, groupId: id, name: settings.name, exportTitle: forExport ? storedTitle : nil
                 )
             default:
                 continue

@@ -40,7 +40,9 @@ final class MacConversationActionsTests: XCTestCase {
         bot: Bot?,
         threadId: String? = nil,
         canWrite: Bool = true,
-        versionGroups: MacVersionGroups? = nil
+        versionGroups: MacVersionGroups? = nil,
+        visibleTranscript: [Message]? = nil,
+        canReuseLocalPrompt: Bool = false
     ) -> MacConversationActionContext {
         MacConversationActionContext(
             message: message,
@@ -48,7 +50,9 @@ final class MacConversationActionsTests: XCTestCase {
             transcript: transcript,
             bot: bot,
             canWrite: canWrite,
-            versionGroups: versionGroups
+            versionGroups: versionGroups,
+            visibleTranscript: visibleTranscript,
+            canReuseLocalPrompt: canReuseLocalPrompt
         )
     }
 
@@ -277,6 +281,58 @@ final class MacConversationActionsTests: XCTestCase {
 
     // MARK: - Regenerate and retry
 
+    func testMacProjectsOnlyTheActiveBranchAndKeepsLoadedVersions() throws {
+        var bot = try makeBot(threadId: "thread")
+        let earlier = message(id: "earlier", role: .bot, at: 1)
+        let prompt = message(id: "prompt", at: 2, text: "Summarize this.", parentId: earlier.id)
+        let answer = message(id: "answer", role: .bot, at: 3, parentId: prompt.id)
+        let alternate = message(id: "alt", at: 4, text: "Translate this.", parentId: earlier.id)
+        let alternateAnswer = message(id: "alt-answer", role: .bot, at: 5, parentId: alternate.id)
+        bot.activeLeafId = answer.id
+        bot.messages = [earlier, prompt, answer, alternate, alternateAnswer]
+        var state = CompanionState()
+        state.hydrate(Fleet(bots: [bot], groups: []))
+        var projection = state.macConversationProjection(for: "thread")
+        XCTAssertEqual(projection.visible.map(\.id), [earlier.id, prompt.id, answer.id])
+        XCTAssertEqual(MacVersionGroups(transcript: projection.all).versions(of: prompt).map(\.id), [prompt.id, alternate.id])
+        let visibleAnswer = context(message: answer, transcript: projection.all, bot: bot, visibleTranscript: projection.visible)
+        XCTAssertTrue(visibleAnswer.canRegenerate)
+        XCTAssertEqual(visibleAnswer.turnStarter?.id, prompt.id)
+
+        state.apply(.thread(threadId: "thread", activeLeafId: alternateAnswer.id))
+        projection = state.macConversationProjection(for: "thread")
+        XCTAssertEqual(projection.visible.map(\.id), [earlier.id, alternate.id, alternateAnswer.id])
+        XCTAssertEqual(projection.all.count, 5)
+
+        state.apply(.thread(threadId: "thread", activeLeafId: "outside-page"))
+        projection = state.macConversationProjection(for: "thread")
+        XCTAssertEqual(projection.missingActiveLeaf, "outside-page")
+        XCTAssertTrue(projection.visible.isEmpty)
+    }
+
+    func testNativePagingAndLegacyLinearTranscriptsKeepEveryRow() throws {
+        var bot = try makeBot(threadId: "thread")
+        let root = message(id: "root", at: 1)
+        let older = message(id: "older", role: .bot, at: 2, parentId: root.id)
+        let newer = message(id: "newer", role: .bot, at: 3, parentId: root.id)
+        bot.messages = [older, newer]
+        bot.activeLeafId = newer.id
+        var state = CompanionState()
+        state.hydrate(Fleet(bots: [bot], groups: [], usesChronologicalTranscript: true))
+        state.prepend(ThreadPage(messages: [root], hasMore: false), toThread: "thread")
+        let native = state.macConversationProjection(for: "thread")
+        XCTAssertEqual(native.visible.map(\.id), [root.id, older.id, newer.id])
+        XCTAssertFalse(native.supportsVersions)
+
+        bot.messages = [root, message(id: "legacy", role: .bot, at: 2)]
+        bot.activeLeafId = "legacy"
+        var legacy = CompanionState()
+        legacy.hydrate(Fleet(bots: [bot], groups: []))
+        let projection = legacy.macConversationProjection(for: "thread")
+        XCTAssertEqual(projection.visible.map(\.id), ["root", "legacy"])
+        XCTAssertFalse(projection.supportsVersions)
+    }
+
     func testRegenerateIsOfferedOnTheNewestBotReplyOnly() throws {
         let bot = try makeBot(threadId: "thread")
         let asked = message(id: "u1", at: 1, text: "run the tests")
@@ -300,6 +356,56 @@ final class MacConversationActionsTests: XCTestCase {
             "b1"
         )
         XCTAssertTrue(context(message: failed, transcript: transcript, bot: bot).canRetry)
+        XCTAssertFalse(context(message: asked, transcript: transcript, bot: bot).canRetry)
+    }
+
+    func testRetryBindsTheVisibleFailureAndItsPromptAcrossSiblingVersions() throws {
+        let bot = try makeBot(threadId: "thread")
+        let visiblePrompt = message(id: "prompt", at: 1, text: "original")
+        var failure = message(id: "failure", role: .bot, kind: .activity, at: 2, parentId: visiblePrompt.id)
+        failure.tool = ToolActivity(name: "error: engine unavailable")
+        let hiddenPrompt = message(id: "sibling", at: 3, text: "other version")
+        let hiddenAnswer = message(id: "sibling-reply", role: .bot, at: 4, parentId: hiddenPrompt.id)
+        let all = [visiblePrompt, failure, hiddenPrompt, hiddenAnswer]
+        let visible = [visiblePrompt, failure]
+
+        let exact = context(message: failure, transcript: all, bot: bot, visibleTranscript: visible)
+        XCTAssertTrue(exact.canRetry)
+        XCTAssertEqual(exact.turnStarter?.id, visiblePrompt.id)
+        XCTAssertFalse(context(message: hiddenAnswer, transcript: all, bot: bot, visibleTranscript: visible).canRetry)
+        XCTAssertFalse(context(message: failure, transcript: all, bot: bot, visibleTranscript: [hiddenPrompt, hiddenAnswer]).canRetry)
+        XCTAssertFalse(context(message: failure, transcript: all, bot: bot, visibleTranscript: [failure]).canRetry)
+        let completed = message(id: "previous-answer", role: .bot, at: 1.5)
+        XCTAssertFalse(context(message: failure, transcript: all, bot: bot,
+                               visibleTranscript: [visiblePrompt, completed, failure]).canRetry)
+    }
+
+    func testOnlyPlainUserPromptsCanBeReusedIntoAnEmptyDraft() throws {
+        let original = "  Keep these words\n"
+        var row = message(id: "user", text: original)
+        func reuse(_ row: Message) -> String? {
+            context(message: row, transcript: [row], bot: nil, canWrite: false, canReuseLocalPrompt: true).reusablePrompt
+        }
+        XCTAssertEqual(reuse(row), original)
+        XCTAssertNil(context(message: row, transcript: [row], bot: nil, canWrite: false).reusablePrompt)
+        XCTAssertNil(reuse(webhookMessage(id: "webhook")))
+        for text in ["  ", "/compact", "Read <attached-file path=\"/example.txt\" />", "<file-comments>comment</file-comments>"] {
+            XCTAssertNil(reuse(message(id: "user", text: text)))
+        }
+        row.queued = true
+        XCTAssertNil(reuse(row))
+        row.queued = nil
+        row.recording = IncomingRecording(path: "/api/attachments/example.wav", transcript: original)
+        XCTAssertNil(reuse(row))
+        XCTAssertNil(reuse(message(id: "bot", role: .bot, text: original)))
+
+        var draft = MacComposerDraft()
+        XCTAssertTrue(draft.canAcceptReusedPrompt)
+        draft.text = " "
+        XCTAssertFalse(draft.canAcceptReusedPrompt)
+        draft.text = ""
+        draft.attachments = [PendingChatAttachment(name: "draft.txt", mime: "text/plain", data: Data([1]))]
+        XCTAssertFalse(draft.canAcceptReusedPrompt)
     }
 
     func testAThreadThatEndsInAnOrdinaryAnswerOffersNoRetry() throws {

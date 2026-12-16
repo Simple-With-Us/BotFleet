@@ -1507,7 +1507,7 @@ public actor NativeCompanionServer {
             }
 
         case ("GET", "/api/search"):
-            return await handleSearch(request)
+            return await handleSearch(request, deviceID: device.id)
 
         case ("GET", "/api/update/status"):
             guard let installedMacBuild else { return .error(404, "no_route") }
@@ -1769,7 +1769,7 @@ public actor NativeCompanionServer {
         return .json(200, summary)
     }
 
-    private func handleSearch(_ request: CompanionHTTPRequest) async -> CompanionHTTPResponse {
+    private func handleSearch(_ request: CompanionHTTPRequest, deviceID: String) async -> CompanionHTTPResponse {
         let query = request.queryItems["q"] ?? request.queryItems["query"] ?? ""
         let threadId = request.queryItems["threadId"]
         guard query.utf8.count <= CompanionFieldLimits.searchQuery else {
@@ -1784,30 +1784,13 @@ public actor NativeCompanionServer {
         let limit = min(max(requestedLimit, 1), Self.maxSearchLimit)
 
         do {
-            let marker = UUID().uuidString
-            let startMarker = "\u{E000}\(marker)"
-            let endMarker = "\u{E001}\(marker)"
-            let page = try await database.companionSearch(
-                query: query, inThread: threadId, limit: limit, snippetStart: startMarker, snippetEnd: endMarker
-            )
-            let hits = page.hits.map { message, threadID, highlighted, owner in
-                var match = NSRange(location: 0, length: 0)
-                if let start = highlighted.range(of: startMarker),
-                   let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {
-                    match = NSRange(
-                        location: highlighted[..<start.lowerBound].utf16.count,
-                        length: highlighted[start.upperBound..<end.lowerBound].utf16.count
-                    )
-                }
-                let snippet = highlighted.replacingOccurrences(of: startMarker, with: "")
-                    .replacingOccurrences(of: endMarker, with: "")
-                return SearchHit(
-                    threadId: threadID, messageId: message.id, at: message.at, role: message.role, kind: message.kind,
-                    snippet: snippet, matchStart: match.location, matchLength: match.length,
-                    botId: owner.botId, groupId: owner.groupId, name: owner.name, from: message.from?.name, onActivePath: true
-                )
+            let page = try await NativeDesktopFleetSource(database: database).fleetSearchPage(query, threadId: threadId, limit: limit)
+            guard authenticatedDevice(request)?.id == deviceID else {
+                return .error(401, "Pair this device again.")
             }
-            return .json(200, CompanionSearchResponse(results: page.results.map(CompanionSearchItem.init(from:)), hits: hits))
+            return .json(200, CompanionSearchResponse(
+                results: page.results.map(CompanionSearchItem.init(from:)), hits: page.hits
+            ))
         } catch {
             return .error(500, "search_failed")
         }

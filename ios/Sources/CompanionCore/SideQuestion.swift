@@ -152,6 +152,39 @@ extension CompanionClient {
         }
     }
 
+    /// A one-shot review sends only prompts selected on the Mac. It cannot
+    /// fall back to a side question, which would read additional context.
+    public func reviewSelectedSkillPrompts(
+        botId: String, threadId: String, prompts: [MacConversationSkillReview.Prompt]
+    ) async throws -> String {
+        struct Selection: Encodable {
+            let id: String
+            let text: String
+        }
+        struct Request: Encodable {
+            let botId: String
+            let threadId: String
+            let text = "Review selected prompts"
+            let skillReview: [Selection]
+        }
+        let selection = prompts.compactMap { prompt -> Selection? in
+            guard let id = String(data: prompt.id, encoding: .utf8), MacConversationSkillReview.isPairedID(id),
+                  MacConversationSkillReview.isPairedPromptText(prompt.text) else { return nil }
+            return Selection(id: id, text: prompt.text)
+        }
+        guard MacConversationSkillReview.isPairedID(botId), MacConversationSkillReview.isPairedID(threadId),
+              (1...3).contains(prompts.count), selection.count == prompts.count,
+              Set(prompts.map(\.id)).count == prompts.count
+        else { throw APIError.transport("The selected prompts cannot be reviewed.") }
+        let body = try JSONEncoder().encode(Request(botId: botId, threadId: threadId, skillReview: selection))
+        let answer = try await computerRoute("POST", "/api/side-question", body: body, timeout: 130)
+        guard let result = try? JSONDecoder().decode([String: String].self, from: answer),
+              result.count == 1, let text = result["text"] else {
+            throw APIError.transport("The computer sent something this app couldn't read.")
+        }
+        return text
+    }
+
     /// Ends a side conversation.  Its answers go with it, and the
     /// conversation it was asked beside is left as it was.
     public func dropSideQuestion(botId: String, threadId: String, sideId: String) async throws {

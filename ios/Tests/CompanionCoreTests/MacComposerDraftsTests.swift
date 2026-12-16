@@ -179,6 +179,58 @@ final class MacComposerDraftsTests: XCTestCase {
         XCTAssertFalse(drafts.isCurrent(afterReconnect, whileCurrent: reconnect))
     }
 
+    func testTakingBackAQueuedMessageKeepsThePickerAndFencesAnOlderSendAcknowledgement() throws {
+        let address = target(server)
+        let restoredFile = file("queued attachment")
+        let pickedFile = file("still loading")
+        var drafts = MacComposerDrafts()
+        drafts.update(address, whileCurrent: address) {
+            $0.text = "current draft"
+            $0.attachments = [restoredFile]
+        }
+        let olderSend = drafts.submission(to: address)
+        XCTAssertTrue(drafts.beginSend(olderSend, whileCurrent: address))
+        let picker = try XCTUnwrap(drafts.beginImport(to: address, whileCurrent: address))
+
+        drafts.didTakeBack(address, text: "queued prompt", attachments: [restoredFile])
+        XCTAssertTrue(drafts.canAcceptImport(picker, whileCurrent: address))
+        XCTAssertFalse(drafts.isCurrent(olderSend, whileCurrent: address))
+        drafts.didSend(olderSend)
+        drafts.finishSend(olderSend)
+
+        XCTAssertTrue(drafts.canAcceptImport(picker, whileCurrent: address))
+        XCTAssertEqual(drafts[address].text, "queued prompt\n\ncurrent draft")
+        XCTAssertEqual(drafts[address].attachments, [restoredFile])
+        drafts.update(address, whileCurrent: address) { $0.attachments.append(pickedFile) }
+        XCTAssertEqual(drafts[address].attachments, [restoredFile, pickedFile])
+    }
+
+    func testTakingBackAQueuedMessageDoesNotReviveARetiredPicker() throws {
+        let address = target(server)
+        var drafts = MacComposerDrafts()
+        drafts.update(address, whileCurrent: address) { $0.text = "message being sent" }
+        let retiredPicker = try XCTUnwrap(drafts.beginImport(to: address, whileCurrent: address))
+        let delivered = drafts.submission(to: address)
+        XCTAssertTrue(drafts.beginSend(delivered, whileCurrent: address))
+        drafts.didSend(delivered)
+        drafts.finishSend(delivered)
+        XCTAssertFalse(drafts.canAcceptImport(retiredPicker, whileCurrent: address))
+
+        drafts.didTakeBack(address, text: "queued prompt", attachments: [file("queued attachment")])
+        let newPicker = try XCTUnwrap(drafts.beginImport(to: address, whileCurrent: address))
+        drafts.didSend(delivered)
+        XCTAssertEqual(drafts[address].text, "queued prompt")
+        XCTAssertEqual(drafts[address].attachments.count, 1)
+        XCTAssertFalse(drafts.canAcceptImport(retiredPicker, whileCurrent: address))
+        XCTAssertTrue(drafts.canAcceptImport(newPicker, whileCurrent: address))
+
+        let recovered = drafts.submission(to: address)
+        XCTAssertTrue(drafts.beginSend(recovered, whileCurrent: address))
+        drafts.didSend(recovered)
+        drafts.finishSend(recovered)
+        XCTAssertFalse(drafts.canAcceptImport(newPicker, whileCurrent: address))
+    }
+
     func testCopyPathUsesTheOriginalHostAndOpaqueConversationScope() throws {
         let original = target(.nativeThisMac, .bot("bot/room"), "parent")
         let reconnect = target(.nativeThisMac, original.destination, original.threadId)

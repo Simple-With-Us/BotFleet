@@ -788,7 +788,7 @@ struct ChatView: View {
                 // A search hit: go to its row (a folded tool step is reached
                 // through its run) and stop following, so the next token does
                 // not pull the reader straight back to the bottom.
-                .onChange(of: session.focusedMessageId) { _, messageId in
+                .onChange(of: session.focusedMessage(in: target)) { _, messageId in
                     guard let messageId,
                           let row = transcriptRowId(containing: messageId, in: items)
                     else { return }
@@ -803,7 +803,7 @@ struct ChatView: View {
                     if viewingOther, let target { await session.ensureViewedThreadLoaded(in: target) }
                 }
                 .task(id: displayedThreadId) {
-                    if let messageId = session.focusedMessageId,
+                    if let messageId = session.focusedMessage(in: target),
                        let row = transcriptRowId(containing: messageId, in: items) {
                         follow.leaveBottom(newestSettledId: newestSettled)
                         proxy.scrollTo(row, anchor: .center)
@@ -818,7 +818,7 @@ struct ChatView: View {
                     }
                 }
                 .onAppear {
-                    if session.focusedMessageId == nil {
+                    if session.focusedMessage(in: target) == nil {
                         follow.resume()
                         scrollToBottom(proxy)
                     }

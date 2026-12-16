@@ -283,7 +283,85 @@ final class TaskSafetyClientTests: XCTestCase {
             }
             XCTAssertEqual(confirmed, receipt == #"{"ok":true}"#)
             let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+            XCTAssertEqual(request.method, "DELETE")
             XCTAssertEqual(request.path, "/api/bots/bot-1/queue/queue-a")
+        }
+    }
+
+    func testStopForQueuedMessagesSendsTheCapturedBotThreadAndQueueIDs() async throws {
+        let origin = try XCTUnwrap(URL(string: "https://fixture.invalid"))
+        let conversation = MacComposerTarget(generation: UUID(), address: MacComposerDraftAddress(
+            host: .thisMac(origin: origin), destination: .bot("bot-a"), threadId: "retained-task"
+        ))
+        let target = try XCTUnwrap(MacQueuedThreadStopTarget(
+            conversation: conversation, entries: [
+                QueuedSend(queueId: "queue-a", text: "Wait"),
+                QueuedSend(queueId: "queue-b", text: "Follow Up"),
+            ],
+            runningThreadID: "retained-task"
+        ))
+        TaskSafetyRequestStub.reset(
+            statusCode: 200, responseBody: Data(#"{"ok":true,"stopped":true,"refused":false}"#.utf8)
+        )
+        try await client.stopTurnForQueuedMessages(target)
+
+        let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+        XCTAssertEqual(request.method, "POST")
+        XCTAssertEqual(request.path, "/api/bots/bot-a/interrupt")
+        let thread = try queuedStopThread(request.body)
+        XCTAssertEqual(thread.id, "retained-task")
+        XCTAssertEqual(thread.expectedQueueIds, ["queue-a", "queue-b"])
+    }
+
+    func testStopForQueuedMessagesDoesNotSendAnUnguardedRoomRequest() async throws {
+        let origin = try XCTUnwrap(URL(string: "https://fixture.invalid"))
+        let conversation = MacComposerTarget(generation: UUID(), address: MacComposerDraftAddress(
+            host: .thisMac(origin: origin), destination: .room("room-a"), threadId: "room-thread"
+        ))
+        let target = try XCTUnwrap(MacQueuedThreadStopTarget(
+            conversation: conversation, entries: [QueuedSend(queueId: "queue-a", text: "Wait")],
+            runningThreadID: "room-thread"
+        ))
+        TaskSafetyRequestStub.reset(
+            statusCode: 200, responseBody: Data(#"{"ok":true,"stopped":true,"refused":false}"#.utf8)
+        )
+        do {
+            try await client.stopTurnForQueuedMessages(target)
+            XCTFail("Expected guarded Stop to require a bot conversation")
+        } catch let error as APIError {
+            guard case .transport = error else { return XCTFail("expected a local rejection") }
+        }
+        XCTAssertTrue(TaskSafetyRequestStub.captured().isEmpty)
+    }
+
+    func testAnUnconfirmedQueueStopDoesNotRetryOrOmitTheThread() async throws {
+        let origin = try XCTUnwrap(URL(string: "https://fixture.invalid"))
+        let conversation = MacComposerTarget(generation: UUID(), address: MacComposerDraftAddress(
+            host: .thisMac(origin: origin), destination: .bot("bot-a"), threadId: "thread-a"
+        ))
+        let target = try XCTUnwrap(MacQueuedThreadStopTarget(
+            conversation: conversation, entries: [QueuedSend(queueId: "queue-a", text: "Wait")], runningThreadID: "thread-a"
+        ))
+        for (status, body) in [
+            (200, #"{"ok":true,"stopped":false,"refused":true}"#),
+            (400, #"{"error":"threadId must be a task id"}"#),
+            (409, #"{"error":"The queued messages or their running turn changed."}"#),
+        ] {
+            TaskSafetyRequestStub.reset(statusCode: status, responseBody: Data(body.utf8))
+            do {
+                try await client.stopTurnForQueuedMessages(target)
+                XCTFail("Expected an unconfirmed stop")
+            } catch let error as APIError {
+                switch error {
+                case .transport: XCTAssertEqual(status, 200)
+                case .status(let code, _): XCTAssertEqual(code, status)
+                default: XCTFail("Expected an unconfirmed stop")
+                }
+            }
+            let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+            let thread = try queuedStopThread(request.body)
+            XCTAssertEqual(thread.id, "thread-a")
+            XCTAssertEqual(thread.expectedQueueIds, ["queue-a"])
         }
     }
 
@@ -322,6 +400,16 @@ final class TaskSafetyClientTests: XCTestCase {
     private func json(_ body: Data?) throws -> [String: String] {
         let data = try XCTUnwrap(body)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+    }
+
+    private struct GuardedStopThread: Decodable {
+        let id: String
+        let expectedQueueIds: [String]
+    }
+
+    private func queuedStopThread(_ body: Data?) throws -> GuardedStopThread {
+        struct Request: Decodable { let threadId: GuardedStopThread }
+        return try JSONDecoder().decode(Request.self, from: XCTUnwrap(body)).threadId
     }
 }
 

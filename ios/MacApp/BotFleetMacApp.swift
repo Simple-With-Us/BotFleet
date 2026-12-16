@@ -183,7 +183,7 @@ struct BotFleetMacApp: App {
                 Button("Chat Files…") {
                     session.isPresentingChatFiles = true
                 }
-                .disabled(session.chatFileConnection == nil)
+                .disabled(session.chatFileConnection == nil || session.fleetSearchPresentation != nil)
                 .help("Find attachments in bot conversations")
                 Divider()
                 Button("Open Data Folder") {
@@ -193,6 +193,10 @@ struct BotFleetMacApp: App {
             }
 
             CommandMenu("Bot") {
+                Button("Review Conversation for Skills…", action: session.presentSkillReview)
+                    .disabled(!session.canReviewConversationSkills)
+                    .help("Open /refine for the current conversation")
+                Divider()
                 Button("Bot Settings…") {
                     if let bot = session.activeBot { session.presentBotSettings(bot) }
                 }
@@ -225,6 +229,8 @@ struct BotFleetMacApp: App {
             }
 
             CommandMenu("Fleet") {
+                MacFleetSearchCommand()
+                Divider()
                 Button("Reconnect") {
                     session.reconnect()
                 }
@@ -476,14 +482,14 @@ struct BotFleetMacApp: App {
                                     Picker("Sort Bots", selection: Binding(
                                         get: { session.botListSortMode },
                                         set: { newMode in
-                                            Task { await session.saveBotListSortMode(newMode) }
+                                            session.withCurrentSidebar { await $0.saveBotListSortMode(newMode) }
                                         }
                                     )) {
                                         ForEach(BotListSortMode.allCases, id: \.rawValue) { mode in
                                             Text(mode.displayTitle).tag(mode)
                                         }
                                     }
-                                    Text("Manual Order lets you drag bots in the sidebar into your own order.\u{00A0} Most Recent Message puts the bot whose thread was active last on top.\u{00A0} The choice is shared with the phone.")
+                                    Text("Manual Order lets you drag bots into place.\u{00A0} Most Recent Message puts the last active bot first.\u{00A0} This Mac saves its own order.\u{00A0} A paired server shares its order with the phone.")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                 }
