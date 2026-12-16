@@ -904,9 +904,13 @@ struct MacQueuedSendsView: View {
 
     var body: some View {
         if let conversation = session.composerTarget {
-            let sends = session.queuedSends(for: conversation)
-            if !sends.isEmpty {
-                queue(conversation, sends: sends)
+            if conversation.address.host == .nativeThisMac {
+                MacNativeQueuedSendsView(conversation: conversation)
+            } else {
+                let sends = session.queuedSends(for: conversation)
+                if !sends.isEmpty {
+                    queue(conversation, sends: sends)
+                }
             }
         }
     }
@@ -946,6 +950,126 @@ struct MacQueuedSendsView: View {
             }
         }
         .onChange(of: session.composerTarget) { _, _ in stopConfirmation = nil }
+    }
+}
+
+private struct MacNativeQueuedSendsView: View {
+    @EnvironmentObject private var session: MacSession
+    let conversation: MacSession.ComposerTarget
+
+    var body: some View {
+        let sends = session.nativeQueuedSends(for: conversation)
+        if sends.count > 3 {
+            ScrollView {
+                rows(sends)
+            }
+            .frame(height: 144)
+        } else if !sends.isEmpty {
+            rows(sends)
+        }
+        if session.nativeQueueUnavailable(for: conversation) {
+            HStack {
+                Text("Couldn’t load queued messages.")
+                Button("Reload Queue") { Task { await session.reloadNativeQueue(for: conversation) } }
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+        }
+        if let message = session.nativeQueueErrorMessage(for: conversation) {
+            Text(verbatim: message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+        }
+    }
+
+    private func rows(_ entries: [NativeMacQueuedSend]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(entries, id: \.submissionID) { entry in
+                row(entry)
+            }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func row(_ entry: NativeMacQueuedSend) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "clock")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                if !entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(verbatim: entry.text).lineLimit(1)
+                }
+                HStack {
+                    Text(status(entry))
+                        .help(entry.state == .waiting ? "After restarting BotFleet, queued messages resume when you open This Mac." : "")
+                    if entry.attachmentCount > 0 {
+                        Text(entry.attachmentCount == 1 ? "1 Attachment" : "\(entry.attachmentCount) Attachments")
+                    }
+                }
+                .foregroundStyle(.secondary)
+                if entry.state == .interrupted {
+                    Text("This message may already have run.\u{00A0} It won’t run again automatically.\u{00A0} Review the conversation before dismissing it.")
+                        .foregroundStyle(.secondary)
+                } else if entry.state == .blocked, let failure = entry.failureMessage {
+                    Text(verbatim: failure)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let action = session.nativeQueueActionInFlight(entry, for: conversation) {
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text(progressTitle(action))
+                }
+                .foregroundStyle(.secondary)
+            } else {
+                if MacSession.NativeQueueAction.cancel.permits(entry) {
+                    Button("Cancel") {
+                        Task { await session.performNativeQueueAction(.cancel, entry: entry, for: conversation) }
+                    }
+                    .accessibilityLabel("Cancel Queued Message")
+                }
+                if MacSession.NativeQueueAction.retry.permits(entry) {
+                    Button("Retry") {
+                        Task { await session.performNativeQueueAction(.retry, entry: entry, for: conversation) }
+                    }
+                    .accessibilityLabel("Retry Queued Message")
+                }
+                if MacSession.NativeQueueAction.dismiss.permits(entry) {
+                    Button("Dismiss") {
+                        Task { await session.performNativeQueueAction(.dismiss, entry: entry, for: conversation) }
+                    }
+                    .accessibilityLabel("Dismiss Interrupted Message Notice")
+                }
+            }
+        }
+        .font(.caption)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func status(_ entry: NativeMacQueuedSend) -> String {
+        switch entry.state {
+        case .waiting: return "Waiting"
+        case .claimed: return "Starting"
+        case .blocked: return "Blocked"
+        case .committed: return "Sent"
+        case .interrupted: return "Review Needed"
+        case .settled: return "Finished"
+        case .cancelled: return "Cancelled"
+        }
+    }
+
+    private func progressTitle(_ action: MacSession.NativeQueueAction) -> String {
+        switch action {
+        case .cancel: return "Cancelling…"
+        case .retry: return "Retrying…"
+        case .dismiss: return "Dismissing…"
+        }
     }
 }
 
@@ -1929,6 +2053,9 @@ struct MacComposerBar: View {
 
     private var sendLabel: String {
         if sideQuestion != nil { return "Ask Side Question" }
+        if target.address.host == .nativeThisMac {
+            return session.shouldQueueNativeComposer(for: target) ? "Queue Message" : "Send Message"
+        }
         if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
             return session.busySendMode == .steer ? "Steer Turn" : "Queue Message"
         }
@@ -1949,6 +2076,13 @@ struct MacComposerBar: View {
         if sideQuestion != nil {
             return returnKey == .sendsMessage ? "Ask Side Question (Return)" : "Ask Side Question (⌘Return)"
         }
+        if session.shouldQueueNativeComposer(for: target) {
+            let key = returnKey == .sendsMessage ? "Return" : "⌘Return"
+            return "Queue message for the next turn (\(key))"
+        }
+        if target.address.host == .nativeThisMac {
+            return returnKey == .sendsMessage ? "Send message (Return)" : "Send message (⌘Return)"
+        }
         if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
             let key = returnKey == .sendsMessage ? "Return" : "⌘Return"
             return session.busySendMode == .steer
@@ -1968,8 +2102,9 @@ struct MacComposerBar: View {
             }
             return
         }
+        let delivery = session.shouldQueueNativeComposer(for: target) ? .queue : busyDelivery
         Task {
-            await session.sendMessage(submission, busyDelivery: busyDelivery)
+            await session.sendMessage(submission, busyDelivery: delivery)
         }
     }
 
@@ -2057,10 +2192,9 @@ struct MacComposerBar: View {
                 .accessibilityValue(voiceState == .idle ? "" : voiceState.accessibilityLabel)
                 .help(dictationAction)
 
-                if session.hasActiveTurnOnScreen {
+                if session.hasActiveTurnOnScreen, let stopTarget = session.composerStopTarget {
                     Button(action: {
-                        guard let target = session.composerStopTarget else { return }
-                        Task { await session.stopActiveTurn(in: target) }
+                        Task { await session.stopActiveTurn(in: stopTarget) }
                     }) {
                         Image(systemName: "stop.circle.fill")
                             .resizable()
@@ -2073,7 +2207,7 @@ struct MacComposerBar: View {
                 }
 
                 Button(action: { submitComposer() }) {
-                    Image(systemName: "arrow.up.circle.fill")
+                    Image(systemName: session.shouldQueueNativeComposer(for: target) ? "clock.circle.fill" : "arrow.up.circle.fill")
                         .resizable()
                         .frame(width: 28, height: 28)
                         .foregroundStyle(canSend ? Color.accentColor : Color.secondary)

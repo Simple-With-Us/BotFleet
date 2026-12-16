@@ -282,6 +282,29 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// harness installed and the native store has been read (BF-2705).
     /// Messages go here instead of to `client` while it is set.
     private var nativeChat: NativeDesktopChat?
+    private var nativeSendQueue: NativeMacSendQueue?
+    @Published private var nativeQueueRows: [NativeMacQueuedSend] = []
+    @Published private var nativeQueueReadFailed = false
+    @Published private var nativeQueuedTurns: [Data: NativeMacQueuedSend] = [:]
+    @Published private var nativeQueueActions: [NativeQueueRowTarget: NativeQueueAction] = [:]
+    @Published private var nativeQueueError: (ComposerTarget, String)?
+    private var nativeQueueReadID = UUID()
+    private var nativeQueueAttempts: [MacComposerDraftAddress: NativeQueueAttempt] = [:]
+
+    private struct NativeQueueAttempt {
+        let id: UUID
+        let submission: MacComposerSubmission
+    }
+
+    private struct NativeQueueRowTarget: Hashable {
+        let conversation: ComposerTarget
+        let row: Data
+
+        init(_ entry: NativeMacQueuedSend, conversation: ComposerTarget) {
+            self.conversation = conversation
+            row = Data(entry.id.utf8)
+        }
+    }
     /// The store this Mac's own engine runs on, once the native connection
     /// has opened it (BF-2730).  The window reads it for the conversations
     /// export, which the native engine answers from its own store.
@@ -713,19 +736,41 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     struct StopTarget: Equatable {
+        enum Source: Equatable {
+            case hosted
+            case native(turnID: UUID)
+            case nativeQueue(submissionID: UUID, rowID: Data)
+        }
+
         let composer: ComposerTarget
-        let nativeTurnId: UUID?
+        let source: Source
     }
 
     var composerStopTarget: StopTarget? {
+        if let composer = composerTarget, let botId = nativeQueueBotID(for: composer),
+           let queued = nativeQueuedTurns[Data(composer.threadId.utf8)],
+           queued.botId.utf8.elementsEqual(botId.utf8) {
+            return StopTarget(
+                composer: composer,
+                source: .nativeQueue(submissionID: queued.submissionID, rowID: Data(queued.id.utf8))
+            )
+        }
         guard let target = targetForComposer(threadId: interruptTargetThreadId) else { return nil }
-        return StopTarget(composer: target, nativeTurnId: nativeTurns[target.threadId]?.id)
+        if nativeChat != nil {
+            guard let turn = nativeTurns[target.threadId] else { return nil }
+            return StopTarget(composer: target, source: .native(turnID: turn.id))
+        }
+        return StopTarget(composer: target, source: .hosted)
     }
 
     var canStopActiveTurn: Bool {
         guard let target = composerStopTarget else { return false }
-        if target.nativeTurnId != nil { return true }
-        return client != nil && (activeStreamingText != nil || activeBot?.busy == true)
+        switch target.source {
+        case .native, .nativeQueue:
+            return true
+        case .hosted:
+            return client != nil && (activeStreamingText != nil || activeBot?.busy == true)
+        }
     }
 
     private func targetForComposer(threadId: String?) -> ComposerTarget? {
@@ -2733,6 +2778,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // engine cancellations the terminal shutdown below performs.
         nativeChat = nil
         nativeStore = nil
+        let queue = nativeRuntimeHost.current?.macSendQueue
+        clearNativeSendQueue()
+        await queue?.beginStopping()
         await macRuntime.runtime.shutdown()
         var result = await MacNativeGracefulDrain.drain(
             deadlineMs: deadlineMs,
@@ -2747,6 +2795,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         Task.detached(priority: .utility) {
             do {
                 try await runtime.shutdownAndDrain()
+                await queue?.stop()
                 await shutdownAck.acknowledge(success: true)
             } catch {
                 NSLog("Native runtime shutdown failed: %@", error.localizedDescription)
@@ -2861,8 +2910,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         routines = []
         routinesGeneration = nil
         routineActionErrorMessage = nil
-        //  A queue lives in the host's memory, so its ids mean nothing to the
-        //  host the window comes back on;  the rows go with the connection.
+        // The hosted queue IDs belong to the connection being left.
         state.pendingQueued.removeAll()
         state.consumedQueueIds.removeAll()
         //  The trigger list belongs to the host being left as well;  a window
@@ -2899,6 +2947,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // window goes away: nothing would fold its reply in.
         nativeChat = nil
         nativeStore = nil
+        clearNativeSendQueue()
         isNativeConnection = false
         for turn in nativeTurns.values { turn.task.cancel() }
         nativeTurns.removeAll()
@@ -3038,35 +3087,52 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let host = nativeRuntimeHost
         notificationPendingOpen.begin(source: notificationSource, generation: generation)
         streamTask = Task { [weak self] in
-            await self?.runNativeConnection(host: host, generation: generation)
+            guard let (queue, events) = await self?.runNativeConnection(host: host, generation: generation) else { return }
+            for await event in events {
+                guard let self, self.observesNativeQueue(queue, generation: generation) else { return }
+                switch event {
+                case .changed:
+                    await self.refreshNativeQueue(queue, generation: generation)
+                case .started(let entry):
+                    self.nativeQueuedTurns[Data(entry.threadId.utf8)] = entry
+                case .frame(let frame):
+                    self.foldNativeQueueFrame(frame)
+                }
+            }
         }
     }
 
     /// Opens the shared runtime, moves the registered bots onto it and
-    /// hydrates the window from the native store.  There is no event stream
-    /// to follow: the window's own turns bring their frames with them.
-    private func runNativeConnection(host: NativeMacRuntimeHost, generation: UUID) async {
+    /// hydrates the window from the native store.
+    /// Direct sends bring their own frames, while queued turns outlive the window connection.
+    private func runNativeConnection(
+        host: NativeMacRuntimeHost, generation: UUID
+    ) async -> (NativeMacSendQueue, AsyncStream<NativeMacSendQueue.Event>)? {
         defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         let chat: NativeDesktopChat
         let store: DatabaseService
+        let queue: NativeMacSendQueue
+        let queueEvents: AsyncStream<NativeMacSendQueue.Event>
         let start: NativeDesktopChatStart
         do {
             // Opening creates the store's directory and opens SQLite, so it
             // runs off the main actor rather than holding the window.
             let opened = try await Task.detached { try host.open() }.value
             store = opened.database
+            queue = opened.macSendQueue
+            queueEvents = await queue.events()
             chat = NativeDesktopChat(opened: opened)
             start = try await chat.start()
         } catch {
-            guard !Task.isCancelled, connectionGeneration == generation else { return }
+            guard !Task.isCancelled, connectionGeneration == generation else { return nil }
             // Not native after all: a later installed-state read may try
             // again instead of finding a native connection with no chat.
             isNativeConnection = false
             status = .failed("The native store could not be read: \(error.localizedDescription)")
             syncSystemSurfaces(force: true)
-            return
+            return nil
         }
-        guard !Task.isCancelled, connectionGeneration == generation else { return }
+        guard !Task.isCancelled, connectionGeneration == generation else { return nil }
         if let loadFailure = start.registration.loadFailure {
             NSLog("BF-2705: stored bots could not be loaded for native registration: %@", loadFailure)
         }
@@ -3083,16 +3149,173 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
         nativeStore = store
         nativeChat = chat
+        nativeSendQueue = queue
         applySidebarPreferences(nativeSidebarPreferences.load())
         state.hydrate(start.snapshot.fleet)
         if selection == nil, let first = start.snapshot.fleet.bots.first {
             selection = .bot(first.id)
         }
+        await refreshNativeQueue(queue, generation: generation, start: true)
+        guard observesNativeQueue(queue, generation: generation) else { return nil }
         status = .connected(endpoint: Self.nativeEndpointLabel)
         completeNotificationOpen(generation: generation)
         reconnectAttempt = 0
         syncViewedThreadPin()
         syncSystemSurfaces(force: true)
+        return (queue, queueEvents)
+    }
+
+    private func observesNativeQueue(_ queue: NativeMacSendQueue, generation: UUID) -> Bool {
+        !Task.isCancelled && isNativeConnection && connectionGeneration == generation && nativeSendQueue === queue
+    }
+
+    private func clearNativeSendQueue() {
+        nativeSendQueue = nil
+        nativeQueueRows.removeAll()
+        nativeQueueReadFailed = false
+        for entry in nativeQueuedTurns.values { state.clearStream(entry.threadId) }
+        nativeQueuedTurns.removeAll()
+        nativeQueueActions.removeAll()
+        nativeQueueError = nil
+        nativeQueueReadID = UUID()
+    }
+
+    private func refreshNativeQueue(_ queue: NativeMacSendQueue, generation: UUID, start: Bool = false) async {
+        guard observesNativeQueue(queue, generation: generation) else { return }
+        let readID = UUID()
+        nativeQueueReadID = readID
+        do {
+            if start { try await queue.start() }
+            let rows = try await queue.pending()
+            guard observesNativeQueue(queue, generation: generation), readID == nativeQueueReadID else { return }
+            nativeQueueRows = rows
+            nativeQueueReadFailed = false
+        } catch {
+            guard observesNativeQueue(queue, generation: generation), readID == nativeQueueReadID else { return }
+            nativeQueueReadFailed = true
+        }
+    }
+
+    private func foldNativeQueueFrame(_ frame: Frame) {
+        // The queue announces each turn before producing frames for that thread.
+        let threadId: String
+        switch frame {
+        case .message(let thread, _), .messagePatch(let thread, _), .thread(let thread, _):
+            threadId = thread
+        case .runtime(let event):
+            threadId = event.threadId
+        default:
+            return
+        }
+        let threadKey = Data(threadId.utf8)
+        guard let entry = nativeQueuedTurns[threadKey] else { return }
+        let ownsThread = ownsNativeQueueThread(threadId, botId: entry.botId)
+        if ownsThread { state.apply(frame) }
+        if case .runtime(let event) = frame {
+            switch event.type {
+            case "turn.completed", "turn.failed", "turn.aborted":
+                nativeQueuedTurns[threadKey] = nil
+            default:
+                break
+            }
+        }
+        guard ownsThread else { return }
+        if activeThreadId?.utf8.elementsEqual(threadId.utf8) == true, let streaming = state.streaming[threadId] {
+            transcriptEngine.updateStreamingText(streaming, messageId: "streaming:\(threadId)")
+        }
+        syncSystemSurfaces()
+    }
+
+    private func nativeQueueBotID(for target: ComposerTarget) -> String? {
+        guard status.isConnected, target.address.host == .nativeThisMac, composerTarget == target, nativeSendQueue != nil,
+              case .bot(let botId) = target.destination, ownsNativeQueueThread(target.threadId, botId: botId)
+        else { return nil }
+        return botId
+    }
+
+    private func ownsNativeQueueThread(_ threadId: String, botId: String) -> Bool {
+        guard let bot = state.bot(botId), bot.id.utf8.elementsEqual(botId.utf8) else { return false }
+        return bot.threadId.utf8.elementsEqual(threadId.utf8)
+            || (bot.tasks ?? []).contains { $0.threadId.utf8.elementsEqual(threadId.utf8) }
+    }
+
+    func shouldQueueNativeComposer(for target: ComposerTarget) -> Bool {
+        guard let botId = nativeQueueBotID(for: target), !isNativeComposerArchived else { return false }
+        if activeNativeTurnThreadId != nil { return true }
+        if nativeQueuedTurns.values.contains(where: { $0.botId.utf8.elementsEqual(botId.utf8) }) { return true }
+        if let attempt = nativeQueueAttempts[target.address],
+           let current = composerSubmission(for: target), current.matchesDraft(of: attempt.submission) { return true }
+        return nativeQueueRows.contains { row in
+            row.botId.utf8.elementsEqual(botId.utf8) && (row.state == .waiting || row.state == .claimed)
+        }
+    }
+
+    func nativeQueuedSends(for target: ComposerTarget) -> [NativeMacQueuedSend] {
+        guard let botId = nativeQueueBotID(for: target), !nativeQueueReadFailed else { return [] }
+        return nativeQueueRows.filter {
+            $0.botId.utf8.elementsEqual(botId.utf8) && $0.threadId.utf8.elementsEqual(target.threadId.utf8)
+        }
+    }
+
+    func nativeQueueUnavailable(for target: ComposerTarget) -> Bool {
+        nativeQueueBotID(for: target) != nil && nativeQueueReadFailed
+    }
+
+    func nativeQueueErrorMessage(for target: ComposerTarget) -> String? {
+        guard composerTarget == target, let (failedTarget, message) = nativeQueueError,
+              failedTarget == target else { return nil }
+        return message
+    }
+
+    func reloadNativeQueue(for target: ComposerTarget) async {
+        guard nativeQueueBotID(for: target) != nil, let queue = nativeSendQueue else { return }
+        await refreshNativeQueue(queue, generation: target.generation, start: true)
+    }
+
+    func nativeQueueActionInFlight(_ entry: NativeMacQueuedSend, for target: ComposerTarget) -> NativeQueueAction? {
+        nativeQueueActions[NativeQueueRowTarget(entry, conversation: target)]
+    }
+
+    enum NativeQueueAction {
+        case cancel, retry, dismiss
+
+        func permits(_ entry: NativeMacQueuedSend) -> Bool {
+            switch self {
+            case .cancel: return entry.state == .waiting || entry.state == .blocked
+            case .retry: return entry.state == .blocked
+            case .dismiss: return entry.state == .interrupted
+            }
+        }
+    }
+
+    func performNativeQueueAction(_ action: NativeQueueAction, entry: NativeMacQueuedSend, for target: ComposerTarget) async {
+        let key = NativeQueueRowTarget(entry, conversation: target)
+        guard let queue = nativeSendQueue, let botId = nativeQueueBotID(for: target),
+              let row = nativeQueuedSends(for: target).first(where: { Data($0.id.utf8) == key.row }),
+              row.submissionID == entry.submissionID, row.state == entry.state, action.permits(row),
+              !Task.isCancelled, nativeQueueActions[key] == nil else { return }
+        nativeQueueActions[key] = action
+        defer { nativeQueueActions[key] = nil }
+        nativeQueueError = nil
+        do {
+            let changed: Bool
+            switch action {
+            case .cancel:
+                changed = try await queue.cancel(botId: botId, threadId: target.threadId, id: row.id)
+            case .retry:
+                changed = try await queue.retry(botId: botId, threadId: target.threadId, id: row.id)
+            case .dismiss:
+                changed = try await queue.acknowledge(botId: botId, threadId: target.threadId, id: row.id)
+            }
+            guard observesNativeQueue(queue, generation: target.generation) else { return }
+            if !changed, composerTarget == target {
+                nativeQueueError = (target, "This queued message changed before the action could finish.")
+            }
+        } catch {
+            guard observesNativeQueue(queue, generation: target.generation) else { return }
+            if composerTarget == target { nativeQueueError = (target, error.localizedDescription) }
+        }
+        await refreshNativeQueue(queue, generation: target.generation)
     }
 
     private var activeNativeTurnThreadId: String? {
@@ -3105,7 +3328,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public var canSubmitMessage: Bool {
-        status.isConnected && !isSending && activeNativeTurnThreadId == nil && !isNativeComposerArchived
+        status.isConnected && !isSending && !isNativeComposerArchived
+            && (activeNativeTurnThreadId == nil || composerTarget.flatMap { nativeQueueBotID(for: $0) } != nil)
             && composerTarget.map { !composerDrafts.hasSendInFlight(to: $0) } != false
     }
 
@@ -3128,7 +3352,50 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     public var hasActiveTurnOnScreen: Bool {
-        activeStreamingText != nil || activeThreadId.map { nativeTurns[$0] != nil } == true
+        activeStreamingText != nil || activeThreadId.map {
+            nativeTurns[$0] != nil || nativeQueuedTurns[Data($0.utf8)] != nil
+        } == true
+    }
+
+    private func enqueueNativeSend(_ submission: MacComposerSubmission) async -> Bool {
+        let target = submission.target
+        guard let queue = nativeSendQueue, let botId = nativeQueueBotID(for: target),
+              isCurrentSend(submission) else { return false }
+        let attempt: NativeQueueAttempt
+        if let previous = nativeQueueAttempts[target.address], submission.matchesDraft(of: previous.submission) {
+            attempt = previous
+        } else {
+            attempt = NativeQueueAttempt(id: UUID(), submission: submission)
+            nativeQueueAttempts[target.address] = attempt
+        }
+        nativeQueueError = nil
+        do {
+            let row = try await queue.enqueue(
+                botId: botId, threadId: target.threadId, text: submission.text,
+                attachments: submission.attachments, submissionID: attempt.id
+            )
+            let acceptedText = submission.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard row.submissionID == attempt.id, row.botId.utf8.elementsEqual(botId.utf8),
+                  row.threadId.utf8.elementsEqual(target.threadId.utf8), row.text.utf8.elementsEqual(acceptedText.utf8),
+                  row.attachmentCount == submission.attachments.count else {
+                if observesNativeQueue(queue, generation: target.generation), composerTarget == target {
+                    nativeQueueError = (target, "This Mac couldn’t confirm the queued message.\u{00A0} Your draft is still here.")
+                }
+                return false
+            }
+            if nativeQueueAttempts[target.address]?.id == attempt.id { nativeQueueAttempts[target.address] = nil }
+            composerDrafts.didSend(submission)
+            if observesNativeQueue(queue, generation: target.generation), composerTarget == target {
+                fleetActionErrorMessage = nil
+            }
+            await refreshNativeQueue(queue, generation: target.generation)
+            return true
+        } catch {
+            if observesNativeQueue(queue, generation: target.generation), composerTarget == target {
+                nativeQueueError = (target, error.localizedDescription)
+            }
+            return false
+        }
     }
 
     /// Runs one message as a native turn and folds its frames into the
@@ -3215,6 +3482,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 } else {
                     await nativeAttachmentStore.discard(attempt.batch)
                 }
+            }
+            if case .turnAlreadyActive? = error as? NativeDesktopChatError, nativeQueueBotID(for: target) != nil {
+                return await enqueueNativeSend(submission)
             }
             guard connectionGeneration == generation, !Task.isCancelled else { return storedDraft }
             // A refused send stores a plain line in the conversation.  Show
@@ -3507,6 +3777,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         defer { composerDrafts.finishSend(submission) }
         if target.address.host == .nativeThisMac {
             guard MacWindowConnectionPlan(route: shownHost).allowsNativeChat, let nativeChat else { return false }
+            if let botId = nativeQueueBotID(for: target) {
+                if busyDelivery == .queue || shouldQueueNativeComposer(for: target) {
+                    return await enqueueNativeSend(submission)
+                }
+                if await nativeChat.isBusy(botId: botId) {
+                    return await enqueueNativeSend(submission)
+                }
+                guard isCurrentSend(submission) else { return false }
+                if shouldQueueNativeComposer(for: target) { return await enqueueNativeSend(submission) }
+            }
             return await sendNative(submission, chat: nativeChat)
         }
         guard let client = harnessClient else { return false }
@@ -4564,9 +4844,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     func stopActiveTurn(in target: StopTarget) async {
         guard composerStopTarget == target, !Task.isCancelled else { return }
         let composer = target.composer
-        if nativeChat != nil {
+        switch target.source {
+        case .native:
             stopNativeTurn(threadId: composer.threadId)
             return
+        case .nativeQueue(let submissionID, let rowID):
+            guard let queue = nativeSendQueue, let botId = nativeQueueBotID(for: composer),
+                  observesNativeQueue(queue, generation: composer.generation),
+                  let entry = nativeQueuedTurns[Data(composer.threadId.utf8)],
+                  entry.submissionID == submissionID, Data(entry.id.utf8) == rowID else { return }
+            _ = await queue.stopCurrent(botId: botId, threadId: composer.threadId, id: entry.id)
+            return
+        case .hosted:
+            break
         }
         guard let client else { return }
         do {
