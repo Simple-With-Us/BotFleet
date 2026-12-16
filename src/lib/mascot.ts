@@ -180,8 +180,49 @@ export function normalizeState(value: string | null | undefined): BotState | nul
 
 type MascotMessage = {
   kind: string;
-  tool?: { ok?: boolean };
+  tool?: { ok?: boolean; name?: string };
 };
+
+/**
+ * Tool name → face, most specific first. The iOS app
+ * (`ios/Sources/CompanionCore/ActivityFace.swift`) carries the same pairs in
+ * the same order, and `mascot.test.ts` fails if the two drift.
+ */
+export const ACTIVITY_FACE_RULES: ReadonlyArray<readonly [BotState, readonly string[]]> = [
+  ["computer", ["bash", "shell", "terminal", "computer", "ssh"]],
+  ["git", ["git", "gh", "commit"]],
+  ["searching", ["read", "grep", "glob", "search", "websearch", "webfetch", "fetch", "ls", "list_dir", "listdir"]],
+  ["writing", ["edit", "write", "strreplace", "str_replace", "multiedit", "multi_edit", "applypatch", "apply_patch", "patch"]],
+  ["memory", ["memory", "recall"]],
+  ["webhook", ["webhook"]],
+  ["speaking", ["speak", "say", "tts", "speech"]],
+  ["fleet", ["delegated", "handed", "messaged", "task", "agent"]],
+];
+
+const activityToken = (name: string) =>
+  name.trim().toLowerCase().split(/[\s:]+/)[0] ?? "";
+
+/**
+ * The face for a live tool step.
+ *
+ * A failed step is alerting. A step that is still running maps through
+ * ACTIVITY_FACE_RULES, and anything unnamed wears tools. A finished
+ * successful step returns null so the role face comes back.
+ */
+export function stateForActivity(message: MascotMessage | undefined): BotState | null {
+  if (message?.kind !== "activity") return null;
+  const name = message.tool?.name ?? "";
+  const ok = message.tool?.ok;
+  if (ok === false) return "alerting";
+  if (name.toLowerCase().startsWith("error:") && ok !== true) return "alerting";
+  if (ok === true) return null;
+  const token = activityToken(name);
+  if (!token) return "tools";
+  for (const [state, words] of ACTIVITY_FACE_RULES) {
+    if (words.includes(token)) return state;
+  }
+  return "tools";
+}
 
 export type MascotBotProfile = {
   name: string;
@@ -236,8 +277,8 @@ export function stateForBot(bot: MascotBotProfile): BotState {
   if (pinned) return pinned;
 
   const last = bot.messages?.[bot.messages.length - 1];
-
-  if (last?.kind === "activity" && last.tool?.ok === false) return "alerting";
+  const activity = stateForActivity(last);
+  if (activity) return activity;
   if (bot.busy) return "working";
   if (bot.unread) return "notifying";
   if (last?.kind === "options") return "curious";

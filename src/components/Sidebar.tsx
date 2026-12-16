@@ -70,7 +70,7 @@ import { BotAvatar, InitialsAvatar } from "./Avatar";
 import { BotOffBadge } from "./BotOffBadge";
 import { MergeAllThreadsDialog } from "./MergeAllThreadsDialog";
 import { ProviderMark } from "./ProviderIcons";
-import { stateForBot } from "@/lib/mascot";
+import { stateForActivity, stateForBot } from "@/lib/mascot";
 import { botActivityLocation, botStatusText, botWaitReason } from "@/lib/sidebar-activity";
 import { attentionWindowLabel, summarizeAttention } from "@/lib/routine-attention";
 import { useNow } from "@/lib/use-now";
@@ -393,7 +393,7 @@ function StackedBots({ group, members, density }: { group: Group; members: Bot[]
       <div className={cn("relative flex shrink-0 items-center justify-center", slotSize)}>
         {b ? (
           <div className={cn("relative rounded-full", isWorking && "ring-2 ring-accent")}>
-            <BotAvatar bot={b} state={isWorking ? "working" : stateForBot(b)} size={singleSize} animated={isWorking} />
+            <BotAvatar bot={b} state={stateForActivity(b.messages?.at(-1)) ?? (isWorking ? "working" : stateForBot(b))} size={singleSize} animated={isWorking} />
             {isWorking && (
               <span className="absolute -right-0.5 -top-0.5 size-2.5 rounded-full border-2 border-panel bg-accent animate-pulse" />
             )}
@@ -413,7 +413,7 @@ function StackedBots({ group, members, density }: { group: Group; members: Bot[]
           const isWorking = group.busyBotId === b.id;
           return (
             <div key={b.id} className={cn("relative rounded-full", isWorking && "ring-2 ring-accent")}>
-              <BotAvatar bot={b} state={isWorking ? "working" : stateForBot(b)} size={30} animated={isWorking} />
+              <BotAvatar bot={b} state={stateForActivity(b.messages?.at(-1)) ?? (isWorking ? "working" : stateForBot(b))} size={30} animated={isWorking} />
               {isWorking && (
                 <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full border border-panel bg-accent animate-pulse" />
               )}

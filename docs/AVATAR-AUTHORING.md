@@ -148,6 +148,23 @@ That is the limit of what the format carries today: the mouth moves with the
 voice, and not with the words.  A file whose mouth has to follow each word
 would need a mouth of its own, which the format does not carry yet.
 
+## While a Tool Is Running
+
+The app asks for a specific state for as long as that step is still running.  A finished step lets the role face come back.  A failed step asks for alerting.
+
+| First word of the tool | State |
+|---|---|
+| Bash, shell, computer | computer |
+| Read, search | searching |
+| Edit, write | writing |
+| git | git |
+| memory, recall | memory |
+| speech | speaking |
+| a handoff to another bot | fleet |
+| anything else still running | tools |
+
+Name those states in the manifest when the face should change for them.  A state you leave out falls through to the wildcard, so an avatar that only draws a working loop still has a face.
+
 ### Ranges are inclusive on both ends
 
 `{ "from": 30, "to": 69 }` is forty frames: 30, 31, and so on up to 69.  The last frame
