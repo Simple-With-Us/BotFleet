@@ -3533,6 +3533,8 @@ const wireBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
   // value another device removed instead of keeping the stale one.
   return {
     ...rest,
+    // Older hosts could accept a retained-thread send while dropping its comments.
+    supportsFileComments: true,
     avatarUrl: rest.avatarUrl ?? null,
     voices: rest.voices ?? null,
     // Which cloud computer this bot really uses, after the workspace default
@@ -3601,6 +3603,7 @@ function publicGroupState(group: GroupRecord) {
   return {
     ...group,
     memberIds,
+    supportsFileComments: true,
     working: groupIsWorking(group),
     workingThreadIds: [...new Set(Array.from(groupTurnOperations.get(group.id) ?? [], (operation) => operation.threadId))],
     ...(tasks ? { tasks } : {}),

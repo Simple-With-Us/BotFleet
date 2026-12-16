@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { constants as fileFlags, open } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import { DATA_DIR } from "./config.ts";
@@ -202,7 +202,16 @@ export function readAttachment(name: string): { bytes: Buffer; mime: string } | 
   const path = join(ATTACHMENTS_DIR, name);
   if (extname(path) === ".jpeg") return null; // saved as .jpg; .jpeg is not a name we write
   try {
-    return { bytes: readFileSync(path), mime: mimeForExt(extname(path)) };
+    // Check the open descriptor to avoid links out of the store, blocking
+    // pipes and replacements that already exceed the upload cap.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.size > FILE_MAX_BYTES) return null;
+      return { bytes: readFileSync(fd), mime: mimeForExt(extname(path)) };
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return null;
   }
