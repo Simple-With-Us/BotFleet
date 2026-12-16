@@ -1837,6 +1837,40 @@ public actor DatabaseService {
         )
     }
 
+    func messageAttachment(threadId: String, messageId: String, filename: String) async throws -> (data: Data, mime: String)? {
+        guard databasePath != ":memory:", ConversationAttachment.mime(for: filename) != nil,
+              threadId.utf8.count <= 256, ConversationImage.isRouteID(threadId),
+              messageId.utf8.count <= 256, ConversationImage.isRouteID(messageId),
+              let original = try messageAttachmentSnapshot(threadId: threadId, messageId: messageId),
+              original.message.content.utf8.count <= 256 * 1_024,
+              let message = NativeDesktopFleetSource.message(from: original.message) else { return nil }
+        try Task.checkCancellation()
+        let directory = URL(fileURLWithPath: databasePath).deletingLastPathComponent()
+            .appendingPathComponent("attachments", isDirectory: true)
+        let store = NativeMacChatAttachmentStore(directory: directory)
+        guard let file = try await store.messageFile(named: filename, threadId: threadId, referencedBy: message) else { return nil }
+        try Task.checkCancellation()
+        guard let current = try messageAttachmentSnapshot(threadId: threadId, messageId: messageId),
+              current.owner == original.owner,
+              current.message.content.utf8.elementsEqual(original.message.content.utf8),
+              current.message.metadataJSON.map({ Data($0.utf8) }) == original.message.metadataJSON.map({ Data($0.utf8) }),
+              current.message.role == original.message.role, current.message.createdAt == original.message.createdAt else { return nil }
+        return file
+    }
+
+    private func messageAttachmentSnapshot(threadId: String, messageId: String) throws -> (owner: [Data?], message: MessageRecord)? {
+        // A second SQLite connection must not mix a saved message with a
+        // conversation owner from a different snapshot.
+        try execute(sql: "BEGIN DEFERRED TRANSACTION;")
+        defer { try? execute(sql: "ROLLBACK;") }
+        let owners = try companionConversationOwners(threadIDs: [threadId], forExport: true)
+        guard let owner = owners[Data(threadId.utf8)], let thread = try loadThread(id: threadId),
+              thread.id.utf8.elementsEqual(threadId.utf8), let message = try loadMessage(id: messageId),
+              message.id.utf8.elementsEqual(messageId.utf8), message.threadId.utf8.elementsEqual(threadId.utf8),
+              message.kind == "text", ["user", "assistant", "bot"].contains(message.role) else { return nil }
+        return ([owner.botId.map { Data($0.utf8) }, owner.groupId.map { Data($0.utf8) }], message)
+    }
+
     private func loadMessagePage(
         forThread threadId: String,
         limit: Int,

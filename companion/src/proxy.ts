@@ -25,6 +25,8 @@ import { cleanDeviceName, parsePairRequestId } from "./devices.ts";
 import { isJsonObject, type JsonObject, type JsonValue } from "./json.ts";
 import { createSseScrubber, isJson, mayContainWithheldKeys, scrub } from "./wire.ts";
 
+const MESSAGE_ATTACHMENT_TYPES = /^(?:application\/(?:pdf|json|zip|gzip|msword|vnd\.ms-excel|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet))|text\/(?:plain; charset=utf-8|markdown|csv)|audio\/(?:mpeg|wav|ogg|opus|mp4|aac|webm)|video\/mp4)$/;
+
 /** What the forwarding handler needs from the process around it. */
 export interface ProxyOptions {
   /** Where the harness is listening on loopback. */
@@ -262,6 +264,9 @@ export function createProxyHandler(options: ProxyOptions) {
       authenticated: Boolean(device),
     });
     if (denial) return sendJson(res, denial.status, { error: denial.error });
+    const messageAttachment = method === "GET"
+      ? /^\/api\/threads\/[\w-]+\/messages\/[\w-]+\/attachments\/([^/]+)$/.exec(path)?.[1]
+      : undefined;
 
     // Pairing a phone grants the ordinary companion surface, not a browser
     // session with every credential that may exist inside the cloud desktop.
@@ -391,7 +396,7 @@ export function createProxyHandler(options: ProxyOptions) {
       {
         hostname: "127.0.0.1",
         port: options.harnessPort,
-        path: req.url,
+        path: messageAttachment ? path : req.url,
         method,
         headers: forwardHeaders(req),
       },
@@ -455,6 +460,37 @@ export function createProxyHandler(options: ProxyOptions) {
         }
 
         const contentType = harness.headers["content-type"];
+        const encoding = String(harness.headers["content-encoding"] ?? "").trim().toLowerCase();
+        if (messageAttachment) {
+          const status = harness.statusCode ?? 502;
+          if ((encoding && encoding !== "identity") || (status !== 200 && (status < 400 || !isJson(String(contentType ?? ""))))) {
+            harness.destroy();
+            return sendJson(res, 502, { error: "invalid attachment response from BotFleet" });
+          }
+          if (status === 200) {
+            const length = harness.headers["content-length"];
+            const disposition = `attachment; filename="${messageAttachment}"`;
+            if (!length || !/^[1-9]\d*$/.test(length) || Number(length) > 25 * 1024 * 1024
+              || !contentType || !MESSAGE_ATTACHMENT_TYPES.test(contentType) || harness.headers["content-disposition"] !== disposition
+              || harness.headers["x-content-type-options"] !== "nosniff") {
+              harness.destroy();
+              return sendJson(res, 502, { error: "invalid attachment response from BotFleet" });
+            }
+            // Scoped files are opaque, including .json. The harness has
+            // already authorized the exact message and verified the stored descriptor.
+            res.writeHead(200, {
+              ...PRIVATE_RESPONSE_HEADERS,
+              "content-type": contentType,
+              "content-length": length,
+              "content-disposition": disposition,
+              "x-content-type-options": "nosniff",
+              "content-security-policy": "default-src 'none'; sandbox",
+            });
+            harness.on("error", () => res.destroy());
+            harness.pipe(res);
+            return;
+          }
+        }
         const isStream = String(contentType ?? "").includes("text/event-stream");
 
         if (isStream) {
@@ -544,9 +580,6 @@ export function createProxyHandler(options: ProxyOptions) {
           return;
         }
 
-        const encoding = String(harness.headers["content-encoding"] ?? "")
-          .trim()
-          .toLowerCase();
         if (!isJson(String(contentType ?? "")) || (encoding && encoding !== "identity")) {
           // images and anything else: byte-for-byte, no parsing.
           //

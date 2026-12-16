@@ -159,16 +159,15 @@ export function saveAttachment(bytes: Buffer, mime: string): SavedAttachment {
   const claimed = (mime || "").split(";")[0]!.trim().toLowerCase();
   let ext = extensionForMime(claimed);
   let body = bytes;
-  let storedMime = claimed;
   if (ext && TRANSCODE_TO_JPEG.has(ext)) {
     const jpeg = jpegFromAppleImage(bytes);
     if (jpeg) {
       body = jpeg;
       ext = ".jpg";
-      storedMime = "image/jpeg";
     }
   }
   if (!ext) throw Object.assign(new Error("unsupported file type"), { status: 400 });
+  const storedMime = mimeForExt(ext);
   if (body.byteLength === 0) throw Object.assign(new Error("empty file"), { status: 400 });
   const ceiling = isImageMime(claimed) || storedMime === "image/jpeg" ? IMAGE_MAX_BYTES : FILE_MAX_BYTES;
   if (body.byteLength > ceiling) {

@@ -32,6 +32,7 @@ import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import { createReadStream, promises as fsp } from "node:fs";
+import { pipeline } from "node:stream";
 import path from "node:path";
 
 export const MIME = {
@@ -382,6 +383,17 @@ function proxyHttp({ harnessHost, harnessPort, remote, remoteToken, log }, req, 
   // What the failure names: the loopback harness by port, the remote server
   // by its origin.
   const targetName = remote ? remote.origin : `:${harnessPort}`;
+  const forwardResponse = (ures) => {
+    if (downstreamClosed || res.destroyed || res.writableEnded) {
+      ures.on("error", () => {});
+      ures.destroy();
+      return;
+    }
+    res.writeHead(ures.statusCode ?? 502, ures.headers);
+    // Close the renderer's response if the upstream body aborts. The
+    // advertised Content-Length can no longer be fulfilled at that point.
+    pipeline(ures, res, () => {});
+  };
   const send = () => {
     retryTimer = null;
     if (downstreamClosed || res.destroyed || res.writableEnded) return;
@@ -392,10 +404,7 @@ function proxyHttp({ harnessHost, harnessPort, remote, remoteToken, log }, req, 
           {
             ...remoteRequestOptions(remote, req, remoteToken),
           },
-          (ures) => {
-            res.writeHead(ures.statusCode ?? 502, ures.headers);
-            ures.pipe(res);
-          },
+          forwardResponse,
         )
       : http.request(
           {
@@ -416,21 +425,22 @@ function proxyHttp({ harnessHost, harnessPort, remote, remoteToken, log }, req, 
             // (a same-origin GET) keeps having none.
             headers: forwardedHeaders(req, harnessHost, harnessPort),
           },
-          (ures) => {
-            res.writeHead(ures.statusCode ?? 502, ures.headers);
-            ures.pipe(res);
-          },
+          forwardResponse,
         );
     current = upstream;
     upstream.on("error", (error) => {
-      if (idempotent && attempts < 2 && !res.headersSent && !downstreamClosed && !res.destroyed) {
+      if (current !== upstream || downstreamClosed || res.destroyed || res.writableEnded) return;
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      if (idempotent && attempts < 2) {
         log(`proxy retry ${targetName} ${req.method} ${req.url}: ${error?.code ?? error?.message ?? error}`);
         retryTimer = setTimeout(send, 150);
         return;
       }
-      if (downstreamClosed || res.destroyed || res.writableEnded) return;
       log(`proxy to ${remote ? "remote server" : "harness"} ${targetName} failed for ${req.method} ${req.url}: ${error?.code ?? error?.message ?? error}`);
-      if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
+      res.writeHead(502, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           error: remote

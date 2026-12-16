@@ -117,6 +117,18 @@ public struct CompanionState: Sendable {
         return visibleTranscript(forThread: threadId, activeLeafId: leaf)
     }
 
+    /// An exact branch for actions on persisted messages. A branch update can
+    /// arrive before its messages, so a known leaf must be loaded first.
+    /// Rooms and retained threads pass nil.
+    public func confirmedVisibleTranscript(forThread threadId: String, activeLeafId: String?) -> [Message]? {
+        if supportsConversationBranches, let activeLeafId {
+            let candidates = transcript(forThread: threadId).filter { $0.id == activeLeafId }
+            guard candidates.count == 1, let leaf = candidates.first,
+                  leaf.id.utf8.elementsEqual(activeLeafId.utf8) else { return nil }
+        }
+        return visibleTranscript(forThread: threadId, activeLeafId: activeLeafId)
+    }
+
     /// `visibleTranscript(forThread:)` with the owning bot's leaf already
     /// resolved, so callers that already hold the bot skip the roster scan.
     /// Pass `nil` for rooms. Whole-roster passes (the chat list) must use

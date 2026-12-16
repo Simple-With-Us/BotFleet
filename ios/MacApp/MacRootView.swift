@@ -1875,6 +1875,7 @@ private struct MacProviderMarkBadge: View {
 }
 
 struct MacMessageBubbleView: View {
+    @EnvironmentObject private var attachmentSession: MacSession
     let message: Message
     let target: MacSession.ComposerTarget
     let senderName: String
@@ -2078,6 +2079,15 @@ struct MacMessageBubbleView: View {
                         Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.secondary)
+                    }
+                    if let file = ConversationAttachment(threadID: threadId, message: message, path: path) {
+                        ConversationAttachmentSaveButton(file: file) {
+                            try await attachmentSession.downloadAttachment(file, for: target)
+                        }
+                        .id(file)
+                        .id(target)
+                        .buttonStyle(.borderless)
+                        .font(.footnote.weight(.semibold))
                     }
                 }
             }

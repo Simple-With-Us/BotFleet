@@ -1572,9 +1572,11 @@ function pairPhone(port, credential, options = {}) {
 }
 
 /** A concrete path that one forwarded row's pattern accepts. */
+const sampleMessageAttachment = '/api/threads/x1/messages/x1/attachments/46d024a2-9164-43c1-8c3d-b8ad7cbdfd87.json';
 function samplePath(pattern) {
   // The attachment route has separate filename rules for images and documents.
   if (pattern.test('/api/attachments/x1.png')) return '/api/attachments/x1.png';
+  if (pattern.test(sampleMessageAttachment)) return sampleMessageAttachment;
   // One pass over the pattern's source, so a class is filled in where it
   // stands and the literal words of the route (`api`, `bots`, `skills`) are
   // never mistaken for a class.
@@ -2163,6 +2165,17 @@ test('every forwarded route needs a paired device, and each one reaches the harn
   const bridge = await startBridge({
     harnessHandler: (req, res, info) => {
       reached.push(`${req.method} ${info.path}`);
+      if (info.path === sampleMessageAttachment) {
+        const body = '{"ok":true}';
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': String(body.length),
+          'content-disposition': `attachment; filename="${info.path.split('/').at(-1)}"`,
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(body);
+        return;
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{"ok":true}');
     },
@@ -2458,6 +2471,61 @@ test('JSON responses reach the phone without the withheld keys, and everything e
     const unfinished = await get('/api/jobs');
     assert.equal(unfinished.status, 502);
     assert.deepEqual(JSON.parse(unfinished.text), { error: 'the response could not be prepared for this device' });
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('paired message attachment downloads preserve exact bytes and reject changed transport metadata', async () => {
+  const fileID = '46d024a2-9164-43c1-8c3d-b8ad7cbdfd87';
+  const path = (message, ext) => `/api/threads/thread-1/messages/${message}/attachments/${fileID}.${ext}`;
+  const pdf = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x0d, 0x0a, 0x00, 0xff]);
+  const json = Buffer.from('{ "sshAlias": "fixture file text", "count": 1.50 }\n');
+  const bridge = await startBridge({
+    harnessHandler: (_req, res, info) => {
+      assert.equal(info.query, '');
+      const filename = info.path.split('/').at(-1);
+      const isPDF = filename.endsWith('.pdf');
+      const body = isPDF ? pdf : json;
+      const attachmentHeaders = {
+        'content-type': isPDF ? 'application/pdf' : 'application/json',
+        'content-length': String(body.length),
+        'content-disposition': `attachment; filename="${filename}"`,
+        'x-content-type-options': 'nosniff',
+      };
+      if (info.path.includes('/redirect/')) {
+        res.writeHead(302, { location: '/api/config' });
+        res.end();
+        return;
+      }
+      if (info.path.includes('/encoded/')) attachmentHeaders['content-encoding'] = 'gzip';
+      if (info.path.includes('/oversize/')) attachmentHeaders['content-length'] = String(25 * 1024 * 1024 + 1);
+      if (info.path.includes('/wrong-type/')) attachmentHeaders['content-type'] = 'text/html';
+      if (info.path.includes('/wrong-file/')) attachmentHeaders['content-disposition'] = 'attachment; filename="unrelated.pdf"';
+      res.writeHead(200, attachmentHeaders);
+      res.end(body);
+    },
+  });
+  try {
+    const device = await bridge.pair('phone-file');
+    const headers = ownerHeaders({ authorization: `Bearer ${device.credential}` });
+    const unpaired = await rawCall(bridge.port, { path: path('pdf', 'pdf'), headers: ownerHeaders({}) });
+    assert.equal(unpaired.status, 401);
+    for (const [ext, mime, body] of [['pdf', 'application/pdf', pdf], ['json', 'application/json', json]]) {
+      const response = await rawCall(bridge.port, { path: path(ext, ext) + '?filename=wrong', headers });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers['content-type'], mime);
+      assert.equal(response.headers['content-length'], String(body.length));
+      assert.equal(response.headers['content-disposition'], `attachment; filename="${fileID}.${ext}"`);
+      assert.equal(response.headers['x-content-type-options'], 'nosniff');
+      assert.deepEqual(response.buffer, body);
+    }
+    for (const failure of ['redirect', 'encoded', 'oversize', 'wrong-type', 'wrong-file']) {
+      const response = await rawCall(bridge.port, { path: path(failure, 'pdf'), headers });
+      assert.equal(response.status, 502, failure);
+      assert.equal(response.headers.location, undefined, failure);
+      assert.equal(response.headers['content-encoding'], undefined, failure);
+    }
   } finally {
     await bridge.close();
   }

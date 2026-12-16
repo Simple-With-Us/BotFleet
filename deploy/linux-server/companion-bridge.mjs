@@ -163,6 +163,7 @@ const PAIRED_PHONE_HARNESS_ROUTE_GROUPS = [
     routes: [
       ['GET', '/api/threads/:id/messages', /^\/api\/threads\/[\w-]+\/messages$/],
       ['GET', '/api/threads/:id/messages/:id/image', /^\/api\/threads\/[\w-]+\/messages\/[\w-]+\/image$/],
+      ['GET', '/api/threads/:id/messages/:id/attachments/:filename', /^\/api\/threads\/[\w-]+\/messages\/[\w-]+\/attachments\/[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.(?:pdf|txt|md|csv|json|zip|gz|mp3|wav|ogg|opus|m4a|aac|webm|mp4|doc|docx|xls|xlsx)$/],
       ['POST', '/api/threads/:id/messages/:id/reactions', /^\/api\/threads\/[\w-]+\/messages\/[\w-]+\/reactions$/],
       ['GET', '/api/threads/:id/export', /^\/api\/threads\/[\w-]+\/export$/],
       ['POST', '/api/threads/:id/respond', /^\/api\/threads\/[\w-]+\/respond$/],

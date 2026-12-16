@@ -3748,6 +3748,31 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    func downloadAttachment(_ file: ConversationAttachment, for target: ComposerTarget) async throws -> Data {
+        func current() -> Bool {
+            guard !Task.isCancelled, composerTarget == target, status.isConnected,
+                  target.threadId.utf8.elementsEqual(file.threadID.utf8),
+                  let route = documentFeedbackRoute(for: target) else { return false }
+            switch route.destination {
+            case .activeBot: return file.isCurrent(in: state, scope: .primary(activeLeafID: route.activeLeafID))
+            case .retainedBot, .room: return file.isCurrent(in: state, scope: .roomOrRetained)
+            }
+        }
+        guard current() else { throw ConversationAttachmentError.unavailable }
+        let data: Data
+        if target.address.host == .nativeThisMac {
+            guard let nativeChat, let stored = try await nativeChat.messageAttachment(
+                threadId: target.threadId, messageId: file.messageID, filename: file.filename
+            ), file.accepts(data: stored.data, mime: stored.mime) else { throw ConversationAttachmentError.unavailable }
+            data = stored.data
+        } else {
+            guard let client = transcriptHarness(for: target) else { throw ConversationAttachmentError.unavailable }
+            data = try await client.conversationAttachment(file)
+        }
+        guard current() else { throw ConversationAttachmentError.unavailable }
+        return data
+    }
+
     func savedRecordingData(for reference: MacSavedRecording) async -> Data? {
         let target = reference.target
         func current() -> Bool {

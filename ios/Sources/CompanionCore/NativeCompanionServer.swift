@@ -822,6 +822,8 @@ public actor NativeCompanionServer {
     private var onDesktopOpen: (@Sendable () async throws -> Void)?
     private var onShutdown: (@Sendable () async -> Void)?
     private let installedMacBuild: MacInstalledBuild?
+    // A replacement may be reserved while the previous listener still owns
+    // the socket. Requests are scoped to the installed listener.
     private(set) var activeListenerGeneration: UInt64?
 
     #if canImport(Network)
@@ -1620,6 +1622,11 @@ public actor NativeCompanionServer {
             }
 
         default:
+            if let attachment = Self.messageAttachmentRoute(request) {
+                return await handleMessageAttachment(
+                    attachment, request: request, deviceID: device.id, acceptedByListener: generation
+                )
+            }
             if method == "PATCH", nativeChat != nil, let botId = matchNativeBotProfile(path) {
                 guard generation == nil || generation == activeListenerGeneration else {
                     return .error(503, "Reconnect to the Mac to edit bot settings.")
@@ -2759,6 +2766,45 @@ public actor NativeCompanionServer {
 
     // MARK: - Thread Sub-Routes
 
+    private struct MessageAttachmentRoute {
+        let threadId: String
+        let messageId: String
+        let filename: String
+    }
+
+    private static func messageAttachmentRoute(_ request: CompanionHTTPRequest) -> MessageAttachmentRoute? {
+        guard request.method == "GET", request.path.hasPrefix("/api/threads/"),
+              request.queryItems.isEmpty, request.body == nil else { return nil }
+        let parts = request.path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 8, parts[3].utf8.count <= 256, parts[4] == "messages",
+              parts[5].utf8.count <= 256, parts[6] == "attachments" else { return nil }
+        let threadId = String(parts[3]), messageId = String(parts[5]), filename = String(parts[7])
+        guard ConversationImage.isRouteID(threadId), ConversationImage.isRouteID(messageId),
+              ConversationAttachment.mime(for: filename) != nil else { return nil }
+        return MessageAttachmentRoute(threadId: threadId, messageId: messageId, filename: filename)
+    }
+
+    private func handleMessageAttachment(
+        _ attachment: MessageAttachmentRoute, request: CompanionHTTPRequest, deviceID: String, acceptedByListener generation: UInt64?
+    ) async -> CompanionHTTPResponse {
+        let file = try? await database.messageAttachment(
+            threadId: attachment.threadId, messageId: attachment.messageId, filename: attachment.filename
+        )
+        guard !Task.isCancelled, generation == nil || generation == activeListenerGeneration else {
+            return .error(404, "no_route")
+        }
+        guard authenticatedDevice(request)?.id.utf8.elementsEqual(deviceID.utf8) == true else {
+            return .error(401, "pair this device from Phone settings in BotFleet on your computer")
+        }
+        guard let file else { return .error(404, "no such attachment") }
+        var headers = Self.privateResponseHeaders
+        headers["Content-Type"] = file.mime
+        headers["Content-Length"] = String(file.data.count)
+        headers["Content-Disposition"] = "attachment; filename=\"\(attachment.filename)\""
+        headers["X-Content-Type-Options"] = "nosniff"
+        return CompanionHTTPResponse(statusCode: 200, headers: headers, body: file.data)
+    }
+
     private func actionAuthorization(for deviceID: String) -> NativeApprovalAuthorization {
         if let current = approvalAuthorizations[deviceID] { return current }
         let gate = NativeApprovalAuthorization()
@@ -3240,6 +3286,7 @@ public actor NativeCompanionServer {
                 retireListenerProfileAccess()
                 listener.cancel()
                 self.listener = nil
+                activeListenerGeneration = nil
             }
             throw error
         }
@@ -3280,6 +3327,7 @@ public actor NativeCompanionServer {
             retireListenerProfileAccess()
             changedListener.cancel()
             listener = nil
+            activeListenerGeneration = nil
         }
         await onUpdate(update)
     }
@@ -3307,6 +3355,7 @@ public actor NativeCompanionServer {
     /// whole request.  The completion runs on the listener queue, so every
     /// step back onto the actor hops through `Task`.
     private func receiveRequest(on connection: NWConnection, buffer: Data, listenerGeneration generation: UInt64) {
+        guard generation == activeListenerGeneration else { connection.cancel(); return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             var accumulated = buffer
             if let data, !data.isEmpty {
@@ -3356,6 +3405,7 @@ public actor NativeCompanionServer {
 
     /// Serves one complete request off an accepted socket.
     private func handleIncomingRequest(_ raw: Data, on connection: NWConnection, listenerGeneration generation: UInt64) async {
+        guard generation == activeListenerGeneration else { connection.cancel(); return }
         let remoteAddr = Self.extractRemoteAddress(from: connection.endpoint)
         guard let httpReq = Self.parseRawHTTPRequest(raw, remoteAddress: remoteAddr) else {
             connection.cancel()
@@ -3365,7 +3415,14 @@ public actor NativeCompanionServer {
             streamEvents(over: connection, request: httpReq)
             return
         }
-        let response = await handleRequest(httpReq, acceptedByListener: generation)
+        var response = await handleRequest(httpReq, acceptedByListener: generation)
+        guard generation == activeListenerGeneration else { connection.cancel(); return }
+        if response.statusCode == 200, Self.messageAttachmentRoute(httpReq) != nil {
+            // Recheck the device at the socket handoff after the async read.
+            if !isAuthenticated(httpReq) {
+                response = .error(401, "pair this device from Phone settings in BotFleet on your computer")
+            }
+        }
         let wireData = Self.serializeHTTPResponse(response)
         connection.send(content: wireData, completion: .contentProcessed { _ in
             connection.cancel()

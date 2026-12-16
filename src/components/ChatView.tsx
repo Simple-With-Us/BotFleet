@@ -312,6 +312,9 @@ function Bubble({
   // instructions are `role: "system"` and never sit on the human side.
   const alignRight = message.role === "user" && !isDelegationMessage(message);
   const humanTyped = alignRight && !message.from?.botId;
+  const replyAttachmentScope = useMemo(() => (
+    message.role === "bot" || message.from?.botId ? { threadId: bot.threadId, messageId: message.id } : undefined
+  ), [bot.threadId, message.id, message.role, message.from?.botId]);
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -655,7 +658,10 @@ function Bubble({
                 <div className="mb-1 text-[11px] font-medium text-accent">To iMessage</div>
               )}
               <div ref={spokenRef}>
-                <ChatMarkdown text={voiceSections?.written ?? toImessageBody ?? cleanWritten} />
+                <ChatMarkdown
+                  text={voiceSections?.written ?? toImessageBody ?? cleanWritten}
+                  reply={replyAttachmentScope}
+                />
               </div>
             </MessageBoundary>
           )}

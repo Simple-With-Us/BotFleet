@@ -115,4 +115,61 @@ struct NativeMacChatAttachmentTests {
         #expect(!prompt.contains(picked.lastPathComponent))
         #expect(ChatAttachments.split(prompt).images.count == 1)
     }
+
+    @Test func messageFilesRejectLinksNonregularFilesAndOverLimitData() async throws {
+        let base = try fixtureDirectory().resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let files = FileManager.default
+        let directory = base.appendingPathComponent("real/attachments", isDirectory: true)
+        let store = NativeMacChatAttachmentStore(directory: directory)
+        let bytes = Data("Owned attachment".utf8)
+        let batch = try await store.save([PendingChatAttachment(name: "report.txt", mime: "text/plain", data: bytes)])
+        let attached = try #require(batch.attachments.first)
+        let saved = URL(fileURLWithPath: attached.path)
+        let name = saved.lastPathComponent
+        let markerPath = "/api/attachments/\(name)"
+        var message = Message(id: "message-a", role: .bot, kind: .text, at: 1)
+        message.text = ChatAttachments.composeMessage(
+            text: "Report", attachments: [.init(kind: .file, path: markerPath)]
+        )
+        try #require(ConversationAttachment(threadID: "thread-a", message: message, path: markerPath) != nil)
+        #expect(try await store.messageFile(named: name, threadId: "thread-a", referencedBy: message)?.data == bytes)
+        #if os(macOS)
+        let path = directory.path
+        let alias = path.hasPrefix("/private/var/") ? String(path.dropFirst("/private".count)) : "/private" + path
+        if path.hasPrefix("/var/") || path.hasPrefix("/private/var/") {
+            let otherSpelling = NativeMacChatAttachmentStore(directory: URL(fileURLWithPath: alias, isDirectory: true))
+            #expect(try await otherSpelling.messageFile(named: name, threadId: "thread-a", referencedBy: message)?.data == bytes)
+        }
+        #endif
+
+        let hardLink = base.appendingPathComponent("hard-link")
+        try files.linkItem(at: saved, to: hardLink)
+        #expect(try await store.messageFile(named: name, threadId: "thread-a", referencedBy: message) == nil)
+        try files.removeItem(at: hardLink)
+        #expect(try await store.messageFile(named: name, threadId: "thread-a", referencedBy: message)?.data == bytes)
+
+        let directoryLink = base.appendingPathComponent("directory-link", isDirectory: true)
+        try files.createSymbolicLink(at: directoryLink, withDestinationURL: directory)
+        let replacedDirectory = NativeMacChatAttachmentStore(directory: directoryLink)
+        #expect(try await replacedDirectory.messageFile(named: name, threadId: "thread-a", referencedBy: message) == nil)
+        let ancestorLink = base.appendingPathComponent("ancestor-link", isDirectory: true)
+        try files.createSymbolicLink(at: ancestorLink, withDestinationURL: directory.deletingLastPathComponent())
+        let replacedAncestor = NativeMacChatAttachmentStore(directory: ancestorLink.appendingPathComponent("attachments"))
+        #expect(try await replacedAncestor.messageFile(named: name, threadId: "thread-a", referencedBy: message) == nil)
+
+        let fileHandle = try FileHandle(forWritingTo: saved)
+        try fileHandle.truncate(atOffset: UInt64(ChatAttachments.fileMaxBytes) + 1)
+        try fileHandle.close()
+        #expect(try await store.messageFile(named: name, threadId: "thread-a", referencedBy: message) == nil)
+
+        let outside = base.appendingPathComponent("outside.txt")
+        try bytes.write(to: outside)
+        try files.removeItem(at: saved)
+        try files.createSymbolicLink(at: saved, withDestinationURL: outside)
+        #expect(try await store.messageFile(named: name, threadId: "thread-a", referencedBy: message) == nil)
+        try files.removeItem(at: saved)
+        try files.createDirectory(at: saved, withIntermediateDirectories: false)
+        #expect(try await store.messageFile(named: name, threadId: "thread-a", referencedBy: message) == nil)
+    }
 }

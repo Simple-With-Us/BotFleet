@@ -1617,6 +1617,7 @@ async function handleLocalRoute({
  * the whole body is held before any of it is forwarded.
  */
 const MAX_BRIDGE_JSON_BODY_BYTES = 32 * 1024 * 1024;
+const MESSAGE_ATTACHMENT_TYPES = /^(?:application\/(?:pdf|json|zip|gzip|msword|vnd\.ms-excel|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet))|text\/(?:plain; charset=utf-8|markdown|csv)|audio\/(?:mpeg|wav|ogg|opus|mp4|aac|webm)|video\/mp4)$/;
 
 /**
  * How many JSON answers one bridge holds whole at the same time. Each is
@@ -1680,6 +1681,9 @@ function createBridgeSseScrubStream() {
  */
 async function proxyRequest({ req, res, method, url, decision, host, port, upstreamAgent, logger, deviceId = '', activeSseStreams, jsonScrubs }) {
   const target = new URL(decision.upstream, `http://${host}:${port}`);
+  const messageAttachment = decision.route.path === '/api/threads/:id/messages/:id/attachments/:filename'
+    ? target.pathname.split('/').at(-1)
+    : undefined;
 
   let forwardedBody = null;
   const bodyCheck = bridgeBodyCheck(method, pathOf(url));
@@ -1703,7 +1707,7 @@ async function proxyRequest({ req, res, method, url, decision, host, port, upstr
   const upstream = http.request({
     hostname: host,
     port,
-    path: `${target.pathname}${target.search}`,
+    path: messageAttachment ? target.pathname : `${target.pathname}${target.search}`,
     method,
     headers: bridgeUpstreamHeaders(req.headers, port),
     agent: upstreamAgent,
@@ -1711,6 +1715,35 @@ async function proxyRequest({ req, res, method, url, decision, host, port, upstr
     upstreamResponse = response;
     const contentType = String(bridgeHeaderValue(response.headers, 'content-type') ?? '');
     const encoding = String(bridgeHeaderValue(response.headers, 'content-encoding') ?? '').trim().toLowerCase();
+
+    if (messageAttachment) {
+      const status = response.statusCode ?? 502;
+      if ((encoding && encoding !== 'identity') || (status !== 200 && (status < 400 || !bridgeIsJson(contentType)))) {
+        response.destroy();
+        return respondJson(res, 502, { error: 'invalid attachment response from the harness' });
+      }
+      if (status === 200) {
+        const length = bridgeHeaderValue(response.headers, 'content-length');
+        const disposition = `attachment; filename="${messageAttachment}"`;
+        if (!length || !/^[1-9]\d*$/.test(length) || Number(length) > 25 * 1024 * 1024
+          || !MESSAGE_ATTACHMENT_TYPES.test(contentType) || bridgeHeaderValue(response.headers, 'content-disposition') !== disposition
+          || bridgeHeaderValue(response.headers, 'x-content-type-options') !== 'nosniff') {
+          response.destroy();
+          return respondJson(res, 502, { error: 'invalid attachment response from the harness' });
+        }
+        res.writeHead(200, {
+          'content-type': contentType,
+          'content-length': length,
+          'content-disposition': disposition,
+          'cache-control': 'private, no-store',
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+        });
+        response.on('error', () => res.destroy());
+        response.pipe(res);
+        return;
+      }
+    }
 
     if (contentType.includes('text/event-stream')) {
       // Headers first, so the stream looks live at both ends; then every

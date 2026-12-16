@@ -99,6 +99,21 @@ describe("saveImage", () => {
     expect(saved.mime).toBe("application/pdf");
   });
 
+  it.each([
+    ["audio/x-m4a", ".m4a", "audio/mp4"],
+    ["image/x-ms-bmp", ".bmp", "image/bmp"],
+  ])("returns the stored type for the %s alias", async (alias, extension, mime) => {
+    const bytes = Buffer.from("fixture");
+    const saved = saveAttachment(bytes, alias);
+    const name = saved.path.split(/[\\/]/).pop()!;
+    expect(name.endsWith(extension)).toBe(true);
+    expect(saved.mime).toBe(mime);
+    expect(readAttachment(name)).toEqual({ mime, bytes });
+    const download = await openAttachmentStream(name);
+    expect(download?.mime).toBe(mime);
+    expect(await buffer(download!.stream)).toEqual(bytes);
+  });
+
   it("rejects unsupported mimes, empty bodies, and oversize bodies", () => {
     expect(() => saveImage(Buffer.from("x"), "text/html")).toThrow(/unsupported file type/);
     expect(saveImage(Buffer.from("<svg/>"), "image/svg+xml").path.endsWith(".svg")).toBe(true);

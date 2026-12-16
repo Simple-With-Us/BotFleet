@@ -484,6 +484,11 @@ public struct NativeDesktopChat: Sendable {
         try await database.requireWritableDesktopThread(botId: botId, threadId: threadId)
     }
 
+    /// Reads an inert attachment of the exact saved message in this host.
+    public func messageAttachment(threadId: String, messageId: String, filename: String) async throws -> (data: Data, mime: String)? {
+        try await database.messageAttachment(threadId: threadId, messageId: messageId, filename: filename)
+    }
+
     /// A locally submitted room can store the user row before teardown
     /// interrupts its reply. The generated attachment paths make the prompt
     /// an exact receipt for that draft.

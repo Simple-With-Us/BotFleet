@@ -8,13 +8,14 @@
 // bubble, a fresh component instance, mounts straight from cache instead of
 // popping from plain to highlighted.
 import { isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import Markdown from "react-markdown";
+import Markdown, { type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 import { isDarkSkin, useResolvedSkin } from "@/lib/skins";
 import { remarkMentions } from "@/lib/mentions";
 import { MermaidBlock } from "./MermaidBlock";
 import { hash, STREAM_SETTLE_MS } from "@/lib/stream-settle";
+import { AttachedFileChips, replyAttachmentName, type ReplyAttachmentMessage } from "./AttachmentPreview";
 
 // tiny highlight cache so revisiting a thread doesn't re-tokenize settled
 // blocks; keys are content-hashed and capped. Streamed partials may land here
@@ -296,6 +297,31 @@ function Spoiler({ children }: { children?: ReactNode }) {
 
 const REMARK_PLUGINS = [remarkGfm, remarkMentions];
 
+type ReplyMarkdownNode = {
+  type: string;
+  value?: string;
+  children?: ReplyMarkdownNode[];
+  data?: { hName: "div"; hProperties: { "data-reply-files": string } };
+};
+
+function remarkReplyFiles() {
+  return (tree: { children: ReplyMarkdownNode[] }) => {
+    for (const [index, node] of tree.children.entries()) {
+      // Fences, inline code and nested Markdown retain their existing content.
+      if (node.type !== "html" || !node.value) continue;
+      const names = node.value.split(/\r?\n/).map(replyAttachmentName);
+      if (!names.every(Boolean)) continue;
+      tree.children[index] = {
+        type: "replyFiles",
+        children: [],
+        data: { hName: "div", hProperties: { "data-reply-files": [...new Set(names)].join(" ") } },
+      };
+    }
+  };
+}
+
+const REPLY_REMARK_PLUGINS = [...REMARK_PLUGINS, remarkReplyFiles];
+
 /* oxlint-disable anti-slop/no-runtime-typeof -- Flatten React node children into text for code blocks. */
 const flattenCodeChildren = (n: ReactNode): string =>
   typeof n === "string"
@@ -445,12 +471,25 @@ function useThrottledStreamingText(text: string, streaming: boolean): string {
   return streaming ? renderedText : text;
 }
 
-function ChatMarkdownComponent({ text, streaming = false }: { text: string; streaming?: boolean }) {
+function ChatMarkdownComponent({ text, streaming = false, reply }: {
+  text: string;
+  streaming?: boolean;
+  reply?: ReplyAttachmentMessage;
+}) {
   const displayText = useThrottledStreamingText(text, streaming);
   const content = displayText.replace(/&nbsp;/g, "\u00A0");
   const components = useMemo(
     () => ({
       ...STATIC_MARKDOWN_COMPONENTS,
+      div({ children, node }: { children?: ReactNode } & ExtraProps) {
+        const names = node?.properties["data-reply-files"];
+        if (!reply || !names) return <div>{children}</div>;
+        return (
+          <div data-karaoke-skip>
+            <AttachedFileChips paths={String(names).split(" ")} reply={reply} />
+          </div>
+        );
+      },
       pre({ children }: { children?: ReactNode }) {
         // fenced code arrives as <pre><code class="language-x">…</code></pre>
         const first = Array.isArray(children) ? children[0] : children;
@@ -468,11 +507,11 @@ function ChatMarkdownComponent({ text, streaming = false }: { text: string; stre
         return <CodeBlock code={code} lang={lang} streaming={streaming} />;
       },
     }),
-    [streaming],
+    [streaming, reply],
   );
   return (
     <div className="chat-md min-w-0 [&>*+*]:mt-2">
-      <Markdown remarkPlugins={REMARK_PLUGINS} components={components}>
+      <Markdown remarkPlugins={reply && !streaming ? REPLY_REMARK_PLUGINS : REMARK_PLUGINS} components={components}>
         {content}
       </Markdown>
     </div>

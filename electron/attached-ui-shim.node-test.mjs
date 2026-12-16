@@ -4,7 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 
 import {
@@ -183,6 +183,62 @@ test("server-sent events reach the client before the stream ends", async () => {
     await harness.close();
   }
 });
+
+for (const mode of ["attached", "remote"]) {
+  test(`${mode} attachment download closes when its upstream response is truncated`, async () => {
+    const uiDir = makeUiDir();
+    const filename = "123e4567-e89b-42d3-a456-426614174000.pdf";
+    const partialPath = `/api/threads/thread-1/messages/partial/attachments/${filename}`;
+    const fullPath = `/api/threads/thread-1/messages/full/attachments/${filename}`;
+    const bytes = Buffer.from("%PDF-1.7\n");
+    let responseToTruncate;
+    let interruptedRequests = 0;
+    const upstream = http.createServer((req, res) => {
+      const partial = req.url === partialPath;
+      res.writeHead(200, {
+        "content-type": "application/pdf",
+        "content-disposition": `attachment; filename="${filename}"`,
+        "content-length": String(bytes.length + (partial ? 10 : 0)),
+      });
+      if (partial) {
+        interruptedRequests += 1;
+        responseToTruncate = res;
+        res.write(bytes);
+      } else {
+        res.end(bytes);
+      }
+    });
+    await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const port = upstream.address().port;
+    const target = mode === "attached" ? { harnessPort: port } : { remoteOrigin: `http://127.0.0.1:${port}` };
+    let shim;
+    try {
+      shim = await startUiShim({ uiDir, ...target });
+      const base = `http://127.0.0.1:${shim.port}`;
+      const partial = await fetch(base + partialPath, { signal: AbortSignal.timeout(3_000) });
+      assert.equal(partial.status, 200);
+      assert.equal(partial.headers.get("content-disposition"), `attachment; filename="${filename}"`);
+      const reader = partial.body.getReader();
+      const first = await reader.read();
+      assert.deepEqual(Buffer.from(first.value), bytes);
+      assert(responseToTruncate);
+      responseToTruncate.destroy();
+      await assert.rejects(reader.read(), (error) => error?.cause?.code === "UND_ERR_SOCKET");
+      assert.equal(interruptedRequests, 1);
+      const full = await fetch(base + fullPath, { signal: AbortSignal.timeout(3_000) });
+      assert.equal(full.status, 200);
+      assert.equal(full.headers.get("content-length"), String(bytes.length));
+      assert.deepEqual(Buffer.from(await full.arrayBuffer()), bytes);
+    } finally {
+      await shim?.close();
+      await new Promise((resolve) => {
+        upstream.closeAllConnections();
+        upstream.close(resolve);
+      });
+      rmSync(uiDir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("a harness that is gone yields 502, not a hang", async () => {
   const gone = await occupyResettingPort();

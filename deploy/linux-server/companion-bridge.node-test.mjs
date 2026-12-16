@@ -217,6 +217,24 @@ test("the harness routes the bridge forwards are the sidecar's allowlist, patter
   }
 });
 
+test("message attachment routes use an exact thread, message and generated supported basename", () => {
+  const file = '46d024a2-9164-43c1-8c3d-b8ad7cbdfd87';
+  const scoped = `/api/threads/thread-1/messages/message-1/attachments/${file}.pdf`;
+  assert.equal(bridgeRouteDecision('GET', scoped).upstream, scoped);
+  assert.equal(bridgeRouteDecision('GET', scoped).route.requiresDevice, true);
+  assert.equal(bridgeRouteDecision('POST', scoped).status, 405);
+  for (const route of [
+    `/api/attachments/${file}.pdf`,
+    `/api/threads/thread-1/messages/message-1/attachments/${file}.svg`,
+    `/api/threads/thread-1/messages/message-1/attachments/${file}.bin`,
+    `/api/threads/thread-1/messages/message-1/attachments/${file}%2Epdf`,
+    `/api/threads/thread-1/messages/message-1/attachments/${file}.pdf/unrelated`,
+    '/api/threads/thread-1/messages/message-1/attachments/report.pdf',
+  ]) {
+    assert.equal(bridgeRouteDecision('GET', route).status, 404, route);
+  }
+});
+
 test("the two checked bodies use the sidecar's own routes and field lists", () => {
   const source = readFileSync(new URL("../../companion/src/routes.ts", import.meta.url), "utf8");
   const profile = source.match(/export function isCompanionProfilePatch\([^)]*\): boolean \{\s*return method === "PATCH" && (\/.*\/)\.test\(path\);/);

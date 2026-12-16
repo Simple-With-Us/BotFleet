@@ -131,13 +131,14 @@ describe("ChatView karaoke on the reply itself", () => {
     expect(SRC).toContain("useMessageKaraoke(spokenRef, message.id, writtenSource, speakable, state.config?.tts?.pronunciations);");
     expect(SRC).toContain("writtenReply(message.text ?? \"\")");
     const wrapper = SRC.indexOf("<div ref={spokenRef}>");
-    const markdown = SRC.indexOf("<ChatMarkdown text={voiceSections?.written ?? toImessageBody ?? cleanWritten} />");
+    const markdown = SRC.indexOf("<ChatMarkdown\n                  text={voiceSections?.written ?? toImessageBody ?? cleanWritten}");
     expect(wrapper).toBeGreaterThan(-1);
     expect(markdown).toBeGreaterThan(wrapper);
     // The wrapper holds only the markdown, so only the reply's own words are read.
     expect(SRC.slice(wrapper + "<div ref={spokenRef}>".length, markdown).trim()).toBe("");
     const close = SRC.indexOf("</div>", markdown);
-    expect(SRC.slice(markdown + "<ChatMarkdown text={voiceSections?.written ?? toImessageBody ?? cleanWritten} />".length, close).trim()).toBe("");
+    const markdownEnd = SRC.indexOf("/>", markdown) + 2;
+    expect(SRC.slice(markdownEnd, close).trim()).toBe("");
   });
 
   it("calls the hook before any early return, so the hook order never changes", () => {
