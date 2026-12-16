@@ -35,7 +35,12 @@ final class LiveActivityCoordinator {
         }
 
         func face(for bot: Bot, pending: ChatUpdate.PendingApproval?, in state: CompanionState) -> BotState {
-            pending == nil ? BotState.forBot(bot, last: state.visibleTranscript(forThread: threadID).last) : .thinking
+            pending == nil
+                ? BotState.forBot(
+                    bot,
+                    last: state.visibleTranscript(forThread: threadID, activeLeafId: bot.activeLeafId).last
+                )
+                : .thinking
         }
     }
 

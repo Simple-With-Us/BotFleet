@@ -70,7 +70,13 @@ extension BotState {
     /// which is what the desktop draws for room avatars.
     static func forChat(_ chat: Chat, in state: CompanionState) -> BotState {
         switch chat {
-        case let .bot(bot): return forBot(bot, last: state.visibleTranscript(forThread: bot.threadId).last)
+        case let .bot(bot):
+            // The bot is already in hand. The no-leaf lookup scans the roster
+            // for this same leaf, and the chat list calls this once per row.
+            return forBot(
+                bot,
+                last: state.visibleTranscript(forThread: bot.threadId, activeLeafId: bot.activeLeafId).last
+            )
         case .room: return .happy
         }
     }
