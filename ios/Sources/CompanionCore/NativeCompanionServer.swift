@@ -1587,7 +1587,7 @@ public actor NativeCompanionServer {
             return await handlePushHealth()
 
         case ("GET", "/api/companion/endpoints"):
-            return handleCompanionEndpoints()
+            return handleCompanionEndpoints(deviceId: device.id)
 
         case ("POST", "/api/desktop/open"):
             return await handleDesktopOpen(request)
@@ -1869,16 +1869,18 @@ public actor NativeCompanionServer {
     /// alone, in the shape the phone decodes as `CompanionConnectionMetadata`.
     /// Nothing here reads the request, so a forged `Host` or
     /// `X-Forwarded-Host` cannot steer a phone to another address.
-    private func handleCompanionEndpoints() -> CompanionHTTPResponse {
+    private func handleCompanionEndpoints(deviceId: String) -> CompanionHTTPResponse {
         struct EndpointSnapshot: Encodable {
             let serverName: String
             let endpoints: [CompanionEndpoint]
             let placement: NativePlacementMode?
+            let approvalPairingId: String
         }
         return .json(200, EndpointSnapshot(
             serverName: endpointAdvertisement.serverName,
             endpoints: endpointAdvertisement.endpoints,
-            placement: appliedPlacement
+            placement: appliedPlacement,
+            approvalPairingId: deviceId
         ))
     }
 
@@ -2166,9 +2168,13 @@ public actor NativeCompanionServer {
         let targets = deviceRegistry.pushTokens().filter { !connectedDeviceIds.contains($0.deviceId) }
         guard !targets.isEmpty else { return seq }
 
-        let payload = Self.buildAPNsAlertPayload(notification: notification, seq: seq)
+        let basePayload = Self.buildAPNsAlertPayload(notification: notification, seq: seq)
         let priority = notification.isBlocking ? 10 : 5
         for entry in targets {
+            var payload = basePayload
+            if notification.kind == "approval", notification.requestId?.isEmpty == false {
+                payload["approvalPairingId"] = entry.deviceId
+            }
             do {
                 let request = try await provider.buildPushRequest(
                     deviceToken: entry.token,

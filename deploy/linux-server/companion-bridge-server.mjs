@@ -1297,7 +1297,14 @@ async function handleLocalRoute({
     // route alone, so a host entry would name a cleartext route that does
     // not exist. `isBridge` says whose advertisement it is, as the pairing
     // answer does.
-    respondJson(res, 200, { serverName: BRIDGE_SERVER_NAME, endpoints: advertised, isBridge: true });
+    const paired = state.registry.decide(
+      bridgePresentedDeviceCredential(req.headers),
+      bridgePresentedDeviceId(req.headers),
+    );
+    respondJson(res, 200, {
+      serverName: BRIDGE_SERVER_NAME, endpoints: advertised, isBridge: true,
+      approvalPairingId: paired.ok ? paired.deviceId : undefined,
+    });
     return;
   }
 

@@ -516,6 +516,8 @@ export interface ApnsAlert {
    * phone answering from a lock screen has no transcript to search, so
    * without this it has to guess which card the banner meant. */
   requestId?: string;
+  /** The paired recipient's device ID, attached by the delivery lane. */
+  approvalPairingId?: string;
   /** The tool that asked — display only. */
   tool?: string;
   /** The harness stream position this alert was built from.  The phone uses
@@ -573,6 +575,7 @@ export interface ApnsPayload {
   botId?: string;
   kind?: string;
   requestId?: string;
+  approvalPairingId?: string;
   tool?: string;
   /** The harness frame's own sequence number — see `ApnsAlert.seq`. */
   seq?: number;
@@ -582,7 +585,7 @@ export interface ApnsPayload {
  * without standing up a fetch. */
 export function apnsPayload(alert: ApnsAlert): ApnsPayload {
   const delivery = deliveryForKind(alert.kind);
-  return {
+  const payload: ApnsPayload = {
     aps: {
       alert: { title: alert.title, body: alert.body },
       sound: "default",
@@ -608,6 +611,10 @@ export function apnsPayload(alert: ApnsAlert): ApnsPayload {
     // the very frame the push was built from.
     seq: alert.seq,
   };
+  if (alert.kind === "approval" && alert.requestId && alert.approvalPairingId) {
+    payload.approvalPairingId = alert.approvalPairingId;
+  }
+  return payload;
 }
 
 // --- Live Activities ------------------------------------------------------
@@ -638,6 +645,8 @@ export type LiveActivityFace = string;
 export interface LiveActivityAttributes {
   botId: string;
   threadId: string;
+  /** Recipient's own per-pairing ID, resolved only when dispatching a start. */
+  approvalPairingId?: string;
   name: string;
   /** A `BotPalette` name.  An unknown name falls back to neutral grey in the
    * widget rather than failing the decode. */
@@ -2868,7 +2877,11 @@ export function watchHarnessNotifications(options: {
     const at = now();
     let result: ApnsSendResult;
     try {
-      result = await send(config, token, alert);
+      // The alert queued from the harness can be shared across recipient lanes.
+      const delivery = alert.kind === "approval" && alert.requestId && deviceId
+        ? { ...alert, approvalPairingId: deviceId }
+        : alert;
+      result = await send(config, token, delivery);
     } catch (err) {
       const info = inspectTransportError(err);
       const kind = classifyTransportError(info);
@@ -3118,7 +3131,7 @@ export function watchHarnessNotifications(options: {
         if (connected.has(row.deviceId)) continue;
         enqueueLiveActivity(row.deviceId, row.token, {
           event: "start",
-          attributes: content.attributes,
+          attributes: { ...content.attributes, approvalPairingId: row.deviceId },
           state: content.state,
           alert: content.alert,
           timestamp: Math.floor(now() / 1000),

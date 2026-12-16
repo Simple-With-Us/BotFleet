@@ -1,182 +1,234 @@
-// The island: a black shape at the top of the screen, sitting where the
-// hardware Dynamic Island is, that grows into a square with a bot's face
-// alive inside it — and shrinks back into the island when it is done.
-//
-// Apps cannot draw inside the real island, so this is the same trick X
-// uses: a black rounded square that grows out of the island. The mascot
-// engine does the rest — it already morphs every state and expression,
-// which is what makes the square worth growing.
 import SwiftUI
 import CompanionCore
 
-/// The hardware island's frame, in points from the top of the screen, on the
-/// phones that have one. The expanded square is anchored here so it grows
-/// out of the island; nothing is drawn over the island while collapsed.
-enum IslandGeometry {
-    static let size = CGSize(width: 126, height: 37)
-    static let top: CGFloat = 11
+/// The roster's in-app approval panel. The system Dynamic Island and its
+/// Live Activity keep their own presentations.
+struct NeedsYouIsland: View {
+    private struct Approval {
+        struct ID: Hashable {
+            let pairingID: String?
+            let threadID: String
+            let messageID: String
+            let requestID: String
+        }
 
-    /// The window's top safe-area inset — the one number that places
-    /// anything relative to the screen's top edge.
-    static var topInset: CGFloat {
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
-            .first?.safeAreaInsets.top ?? 0
-    }
-}
+        struct Avatar: Hashable {
+            let url: String?
+            let crop: AvatarCrop?
+        }
 
-/// The island shape, collapsed or expanded, with whatever is inside it.
-struct IslandShell<Content: View>: View {
-    let expanded: Bool
-    var expandedSize = CGSize(width: 250, height: 330)
-    @ViewBuilder let content: () -> Content
+        let id: ID
+        let chat: Chat
+        let card: OptionCard
 
-    var body: some View {
-        let size = expanded ? expandedSize : IslandGeometry.size
-        ZStack(alignment: .top) {
-            RoundedRectangle(cornerRadius: expanded ? 56 : IslandGeometry.size.height / 2, style: .continuous)
-                .fill(Color.black)
-                // a hairline, so the square still reads as a shape on a dark
-                // screen; invisible against the real island when collapsed
-                .overlay(
-                    RoundedRectangle(cornerRadius: expanded ? 56 : IslandGeometry.size.height / 2, style: .continuous)
-                        .strokeBorder(Color.white.opacity(expanded ? 0.12 : 0), lineWidth: 1)
-                )
-            if expanded {
-                content()
-                    .frame(width: expandedSize.width, height: expandedSize.height)
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+        var avatar: Avatar {
+            switch chat {
+            case let .bot(bot): Avatar(url: bot.avatarUrl, crop: bot.avatarCrop)
+            case let .room(room): Avatar(url: room.avatarUrl, crop: room.avatarCrop)
             }
         }
-        .frame(width: size.width, height: size.height)
-        .clipShape(RoundedRectangle(cornerRadius: expanded ? 56 : IslandGeometry.size.height / 2, style: .continuous))
-        // Collapsed: gone entirely, island or not. The hardware island is
-        // not one shape — idle pill, and wider and shorter with a Live
-        // Activity in its compact presentation — so a fixed black pill
-        // parked behind it peeks out as soon as the system's shape is not
-        // the one this app hardcoded. Invisible when collapsed never peeks;
-        // the square still grows out of the island because it is anchored
-        // there and animates in with the same spring as its size.
-        .opacity(expanded ? 1 : 0)
-        .scaleEffect(expanded ? 1 : 0.6, anchor: .top)
-        .padding(.top, IslandGeometry.top)
-        .shadow(color: .black.opacity(expanded ? 0.45 : 0), radius: 28, y: 12)
-        .ignoresSafeArea(edges: .top)
-    }
-}
 
-/// The roster's island: when a bot stops for you, it grows with that bot's
-/// face, the question, and the answers. Tap the face to open the chat.
-struct NeedsYouIsland: View {
+        var question: String {
+            card.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? card.title
+                : card.subtitle
+        }
+    }
+
     let update: ChatUpdate?
     let open: (Chat) -> Void
     @EnvironmentObject private var session: Session
-    @State private var shown: ChatUpdate?
-    @State private var dismissedCardIds = Set<String>()
-    @State private var answering = false
-    // The comet face is the costliest draw in the app. It earns a beat of
-    // motion when the island appears; an approval left unattended overnight
-    // must not keep a 30fps orbit running until morning.
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dismissed = Set<Approval.ID>()
+    @State private var answering = Set<Approval.ID>()
     @State private var attentionLive = true
 
-    private var expanded: Bool { shown != nil }
+    private var approval: Approval? {
+#if DEBUG
+        // The roster remains mounted beside the chat on iPad. Keep its tap
+        // dismissal layer out of the software keyboard fixture.
+        guard !ChatFirstKeystrokeProbe.isRequested() else { return nil }
+#endif
+        // Two branches can offer identical questions. Revalidate the exact
+        // message that produced this panel before displaying or answering it.
+        guard let update, update.kind == .needsYou, let expected = update.pendingApproval,
+              let pending = session.state.pendingApproval(matching: expected, in: update.chat),
+              let chat = session.state.chat(forThread: pending.threadID) else { return nil }
+        let id = Approval.ID(
+            pairingID: session.transcriptPairingID,
+            threadID: pending.threadID,
+            messageID: pending.messageID,
+            requestID: pending.requestID
+        )
+        guard !dismissed.contains(id) else { return nil }
+        return Approval(id: id, chat: chat, card: pending.card)
+    }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            if expanded {
-                // tap anywhere else: put it away, keep the row's tag
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .onTapGesture { dismiss() }
-            }
-            IslandShell(expanded: expanded) {
-                if let shown {
-                    VStack(spacing: 10) {
-                        // The hardware island covers the first 37pt of the
-                        // square; the face sits clear of it, centred.
-                        Button { open(shown.chat) } label: {
-                            ChatAvatarView(chat: shown.chat, size: 120, state: BotState.forChat(shown.chat, in: session.state), animated: attentionLive, comets: attentionLive)
-                                .providerBadge(for: shown.chat, avatarSize: 120)
-                        }
-                        .buttonStyle(.plain)
-                        .task(id: shown.chat.id) {
-                            attentionLive = true
-                            try? await Task.sleep(for: .seconds(30))
+        let presented = approval
+        let expanded = presented != nil
+        GeometryReader { area in
+            ZStack(alignment: .top) {
+                if let presented {
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .onTapGesture { dismissed.insert(presented.id) }
+                        .accessibilityHidden(true)
+
+                    panel(
+                        for: presented,
+                        width: max(0, min(area.size.width - 24, dynamicTypeSize.isAccessibilitySize ? 380 : 288)),
+                        height: max(0, area.size.height - 16)
+                    )
+                    .id(presented.id)
+                    .padding(.top, 8)
+                    .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.6, anchor: .top)))
+                    .task(id: presented.id) {
+                        attentionLive = true
+                        do {
+                            try await Task.sleep(for: .seconds(30))
                             attentionLive = false
-                        }
-                        .padding(.top, IslandGeometry.size.height + 14)
-
-                        VStack(spacing: 4) {
-                            Label("\(shown.chat.name) needs you", systemImage: "hand.raised.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(BotPalette.color(shown.chat.color))
-                            Text(shown.line.isEmpty ? (shown.card?.title ?? "") : shown.line)
-                                .font(.system(size: 15))
-                                .foregroundStyle(.white)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(3)
-                                .padding(.horizontal, 20)
-                        }
-
-                        if let card = shown.card, card.isPending {
-                            HStack(spacing: 8) {
-                                ForEach(card.options, id: \.self) { option in
-                                    Button {
-                                        answering = true
-                                        Task {
-                                            await session.answer(chat: shown.chat, card: card, choice: option)
-                                            answering = false
-                                            dismiss()
-                                        }
-                                    } label: {
-                                        Text(card.displayChoice(for: option))
-                                            .font(.system(size: 15, weight: .semibold))
-                                            // The answer button sits on the bot's own
-                                            // colour, which runs light: white on it
-                                            // disappears, so the readable foreground
-                                            // is picked against that colour.
-                                            .foregroundStyle(CardStyle.isRefusal(option) ? .white : BotPalette.contrastingForeground(for: shown.chat.color))
-                                            .frame(maxWidth: .infinity)
-                                            .frame(height: 40)
-                                            .background(
-                                                Capsule().fill(CardStyle.isRefusal(option) ? Color.white.opacity(0.16) : BotPalette.color(shown.chat.color))
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(answering)
-                                }
-                            }
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 18)
+                        } catch {
+                            // A replacement approval owns its own attention window.
                         }
                     }
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .top)
-        .animation(.spring(response: 0.55, dampingFraction: 0.78), value: expanded)
-        .onChange(of: update?.card?.requestId) { _, _ in reconcile() }
-        .onAppear { reconcile() }
+        .animation(reduceMotion ? nil : .spring(response: 0.55, dampingFraction: 0.78), value: expanded)
+        .preference(key: ApprovalIslandPresentedKey.self, value: expanded)
     }
 
-    /// Show a new needs-you the moment it lands; never re-show one the user
-    /// put away; fold away when it is answered elsewhere.
-    private func reconcile() {
-#if DEBUG
-        // The roster remains mounted beside the chat on iPad. Keep its tap
-        // dismissal layer out of the software keyboard fixture.
-        guard !ChatFirstKeystrokeProbe.isRequested() else { return }
-#endif
-        guard let update, update.kind == .needsYou, let id = update.card?.requestId else {
-            shown = nil
-            return
+    private func panel(for approval: Approval, width: CGFloat, height: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+        return ViewThatFits(in: .vertical) {
+            panelContents(for: approval)
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                panelContents(for: approval)
+            }
+            .defaultScrollAnchor(.top)
+            .frame(height: height)
         }
-        if dismissedCardIds.contains(id) { shown = nil; return }
-        shown = update
+        .frame(width: width)
+        .background(.black, in: shape)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(.white.opacity(0.12), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(0.45), radius: 28, y: 12)
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(.escape) { dismissed.insert(approval.id) }
     }
 
-    private func dismiss() {
-        if let id = shown?.card?.requestId { dismissedCardIds.insert(id) }
-        shown = nil
+    private func panelContents(for approval: Approval) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Button { open(approval.chat) } label: {
+                    ChatAvatarView(
+                        chat: approval.chat,
+                        size: 44,
+                        state: BotState.forChat(approval.chat, in: session.state),
+                        animated: attentionLive && !reduceMotion,
+                        comets: attentionLive && !reduceMotion
+                    )
+                    .id(approval.avatar)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open \(approval.chat.name)")
+
+                Text("\(approval.chat.name) Needs You")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+
+                Spacer(minLength: 0)
+                Button {
+                    dismissed.insert(approval.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Approval")
+            }
+
+            if !approval.question.isEmpty {
+                Text(approval.question)
+                    .font(.body)
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !approval.card.options.isEmpty {
+                choices(for: approval)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func choices(for approval: Approval) -> some View {
+        let options = approval.card.options
+        if !dynamicTypeSize.isAccessibilitySize && options.count == 2 && !approval.card.prefersStackedChoices {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { choiceButtons(for: approval, singleLine: true) }
+                VStack(spacing: 8) { choiceButtons(for: approval) }
+            }
+        } else {
+            VStack(spacing: 8) { choiceButtons(for: approval) }
+        }
+    }
+
+    private func choiceButtons(for approval: Approval, singleLine: Bool = false) -> some View {
+        ForEach(approval.card.options.indices, id: \.self) { index in
+            let option = approval.card.options[index]
+            let refusal = CardStyle.isRefusal(option)
+            Button {
+                respond(to: approval, with: option)
+            } label: {
+                Text(approval.card.displayChoice(for: option))
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(refusal ? .white : BotPalette.contrastingForeground(for: approval.chat.color))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: singleLine, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(refusal ? .white.opacity(0.16) : BotPalette.color(approval.chat.color))
+                    }
+            }
+            .buttonStyle(.plain)
+            .disabled(answering.contains(approval.id))
+        }
+    }
+
+    private func respond(to presented: Approval, with option: String) {
+        guard approval?.id == presented.id, approval?.card == presented.card,
+              presented.card.options.contains(option), answering.insert(presented.id).inserted else { return }
+        Task { @MainActor in
+            defer { answering.remove(presented.id) }
+            guard approval?.id == presented.id, approval?.card == presented.card else { return }
+            if await session.answer(
+                threadId: presented.id.threadID,
+                requestId: presented.id.requestID,
+                choice: option,
+                isPermission: presented.card.isPermission,
+                verifiesDelivery: true
+            ) {
+                dismissed.insert(presented.id)
+            }
+        }
     }
 }

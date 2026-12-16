@@ -25,3 +25,35 @@ public struct PushTokenRegistration: Codable, Sendable {
         return Data(SHA256.hash(data: Data(normalized.utf8)))
     }
 }
+
+/// Keep only the current device token in memory. A live connection reasserts
+/// it even if the previous registry acknowledged it or the app was unpaired
+/// when ActivityKit delivered it. Activity-specific update tokens never enter
+/// this queue.
+@MainActor
+public final class PushToStartRegistration {
+    private var latest: String?
+    private var pending = false
+    private var posting = false
+
+    public init() {}
+
+    /// Resolve the live pairing inside each attempt, including a reconnect
+    /// queued while an older host was still answering. Only the authenticated
+    /// stream owns connection status. A failed POST can retry on reconnect.
+    public func synchronize(token: String? = nil, postToLivePairing: (String) async throws -> Void) async {
+        if let token {
+            guard !token.isEmpty, token != latest else { return }
+            latest = token
+        }
+        pending = true
+        guard !posting else { return }
+        posting = true
+        defer { posting = false }
+        while pending, let latest {
+            pending = false
+            do { try await postToLivePairing(latest) }
+            catch { continue }
+        }
+    }
+}

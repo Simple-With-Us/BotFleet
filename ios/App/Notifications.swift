@@ -86,7 +86,7 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         pushDelivered.record(pushUserInfo: userInfo)
     }
 
-    func deliver(_ notification: NotificationFrame, sequence: Int?) {
+    func deliver(_ notification: NotificationFrame, sequence: Int?, localPairingID: String) {
         // Apple already delivered this exact frame.  A replay of it is the
         // same event, not a second one.
         if pushDelivered.isAlreadyDelivered(sequence) { return }
@@ -104,7 +104,6 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         // `kind`, never `isBlocking` — a question is blocking too, but has
         // no verdict for Approve/Deny to send.  `isBlocking` still governs
         // `interruptionLevel` below.
-        content.categoryIdentifier = NotificationCategoryIdentifier.forKind(notification.kind)
         content.threadIdentifier = notification.threadId
         var userInfo: [AnyHashable: Any] = [
             "threadId": notification.threadId,
@@ -116,7 +115,12 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         // filter back out.
         if let requestId = notification.requestId { userInfo["requestId"] = requestId }
         if let tool = notification.tool { userInfo["tool"] = tool }
+        if notification.kind == "approval" { userInfo["localPairingId"] = localPairingID }
         content.userInfo = userInfo
+        let approvalTarget = NotificationTarget.fromRemoteUserInfo(userInfo, acceptsLocalPairing: true)?
+            .approvalTarget(approve: true)
+        content.categoryIdentifier = notification.kind == "approval" && approvalTarget == nil
+            ? NotificationCategoryIdentifier.update : NotificationCategoryIdentifier.forKind(notification.kind)
         if notification.isBlocking { content.interruptionLevel = .timeSensitive }
 
         // A replay after a short disconnect must reconcile a missed alert,
@@ -171,7 +175,8 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let userInfo = response.notification.request.content.userInfo
-        if response.notification.request.trigger is UNPushNotificationTrigger {
+        let isRemotePush = response.notification.request.trigger is UNPushNotificationTrigger
+        if isRemotePush {
             notePushDelivered(userInfo: userInfo)
         }
         // `UNTextInputNotificationAction` carries the typed reply here —
@@ -182,7 +187,8 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
         switch NotificationTarget.actionRoute(
             actionIdentifier: response.actionIdentifier,
             userInfo: userInfo,
-            textInputBody: textInputBody
+            textInputBody: textInputBody,
+            acceptsLocalPairing: !isRemotePush
         ) {
         case let .approve(target):
             sendApprovalAction(target, approve: true, completionHandler: completionHandler)

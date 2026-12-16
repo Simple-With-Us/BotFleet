@@ -1003,14 +1003,18 @@ export function isBlockingAlertKind(kind) {
  * Full APNs alert envelope mirroring `companion/src/apns.ts` `apnsPayload`.
  *
  * @param {{title?: string, body?: string, threadId?: string, botId?: string, kind?: string, requestId?: string, tool?: string, seq?: number}} [input]
+ * @param {string} [recipientDeviceId] The paired device selected for delivery.
  * @returns {Record<string, unknown>}
  */
-export function buildBridgeAlertEnvelope({ title, body, threadId, botId, kind, requestId, tool, seq } = {}) {
+export function buildBridgeAlertEnvelope({ title, body, threadId, botId, kind, requestId, tool, seq } = {}, recipientDeviceId) {
   const payload = buildBridgeAlertPayload({ title, body, threadId, kind });
   if (isStringValue(threadId) && threadId !== '') payload.threadId = threadId;
   if (isStringValue(botId) && botId !== '') payload.botId = botId;
   if (isStringValue(kind) && kind !== '') payload.kind = kind;
   if (isStringValue(requestId) && requestId !== '') payload.requestId = requestId;
+  if (kind === 'approval' && payload.requestId && isStringValue(recipientDeviceId) && recipientDeviceId !== '') {
+    payload.approvalPairingId = recipientDeviceId;
+  }
   if (isStringValue(tool) && tool !== '') payload.tool = tool;
   if (Number.isFinite(seq)) payload.seq = seq;
   return payload;

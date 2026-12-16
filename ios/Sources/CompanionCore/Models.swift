@@ -87,25 +87,24 @@ public struct OptionCard: Codable, Hashable, Sendable {
         return options.contains { $0.count > stackedChoiceLength }
     }
 
-    /// The wire API accepts an approval behavior rather than the button's
-    /// display text. Treat the one refusal as deny and every other offered
-    /// permission choice as allow: providers may say "Approve", "Yes", or
-    /// "Always allow", and none of those should accidentally become a deny.
-    public func responseBehavior(for choice: String) -> String {
+    /// Interpret an in-app option as a one-time wire verdict or a free-text answer.
+    public func responseBehavior(for choice: String) -> String? {
         Self.responseBehavior(for: choice, isPermission: isPermission)
     }
 
-    /// The ID-only form is used by Live Activity buttons, which carry the
-    /// card kind but not the full card payload.
-    public static func responseBehavior(for choice: String, isPermission: Bool) -> String {
+    /// Unknown permission labels cannot authorize a request.
+    public static func responseBehavior(for choice: String, isPermission: Bool) -> String? {
         guard isPermission else { return "answer" }
-        return isRefusal(choice) ? "deny" : "allow"
+        return switch choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "allow", "allow once", "approve", "approve once", "yes", "always allow": "allow"
+        case "deny", "deny once", "reject", "reject once", "no": "deny"
+        default: nil
+        }
     }
 
-    /// Shared by all of the app's card surfaces and by Live Activities.
+    /// Keep in-app card styling in agreement with the wire verdict.
     public static func isRefusal(_ choice: String) -> Bool {
-        choice.trimmingCharacters(in: .whitespacesAndNewlines)
-            .caseInsensitiveCompare("Deny") == .orderedSame
+        responseBehavior(for: choice, isPermission: true) == "deny"
     }
 
     /// A provider can call its positive choice "Always allow", but the paired
@@ -867,8 +866,10 @@ public struct CompanionConnectionMetadata: Decodable, Sendable {
     public var placement: NativePlacementMode?
     /// True when the server's companion bridge answered.
     public var isBridge: Bool
+    /// The device authenticated for this response. Kept in memory by the caller.
+    public private(set) var approvalPairingId: String?
 
-    private enum CodingKeys: String, CodingKey { case serverName, hosts, endpoints, placement, isBridge }
+    private enum CodingKeys: String, CodingKey { case serverName, hosts, endpoints, placement, isBridge, approvalPairingId }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -876,6 +877,7 @@ public struct CompanionConnectionMetadata: Decodable, Sendable {
         hosts = try container.decodeIfPresent([String].self, forKey: .hosts)
         placement = try? container.decode(NativePlacementMode.self, forKey: .placement)
         isBridge = (try? container.decode(Bool.self, forKey: .isBridge)) ?? false
+        approvalPairingId = try? container.decode(String.self, forKey: .approvalPairingId)
 
         // Endpoint metadata is a replacement snapshot, not an optional hint.
         // Keep a future malformed kind from discarding valid routes beside it,
@@ -1828,6 +1830,11 @@ public extension Routine {
 }
 
 public struct NotificationTarget: Equatable, Sendable {
+    public enum ApprovalPairing: Equatable, Sendable {
+        case local(String)
+        case remote(String)
+    }
+
     public let botId: String
     public let threadId: String
     /// The pending request this notification answers, when the harness sent
@@ -1838,8 +1845,12 @@ public struct NotificationTarget: Equatable, Sendable {
     /// Approve/Deny can tell a permission card from a free-text question
     /// without a network round trip.
     public let kind: String?
+    public let approvalPairing: ApprovalPairing?
 
-    public init?(botId: String?, threadId: String?, requestId: String? = nil, kind: String? = nil) {
+    public init?(
+        botId: String?, threadId: String?, requestId: String? = nil, kind: String? = nil,
+        approvalPairing: ApprovalPairing? = nil
+    ) {
         guard let botId, let threadId,
               !botId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1848,6 +1859,7 @@ public struct NotificationTarget: Equatable, Sendable {
         self.threadId = threadId
         self.requestId = requestId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? requestId : nil
         self.kind = kind
+        self.approvalPairing = approvalPairing
     }
 
     public init?(payload: [String: String]) {
@@ -1857,7 +1869,9 @@ public struct NotificationTarget: Equatable, Sendable {
     /// Local banners store flat string keys.  APNs also nests `thread-id`
     /// under `aps`.  Either shape must open the same bot and task — and,
     /// when present, answer the same pending request.
-    public static func fromRemoteUserInfo(_ userInfo: [AnyHashable: Any]) -> NotificationTarget? {
+    public static func fromRemoteUserInfo(
+        _ userInfo: [AnyHashable: Any], acceptsLocalPairing: Bool = false
+    ) -> NotificationTarget? {
         func string(from value: Any?) -> String? {
             guard let value = value as? String else { return nil }
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1866,11 +1880,33 @@ public struct NotificationTarget: Equatable, Sendable {
         let botId = string(from: userInfo["botId"])
         let nested = userInfo["aps"] as? [AnyHashable: Any]
         let threadId = string(from: userInfo["threadId"]) ?? string(from: nested?["thread-id"])
+        let kind = string(from: userInfo["kind"])
+        let requestId = string(from: userInfo["requestId"])
+        func exact(_ value: Any?) -> String? {
+            guard let raw = value as? String, let normalized = string(from: raw),
+                  raw.utf8.elementsEqual(normalized.utf8), !raw.utf8.contains(0) else { return nil }
+            return raw
+        }
+        let remoteStamp = userInfo["approvalPairingId"]
+        let localStamp = userInfo["localPairingId"]
+        var pairing: ApprovalPairing?
+        // Scope the verdict to the original bytes. Open and Reply retain
+        // their legacy parsing when the approval tuple cannot be established.
+        if exact(userInfo["kind"]) == "approval", exact(userInfo["botId"]) != nil,
+           exact(userInfo["threadId"] ?? nested?["thread-id"]) != nil, exact(userInfo["requestId"]) != nil {
+            if localStamp == nil, let remote = exact(remoteStamp), remote.utf8.count <= 256, !remote.hasPrefix("local:") {
+                pairing = .remote(remote)
+            } else if acceptsLocalPairing, nested == nil, remoteStamp == nil, let local = exact(localStamp),
+                      local.utf8.count <= 250, !local.hasPrefix("local:") {
+                pairing = .local(local)
+            }
+        }
         return NotificationTarget(
             botId: botId,
             threadId: threadId,
-            requestId: string(from: userInfo["requestId"]),
-            kind: string(from: userInfo["kind"])
+            requestId: requestId,
+            kind: kind,
+            approvalPairing: pairing
         )
     }
 

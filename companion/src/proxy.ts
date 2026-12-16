@@ -313,7 +313,7 @@ export function createProxyHandler(options: ProxyOptions) {
     // is sidecar-owned state, so answer locally after the shared bearer and
     // default-deny checks above and never send it to the harness.
     if (method === "GET" && path === "/api/companion/endpoints") {
-      return sendJson(res, 200, endpointSnapshot(options));
+      return sendJson(res, 200, { ...endpointSnapshot(options), approvalPairingId: device?.id });
     }
 
     // Also sidecar-owned: whether a push could reach this phone at all when

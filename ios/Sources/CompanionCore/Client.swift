@@ -479,13 +479,23 @@ public struct CompanionClient: Sendable {
     private let session: URLSession
     private let gateCredential: HostGateCredential?
     private let hostOrigin: HostOrigin?
+    private let requiresDirectResponse: Bool
 
     public init(connection: Connection, token: String?, session: URLSession = .shared, gateCredential: HostGateCredential? = nil, hostOrigin: HostOrigin? = nil) {
+        self.init(connection: connection, token: token, session: session, gateCredential: gateCredential,
+                  hostOrigin: hostOrigin, requiresDirectResponse: false)
+    }
+
+    private init(
+        connection: Connection, token: String?, session: URLSession, gateCredential: HostGateCredential?,
+        hostOrigin: HostOrigin?, requiresDirectResponse: Bool
+    ) {
         self.connection = connection
         self.token = token
         self.session = session
         self.gateCredential = gateCredential
         self.hostOrigin = hostOrigin ?? gateCredential?.origin
+        self.requiresDirectResponse = requiresDirectResponse
     }
 
     // MARK: - Requests
@@ -577,6 +587,13 @@ public struct CompanionClient: Sendable {
     private func perform(_ request: URLRequest, followsRedirects: Bool = true) async throws -> (Data, URLResponse) {
         do {
             if let hostOrigin, request.url.map(hostOrigin.contains) != true { throw SavedHostError.differentOrigin }
+            if requiresDirectResponse {
+                var uncached = request
+                uncached.cachePolicy = .reloadIgnoringLocalCacheData
+                let result = try await session.data(for: uncached, delegate: NoRedirectPolicy())
+                guard result.1.url == uncached.url else { throw SavedHostError.differentOrigin }
+                return result
+            }
             let delegate: URLSessionTaskDelegate?
             if followsRedirects {
                 delegate = hostOrigin.map { HostOriginRedirectPolicy(origin: $0) }
@@ -730,7 +747,9 @@ public struct CompanionClient: Sendable {
     /// selected as soon as every route before it has conclusively failed.
     private static func firstHealthy(
         in candidates: [Connection],
-        session: URLSession
+        session: URLSession,
+        timeout: TimeInterval = 4,
+        requiresDirectResponse: Bool = false
     ) async -> (offset: Int, connection: Connection)? {
         await withTaskGroup(
             of: (Int, Bool).self,
@@ -738,7 +757,8 @@ public struct CompanionClient: Sendable {
         ) { group in
             for (offset, candidate) in candidates.enumerated() {
                 group.addTask {
-                    (offset, await healthy(candidate, session: session))
+                    (offset, await healthy(candidate, session: session, timeout: timeout,
+                                           requiresDirectResponse: requiresDirectResponse))
                 }
             }
             var results = [Bool?](repeating: nil, count: candidates.count)
@@ -763,12 +783,15 @@ public struct CompanionClient: Sendable {
         let ready: Bool?
     }
 
-    private static func healthy(_ connection: Connection, session: URLSession) async -> Bool {
+    static func healthy(
+        _ connection: Connection, session: URLSession, timeout: TimeInterval, requiresDirectResponse: Bool
+    ) async -> Bool {
         do {
-            let client = CompanionClient(connection: connection, token: nil, session: session)
+            let client = CompanionClient(connection: connection, token: nil, session: session, gateCredential: nil,
+                                         hostOrigin: nil, requiresDirectResponse: requiresDirectResponse)
             var request = try client.makeRequest("GET", "/api/health")
-            request.timeoutInterval = 4
-            let (data, response) = try await session.data(for: request)
+            request.timeoutInterval = timeout
+            let (data, response) = try await client.perform(request)
             guard !Task.isCancelled,
                   let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode)
@@ -1504,7 +1527,8 @@ public struct CompanionClient: Sendable {
         else {
             throw APIError.transport("That Live Activity token is not usable.")
         }
-        try await send(
+        // A redirect must never forward the device's start token.
+        try await approvalClient(dialing: connection).send(
             try makeRequest(
                 "POST",
                 "/api/companion/live-activity-token",
@@ -1855,7 +1879,7 @@ public struct CompanionClient: Sendable {
             throw SavedHostError.differentOrigin
         }
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (bytes, response) = try await session.bytes(for: request, delegate: RecordingRedirectPolicy())
+        let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirectPolicy())
         defer { bytes.task.cancel() }
         try Self.check(response, Data())
         let invalid = APIError.transport("The saved recording could not be played.")
@@ -1873,7 +1897,7 @@ public struct CompanionClient: Sendable {
         return data
     }
 
-    private final class RecordingRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    private final class NoRedirectPolicy: NSObject, URLSessionTaskDelegate {
         func urlSession(
             _ session: URLSession, task: URLSessionTask,
             willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
@@ -1928,10 +1952,94 @@ public struct CompanionClient: Sendable {
     /// Addressed by thread rather than by bot on purpose: a request raised
     /// inside a room belongs to whichever member is speaking, and the
     /// harness already knows which that is.
-    public func respond(threadId: String, requestId: String, behavior: String, message: String? = nil) async throws {
+    public func respond(
+        threadId: String, requestId: String, behavior: String, message: String? = nil,
+        verifiesDelivery: Bool = false
+    ) async throws {
         var body: [String: Any] = ["requestId": requestId, "behavior": behavior]
         if let message { body["message"] = message }
-        try await send(try makeRequest("POST", "/api/threads/\(threadId)/respond", body: body))
+        let request = try makeRequest("POST", "/api/threads/\(threadId)/respond", body: body)
+        guard verifiesDelivery else {
+            try await send(request)
+            return
+        }
+
+        let (data, response) = try await perform(request)
+        try Self.check(response, data)
+        // Older hosts send an empty success or omit the delivery outcome.
+        guard !data.isEmpty else { return }
+        struct Receipt: Decodable {
+            let ok: Bool?
+            let outcome: String?
+            let alreadySettled: Bool?
+        }
+        guard let receipt = try? JSONDecoder().decode(Receipt.self, from: data) else {
+            throw APIError.transport("The computer sent an unreadable answer receipt.")
+        }
+        if receipt.outcome == "unavailable" {
+            throw APIError.transport("The request is no longer open.\u{00A0} Your answer wasn’t delivered.")
+        }
+        if receipt.alreadySettled == true {
+            throw APIError.transport("This request has already been answered.")
+        }
+        let expected = ["allow": "allowed-once", "deny": "rejected", "answer": "answered"][behavior]
+        guard receipt.ok != false, receipt.outcome == nil || receipt.outcome == expected else {
+            throw APIError.transport("The computer couldn’t confirm delivery of your answer.")
+        }
+    }
+
+    /// A background answer needs a positive receipt before its card disappears.
+    public func respondToLiveActivity(_ target: LiveActivityApprovalTarget, answer: LiveActivityApprovalAnswer) async throws -> Bool {
+        var body: [String: Any] = ["requestId": target.requestID, "behavior": answer.behavior]
+        if let message = answer.message { body["message"] = message }
+        let client = approvalClient(dialing: connection)
+        let receipt = try await client.send(
+            try client.makeRequest("POST", "/api/threads/\(target.threadID)/respond", body: body),
+            as: LiveActivityApprovalReceipt.self
+        )
+        return answer.confirmed(by: receipt)
+    }
+
+    /// Only read-only discovery may fail over. Keep the chosen client for
+    /// the preflight and the single POST, even if its response is lost.
+    public func routeForBackgroundApproval(_ target: LiveActivityApprovalTarget) async -> CompanionClient? {
+        if target.isLocal, !target.matchesPairing(savedConnectionID: connection.id) { return nil }
+        let routes = connection.automaticEndpoints.compactMap { endpoint -> Connection? in
+            guard let route = connection.dialingOwnRoute(endpoint), let url = route.baseURL,
+                  hostOrigin?.contains(url) != false else { return nil }
+            return route
+        }
+        guard let first = routes.first, !Task.isCancelled else { return nil }
+        let chosen: Connection
+        if routes.count == 1 {
+            chosen = first
+        } else {
+            // Probe without credentials, in parallel, respecting the same
+            // route consent and security ordering as an ordinary reconnect.
+            guard let winner = await Self.firstHealthy(in: routes, session: session, timeout: 2, requiresDirectResponse: true),
+                  !Task.isCancelled else { return nil }
+            chosen = winner.connection
+        }
+        let route = approvalClient(dialing: chosen)
+        if !target.isLocal {
+            guard let deviceID = try? await route.liveActivityApprovalPairingId(timeout: 2),
+                  target.matchesPairing(savedConnectionID: chosen.id, authenticatedDeviceID: deviceID)
+            else { return nil }
+        }
+        return Task.isCancelled ? nil : route
+    }
+
+    private func approvalClient(dialing chosen: Connection) -> CompanionClient {
+        CompanionClient(connection: chosen, token: token, session: session, gateCredential: gateCredential,
+                        hostOrigin: hostOrigin, requiresDirectResponse: true)
+    }
+
+    /// Identify an APNs card's pairing without changing token registrations.
+    public func liveActivityApprovalPairingId(timeout: TimeInterval = 5) async throws -> String? {
+        struct Identity: Decodable { let approvalPairingId: String? }
+        var request = try makeRequest("GET", "/api/companion/endpoints")
+        request.timeoutInterval = timeout
+        return try await send(request, as: Identity.self).approvalPairingId
     }
 
     /// Allow every permission request waiting in a thread (the desktop's

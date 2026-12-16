@@ -2008,6 +2008,17 @@ test('the advertisement carries the configured routes, and falls back to the rou
     // `hosts` is the older builds' list of plain http addresses. The bridge
     // answers on its advertised route alone, so it names none.
     assert.equal('hosts' in listed.json, false);
+    const paired = await configured.pair('activity-phone');
+    const pairedMetadata = await call(configured.port, {
+      path: '/api/companion/endpoints',
+      headers: ownerHeaders({ authorization: `Bearer ${paired.credential}` }),
+    });
+    assert.equal(pairedMetadata.json.approvalPairingId, paired.deviceId);
+    const mismatchedMetadata = await call(configured.port, {
+      path: '/api/companion/endpoints',
+      headers: ownerHeaders({ authorization: `Bearer ${paired.credential}`, 'x-botfleet-device': 'other-phone' }),
+    });
+    assert.equal(Object.hasOwn(mismatchedMetadata.json, 'approvalPairingId'), false);
     // The advertisement needs the owner credential and no device.
     const anonymous = await call(configured.port, { path: '/api/companion/endpoints', headers: {} });
     assert.equal(anonymous.status, 403);

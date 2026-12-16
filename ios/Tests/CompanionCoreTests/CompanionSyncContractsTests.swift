@@ -595,6 +595,8 @@ struct CompanionSyncContractsTests {
 
         try await client.registerPushToken(alertToken)
         try await client.registerLiveActivityToken(liveToken, kind: .pushToStart)
+        let approvalPairingId = try await client.liveActivityApprovalPairingId()
+        #expect(approvalPairingId == paired.response.device.id)
 
         let maxPaddedHex = "  \(String(repeating: "ab", count: 256)) \n"
         let paddedResp = await server.handleRequest(CompanionHTTPRequest(
@@ -748,6 +750,8 @@ struct CompanionSyncContractsTests {
         let bodyData = try #require(sentFirst[0].body)
         let pushJSON = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
         #expect(PushDeliveryLedger.sequence(inPushUserInfo: pushJSON) == seq1)
+        let recipient = try #require(devices.first { $0.id != connectedDeviceId })
+        #expect(pushJSON["approvalPairingId"] as? String == recipient.id)
         let aps = try #require(pushJSON["aps"] as? [String: Any])
         #expect(aps["content-available"] as? Int == 1)
         #expect(aps["interruption-level"] as? String == "time-sensitive")
