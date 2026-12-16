@@ -1,18 +1,19 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { BotDispatchState } from "../shared/bot-profile.ts";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 
 import { writeFileAtomic } from "./atomic.ts";
 import { extractRequestMetadata, type WebhookRequestMetadata } from "./request-log.ts";
 import { DATA_DIR } from "./config.ts";
-import { clearDataFault, recordDataFault } from "./data-faults.ts";
+import { clearDataFault, listDataFaults, recordDataFault } from "./data-faults.ts";
 import { InfisicalError } from "./infisical-client.ts";
 import { isClassifyOrUiPassWake, isCompileGatesWake, isUiPassWake } from "./ephemeral-dispatch.ts";
 import type { RoutineRunOn } from "./routines.ts";
-import { isJsonObject, parseJson, schemaIssue, type JsonObject, type JsonValue } from "./schema.ts";
+import { isJsonObject, schemaIssue, type JsonObject, type JsonValue } from "./schema.ts";
 import { getSentry, isSentryActive } from "./sentry.ts";
+import { loadGuarded, logRefusedSave } from "./store-guard.ts";
 import {
   DEFAULT_WEBHOOK_PAYLOAD_DEDUPE_MS,
   sameWebhookPayloadDedupeIdentity,
@@ -1720,6 +1721,7 @@ export function triggerFilterDecision(
 
 export class WebhookManager {
   private readonly file: string;
+  private readonly writesRefused: boolean;
   private readonly now: () => number;
   private readonly options: WebhookManagerOptions;
   private webhooks: StoredWebhookTrigger[] = [];
@@ -1741,25 +1743,29 @@ export class WebhookManager {
 
   constructor(options: WebhookManagerOptions) {
     this.options = options;
-    this.file = options.file ?? join(DATA_DIR, "webhooks.json");
+    this.file = options.file ?? join(DATA_DIR, WEBHOOKS_FILE);
     this.now = options.now ?? Date.now;
-    try {
-      const rawText = readFileSync(this.file, "utf8");
-      const raw = parseJson(rawText);
+    const loaded = loadGuarded(this.file, (raw) => {
+      // Delivery receipts participate in deduplication, so preserve the
+      // whole store if any required record fails validation.
       const parsed = webhookFileSchema.safeParse(raw);
-      if (!parsed.success) throw parsed.error;
-      this.webhooks = parsed.data.webhooks;
-      this.deliveries = parsed.data.deliveries.slice(-MAX_DELIVERIES);
-      this.attempts = (parsed.data.attempts ?? []).slice(-MAX_ATTEMPTS);
-      this.payloadDedupeSkips = parsed.data.payloadDedupeSkips ?? 0;
-      this.captureUnknownFields(raw, parsed.data);
-      // One-shot: rewrite legacy runOn "maus" → "bot" on disk.
-      if (/"runOn"\s*:\s*"maus"/.test(rawText)) this.save();
-    } catch {
-      this.webhooks = [];
-      this.deliveries = [];
-      this.attempts = [];
+      if (!parsed.success) return { ok: false, reason: "it does not hold a usable webhooks file" };
+      return { ok: true, value: { raw, parsed: parsed.data }, omitted: 0 };
+    }, this.now());
+    this.writesRefused = loaded.writesRefused;
+    if (!loaded.value) {
       this.reportUnknownFields();
+      return;
+    }
+    const { raw, parsed } = loaded.value;
+    this.webhooks = parsed.webhooks;
+    this.deliveries = parsed.deliveries.slice(-MAX_DELIVERIES);
+    this.attempts = (parsed.attempts ?? []).slice(-MAX_ATTEMPTS);
+    this.payloadDedupeSkips = parsed.payloadDedupeSkips ?? 0;
+    this.captureUnknownFields(raw, parsed);
+    // Rewrite the old runOn value only on actual webhook records.
+    if (isJsonObject(raw) && jsonArray(raw.webhooks).some((entry) => isJsonObject(entry) && entry.runOn === "maus")) {
+      this.save();
     }
   }
 
@@ -1823,6 +1829,9 @@ export class WebhookManager {
       clearDataFault(WEBHOOKS_FILE, ["unknown-fields"]);
       return;
     }
+    // The app has one notice per file. Keep the notice that tells the owner
+    // where data was preserved or why writes are blocked.
+    if (listDataFaults().some((fault) => fault.file === WEBHOOKS_FILE && fault.kind !== "unknown-fields")) return;
     recordDataFault({
       file: WEBHOOKS_FILE,
       kind: "unknown-fields",
@@ -1889,6 +1898,7 @@ export class WebhookManager {
   async create(input: JsonValue): Promise<CreatedWebhook> {
     const clean = cleanInput(parseTriggerInput(input));
     if (this.options.botState(clean.botId) === "missing") fail(400, "That Bot no longer exists");
+    this.requireWritableStore();
     const vault = this.requireVault();
     const now = this.now();
     // The id is minted before the vault write:  the vault name is derived
@@ -2546,6 +2556,12 @@ export class WebhookManager {
     this.flushNow();
   }
 
+  private requireWritableStore(): void {
+    if (!this.writesRefused) return;
+    logRefusedSave(this.file);
+    fail(503, "BotFleet could not read or preserve webhooks.json and will not save over it.\u00A0 Fix or move the file, then restart BotFleet.");
+  }
+
   /** The debounce timer's flush.  A throw here would be an uncaught exception
    * in a timer callback, so a failed write is logged instead; `dirty` stays
    * set, and the next save() or the shutdown flush retries the whole file. */
@@ -2570,6 +2586,7 @@ export class WebhookManager {
       this.saveTimer = null;
     }
     if (!this.dirty) return;
+    this.requireWritableStore();
     mkdirSync(dirname(this.file), { recursive: true });
     const stored: WebhookFile = {
       version: 1,

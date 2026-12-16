@@ -310,6 +310,11 @@ public struct NativeDesktopChat: Sendable {
     }
     #endif
 
+    /// Set a reaction on an existing local message without starting a turn.
+    public func setReaction(_ request: NativeDesktopReactionRequest) async throws -> Message {
+        try await service.setReaction(request)
+    }
+
     /// Display-only edits leave engine registration and stored transcripts alone.
     public func updateProfile(botId: String, patch: BotProfilePatch) async throws -> Bot {
         try await service.updateProfile(botId: botId, patch: patch)
@@ -443,6 +448,24 @@ public struct NativeDesktopChat: Sendable {
     /// person's own message as soon as the turn has stored it.
     public func settledFrames(threadId: String) async -> [Frame] {
         await source.settledFrames(threadId: threadId)
+    }
+
+    public func requireWritableThread(botId: String, threadId: String) async throws {
+        try await database.requireWritableDesktopThread(botId: botId, threadId: threadId)
+    }
+
+    /// A locally submitted room can store the user row before teardown
+    /// interrupts its reply. The generated attachment paths make the prompt
+    /// an exact receipt for that draft.
+    public func hasStoredAttachmentPrompt(_ prompt: String, threadId: String) async throws -> Bool {
+        var page = try await database.loadRecentMessages(forThread: threadId)
+        while true {
+            if page.messages.contains(where: {
+                $0.role == "user" && $0.threadId.utf8.elementsEqual(threadId.utf8) && $0.content.utf8.elementsEqual(prompt.utf8)
+            }) { return true }
+            guard page.hasMore, let oldest = page.messages.first else { return false }
+            page = try await database.loadOlderMessages(forThread: threadId, before: oldest.id)
+        }
     }
 
     /// Makes a room in the native store, so File > New Room... works on a

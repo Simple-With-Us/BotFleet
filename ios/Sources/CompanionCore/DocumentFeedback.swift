@@ -16,7 +16,8 @@ public struct DocumentFeedbackAttachment: Hashable, Identifiable, Sendable {
 
     private init?(path: String) {
         guard path.hasPrefix("/"), !path.hasPrefix("//"), path.utf16.count <= 4_096,
-              !path.contains("\\"), !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+              !path.contains("\\"),
+              !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.union(.newlines).contains)
         else { return nil }
         let components = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
         guard components.count >= 2, components.dropLast().last == "attachments",

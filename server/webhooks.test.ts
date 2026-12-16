@@ -1,12 +1,13 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { listDataFaults, resetDataFaults } from "./data-faults.ts";
+import { listDataFaults, registerLeftOverSetAsideFiles, resetDataFaults } from "./data-faults.ts";
 import { InfisicalError } from "./infisical-client.ts";
 import { INFISICAL_NAME_PATTERN } from "./secret-map.ts";
 import { isJsonObject, type JsonObject, type JsonValue } from "./schema.ts";
+import { resetRefusedSaveLog } from "./store-guard.ts";
 import {
   githubHeadStateKey,
   githubPrStateKey,
@@ -136,6 +137,7 @@ afterEach(() => {
   vaultAvailable = true;
   vaultFailure = null;
   resetDataFaults();
+  resetRefusedSaveLog();
 });
 
 describe("WebhookManager", () => {
@@ -147,12 +149,97 @@ describe("WebhookManager", () => {
     expect(h.manager.list()).toHaveLength(1);
   });
 
-  it("does not trust malformed webhook records loaded from disk", () => {
+  it("preserves the original when stored records do not match the webhook schema", () => {
     const h = harness();
-    writeFileSync(h.file, JSON.stringify({ version: 1, webhooks: [{ id: "unsafe" }], deliveries: [] }));
+    const body = JSON.stringify({ version: 1, webhooks: [{ id: "fixture-data" }], deliveries: [] });
+    writeFileSync(h.file, body);
     const reloaded = new WebhookManager(h.options);
     expect(reloaded.list()).toEqual([]);
     expect(reloaded.listAttempts()).toEqual([]);
+    const [notice] = listDataFaults();
+    expect(notice).toMatchObject({ file: "webhooks.json", kind: "set-aside", writesRefused: false });
+    expect(readFileSync(join(dirname(h.file), notice!.setAsideAs!), "utf8")).toBe(body);
+    expect(JSON.stringify(notice)).not.toContain("fixture-data");
+  });
+
+  it("moves truncated JSON aside and keeps the original through new writes and a restart", async () => {
+    const h = harness();
+    const original = '{"version":1,"webhooks":[{"name":"fixture-data"';
+    const time = 1790000000000;
+    h.setNow(time);
+    const aside = `${h.file}.corrupt-${time}`;
+    writeFileSync(h.file, original, { mode: 0o600 });
+
+    const recovered = new WebhookManager(h.options);
+    expect(recovered.list()).toEqual([]);
+    expect(existsSync(h.file)).toBe(false);
+    expect(readFileSync(aside, "utf8")).toBe(original);
+    expect(listDataFaults()).toEqual([expect.objectContaining({
+      file: "webhooks.json", kind: "set-aside", setAsideAs: basename(aside), writesRefused: false, holdsCleanup: false,
+    })]);
+    expect(JSON.stringify(listDataFaults())).not.toContain("fixture-data");
+
+    const { webhook } = await create(recovered);
+    recovered.flushNow();
+    const fresh = readJsonFile(h.file);
+    fresh.telemetryHints = { region: "eu-west" };
+    writeFileSync(h.file, JSON.stringify(fresh));
+    resetDataFaults();
+    registerLeftOverSetAsideFiles(dirname(h.file));
+    const restarted = new WebhookManager(h.options);
+    expect(restarted.list()[0]?.id).toBe(webhook.id);
+    expect(restarted.update(webhook.id, { name: "Renamed" })).not.toBeNull();
+    restarted.flushNow();
+    expect(readJsonFile(h.file).telemetryHints).toEqual({ region: "eu-west" });
+    expect(readFileSync(aside, "utf8")).toBe(original);
+    expect(listDataFaults()).toEqual([expect.objectContaining({
+      file: "webhooks.json", kind: "left-over", setAsideAs: basename(aside), holdsCleanup: false,
+    })]);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "leaves readable corruption in place when the directory refuses the rename",
+    async () => {
+      const h = harness();
+      const dir = dirname(h.file);
+      const original = '{"version":';
+      writeFileSync(h.file, original);
+      chmodSync(dir, 0o500);
+      let blocked: WebhookManager;
+      try {
+        blocked = new WebhookManager(h.options);
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+
+      expect(listDataFaults()).toEqual([expect.objectContaining({
+        file: "webhooks.json",
+        kind: "unreadable",
+        reason: expect.stringContaining("could not be moved aside"),
+        setAsideAs: null,
+        writesRefused: true,
+        holdsCleanup: false,
+      })]);
+      await expect(create(blocked)).rejects.toMatchObject({ status: 503 });
+      blocked.flushNow();
+      expect(readFileSync(h.file, "utf8")).toBe(original);
+      expect(vaultValues.size).toBe(0);
+    },
+  );
+
+  it("refuses to create or flush over a path that could not be read as a file", async () => {
+    const h = harness();
+    mkdirSync(h.file);
+    const child = join(h.file, "preserved");
+    writeFileSync(child, "keep");
+    const manager = new WebhookManager(h.options);
+    expect(listDataFaults()).toEqual([expect.objectContaining({
+      file: "webhooks.json", kind: "unreadable", setAsideAs: null, writesRefused: true, holdsCleanup: false,
+    })]);
+    await expect(create(manager)).rejects.toMatchObject({ status: 503 });
+    manager.flushNow();
+    expect(readFileSync(child, "utf8")).toBe("keep");
+    expect(vaultValues.size).toBe(0);
   });
 
   it("stores only a secret digest and never returns the plaintext", async () => {
@@ -188,6 +275,23 @@ describe("WebhookManager", () => {
     const after = recordsOf(readJsonFile(h.file).webhooks)[0];
     expect(after).not.toHaveProperty("durationMinutes");
     expect(after.routingPolicy).toEqual({ mode: "team" });
+  });
+
+  it("uses a BOM-prefixed legacy file and normalizes its webhook placement without dropping other fields", async () => {
+    const h = harness();
+    await create(h.manager);
+    const disk = readJsonFile(h.file);
+    recordsOf(disk.webhooks)[0].runOn = "maus";
+    disk.telemetryHints = { runOn: "maus" };
+    writeFileSync(h.file, `\uFEFF${JSON.stringify(disk)}`);
+
+    const reloaded = new WebhookManager(h.options);
+    expect(reloaded.list()[0]?.runOn).toBe("bot");
+    reloaded.flushNow();
+    const after = readJsonFile(h.file);
+    expect(recordsOf(after.webhooks)[0].runOn).toBe("bot");
+    expect(after.telemetryHints).toEqual({ runOn: "maus" });
+    expect(listDataFaults()[0]).toMatchObject({ kind: "unknown-fields", sections: ["telemetryHints"] });
   });
 
   it("keeps a field another build wrote through a load and save round trip", async () => {

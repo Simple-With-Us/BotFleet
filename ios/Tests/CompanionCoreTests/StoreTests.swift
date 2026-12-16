@@ -968,6 +968,45 @@ final class StreamingTests: XCTestCase {
         XCTAssertEqual(state.streaming["t1"], "the answer")
     }
 
+    func testRollingThoughtStepsKeepTheirNumbersAcrossDeltasAndResetWithTheirThread() throws {
+        var state = CompanionState()
+        state.apply(delta("one\r", kind: "reasoning_text"))
+        state.apply(delta("\n   \n two", kind: "reasoning_text"))
+        state.apply(delta(" continued\n", kind: "reasoning_text"))
+        state.apply(delta("unrelated", thread: "t2", kind: "reasoning_text"))
+        let initial = try XCTUnwrap(state.reasoningWindows["t1"])
+        XCTAssertEqual(initial.steps.map(\.id), [1, 2])
+        XCTAssertEqual(initial.steps.map(\.text), ["one", " two continued"])
+        XCTAssertFalse(initial.clipped)
+
+        let long = String(repeating: "👩🏽‍💻", count: ReasoningWindow.characterLimit)
+        state.apply(delta(long + "\nlast", kind: "reasoning_text"))
+        let window = try XCTUnwrap(state.reasoningWindows["t1"])
+        XCTAssertTrue(window.clipped)
+        XCTAssertEqual(window.totalSteps, 4)
+        XCTAssertEqual(window.steps.map(\.id), [3, 4])
+        XCTAssertEqual(window.steps.first?.text, String(long.dropFirst(5)))
+        XCTAssertEqual(window.steps.last?.text, "last")
+        XCTAssertTrue(state.reasoning["t1"]?.hasPrefix("one") == true)
+
+        state.clearStream("t1")
+        XCTAssertNil(state.reasoningWindows["t1"])
+        XCTAssertEqual(state.reasoningWindows["t2"]?.totalSteps, 1)
+        state.apply(delta("fresh", kind: "reasoning_text"))
+        XCTAssertEqual(state.reasoningWindows["t1"]?.steps.first?.id, 1)
+    }
+
+    func testParkingAHostDropsItsLiveThoughtWindow() {
+        var state = CompanionState()
+        state.apply(delta("first", kind: "reasoning_text"))
+        var cache = CompanionHostStateCache()
+        let second = cache.activate(pairingID: "B", parking: state, for: "A")
+        XCTAssertTrue(second.reasoningWindows.isEmpty)
+        let restored = cache.activate(pairingID: "A", parking: second, for: "B")
+        XCTAssertTrue(restored.reasoningWindows.isEmpty)
+        XCTAssertTrue(restored.reasoning.isEmpty)
+    }
+
     func testAnUnknownStreamKindIsDroppedRatherThanGuessedAt() {
         var state = CompanionState()
         state.apply(delta("???", kind: "some_future_kind"))

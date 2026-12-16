@@ -26,6 +26,8 @@ struct DocumentFeedbackTests {
             "https://example.com/attachments/\(name)", "//example.com/attachments/\(name)",
             "/fixture/attachments/../attachments/\(name)", "attachments/\(name)",
             "/fixture/other/\(name)", "/api/attachments/\(name)?x=1",
+            "/fixture\u{0085}name/attachments/\(name)", "/fixture\u{2028}name/attachments/\(name)",
+            "/fixture\u{2029}name/attachments/\(name)",
             "/api/attachments/\(name)%2Fmore", "/api/attachments/report.txt",
             "/api/attachments/\(name.replacingOccurrences(of: ".txt", with: ".zip"))",
         ] {
