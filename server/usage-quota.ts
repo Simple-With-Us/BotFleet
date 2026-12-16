@@ -1,3 +1,4 @@
+import { fetchProvider } from "./drivers/provider-http.ts";
 import { z } from "zod";
 
 import { parseQuotaPlanMetadata } from "../shared/quota-plan-metadata.ts";
@@ -422,7 +423,7 @@ export class UsageQuotaPoller {
         return;
       }
       try {
-        const response = await fetch(url, {
+        const response = await fetchProvider(url, {
           headers: { authorization: `Bearer ${token}`, accept: "application/json", "user-agent": "BotFleet/1.0" },
           signal: AbortSignal.timeout(10_000),
         });

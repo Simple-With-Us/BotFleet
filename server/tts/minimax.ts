@@ -19,6 +19,7 @@
 //   response: { data:{audio:"<hex>"}, base_resp:{status_code, status_msg} }
 // An error response surfaces base_resp.status_msg verbatim.
 
+import { fetchProvider } from "../drivers/provider-http.ts";
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
@@ -243,7 +244,7 @@ export async function cloneVoice(
 
   let uploadRes: UploadApiResponse | null = null;
   try {
-    const res = await fetch(`${API}/v1/files/upload`, {
+    const res = await fetchProvider(`${API}/v1/files/upload`, {
       method: "POST",
       headers: { authorization: `Bearer ${key}` },
       body: form,
@@ -266,7 +267,7 @@ export async function cloneVoice(
   // Step 2 — trigger the clone.
   let cloneRes: CloneApiResponse | null = null;
   try {
-    const res = await fetch(`${API}/v1/voice_clone`, {
+    const res = await fetchProvider(`${API}/v1/voice_clone`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${key}`,
@@ -348,7 +349,7 @@ function upstreamMessage(status: number, what: string, body: unknown): string {
  * response also confirms the voice-list permission. */
 export async function verifyKey(key: string): Promise<VerifyResult> {
   try {
-    const res = await fetch(`${API}/v1/get_voice`, {
+    const res = await fetchProvider(`${API}/v1/get_voice`, {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
       body: JSON.stringify({ voice_type: "all" }),
@@ -408,7 +409,7 @@ const voiceListResponseSchema = z
  * voices may not be listed upstream until first synthesis, so merge local
  * records too. The documented starter voices remain available offline. */
 export async function listVoices(key: string): Promise<Voice[]> {
-  const res = await fetch(`${API}/v1/get_voice`, {
+  const res = await fetchProvider(`${API}/v1/get_voice`, {
     method: "POST",
     headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
     body: JSON.stringify({ voice_type: "all" }),
@@ -540,7 +541,7 @@ export async function synthesize(
     },
     language_boost: options.languageBoost ?? "auto",
   };
-  const res = await fetch(`${API}/v1/t2a_v2`, {
+  const res = await fetchProvider(`${API}/v1/t2a_v2`, {
     method: "POST",
     headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
     body: JSON.stringify(body),

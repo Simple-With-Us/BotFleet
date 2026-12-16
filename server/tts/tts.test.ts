@@ -39,6 +39,10 @@ beforeAll(async () => {
         res.writeHead(status, { "content-type": "application/json" });
         res.end(JSON.stringify(payload));
       };
+      if (refuse?.status === 307) {
+        res.writeHead(307, { location: "/redirected" });
+        return res.end();
+      }
       if (refuse) return send(refuse.status, refuse.body);
       const path = (req.url ?? "").split("?")[0];
 
@@ -156,6 +160,18 @@ describe("configuration", () => {
 
 describe("MiniMax (default provider)", () => {
   const ready = { key: "sk-mm", voice: "English_Graceful_Lady" };
+
+  it("does not resend an authenticated voice request to a redirect target", async () => {
+    const { verifyKey } = await voice();
+    seen.length = 0;
+    refuse = { status: 307, body: null };
+    try {
+      expect((await verifyKey("fixture-key", cfg(ready))).ok).toBe(false);
+      expect(seen.map(call => call.url)).toEqual(["/v1/get_voice"]);
+    } finally {
+      refuse = null;
+    }
+  });
 
   it("verifies a key against /v1/get_voice with Bearer auth, not the key in the URL", async () => {
     refuse = null;

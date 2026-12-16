@@ -1,3 +1,4 @@
+import { fetchProvider } from "../drivers/provider-http.ts";
 import {
   XAI_STT_MODEL,
   XAI_STT_REST_URL,
@@ -78,12 +79,12 @@ export async function transcribeFile(
   form.append("file", new Blob([Uint8Array.from(input.bytes)], { type: mime }), input.filename || "audio.wav");
   let response: Response;
   try {
-    response = await fetchImpl(XAI_STT_REST_URL, {
+    response = await fetchProvider(XAI_STT_REST_URL, {
       method: "POST",
       headers: { authorization: `Bearer ${secret}` },
       body: form,
       signal: AbortSignal.timeout(120_000),
-    });
+    }, fetchImpl);
   } catch {
     throw new Error("Could not reach xAI to transcribe. Check this computer's network connection.");
   }
