@@ -48,6 +48,7 @@ import {
   resolveBoxGatewayGrant,
 } from "./box-gateway-grant.ts";
 import { SPAWNED_PROXIES } from "./proxy-paths.ts";
+import { runningLocalVm, type RunningLocalVm } from "./turn-attempt-evidence.ts";
 
 const run = promisify(execFile);
 const SCREENSHOT_STATUS_TTL_MS = 10_000;
@@ -699,6 +700,7 @@ export interface ContainerComputerStatus {
   problem: string | null;
   image_ref: string;
   image_id: string | null;
+  running_vm?: RunningLocalVm;
   base_image_ref: string;
   driver_version: string;
   container_name: string;
@@ -1021,6 +1023,7 @@ export async function containerComputerStatus(
         typeof detail?.configuration?.image === "object"
           ? normalizeImageId(detail.configuration.image.descriptor?.digest)
           : null;
+      if (status.container === "running") status.running_vm = runningLocalVm(undefined, appleImageId ?? undefined);
       status.imageMatches =
         appleImage === IMAGE && status.image_id !== null && appleImageId === status.image_id;
       status.managed = containerLabelsMatch(detail?.configuration?.labels, target);
@@ -1036,7 +1039,7 @@ export async function containerComputerStatus(
       status.viewer_url = viewerUrl(viewerPassword(detail?.configuration?.environment), status.viewer_port);
     } else {
       const inspected = JSON.parse(stdout) as Array<{
-        Config?: { Image?: string; Labels?: Record<string, string>; Env?: string[] };
+        Config?: { Image?: string; Hostname?: string; Labels?: Record<string, string>; Env?: string[] };
         HostConfig?: DockerHardeningConfig & {
           PortBindings?: Record<string, Array<{ HostIp?: string; HostPort?: string }> | null>;
         };
@@ -1058,6 +1061,7 @@ export async function containerComputerStatus(
       status.container = detail?.State?.Running
         ? "running"
         : detail?.State?.Status === "created" ? "created" : "stopped";
+      if (status.container === "running") status.running_vm = runningLocalVm(detail?.Config?.Hostname, detail?.Image);
       status.network = dockerPortsAreLocal(detail?.HostConfig?.PortBindings) ? "loopback" : "unsafe";
       status.viewer_port = dockerViewerPort(detail?.NetworkSettings?.Ports, target.viewerPort);
       status.imageMatches =

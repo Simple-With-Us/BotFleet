@@ -1797,12 +1797,13 @@ struct MacStreamingBubbleView: View {
 
 struct MacReasoningChamberView: View {
     let reasoning: String
+    @AppStorage(ChatTextSize.defaultsKey) private var textSizeRaw = ChatTextSize.defaultValue.rawValue
     @State private var isExpanded: Bool = false
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             Text(reasoning)
-                .font(.system(.body, design: .monospaced))
+                .font(ChatTextSize.resolve(textSizeRaw).bodyFont().monospaced())
                 .foregroundColor(.secondary)
                 .padding(.top, 4)
                 .textSelection(.enabled)

@@ -17,6 +17,7 @@ public struct CompanionHostStateCache: Sendable {
             settled.cursor = nil
             settled.streaming.removeAll()
             settled.reasoning.removeAll()
+            settled.reasoningWindows.removeAll()
             settled.screens.removeAll()
             settled.loadingThread.removeAll()
             return (previousPairingID, settled)

@@ -93,6 +93,6 @@ public enum CrossPlatformProfileSettings {
         "voice", "voices", "speakReplies", "speechDevices", "modelSelection",
         "computers", "maxToolRounds", "cwd",
         "autoApprove", "autoReview", "approvePeerComms", "bypassPermissions",
-        "off",
+        "bypassLocalComputer", "off",
     ]
 }

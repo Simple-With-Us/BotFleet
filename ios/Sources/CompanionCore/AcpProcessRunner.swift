@@ -949,6 +949,14 @@ public struct MuseModelWireValue: Equatable, Sendable {
 
 // MARK: - Internal ACP JSON-RPC 2.0 Session Coordinator
 
+/// Only the renewable prompt timer uses this clock.  Per-task injection keeps
+/// parallel sessions isolated and leaves the independent wall limit in force.
+enum AcpPromptIdleTimer {
+    @TaskLocal static var sleep: @Sendable (UInt64) async throws -> Void = { nanoseconds in
+        try await Task.sleep(nanoseconds: nanoseconds)
+    }
+}
+
 private actor AcpRpcSessionCoordinator {
     private let session: EngineProcessSession
     private let harnessKind: AcpHarnessKind
@@ -1036,7 +1044,7 @@ private actor AcpRpcSessionCoordinator {
         let idleNs = Self.nanoseconds(for: idleSeconds)
         activePromptIdleTask = Task { [weak self] in
             do {
-                try await Task.sleep(nanoseconds: idleNs)
+                try await AcpPromptIdleTimer.sleep(idleNs)
             } catch {
                 return
             }

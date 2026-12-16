@@ -3141,6 +3141,14 @@ describe("harness HTTP API", () => {
         (candidate: { id: string }) => candidate.id === bot.id,
       );
       expect(midFlight.modelSelection.instanceId).toBe("crasher");
+      const currentBot = (await api("GET", "/api/bots")).body.bots.find(
+        (candidate: { id: string }) => candidate.id === bot.id,
+      );
+      const pending = currentBot.messages.find((message: { tool?: { name?: string } }) =>
+        message.tool?.name?.startsWith("Fell over to"),
+      );
+      expect(pending.tool.ok).toBeUndefined();
+      expect(pending.tool.detail).toBe("Waiting for a reply");
 
       const stop = await api("POST", `/api/bots/${bot.id}/interrupt`, {});
       expect(stop.status).toBe(200);
@@ -3160,6 +3168,11 @@ describe("harness HTTP API", () => {
         200,
         "bot clearing busy after interrupt on the failover owner",
       );
+      const stoppedBot = (await api("GET", "/api/bots")).body.bots.find(
+        (candidate: { id: string }) => candidate.id === bot.id,
+      );
+      const stoppedReceipt = stoppedBot.messages.find((message: { id: string }) => message.id === pending.id);
+      expect(stoppedReceipt.tool).toMatchObject({ ok: false, detail: expect.stringContaining("cancelled") });
     } finally {
       await api("POST", `/api/bots/${bot.id}/interrupt`, {});
       await api("DELETE", `/api/bots/${bot.id}`);
@@ -3336,6 +3349,13 @@ describe("harness HTTP API", () => {
       expect(all.some((name) => /^Couldn't start retired-model .* "retired-engine" is unavailable/.test(name))).toBe(true);
       expect(all.some((name) => name === "Fell over to retired-model")).toBe(true);
       expect(all.some((name) => name === `Fell over to ${claude.models.default}`)).toBe(true);
+      const current = (await api("GET", "/api/bots")).body.bots.find(
+        (candidate: { id: string }) => candidate.id === bot.id,
+      );
+      const refused = current.messages.find((message: { tool?: { name?: string } }) =>
+        message.tool?.name === "Fell over to retired-model",
+      );
+      expect(refused.tool).toMatchObject({ ok: false, detail: expect.stringContaining("Execution host: unknown") });
     } finally {
       await api("POST", `/api/bots/${bot.id}/interrupt`, {});
       await api("DELETE", `/api/bots/${bot.id}`);
@@ -10534,7 +10554,7 @@ describe("trust boundaries: phone-originated room folders, coarse always-allow, 
 });
 
 describe("a step's full input and output, and injected context, over HTTP", () => {
-  type Tool = { name: string; itemId?: string; turnId?: string; detail?: string; target?: string };
+  type Tool = { name: string; ok?: boolean; itemId?: string; turnId?: string; detail?: string; target?: string };
   type Msg = { id: string; role: string; kind: string; text?: string; tool?: Tool; contextInjections?: Array<{ id: string; source: string; preview: string; bytes: number }> };
   const transcript = async (threadId: string) =>
     (await api("GET", `/api/threads/${threadId}/messages?limit=200`)).body.messages as Msg[];
@@ -10767,7 +10787,9 @@ describe("a step's full input and output, and injected context, over HTTP", () =
       await expect.poll(async () =>
         (await api("GET", "/api/bots?messages=0")).body.bots.find((b: { id: string }) => b.id === bot.id)?.busy, { timeout: 30_000 }).toBe(false);
 
-      const sent = (await transcript(bot.threadId)).find((m) => m.role === "user")!;
+      const completed = await transcript(bot.threadId);
+      expect(completed.find((m) => m.tool?.name.startsWith("Fell over to"))?.tool?.ok).toBe(true);
+      const sent = completed.find((m) => m.role === "user")!;
       expect(sent.contextInjections?.filter((c) => c.source === "skill")).toHaveLength(1);
       // and the Trajectory's history lists the step once as well
       const history = await api("GET", `/api/threads/${bot.threadId}/events?view=trajectory&limit=500`);

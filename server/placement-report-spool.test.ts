@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
+import { JOB_OUTPUT_MAX_BYTES } from "../shared/jobs.ts";
 import { PLACEMENT_WIRE_VERSION, type CapacitySample, type HostId, type ReportMessage } from "../shared/placement.ts";
 import { PlacementLeaseService } from "./placement-leases.ts";
 import type { WorkerPrincipal } from "./placement-worker-auth.ts";
@@ -247,6 +248,39 @@ describe("report spool durability", () => {
     writeFileSync(join(dir, "placement", "reports", "report-" + "0".repeat(32) + ".json"), "{ truncated", { mode: 0o600 });
     expect(spool.get("job-1")?.message.leaseId).toBe("lease-1");
     expect(spool.damaged()).toBe(0);
+  });
+
+  it("replays the same bounded output after a failed delivery and refuses conflicting results", async () => {
+    const dir = fixtureDir();
+    const spool = new PlacementReportSpool(dir);
+    const terminal = terminalMessage("lease-1");
+    const output = { text: "stdout\nstderr\n", truncated: true };
+    const message = { ...terminal, output };
+    expect(spool.add(message)).toBe(true);
+    expect(spool.add({ ...terminal, output: { truncated: true, text: output.text } })).toBe(false);
+    expect(() => spool.add(terminal)).toThrow(/already durable/);
+    expect(() => spool.add({ ...terminal, output: { ...output, truncated: false } })).toThrow(/already durable/);
+    expect(() => spool.add({ ...terminal, output: { ...output, text: "different" } })).toThrow(/already durable/);
+
+    const overLimit = { text: "é".repeat(JOB_OUTPUT_MAX_BYTES / 2 + 1), truncated: false };
+    const anotherJob = terminalMessage("lease-2", 1_006, "job-2");
+    expect(() => spool.add({ ...anotherJob, output: overLimit })).toThrow(/invalid terminal placement report/);
+
+    const sent: Array<Parameters<PlacementWorkerClient["report"]>[0]> = [];
+    const client: Pick<PlacementWorkerClient, "report"> = {
+      async report(report) {
+        sent.push(report);
+        if (sent.length === 1) return { outcome: "link-failed", reason: "acknowledgement dropped" };
+        return { outcome: "accepted", reply: { ...fence, accepted: true } };
+      },
+    };
+    expect(await settlePendingReports(spool, client)).toMatchObject([{ result: "kept", attempts: 0 }]);
+    const reopened = new PlacementReportSpool(dir);
+    expect(reopened.get(terminal.jobId)?.message).toEqual(message);
+    expect(await settlePendingReports(reopened, client)).toMatchObject([{ result: "settled", attempts: 0 }]);
+    expect(sent[0]).toMatchObject({ output });
+    expect(sent[1]).toEqual(sent[0]);
+    expect(reopened.has(terminal.jobId)).toBe(false);
   });
 
   it("a damaged row is skipped from delivery and counted, never crashed on", () => {
