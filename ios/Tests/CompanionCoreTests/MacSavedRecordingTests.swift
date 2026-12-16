@@ -81,6 +81,10 @@ struct MacSavedRecordingTests {
         try large.close()
         await #expect(throws: MacAttachmentFileError.self) { _ = try await store.recordingData(for: reference) }
         try FileManager.default.removeItem(at: file)
+        try FileManager.default.linkItem(at: unrelated, to: file)
+        #expect(try await store.recordingData(for: reference) == nil)
+        #expect(try await MacSelectedAttachment.load(unrelated).data == RecordingPlaybackStub.wav)
+        try FileManager.default.removeItem(at: file)
         try FileManager.default.createSymbolicLink(at: file, withDestinationURL: unrelated)
         #expect(try await store.recordingData(for: reference) == nil)
         try FileManager.default.removeItem(at: legacy)

@@ -54,10 +54,6 @@ public enum MacSelectedAttachment {
         let descriptor = url.withUnsafeFileSystemRepresentation { path in
             path.map { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) } ?? -1
         }
-        return try readRegularFile(descriptor, limit: limit)
-    }
-
-    fileprivate static func readRegularFile(_ descriptor: Int32, limit: Int) throws -> Data {
         guard descriptor >= 0 else { throw MacAttachmentFileError.notRegularFile }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
@@ -65,7 +61,11 @@ public enum MacSelectedAttachment {
         guard fstat(descriptor, &metadata) == 0, metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
             throw MacAttachmentFileError.notRegularFile
         }
-        guard metadata.st_size <= off_t(limit) else { throw MacAttachmentFileError.tooLarge(limit) }
+        return try readBoundedFile(handle, size: metadata.st_size, limit: limit)
+    }
+
+    fileprivate static func readBoundedFile(_ handle: FileHandle, size: off_t, limit: Int) throws -> Data {
+        guard size <= off_t(limit) else { throw MacAttachmentFileError.tooLarge(limit) }
         let data = try handle.read(upToCount: limit + 1) ?? Data()
         guard data.count <= limit else { throw MacAttachmentFileError.tooLarge(limit) }
         return data
@@ -163,7 +163,19 @@ public struct NativeMacChatAttachmentStore: Sendable {
         defer { _ = close(parent) }
         let descriptor = name.withCString { openat(parent, $0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
         guard descriptor >= 0 else { return nil }
-        let data = try MacSelectedAttachment.readRegularFile(descriptor, limit: ChatAttachments.fileMaxBytes)
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var opened = stat()
+        var named = stat()
+        // Check the open descriptor against the current entry in this directory.
+        // A replaced entry or a file shared by hard links does not qualify.
+        guard fstat(descriptor, &opened) == 0,
+              name.withCString({ fstatat(parent, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              opened.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              named.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              opened.st_nlink == 1, named.st_nlink == 1,
+              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else { return nil }
+        let data = try MacSelectedAttachment.readBoundedFile(handle, size: opened.st_size, limit: ChatAttachments.fileMaxBytes)
         try Task.checkCancellation()
         return MacSavedRecording.isWAV(data) ? data : nil
     }
