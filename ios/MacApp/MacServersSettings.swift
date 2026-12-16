@@ -90,10 +90,10 @@ struct MacServersSettings: View {
                             // server connects with the token saved when it was
                             // tested, so one never tested cannot be shown yet.
                             if shown.shows(host) {
-                                Text("Chats Open")
+                                Text("Selected Host")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                    .accessibilityLabel("Chats from \(host.name) are open")
+                                    .accessibilityLabel("\(host.name) is selected for chats")
                             } else {
                                 let untested = !host.isLocal && host.hostId == nil
                                 Button(host.isLocal ? "Open This Mac’s Chats" : "Open Server Chats") { onShow(host) }
@@ -136,17 +136,22 @@ struct MacServersSettings: View {
 
     private var startupPicker: some View {
         let choice = MacWindowStartupChoice(storedValue: startupHost)
-        let effective = choice.effective(in: coordinator.hosts)
+        let startupServers = MacWindowRoute.startupServers(in: coordinator.hosts)
+        let target = MacWindowRoute.launchTarget(hosts: coordinator.hosts, placement: coordinator.placement, startup: choice)
         return VStack(alignment: .leading, spacing: 4) {
             Picker("Open Chats On Startup", selection: Binding(
-                get: { effective },
+                get: { choice },
                 set: { startupHost = $0.storedValue }
             )) {
                 Text("Use Current Placement").tag(MacWindowStartupChoice.currentPlacement)
                 Text("This Mac").tag(MacWindowStartupChoice.thisMac)
-                ForEach(MacWindowRoute.startupServers(in: coordinator.hosts)) { host in
+                ForEach(startupServers) { host in
                     Text(MacWindowRoute.menuLabel(host, in: coordinator.hosts))
                         .tag(MacWindowStartupChoice.server(id: host.id))
+                }
+                if case .server(let id) = choice, !startupServers.contains(where: { $0.id == id }) {
+                    let name = coordinator.hosts.first(where: { $0.id == id })?.name ?? "Selected Server"
+                    Text("\(name) (Unavailable)").tag(choice)
                 }
             }
             .pickerStyle(.menu)
@@ -154,8 +159,8 @@ struct MacServersSettings: View {
             .help("Choose the host for the chat window when BotFleet launches.")
             Text("Applies the next time you launch BotFleet.")
                 .font(.caption).foregroundStyle(.secondary)
-            if coordinator.isLoaded && choice != effective {
-                Text("The saved startup server is unavailable.\u{00A0} BotFleet will open This Mac’s chats.")
+            if coordinator.isLoaded, case .unavailableServer(_, let reason)? = target {
+                Text(reason)
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

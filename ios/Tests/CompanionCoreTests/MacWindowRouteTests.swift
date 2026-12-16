@@ -40,29 +40,38 @@ final class MacWindowRouteTests: XCTestCase {
         let other = try server(name: "Other")
         var placement = PlacementSettings()
         placement.applied = PlacementSelection(mode: .serverFirst, serverID: chosen.id)
-        XCTAssertEqual(MacWindowRoute.launchRecord(hosts: [.thisMac, other, chosen], placement: placement), chosen)
+        XCTAssertEqual(MacWindowRoute.launchTarget(hosts: [.thisMac, other, chosen], placement: placement), .connect(chosen))
     }
 
     func testLaunchKeepsThisMacWhenTheSavedSelectionWasNeverApplied() throws {
         let chosen = try server()
         var placement = PlacementSettings()
         placement.saved = PlacementSelection(mode: .serverFirst, serverID: chosen.id)
-        XCTAssertNil(MacWindowRoute.launchRecord(hosts: [.thisMac, chosen], placement: placement))
+        XCTAssertEqual(MacWindowRoute.launchTarget(hosts: [.thisMac, chosen], placement: placement), .connect(.thisMac))
     }
 
-    func testLaunchKeepsThisMacForEveryOtherPlacement() throws {
+    func testLaunchKeepsThisMacForOtherModesAndAStandaloneInstall() throws {
         let chosen = try server()
         let cases: [PlacementSelection] = [
             PlacementSelection(),
             PlacementSelection(mode: .macFirst, serverID: chosen.id),
-            PlacementSelection(mode: .serverFirst, serverID: nil),
-            PlacementSelection(mode: .serverFirst, serverID: UUID().uuidString),
-            PlacementSelection(mode: .serverFirst, serverID: HostRecord.localID),
         ]
         for selection in cases {
             var placement = PlacementSettings()
             placement.applied = selection
-            XCTAssertNil(MacWindowRoute.launchRecord(hosts: [.thisMac, chosen], placement: placement), "\(selection.mode) \(selection.serverID ?? "-")")
+            XCTAssertEqual(MacWindowRoute.launchTarget(hosts: [.thisMac, chosen], placement: placement), .connect(.thisMac))
+        }
+        XCTAssertEqual(MacWindowRoute.launchTarget(hosts: [.thisMac], placement: PlacementSettings()), .connect(.thisMac))
+    }
+
+    func testAppliedServerFirstWithNoUsableServerRemainsOnTheSelectedRoute() throws {
+        let unrelated = try server()
+        for id in [nil, UUID().uuidString, HostRecord.localID] {
+            var placement = PlacementSettings()
+            placement.applied = PlacementSelection(mode: .serverFirst, serverID: id)
+            let route = MacWindowRoute.server(id: id, name: "Selected Server")
+            XCTAssertEqual(MacWindowRoute.launchTarget(hosts: [.thisMac, unrelated], placement: placement),
+                           .unavailableServer(route, reason: MacServerWindowPolicy.recordMissing(name: "Selected Server")))
         }
     }
 
@@ -70,7 +79,8 @@ final class MacWindowRouteTests: XCTestCase {
         let untested = try server(tested: false)
         var placement = PlacementSettings()
         placement.applied = PlacementSelection(mode: .serverFirst, serverID: untested.id)
-        XCTAssertNil(MacWindowRoute.launchRecord(hosts: [.thisMac, untested], placement: placement))
+        XCTAssertEqual(MacWindowRoute.launchTarget(hosts: [.thisMac, untested], placement: placement),
+                       .unavailableServer(.route(for: untested), reason: MacServerWindowPolicy.credentialMissing(name: untested.name)))
     }
 
     func testExplicitStartupServerDoesNotDependOnPlacement() throws {
@@ -78,8 +88,7 @@ final class MacWindowRouteTests: XCTestCase {
         let choice = MacWindowStartupChoice.server(id: chosen.id)
         let hosts = [HostRecord.thisMac, chosen]
         XCTAssertEqual(MacWindowStartupChoice(storedValue: choice.storedValue), choice)
-        XCTAssertEqual(choice.effective(in: hosts), choice)
-        XCTAssertEqual(MacWindowRoute.launchRecord(hosts: hosts, placement: PlacementSettings(), startup: choice), chosen)
+        XCTAssertEqual(MacWindowRoute.launchTarget(hosts: hosts, placement: PlacementSettings(), startup: choice), .connect(chosen))
     }
 
     func testExplicitThisMacOverridesAppliedServerFirst() throws {
@@ -88,10 +97,10 @@ final class MacWindowRouteTests: XCTestCase {
         var placement = PlacementSettings()
         placement.applied = PlacementSelection(mode: .serverFirst, serverID: chosen.id)
         XCTAssertEqual(MacWindowStartupChoice(storedValue: MacWindowStartupChoice.thisMac.storedValue), .thisMac)
-        XCTAssertNil(MacWindowRoute.launchRecord(hosts: hosts, placement: placement, startup: .thisMac))
+        XCTAssertEqual(MacWindowRoute.launchTarget(hosts: hosts, placement: placement, startup: .thisMac), .connect(.thisMac))
     }
 
-    func testUnavailableExplicitStartupServerShowsAndOpensThisMac() throws {
+    func testUnavailableExplicitStartupServerRemainsSelected() throws {
         let placed = try server()
         let untested = try server(tested: false)
         let invalid = try server(id: "invalid-record-id")
@@ -99,11 +108,24 @@ final class MacWindowRouteTests: XCTestCase {
         var placement = PlacementSettings()
         placement.applied = PlacementSelection(mode: .serverFirst, serverID: placed.id)
         XCTAssertEqual(MacWindowRoute.startupServers(in: hosts), [placed])
-        for id in [UUID().uuidString, untested.id, invalid.id] {
-            let choice = MacWindowStartupChoice.server(id: id)
-            XCTAssertEqual(choice.effective(in: hosts), .thisMac)
-            XCTAssertNil(MacWindowRoute.launchRecord(hosts: hosts, placement: placement, startup: choice))
+        for (host, reason) in [(untested, MacServerWindowPolicy.credentialMissing(name: untested.name)),
+                               (invalid, MacServerWindowPolicy.addressInvalid(name: invalid.name))] {
+            let choice = MacWindowStartupChoice.server(id: host.id)
+            XCTAssertEqual(MacWindowRoute.launchTarget(hosts: hosts, placement: placement, startup: choice),
+                           .unavailableServer(.route(for: host), reason: reason))
         }
+    }
+
+    func testReconnectNeverSubstitutesThisMacOrAnotherServerForTheSelectedServer() throws {
+        let chosen = try server(name: "Selected Fleet")
+        let other = try server(name: "Other Fleet")
+        let route = MacWindowRoute.route(for: chosen)
+        XCTAssertFalse(route.shows(.thisMac))
+        XCTAssertFalse(route.shows(other))
+        XCTAssertEqual(route.connectionTarget(in: [.thisMac, other]),
+                       .unavailableServer(route, reason: MacServerWindowPolicy.recordMissing(name: chosen.name)))
+        XCTAssertEqual(route.connectionTarget(in: [.thisMac, chosen, other]), .connect(chosen))
+        XCTAssertEqual(MacWindowRoute.thisMac.connectionTarget(in: [.thisMac, chosen]), .connect(.thisMac))
     }
 
     // MARK: - The servers the Fleet menu can switch to
@@ -165,9 +187,9 @@ final class MacWindowRouteTests: XCTestCase {
 
     func testTheSentencesNameWhatToDo() {
         XCTAssertEqual(MacServerWindowPolicy.credentialRefused(name: "Fleet Server"),
-                       "Fleet Server refused this Mac's saved token.\u{00A0} Test the server in Settings, then show it in the window again.")
-        XCTAssertFalse(MacServerWindowPolicy.credentialMissing.isEmpty)
-        XCTAssertFalse(MacServerWindowPolicy.addressInvalid.isEmpty)
+                       "Fleet Server refused this Mac's saved token.\u{00A0} Test the server in Settings, then reconnect.")
+        XCTAssertTrue(MacServerWindowPolicy.credentialMissing(name: "Fleet Server").contains("Fleet Server"))
+        XCTAssertTrue(MacServerWindowPolicy.addressInvalid(name: "Fleet Server").contains("Fleet Server"))
     }
 
     // MARK: - What one connection does
@@ -175,6 +197,7 @@ final class MacWindowRouteTests: XCTestCase {
     func testThisMacKeepsEverythingItDid() {
         let plan = MacWindowConnectionPlan(route: .thisMac)
         XCTAssertTrue(plan.wantsScreenFrames)
+        XCTAssertTrue(plan.allowsNativeChat)
         for error in [APIError.status(code: 401, message: nil), APIError.status(code: 403, message: nil),
                       APIError.transport("offline"), SavedHostError.differentOrigin] as [Error] {
             XCTAssertNil(plan.terminalFailure(after: error), "This Mac retries every failure, as it always has: \(error)")
@@ -185,12 +208,20 @@ final class MacWindowRouteTests: XCTestCase {
         XCTAssertFalse(MacWindowConnectionPlan(route: .server(id: "x", name: "Fleet Server")).wantsScreenFrames)
     }
 
+    func testServerRouteRefusesNativeDispatchEvenWhenItLosesConnection() {
+        let plan = MacWindowConnectionPlan(route: .server(id: "x", name: "Fleet Server"))
+        XCTAssertFalse(plan.allowsNativeChat)
+        XCTAssertNil(plan.terminalFailure(after: APIError.transport("offline")))
+        XCTAssertEqual(plan.retryMessage(in: 5), "Connection to Fleet Server lost.\u{00A0} Retrying in 5s…")
+    }
+
     func testAServerStopsOnARefusedCredentialAndRetriesTheNetwork() {
         let plan = MacWindowConnectionPlan(route: .server(id: "x", name: "Fleet Server"))
         let refused = MacServerWindowPolicy.credentialRefused(name: "Fleet Server")
         XCTAssertEqual(plan.terminalFailure(after: APIError.status(code: 401, message: nil)), refused)
         XCTAssertEqual(plan.terminalFailure(after: APIError.status(code: 403, message: nil)), refused)
-        XCTAssertEqual(plan.terminalFailure(after: SavedHostError.differentOrigin), MacServerWindowPolicy.addressInvalid)
+        XCTAssertEqual(plan.terminalFailure(after: SavedHostError.differentOrigin),
+                       MacServerWindowPolicy.addressInvalid(name: "Fleet Server"))
         for error in [APIError.status(code: 503, message: nil), APIError.status(code: 500, message: nil),
                       APIError.transport("The server could not be reached.")] as [Error] {
             XCTAssertNil(plan.terminalFailure(after: error), "a server still retries this: \(error)")

@@ -103,6 +103,21 @@ describe("an enabled skill", () => {
   });
 });
 
+describe("skill usage", () => {
+  it("shows usage on the row even after the skill has been disabled", () => {
+    const markup = render(skill({ uses: 3, lastUsedAt: "2026-09-16T18:30:00.000Z" }));
+    expect(markup).toContain("Used 3 times · Last used Sep 16, 2026, 1:30 PM");
+    expect(markup).toContain("Disabled");
+  });
+
+  it("distinguishes zero from missing counts and omits invalid timestamps", () => {
+    expect(render(skill({ uses: 0 }))).toContain("Used 0 times");
+    expect(render(skill())).not.toContain("Used 0 times");
+    expect(skillRowView(skill({ uses: -1 }), false).usage).toBeNull();
+    expect(skillRowView(skill({ uses: 1, lastUsedAt: "invalid" }), false).usage).toBe("Used 1 time");
+  });
+});
+
 describe("the read-then-enable gate", () => {
   // server/skills.ts states the policy this enforces: an import lands
   // DISABLED, the UI shows the SKILL.md, and a person enables after

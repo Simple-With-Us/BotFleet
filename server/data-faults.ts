@@ -52,7 +52,7 @@ export function resetDataFaults(): void {
 
 /** The names a set-aside file can have: `<store>.json.corrupt-<epoch ms>`, with `-<n>` appended
  * in the unlikely event two were made in the same millisecond. */
-const SET_ASIDE_NAME = /^(bots|groups|routines|config)\.json\.corrupt-(\d+)(?:-\d+)?$/;
+const SET_ASIDE_NAME = /^(bots|groups|routines|config|webhooks)\.json\.corrupt-(\d+)(?:-\d+)?$/;
 
 export interface SetAsideFile {
   /** Base name, e.g. "bots.json.corrupt-1790000000000". */

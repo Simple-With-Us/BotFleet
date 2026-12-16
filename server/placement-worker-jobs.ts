@@ -75,13 +75,15 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, statSync, unlinkSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 
-import { JOB_OWNER_MAX_MINUTES } from "../shared/jobs.ts";
+import { JOB_OUTPUT_MAX_BYTES, JOB_OWNER_MAX_MINUTES } from "../shared/jobs.ts";
+import type { PlacementJobOutput } from "../shared/placement.ts";
 import { readExitFile, spawnJobProcess, type JobSpawnResult, type JobSpawnSpec } from "./jobs/runner.ts";
 import type { PlacementWorkerRuntimeDeps, WorkerJobExit, WorkerLocalLeaseRecord } from "./placement-worker-runtime.ts";
+import { redactSecretsInText } from "./redact.ts";
 import { GROUP_KILL_GRACE_MS, groupAlive, killGroup } from "./tools/process-group.ts";
 import { modelShellEnv } from "./tools/shell-env.ts";
 
@@ -171,6 +173,8 @@ interface LeasedJob {
   pid: number;
   stem: string;
   exitPath: string;
+  /** Present only when the controller requested a terminal output capture. */
+  outputLogPath?: string;
   /** The wrapper shell is gone, so its pid may name someone else by now. */
   leaderExited: boolean;
   /** Set for a job adopted after a restart: there is no child handle, so the
@@ -212,6 +216,39 @@ function signalForStatus(status: number): NodeJS.Signals | null {
   let name: keyof typeof signals;
   for (name in signals) if (signals[name] === status - 128) return name;
   return null;
+}
+
+function completeOutputLines(bytes: Buffer): Buffer {
+  return bytes.subarray(0, bytes.lastIndexOf(0x0a) + 1);
+}
+
+/** Match the Swift worker's bounded, whole-line capture of the runner's merged log. */
+function readCommandOutput(logPath: string): PlacementJobOutput | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(logPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) return undefined;
+    const bytes = Buffer.alloc(JOB_OUTPUT_MAX_BYTES + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const read = readSync(fd, bytes, length, bytes.length - length, length);
+      if (read === 0) break;
+      length += read;
+    }
+
+    const truncated = length > JOB_OUTPUT_MAX_BYTES;
+    const prefix = bytes.subarray(0, Math.min(length, JOB_OUTPUT_MAX_BYTES));
+    const raw = truncated ? completeOutputLines(prefix) : prefix;
+    const redacted = redactSecretsInText(raw.toString("utf8"));
+    if (Buffer.byteLength(redacted, "utf8") <= JOB_OUTPUT_MAX_BYTES) return { text: redacted, truncated };
+    const capped = Buffer.from(redacted, "utf8").subarray(0, JOB_OUTPUT_MAX_BYTES);
+    return { text: completeOutputLines(capped).toString("utf8"), truncated: true };
+  } catch {
+    // An unavailable log does not prevent the exit status from settling.
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 /** `startedNear` of server/tools/process-group.ts, synchronously.  Asks for
@@ -400,6 +437,8 @@ export function createPlacementWorkerJobs(deps: PlacementWorkerJobsDeps): Placem
     if (job.timedOut && status !== 0) exit.reason = RUN_LIMIT_REASON;
     else if (exit.signal === "SIGXCPU") exit.reason = CPU_LIMIT_REASON;
     else if (leftRunning) exit.reason = LEFT_RUNNING_REASON;
+    const output = job.outputLogPath === undefined ? undefined : readCommandOutput(job.outputLogPath);
+    if (output !== undefined) exit.output = output;
     return exit;
   };
 
@@ -472,7 +511,11 @@ export function createPlacementWorkerJobs(deps: PlacementWorkerJobsDeps): Placem
       throw new Error(spawned.error);
     }
 
-    const entry: LeasedJob = { jobId: job.jobId, pid: spawned.pid, stem, exitPath, leaderExited: false, nextProofAt: 0, exitWaits: 0, timedOut: false };
+    const entry: LeasedJob = {
+      jobId: job.jobId, pid: spawned.pid, stem, exitPath,
+      outputLogPath: job.reportOutput ? logPath : undefined,
+      leaderExited: false, nextProofAt: 0, exitWaits: 0, timedOut: false,
+    };
     jobs.set(job.jobId, entry);
     const done = new Promise<WorkerJobExit>((resolve) => {
       spawned.child.once("exit", (code, signal) => {
@@ -496,11 +539,13 @@ export function createPlacementWorkerJobs(deps: PlacementWorkerJobsDeps): Placem
   const watchProcess: RuntimeProcessDeps["watchProcess"] = (pid, record) => {
     if (!record) return Promise.reject(new Error("No lease record names this process."));
     if (jobs.has(record.jobId)) return Promise.reject(new Error("This leased job is already watched."));
+    const { logPath, exitPath } = files(record);
     const job: LeasedJob = {
       jobId: record.jobId,
       pid,
       stem: stemFor(record),
-      exitPath: files(record).exitPath,
+      exitPath,
+      outputLogPath: record.reportOutput ? logPath : undefined,
       leaderExited: false,
       leaderStartedAt: record.spawnedAt,
       nextProofAt: 0,
@@ -556,8 +601,13 @@ export function createPlacementWorkerJobs(deps: PlacementWorkerJobsDeps): Placem
   };
 
   const readExit: RuntimeProcessDeps["readExit"] = (record: WorkerLocalLeaseRecord) => {
-    const status = readExitFile(files(record).exitPath);
-    return status === null ? null : { exitCode: status, signal: signalForStatus(status) };
+    const { logPath, exitPath } = files(record);
+    const status = readExitFile(exitPath);
+    if (status === null) return null;
+    const exit: WorkerJobExit & { exitCode: number } = { exitCode: status, signal: signalForStatus(status) };
+    const output = record.reportOutput ? readCommandOutput(logPath) : undefined;
+    if (output !== undefined) exit.output = output;
+    return exit;
   };
 
   return {

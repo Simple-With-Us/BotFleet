@@ -22,6 +22,10 @@ public enum MacThreadArchive {
         task.archivedAt != nil
     }
 
+    public static func isArchived(threadId: String, of bot: Bot) -> Bool {
+        bot.tasks?.contains { $0.threadId.utf8.elementsEqual(threadId.utf8) && isArchived($0) } == true
+    }
+
     /// The conversations the window lists under Conversations: the bot's
     /// other conversations, newest first, less the archived ones.
     ///
