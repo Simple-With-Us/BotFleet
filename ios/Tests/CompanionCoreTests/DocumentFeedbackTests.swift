@@ -49,6 +49,10 @@ struct DocumentFeedbackTests {
 
         stored.queueId = stored.id
         #expect(!file.isReferenced(in: stored))
+        stored.queueId = "queue-id"
+        stored.queued = true
+        #expect(!file.isReferenced(in: stored))
+        stored.queued = nil
         stored.queueId = nil
         stored.text = prompt(file.fetchPath)
         #expect(!file.isReferenced(in: stored))
@@ -77,6 +81,47 @@ struct DocumentFeedbackTests {
                 attachment: file, text: text, selection: range, note: String(repeating: "😀", count: 1_001)
             )
         }
+    }
+
+    @Test func refusesBothKindsOfPartialGraphemeBoundary() throws {
+        let file = try attachment()
+        for grapheme in ["😀", "e\u{301}", "\r\n", "👩‍💻", "🇺🇸"] {
+            let text = "a" + grapheme + "z"
+            let length = grapheme.utf16.count
+            let complete = try DocumentFeedbackComment(
+                attachment: file, text: text, selection: NSRange(location: 1, length: length), note: "Keep it."
+            )
+            #expect(complete.anchor.offset == 1)
+            #expect(complete.anchor.length == length)
+            #expect(complete.quote.utf16.elementsEqual(grapheme.utf16))
+            for selection in [NSRange(location: 1, length: length - 1), NSRange(location: 2, length: length - 1)] {
+                #expect(DocumentFeedbackComment.selectedPassage(in: text, selection: selection) == nil)
+                #expect(throws: DocumentFeedbackError.self) {
+                    try DocumentFeedbackComment(attachment: file, text: text, selection: selection, note: "Keep it.")
+                }
+            }
+        }
+        #expect(DocumentFeedbackComment.selectedPassage(in: "text", selection: NSRange(location: 1, length: .max)) == nil)
+        #expect(DocumentFeedbackComment.selectedPassage(in: "text", selection: NSRange(location: NSNotFound, length: 1)) == nil)
+    }
+
+    @Test func aCanonicallyEquivalentButByteDifferentQuoteGetsItsOwnKey() throws {
+        let file = try attachment()
+        let original = "a\u{0315}\u{0300}"
+        let reordered = "a\u{0300}\u{0315}"
+        #expect(original == reordered)
+        #expect(!original.utf8.elementsEqual(reordered.utf8))
+        var draft = DocumentFeedbackDraft()
+        draft.note = "Please retain these exact marks."
+        draft.selection = NSRange(location: 0, length: original.utf16.count)
+
+        let first = try draft.prepare(attachment: file, text: original)
+        let changed = try draft.prepare(attachment: file, text: reordered)
+        let retry = try draft.prepare(attachment: file, text: reordered)
+        #expect(first.comment.quote.utf8.elementsEqual(original.utf8))
+        #expect(changed.comment.quote.utf8.elementsEqual(reordered.utf8))
+        #expect(first.idempotencyKey != changed.idempotencyKey)
+        #expect(changed.idempotencyKey == retry.idempotencyKey)
     }
 
     @Test func sendsAnExactConversationAndStructuredCommentThroughEverySupportedEndpoint() async throws {

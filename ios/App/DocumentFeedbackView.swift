@@ -83,16 +83,17 @@ struct DocumentFeedbackView: View {
     }
 
     private var feedbackComposer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let passage = document.flatMap { DocumentFeedbackComment.selectedPassage(in: $0, selection: draft.selection) }
+        return VStack(alignment: .leading, spacing: 8) {
             Divider()
-            if current, let document {
-                if draft.selection.length > 0, let range = Range(draft.selection, in: document) {
-                    Text(String(document[range]))
+            if current, document != nil {
+                if let passage {
+                    Text(verbatim: passage)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .accessibilityLabel("Selected Passage")
-                        .accessibilityValue(String(document[range]))
+                        .accessibilityValue(passage)
                 } else {
                     Text("Select a passage in the document to comment on it.")
                         .font(.footnote)
@@ -110,7 +111,7 @@ struct DocumentFeedbackView: View {
             }
             Button(sendTask == nil ? "Send Feedback" : "Sending Feedback…", action: send)
                 .buttonStyle(.borderedProminent)
-                .disabled(!canSend || document == nil || draft.selection.length == 0 || !hasNote || sendTask != nil)
+                .disabled(!canSend || passage == nil || !hasNote || sendTask != nil)
         }
     }
 
@@ -167,7 +168,7 @@ private struct DocumentTextSelectionView: UIViewRepresentable {
         view.backgroundColor = .secondarySystemBackground
         view.layer.cornerRadius = 8
         view.accessibilityLabel = "Document Text"
-        view.delegate = context.coordinator
+        if view.text.utf16.elementsEqual(text.utf16) { view.delegate = context.coordinator }
         return view
     }
 
@@ -185,9 +186,7 @@ private struct DocumentTextSelectionView: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
-            if textView.selectedRange.length > 0 {
-                selection.wrappedValue = textView.selectedRange
-            }
+            selection.wrappedValue = textView.selectedRange
         }
     }
 }

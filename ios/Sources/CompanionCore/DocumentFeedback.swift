@@ -43,7 +43,7 @@ public struct DocumentFeedbackAttachment: Hashable, Identifiable, Sendable {
     }
 
     public func isReferenced(in message: Message) -> Bool {
-        guard message.role == .user, message.kind == .text, message.queueId != message.id,
+        guard message.role == .user, message.kind == .text, message.queued != true, message.queueId != message.id,
               let prompt = message.text else { return false }
         return isReferenced(in: prompt)
     }
@@ -90,10 +90,9 @@ public struct DocumentFeedbackComment: Encodable, Equatable, Sendable {
     public let note: String
 
     public init(attachment: DocumentFeedbackAttachment, text: String, selection: NSRange, note: String) throws {
-        let length = text.utf16.count
-        guard selection.location >= 0, selection.location < length,
-              selection.length > 0, selection.length <= length - selection.location,
-              let range = Range(selection, in: text) else { throw DocumentFeedbackError.selectText }
+        guard let quote = Self.selectedPassage(in: text, selection: selection) else {
+            throw DocumentFeedbackError.selectText
+        }
         guard selection.length <= Self.maxQuote else { throw DocumentFeedbackError.quoteTooLong }
         guard !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DocumentFeedbackError.enterNote
@@ -102,8 +101,28 @@ public struct DocumentFeedbackComment: Encodable, Equatable, Sendable {
         path = attachment.path
         name = attachment.name
         anchor = Anchor(offset: selection.location, length: selection.length)
-        quote = String(text[range])
+        self.quote = quote
         self.note = note
+    }
+
+    /// TextKit gives UTF-16 offsets. Walk Swift Character boundaries so an
+    /// index inside a surrogate pair or grapheme cannot be rounded silently.
+    public static func selectedPassage(in text: String, selection: NSRange) -> String? {
+        let length = text.utf16.count
+        guard selection.location >= 0, selection.location < length,
+              selection.length > 0, selection.length <= length - selection.location else { return nil }
+        let endOffset = selection.location + selection.length
+        var index = text.startIndex
+        var offset = 0
+        var start: String.Index?
+        while offset < endOffset {
+            if offset == selection.location { start = index }
+            let next = text.index(after: index)
+            offset += text[index..<next].utf16.count
+            index = next
+        }
+        guard let start, offset == endOffset else { return nil }
+        return String(text[start..<index])
     }
 }
 
@@ -123,6 +142,8 @@ public struct DocumentFeedbackDraft: Sendable {
     public mutating func prepare(attachment: DocumentFeedbackAttachment, text: String) throws -> Submission {
         let comment = try DocumentFeedbackComment(attachment: attachment, text: text, selection: selection, note: note)
         if let lastSubmission, lastSubmission.comment == comment,
+           lastSubmission.comment.path.utf8.elementsEqual(comment.path.utf8),
+           lastSubmission.comment.quote.utf8.elementsEqual(comment.quote.utf8),
            lastSubmission.comment.note.utf8.elementsEqual(comment.note.utf8) { return lastSubmission }
         let next = Submission(comment: comment, idempotencyKey: UUID().uuidString)
         lastSubmission = next
