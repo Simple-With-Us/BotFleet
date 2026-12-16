@@ -786,8 +786,8 @@ public struct PairResponse: Codable, Sendable {
     /// older builds and from the server's bridge, and left alone then: the
     /// phone keeps what it last read.
     public var placement: NativePlacementMode?
-    /// True when it was the server's companion bridge that answered. Such a
-    /// pairing belongs beside a Mac pairing, not in its place.
+    /// True when the server's companion bridge answered. It can be the
+    /// primary pairing or an additional pairing alongside a Mac.
     public var isBridge: Bool
 
     private enum CodingKeys: String, CodingKey {

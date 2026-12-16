@@ -279,7 +279,9 @@ struct ChatView: View {
         case .offline:
             return ("Reconnecting…", "wifi.exclamationmark", .orange, false)
         case .macOffline:
-            return ("Mac offline", "desktopcomputer", .red, false)
+            return session.isUsingDirectServerRoute
+                ? ("Server offline", "server.rack", .red, false)
+                : ("Mac offline", "desktopcomputer", .red, false)
         case .unauthorized:
             return ("Unpaired", "link.badge.plus", .red, false)
         case .unpaired:
