@@ -109,9 +109,9 @@ struct NeedsYouIsland: View {
                 panelContents(for: approval)
             }
             .defaultScrollAnchor(.top)
+            .frame(height: height)
         }
         .frame(width: width)
-        .frame(maxHeight: height, alignment: .top)
         .background(.black, in: shape)
         .clipShape(shape)
         .overlay {
@@ -135,7 +135,6 @@ struct NeedsYouIsland: View {
                         comets: attentionLive && !reduceMotion
                     )
                     .id(approval.avatar)
-                    .providerBadge(for: approval.chat, avatarSize: 44)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
                 }
