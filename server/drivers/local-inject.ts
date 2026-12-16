@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import type { ModelCatalog } from "../contracts.ts";
 import { decodeInjectId, INJECT_MODEL_ID as MODEL_ID, INJECT_SEP } from "../../shared/local-hosts.ts";
+import { lmStudioContextWindows, LmStudioModelListSchema } from "./lm-studio-context.ts";
 
 // The `host::model` id shape lives in shared/ so the desktop picker can read it
 // too; re-exported here because every driver imports it from this module.
@@ -324,7 +325,9 @@ export async function probeLocalInjects(
       const extraIds = extra ? idsFromModelsPayload(extra) : [];
       const loaded = loadedIdsFromPayloads(host, catalog ?? extra, extra);
       const ids = [...new Set([...catalogIds, ...extraIds, ...loaded])];
-      const windows = contextWindowsFromPs(extra);
+      const windows = host.id === "lmstudio"
+        ? lmStudioContextWindows(LmStudioModelListSchema.safeParse(extra).data)
+        : contextWindowsFromPs(extra);
       return { host, ids, loaded, windows };
     }),
   );

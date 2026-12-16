@@ -71,6 +71,18 @@ describe("getDeepSeekBalance", () => {
     const result = await mod.getDeepSeekBalance("sk-bad", "https://api.deepseek.com");
     expect(result.error).toBe("HTTP 401");
     expect(result.balanceUsd).toBeNull();
+    expect(result.httpStatus).toBe(401);
+  });
+
+  it("reports a throttled balance read without treating the plan as exhausted", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(false, 429, { is_available: false }));
+    const mod = await loadModule();
+    const result = await mod.getDeepSeekBalance("fixture-only", "https://deepseek.example.test");
+    expect(result).toMatchObject({
+      availability: "unknown", balanceUsd: null, httpStatus: 429,
+      error: "DeepSeek is rate limiting balance requests (HTTP 429).",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("normalizes a host without a scheme to https", async () => {

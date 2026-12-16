@@ -37,6 +37,9 @@ import {
 import { httpErrorFor } from "./chat-completions/errors.ts";
 import { toTurnUsage } from "./chat-completions/usage.ts";
 import { capReplayedTranscript } from "./chat-completions/replay-cap.ts";
+import { readCompletionSse } from "./chat-completions/sse.ts";
+import { fetchLmStudioContextWindows, LmStudioContextLengthSchema } from "./lm-studio-context.ts";
+import { fetchProviderModels } from "./model-discovery.ts";
 
 const DRIVER_KIND = "openai-compat";
 // How long a request may go without a byte before it is abandoned.  This was
@@ -58,6 +61,11 @@ export const REPLY_WAIT_RANGE_MESSAGE = `replyWaitMinutes must be a whole number
 const UpstreamResponseSchema = z.object({
   status: z.number().int().min(200).max(599),
   statusText: z.string(),
+});
+const DiscoveredModelSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().optional().catch(undefined),
+  max_context_length: LmStudioContextLengthSchema,
 });
 const LOCAL_MODEL_PROBE_INTERVAL_MS = 30_000;
 const LOCAL_MODEL_PROBE_TIMEOUT_MS = 5_000;
@@ -537,20 +545,8 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
       let text = "";
       let reasoning = "";
       let usage: TurnUsage | null = null;
-      let streamToolCalls: any[] = [];
-      const reader = res.body!.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      const takeSseLine = (line: string) => {
-        if (!line.startsWith("data:")) return;
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") return;
-        let chunk: any;
-        try {
-          chunk = JSON.parse(data);
-        } catch {
-          return;
-        }
+      const streamToolCalls: any[] = [];
+      const takeFrame = (chunk: any) => {
         const delta = chunk.choices?.[0]?.delta;
         const contentDelta = typeof delta?.content === "string" ? delta.content : undefined;
         const reasoningDelta = typeof delta?.reasoning_content === "string" ? delta.reasoning_content : undefined;
@@ -595,29 +591,8 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
           throw new Error("upstream reported a streaming error");
         }
       };
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) {
-            buf += decoder.decode();
-            if (buf.trim()) takeSseLine(buf.trim());
-            break;
-          }
-          // Any bytes at all keep the round's idle clock alive, parsed
-          // into a delta or not.
-          noteByte();
-          buf += decoder.decode(value, { stream: true });
-          let nl;
-          while ((nl = buf.indexOf("\n")) !== -1) {
-            const line = buf.slice(0, nl).trim();
-            buf = buf.slice(nl + 1);
-            takeSseLine(line);
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => {});
-        reader.releaseLock();
-      }
+      if (!res.body) throw new Error("upstream returned no streaming response");
+      await readCompletionSse(res.body, { signal, onBytes: noteByte, onFrame: takeFrame });
       return { text, reasoning, usage, tool_calls: streamToolCalls.length > 0 ? streamToolCalls : undefined };
       } finally {
         stopWatching();
@@ -627,38 +602,32 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
     const fetchModels = async (): Promise<void> => {
       if (config.models && config.models.length > 0) return;
       if (!apiKey && !isCustomInstance) return;
-      try {
-        const headers: Record<string, string> = {};
-        if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-        const res = await fetch(`${config.url}/models`, {
-          headers,
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (!res.ok) return;
-        const json: any = await res.json();
-        const rows: Array<{ id?: unknown; name?: unknown }> = Array.isArray(json)
-          ? json
-          : Array.isArray(json?.data)
-            ? json.data
-            : [];
-        const seen = new Set<string>();
-        const options: ModelCatalog["options"] = [];
-        for (const row of rows) {
-          const id = typeof row.id === "string" ? row.id : "";
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-          const label =
-            typeof row.name === "string" && row.name.trim()
-              ? row.name
-              : id;
-          options.push({ id, label });
-        }
-        if (options.length) {
-          catalog = stampMaxOutput({ default: options[0].id, options });
-        }
-      } catch {
-        // keep DEFAULT_MODELS — never fail the instance on a catalog miss
+      // The configured /models endpoint may already supply native v0 data.
+      // On the standard local LM Studio listener, also ask for the loaded
+      // instance settings. Arbitrary compatible hosts get only their /models read.
+      const localUrl = localEndpoint ? new URL(config.url) : undefined;
+      const isStandardLmStudio = localUrl?.port === "1234" && localUrl.pathname === "/v1" &&
+        /^https?:$/.test(localUrl.protocol) && !localUrl.username && !localUrl.password && !localUrl.search && !localUrl.hash;
+      const metadataSignal = isStandardLmStudio ? AbortSignal.timeout(8_000) : undefined;
+      const compatible = await fetchProviderModels({ baseUrl: config.url, apiKey });
+      if (!compatible.ok || !compatible.rows?.length) return;
+      const native = isStandardLmStudio && metadataSignal && !metadataSignal.aborted
+        ? await fetchLmStudioContextWindows(localUrl, apiKey, metadataSignal)
+        : undefined;
+      const previous = new Map(catalog.options.map((option) => [option.id, option.contextWindow]));
+      const seen = new Set<string>();
+      const options: ModelCatalog["options"] = [];
+      for (const candidate of compatible.rows) {
+        const row = DiscoveredModelSchema.safeParse(candidate).data;
+        if (!row || seen.has(row.id)) continue;
+        const { id } = row;
+        seen.add(id);
+        const option: ModelCatalog["options"][number] = { id, label: row.name?.trim() ? row.name : id };
+        const contextWindow = native?.get(id) ?? row.max_context_length ?? previous.get(id);
+        if (contextWindow !== undefined) option.contextWindow = contextWindow;
+        options.push(option);
       }
+      if (options.length) catalog = stampMaxOutput({ default: options[0].id, options });
     };
     if (apiKey || isCustomInstance) void fetchModels();
 

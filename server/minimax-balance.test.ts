@@ -370,6 +370,18 @@ describe("getMiniMaxBalance", () => {
     const result = await mod.getMiniMaxBalance("sk-api-bad", "https://api.minimax.io");
     expect(result.error).toBe("HTTP 401");
     expect(result.source).toBe("unavailable");
+    expect(result.httpStatus).toBe(401);
+  });
+
+  it("reports a throttled token-plan read without applying an account cap", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(false, 429, { available_amount: 0 }));
+    const mod = await loadModule();
+    const result = await mod.getMiniMaxBalance("fixture-only", "https://minimax.example.test");
+    expect(result).toMatchObject({
+      source: "unavailable", status: "unknown", capExists: false, httpStatus: 429,
+      error: "MiniMax is rate limiting usage requests (HTTP 429).",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("surfaces the MiniMax base_resp error message when status_code is non-zero", async () => {
