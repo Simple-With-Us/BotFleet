@@ -346,6 +346,11 @@ public struct NativeDesktopChat: Sendable {
         try await service.createThread(botId: botId)
     }
 
+    /// Set a reaction on an existing local message without starting a turn.
+    public func setReaction(_ request: NativeDesktopReactionRequest) async throws -> Message {
+        try await service.setReaction(request)
+    }
+
     /// Runs `text` on the bot's thread as a native turn and returns the
     /// window's frames: the live reply as it streams, then the stored
     /// transcript, then the turn's end.  Throws `NativeDesktopChatError` when

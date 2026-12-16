@@ -270,6 +270,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard status.isConnected, !isNativeConnection, nativeChat == nil else { return nil }
         return client
     }
+
+    var nativeReactionChat: NativeDesktopChat? {
+        guard shownHost == .thisMac, status.isConnected, isNativeConnection else { return nil }
+        return nativeChat
+    }
     /// The chat window on the native engine, set while This Mac has no Node
     /// harness installed and the native store has been read (BF-2705).
     /// Messages go here instead of to `client` while it is set.

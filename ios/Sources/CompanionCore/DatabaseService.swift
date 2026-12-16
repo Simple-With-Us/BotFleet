@@ -1234,6 +1234,122 @@ public actor DatabaseService {
         }
     }
 
+    /// Change just the local user's emoji on an existing, exactly owned row.
+    /// Keep ownership, row verification and the patch under the SQLite write
+    /// lock so a second connection cannot move or replace the target between them.
+    func setNativeDesktopReaction(_ request: NativeDesktopReactionRequest) throws -> Message {
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            guard try ownsDesktopReactionThread(request),
+                  let record = try loadMessage(id: request.message.id),
+                  record.id.utf8.elementsEqual(request.message.id.utf8),
+                  record.threadId.utf8.elementsEqual(request.threadId.utf8),
+                  let current = NativeDesktopFleetSource.message(from: record) else {
+                throw NativeDesktopReactionError.unavailable
+            }
+            guard request.matches(current) else { throw NativeDesktopReactionError.changed }
+
+            let payload = StoredTranscriptMessage(record)
+            let raw = payload.isLegacyEnvelope ? record.content : record.metadataJSON
+            if let raw, StoredTranscriptMessage.object(raw) == nil {
+                throw NativeDesktopReactionError.invalidMetadata
+            }
+            let entries: [[String: Any]]
+            if let reactions = payload.metadata["reactions"], !(reactions is NSNull) {
+                guard let decoded = reactions as? [[String: Any]], decoded.allSatisfy({
+                    $0["emoji"] is String && $0["by"] is String
+                }) else { throw NativeDesktopReactionError.invalidMetadata }
+                entries = decoded
+            } else {
+                entries = []
+            }
+            let matching = entries.indices.filter { index in
+                entries[index]["by"] as? String == "user"
+                    && (entries[index]["emoji"] as? String)?.utf8.elementsEqual(request.emoji.utf8) == true
+            }
+            var result = current
+            if matching.count != (request.isPresent ? 1 : 0) {
+                try Task.checkCancellation()
+                try patchNativeReactionJSON(request, legacyEnvelope: payload.isLegacyEnvelope, retainedIndex: request.isPresent ? matching.first : nil)
+                guard let updated = try loadMessage(id: record.id),
+                      let decoded = NativeDesktopFleetSource.message(from: updated), request.matches(decoded),
+                      request.confirmsDesiredReaction(decoded) else {
+                    throw NativeDesktopReactionError.invalidMetadata
+                }
+                result = decoded
+            }
+            try execute(sql: "COMMIT;")
+            return result
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    private func ownsDesktopReactionThread(_ request: NativeDesktopReactionRequest) throws -> Bool {
+        guard let thread = try loadThread(id: request.threadId),
+              thread.id.utf8.elementsEqual(request.threadId.utf8) else { return false }
+        switch request.owner {
+        case .bot(let id):
+            guard thread.botId?.utf8.elementsEqual(id.utf8) == true,
+                  let record = try loadBot(id: id),
+                  let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)) else { return false }
+            return bot.id.utf8.elementsEqual(id.utf8)
+                && record.threadId?.utf8.elementsEqual(bot.threadId.utf8) != false
+        case .room(let id):
+            guard thread.botId == nil else { return false }
+            if let native = try loadNativeRoom(id: id) {
+                return native.id.utf8.elementsEqual(id.utf8) && native.threadId.utf8.elementsEqual(thread.id.utf8)
+            }
+            guard let legacy = try loadLegacyRoom(id: id), legacy.threadId.utf8.elementsEqual(thread.id.utf8) else { return false }
+            // Legacy imports did not enforce a unique room per thread.
+            return try loadRooms().filter { $0.threadId.utf8.elementsEqual(thread.id.utf8) }.count == 1
+        }
+    }
+
+    private func patchNativeReactionJSON(
+        _ request: NativeDesktopReactionRequest, legacyEnvelope: Bool, retainedIndex: Int?
+    ) throws {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        // A legacy envelope lives in content and must stay there.  Writing
+        // metadata_json on that row would make the envelope appear as message text.
+        let column = legacyEnvelope ? "content" : "metadata_json"
+        let original = "COALESCE(\(column), '{}')"
+        let expression: String
+        if request.isPresent && retainedIndex == nil {
+            expression = """
+                CASE WHEN json_type(\(original), '$.reactions') = 'array'
+                     THEN json_insert(\(original), '$.reactions[#]', json_object('by', 'user', 'emoji', ?3))
+                     ELSE json_set(\(original), '$.reactions', json_array(json_object('by', 'user', 'emoji', ?3))) END
+                """
+        } else {
+            expression = """
+                json_set(\(original), '$.reactions', json((
+                    SELECT json_group_array(json(value)) FROM (
+                        SELECT entry.value AS value FROM json_each(\(original), '$.reactions') AS entry
+                        WHERE entry.key = ?4 OR NOT (json_extract(entry.value, '$.by') = 'user'
+                                                 AND json_extract(entry.value, '$.emoji') = ?3)
+                        ORDER BY entry.key
+                    )
+                )))
+                """
+        }
+        let sql = "UPDATE messages SET \(column) = \(expression) WHERE id = ?1 AND thread_id = ?2;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (request.message.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (request.threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (request.emoji as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if !request.isPresent || retainedIndex != nil { sqlite3_bind_int64(stmt, 4, Int64(retainedIndex ?? -1)) }
+        guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else {
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     /// Every message of a thread, oldest first (BF-2730).
     ///
     /// The export needs the whole conversation, not a page of it, and the

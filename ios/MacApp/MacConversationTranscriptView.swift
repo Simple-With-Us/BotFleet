@@ -218,6 +218,8 @@ struct MacConversationTranscriptView: View {
             // A message that carried files says so in its text,  so the
             // window splits the files out and draws them beside the words.
             let split = ChatAttachments.split(message.text ?? "")
+            let context = actionContext(for: message, versionGroups: versionGroups)
+            let target = session.composerTarget
             MacMessageBubbleView(
                 message: message,
                 threadId: threadId,
@@ -233,10 +235,9 @@ struct MacConversationTranscriptView: View {
                 displayText: split.display,
                 attachedImages: split.images,
                 attachedFiles: split.files,
-                actionContext: actionContext(for: message, versionGroups: versionGroups),
+                actionContext: context,
                 onConversationAction: { action in
-                    let context = actionContext(for: message, versionGroups: versionGroups)
-                    Task { await session.performConversationAction(action, context: context) }
+                    Task { await session.performConversationAction(action, context: context, target: target) }
                 }
             )
         }
