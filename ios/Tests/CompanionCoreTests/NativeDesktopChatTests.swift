@@ -823,7 +823,7 @@ struct NativeDesktopChatTests {
         try await fixture.register("bot-a", thread: "thread-a")
         let chat = fixture.chat(registered: ["bot-a"])
         _ = try await chat.start()
-        let switcher = fixture.runtime.runtime.engineSwitch
+        let switcher = await fixture.runtime.runtime.engineSwitch
         try await switcher.beginTurn(botId: "bot-a", callerRuntime: .nativeSwift, turnId: "live-archive-fixture")
         await #expect(throws: NativeDesktopThreadArchiveError.working) {
             _ = try await chat.setThreadArchived(botId: "bot-a", threadId: "thread-a", expectedArchivedAt: nil, archived: true)

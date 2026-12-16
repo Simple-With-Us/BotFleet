@@ -24,9 +24,11 @@ export function archiveBlocked(
 }
 
 const errorSchema = z.object({ error: z.string() });
+export type ErrorResponse = z.infer<typeof errorSchema>;
 const receiptSchema = z.object({
   task: z.object({ threadId: z.string(), archivedAt: z.number().optional(), supportsThreadArchive: z.literal(true) }),
 });
+export type ArchiveReceipt = z.infer<typeof receiptSchema>;
 
 function taskRoute(botId: string, threadId: string): string {
   return `/api/bots/${encodeURIComponent(botId)}/tasks/${encodeURIComponent(threadId)}`;
@@ -55,7 +57,7 @@ export function createThreadArchiveClient(request: typeof fetch = (...args) => f
       botId: string,
       task: ArchiveThread,
       archived: boolean,
-    ): Promise<ArchiveThread | undefined> {
+    ): Promise<ArchiveReceipt["task"] | undefined> {
       // Older harnesses can interpret an unknown task PATCH as a rename.
       if (task.supportsThreadArchive !== true) throw new Error("This BotFleet host does not support archiving conversations.");
       const { threadId } = task;
@@ -69,7 +71,8 @@ export function createThreadArchiveClient(request: typeof fetch = (...args) => f
         const body: unknown = await response.json().catch(() => undefined);
         if (signal.aborted) return;
         if (!response.ok) {
-          throw new Error(errorSchema.safeParse(body).data?.error ?? "The host refused this conversation change.");
+          const failure: ErrorResponse | undefined = errorSchema.safeParse(body).data;
+          throw new Error(failure?.error ?? "The host refused this conversation change.");
         }
         const receipt = receiptSchema.safeParse(body);
         const confirmed = receipt.data?.task;
