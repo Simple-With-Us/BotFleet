@@ -42,6 +42,7 @@ private final class SupervisedProcessState: @unchecked Sendable {
     private let lock = NSLock()
 
     private var stdinWriteFd: Int32
+    private var partialStdinFrame: UUID?
     private var stdoutReadFd: Int32
     private var stderrReadFd: Int32
     private var knownDescendants: Set<Int32> = []
@@ -189,7 +190,6 @@ private final class SupervisedProcessState: @unchecked Sendable {
         }
         try data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            try NativeCodexQuestionWrite.checkIfScoped()
             var totalWritten = 0
             while totalWritten < rawBuffer.count {
                 let n = Darwin.write(fd, base.advanced(by: totalWritten), rawBuffer.count - totalWritten)
@@ -204,7 +204,20 @@ private final class SupervisedProcessState: @unchecked Sendable {
         }
     }
 
-    func writeRoomStdin(_ data: Data, writer: NativeRoomStdinWriter) async throws {
+    func writeNonblockingStdin(_ data: Data, writer: NativeRoomStdinWriter) async throws {
+        let scoped = NativeCodexQuestionWrite.validity != nil
+        let newline = UInt8(ascii: "\n")
+        if scoped {
+            guard data.suffix(2).elementsEqual([UInt8(ascii: "}"), newline]),
+                  !data.dropLast().contains(newline) else {
+                throw EngineDriverError.stdinWriteFailed("A scoped reply must be one JSON-RPC object")
+            }
+        }
+        // A provider can parse a final line at EOF. Keep the closing brace
+        // and newline in one atomic pipe write so a partial reply stays invalid.
+        let finalWriteOffset = scoped ? data.count - 2 : data.count
+        let frame = UUID()
+        defer { if scoped { closeIncompleteStdinFrame(frame) } }
         try await writer.write(data) { [self] data, offset in
             try self.lock.withLock {
                 guard self.stdinWriteFd >= 0 else {
@@ -212,14 +225,33 @@ private final class SupervisedProcessState: @unchecked Sendable {
                 }
                 return try data.withUnsafeBytes { buffer in
                     guard let start = buffer.baseAddress else { return 0 }
-                    let count = Darwin.write(self.stdinWriteFd, start.advanced(by: offset), buffer.count - offset)
-                    if count > 0 { return count }
-                    let error = errno
-                    if count < 0 && (error == EAGAIN || error == EINTR) { return 0 }
-                    throw EngineDriverError.stdinWriteFailed("write() failed with errno \(error)")
+                    // The descriptor and reply stay valid through this syscall.
+                    return try NativeCodexQuestionWrite.whileValid {
+                        let end = offset < finalWriteOffset ? finalWriteOffset : buffer.count
+                        let count = Darwin.write(self.stdinWriteFd, start.advanced(by: offset), end - offset)
+                        if count > 0 {
+                            if scoped { self.partialStdinFrame = offset + count < buffer.count ? frame : nil }
+                            return count
+                        }
+                        let error = errno
+                        if count < 0 && (error == EAGAIN || error == EINTR) { return 0 }
+                        throw EngineDriverError.stdinWriteFailed("write() failed with errno \(error)")
+                    }
                 }
             }
         }
+    }
+
+    private func closeIncompleteStdinFrame(_ frame: UUID) {
+        let fd: Int32 = lock.withLock {
+            guard partialStdinFrame == frame else { return -1 }
+            // End the pipe before a later request can complete a partial reply.
+            partialStdinFrame = nil
+            let fd = stdinWriteFd
+            stdinWriteFd = -1
+            return fd
+        }
+        if fd >= 0 { Darwin.close(fd) }
     }
 
     func closeStdin() {
@@ -319,7 +351,8 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
             throw EngineDriverError.cancelled(threadId: threadId)
         }
         let roomPromptGate = roomAuthority?.lifetime.promptGate
-        let roomStdinWriter = roomPromptGate.map(NativeRoomStdinWriter.init)
+        let stdinGate = roomPromptGate ?? (NativeCodexQuestionWrite.requiresNonblockingStdin ? NativeRoomPromptGate() : nil)
+        let nonblockingStdinWriter = stdinGate.map(NativeRoomStdinWriter.init)
         var mergedEnv = baseEnvironment
         for (k, v) in spec.environment {
             mergedEnv[k] = v
@@ -375,12 +408,13 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         }
         _ = fcntl(stdinPipe[1], F_SETNOSIGPIPE, 1)
-        // A Room write holds its cancellation gate for one syscall.  Its
-        // descriptor must never let a stalled child block that syscall.
-        if roomPromptGate != nil, fcntl(stdinPipe[1], F_SETFL, O_NONBLOCK) == -1 {
+        // A gated write holds its cancellation gate for one syscall.
+        // A stalled child must never block the syscall or its cancellation.
+        if nonblockingStdinWriter != nil, fcntl(stdinPipe[1], F_SETFL, O_NONBLOCK) == -1 {
             let error = errno
             for fd in stdinPipe + stdoutPipe + stderrPipe { Darwin.close(fd) }
-            throw EngineDriverError.spawnFailed("Failed to configure Room stdin (errno \(error))")
+            let input = roomPromptGate == nil ? "nonblocking stdin" : "Room stdin"
+            throw EngineDriverError.spawnFailed("Failed to configure \(input) (errno \(error))")
         }
 
         var fileActions: posix_spawn_file_actions_t?
@@ -661,12 +695,15 @@ public actor ProcessSupervisorActor: EngineProcessLauncher {
             writeStdinLine: { line in
                 try roomPromptGate?.check()
                 try NativeCodexQuestionWrite.checkIfScoped()
+                if NativeCodexQuestionWrite.validity != nil, nonblockingStdinWriter == nil {
+                    throw EngineDriverError.stdinWriteFailed("A scoped reply requires nonblocking stdin")
+                }
                 if let tee {
                     tee(NativeProtocolRecord(engineId: engineId, threadId: threadId, direction: .outbound, line: line))
                 }
                 let payload = line.hasSuffix("\n") ? line : (line + "\n")
-                if let roomStdinWriter {
-                    try await state.writeRoomStdin(Data(payload.utf8), writer: roomStdinWriter)
+                if let nonblockingStdinWriter {
+                    try await state.writeNonblockingStdin(Data(payload.utf8), writer: nonblockingStdinWriter)
                 } else {
                     try state.writeStdin(Data(payload.utf8))
                 }

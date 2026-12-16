@@ -1176,7 +1176,11 @@ public actor DatabaseService {
     // MARK: - Message Operations
 
     public func insertMessage(_ message: MessageRecord) throws {
-        _ = try writeMessage(message, insertOnly: false)
+        guard try writeMessage(message, insertOnly: false) else {
+            throw EngineDriverError.protocolError(
+                code: "duplicate_user_message_id", message: "The message ID is already in use"
+            )
+        }
     }
 
     /// Claims the message ID without overwriting any existing row.
@@ -1243,7 +1247,9 @@ public actor DatabaseService {
 
     private func writeMessage(_ message: MessageRecord, insertOnly: Bool) throws -> Bool {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let conflictClause = insertOnly ? "ON CONFLICT(id) DO NOTHING;" : """
+        let pairedMetadata = try NativePairedPromptOwner.current?.metadataForInsert(message)
+        let onlyInsert = insertOnly || pairedMetadata != nil
+        let conflictClause = onlyInsert ? "ON CONFLICT(id) DO NOTHING;" : """
         ON CONFLICT(id) DO UPDATE SET
             thread_id = excluded.thread_id,
             role = excluded.role,
@@ -1285,7 +1291,7 @@ public actor DatabaseService {
             sqlite3_bind_null(stmt, 8)
         }
 
-        if let metadata = message.metadataJSON {
+        if let metadata = pairedMetadata ?? message.metadataJSON {
             sqlite3_bind_text(stmt, 9, (metadata as NSString).utf8String, -1, SQLITE_TRANSIENT)
         } else {
             sqlite3_bind_null(stmt, 9)
@@ -1299,7 +1305,7 @@ public actor DatabaseService {
         // owned by another thread.  That is refused rather than allowed to
         // move the message out of the thread that has it.
         if sqlite3_changes(db) == 0 {
-            if insertOnly { return false }
+            if onlyInsert { return false }
             try throwIfOwnedByAnotherThread(message)
         }
 
