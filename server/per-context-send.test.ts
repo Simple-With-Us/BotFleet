@@ -23,6 +23,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createProxyHandler } from "../companion/src/proxy.ts";
+import { handleToolCall } from "../scripts/mcp-server.ts";
 import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts";
 import {
   startFakeOpenAiServer,
@@ -193,7 +194,7 @@ posixOnly("explicit per-context send", () => {
     await removeTempDir(home);
   });
 
-  it("dispatches to an idle non-active thread without moving bot.threadId", async () => {
+  it("dispatches and passively waits on a non-active thread without moving bot.threadId", async () => {
     const botId = await makeBot();
     const active = (await rosterBot(botId))?.threadId;
     expect(active).toBeTruthy();
@@ -201,12 +202,39 @@ posixOnly("explicit per-context send", () => {
     expect(other).not.toBe(active);
     await activateTask(botId, active!);
 
-    engine.queueCompletion(says("hello from the side thread"));
+    const requestCount = engine.requests.length;
+    engine.queueCompletion(heldUntilReleased("hello-side", says("hello from the side thread")));
     const sent = await api("POST", `/api/bots/${botId}/threads/${other}/messages`, { text: "hello side" });
     expect(sent.status).toBe(202);
 
+    const fetcher = async (path: string) => (await api("GET", path)).body;
+    let signalPoll = () => {};
+    const polledWhileRunning = new Promise<boolean>((resolve) => { signalPoll = () => resolve(true); });
+    let statusReads = 0;
+    const wait = handleToolCall("wait_for_conversation", {
+      target_type: "bot", target_id: botId, task_id: other, timeout_seconds: 10,
+    }, async (path) => {
+      const state = await fetcher(path);
+      if (path === "/api/bots?messages=0" && ++statusReads === 2) signalPoll();
+      return state;
+    });
+    try {
+      const waiting = await Promise.race([polledWhileRunning, wait.then(() => false)]);
+      expect(waiting).toBe(true);
+      const selected = await handleToolCall("wait_for_conversation", {
+        target_type: "bot", target_id: botId, timeout_seconds: 1,
+      }, fetcher);
+      expect(selected).toMatchObject({ status: "settled", taskId: active });
+    } finally {
+      engine.releaseGate("hello-side");
+    }
+    await expect(wait).resolves.toMatchObject({
+      status: "settled", taskId: other,
+      messages: expect.arrayContaining([expect.objectContaining({ text: "hello from the side thread" })]),
+    });
+    expect(engine.requests.slice(requestCount).filter((request) => request.method === "POST")).toHaveLength(1);
+
     await expect(waitForText(other, "hello side")).resolves.not.toBeNull();
-    await expect(waitForText(other, "hello from the side thread")).resolves.not.toBeNull();
     // The parent's targeting never moved and its transcript is untouched.
     expect((await rosterBot(botId))?.threadId).toBe(active);
     expect(await texts(active!)).not.toContain("hello side");

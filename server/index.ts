@@ -14,6 +14,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { pipeline } from "node:stream/promises";
 import { isIP } from "node:net";
 import { extname, join } from "node:path";
 
@@ -106,6 +107,7 @@ import {
   FILE_MAX_BYTES,
   IMAGE_MAX_BYTES,
   isImageMime,
+  openAttachmentStream,
   readAttachment,
   saveAttachment,
   saveCodeFile,
@@ -3452,6 +3454,9 @@ const wireTask = ({ resumeCursors, lastInstanceId, snoozedUntil, ...task }: Task
   // read; only activity in the thread clears that one.
   return {
     ...task,
+    // Older task routes interpret an unknown PATCH body as an empty rename.
+    // Advertise the archive contract on bot tasks only, never on a room.
+    supportsThreadArchive: true,
     ...(isThreadSnoozed(snoozedUntil) ? { snoozedUntil } : {}),
     lastActivity: last?.at ?? task.createdAt,
     lastMessage: last,
@@ -3600,6 +3605,7 @@ function publicGroupState(group: GroupRecord) {
     memberIds,
     supportsFileComments: true,
     working: groupIsWorking(group),
+    workingThreadIds: [...new Set(Array.from(groupTurnOperations.get(group.id) ?? [], (operation) => operation.threadId))],
     ...(tasks ? { tasks } : {}),
   };
 }
@@ -7253,30 +7259,34 @@ function committedEntry(send: Omit<HeldSend, "heldAt">, heldAt: number): SteerQu
   return { threadId: send.threadId, botId: send.botId, items: [item] };
 }
 
-function drainQueuedSends() {
+function drainQueuedSends(onlyBotId?: string) {
   // An update is holding new work, or fenced for its restart: a queued send is
   // new work, so it stays queued.  It is either released (`releaseHeldWork`)
   // or carried across the restart (`persistHeldWork`) —
   // never started into a fence that would refuse it.
   if (!placementRollbackReadOnly && !updateDrain.active && !runtimeQuiescing) {
-    drainSteeredMessages(store, (botId, threadId, prompt, userMessage, excludeIds, linqChatId, carried) =>
-      runQueuedSend(
-        {
-          botId,
-          threadId,
-          prompt,
-          userMessageId: userMessage.id,
-          excludeIds,
-          linqChatId,
-          relayed: carried ? carried.relayed : takeRelayMark(threadId, excludeIds),
-        },
-        userMessage,
-        carried?.heldAt,
-      ));
+    drainSteeredMessages(
+      store,
+      (botId, threadId, prompt, userMessage, excludeIds, linqChatId, carried) =>
+        runQueuedSend(
+          {
+            botId,
+            threadId,
+            prompt,
+            userMessageId: userMessage.id,
+            excludeIds,
+            linqChatId,
+            relayed: carried ? carried.relayed : takeRelayMark(threadId, excludeIds),
+          },
+          userMessage,
+          carried?.heldAt,
+        ),
+      onlyBotId,
+    );
   }
   // Zulip work waits behind the person's own queued words: the steer drain
   // above has already claimed any bot it started.
-  void zulipHub?.drain();
+  if (onlyBotId === undefined) void zulipHub?.drain();
 }
 
 /** Commit every held send to its transcript without running it, and say what
@@ -15225,22 +15235,34 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       return json(res, 201, saved);
     }
 
-    // serving is name-locked to the attachments dir — readAttachment
-    // refuses anything that is not a bare generated filename
+    // The download owns one verified descriptor until completion or disconnect.
     m = path.match(/^\/api\/attachments\/([\w.-]+)$/);
     if (m && method === "GET") {
-      const attachment = readAttachment(m[1]!);
+      const attachment = await openAttachmentStream(m[1]!);
       if (!attachment) return json(res, 404, { error: "no such attachment" });
-      res.writeHead(200, {
-        "content-type": servedContentType(attachment.mime),
-        "content-length": String(attachment.bytes.byteLength),
-        "cache-control": "private, max-age=31536000, immutable",
-        "x-content-type-options": "nosniff",
-        ...(attachment.mime === "image/svg+xml"
-          ? { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox" }
-          : {}),
-      });
-      return res.end(attachment.bytes);
+      const { stream, mime, size } = attachment;
+      try {
+        if (res.destroyed) return;
+        res.writeHead(200, {
+          "content-type": servedContentType(mime),
+          "content-length": String(size),
+          "cache-control": "private, max-age=31536000, immutable",
+          "x-content-type-options": "nosniff",
+          ...(mime === "image/svg+xml"
+            ? { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox" }
+            : {}),
+        });
+        stream.once("end", () => {
+          if (stream.bytesRead !== size) res.destroy();
+        });
+        await pipeline(stream, res);
+      } catch {
+        // A partial binary response cannot be followed by a JSON error.
+        res.destroy();
+      } finally {
+        stream.destroy();
+      }
+      return;
     }
 
     // ── search across every transcript ──────────────────────────────────
@@ -17710,6 +17732,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             return { status: 503, body: { error: `could not save the queued message (${failedWith}); send it again` } };
           }
           if (relaySourced) relayQueuedMessageIds.add(queued.id);
+          // A declined steer can return after its turn's completion already
+          // checked the queue. Recheck after the send and its relay mark exist.
+          if (!providerReloadInProgress && !store.bot(bot.id)?.busy) drainQueuedSends(bot.id);
           // The same answer a busy bot's queued send gets: the client's
           // response schema is strict, and the pending chip is already right.
           return { status: 202, body: { ok: true, queued: true, queueId: queued.id, threadId: expectedThreadId } };

@@ -2,11 +2,13 @@
 // ~/.botfleet/attachments so every CLI engine can open them —
 // the app never ships file bytes through the prompt itself.
 import { randomUUID } from "node:crypto";
+import { constants as fileFlags, open } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import { DATA_DIR } from "./config.ts";
+import { openedFileIsListedSync, rootOwnedPathSync } from "./opened-file.ts";
 import { CODE_FILE_CONTENT_TYPE, CODE_FILE_STORED_EXTENSION } from "../shared/code-file.ts";
 
 export const ATTACHMENTS_DIR = join(DATA_DIR, "attachments");
@@ -213,6 +215,33 @@ export function readAttachment(name: string): { bytes: Buffer; mime: string } | 
   } catch {
     return null;
   }
+}
+
+/** Stream only the bytes measured on this descriptor, even if the path is
+ * replaced or new data is appended while a client is reading.
+ * The caller must pipe or destroy the stream so its descriptor is released. */
+export async function openAttachmentStream(name: string, openFile: typeof open = open) {
+  if (!SAFE_NAME.test(name) || extname(name) === ".jpeg") return null;
+  const listed = join(ATTACHMENTS_DIR, name);
+  // Resolve only the directory so O_NOFOLLOW still rejects a linked file.
+  const directory = rootOwnedPathSync(ATTACHMENTS_DIR);
+  if (directory === null) return null;
+  const file = await openFile(
+    join(directory, name),
+    fileFlags.O_RDONLY | fileFlags.O_NOFOLLOW | fileFlags.O_NONBLOCK,
+  ).catch(() => null);
+  if (!file) return null;
+  try {
+    const info = await file.stat();
+    if (info.size > 0 && info.size <= FILE_MAX_BYTES && openedFileIsListedSync(info, listed)) {
+      const stream = file.createReadStream({ start: 0, end: info.size - 1, autoClose: true });
+      return { stream, size: info.size, mime: mimeForExt(extname(name)) };
+    }
+  } catch {
+    // Disappearing or inaccessible files receive the same response as a miss.
+  }
+  await file.close().catch(() => {});
+  return null;
 }
 
 function mimeForExt(ext: string): string {

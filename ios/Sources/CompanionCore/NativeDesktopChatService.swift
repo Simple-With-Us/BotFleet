@@ -1,5 +1,19 @@
 import Foundation
 
+enum NativeDesktopThreadArchiveError: LocalizedError, Equatable, Sendable {
+    case unavailable
+    case changed
+    case working
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "This conversation is not available for this bot."
+        case .changed: return "This conversation changed.\u{00A0} Try again."
+        case .working: return "Finish active or waiting work before archiving this conversation."
+        }
+    }
+}
+
 /// Why a desktop chat message could not start a native turn.  Every case is
 /// a gate the message stopped at, named so the window can say which one.
 public enum NativeDesktopChatError: LocalizedError, Equatable, Sendable {
@@ -124,6 +138,26 @@ public actor NativeDesktopChatService {
         }
         await engineSwitch.endTurn(botId: botId, turnId: operationId)
         return NativeDesktopFleetSource.task(from: thread)
+    }
+
+    func setThreadArchived(botId: String, threadId: String, expectedArchivedAt: Double?, archived: Bool) async throws -> BotTask {
+        // An imported conversation may be readable even when its engine has
+        // no native driver.  Registered bots still obey the runtime fence.
+        let context = executionContext
+        let database = database
+        let coordinator = engineCoordinator
+        return try await engineSwitch.updateDesktopThreadArchive(botId: botId, archiving: archived) { owner in
+            if owner != .nativeSwift, await context.registeredProfile(forBotId: botId) != nil {
+                throw NativeDesktopChatError.runtimeNotNative(botId: botId)
+            }
+            if archived, await coordinator.isBotActive(botId: botId) {
+                throw NativeDesktopThreadArchiveError.working
+            }
+            try Task.checkCancellation()
+            return try await database.setDesktopThreadArchived(
+                botId: botId, threadId: threadId, expectedArchivedAt: expectedArchivedAt, archived: archived
+            )
+        }
     }
 
     /// Makes a room in the native store: several bots sharing one

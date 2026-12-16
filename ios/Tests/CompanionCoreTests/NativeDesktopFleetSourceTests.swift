@@ -56,10 +56,64 @@ struct NativeDesktopFleetSourceTests {
         #expect(tasks.map(\.threadId) == ["thread-native", "thread-legacy"])
         #expect(tasks.first?.title == "Native")
         #expect(tasks.first?.lastActivity == 5000)
-        #expect(tasks.last?.title == "Saved Title")
-        #expect(tasks.last?.lastActivity == 4000)
-        #expect(tasks.last?.snoozedUntil == 0)
-        #expect(tasks.last?.modelSelection?.model == "opus")
+        let legacy = try #require(tasks.first { $0.threadId == "thread-legacy" })
+        #expect(legacy.title == "Saved Title")
+        #expect(legacy.lastActivity == 4000)
+        #expect(legacy.snoozedUntil == 0)
+        #expect(legacy.modelSelection?.model == "opus")
+    }
+
+    @Test("Archive updates only owned task metadata and keeps unknown stored fields")
+    func archivePreservesRawMetadataAndChecksOwnership() async throws {
+        let database = try await makeStore()
+        let task: [String: Any] = [
+            "threadId": "thread-a", "title": "Saved Title", "createdAt": 1000,
+            "supportsThreadArchive": true, "futureTaskField": ["mode": "fixture"]
+        ]
+        var raw = try #require(try JSONSerialization.jsonObject(
+            with: Data(Self.botJSON(id: "bot-a", threadId: "thread-a").utf8)
+        ) as? [String: Any])
+        raw["futureBotField"] = ["owner": "fixture"]
+        raw["tasks"] = [task, ["threadId": "foreign", "title": "Foreign", "createdAt": 2000]]
+        let original = String(decoding: try JSONSerialization.data(withJSONObject: raw), as: UTF8.self)
+        try await database.upsertBot(.init(id: "bot-a", name: "Ava", threadId: "thread-a", createdAt: 1, rawJSON: original))
+        try await database.upsertThread(.init(id: "foreign", title: "Foreign", botId: "bot-b", createdAt: 2, updatedAt: 2))
+        let source = NativeDesktopFleetSource(database: database)
+        let before = try #require(try await source.botSummary(id: "bot-a"))
+        #expect(before.tasks?.first?.supportsThreadArchive == nil)
+
+        for invalid in ["foreign", "missing", "thread-a\0foreign"] {
+            await #expect(throws: NativeDesktopThreadArchiveError.unavailable) {
+                _ = try await database.setDesktopThreadArchived(
+                    botId: "bot-a", threadId: invalid, expectedArchivedAt: nil, archived: true
+                )
+            }
+        }
+        #expect(try await database.loadBot(id: "bot-a")?.rawJSON == original)
+
+        let archived = try await database.setDesktopThreadArchived(
+            botId: "bot-a", threadId: "thread-a", expectedArchivedAt: nil, archived: true,
+            now: Date(timeIntervalSince1970: 42)
+        )
+        #expect(archived.archivedAt == 42_000)
+        #expect(archived.title == "Saved Title")
+        let record = try #require(try await database.loadBot(id: "bot-a"))
+        let saved = try #require(try JSONSerialization.jsonObject(with: Data(record.rawJSON.utf8)) as? [String: Any])
+        let savedTasks = try #require(saved["tasks"] as? [[String: Any]])
+        #expect(saved["futureBotField"] as? [String: String] == ["owner": "fixture"])
+        #expect(savedTasks.first?["futureTaskField"] as? [String: String] == ["mode": "fixture"])
+        #expect(savedTasks.first?["supportsThreadArchive"] as? Bool == true)
+        #expect(savedTasks.last?["archivedAt"] == nil)
+
+        raw["tasks"] = [task, task]
+        let duplicate = String(decoding: try JSONSerialization.data(withJSONObject: raw), as: UTF8.self)
+        try await database.upsertBot(.init(id: "bot-a", name: "Ava", threadId: "thread-a", createdAt: 1, rawJSON: duplicate))
+        await #expect(throws: NativeDesktopThreadArchiveError.unavailable) {
+            _ = try await database.setDesktopThreadArchived(
+                botId: "bot-a", threadId: "thread-a", expectedArchivedAt: nil, archived: true
+            )
+        }
+        #expect(try await database.loadBot(id: "bot-a")?.rawJSON == duplicate)
     }
 
     @Test("A long thread opens on its newest page and says older messages exist")

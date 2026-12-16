@@ -71,6 +71,11 @@ struct ComputerView: View {
             switch current.cloudDesktopAvailability {
             case .notCloud:
                 EmptyView()
+            case .available where !session.supportsMacHostControls:
+                Text("Live cloud desktops require a Mac pairing.")
+                    .font(.footnote)
+                    .foregroundStyle(Color.white.opacity(0.7))
+                    .padding(12)
             case let .unavailable(reason):
                 Text(reason.message)
                     .font(.footnote)

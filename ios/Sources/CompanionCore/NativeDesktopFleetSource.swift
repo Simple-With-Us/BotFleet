@@ -48,9 +48,11 @@ public struct NativeDesktopFleetSource: Sendable {
     public static let pageSize = 100
 
     private let database: DatabaseService
+    private let includeMainTask: Bool
 
-    public init(database: DatabaseService) {
+    public init(database: DatabaseService, includeMainTask: Bool = false) {
         self.database = database
+        self.includeMainTask = includeMainTask
     }
 
     /// Every stored bot whose record decodes as a `Bot`, each with its main
@@ -165,12 +167,12 @@ public struct NativeDesktopFleetSource: Sendable {
         // SQLite's unlimited window keeps a bot's older conversations visible.
         let ownedThreads = try await database.loadThreads(forBot: bot.id, limit: -1)
         let persistedTasks = Dictionary(
-            (bot.tasks ?? []).map { ($0.threadId, $0) },
+            (bot.tasks ?? []).map { (Data($0.threadId.utf8), $0) },
             uniquingKeysWith: { first, _ in first }
         )
         let tasks = ownedThreads.compactMap { thread -> BotTask? in
-            let existing = persistedTasks[thread.id]
-            guard thread.id != bot.threadId || existing != nil else { return nil }
+            let existing = persistedTasks[Data(thread.id.utf8)]
+            guard includeMainTask || !thread.id.utf8.elementsEqual(bot.threadId.utf8) || existing != nil else { return nil }
             return Self.task(from: thread, metadata: existing)
         }
         if bot.tasks != nil || !tasks.isEmpty {
@@ -183,6 +185,9 @@ public struct NativeDesktopFleetSource: Sendable {
         var task = metadata ?? BotTask(
             threadId: thread.id, title: thread.title, createdAt: thread.createdAt * 1000
         )
+        // The native window has its own local operation.  Never advertise a
+        // Node PATCH capability through an imported record or paired roster.
+        task.supportsThreadArchive = nil
         let storedActivity = thread.updatedAt * 1000
         if thread.updatedAt > thread.createdAt, storedActivity > (task.lastActivity ?? task.createdAt) {
             task.lastActivity = storedActivity

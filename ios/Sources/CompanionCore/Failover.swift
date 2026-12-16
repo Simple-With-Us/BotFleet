@@ -14,6 +14,19 @@
 // `Session` owns when they run.
 import Foundation
 
+/// A dial keeps the endpoint and its keychain slot together. A server can
+/// own the primary slot or the additional slot beside a Mac pairing.
+public struct CompanionPairedDial: Sendable {
+    public enum Slot: Equatable, Sendable { case primary, additionalServer }
+
+    public let connection: Connection
+    public let slot: Slot
+
+    public func token(primary: String?, additionalServer: String?) -> String? {
+        slot == .primary ? primary : additionalServer
+    }
+}
+
 /// The ordered walk through a connection's stored hosts.
 ///
 /// Advance on an address-shaped failure, promote on success. Advancing wraps
@@ -165,6 +178,7 @@ public enum ConnectionAdvice {
         for code: URLError.Code,
         host: String,
         port: Int,
+        hostKind: CompanionHostKind = .mac,
         tryingNext next: String? = nil
     ) -> String {
         let advice: String
@@ -172,9 +186,13 @@ public enum ConnectionAdvice {
         case .cannotFindHost:
             advice = "\u{201C}\(host)\u{201D} didn't resolve. If that's a Tailscale name, this phone may not be on the tailnet."
         case .cannotConnectToHost:
-            advice = "Reached your computer, but Phone access isn't answering on port \(port) — open BotFleet → Settings → Phone."
+            advice = hostKind == .server
+                ? "The BotFleet server is not answering at \(host) on port \(port)."
+                : "Reached your computer, but Phone access isn't answering on port \(port) — open BotFleet → Settings → Phone."
         case .timedOut:
-            advice = "No route to your computer at \(host) — different network, or a firewall."
+            advice = hostKind == .server
+                ? "No route to the BotFleet server at \(host)."
+                : "No route to your computer at \(host) — different network, or a firewall."
         case .notConnectedToInternet:
             advice = "You're offline."
         default:
@@ -388,10 +406,16 @@ extension Connection {
     /// protected replacement, the exact old route remains the first candidate
     /// instead of silently authorizing some other cleartext LAN address.
     public mutating func reconcile(_ metadata: CompanionConnectionMetadata) {
+        // A legacy primary pairing with no known role can learn that it is
+        // a server. An existing Mac placement or companion pairing identifies
+        // a computer even if a later advertisement says otherwise.
+        if pairedHostKind == nil, placement == nil, bridge == nil, metadata.isBridge {
+            pairedHostKind = .server
+        }
         // Only the computer says which placement it runs. The server's bridge
         // advertises none and an older computer says nothing, so both leave
         // what was last read.
-        if let placement = metadata.placement { self.placement = placement }
+        if !isServerPairing, !metadata.isBridge, let placement = metadata.placement { self.placement = placement }
         let cleanedName = metadata.serverName.trimmingCharacters(in: .whitespacesAndNewlines)
             .filter { (!$0.isASCII && !$0.isNewline) || $0.asciiValue.map { $0 >= 32 && $0 != 127 } == true }
         if !cleanedName.isEmpty { name = String(cleanedName.prefix(80)) }
@@ -450,11 +474,26 @@ extension Connection {
         set { bridge = CompanionBridgePairing.holding(newValue) }
     }
 
+    public var isServerPairing: Bool { pairedHostKind == .server }
+    public var supportsMacControls: Bool { !isServerPairing }
+    public var allowsAdditionalServerPairing: Bool { !isServerPairing }
+
+    /// The pairing represented by the actual client, independent of route
+    /// preference, so a failed route cannot rename the host being shown.
+    public func pairing(activeID: String?) -> Connection {
+        if allowsAdditionalServerPairing, let bridgeConnection, bridgeConnection.id != id,
+           bridgeConnection.id == activeID {
+            return bridgeConnection
+        }
+        return self
+    }
+
     /// Whether the server's bridge leads the walk: there is a bridge
     /// pairing, and either the user explicitly prefers direct server
     /// connections on this iPhone or the Mac last said it runs `serverFirst`.
     public var prefersBridge: Bool {
-        bridgeConnection != nil && (preferDirectServer == true || placement == .serverFirst)
+        allowsAdditionalServerPairing && bridgeConnection.map { $0.id != id } == true
+            && (preferDirectServer == true || placement == .serverFirst)
     }
 
     /// The routes a reconnect walks, best first: this computer's, with the
@@ -470,9 +509,23 @@ extension Connection {
         return (ahead + own).filter { seen.insert($0.url).inserted }
     }
 
-    /// Whether a route is the server bridge's.
-    public func isBridgeRoute(_ endpoint: CompanionEndpoint) -> Bool {
-        bridgeConnection?.orderedEndpoints.contains { $0.url == endpoint.url } == true
+    /// Only the additional pairing uses its separate token. If both pairings
+    /// advertise one address, use the same order as the reconnect walk.
+    public func isAdditionalBridgeRoute(_ endpoint: CompanionEndpoint) -> Bool {
+        guard allowsAdditionalServerPairing, let bridgeConnection, bridgeConnection.id != id,
+              bridgeConnection.allowsEndpoint(endpoint),
+              bridgeConnection.orderedEndpoints.contains(where: { $0.url == endpoint.url }) else { return false }
+        return prefersBridge || !orderedEndpoints.contains(where: { $0.url == endpoint.url })
+    }
+
+    public func pairedDial(to candidate: CompanionEndpoint) -> CompanionPairedDial? {
+        if isAdditionalBridgeRoute(candidate), let bridgeConnection {
+            return bridgeConnection.dialingOwnRoute(candidate).map {
+                CompanionPairedDial(connection: $0, slot: .additionalServer)
+            }
+        }
+        guard orderedEndpoints.contains(where: { $0.url == candidate.url }) else { return nil }
+        return dialingOwnRoute(candidate).map { CompanionPairedDial(connection: $0, slot: .primary) }
     }
 
     /// A copy dialing one complete route without changing its stored policy
@@ -480,10 +533,12 @@ extension Connection {
     /// bridge's own connection, so the caller sends the token that belongs
     /// to it and to nothing else.
     public func dialing(_ candidate: CompanionEndpoint) -> Connection {
-        if isBridgeRoute(candidate), let bridge = bridgeConnection {
-            return bridge.dialing(candidate)
-        }
-        guard allowsEndpoint(candidate) else { return self }
+        pairedDial(to: candidate)?.connection ?? dialingOwnRoute(candidate) ?? self
+    }
+
+    /// Used when an operation must address the primary host specifically.
+    public func dialingOwnRoute(_ candidate: CompanionEndpoint) -> Connection? {
+        guard allowsEndpoint(candidate) else { return nil }
         var copy = self
         copy.activeEndpoint = candidate
         copy.host = candidate.host
