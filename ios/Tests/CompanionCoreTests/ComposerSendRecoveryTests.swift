@@ -65,8 +65,6 @@ final class ComposerSendRecoveryTests: XCTestCase {
             ComposerSendRecovery.shouldRestoreClearedDraft(
                 sendSucceeded: true,
                 clientNonce: "local-1",
-                sentText: "hello",
-                priorUserMessageIDs: [],
                 transcript: []
             )
         )
@@ -77,8 +75,6 @@ final class ComposerSendRecoveryTests: XCTestCase {
             ComposerSendRecovery.shouldRestoreClearedDraft(
                 sendSucceeded: false,
                 clientNonce: "local-1",
-                sentText: "hello",
-                priorUserMessageIDs: [],
                 transcript: []
             )
         )
@@ -90,40 +86,33 @@ final class ComposerSendRecoveryTests: XCTestCase {
             ComposerSendRecovery.shouldRestoreClearedDraft(
                 sendSucceeded: false,
                 clientNonce: "local-1",
-                sentText: "hello",
-                priorUserMessageIDs: [],
                 transcript: transcript
             )
         )
     }
 
-    func testDoesNotRestoreWhenNewUserRowMatchesSentText() {
-        let prior = Set(["old-user"])
+    func testRestoresWhenAnotherUserRowMatchesSentText() {
         let transcript = [
-            userMessage("old-user", text: "hello"),
-            userMessage("new-user", text: "run this"),
+            userMessage("old-user", text: "run this"),
+            userMessage("new-user", text: "run this", queueId: "another-request"),
         ]
-        XCTAssertFalse(
-            ComposerSendRecovery.shouldRestoreClearedDraft(
-                sendSucceeded: false,
-                clientNonce: "local-9",
-                sentText: "run this",
-                priorUserMessageIDs: prior,
-                transcript: transcript
-            )
-        )
-    }
-
-    func testStillRestoresWhenOlderRowHasSameText() {
-        let prior = Set(["old-user"])
-        let transcript = [userMessage("old-user", text: "hello")]
         XCTAssertTrue(
             ComposerSendRecovery.shouldRestoreClearedDraft(
                 sendSucceeded: false,
-                clientNonce: "local-2",
-                sentText: "hello",
-                priorUserMessageIDs: prior,
+                clientNonce: "local-9",
                 transcript: transcript
+            )
+        )
+    }
+
+    func testDoesNotRestoreAfterTheExactReceiptArrives() {
+        var delivered = userMessage("server-generated", text: "hello")
+        delivered.clientNonce = "local-2"
+        XCTAssertFalse(
+            ComposerSendRecovery.shouldRestoreClearedDraft(
+                sendSucceeded: false,
+                clientNonce: "local-2",
+                transcript: [delivered]
             )
         )
     }

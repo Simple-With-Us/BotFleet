@@ -785,19 +785,62 @@ final class StoreTests: XCTestCase {
         var state = CompanionState()
         state.hydrate(sample)
         state.rememberPendingSend(
-            threadId: threadID, id: "local-nonce", text: "same text", queued: false, delivery: .unconfirmed
+            threadId: threadID, id: "local-nonce", text: "same text", queued: false,
+            delivery: .awaitingReceipt, clientNonce: "local-nonce"
         )
+        state.markPendingSendUnconfirmed(threadId: threadID, id: "local-nonce")
 
-        let other = message("another-send", text: "same text")
+        var other = message("another-send", text: "same text")
+        other.clientNonce = "untouched-request"
         state.apply(.message(threadId: threadID, message: other))
+        let legacy = message("legacy-row", text: "same text")
         var snapshot = sample
-        snapshot.bots[0].messages = [other]
+        snapshot.bots[0].messages = [other, legacy]
         state.hydrate(snapshot)
         XCTAssertEqual(state.pendingQueued[threadID]?.map(\.delivery), [.unconfirmed])
 
-        let receipt = message("local-nonce", text: "same text")
+        let receipt = try JSONDecoder().decode(Message.self, from: Data(#"{"id":"server-id","role":"user","kind":"text","at":3,"text":"same text","clientNonce":"local-nonce"}"#.utf8))
         state.apply(.message(threadId: threadID, message: receipt))
+        state.markPendingSendUnconfirmed(threadId: threadID, id: "local-nonce")
         XCTAssertNil(state.pendingQueued[threadID])
+        XCTAssertEqual(state.visibleTranscript(forThread: threadID).last?.id, "server-id")
+    }
+
+    func testRetainedDrainReceiptSettlesOnlyItsOriginalConversation() {
+        var state = CompanionState()
+        for threadID in ["active", "retained"] {
+            state.rememberPendingSend(
+                threadId: threadID, id: "phone-request", text: "same text", queued: false,
+                delivery: .unconfirmed, clientNonce: "phone-request"
+            )
+        }
+        var drained = message("authoritative-id", text: "same text")
+        drained.queueId = "server-queue-id"
+        drained.clientNonce = "phone-request"
+        state.threadTranscriptLoaded(threadId: "retained", messages: [drained], hasMore: false)
+        state.promotePendingSend(threadId: "retained", from: "phone-request", to: "server-queue-id")
+        XCTAssertNil(state.pendingQueued["retained"])
+        XCTAssertEqual(state.pendingQueued["active"]?.map(\.queueId), ["phone-request"])
+        XCTAssertEqual(state.visibleTranscript(forThread: "retained").map(\.id), ["authoritative-id"])
+    }
+
+    func testReceiptsOnTheCurrentHostCannotRetireAnIdenticalParkedRequest() {
+        let threadID = "same-thread"
+        let nonce = "same-local-id"
+        var cache = CompanionHostStateCache()
+        var mac = CompanionState()
+        mac.rememberPendingSend(threadId: threadID, id: nonce, text: "same text", queued: false, clientNonce: nonce)
+        var server = cache.activate(pairingID: "server", parking: mac, for: "mac")
+        server.rememberPendingSend(threadId: threadID, id: nonce, text: "same text", queued: false, clientNonce: nonce)
+        cache.updateParkedState(pairingID: "mac") { $0.markPendingSendUnconfirmed(threadId: threadID, id: nonce) }
+        var receipt = message("server-message", text: "same text")
+        receipt.clientNonce = nonce
+        server.apply(.message(threadId: threadID, message: receipt))
+        XCTAssertNil(server.pendingQueued[threadID])
+
+        mac = cache.activate(pairingID: "mac", parking: server, for: "server")
+        XCTAssertEqual(mac.pendingQueued[threadID]?.map(\.delivery), [.unconfirmed])
+        XCTAssertEqual(mac.visibleTranscript(forThread: threadID).map(\.id), [nonce])
     }
 
     func testFetchedReceiptRetiresOnlyTheMatchingPendingRow() {
