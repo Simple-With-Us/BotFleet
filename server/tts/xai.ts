@@ -1,3 +1,4 @@
+import { cancelProviderBody, fetchProvider } from "../drivers/provider-http.ts";
 import type { Audio, VerifyResult, Voice } from "./types.ts";
 import { recordSpeechUsage } from "./usage.ts";
 
@@ -16,7 +17,7 @@ export async function verifyKey(key: string): Promise<VerifyResult> {
   const secret = key.trim();
   if (!secret) return { ok: false, message: "Add an xAI API key in Connections." };
   try {
-    const response = await fetch(API, {
+    const response = await fetchProvider(API, {
       method: "POST",
       headers: {
         authorization: `Bearer ${secret}`,
@@ -25,6 +26,7 @@ export async function verifyKey(key: string): Promise<VerifyResult> {
       body: JSON.stringify({ text: "ok", voice_id: DEFAULT_VOICE, language: "en" }),
       signal: AbortSignal.timeout(15_000),
     });
+    cancelProviderBody(response);
     if (response.status === 401 || response.status === 403) {
       return { ok: false, message: "xAI rejected this API key." };
     }
@@ -40,7 +42,7 @@ export async function verifyKey(key: string): Promise<VerifyResult> {
 export async function synthesize(text: string, voiceId: string, key: string): Promise<Audio> {
   const secret = key.trim();
   if (!secret) throw new Error("Add an xAI API key in Connections.");
-  const response = await fetch(API, {
+  const response = await fetchProvider(API, {
     method: "POST",
     headers: {
       authorization: `Bearer ${secret}`,
@@ -54,6 +56,7 @@ export async function synthesize(text: string, voiceId: string, key: string): Pr
     signal: AbortSignal.timeout(60_000),
   });
   if (!response.ok) {
+    cancelProviderBody(response);
     if (response.status === 401 || response.status === 403) throw new Error("xAI rejected this API key.");
     throw new Error(`xAI speech failed (HTTP ${response.status}).`);
   }

@@ -44,6 +44,7 @@ cutover (BF-2498), signing/TCC (BF-2499).
 | `server/drivers/antigravity-models.ts`, `claude-models.ts`, `codex-catalog.ts`, `engine-command-{allowlists,discovery,commands,cache}.ts`, `cursor-engine-commands.ts`, `prompt-split.ts`, `retry.ts`, `builtIn.ts` | `EngineDriver` support BF-2504; catalogs → model metadata BF-2507 |
 | `server/drivers/{agents-proxy,dweb-proxy,phone-proxy,qdrant-proxy}.ts` | MCP-lane proxies → `EngineDriver` tool lane BF-2504; `phone-proxy` (Android USB) retired, no Mac story |
 | `server/drivers/cli-wrapper.ts` | Generic CLI wrapper → `EngineDriver` BF-2507 |
+| `server/drivers/provider-http.ts` | Direct provider request policy and response limits → native client transport BF-2506 |
 | `server/harness/{bus,append-queue,registry}.ts` | Turn event bus → `EngineCoordinator` BF-2504 |
 | `server/helpers/tracker.ts` | Helper progress → `EngineCoordinator` BF-2504 |
 | `server/procs.ts`, `server/tools/process-group.ts` | Process-group spawn/kill → `EngineDriver` supervision BF-2504 |

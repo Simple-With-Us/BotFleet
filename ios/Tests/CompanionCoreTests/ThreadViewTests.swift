@@ -46,6 +46,105 @@ final class ThreadViewTests: XCTestCase {
         return owned
     }
 
+    func testActiveChatLinkClearsTheReadPin() throws {
+        var (state, botId, active) = try busyBot()
+        XCTAssertTrue(state.viewThread(botId: botId, threadId: "thread-b"))
+        let link = ChatDeepLink.Request(botId: botId, threadId: active, pairingID: "paired-mac")
+
+        guard case .bot(let opened)? = link.open(in: &state, pairingID: "paired-mac", retainedPage: nil) else {
+            return XCTFail("The active thread should open without a retained page")
+        }
+        XCTAssertEqual(opened.threadId, active)
+        XCTAssertNil(state.viewingThreadId(forBotId: botId))
+        XCTAssertEqual(state.bot(botId)?.busy, true)
+    }
+
+    func testLegacyLiveActivityLinkOpensOnlyTheRetainedTranscript() throws {
+        var (state, botId, active) = try busyBot()
+        let url = try XCTUnwrap(URL(string: "botfleet://chat?bot=\(botId)&thread=thread-b"))
+        let parsed = try XCTUnwrap(ChatDeepLink.parse(url))
+        let link = ChatDeepLink.Request(botId: parsed.botId, threadId: parsed.threadId, pairingID: "paired-mac")
+        let activeMessages = state.transcript(forThread: active).map(\.id)
+        let page = ThreadPage(messages: [message("retained-message")], hasMore: true)
+
+        XCTAssertNil(link.open(in: &state, pairingID: "paired-mac", retainedPage: nil))
+        XCTAssertNil(state.viewingThreadId(forBotId: botId))
+        guard case .bot(let opened)? = link.open(in: &state, pairingID: "paired-mac", retainedPage: page) else {
+            return XCTFail("The retained thread should open after its page loads")
+        }
+        XCTAssertEqual(opened.threadId, active)
+        XCTAssertEqual(state.viewingThreadId(forBotId: botId), "thread-b")
+        XCTAssertEqual(state.transcript(forThread: "thread-b").map(\.id), ["retained-message"])
+        XCTAssertEqual(state.transcript(forThread: active).map(\.id), activeMessages)
+        XCTAssertEqual(state.bot(botId)?.threadId, active)
+        XCTAssertEqual(state.bot(botId)?.busy, true)
+    }
+
+    func testChatLinkRefusesMissingAndCrossBotThreads() throws {
+        var (state, botId, active) = try busyBot()
+        var other = try XCTUnwrap(state.bot(botId))
+        other.id = "another-bot"
+        other.threadId = "another-thread"
+        other.tasks = [try task(other.threadId, title: "Other")]
+        other.messages = nil
+        state.apply(.bot(other))
+        let page = ThreadPage(messages: [message("wrong-page")], hasMore: false)
+
+        for threadId in ["missing-thread", other.threadId] {
+            let link = ChatDeepLink.Request(botId: botId, threadId: threadId, pairingID: "paired-mac")
+            XCTAssertNil(link.resolve(in: state, pairingID: "paired-mac"))
+            XCTAssertNil(link.open(in: &state, pairingID: "paired-mac", retainedPage: page))
+            XCTAssertTrue(state.transcript(forThread: threadId).isEmpty)
+        }
+        XCTAssertNil(state.viewingThreadId(forBotId: botId))
+        XCTAssertEqual(state.bot(botId)?.threadId, active)
+        XCTAssertEqual(state.bot(other.id)?.threadId, other.threadId)
+    }
+
+    func testChatLinkDoesNotApplyAnOldPairingPageToTheSameIDsOnAnotherHost() throws {
+        var (state, botId, active) = try busyBot()
+        let link = ChatDeepLink.Request(botId: botId, threadId: "thread-b", pairingID: "paired-mac")
+        let page = ThreadPage(messages: [message("old-host-message")], hasMore: false)
+
+        XCTAssertNotNil(link.resolve(in: state, pairingID: "paired-mac"))
+        for pairingID in [nil, "paired-server"] {
+            XCTAssertNil(link.open(in: &state, pairingID: pairingID, retainedPage: page))
+        }
+        XCTAssertNil(state.viewingThreadId(forBotId: botId))
+        XCTAssertTrue(state.transcript(forThread: "thread-b").isEmpty)
+        XCTAssertEqual(state.bot(botId)?.threadId, active)
+    }
+
+    func testChatLinkRefusesAThreadRemovedWhileItsPageWasInFlight() throws {
+        var (state, botId, active) = try busyBot()
+        let link = ChatDeepLink.Request(botId: botId, threadId: "thread-b", pairingID: "paired-mac")
+        XCTAssertNotNil(link.resolve(in: state, pairingID: "paired-mac"))
+
+        var bot = try XCTUnwrap(state.bot(botId))
+        bot.tasks?.removeAll { $0.threadId == "thread-b" }
+        state.apply(.bot(bot))
+        let page = ThreadPage(messages: [message("removed-thread-message")], hasMore: false)
+
+        XCTAssertNil(link.open(in: &state, pairingID: "paired-mac", retainedPage: page))
+        XCTAssertNil(state.viewingThreadId(forBotId: botId))
+        XCTAssertTrue(state.transcript(forThread: "thread-b").isEmpty)
+        XCTAssertEqual(state.bot(botId)?.threadId, active)
+    }
+
+    func testLegacyRoomLinkUsesTheExactRoomThread() throws {
+        var state = CompanionState()
+        state.hydrate(try fleet())
+        let room = try XCTUnwrap(state.rooms.first)
+        let member = try XCTUnwrap(room.memberIds.first)
+        let link = ChatDeepLink.Request(botId: member, threadId: room.threadId, pairingID: "paired-mac")
+
+        guard case .room(let opened)? = link.open(in: &state, pairingID: "paired-mac", retainedPage: nil) else {
+            return XCTFail("The member's activity should open its exact room")
+        }
+        XCTAssertEqual(opened.id, room.id)
+        XCTAssertEqual(opened.threadId, room.threadId)
+    }
+
     // MARK: - The pin is passive
 
     func testViewThreadSetsPinWithoutMovingTheExecutionTarget() throws {

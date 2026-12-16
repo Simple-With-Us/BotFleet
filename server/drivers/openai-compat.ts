@@ -40,6 +40,16 @@ import { capReplayedTranscript } from "./chat-completions/replay-cap.ts";
 import { readCompletionSse } from "./chat-completions/sse.ts";
 import { fetchLmStudioContextWindows, LmStudioContextLengthSchema } from "./lm-studio-context.ts";
 import { fetchProviderModels } from "./model-discovery.ts";
+import {
+  cancelProviderBody,
+  fetchProvider,
+  PROVIDER_COMPLETION_MAX_BYTES,
+  PROVIDER_ERROR_MAX_BYTES,
+  ProviderRedirectError,
+  readProviderJson,
+  readProviderText,
+  requireDirectProviderResponse,
+} from "./provider-http.ts";
 
 const DRIVER_KIND = "openai-compat";
 // How long a request may go without a byte before it is abandoned.  This was
@@ -136,9 +146,11 @@ function fetchWithoutNodeNoByteTimeout(url: string, init: RequestInit): Promise<
     headers: requestHeaders,
     body: z.string().optional().parse(init.body ?? undefined),
     signal: init.signal,
+    redirect: "manual",
     dispatcher: noByteTimeoutAgent,
   };
   return undiciFetch(url, options).then((upstream) => {
+    requireDirectProviderResponse(upstream);
     const meta = UpstreamResponseSchema.parse(upstream);
     const headers = new Headers();
     upstream.headers.forEach((value, key) => headers.append(key, value));
@@ -190,7 +202,7 @@ export function watchLocalModelServer(
       try {
         const headers = new Headers();
         if (apiKey) headers.set("authorization", `Bearer ${apiKey}`);
-        const response = await fetch(`${url}/models`, {
+        const response = await fetchProvider(`${url}/models`, {
           headers,
           signal: probe.signal,
         });
@@ -198,8 +210,13 @@ export function watchLocalModelServer(
         // status are unrelated to whether its chat endpoint is progressing.
         misses = 0;
         onAlive?.();
-        await response.body?.cancel().catch(() => undefined);
+        cancelProviderBody(response);
       } catch (error) {
+        if (error instanceof ProviderRedirectError) {
+          misses = 0;
+          onAlive?.();
+          return;
+        }
         // A slow probe says nothing about an active generation.  Only
         // connection-level failures count toward the dead-server threshold.
         if (!stopped && !stop.signal.aborted && !timedOut && error instanceof Error && isDefinitiveLocalProbeFailure(error) && ++misses >= LOCAL_MODEL_PROBE_MISSES) {
@@ -468,7 +485,7 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
         : requestSignal;
       const send = opts.stream && usesUnboundedFetchForReplyWait(config.url, effectiveReplyWaitMs)
         ? fetchWithoutNodeNoByteTimeout
-        : fetch;
+        : fetchProvider;
       const request = () => send(`${config.url}/chat/completions`, {
         method: "POST",
         headers,
@@ -482,7 +499,12 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
         // tools can run, and keep the original cancellation/deadline budget.
         const unsupportedField =
           /unsupported|not supported|does not support|doesn't support|do not support|cannot support|can't support|not permitted|unrecognized|unknown|unexpected|extra_forbidden/i;
-        let rejection = await res.text().catch(() => "");
+        const readRejection = async () => {
+          const text = await readProviderText(res, PROVIDER_ERROR_MAX_BYTES).catch(() => "");
+          signal.throwIfAborted();
+          return text;
+        };
+        let rejection = await readRejection();
         // One recovery per optional field, in either order: whichever field
         // the endpoint names first, the retry can surface the other one, so
         // each recovery re-reads the rejection for the next check.
@@ -490,7 +512,7 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
           if (!field.test(rejection) || !unsupportedField.test(rejection)) return false;
           strip();
           res = await request();
-          rejection = !res.ok && (res.status === 400 || res.status === 422) ? await res.text().catch(() => "") : "";
+          rejection = !res.ok && (res.status === 400 || res.status === 422) ? await readRejection() : "";
           return true;
         };
         // Providers phrase the same 400 differently, so the wording check has to
@@ -526,12 +548,13 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
       if (!res.ok) {
         // Provider bodies can echo prompts or credentials.  Only the status
         // and its typed classification are safe to surface in diagnostics.
+        cancelProviderBody(res);
         throw httpErrorFor(res.status, "");
       }
       // headers are progress too: the socket answered
       noteByte();
       if (!opts.stream) {
-        const json: any = await res.json();
+        const json: any = await readProviderJson(res, PROVIDER_COMPLETION_MAX_BYTES);
         const msg = json.choices?.[0]?.message;
         const mainContent = typeof msg?.content === "string" ? msg.content : "";
         const reasoningContent = typeof msg?.reasoning_content === "string" ? msg.reasoning_content : "";

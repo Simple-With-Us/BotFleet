@@ -96,6 +96,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
+    @Published var isPresentingChatFiles = false
     @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
     private var historicalImageCache: [String: Data] = [:]
     @Published public var isSending: Bool = false
@@ -376,7 +377,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             .appendingPathComponent("native", isDirectory: true)
             .appendingPathComponent("companion.sqlite")
         self.nativeAttachmentStore = NativeMacChatAttachmentStore(
-            directory: storeURL.deletingLastPathComponent().appendingPathComponent("attachments", isDirectory: true)
+            directory: storeURL.deletingLastPathComponent().appendingPathComponent("attachments", isDirectory: true),
+            legacyRecordingsDirectory: policyStore.dataDir.appendingPathComponent("attachments", isDirectory: true)
         )
         // The paired fleet's durable home, beside the listener's store:
         // digests only, so a paired phone survives an app restart.
@@ -602,6 +604,67 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     var composerTarget: ComposerTarget? {
         targetForComposer(threadId: activeThreadId)
+    }
+
+    var chatFileConnection: MacChatFileConnection? {
+        guard status.isConnected, let composerHost, harnessClient != nil || nativeChat != nil else { return nil }
+        return MacChatFileConnection(generation: connectionGeneration, host: composerHost)
+    }
+
+    var chatFileConversations: [MacChatFileConversation] {
+        guard let connection = chatFileConnection else { return [] }
+        return MacChatFileConversation.authorized(bots: state.bots, rooms: state.rooms, connection: connection)
+    }
+
+    private func requireChatFileConversation(_ target: ComposerTarget) throws -> MacChatFileConversation {
+        try Task.checkCancellation()
+        guard chatFileConnection?.owns(target) == true,
+              let conversation = chatFileConversations.first(where: { $0.target == target }) else { throw CancellationError() }
+        return conversation
+    }
+
+    func chatFileHistoryPage(for target: ComposerTarget, before: String?) async throws -> (messages: [Message], hasMore: Bool) {
+        _ = try requireChatFileConversation(target)
+        if let before, !Self.isTranscriptRouteID(before) { throw CancellationError() }
+        let page: ThreadPage
+        if let nativeChat {
+            if let before {
+                page = try await nativeChat.olderTranscript(threadId: target.threadId, before: before)
+            } else {
+                let recent = try await nativeChat.recentTranscript(threadId: target.threadId)
+                _ = try requireChatFileConversation(target)
+                return recent
+            }
+        } else if let client = harnessClient {
+            page = try await client.messages(threadId: target.threadId, before: before, limit: 50)
+        } else {
+            throw CancellationError()
+        }
+        _ = try requireChatFileConversation(target)
+        return (page.messages, page.hasMore == true)
+    }
+
+    /// Validate the stored occurrence again, then open its conversation passively.
+    func openChatFileConversation(_ item: MacChatFileItem) async throws {
+        let target = item.id.target
+        _ = try requireChatFileConversation(target)
+        let page: ThreadPage
+        if let nativeChat {
+            page = try await nativeChat.transcript(threadId: target.threadId, around: item.id.messageID, limit: 5)
+        } else if let client = harnessClient {
+            page = try await client.messages(threadId: target.threadId, around: item.id.messageID, limit: 5)
+        } else {
+            throw CancellationError()
+        }
+        let conversation = try requireChatFileConversation(target)
+        guard item.isStillReferenced(in: page.messages, conversation: conversation) else {
+            throw ConversationFindError.missingMessage
+        }
+        waitingThreadPin.clear()
+        selectedThreadId = nil
+        selection = .bot(conversation.botID)
+        selectedThreadId = target.threadId
+        syncViewedThreadPin()
     }
 
     func composerDraft(for target: ComposerTarget) -> MacComposerDraft {
@@ -1340,6 +1403,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return !isSending && activeNativeTurnThreadId == nil
         }
         return client != nil && bot.busy != true
+    }
+
+    func supportsNativeCommandThreadCreation(for target: ComposerTarget) async -> Bool {
+        guard status.isConnected, composerTarget == target, nativeChat != nil,
+              case .bot(let botId) = target.destination, let runtime = nativeRuntimeBox.runtime,
+              let profile = await runtime.macExecutionContext.registeredProfile(forBotId: botId),
+              profile.id.utf8.elementsEqual(botId.utf8),
+              await runtime.runtime.engineSwitch.owner(for: botId) == .nativeSwift else { return false }
+        return !Task.isCancelled && status.isConnected && composerTarget == target && nativeChat != nil
     }
 
     /// Opens a conversation on the selected bot without overriding a later
@@ -3238,6 +3310,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 }
             }
         }
+    }
+
+    func savedRecordingData(for reference: MacSavedRecording) async -> Data? {
+        let target = reference.target
+        func current() -> Bool {
+            let row = state.messages[target.threadId]?.first { $0.id == reference.messageID }
+            return !Task.isCancelled && status.isConnected && reference.matches(target: composerTarget, message: row)
+        }
+        guard current() else { return nil }
+        let data: Data?
+        if target.address.host == .nativeThisMac {
+            guard let nativeChat,
+                  let page = try? await nativeChat.transcript(threadId: target.threadId, around: reference.messageID, limit: 1),
+                  reference.matches(target: target, message: page.messages.first(where: { $0.id == reference.messageID })),
+                  current() else { return nil }
+            data = try? await nativeAttachmentStore.recordingData(for: reference)
+        } else if let client = transcriptHarness(for: target) {
+            data = try? await client.recording(for: reference)
+        } else {
+            return nil
+        }
+        return current() ? data : nil
     }
 
     /// Fetch only an image still named by the exact row on the current host.

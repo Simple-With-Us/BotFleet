@@ -61,7 +61,11 @@ public enum MacSelectedAttachment {
         guard fstat(descriptor, &metadata) == 0, metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
             throw MacAttachmentFileError.notRegularFile
         }
-        guard metadata.st_size <= off_t(limit) else { throw MacAttachmentFileError.tooLarge(limit) }
+        return try readBoundedFile(handle, size: metadata.st_size, limit: limit)
+    }
+
+    fileprivate static func readBoundedFile(_ handle: FileHandle, size: off_t, limit: Int) throws -> Data {
+        guard size <= off_t(limit) else { throw MacAttachmentFileError.tooLarge(limit) }
         let data = try handle.read(upToCount: limit + 1) ?? Data()
         guard data.count <= limit else { throw MacAttachmentFileError.tooLarge(limit) }
         return data
@@ -77,9 +81,11 @@ public struct NativeMacChatAttachmentStore: Sendable {
     }
 
     private let directory: URL
+    private let legacyRecordingsDirectory: URL?
 
-    public init(directory: URL) {
+    public init(directory: URL, legacyRecordingsDirectory: URL? = nil) {
         self.directory = directory.standardizedFileURL
+        self.legacyRecordingsDirectory = legacyRecordingsDirectory
     }
 
     private static let extensionsByMIME = [
@@ -141,6 +147,37 @@ public struct NativeMacChatAttachmentStore: Sendable {
         let data = try MacSelectedAttachment.readRegularFile(file, limit: ChatAttachments.imageMaxBytes)
         guard let mime = ChatAttachments.sniffImageMIME(data), ChatAttachments.isDisplayImageMIME(mime) else { return nil }
         return data
+    }
+
+    /// Only a recording associated with an imported local message can name a
+    /// file in the former harness's attachment directory.
+    @concurrent public func recordingData(for reference: MacSavedRecording) async throws -> Data? {
+        guard reference.target.address.host == .nativeThisMac,
+              let directory = legacyRecordingsDirectory, directory.isFileURL,
+              let name = MacSavedRecording.legacyFilename(for: reference.recording) else { return nil }
+        try Task.checkCancellation()
+        let parent = directory.withUnsafeFileSystemRepresentation { path in
+            path.map { open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } ?? -1
+        }
+        guard parent >= 0 else { return nil }
+        defer { _ = close(parent) }
+        let descriptor = name.withCString { openat(parent, $0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        guard descriptor >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var opened = stat()
+        var named = stat()
+        // Check the open descriptor against the current entry in this directory.
+        // A replaced entry or a file shared by hard links does not qualify.
+        guard fstat(descriptor, &opened) == 0,
+              name.withCString({ fstatat(parent, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              opened.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              named.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              opened.st_nlink == 1, named.st_nlink == 1,
+              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else { return nil }
+        let data = try MacSelectedAttachment.readBoundedFile(handle, size: opened.st_size, limit: ChatAttachments.fileMaxBytes)
+        try Task.checkCancellation()
+        return MacSavedRecording.isWAV(data) ? data : nil
     }
 
     private func imageFile(at path: String) -> URL? {

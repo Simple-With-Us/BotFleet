@@ -28,15 +28,35 @@ Run only after Jay authorizes the read-only inventory on both hosts.  Attach ou
 
 Run isolated job processes and temporary data on a Mac with the relevant watchdog slice installed in the fixture.  Record `mac-high-cpu-accepted` and `headroom-enforced-mac` separately, with commands, resident-memory samples, signals, grace interval, final status and the other jobs continuing.  The Mac CPU row remains `priorityOnly`; it never gains a load cutoff.  A memory sampler earns `stopWhenOver` only while active, and never proves a kernel memory cap.
 
-## Server Hand Runs Need Recipe-Specific Approval
+## Isolated Server Measurements
 
-Recipes 11, 12 and 13 each wait on Jay's explicit go-ahead, with Jay present.  Record the approval reference in the run log, then record who ran it, the owner-clock time and log path in `handRun`.  Do not run any of these against an unapproved host or as part of ordinary CI.
+The [December 8 decision](placement.md) allows autonomous verification in disposable units and stores.  Keep the live controller, mounts, service settings and other applications untouched.  The measurements below use an unprivileged Linux user manager with cgroup v2, Node 24, Python 3 and a private scratch directory.  Run the unit tests in ordinary development.  The two explicit field exercises stay outside CI.
 
-For `headroom-enforced-server`, wait for the reviewed resource apply path and per-job cgroups.  The plan's hand half runs a grandchild memory hog under a small approved `MemoryMax`, records one OOM event, a surviving harness and "stopped: over the memory cap", and checks `GET /api/resources/<server>` against cgroup contents.  Matching `systemctl show` is only a precondition.  Because an aggregate cap can kill the harness, agree the isolated fixture and rollback with Jay before this run; do not alter the live unit from this recipe document.
+```sh
+node --test scripts/verify-job-headroom.node-test.mjs scripts/verify-neighbor-impact.node-test.mjs
+```
+
+Set `evidence` to a new directory on the approved scratch volume.  Keep its output private.  Run from a clean checkout and keep the commit, commands, exit codes and original receipts together.
+
+```sh
+umask 077
+mkdir -m 700 -- "${evidence:?set the private run directory first}" &&
+git rev-parse HEAD > "$evidence/source" &&
+node scripts/verify-job-headroom.mjs --exercise-isolated-job > "$evidence/job.json" &&
+node scripts/verify-neighbor-impact.mjs --run "$evidence/neighbor"
+```
+
+The job wrapper starts a disposable process and its child with a 96 MiB cap, zero swap, eight tasks and a quota of 10% of one core.  Both the worker and supervisor check the kernel limits before the exercise.  Require CPU throttling, a local memory limit event, one attributable child kill, a surviving outside supervisor and collection of the unit.  Exit 42 belongs to the fixture.  The ordinary job registry and resource API still need separate evidence of the stop reason and applied per-job limits.  Keep `productionJobEnforcementVerified` false.
+
+The neighbor run creates separate health and load units.  It samples its own loopback HTTP endpoint once a second during a 60-second baseline, ten minutes of capped CPU pressure and 30 seconds of recovery.  Inspect `neighbor/neighbor-impact.json` for every sample, throttle increments in all ten minutes, OOM counts, both p95 comparisons and confirmed cleanup.  A missed deadline, degraded p95, incomplete run or unconfirmed cleanup fails the check.  Retain unsuccessful runs.  These measurements describe the isolated neighbor only.
+
+## Placement Acceptance
+
+For `headroom-enforced-server`, exercise the reviewed resource apply path and per-job cgroups in a disposable harness.  Record one local OOM event, survival of the harness, the job's memory-limit reason and resource API read-back matching that job's cgroup.  An aggregate cap can kill the harness and cannot establish per-job isolation.
 
 For `mount-loss-root-fallback`, create a throwaway unit from the template with a throwaway root-disk directory.  No mount: start is refused; bind mount: start succeeds; unmount: start is refused again.  From the running test unit attempt writes to `/var/lib`, `/home/jay`, `/dev/shm` and `/tmp`, capturing every outcome.  Never use the live unit.  Remove the throwaway unit, mount and fixture files after capturing evidence.
 
-For `other-apps-unchanged`, use `botfleet-fixture.service` and a separate root under the approved scratch volume.  Agree the neighboring health endpoint and baseline first; record the ten-minute per-second probe distribution and `cpu.stat throttled_usec` / `memory.events oom_kill` deltas.  Stop and remove the fixture after the run.  A gate that reads configuration without this measurement cannot assert unchanged responsiveness.
+For `other-apps-unchanged`, preserve the neighboring endpoint description, baseline and per-second distribution, along with `cpu.stat throttled_usec` and `memory.events oom_kill` deltas.  Record which service was measured and how the disposable load was scoped.  The fixture does not test production neighbors or authorize a change to the live service.
 
 ## Enforcement Labels And Completion
 

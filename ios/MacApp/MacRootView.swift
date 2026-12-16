@@ -40,6 +40,13 @@ public struct MacRootView: View {
             }
         }
         .navigationTitle(session.activeTitle)
+        .sheet(isPresented: $session.isPresentingChatFiles) {
+            if let connection = session.chatFileConnection {
+                MacChatFileLibraryView(connection: connection)
+                    .id(connection)
+            }
+        }
+        .onChange(of: session.chatFileConnection) { _, _ in session.isPresentingChatFiles = false }
         .sheet(isPresented: $session.isPresentingNewRoom) {
             MacNewRoomSheet()
         }
@@ -1051,7 +1058,7 @@ struct MacDetailChatView: View {
                     if session.isViewingNativeThread
                         || session.viewedThreadSendRoute == .perContext
                         || session.viewedThreadSendRoute == .switchThenSend {
-                        MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus)
+                        MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus, onFind: requestFind)
                             .id(target)
                     }
                 } else {
@@ -1060,7 +1067,7 @@ struct MacDetailChatView: View {
                     }
 
                     MacQueuedSendsView()
-                    MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus)
+                    MacComposerBar(target: target, inputText: inputText, inputFocus: $inputFocus, onFind: requestFind)
                         .id(target)
                 }
             } else {
@@ -1695,6 +1702,10 @@ struct MacMessageBubbleView: View {
                             )
                         }
                     }
+                if let reference = MacSavedRecording(message: message, target: target) {
+                    MacSavedRecordingRow(reference: reference)
+                        .padding(.horizontal, isUser ? 11 : 13)
+                }
                 if let clips = message.audio, !clips.isEmpty {
                     MacVoiceClipRow(threadId: threadId, messageId: message.id, clips: clips)
                         .padding(.horizontal, isUser ? 11 : 13)
@@ -1845,12 +1856,14 @@ struct MacReasoningChamberView: View {
 struct MacComposerBar: View {
     @EnvironmentObject private var session: MacSession
     @AppStorage(ComposerReturnKey.defaultsKey) private var returnKeyRaw: String = ComposerReturnKey.defaultValue.rawValue
+    @State private var showsCommands = false
     let target: MacSession.ComposerTarget
     @Binding var inputText: String
     let inputFocus: FocusState<MacConversationInput?>.Binding
+    let onFind: () -> Void
 
     private var canSend: Bool {
-        session.composerTarget == target && session.canSubmitMessage && !emptySideQuestion && (
+        !showsCommands && session.composerTarget == target && session.canSubmitMessage && !emptySideQuestion && (
             !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !session.composerDraft(for: target).attachments.isEmpty
         )
@@ -1901,7 +1914,7 @@ struct MacComposerBar: View {
     }
 
     private func submitComposer(busyDelivery: BusySendMode? = nil) {
-        guard let submission = session.composerSubmission(for: target) else { return }
+        guard !showsCommands, let submission = session.composerSubmission(for: target) else { return }
         if let question = sideQuestion {
             Task {
                 if await session.askSideQuestion(question, to: target) {
@@ -1977,6 +1990,7 @@ struct MacComposerBar: View {
             MacPendingAttachmentStrip(target: target)
 
             HStack(alignment: .bottom, spacing: 9) {
+                MacComposerCommandDiscovery(showsCommands: $showsCommands, draft: inputText, onFind: onFind)
                 MacAttachButton(target: target)
 
                 composerInput

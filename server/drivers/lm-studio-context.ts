@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProviderJson } from "./provider-http.ts";
 
 export const LmStudioContextLengthSchema = z.number().int().positive().optional().catch(undefined);
 const ModelIdSchema = z.string().min(1);
@@ -58,15 +59,15 @@ export async function fetchLmStudioContextWindows(baseUrl: URL, apiKey: string, 
   if (apiKey) headers.set("authorization", `Bearer ${apiKey}`);
   for (const path of ["/api/v1/models", "/api/v0/models"]) {
     try {
-      const response = await fetch(new URL(path, baseUrl.origin), { headers, signal, redirect: "error" });
+      const response = await fetchProvider(new URL(path, baseUrl.origin), { headers, signal });
       if (!response.ok) {
-        await response.body?.cancel().catch(() => undefined);
+        cancelProviderBody(response);
         // A missing v1 endpoint is expected on 0.3.x. Other refusals should
         // not provoke a second authenticated request to the same server.
         if (response.status === 404 || response.status === 405) continue;
         break;
       }
-      const parsed = LmStudioModelListSchema.safeParse(await response.json());
+      const parsed = LmStudioModelListSchema.safeParse(await readProviderJson(response, PROVIDER_MODELS_MAX_BYTES));
       if (!parsed.success) break;
       const windows = lmStudioContextWindows(parsed.data);
       if (windows.size > 0) return windows;

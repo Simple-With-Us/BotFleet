@@ -11,31 +11,10 @@ public enum ComposerSendRecovery {
     public static func shouldRestoreClearedDraft(
         sendSucceeded: Bool,
         clientNonce: String,
-        sentText: String,
-        priorUserMessageIDs: Set<String>,
         transcript: [Message]
     ) -> Bool {
         if sendSucceeded { return false }
-        return !outgoingLineLanded(
-            clientNonce: clientNonce,
-            sentText: sentText,
-            priorUserMessageIDs: priorUserMessageIDs,
-            transcript: transcript
-        )
-    }
-
-    /// True when the outgoing user line is already in the held transcript.
-    public static func outgoingLineLanded(
-        clientNonce: String,
-        sentText: String,
-        priorUserMessageIDs: Set<String>,
-        transcript: [Message]
-    ) -> Bool {
-        for message in transcript where message.role == .user {
-            if message.id == clientNonce || message.queueId == clientNonce { return true }
-            if !priorUserMessageIDs.contains(message.id), message.text == sentText { return true }
-        }
-        return false
+        return !transcript.contains { $0.acknowledgesSend(clientNonce) }
     }
 
     /// Draft text when opening slash commands from the + sheet.

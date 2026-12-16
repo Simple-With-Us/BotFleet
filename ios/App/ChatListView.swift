@@ -105,14 +105,12 @@ struct ChatListView: View {
             selectedChat = nil
         }
         .onChange(of: session.notificationChat) { _, chat in
-            guard let chat else { return }
+            guard chat != nil, let chat = session.consumeNotificationChat() else { return }
             open(chat)
-            session.consumeNotificationChat()
         }
         .task {
-            if let chat = session.notificationChat {
+            if let chat = session.consumeNotificationChat() {
                 open(chat)
-                session.consumeNotificationChat()
             }
         }
 #if DEBUG

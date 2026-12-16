@@ -12791,7 +12791,7 @@ function mayControlUpdates(req: IncomingMessage): boolean {
 
 function json(res: ServerResponse, status: number, body: unknown) {
   const data = JSON.stringify(body);
-  res.writeHead(status, { "content-type": "application/json" });
+  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(data);
 }
 
@@ -14184,6 +14184,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     return json(res, 400, { error: "bad request" });
   }
   const path = url.pathname;
+  // Cover binary replies and early refusals as well as the usual JSON path.
+  if (path === "/api" || path.startsWith("/api/")) res.setHeader("cache-control", "no-store");
   const method = req.method ?? "GET";
   /** scratch for route matches, shared by every `path.match` below */
   let m: RegExpMatchArray | null = null;
@@ -15007,7 +15009,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       };
       res.writeHead(200, {
         "content-type": "text/event-stream",
-        "cache-control": "no-cache",
+        "cache-control": "no-store",
         connection: "keep-alive",
       });
       // Backpressure clears once the socket has drained, whether it was
@@ -15156,7 +15158,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const file = message?.role === "user" ? message.recording?.path.match(/^\/api\/attachments\/([\w-]+\.wav)$/)?.[1] : undefined;
       const stored = file ? readAttachment(file) : null;
       if (!stored || stored.mime !== "audio/wav") return json(res, 404, { error: "no such recording" });
-      res.writeHead(200, { "content-type": "audio/wav", "content-length": String(stored.bytes.byteLength), "cache-control": "private, max-age=31536000, immutable", "x-content-type-options": "nosniff" });
+      res.writeHead(200, { "content-type": "audio/wav", "content-length": String(stored.bytes.byteLength), "x-content-type-options": "nosniff" });
       return res.end(stored.bytes);
     }
 
@@ -15177,7 +15179,6 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         "content-type": message.mime ?? "image/png",
         "content-length": String(bytes.byteLength),
         // a settled message's image never changes
-        "cache-control": "private, max-age=31536000, immutable",
       });
       return res.end(bytes);
     }
@@ -15243,7 +15244,6 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         res.writeHead(200, {
           "content-type": servedContentType(mime),
           "content-length": String(size),
-          "cache-control": "private, max-age=31536000, immutable",
           "x-content-type-options": "nosniff",
           ...(mime === "image/svg+xml"
             ? { "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox" }

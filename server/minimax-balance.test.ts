@@ -2,21 +2,12 @@
 // real (undocumented) API in tests, so global fetch is stubbed before the
 // module loads — same shape as deepseek-balance.test.ts.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PROVIDER_MODELS_MAX_BYTES } from "./drivers/provider-http.ts";
 
-type FetchResponse = {
-  ok: boolean;
-  status: number;
-  json(): Promise<unknown>;
-};
-
-const fetchMock = vi.fn<(input: string | URL, init?: RequestInit) => Promise<FetchResponse>>();
-
-function mockResponse(ok: boolean, status: number, body: unknown): FetchResponse {
-  return { ok, status, json: async () => body };
-}
+const fetchMock = vi.fn<(input: string | URL, init?: RequestInit) => Promise<Response>>();
 
 beforeEach(() => {
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = fetchMock as unknown as typeof fetch;
+  vi.stubGlobal("fetch", fetchMock);
   fetchMock.mockReset();
   // Reset the module-level cache between tests so different (key, url) pairs
   // don't leak across cases.
@@ -24,6 +15,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -98,7 +90,7 @@ describe("getMiniMaxBalance", () => {
 
   it("routes a pay-as-you-go secret key to /account/query_balance", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         available_amount: "12.34",
         cash_balance: "10.00",
         voucher_balance: "2.34",
@@ -121,7 +113,7 @@ describe("getMiniMaxBalance", () => {
   });
 
   it("routes a Token Plan / subscription key to /v1/token_plan/remains and reads 'general' for the headline", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(true, 200, TOKEN_PLAN_FIXTURE));
+    fetchMock.mockResolvedValueOnce(Response.json(TOKEN_PLAN_FIXTURE));
     const mod = await loadModule();
     const result = await mod.getMiniMaxBalance("subscription-token", "https://api.minimax.io/v1");
     const calledUrl = fetchMock.mock.calls[0][0] as string;
@@ -146,7 +138,7 @@ describe("getMiniMaxBalance", () => {
   });
 
   it("maps current_interval_status/current_weekly_status: 1 is active, anything else is unknown (never capped)", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(true, 200, TOKEN_PLAN_FIXTURE));
+    fetchMock.mockResolvedValueOnce(Response.json(TOKEN_PLAN_FIXTURE));
     const mod = await loadModule();
     const result = await mod.getMiniMaxBalance("subscription-token", "https://api.minimax.io/v1");
     expect(result.models?.general?.intervalStatus).toBe("active");
@@ -157,7 +149,7 @@ describe("getMiniMaxBalance", () => {
     // response back.
     mod.invalidateMiniMaxBalance();
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{ ...TOKEN_PLAN_FIXTURE.model_remains[0], current_interval_status: 3, current_weekly_status: undefined }],
         base_resp: { status_code: 0 },
       }),
@@ -171,7 +163,7 @@ describe("getMiniMaxBalance", () => {
   });
 
   it("ignores usage/total counts entirely — never derives a percent from them", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(true, 200, TOKEN_PLAN_FIXTURE));
+    fetchMock.mockResolvedValueOnce(Response.json(TOKEN_PLAN_FIXTURE));
     const mod = await loadModule();
     const result = await mod.getMiniMaxBalance("subscription-token", "https://api.minimax.io/v1");
     // "general" has zero counts and 100% remaining; "video" has non-zero
@@ -187,7 +179,7 @@ describe("getMiniMaxBalance", () => {
     vi.useFakeTimers();
     const now = Date.now();
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [
           {
             model_name: "general",
@@ -209,7 +201,7 @@ describe("getMiniMaxBalance", () => {
 
   it("reports 'capped' status once general's most restrictive window hits zero, unaffected by a capped 'video' row", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [
           { model_name: "general", current_interval_remaining_percent: 0, current_weekly_remaining_percent: 50 },
           { model_name: "video", current_interval_remaining_percent: 0, current_weekly_remaining_percent: 0 },
@@ -225,7 +217,7 @@ describe("getMiniMaxBalance", () => {
 
   it("does not go capped when only an unrelated 'video' row is exhausted", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [
           { model_name: "general", current_interval_remaining_percent: 62, current_weekly_remaining_percent: 40 },
           { model_name: "video", current_interval_remaining_percent: 0, current_weekly_remaining_percent: 0 },
@@ -245,7 +237,7 @@ describe("getMiniMaxBalance", () => {
     // fresh 5-hour interval does not mean the account can place a call
     // when the weekly allowance underneath it is exhausted.
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{ model_name: "general", current_interval_remaining_percent: 100, current_weekly_remaining_percent: 0 }],
         base_resp: { status_code: 0 },
       }),
@@ -259,7 +251,7 @@ describe("getMiniMaxBalance", () => {
 
   it("has no headline when there is no 'general' row, but still keeps the other rows for display", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{ model_name: "video", current_interval_remaining_percent: 85 }],
         base_resp: { status_code: 0 },
       }),
@@ -274,7 +266,7 @@ describe("getMiniMaxBalance", () => {
 
   it("clamps an out-of-range percent defensively without rescaling it", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{ model_name: "general", current_interval_remaining_percent: 142 }],
         base_resp: { status_code: 0 },
       }),
@@ -290,7 +282,7 @@ describe("getMiniMaxBalance", () => {
     // rescaling it to 100% hid the near-cap state precisely when it
     // mattered most. Live-verified integers 0..100, never fractions.
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{ model_name: "general", current_interval_remaining_percent: 1, current_weekly_remaining_percent: 1 }],
         base_resp: { status_code: 0 },
       }),
@@ -304,7 +296,7 @@ describe("getMiniMaxBalance", () => {
 
   it("scales the weekly percent by weekly_boost_permille (a 1500 boost = 1.5x) — matching mmx-cli's own client", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{
           model_name: "general",
           current_interval_remaining_percent: 100,
@@ -323,7 +315,7 @@ describe("getMiniMaxBalance", () => {
 
   it("clamps a boosted weekly percent at 200, never higher", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{
           model_name: "general",
           current_weekly_remaining_percent: 90,
@@ -340,7 +332,7 @@ describe("getMiniMaxBalance", () => {
 
   it("treats a missing or non-positive weekly_boost_permille as a 1.0x factor (no boost)", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{ model_name: "general", current_weekly_remaining_percent: 94 }],
         base_resp: { status_code: 0 },
       }),
@@ -352,7 +344,7 @@ describe("getMiniMaxBalance", () => {
 
   it("uses the balance alert threshold as the near-cap signal", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         available_amount: "4.00",
         balance_alert_switch: true,
         balance_alert_threshold: "5.00",
@@ -365,7 +357,7 @@ describe("getMiniMaxBalance", () => {
   });
 
   it("returns an error snapshot on a non-2xx response", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(false, 401, null));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 401 }));
     const mod = await loadModule();
     const result = await mod.getMiniMaxBalance("sk-api-bad", "https://api.minimax.io");
     expect(result.error).toBe("HTTP 401");
@@ -374,7 +366,7 @@ describe("getMiniMaxBalance", () => {
   });
 
   it("reports a throttled token-plan read without applying an account cap", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(false, 429, { available_amount: 0 }));
+    fetchMock.mockResolvedValueOnce(Response.json({ available_amount: 0 }, { status: 429 }));
     const mod = await loadModule();
     const result = await mod.getMiniMaxBalance("fixture-only", "https://minimax.example.test");
     expect(result).toMatchObject({
@@ -384,9 +376,26 @@ describe("getMiniMaxBalance", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    { status: 200, error: "malformed response" },
+    { status: 429, error: "MiniMax is rate limiting usage requests (HTTP 429)." },
+  ])("cancels a rejected balance body (HTTP $status)", async ({ status, error }) => {
+    const cancel = vi.fn();
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(PROVIDER_MODELS_MAX_BYTES + 1));
+      },
+      cancel,
+    }, { highWaterMark: 0 }), { status }));
+    const mod = await loadModule();
+    await expect(mod.getMiniMaxBalance("subscription-token", "https://api.minimax.io"))
+      .resolves.toMatchObject({ error, source: "unavailable" });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("surfaces the MiniMax base_resp error message when status_code is non-zero", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, { base_resp: { status_code: 1004, status_msg: "invalid api key" } }),
+      Response.json({ base_resp: { status_code: 1004, status_msg: "invalid api key" } }),
     );
     const mod = await loadModule();
     const result = await mod.getMiniMaxBalance("sk-api-bad", "https://api.minimax.io");
@@ -395,7 +404,7 @@ describe("getMiniMaxBalance", () => {
   });
 
   it("falls back to 'unknown' on an unrecognized response shape", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(true, 200, { unrelated: true }));
+    fetchMock.mockResolvedValueOnce(Response.json({ unrelated: true }));
     const mod = await loadModule();
     const result = await mod.getMiniMaxBalance("subscription-token", "https://api.minimax.io");
     expect(result.error).toBe("unrecognized response shape");
@@ -403,7 +412,7 @@ describe("getMiniMaxBalance", () => {
   });
 
   it("strips a /v1 suffix off the configured URL before building the endpoint", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(true, 200, { model_remains: [], base_resp: { status_code: 0 } }));
+    fetchMock.mockResolvedValueOnce(Response.json({ model_remains: [], base_resp: { status_code: 0 } }));
     const mod = await loadModule();
     await mod.getMiniMaxBalance("subscription-token", "https://api.minimaxi.com/v1");
     const calledUrl = fetchMock.mock.calls[0][0] as string;
@@ -415,7 +424,7 @@ describe("getMiniMaxBalance", () => {
     try {
       fetchMock.mockImplementationOnce(
         (_input, init) =>
-          new Promise<FetchResponse>((_resolve, reject) => {
+          new Promise<Response>((_resolve, reject) => {
             init?.signal?.addEventListener("abort", () => {
               const err = new Error("This operation was aborted");
               err.name = "AbortError";
@@ -441,7 +450,7 @@ describe("getMiniMaxBalance", () => {
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
       const percent = url.includes("minimaxi.com") ? 10 : 90;
-      return mockResponse(true, 200, {
+      return Response.json({
         model_remains: [{ model_name: "general", current_interval_remaining_percent: percent }],
         base_resp: { status_code: 0 },
       });
@@ -468,8 +477,8 @@ describe("getMiniMaxBalance", () => {
   });
 
   it("shares one in-flight request across concurrent callers for the SAME (key, url)", async () => {
-    let resolveFetch!: (value: FetchResponse) => void;
-    const pending = new Promise<FetchResponse>((resolve) => {
+    let resolveFetch!: (value: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
       resolveFetch = resolve;
     });
     fetchMock.mockReturnValueOnce(pending);
@@ -477,7 +486,7 @@ describe("getMiniMaxBalance", () => {
     const p1 = mod.getMiniMaxBalance("key-a", "https://api.minimax.io/v1");
     const p2 = mod.getMiniMaxBalance("key-a", "https://api.minimax.io/v1");
     resolveFetch(
-      mockResponse(true, 200, {
+      Response.json({
         model_remains: [{ model_name: "general", current_interval_remaining_percent: 50 }],
         base_resp: { status_code: 0 },
       }),

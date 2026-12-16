@@ -5,6 +5,8 @@ import { startFakeOpenAiServer, type FakeOpenAiServer } from "../testing/fake-op
 import { OpenAICompatDriver, isLocalModelEndpoint, replyWaitTimeoutMs, replyWaitTurnBudget, sentryProviderForUrl, usesUnboundedFetchForReplyWait } from "./openai-compat.ts";
 import { DEFAULT_TURN_LOOP_BUDGET } from "./chat-completions/loop.ts";
 import { VOLATILE_CONTEXT_NOTE_PREFIX } from "./prompt-split.ts";
+import { fetchLmStudioContextWindows } from "./lm-studio-context.ts";
+import { PROVIDER_MODELS_MAX_BYTES } from "./provider-http.ts";
 
 describe("OpenAICompatDriver", () => {
   const savedUrl = process.env.OPENAI_COMPAT_URL;
@@ -711,7 +713,7 @@ describe("OpenAICompatDriver tool steps", () => {
         return Response.json({ data: [{ id: "local/model" }, { id: "loaded-alias" }, { id: "different-model" }] });
       }
       expect(url.pathname).toBe("/api/v1/models");
-      expect(init?.redirect).toBe("error");
+      expect(init?.redirect).toBe("manual");
       return Response.json({ models: [{
         key: "local/model", max_context_length: 131_072,
         loaded_instances: [{ id: "loaded-alias", config: { context_length: 8_192 } }],
@@ -754,6 +756,37 @@ describe("OpenAICompatDriver tool steps", () => {
       expect(instance.models.options).toEqual([{ id: "local-model", label: "local-model", contextWindow: 32_768 }]);
     } finally {
       await instance.dispose();
+    }
+  });
+
+  it.each([307, 429, 200])("refuses an unsafe native metadata response (HTTP %i) without probing the legacy path", async (status) => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (status === 200) {
+          controller.enqueue(new Uint8Array(PROVIDER_MODELS_MAX_BYTES));
+          controller.enqueue(new Uint8Array(1));
+        }
+      },
+      cancel,
+    });
+    const fetchMock = vi.fn(async () => new Response(body, {
+      status,
+      headers: { location: "/other-path" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const signal = new AbortController().signal;
+    try {
+      const windows = await fetchLmStudioContextWindows(new URL("http://127.0.0.1:1234/v1"), "synthetic-key", signal);
+      expect(windows.size).toBe(0);
+      expect(fetchMock).toHaveBeenCalledExactlyOnceWith(new URL("http://127.0.0.1:1234/api/v1/models"), expect.objectContaining({
+        headers: new Headers({ authorization: "Bearer synthetic-key" }),
+        redirect: "manual",
+        signal,
+      }));
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

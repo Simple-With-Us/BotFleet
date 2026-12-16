@@ -22,19 +22,40 @@ struct MacBotAvatar: View {
         TVFaceOneFilePacks.companionBase(host: session.host, port: session.port)
     }
 
+    /// The coarse expression from the row, upgraded when the visible transcript
+    /// has a tool still running. The chat views keep passing the coarse face,
+    /// so this is the only place the Mac avatar learns the tool.
+    private var drawnExpression: MacMascotExpression {
+        if expression == .sleeping || expression == .poweringDown {
+            return expression
+        }
+        let last = session.state.visibleTranscript(
+            forThread: bot.threadId,
+            activeLeafId: bot.activeLeafId
+        ).last
+        if let name = ActivityFace.liveStateName(
+            kind: last?.kind.rawValue ?? "",
+            toolName: last?.tool?.name,
+            ok: last?.tool?.ok
+        ), let live = MacMascotExpression(rawValue: name) {
+            return live
+        }
+        return expression
+    }
+
     var body: some View {
         Group {
             if usesTVFace {
                 MacTVFaceAvatar(
                     color: bot.color,
-                    state: expression.rawValue,
+                    state: drawnExpression.rawValue,
                     size: size,
                     animated: animated,
-                    fallbackSymbol: expression.symbolName,
+                    fallbackSymbol: drawnExpression.symbolName,
                     companionBase: companionBase
                 )
             } else {
-                Image(systemName: expression.symbolName)
+                Image(systemName: drawnExpression.symbolName)
                     .resizable()
                     .scaledToFit()
                     .frame(width: max(12, size - 4), height: max(12, size - 4))
@@ -46,7 +67,7 @@ struct MacBotAvatar: View {
             }
         }
         .frame(width: size, height: size)
-        .help(expression.displayLabel)
+        .help(drawnExpression.displayLabel)
         .accessibilityHidden(true)
     }
 }

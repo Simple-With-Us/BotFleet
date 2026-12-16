@@ -440,6 +440,14 @@ public enum APIError: Error, LocalizedError, Sendable {
         return false
     }
 
+    /// The request could have reached the host before the response failed.
+    public var isAmbiguousSendFailure: Bool {
+        switch self {
+        case .transport, .status(code: 502, message: _), .status(code: 504, message: _): return true
+        default: return false
+        }
+    }
+
     public var isNotFound: Bool {
         if case let .status(code, _) = self { return code == 404 }
         return false
@@ -1676,9 +1684,11 @@ public struct CompanionClient: Sendable {
         idempotencyKey: String,
         recording: IncomingRecording? = nil,
         busyDelivery: String? = nil,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         if let busyDelivery { body["busyDelivery"] = busyDelivery }
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
@@ -1702,9 +1712,11 @@ public struct CompanionClient: Sendable {
         toBot botId: String,
         otherThread threadId: String,
         idempotencyKey: String,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
-        let body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        var body: [String: Any] = ["text": text, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         return try await sendIdempotent(
             try makeRequest("POST", "/api/bots/\(botId)/threads/\(threadId)/messages", body: body),
             as: SendMessageResult.self,
@@ -1736,6 +1748,48 @@ public struct CompanionClient: Sendable {
         return data
     }
 
+    /// The Mac requests only the existing recording on the displayed message.
+    /// Stream it with a hard limit and reject redirects, including within a host.
+    public func recording(for reference: MacSavedRecording) async throws -> Data {
+        let origin: URL
+        switch reference.target.address.host {
+        case .thisMac(let value), .server(_, _, let value): origin = value
+        case .nativeThisMac: throw APIError.badURL
+        }
+        let path = "/api/threads/\(reference.target.threadId)/messages/\(reference.messageID)/recording"
+        var request = try makeRequest("GET", path)
+        guard let url = request.url, try HostOrigin(origin.absoluteString).contains(url) else {
+            throw SavedHostError.differentOrigin
+        }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (bytes, response) = try await session.bytes(for: request, delegate: RecordingRedirectPolicy())
+        defer { bytes.task.cancel() }
+        try Self.check(response, Data())
+        let invalid = APIError.transport("The saved recording could not be played.")
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.mimeType == "audio/wav", http.expectedContentLength <= Int64(ChatAttachments.fileMaxBytes) else {
+            throw invalid
+        }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < ChatAttachments.fileMaxBytes else { throw invalid }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        guard MacSavedRecording.isWAV(data) else { throw invalid }
+        return data
+    }
+
+    private final class RecordingRedirectPolicy: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
     public func reviewRecording(threadId: String, messageId: String, correction: String, comment: String) async throws -> Message {
         try await send(try makeRequest("PATCH", "/api/threads/\(threadId)/messages/\(messageId)/recording-review", body: [
             "correction": correction, "comment": comment,
@@ -1760,9 +1814,11 @@ public struct CompanionClient: Sendable {
         threadId: String,
         idempotencyKey: String,
         recording: IncomingRecording? = nil,
+        clientNonce: String? = nil,
         retryOnTransportFailure: Bool = true
     ) async throws -> SendMessageResult {
         var body: [String: Any] = ["text": text, "threadId": threadId, "idempotencyKey": idempotencyKey]
+        if let clientNonce { body["clientNonce"] = clientNonce }
         if let recording {
             body["recording"] = ["path": recording.path, "mime": recording.mime,
                                  "transcript": recording.transcript, "engine": recording.engine]
