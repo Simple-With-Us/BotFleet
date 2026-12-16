@@ -178,12 +178,14 @@ interface PendingApproval {
   /** Set when `approval/updated` moved the stage after presentation.  The
    *  human's answer to the old presentation is re-asked, not forwarded. */
   supersededRequirement: RequirementId | null;
-  /** MSP's own ids, so a refusal can be mapped back to the human's choice. */
   availableChoices: ApprovalChoice[];
+  /** The exact MSP choice IDs offered on the ACP presentation. */
+  presentedChoices: PresentedChoice[];
   /** Titles we showed, so `approval/resolved` can close the right tool call. */
   toolCallId: string;
   title: string;
   sessionId: string;
+  prompt: PendingPrompt | null;
   rawArgs?: { command?: string };
   /** 0 is the first presentation.  A re-ask bumps it so the new ACP request id
    *  does not collide with the one the human already answered. */
@@ -226,7 +228,12 @@ let currentSessionId: string | null = null;
 
 /** The ACP `session/prompt` request waiting for a turn to end.  At most one is
  *  outstanding, which is what ACP's own single-threaded prompt loop expects. */
-let pendingPrompt: { id: string | number } | null = null;
+interface PendingPrompt {
+  id: string | number;
+  sessionId?: string;
+}
+
+let pendingPrompt: PendingPrompt | null = null;
 
 const approvals = new Map<string, PendingApproval>();
 
@@ -254,75 +261,61 @@ function sameRequirement(left: RequirementId | undefined, right: RequirementId |
   return requirementToken(left) === requirementToken(right);
 }
 
-function choiceIdOf(choice: ApprovalChoice): string {
-  return choice.choiceId ?? choice.id ?? "";
+const ACP_CHOICES = [
+  { decision: "once", scope: "once", option: { optionId: "allow", name: "Allow once", kind: "allow_once" } },
+  { decision: "session", scope: "session", option: { optionId: "allow-session", name: "Allow for this session", kind: "allow_always" } },
+  { decision: "persistent", scope: "localPersistent", option: { optionId: "allow-always", name: "Always allow", kind: "allow_always" } },
+  { decision: "deny", scope: "once", option: { optionId: "reject", name: "Reject", kind: "reject_once" } },
+] as const;
+
+type ApprovalDecision = (typeof ACP_CHOICES)[number]["decision"];
+interface PresentedChoice {
+  choiceId: string;
+  option: PermissionOption;
 }
 
-function isDenyChoice(choice: ApprovalChoice): boolean {
-  const decision = choice.decision ?? "";
-  const id = choiceIdOf(choice);
-  if (decision === "denied" || decision === "deniedPolicyAmendment" || decision === "abort") return true;
-  if (id === "deny" || id === "reject") return true;
-  if (id.startsWith("deny") || id.startsWith("reject")) return true;
-  return false;
-}
-
-function isAllowChoice(choice: ApprovalChoice): boolean {
-  if (isDenyChoice(choice)) return false;
-  const decision = choice.decision ?? "";
-  const id = choiceIdOf(choice);
-  if (decision.startsWith("approved")) return true;
-  if (id === "allow" || id.startsWith("allow")) return true;
-  return false;
-}
-
-function isBroadAllow(choice: ApprovalChoice): boolean {
-  if (!isAllowChoice(choice)) return false;
-  const id = choiceIdOf(choice);
-  const scope = choice.scope ?? "";
-  const decision = choice.decision ?? "";
-  if (scope === "session" || scope === "localPersistent") return true;
-  if (decision === "approvedForSession" || decision === "approvedPolicyAmendment") return true;
-  if (id.includes("always") || id.includes("session") || id.includes("policy")) return true;
-  return false;
-}
-
-function isOnceAllow(choice: ApprovalChoice): boolean {
-  if (!isAllowChoice(choice)) return false;
-  const id = choiceIdOf(choice);
-  const scope = choice.scope ?? "";
-  const decision = choice.decision ?? "";
-  if (scope === "once" || decision === "approved") return true;
-  if (id === "allow" || id.includes("once")) return true;
-  return false;
-}
-
-/** ACP mints `allow` / `allow-always` / `reject`.  MSP accepts only a `choiceId`
- *  from the server menu, and a constructed id is refused.  Map the human's
- *  option onto that menu, and fall back to the nearest safe entry on it. */
-function mspChoiceIdForAcpOption(optionId: string, choices: ApprovalChoice[]): string {
-  const denies = choices.filter((choice) => isDenyChoice(choice) && choiceIdOf(choice).length > 0);
-  const allows = choices.filter((choice) => isAllowChoice(choice) && choiceIdOf(choice).length > 0);
-  if (optionId === "reject" || optionId.startsWith("reject")) {
-    const chosen = denies[0];
-    // No deny on the menu: do not substitute an allow.  MSP refuses an unknown
-    // id, which leaves the tool pending instead of granting it.
-    return chosen ? choiceIdOf(chosen) : "deny";
+function legacyDecision(id: string): ApprovalDecision | undefined {
+  switch (id) {
+    case "allow": case "allow_once": case "allow-once": return "once";
+    case "allow_session": case "allow-session": return "session";
+    case "allow_always": case "allow-always": return "persistent";
+    case "deny": case "reject": case "deny_once": case "reject_once": case "reject-once": return "deny";
+    default: return undefined;
   }
-  if (optionId === "allow-always") {
-    const chosen = allows.find(isBroadAllow) ?? allows[0];
-    return chosen ? choiceIdOf(chosen) : "allow";
-  }
-  const chosen = allows.find(isOnceAllow) ?? allows[0];
-  return chosen ? choiceIdOf(chosen) : "allow";
 }
 
-function acpPermissionOptions(): PermissionOption[] {
-  return [
-    { optionId: "allow", name: "Allow", kind: "allow_once" },
-    { optionId: "allow-always", name: "Always allow", kind: "allow_always" },
-    { optionId: "reject", name: "Reject", kind: "reject_once" },
-  ];
+function classifyChoice(choice: ApprovalChoice, id: string): ApprovalDecision | undefined {
+  const legacy = legacyDecision(id);
+  let decision: ApprovalDecision | undefined;
+  switch (choice.decision) {
+    case undefined: decision = legacy; break;
+    case "approved": decision = "once"; break;
+    case "approvedForSession": decision = "session"; break;
+    case "approvedPolicyAmendment": decision = "persistent"; break;
+    case "denied": case "abort": decision = "deny"; break;
+    default: return undefined;
+  }
+  const expected = ACP_CHOICES.find((entry) => entry.decision === decision);
+  if (!expected || (choice.scope !== undefined && choice.scope !== expected.scope)) return undefined;
+  // An opaque ID is just a reference. A known legacy ID that contradicts
+  // the structured decision is ambiguous, regardless of its display label.
+  return legacy === undefined || legacy === decision ? decision : undefined;
+}
+
+function offeredChoices(choices: ApprovalChoice[]): PresentedChoice[] {
+  const classified = choices.flatMap((choice) => {
+    const id = choice?.choiceId ?? choice?.id;
+    // MSP JSON is an external boundary and only opaque string IDs are usable.
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof
+    if (typeof id !== "string" || !id || id.trim() !== id || Buffer.byteLength(id) > 1024
+      || /[\p{Cc}]/u.test(id) || (choice.choiceId !== undefined && choice.id !== undefined && choice.id !== id)) return [];
+    if (choices.filter((candidate) => candidate?.choiceId === id || candidate?.id === id).length !== 1) return [];
+    return [{ choiceId: id, decision: classifyChoice(choice, id) }];
+  });
+  return ACP_CHOICES.flatMap(({ decision, option }) => {
+    const matches = classified.filter((candidate) => candidate.decision === decision);
+    return matches.length === 1 ? [{ choiceId: matches[0].choiceId, option }] : [];
+  });
 }
 
 function permissionWireId(pending: PendingApproval): string {
@@ -343,7 +336,7 @@ function permissionRequestMessage(pending: PendingApproval): JsonRpcMessage {
         kind: "other",
         rawInput: pending.rawArgs,
       },
-      options: acpPermissionOptions(),
+      options: pending.presentedChoices.map((choice) => choice.option),
     },
   };
 }
@@ -415,7 +408,7 @@ export function translateAcpToMsp(message: JsonRpcMessage): JsonRpcMessage[] {
       // ACP resolves this request when the turn ends;  MSP does not, so the id
       //  is parked in `pendingPrompt` and answered from `turn/completed`.
       if (message.id !== undefined && message.id !== null) {
-        pendingPrompt = { id: message.id };
+        pendingPrompt = { id: message.id, sessionId: params.sessionId ?? currentSessionId ?? undefined };
       }
       return [
         {
@@ -527,9 +520,9 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
     }
 
     case "approval/request": {
-      const sessionId = String(params.sessionId ?? currentSessionId ?? "");
+      const sessionId = String(params.sessionId ?? pendingPrompt?.sessionId ?? currentSessionId ?? "");
       const approvalId = String(params.approvalId ?? "");
-      const choices = params.availableChoices ?? [];
+      const choices = Array.isArray(params.availableChoices) ? params.availableChoices : [];
       const toolName = String(params.toolName ?? params.subject ?? "tool");
       const toolCallId = String(params.toolCallId ?? approvalId);
       const requirementId = params.currentRequirementId ?? "";
@@ -540,18 +533,18 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
         requirementId,
         supersededRequirement: null,
         availableChoices: choices,
+        presentedChoices: offeredChoices(choices),
         toolCallId,
         title,
         sessionId,
+        prompt: pendingPrompt,
         rawArgs: params.rawArgs,
         generation: 0,
         decisionStatus: null,
       };
       approvals.set(approvalId, pending);
 
-      // ACP options carry a `kind` the core matches on a prefix:  it looks for
-      //  `allow*` and `reject*` and refuses to guess otherwise, so both are
-      //  always offered and the chosen id maps back to MSP's own choice.
+      // Only offer the scopes the current MSP requirement can actually honor.
       return [
         {
           jsonrpc: "2.0",
@@ -579,12 +572,18 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
       const approvalId = String(params.approvalId ?? "");
       const pending = approvals.get(approvalId);
       const requirementId = params.currentRequirementId;
-      if (pending && params.availableChoices) pending.availableChoices = params.availableChoices;
-      if (pending && requirementId !== undefined && !sameRequirement(requirementId, pending.requirementId)) {
+      if (!pending) return [];
+      if (pending.supersededRequirement !== null
+        && (requirementId === undefined || sameRequirement(requirementId, pending.requirementId))) return [];
+      if (requirementId !== undefined && !sameRequirement(requirementId, pending.supersededRequirement ?? pending.requirementId)) {
         pending.supersededRequirement = requirementId;
+        pending.availableChoices = [];
         log(
           `approval ${approvalId} moved to requirement ${requirementToken(requirementId)} while presented under ${requirementToken(pending.requirementId)}`,
         );
+      }
+      if (params.availableChoices !== undefined) {
+        pending.availableChoices = Array.isArray(params.availableChoices) ? params.availableChoices : [];
       }
       return [];
     }
@@ -651,16 +650,36 @@ export function translatePermissionAnswer(approvalId: string, message: JsonRpcMe
     pending.supersededRequirement = null;
     pending.generation += 1;
     pending.decisionStatus = null;
+    pending.presentedChoices = offeredChoices(pending.availableChoices);
     return { toMsp: [], toAcp: [permissionRequestMessage(pending)] };
   }
   if (pending.decisionStatus) return { toMsp: [], toAcp: [] };
 
   const outcome = message.result?.outcome;
-  const optionId = !outcome || outcome.outcome !== "selected" ? "reject" : String(outcome.optionId ?? "allow");
-  const choiceId = mspChoiceIdForAcpOption(optionId, pending.availableChoices);
-  const rejected = optionId === "reject" || optionId.startsWith("reject");
+  const current = offeredChoices(pending.availableChoices);
+  const presented = outcome?.outcome === "selected"
+    ? pending.presentedChoices.find((choice) => choice.option.optionId === outcome.optionId)
+    : undefined;
+  const selected = presented && current.find((choice) =>
+    choice.choiceId === presented.choiceId && choice.option.optionId === presented.option.optionId);
+  const choice = selected ?? current.find(({ option }) => option.kind === "reject_once");
+  const rejected = !selected || selected.option.kind === "reject_once";
   pending.decisionStatus = rejected ? "failed" : "completed";
-  const sessionId = pending.sessionId || currentSessionId || "";
+  const sessionId = pending.sessionId;
+  if (!sessionId) {
+    pending.decisionStatus = "failed";
+    if (!pendingPrompt || pendingPrompt !== pending.prompt) return { toMsp: [], toAcp: [] };
+    const { id } = pendingPrompt;
+    pendingPrompt = null;
+    return {
+      toMsp: [],
+      toAcp: [{ jsonrpc: "2.0", id, error: { code: -32603, message: "Muse approval has no session identity" } }],
+    };
+  }
+  if (!choice) {
+    // The existing MSP cancel command ends the waiting turn without inventing a choice ID.
+    return { toMsp: translateAcpToMsp({ method: "session/cancel", params: { sessionId } }), toAcp: [] };
+  }
   return {
     toMsp: [
       {
@@ -673,7 +692,7 @@ export function translatePermissionAnswer(approvalId: string, message: JsonRpcMe
           // Always the requirement this decision was granted under.
           requirementId: pending.requirementId,
           sessionId,
-          choiceId,
+          choiceId: choice.choiceId,
           feedback: rejected ? "declined" : "allowed",
         },
       },

@@ -191,8 +191,6 @@ describe("MSP to ACP", () => {
   });
 
   it("announces a tool call and asks for permission, both with allow and reject options", () => {
-    // BotFleet's core looks for an option whose `kind` starts with `allow` or
-    // `reject` and refuses to guess, so both must always be present.
     const [update, request] = translateMspToAcp({
       jsonrpc: "2.0",
       method: "approval/request",
@@ -209,9 +207,7 @@ describe("MSP to ACP", () => {
     });
     expect(update?.params?.update?.sessionUpdate).toBe("tool_call");
     expect(request.method).toBe("session/request_permission");
-    const kinds = (request.params?.options ?? []).map((option) => option.kind);
-    expect(kinds.some((k: string) => k.startsWith("allow"))).toBe(true);
-    expect(kinds.some((k: string) => k.startsWith("reject"))).toBe(true);
+    expect(request.params?.options?.map((option) => option.kind)).toEqual(["allow_once", "reject_once"]);
   });
 
   it.each(["ap#segment", "ap#1", "ap#0", "ap#01", "ap%23#2", "ap#part#3", "ap-é#4"])(
@@ -225,7 +221,7 @@ describe("MSP to ACP", () => {
       expect(permissionRequestId(initial.id)).toBe(approvalId);
       translateMspToAcp({
         jsonrpc: "2.0", method: "approval/updated",
-        params: { approvalId, currentRequirementId: "req-2" },
+        params: { approvalId, currentRequirementId: "req-2", availableChoices: [{ id: "allow" }] },
       });
       const answer = (id: string | number | null | undefined) => ({
         jsonrpc: "2.0", id, result: { outcome: { outcome: "selected", optionId: "allow" } },
@@ -252,7 +248,10 @@ describe("MSP to ACP", () => {
     const other = ask("collision");
     // Exercise the producer/parser round-trip without assuming an encoding.
     expect(permissionRequestId(bare.id)).toBe("collision#1");
-    translateMspToAcp({ jsonrpc: "2.0", method: "approval/updated", params: { approvalId: "collision", currentRequirementId: "req-2" } });
+    translateMspToAcp({
+      jsonrpc: "2.0", method: "approval/updated",
+      params: { approvalId: "collision", currentRequirementId: "req-2", availableChoices: [{ id: "allow" }] },
+    });
     const answer = (id: string | number | null | undefined) => ({
       jsonrpc: "2.0", id, result: { outcome: { outcome: "selected", optionId: "allow" } },
     });
@@ -399,6 +398,7 @@ describe("MSP to ACP", () => {
     const choices = [
       { choiceId: "allow_once", decision: "approved", scope: "once", label: "Allow once" },
       { choiceId: "allow_session", decision: "approvedForSession", scope: "session", label: "Always" },
+      { choiceId: "opaque-rule", decision: "approvedPolicyAmendment", scope: "localPersistent", label: "Remember" },
       { choiceId: "deny", decision: "denied", scope: "once", label: "Deny" },
     ];
     const ask = (approvalId: string) => {
@@ -425,10 +425,134 @@ describe("MSP to ACP", () => {
 
     ask("ap-once");
     expect(answer("ap-once", "allow").toMsp[0]?.params?.choiceId).toBe("allow_once");
+    ask("ap-session");
+    expect(answer("ap-session", "allow-session").toMsp[0]?.params?.choiceId).toBe("allow_session");
     ask("ap-always");
-    expect(answer("ap-always", "allow-always").toMsp[0]?.params?.choiceId).toBe("allow_session");
+    expect(answer("ap-always", "allow-always").toMsp[0]?.params?.choiceId).toBe("opaque-rule");
     ask("ap-deny");
     expect(answer("ap-deny", "reject").toMsp[0]?.params?.choiceId).toBe("deny");
+  });
+
+  it("does not advertise or emulate a one-time decision on a standing-only grant menu", () => {
+    const approvalId = "standing-only";
+    const [, request] = translateMspToAcp({
+      jsonrpc: "2.0", method: "approval/request",
+      params: {
+        sessionId: "sess-standing", approvalId,
+        currentRequirementId: { approvalId, sourceIndex: 0 },
+        availableChoices: [
+          { choiceId: "opaque-session", decision: "approvedForSession", scope: "session", label: "Allow once" },
+          { choiceId: "opaque-refusal", decision: "denied", scope: "once", label: "Decline" },
+        ],
+      },
+    });
+    expect(request.params?.options).toEqual([
+      { optionId: "allow-session", name: "Allow for this session", kind: "allow_always" },
+      { optionId: "reject", name: "Reject", kind: "reject_once" },
+    ]);
+    const effect = translatePermissionAnswer(approvalId, {
+      id: request.id, result: { outcome: { outcome: "selected", optionId: "allow" } },
+    });
+    expect(effect.toMsp).toHaveLength(1);
+    expect(effect.toMsp[0]).toMatchObject({
+      method: "approval/decide", params: { approvalId, choiceId: "opaque-refusal", feedback: "declined" },
+    });
+  });
+
+  it.each([
+    ["missing menu", [], "allow"],
+    ["description only", [{ choiceId: "opaque", label: "Allow once" }], "allow"],
+    ["conflicting scope", [{ choiceId: "opaque", decision: "approved", scope: "session" }], "allow"],
+    ["legacy standing ID", [{ choiceId: "allow_always", decision: "approved", scope: "once" }], "allow"],
+    ["two one-time options", [
+      { choiceId: "opaque1", decision: "approved", scope: "once" },
+      { choiceId: "opaque2", decision: "approved", scope: "once" },
+    ], "allow"],
+    ["shared choice ID", [
+      { choiceId: "shared", decision: "approved", scope: "once" },
+      { choiceId: "shared", decision: "approvedForSession", scope: "session" },
+    ], "allow"],
+    ["unknown ACP option", [{ choiceId: "allow_once" }], "allow-unknown"],
+    ["missing ACP option", [{ choiceId: "allow_once" }], undefined],
+  ] as const)("cancels the exact MSP turn without a grant for %s", (title, availableChoices, optionId) => {
+    const approvalId = title;
+    const [, request] = translateMspToAcp({
+      jsonrpc: "2.0", method: "approval/request",
+      params: { sessionId: "affected-session", approvalId, currentRequirementId: "current", availableChoices: [...availableChoices] },
+    });
+    const answer = { id: request.id, result: { outcome: { outcome: "selected", optionId } } };
+    const effect = translatePermissionAnswer(approvalId, answer);
+    expect(effect.toMsp).toHaveLength(1);
+    expect(effect.toMsp[0]).toMatchObject({ method: "turn/cancel", params: { sessionId: "affected-session" } });
+    expect(translatePermissionAnswer(approvalId, answer)).toEqual({ toMsp: [], toAcp: [] });
+    const [closed] = translateMspToAcp({ method: "approval/resolved", params: { approvalId, sessionId: "affected-session" } });
+    expect(closed.params?.update).toMatchObject({ sessionUpdate: "tool_call_update", status: "failed" });
+  });
+
+  it("does not substitute a different one-time choice after the menu refreshes", () => {
+    const approvalId = "changed-menu";
+    const [, request] = translateMspToAcp({
+      method: "approval/request",
+      params: {
+        sessionId: "s", approvalId, currentRequirementId: "same-stage",
+        availableChoices: [{ choiceId: "first", decision: "approved", scope: "once" }],
+      },
+    });
+    translateMspToAcp({
+      method: "approval/updated",
+      params: {
+        approvalId, currentRequirementId: "same-stage",
+        availableChoices: [{ choiceId: "replacement", decision: "approved", scope: "once" }],
+      },
+    });
+    expect(translatePermissionAnswer(approvalId, {
+      id: request.id, result: { outcome: { outcome: "selected", optionId: "allow" } },
+    }).toMsp[0]?.method).toBe("turn/cancel");
+  });
+
+  it("does not reuse old choices on a refreshed requirement that has no menu", () => {
+    const approvalId = "stage-without-choices";
+    const [, request] = translateMspToAcp({
+      method: "approval/request",
+      params: {
+        sessionId: "s", approvalId, currentRequirementId: "old-stage",
+        availableChoices: [{ choiceId: "allow_once" }],
+      },
+    });
+    translateMspToAcp({ method: "approval/updated", params: { approvalId, currentRequirementId: "new-stage" } });
+    translateMspToAcp({
+      method: "approval/updated",
+      params: { approvalId, currentRequirementId: "old-stage", availableChoices: [{ choiceId: "allow_once" }] },
+    });
+    const first = translatePermissionAnswer(approvalId, {
+      id: request.id, result: { outcome: { outcome: "selected", optionId: "allow" } },
+    });
+    expect(first.toMsp).toEqual([]);
+    expect(first.toAcp[0]?.params?.options).toEqual([]);
+    expect(translatePermissionAnswer(approvalId, {
+      id: first.toAcp[0]?.id, result: { outcome: { outcome: "selected", optionId: "allow" } },
+    }).toMsp[0]?.method).toBe("turn/cancel");
+  });
+
+  it("fails the original ACP prompt when no MSP session identifies the approval", () => {
+    const approvalId = "missing-session";
+    translateAcpToMsp(acpPrompt("prompt-without-session", ""));
+    const [, request] = translateMspToAcp({
+      method: "approval/request",
+      params: {
+        sessionId: "", approvalId, currentRequirementId: "stage",
+        availableChoices: [{ choiceId: "allow_once" }],
+      },
+    });
+    const effect = translatePermissionAnswer(approvalId, {
+      id: request.id, result: { outcome: { outcome: "selected", optionId: "allow" } },
+    });
+    expect(effect.toMsp).toEqual([]);
+    expect(effect.toAcp).toEqual([{
+      jsonrpc: "2.0", id: "prompt-without-session",
+      error: { code: -32603, message: "Muse approval has no session identity" },
+    }]);
+    expect(translateMspToAcp({ method: "turn/completed", params: { terminal: "cancelled" } })).toEqual([]);
   });
 
   it("still decides when a refresh repeats the requirement the human was shown", () => {

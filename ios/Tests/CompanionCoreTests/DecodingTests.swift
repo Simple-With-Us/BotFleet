@@ -491,7 +491,28 @@ final class DecodingTests: XCTestCase {
         let card = try XCTUnwrap(message.card)
         XCTAssertFalse(card.isPermission)
         XCTAssertEqual(card.responseBehavior(for: "Anything"), "answer")
+        XCTAssertEqual(card.responseBehavior(for: "Reject"), "answer")
+        XCTAssertEqual(card.responseBehavior(for: "No, let me explain."), "answer")
         XCTAssertEqual(card.displayChoice(for: "Always allow"), "Always allow")
+    }
+
+    func testInAppPermissionRecognizesRefusalAliasesWithoutDefaultingToAllow() throws {
+        let json = #"""
+        {"title":"Approval","subtitle":"Open a fixture","options":["Allow","Always allow","Reject"],"requestId":"muse-approval","tool":"read"}
+        """#
+        let card = try JSONDecoder().decode(OptionCard.self, from: Data(json.utf8))
+        for choice in ["Reject", " rEjEcT ", "Reject once", "No", "Deny", "Deny once"] {
+            XCTAssertEqual(card.responseBehavior(for: choice), "deny", choice)
+            XCTAssertTrue(OptionCard.isRefusal(choice), choice)
+        }
+        for choice in ["Allow", "Allow once", "Approve", "Approve once", "Yes", "Always allow"] {
+            XCTAssertEqual(card.responseBehavior(for: choice), "allow", choice)
+            XCTAssertFalse(OptionCard.isRefusal(choice), choice)
+        }
+        for choice in ["", "Continue", "Always reject", "Allow this session", "Reject and Stop", "Maybe"] {
+            XCTAssertNil(card.responseBehavior(for: choice), choice)
+            XCTAssertFalse(OptionCard.isRefusal(choice), choice)
+        }
     }
 
     func testDecodesAMessageThatGainedAFieldWeDoNotKnow() throws {
