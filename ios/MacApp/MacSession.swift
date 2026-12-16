@@ -96,6 +96,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
+    @Published var isPresentingChatFiles = false
     @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
     private var historicalImageCache: [String: Data] = [:]
     @Published public var isSending: Bool = false
@@ -602,6 +603,67 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     var composerTarget: ComposerTarget? {
         targetForComposer(threadId: activeThreadId)
+    }
+
+    var chatFileConnection: MacChatFileConnection? {
+        guard status.isConnected, let composerHost, harnessClient != nil || nativeChat != nil else { return nil }
+        return MacChatFileConnection(generation: connectionGeneration, host: composerHost)
+    }
+
+    var chatFileConversations: [MacChatFileConversation] {
+        guard let connection = chatFileConnection else { return [] }
+        return MacChatFileConversation.authorized(bots: state.bots, rooms: state.rooms, connection: connection)
+    }
+
+    private func requireChatFileConversation(_ target: ComposerTarget) throws -> MacChatFileConversation {
+        try Task.checkCancellation()
+        guard chatFileConnection?.owns(target) == true,
+              let conversation = chatFileConversations.first(where: { $0.target == target }) else { throw CancellationError() }
+        return conversation
+    }
+
+    func chatFileHistoryPage(for target: ComposerTarget, before: String?) async throws -> (messages: [Message], hasMore: Bool) {
+        _ = try requireChatFileConversation(target)
+        if let before, !Self.isTranscriptRouteID(before) { throw CancellationError() }
+        let page: ThreadPage
+        if let nativeChat {
+            if let before {
+                page = try await nativeChat.olderTranscript(threadId: target.threadId, before: before)
+            } else {
+                let recent = try await nativeChat.recentTranscript(threadId: target.threadId)
+                _ = try requireChatFileConversation(target)
+                return recent
+            }
+        } else if let client = harnessClient {
+            page = try await client.messages(threadId: target.threadId, before: before, limit: 50)
+        } else {
+            throw CancellationError()
+        }
+        _ = try requireChatFileConversation(target)
+        return (page.messages, page.hasMore == true)
+    }
+
+    /// Validate the stored occurrence again, then open its conversation passively.
+    func openChatFileConversation(_ item: MacChatFileItem) async throws {
+        let target = item.id.target
+        _ = try requireChatFileConversation(target)
+        let page: ThreadPage
+        if let nativeChat {
+            page = try await nativeChat.transcript(threadId: target.threadId, around: item.id.messageID, limit: 5)
+        } else if let client = harnessClient {
+            page = try await client.messages(threadId: target.threadId, around: item.id.messageID, limit: 5)
+        } else {
+            throw CancellationError()
+        }
+        let conversation = try requireChatFileConversation(target)
+        guard item.isStillReferenced(in: page.messages, conversation: conversation) else {
+            throw ConversationFindError.missingMessage
+        }
+        waitingThreadPin.clear()
+        selectedThreadId = nil
+        selection = .bot(conversation.botID)
+        selectedThreadId = target.threadId
+        syncViewedThreadPin()
     }
 
     func composerDraft(for target: ComposerTarget) -> MacComposerDraft {

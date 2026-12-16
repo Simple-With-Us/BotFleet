@@ -180,6 +180,11 @@ struct BotFleetMacApp: App {
                 }
                 .disabled(!session.canExportFiles)
                 .help("Save the fleet’s conversations as a file")
+                Button("Chat Files…") {
+                    session.isPresentingChatFiles = true
+                }
+                .disabled(session.chatFileConnection == nil)
+                .help("Find attachments in bot conversations")
                 Divider()
                 Button("Open Data Folder") {
                     session.openDataFolder()
