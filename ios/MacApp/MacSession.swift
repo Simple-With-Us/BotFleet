@@ -3739,11 +3739,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     func downloadAttachment(_ file: ConversationAttachment, for target: ComposerTarget) async throws -> Data {
         func current() -> Bool {
             guard !Task.isCancelled, composerTarget == target, status.isConnected,
-                  target.threadId.utf8.elementsEqual(file.threadID.utf8), let route = documentFeedbackRoute(for: target),
-                  let rows = state.messages[target.threadId], file.isCurrent(in: rows) else { return false }
-            if state.conversationBranchesSupported, let leafID = route.activeLeafID,
-               !rows.contains(where: { $0.id.utf8.elementsEqual(leafID.utf8) }) { return false }
-            return file.isCurrent(in: state.visibleTranscript(forThread: target.threadId, activeLeafId: route.activeLeafID))
+                  target.threadId.utf8.elementsEqual(file.threadID.utf8),
+                  let route = documentFeedbackRoute(for: target) else { return false }
+            switch route.destination {
+            case .activeBot: return file.isCurrent(in: state, scope: .primary(activeLeafID: route.activeLeafID))
+            case .retainedBot, .room: return file.isCurrent(in: state, scope: .roomOrRetained)
+            }
         }
         guard current() else { throw ConversationAttachmentError.unavailable }
         let data: Data

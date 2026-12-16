@@ -3225,19 +3225,18 @@ final class Session: ObservableObject {
         func current() -> Bool {
             guard target.threadID.utf8.elementsEqual(file.threadID.utf8), status == .live,
                   isCurrentTranscript(target), transcriptExportRosterAuthority == target.route.authority else { return false }
-            let activeLeafId: String?
+            let scope: ConversationAttachment.TranscriptScope
             switch target.owner {
             case .bot(let id):
                 guard let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
                       (state.viewingThreadId(forBotId: id) ?? bot.threadId).utf8.elementsEqual(target.threadID.utf8)
                 else { return false }
-                activeLeafId = bot.threadId.utf8.elementsEqual(target.threadID.utf8) ? bot.activeLeafId : nil
+                scope = bot.threadId.utf8.elementsEqual(target.threadID.utf8)
+                    ? .primary(activeLeafID: bot.activeLeafId) : .roomOrRetained
             case .room:
-                activeLeafId = nil
+                scope = .roomOrRetained
             }
-            guard let transcript = state.confirmedVisibleTranscript(forThread: target.threadID, activeLeafId: activeLeafId)
-            else { return false }
-            return file.isCurrent(in: transcript)
+            return file.isCurrent(in: state, scope: scope)
         }
         guard current(), let client else { throw ConversationAttachmentError.unavailable }
         let data = try await client.conversationAttachment(file)

@@ -50,6 +50,41 @@ final class ConversationAttachmentTests: XCTestCase {
         ConversationAttachment(threadID: "thread-1", message: message, path: path)
     }
 
+    func testSavingDuringBranchChangeRequiresTheActivePrimaryLineage() throws {
+        let original = row()
+        let attachment = try XCTUnwrap(file(original))
+        var state = CompanionState()
+        var child = Message(id: "child", role: .user, kind: .text, at: 2)
+        child.parentId = original.id
+        let sibling = Message(id: "sibling", role: .bot, kind: .text, at: 3)
+        state.messages[attachment.threadID] = [original, child, sibling]
+        XCTAssertTrue(attachment.isCurrent(in: state, scope: .primary(activeLeafID: child.id)))
+        for leaf in [nil, "", "missing", sibling.id] {
+            XCTAssertFalse(attachment.isCurrent(in: state, scope: .primary(activeLeafID: leaf)))
+        }
+        XCTAssertTrue(attachment.isCurrent(in: state, scope: .roomOrRetained))
+        state.messages[attachment.threadID]?.append(child)
+        XCTAssertFalse(attachment.isCurrent(in: state, scope: .primary(activeLeafID: child.id)))
+        state.hydrate(Fleet(bots: [], groups: [], usesChronologicalTranscript: true))
+        state.messages[attachment.threadID] = [original, child]
+        XCTAssertTrue(attachment.isCurrent(in: state, scope: .primary(activeLeafID: nil)))
+    }
+
+    func testAnAmbiguousIntermediateParentCannotAuthorizeTheDownload() throws {
+        let original = row()
+        let attachment = try XCTUnwrap(file(original))
+        var middle = Message(id: "K", role: .user, kind: .text, at: 2)
+        middle.parentId = original.id
+        var child = Message(id: "child", role: .bot, kind: .text, at: 3)
+        child.parentId = middle.id
+        var state = CompanionState()
+        state.messages[attachment.threadID] = [original, middle, middle, child]
+        XCTAssertFalse(attachment.isCurrent(in: state, scope: .primary(activeLeafID: child.id)))
+        middle.id = "\u{212A}"
+        state.messages[attachment.threadID] = [original, middle, child]
+        XCTAssertFalse(attachment.isCurrent(in: state, scope: .primary(activeLeafID: child.id)))
+    }
+
     func testBoundToTheOriginalRowAndReference() throws {
         let original = row()
         let marker = try XCTUnwrap(file(original))
