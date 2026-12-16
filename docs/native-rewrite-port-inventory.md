@@ -67,6 +67,7 @@ cutover (BF-2498), signing/TCC (BF-2499).
 | `server/cli-failure.ts`, `server/cli-probe-env.ts`, `server/stderr-excerpt.ts`, `server/host-dispatch-hot.ts` | Engine support (failure wording, credential-free probe env, shared host probe) → `EngineDriver` BF-2504 |
 | `server/attachments.ts` | Composer attachment staging → `EngineDriver` tool lane BF-2504 |
 | `server/file-comment.ts` | The file-comment request boundary: the schemas that parse one comment and the check that it names a file the conversation referenced → `EngineDriver` tool lane BF-2504 |
+| `server/message-attachments.ts` | Verify a stored download against the owning thread, current branch and exact message before opening the file → `NativeCompanionServer`, `DatabaseService` and `NativeMacChatAttachments` BF-2817 |
 | `server/bot-desktop-session.ts` | Shared-desktop identity → `CUAEngine` BF-2509, beside the `local-vm-*` rows |
 | `server/cloud-backend.ts` | Cloud-backend switch guard → per-bot switch BF-2508 |
 | `server/data-dir.ts`, `server/harness-ports.ts` | Data-root and port-ladder rules → app startup BF-2497 (twins of `electron/app-paths.mjs` and the `main.mjs` ladder) |
