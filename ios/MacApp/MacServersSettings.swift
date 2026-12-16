@@ -52,13 +52,15 @@ struct MacServersSettings: View {
                                     .accessibilityLabel("Desktop address for \(host.name)")
                                     .accessibilityValue(host.origin.url.absoluteString)
                                     .help("Use this address to open chats from the Mac app.\u{00A0} Get phone pairing addresses in Phone settings.")
-                                if coordinator.canEditAddress(for: host) {
+                                if !host.isLocal, host.hostId != nil || coordinator.canEditAddress(for: host) {
+                                    let reason = host.hostId == nil ? nil : coordinator.addressEditingReason(host)
                                     Button("Edit URL…", systemImage: "pencil") { editor = .address(host) }
                                         .buttonStyle(.borderless)
                                         .controlSize(.small)
                                         .fixedSize()
+                                        .disabled(reason != nil)
                                         .accessibilityLabel("Edit Desktop Server URL for \(host.name)")
-                                        .help("Edit the saved Desktop Server URL.\u{00A0} Test the server separately.")
+                                        .help(reason ?? addressEditingHelp(for: host))
                                 }
                             }
                             Text(coordinator.statuses[host.id] ?? (host.isLocal ? "Used by this app" : "Not tested in this session"))
@@ -89,19 +91,31 @@ struct MacServersSettings: View {
                             // The window shows one host at a time (BF-2721).  A
                             // server connects with the token saved when it was
                             // tested, so one never tested cannot be shown yet.
-                            if shown.shows(host) {
+                            let selected = shown.shows(host)
+                            let remoteConnection = coordinator.remoteChatConnection(id: host.id)
+                            if selected {
                                 Text("Selected Host")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .accessibilityLabel("\(host.name) is selected for chats")
-                            } else {
-                                let untested = !host.isLocal && host.hostId == nil
-                                Button(host.isLocal ? "Open This Mac’s Chats" : "Open Server Chats") { onShow(host) }
-                                    .disabled(untested)
-                                    .accessibilityLabel("Open chats from \(host.name)")
-                                    .help(showHelp(host, untested: untested))
                             }
-                            if !host.isLocal, let reason = coordinator.removalReason(host) {
+                            if !selected || remoteConnection != nil {
+                                let untested = !host.isLocal && host.hostId == nil
+                                let title = host.isLocal ? "Open This Mac’s Chats" : (selected ? "Retry Server Chats" : "Open Server Chats")
+                                Button(title) {
+                                    if host.isLocal {
+                                        onShow(host)
+                                    } else if let current = coordinator.remoteChatConnection(id: host.id) {
+                                        onShow(current)
+                                    }
+                                }
+                                .disabled(!host.isLocal && remoteConnection == nil)
+                                .accessibilityLabel(selected ? "Retry chats from \(host.name)" : "Open chats from \(host.name)")
+                                .help(showHelp(host, untested: untested))
+                            }
+                            if !host.isLocal,
+                               let reason = (host.hostId == nil ? nil : coordinator.addressEditingReason(host))
+                                   ?? coordinator.removalReason(host) {
                                 Text(reason).font(.caption).foregroundStyle(.secondary)
                             }
                             Divider()
@@ -166,6 +180,11 @@ struct MacServersSettings: View {
         }
     }
 
+    private func addressEditingHelp(for host: HostRecord) -> String {
+        if host.hostId == nil { return "Edit the saved Desktop Server URL.\u{00A0} Test the server separately." }
+        return "Verify this server at a new Desktop Server URL using a fresh token."
+    }
+
     private func showHelp(_ host: HostRecord, untested: Bool) -> String {
         if untested { return "Test this server first to open its chats." }
         return host.isLocal
@@ -183,6 +202,8 @@ private struct ServerEditorSheet: View {
     @State private var address = ""
     @State private var port = 8799
     @State private var token = ""
+    @State private var savingAddress = false
+    @State private var addressError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -199,11 +220,18 @@ private struct ServerEditorSheet: View {
                 TextField("Port", value: $port, format: .number.grouping(.never))
                 Text("Use the loopback address and port for this Mac’s desktop server.\u{00A0} The phone pairing address is in Settings → Phone.")
                     .font(.caption)
-            case .address:
+            case .address(let host):
                 Text("Edit Desktop Server URL").font(.headline)
                 TextField("Desktop Server URL", text: $address)
-                Text("Enter the server’s desktop HTTPS URL, including its port if required.\u{00A0} After saving, use Test to verify the connection.")
+                Text(host.hostId == nil
+                     ? "Enter the server’s desktop HTTPS URL, including its port if required.\u{00A0} After saving, use Test to verify the connection."
+                     : "Enter the new desktop HTTPS URL for this server, including its port if required.")
                     .font(.caption)
+                if needsFreshToken(for: host) {
+                    SecureField("Fresh Server Token", text: $token)
+                    Text("Use a fresh token for the new URL.\u{00A0} The saved address changes after the same server is verified.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             case .rename:
                 Text("Rename Server").font(.headline)
                 TextField("Name", text: $name)
@@ -212,8 +240,11 @@ private struct ServerEditorSheet: View {
                 SecureField("Server Token", text: $token)
                 Text(host.hostId == nil ? "Enter a fresh token to verify this server's identity and save it securely." : "Leave empty to use this server's saved token.").font(.caption)
             }
-            if let error = coordinator.errorMessage { Text(error).foregroundStyle(.red).font(.caption) }
+            if let error = editorError { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
+                if savingAddress {
+                    ProgressView().controlSize(.small).accessibilityLabel("Saving Server Address")
+                }
                 Spacer()
                 Button("Cancel", role: .cancel) {
                     token = ""
@@ -227,6 +258,8 @@ private struct ServerEditorSheet: View {
                     .help(actionHelp)
             }
         }
+        .disabled(savingAddress)
+        .interactiveDismissDisabled(savingAddress)
         .padding(24).frame(width: 430)
         .onAppear {
             switch editor {
@@ -236,22 +269,67 @@ private struct ServerEditorSheet: View {
             default: break
             }
         }
+        .onChange(of: address) { _, _ in
+            if case .address = editor {
+                token = ""
+                addressError = nil
+            }
+        }
         .onDisappear { token = "" }
     }
 
-    private var actionTitle: String { if case .test = editor { return "Test" }; return "Save" }
+    private var editorError: String? {
+        if case .address = editor { return addressError }
+        return coordinator.errorMessage
+    }
+
+    private func needsFreshToken(for host: HostRecord) -> Bool {
+        guard host.hostId != nil, let origin = try? HostOrigin(address) else { return false }
+        return origin != host.origin
+    }
+
+    private var actionTitle: String {
+        switch editor {
+        case .test: "Test"
+        case .address(let host) where needsFreshToken(for: host): "Verify And Save"
+        default: "Save"
+        }
+    }
 
     private var actionHelp: String {
         switch editor {
         case .add: return "Save this server’s address so you can test the connection."
         case .local: return "Use this address to connect to the server on this Mac."
-        case .address: return "Save the Desktop Server URL without testing the connection."
+        case .address(let host):
+            return needsFreshToken(for: host)
+                ? "Verify the same server with a fresh token before saving this address."
+                : "Save the Desktop Server URL."
         case .rename: return "Use this name for the server in BotFleet."
         case .test: return "Verify the server’s identity and save the token if the check succeeds."
         }
     }
 
     private func submit() {
+        guard !coordinator.isBusy, !savingAddress else { return }
+        if case .address(let host) = editor {
+            let newAddress = address
+            let freshToken = needsFreshToken(for: host) && !token.isEmpty ? RedactedSecret(token) : nil
+            token = ""
+            addressError = nil
+            savingAddress = true
+            Task {
+                let saved: Bool
+                if host.hostId == nil {
+                    saved = await coordinator.updateUntestedAddress(host, origin: newAddress)
+                } else {
+                    saved = await coordinator.repairAddress(host, origin: newAddress, token: freshToken)
+                }
+                savingAddress = false
+                if saved { dismiss() }
+                else { addressError = coordinator.errorMessage ?? "Could not save this address.\u{00A0} Try again." }
+            }
+            return
+        }
         if case .test(let host) = editor {
             let secret = token.isEmpty ? nil : RedactedSecret(token)
             token = ""
@@ -261,7 +339,7 @@ private struct ServerEditorSheet: View {
             let saved: Bool
             switch editor {
             case .add: saved = await coordinator.add(name: name, origin: address)
-            case .address(let host): saved = await coordinator.updateUntestedAddress(host, origin: address)
+            case .address: saved = false
             case .rename(let host): saved = await coordinator.rename(host, name: name)
             case .local:
                 let origin = "http://\(Connection.urlHost(address)):\(port)"
