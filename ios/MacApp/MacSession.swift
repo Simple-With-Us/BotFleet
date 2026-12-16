@@ -622,7 +622,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return conversation
     }
 
-    func chatFileHistoryPage(for target: ComposerTarget, before: String?) async throws -> ThreadPage {
+    func chatFileHistoryPage(for target: ComposerTarget, before: String?) async throws -> (messages: [Message], hasMore: Bool) {
         _ = try requireChatFileConversation(target)
         if let before, !Self.isTranscriptRouteID(before) { throw CancellationError() }
         let page: ThreadPage
@@ -631,7 +631,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 page = try await nativeChat.olderTranscript(threadId: target.threadId, before: before)
             } else {
                 let recent = try await nativeChat.recentTranscript(threadId: target.threadId)
-                page = ThreadPage(messages: recent.messages, hasMore: recent.hasMore)
+                _ = try requireChatFileConversation(target)
+                return recent
             }
         } else if let client = harnessClient {
             page = try await client.messages(threadId: target.threadId, before: before, limit: 50)
@@ -639,7 +640,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             throw CancellationError()
         }
         _ = try requireChatFileConversation(target)
-        return page
+        return (page.messages, page.hasMore == true)
     }
 
     /// Validate the stored occurrence again, then open its conversation passively.

@@ -250,7 +250,7 @@ struct MacChatFileLibraryView: View {
               conversations.contains(where: { $0.target == target }) else { return }
         add(newItems)
         pagesRead += 1
-        if page.hasMore == true, let oldest = page.messages.first?.id,
+        if page.hasMore, let oldest = page.messages.first?.id,
            oldest != before, ConversationImage.isRouteID(oldest) {
             cursors[target] = .before(oldest)
         } else {
