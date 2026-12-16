@@ -558,6 +558,56 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(state.visibleTranscript(forThread: bot.threadId).map(\.id), ["root", "fork", "tail"])
     }
 
+    func testConfirmedVisibleTranscriptWaitsForTheNewBranchPage() throws {
+        var state = try hydrated()
+        let bot = try XCTUnwrap(state.bots.first)
+        let root = message("root")
+        var original = message("original", at: 2)
+        original.parentId = root.id
+        var replacement = message("replacement", at: 3)
+        replacement.parentId = root.id
+        state.messages[bot.threadId] = [root, original]
+
+        state.apply(.thread(threadId: bot.threadId, activeLeafId: original.id))
+        XCTAssertEqual(state.confirmedVisibleTranscript(
+            forThread: bot.threadId, activeLeafId: state.bot(bot.id)?.activeLeafId
+        )?.map(\.id), [root.id, original.id])
+
+        state.apply(.thread(threadId: bot.threadId, activeLeafId: replacement.id))
+        XCTAssertNil(state.confirmedVisibleTranscript(
+            forThread: bot.threadId, activeLeafId: state.bot(bot.id)?.activeLeafId
+        ))
+
+        state.messages[bot.threadId]?.append(replacement)
+        XCTAssertEqual(state.confirmedVisibleTranscript(
+            forThread: bot.threadId, activeLeafId: state.bot(bot.id)?.activeLeafId
+        )?.map(\.id), [root.id, replacement.id])
+    }
+
+    func testConfirmedVisibleTranscriptRequiresAnUnambiguousExactLeaf() throws {
+        var state = try hydrated()
+        let threadId = try XCTUnwrap(state.bots.first?.threadId)
+        let alias = message("\u{212A}")
+        state.messages[threadId] = [alias]
+        XCTAssertNil(state.confirmedVisibleTranscript(forThread: threadId, activeLeafId: "K"))
+
+        state.messages[threadId]?.append(message("K"))
+        XCTAssertNil(state.confirmedVisibleTranscript(forThread: threadId, activeLeafId: "K"))
+    }
+
+    func testConfirmedVisibleTranscriptKeepsLinearHistory() {
+        let rows = [message("first"), message("last", at: 2)]
+        var state = CompanionState()
+        for threadId in ["unbranched", "room", "retained"] {
+            state.messages[threadId] = rows
+            XCTAssertEqual(state.confirmedVisibleTranscript(forThread: threadId, activeLeafId: nil), rows)
+        }
+
+        state.hydrate(Fleet(bots: [], groups: [], usesChronologicalTranscript: true))
+        state.messages["native"] = rows
+        XCTAssertEqual(state.confirmedVisibleTranscript(forThread: "native", activeLeafId: "old-leaf"), rows)
+    }
+
     /// The chat list resolves the leaf from the bot it already holds
     /// (BOTFLEET-3R); that must match the roster-scanning reader.
     func testLeafAwareVisibleTranscriptMatchesTheRosterLookup() throws {

@@ -455,6 +455,85 @@ struct NativeCompanionPairingContractTests {
         ))
     }
 
+    @Test("Paired attachment reads require the exact owned message and live authorization")
+    func pairedPhoneReadsOnlyScopedMessageFiles() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: directory) }
+        let db = try DatabaseService(path: directory.appendingPathComponent("fixture.sqlite").path)
+        try await Self.insertMainBot(into: db)
+        for id in ["thread-a", "thread-retained"] {
+            try await db.upsertThread(.init(id: id, title: id, botId: "bot-a"))
+        }
+        try await db.upsertThread(.init(id: "thread-orphan", title: "Orphan"))
+        let bytes = Data("Fixture attachment".utf8)
+        let store = NativeMacChatAttachmentStore(directory: directory.appendingPathComponent("attachments"))
+        let batch = try await store.save([PendingChatAttachment(name: "report.txt", mime: "text/plain", data: bytes)])
+        let file = try #require(batch.attachments.first)
+        let filename = URL(fileURLWithPath: file.path).lastPathComponent
+        let prompt = ChatAttachments.composeMessage(text: "Read this", attachments: [file])
+        let previous = ChatAttachments.composeMessage(
+            text: "On the retained thread", attachments: [.init(kind: .file, path: "/api/attachments/\(filename)")]
+        )
+        for row in [
+            MessageRecord(id: "owned", threadId: "thread-a", role: "user", content: prompt),
+            MessageRecord(id: "retained", threadId: "thread-retained", role: "assistant", content: previous),
+            MessageRecord(id: "orphan", threadId: "thread-orphan", role: "user", content: prompt),
+            MessageRecord(id: "system", threadId: "thread-a", role: "system", content: prompt),
+            MessageRecord(id: "activity", threadId: "thread-a", role: "assistant", kind: "activity", content: prompt),
+            MessageRecord(id: "comment", threadId: "thread-a", role: "assistant", content: "<!--\n\n\(prompt)\n\n-->"),
+            MessageRecord(id: "example", threadId: "thread-a", role: "assistant", content: "```\n\n\(prompt)\n\n```"),
+            MessageRecord(id: "foreign", threadId: "thread-a", role: "assistant", content: ChatAttachments.composeMessage(
+                text: "The former server", attachments: [.init(kind: .file, path: "/fixture/old/attachments/\(filename)")]
+            )),
+            MessageRecord(id: "plain", threadId: "thread-a", role: "assistant", content: "File: \(file.path)")
+        ] {
+            try await db.insertMessage(row)
+        }
+
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let paired = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let headers = ["Authorization": "Bearer \(paired.token)"]
+        func path(_ thread: String, _ message: String, _ name: String) -> String {
+            "/api/threads/\(thread)/messages/\(message)/attachments/\(name)"
+        }
+        let ownedPath = path("thread-a", "owned", filename)
+        #expect(await server.handleRequest(.init(method: "GET", path: ownedPath)).statusCode == 401)
+        let owned = await server.handleRequest(.init(method: "GET", path: ownedPath, headers: headers))
+        #expect(owned.statusCode == 200)
+        #expect(owned.body == bytes)
+        #expect(owned.headers["Content-Type"] == "text/plain")
+        #expect(owned.headers["Content-Length"] == String(bytes.count))
+        #expect(owned.headers["Content-Disposition"] == "attachment; filename=\"\(filename)\"")
+        #expect(owned.headers["Cache-Control"] == "private, no-store")
+        #expect(owned.headers["X-Content-Type-Options"] == "nosniff")
+        let retained = await server.handleRequest(.init(
+            method: "GET", path: path("thread-retained", "retained", filename), headers: headers
+        ))
+        #expect(retained.statusCode == 200 && retained.body == bytes)
+
+        let deniedPaths = [
+            path("thread-retained", "owned", filename), path("thread-orphan", "orphan", filename),
+            path("thread-a", "system", filename), path("thread-a", "activity", filename),
+            path("thread-a", "comment", filename), path("thread-a", "example", filename),
+            path("thread-a", "foreign", filename), path("thread-a", "plain", filename),
+            path("thread-a", "owned", "%2e%2e%2f\(filename)"), path("thread-a", "owned", filename.uppercased()),
+            ownedPath + "?path=/api/attachments/\(filename)"
+        ]
+        for denied in deniedPaths {
+            #expect(await server.handleRequest(.init(method: "GET", path: denied, headers: headers)).statusCode == 404)
+        }
+        #expect(await server.handleRequest(.init(method: "HEAD", path: ownedPath, headers: headers)).statusCode == 404)
+        #expect(await server.revokeDevice(id: paired.device.id))
+        #expect(await server.handleRequest(.init(method: "GET", path: ownedPath, headers: headers)).statusCode == 401)
+    }
+
     @Test("The paired phone hydrates the native fleet and pages exact in-thread message IDs")
     func pairedPhoneReadsNativeFleetAndHistory() async throws {
         let db = try DatabaseService(path: ":memory:")

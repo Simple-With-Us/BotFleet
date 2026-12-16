@@ -1322,6 +1322,34 @@ public struct CompanionClient: Sendable {
         return try DocumentFeedbackAttachment.decodeText(data)
     }
 
+    /// Fetch only the exact transcript file. Do not follow a redirect with
+    /// the device credential or accept a partial download as a complete file.
+    public func conversationAttachment(_ file: ConversationAttachment) async throws -> Data {
+        var request = try makeRequest("GET", file.fetchPath)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue(file.contentType, forHTTPHeaderField: "Accept")
+        let (bytes, response) = try await session.bytes(for: request, delegate: DocumentFeedbackRedirectPolicy())
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, http.url == request.url,
+              http.statusCode == 200, http.mimeType?.lowercased() == file.contentType,
+              http.value(forHTTPHeaderField: "Content-Range") == nil,
+              http.expectedContentLength > 0, http.expectedContentLength <= Int64(ChatAttachments.fileMaxBytes)
+        else { throw ConversationAttachmentError.unavailable }
+        let size = Int(http.expectedContentLength)
+        var data = Data()
+        data.reserveCapacity(size)
+        for try await byte in bytes {
+            guard data.count < size else { throw ConversationAttachmentError.unavailable }
+            if data.count.isMultiple(of: 16384) { try Task.checkCancellation() }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        guard data.count == size else { throw ConversationAttachmentError.unavailable }
+        return data
+    }
+
     public func voices() async throws -> [Voice] {
         try await send(try makeRequest("GET", "/api/tts/voices"), as: VoiceListResponse.self).voices
     }

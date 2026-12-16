@@ -3221,6 +3221,30 @@ final class Session: ObservableObject {
         }
     }
 
+    func downloadAttachment(_ file: ConversationAttachment, in target: TranscriptTarget) async throws -> Data {
+        func current() -> Bool {
+            guard target.threadID.utf8.elementsEqual(file.threadID.utf8), status == .live,
+                  isCurrentTranscript(target), transcriptExportRosterAuthority == target.route.authority else { return false }
+            let activeLeafId: String?
+            switch target.owner {
+            case .bot(let id):
+                guard let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                      (state.viewingThreadId(forBotId: id) ?? bot.threadId).utf8.elementsEqual(target.threadID.utf8)
+                else { return false }
+                activeLeafId = bot.threadId.utf8.elementsEqual(target.threadID.utf8) ? bot.activeLeafId : nil
+            case .room:
+                activeLeafId = nil
+            }
+            guard let transcript = state.confirmedVisibleTranscript(forThread: target.threadID, activeLeafId: activeLeafId)
+            else { return false }
+            return file.isCurrent(in: transcript)
+        }
+        guard current(), let client else { throw ConversationAttachmentError.unavailable }
+        let data = try await client.conversationAttachment(file)
+        guard current() else { throw ConversationAttachmentError.unavailable }
+        return data
+    }
+
     struct DocumentFeedbackTarget: Hashable, Identifiable {
         fileprivate let transcript: TranscriptTarget
         fileprivate let messageID: String

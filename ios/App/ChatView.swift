@@ -2843,7 +2843,7 @@ struct MessageRow: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
             } else {
-                TextBubble(message: message, chat: chat, tailed: endsRun, showsSpeaker: startsRun,
+                TextBubble(message: message, chat: chat, attachmentThreadID: tid, tailed: endsRun, showsSpeaker: startsRun,
                            openDocument: openDocument)
             }
         case .options:
@@ -2935,6 +2935,8 @@ private extension BubbleColor {
 struct TextBubble: View {
     let message: Message
     let chat: Chat
+    var attachmentThreadID: String? = nil
+    @EnvironmentObject private var attachmentSession: Session
     var tailed = true
     var showsSpeaker = true
     var openDocument: ((Message, DocumentFeedbackAttachment) -> Void)? = nil
@@ -3095,6 +3097,18 @@ struct TextBubble: View {
                                 .accessibilityHint("Opens the attached text document")
                         } else {
                             label
+                        }
+                        if let attachmentThreadID,
+                           let file = ConversationAttachment(threadID: attachmentThreadID, message: message, path: path),
+                           let target = attachmentSession.transcriptTarget(for: chat, threadID: attachmentThreadID) {
+                            ConversationAttachmentSaveButton(file: file) {
+                                try await attachmentSession.downloadAttachment(file, in: target)
+                            }
+                            .id(file)
+                            .id(target)
+                            .buttonStyle(.bordered)
+                            .foregroundStyle(mine ? BubbleColor.mineText : Color.accentColor)
+                            .font(.footnote.weight(.semibold))
                         }
                     }
                 }

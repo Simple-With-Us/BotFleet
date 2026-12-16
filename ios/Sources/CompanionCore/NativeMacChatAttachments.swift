@@ -180,6 +180,114 @@ public struct NativeMacChatAttachmentStore: Sendable {
         return MacSavedRecording.isWAV(data) ? data : nil
     }
 
+    /// The caller has already pinned this content to an owned database row.
+    /// Only this store's own file entries can satisfy the stored reference.
+    @concurrent func messageFile(
+        named name: String, threadId: String, referencedBy message: Message
+    ) async throws -> (data: Data, mime: String)? {
+        guard let mime = ConversationAttachment.mime(for: name) else { return nil }
+        let paths = [directory.appendingPathComponent(name).path, "/api/attachments/\(name)"]
+        guard paths.contains(where: {
+            ConversationAttachment(threadID: threadId, message: message, path: $0) != nil
+        }) else { return nil }
+        try Task.checkCancellation()
+        guard let parent = openMessageFileDirectory() else { return nil }
+        defer { _ = close(parent) }
+        let descriptor = name.withCString { openat(parent, $0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        guard descriptor >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        guard let original = messageFileMetadata(descriptor, name: name, in: parent),
+              original.st_size > 0, original.st_size <= off_t(ChatAttachments.fileMaxBytes) else { return nil }
+        let data = try MacSelectedAttachment.readBoundedFile(handle, size: original.st_size, limit: ChatAttachments.fileMaxBytes)
+        try Task.checkCancellation()
+        guard data.count == Int(original.st_size),
+              let current = messageFileMetadata(descriptor, name: name, in: parent),
+              sameMessageFile(original, current), messageFileDirectoryIsCurrent(parent) else { return nil }
+        return (data, mime)
+    }
+
+    /// Walk every directory component without following symbolic links.
+    private func openMessageFileDirectory() -> Int32? {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let path = directory.path
+        let host = directory.host ?? ""
+        guard directory.isFileURL, host.isEmpty || host == "localhost",
+              path.hasPrefix("/"), !path.utf8.contains(0), path != "/" else { return nil }
+        var descriptor = open("/", flags)
+        guard descriptor >= 0 else { return nil }
+        var components = path.split(separator: "/")
+        #if os(macOS)
+        // Foundation can spell the system data directory as /var/folders even
+        // after resolving a URL. Verify the one system alias, then walk the
+        // literal /private/var path with O_NOFOLLOW at every level.
+        if components.first == "var", Self.isSystemVarAlias(in: descriptor) {
+            components.insert("private", at: 0)
+        }
+        #endif
+        for component in components {
+            let next = String(component).withCString { openat(descriptor, $0, flags) }
+            _ = close(descriptor)
+            guard next >= 0 else { return nil }
+            descriptor = next
+        }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0, metadata.st_uid == geteuid(), metadata.st_mode & 0o022 == 0 else {
+            _ = close(descriptor)
+            return nil
+        }
+        return descriptor
+    }
+
+    #if os(macOS)
+    private static func isSystemVarAlias(in root: Int32) -> Bool {
+        var metadata = stat()
+        guard fstatat(root, "var", &metadata, AT_SYMLINK_NOFOLLOW) == 0,
+              metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK), metadata.st_uid == 0 else { return false }
+        var target = [CChar](repeating: 0, count: 32)
+        let count = target.withUnsafeMutableBufferPointer { buffer -> Int in
+            guard let bytes = buffer.baseAddress else { return -1 }
+            return readlinkat(root, "var", bytes, buffer.count)
+        }
+        guard count > 0, count < target.count else { return false }
+        let destination = target.prefix(count).map { UInt8(bitPattern: $0) }
+        return destination.elementsEqual("private/var".utf8) || destination.elementsEqual("/private/var".utf8)
+    }
+    #endif
+
+    private func messageFileDirectoryIsCurrent(_ parent: Int32) -> Bool {
+        guard let current = openMessageFileDirectory() else { return false }
+        defer { _ = close(current) }
+        var opened = stat()
+        var named = stat()
+        return fstat(parent, &opened) == 0 && fstat(current, &named) == 0
+            && opened.st_dev == named.st_dev && opened.st_ino == named.st_ino
+    }
+
+    private func messageFileMetadata(_ descriptor: Int32, name: String, in parent: Int32) -> stat? {
+        var opened = stat()
+        var named = stat()
+        guard fstat(descriptor, &opened) == 0,
+              name.withCString({ fstatat(parent, $0, &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              opened.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              named.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              opened.st_uid == geteuid(), opened.st_mode & 0o022 == 0,
+              opened.st_nlink == 1, named.st_nlink == 1,
+              sameMessageFile(opened, named) else { return nil }
+        return opened
+    }
+
+    private func sameMessageFile(_ a: stat, _ b: stat) -> Bool {
+        guard a.st_dev == b.st_dev, a.st_ino == b.st_ino, a.st_size == b.st_size else { return false }
+        #if canImport(Darwin)
+        return a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
+            && a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
+        #else
+        return a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec
+            && a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec
+        #endif
+    }
+
     private func imageFile(at path: String) -> URL? {
         let name = ChatAttachments.attachmentBasename(path)
         let file = directory.appendingPathComponent(name)

@@ -98,7 +98,7 @@ public struct MacChatFileItem: Identifiable, Sendable {
         return words.allSatisfy { word in fields.contains { $0.localizedCaseInsensitiveContains(String(word)) } }
     }
 
-    private static func storedName(_ path: String) -> String? {
+    static func storedName(_ path: String) -> String? {
         guard path.utf8.count <= 4_096,
               !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
         let normalized: String
