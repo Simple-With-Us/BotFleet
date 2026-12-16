@@ -2,7 +2,12 @@ import { z } from "zod";
 
 export const LmStudioContextLengthSchema = z.number().int().positive().optional().catch(undefined);
 const ModelIdSchema = z.string().min(1);
-const V0ModelSchema = z.object({ id: ModelIdSchema, max_context_length: LmStudioContextLengthSchema });
+const V0ModelSchema = z.object({
+  id: ModelIdSchema,
+  max_context_length: LmStudioContextLengthSchema,
+  state: z.string().optional(),
+  loaded: z.boolean().optional(),
+});
 const LoadedInstanceSchema = z.object({
   id: ModelIdSchema,
   config: z.object({ context_length: LmStudioContextLengthSchema }),
@@ -13,24 +18,23 @@ const V1ModelSchema = z.object({
   loaded_instances: z.array(LoadedInstanceSchema.optional().catch(undefined)).catch([]),
 });
 export const LmStudioModelListSchema = z.object({
-  data: z.array(V0ModelSchema.optional().catch(undefined)).catch([]),
-  models: z.array(V1ModelSchema.optional().catch(undefined)).catch([]),
-});
+  data: z.array(V0ModelSchema).optional(),
+  models: z.array(V1ModelSchema).optional(),
+}).refine((value) => value.data !== undefined || value.models !== undefined);
 export type LmStudioModelList = z.infer<typeof LmStudioModelListSchema>;
 
 /** v0 gives a model's maximum. v1 also gives the configured window of each
  * loaded instance, which can be much smaller than the model maximum. */
-export function lmStudioContextWindows(payload: LmStudioModelList | undefined): Map<string, number> {
+export function lmStudioContextWindows(payload: LmStudioModelList): Map<string, number> {
   const result = new Map<string, number>();
   const remember = (id: string, length: number | undefined) => {
     if (length === undefined) return;
     result.set(id, Math.min(result.get(id) ?? length, length));
   };
-  for (const model of payload?.data ?? []) {
-    if (model) remember(model.id, model.max_context_length);
+  for (const model of payload.data ?? []) {
+    remember(model.id, model.max_context_length);
   }
-  for (const model of payload?.models ?? []) {
-    if (!model) continue;
+  for (const model of payload.models ?? []) {
     const max = model.max_context_length;
     let minimumLoaded: number | undefined;
     for (const instance of model.loaded_instances) {
@@ -56,12 +60,15 @@ export async function fetchLmStudioContextWindows(baseUrl: URL, apiKey: string, 
     try {
       const response = await fetch(new URL(path, baseUrl.origin), { headers, signal, redirect: "error" });
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         // A missing v1 endpoint is expected on 0.3.x. Other refusals should
         // not provoke a second authenticated request to the same server.
         if (response.status === 404 || response.status === 405) continue;
         break;
       }
-      const windows = lmStudioContextWindows(LmStudioModelListSchema.safeParse(await response.json()).data);
+      const parsed = LmStudioModelListSchema.safeParse(await response.json());
+      if (!parsed.success) break;
+      const windows = lmStudioContextWindows(parsed.data);
       if (windows.size > 0) return windows;
     } catch {
       break;
