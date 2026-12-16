@@ -2242,18 +2242,39 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Reconnects to the host the window shows: the server it last showed, or
     /// This Mac.
     public func reconnect() {
-        if case .server(let id, _) = shownHost, let record = servers.hosts.first(where: { $0.id == id }) {
-            connect(host: record)
+        guard servers.isLoaded, let target = shownHost.connectionTarget(in: servers.hosts) else { return }
+        openWindowConnection(target)
+    }
+
+    /// Editing the loopback address updates local controls while a server's
+    /// chats are shown. Opening This Mac's chats remains a separate action.
+    public func localAddressSaved(_ record: HostRecord) {
+        guard record.isLocal, let connection = try? record.companionConnection() else { return }
+        if shownHost.isServer {
+            host = connection.host
+            port = connection.port
         } else {
-            connect()
+            connect(host: record)
+        }
+    }
+
+    private func openWindowConnection(_ target: MacWindowConnectionTarget) {
+        switch target {
+        case .connect(let record):
+            connect(host: record)
+        case .unavailableServer(let route, let reason):
+            disconnect()
+            show(route, record: nil)
+            status = .failed(reason)
+            syncSystemSurfaces(force: true)
         }
     }
 
     /// Points the window at a host.  Changing hosts empties the window first:
     /// bots and threads shown for one host must not linger under another's
     /// name while the next one loads.
-    private func show(_ route: MacWindowRoute, record: HostRecord) {
-        let draftHost = MacComposerHost(record: record)
+    private func show(_ route: MacWindowRoute, record: HostRecord?) {
+        let draftHost = record.flatMap { MacComposerHost(record: $0) }
         if shownHost != route || composerHost != draftHost {
             state = CompanionState()
             selection = nil
@@ -2277,7 +2298,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// as it does on This Mac.  `host` and `port` are left on This Mac: the
     /// clients built from them ask the lifecycle and control routes, which
     /// only the harness on This Mac answers.
-    private func connectServer(_ record: HostRecord, onStartupFailure: (() -> Void)? = nil) {
+    private func connectServer(_ record: HostRecord) {
         let route = MacWindowRoute.route(for: record)
         disconnect()
         show(route, record: record)
@@ -2289,44 +2310,33 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation = connectionGeneration
         notificationPendingOpen.begin(source: notificationSource, generation: generation)
         streamTask = Task { [weak self] in
-            await self?.runServerConnection(record: record, route: route, generation: generation,
-                                            onStartupFailure: onStartupFailure)
+            await self?.runServerConnection(record: record, route: route, generation: generation)
         }
     }
 
-    private func runServerConnection(
-        record: HostRecord, route: MacWindowRoute, generation: UUID, onStartupFailure: (() -> Void)?
-    ) async {
+    private func runServerConnection(record: HostRecord, route: MacWindowRoute, generation: UUID) async {
         defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         // The keychain can wait for the system, so the credential is read off
         // the synchronous path; a disconnect or a switch to another host
         // while it loads wins.
         let credential = await servers.credential(for: record)
         guard connectionGeneration == generation, !Task.isCancelled else { return }
-        guard let credential else {
-            if let onStartupFailure {
-                onStartupFailure()
-                return
-            }
+        guard record.hostId != nil, let credential else {
             servers.connectedRecordID = nil
-            status = .failed(MacServerWindowPolicy.credentialMissing)
+            status = .failed(MacServerWindowPolicy.credentialMissing(name: record.name))
             syncSystemSurfaces(force: true)
             return
         }
         guard let connection = try? record.companionConnection() else {
-            if let onStartupFailure {
-                onStartupFailure()
-                return
-            }
             servers.connectedRecordID = nil
-            status = .failed(MacServerWindowPolicy.addressInvalid)
+            status = .failed(MacServerWindowPolicy.addressInvalid(name: record.name))
             syncSystemSurfaces(force: true)
             return
         }
         let client = CompanionClient(connection: connection, token: nil, gateCredential: credential)
         self.client = client
         await runConnectionLoop(client: client, endpoint: route.endpointLabel(thisMacLabel: record.origin.url.absoluteString),
-                                generation: generation, route: route, onStartupFailure: onStartupFailure)
+                                generation: generation, route: route)
     }
 
     /// Called once when the desktop app is deliberately launched.
@@ -2371,21 +2381,13 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     return self.servers.isLoaded ? self.servers.hosts : nil
                 },
                 isCurrent: { self.connectionGeneration == generation && !self.didDeliberatelyStopServer },
-                prefer: {
-                    MacWindowRoute.launchRecord(hosts: $0, placement: self.servers.placement, startup: startupChoice)
+                select: {
+                    MacWindowRoute.launchTarget(hosts: $0, placement: self.servers.placement, startup: startupChoice)
                 },
-                connect: { record in
+                open: { target in
                     // Preserve a launch click only for the selected baseline connection.
                     var launchOpen = self.notificationPendingOpen
-                    if case .server = startupChoice, !record.isLocal {
-                        self.connectServer(record, onStartupFailure: { [weak self] in
-                            guard let self else { return }
-                            self.notificationPendingOpen.cancel()
-                            self.connect()
-                        })
-                    } else {
-                        self.connect(host: record)
-                    }
+                    self.openWindowConnection(target)
                     if case .connecting = self.status {
                         launchOpen.begin(source: self.notificationSource, generation: self.connectionGeneration)
                     } else {
@@ -2661,12 +2663,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// `route` is the host being shown; `MacWindowConnectionPlan` says what
     /// that changes (BF-2721).
     private func runConnectionLoop(
-        client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac,
-        onStartupFailure: (() -> Void)? = nil
+        client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac
     ) async {
         defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         let plan = MacWindowConnectionPlan(route: route)
-        var startupFallback = onStartupFailure
         while !Task.isCancelled && connectionGeneration == generation {
             do {
                 // The roster snapshot and the lifecycle settings are fetched once
@@ -2702,7 +2702,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     }
                 )
                 guard connectionGeneration == generation, !Task.isCancelled else { return }
-                startupFallback = nil
                 self.status = .connected(endpoint: endpoint)
                 self.completeNotificationOpen(generation: generation)
                 self.reconnectAttempt = 0
@@ -2736,13 +2735,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 status = .connecting
             } catch {
                 if Task.isCancelled || connectionGeneration != generation { break }
-                if let startupFallback {
-                    startupFallback()
-                    return
-                }
                 if let terminal = plan.terminalFailure(after: error) {
                     // Asking again changes nothing for this failure, so the
                     // window says what happened and stops.
+                    self.client = nil
                     servers.connectedRecordID = nil
                     status = .failed(terminal)
                     syncSystemSurfaces(force: true)
@@ -2753,7 +2749,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 let jitter = Double.random(in: -0.2...0.2) * baseBackoff
                 let backoff = max(1.0, baseBackoff + jitter)
                 notificationPendingOpen.begin(source: notificationSource, generation: generation)
-                status = .failed("Connection lost.\u{00A0} Retrying in \(Int(backoff))s…")
+                status = .failed(plan.retryMessage(in: Int(backoff)))
                 syncSystemSurfaces(force: true)
                 try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
             }
@@ -3136,7 +3132,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let hasAttachments = !attachments.isEmpty
         guard composerTarget == target, canSubmitMessage, !Task.isCancelled,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments else { return false }
-        if let nativeChat {
+        if MacWindowConnectionPlan(route: shownHost).allowsNativeChat, let nativeChat {
             // The native engine has no attachment route,  so a file stays
             // on the shelf rather than being dropped without a word.
             guard !hasAttachments else {

@@ -114,11 +114,13 @@ public struct MacRootView: View {
     }
 
     private var statusPillDetail: String? {
-        guard session.status.isConnected else { return session.status.displayText }
-        let servers = session.servers
-        guard let id = servers.connectedRecordID,
-              let host = servers.hosts.first(where: { $0.id == id }) else { return nil }
-        return "Chats From \(host.name)"
+        let hostName = session.shownHost.endpointLabel(thisMacLabel: "This Mac")
+        switch session.status {
+        case .connected: return "Chats From \(hostName)"
+        case .connecting where session.shownHost.isServer: return "Connecting to \(hostName)…"
+        case .disconnected where session.shownHost.isServer: return "Disconnected From \(hostName)"
+        default: return session.status.displayText
+        }
     }
 }
 
@@ -148,7 +150,7 @@ struct MacStatusPillView: View {
     private var helpText: String {
         let label = detailText ?? kind.label
         guard kind == .connected else { return label }
-        return "\(label).\u{00A0} To manage bot execution, go to Settings › Servers › \(PlacementModeAvailability.sectionTitle)."
+        return "\(label).\u{00A0} Open another host’s chats in Settings › Servers."
     }
 
     private var pillColor: Color {
