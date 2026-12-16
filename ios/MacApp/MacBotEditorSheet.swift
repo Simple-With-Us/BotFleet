@@ -9,12 +9,20 @@ struct MacBotEditorSheet: View {
     @State private var title: String
     @State private var description: String
     @State private var notifications: Bool
+    @State private var avatarCrop: AvatarCrop
     /// The model this bot runs on, with the fallbacks it falls over to.
     @State private var primaryModel: ModelSelection
     @State private var modelFallbacks: [ModelSelection]
     @State private var contextPolicy: String
     @State private var contextBudgetKind: String
     @State private var contextBudgetValueText: String
+    @State private var autoApprove: Bool
+    @State private var autoReview: AutoReviewMode
+    @State private var approvePeerComms: Bool
+    @State private var bypassPermissions: Bool
+    @State private var speakReplies: Bool
+    @State private var computers: Set<String>
+    @State private var cwd: String
     @State private var isSaving = false
     @State private var failure: String?
 
@@ -26,12 +34,20 @@ struct MacBotEditorSheet: View {
         _title = State(initialValue: target.bot?.title ?? "")
         _description = State(initialValue: target.bot?.description ?? "")
         _notifications = State(initialValue: target.bot?.notifications ?? false)
+        _avatarCrop = State(initialValue: target.bot?.avatarCrop ?? .mascot)
         let saved = target.bot?.modelSelection
         _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
         _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
         _contextPolicy = State(initialValue: target.bot?.contextPolicy ?? "hybrid")
         _contextBudgetKind = State(initialValue: target.bot?.contextBudgetKind ?? "exchanges")
         _contextBudgetValueText = State(initialValue: String(target.bot?.contextBudgetValue ?? 8))
+        _autoApprove = State(initialValue: target.bot?.autoApprove ?? false)
+        _autoReview = State(initialValue: AutoReviewMode(stored: target.bot?.autoReview))
+        _approvePeerComms = State(initialValue: target.bot?.approvePeerComms ?? false)
+        _bypassPermissions = State(initialValue: target.bot?.bypassPermissions ?? false)
+        _speakReplies = State(initialValue: target.bot?.speakReplies ?? false)
+        _computers = State(initialValue: Set(target.bot?.computers ?? []))
+        _cwd = State(initialValue: target.bot?.cwd ?? "")
     }
 
     var body: some View {
@@ -57,6 +73,36 @@ struct MacBotEditorSheet: View {
                     }
                     Toggle("Notifications", isOn: $notifications)
                         .help("Allow notifications for this bot")
+                    Section("Avatar") {
+                        if let bot = target.bot {
+                            HStack(spacing: 12) {
+                                MacTVFaceAvatar(
+                                    color: bot.color,
+                                    state: "idle",
+                                    size: 48,
+                                    animated: avatarCrop == .tvface,
+                                    companionBase: TVFaceOneFilePacks.companionBase(
+                                        host: session.host,
+                                        port: session.port
+                                    )
+                                )
+                                .opacity(avatarCrop == .tvface ? 1 : 0.35)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Picker("Face", selection: $avatarCrop) {
+                                        Text("Mascot").tag(AvatarCrop.mascot)
+                                        Text("TV-Face").tag(AvatarCrop.tvface)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .help("TV-Face plays the one-file WebP pack; Mascot keeps the SF Symbol")
+                                    Text(avatarCrop == .tvface
+                                          ? "Uses the same one-file packs as the web and iOS apps."
+                                          : "Uses the lightweight symbol in the sidebar.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
                     Section("Model") {
                         if let active = target.bot?.activeModelSelection,
                            active != target.bot?.modelSelection {
@@ -112,6 +158,30 @@ struct MacBotEditorSheet: View {
                         }
                         if contextBudgetKind == "exchanges" {
                             TextField("Kept Exchanges", text: $contextBudgetValueText)
+                        }
+                    }
+                    Section("Execution & Safety") {
+                        Toggle("Auto Approve", isOn: $autoApprove)
+                        Picker("Auto Review", selection: $autoReview) {
+                            ForEach(AutoReviewMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue.capitalized).tag(mode)
+                            }
+                        }
+                        Toggle("Approve Peer Comms", isOn: $approvePeerComms)
+                        Toggle("Bypass Permissions", isOn: $bypassPermissions)
+                    }
+                    Section("Computers & Workspace") {
+                        Toggle("This Mac (local)", isOn: computerBinding("local"))
+                        Toggle("Cloud Computer (cloud)", isOn: computerBinding("cloud"))
+                        Toggle("Local VM (vm)", isOn: computerBinding("vm"))
+                        TextField("Working Directory", text: $cwd, prompt: Text("/path/to/workspace"))
+                    }
+                    Section("Voice & Skills") {
+                        Toggle("Speak Replies", isOn: $speakReplies)
+                        if let bot = target.bot {
+                            Text("Composio & Skills: \(bot.composio == true ? "Enabled" : "Manage in Settings › Resources")")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
                     }
                 }
@@ -189,6 +259,15 @@ struct MacBotEditorSheet: View {
         return nil
     }
 
+    private func computerBinding(_ id: String) -> Binding<Bool> {
+        Binding(
+            get: { computers.contains(id) },
+            set: { enabled in
+                if enabled { computers.insert(id) } else { computers.remove(id) }
+            }
+        )
+    }
+
     private func save() {
         guard !isSaving, !trimmedName.isEmpty, validationMessage == nil else { return }
         failure = nil
@@ -202,20 +281,38 @@ struct MacBotEditorSheet: View {
                     let baseBudgetKind = bot.contextBudgetKind ?? "exchanges"
                     let baseBudgetVal = bot.contextBudgetValue ?? 8
                     let parsedBudgetVal = Int(contextBudgetValueText.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { (0...500).contains($0) ? $0 : nil }
+                    let cropChanged = avatarCrop != (bot.avatarCrop ?? .mascot)
+                    let baseComputers = Set(bot.computers ?? [])
+                    let baseCwd = bot.cwd ?? ""
+                    let baseAutoReview = AutoReviewMode(stored: bot.autoReview)
+                    let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
                     let patch = BotProfilePatch(
                         name: name == bot.name ? nil : trimmedName,
                         title: title == bot.title ? nil : title,
                         description: description == bot.description ? nil : description,
                         notifications: notifications == bot.notifications ? nil : notifications,
+                        avatarCrop: cropChanged ? avatarCrop : nil,
+                        speakReplies: speakReplies == (bot.speakReplies ?? false) ? nil : speakReplies,
                         modelSelection: model == bot.modelSelection ? nil : model,
                         contextPolicy: contextPolicy == basePolicy ? nil : contextPolicy,
                         contextBudgetKind: contextBudgetKind == baseBudgetKind ? nil : contextBudgetKind,
-                        contextBudgetValue: (parsedBudgetVal != nil && parsedBudgetVal != baseBudgetVal) ? parsedBudgetVal : nil
+                        contextBudgetValue: (parsedBudgetVal != nil && parsedBudgetVal != baseBudgetVal) ? parsedBudgetVal : nil,
+                        autoApprove: autoApprove == (bot.autoApprove ?? false) ? nil : autoApprove,
+                        autoReview: autoReview == baseAutoReview ? nil : autoReview,
+                        approvePeerComms: approvePeerComms == (bot.approvePeerComms ?? false) ? nil : approvePeerComms,
+                        bypassPermissions: bypassPermissions == (bot.bypassPermissions ?? false) ? nil : bypassPermissions,
+                        computers: computers == baseComputers ? nil : Array(computers).sorted(),
+                        cwd: trimmedCwd == baseCwd ? nil : (trimmedCwd.isEmpty ? .clear : .set(trimmedCwd))
                     )
                     if patch.name != nil || patch.title != nil || patch.description != nil
-                        || patch.notifications != nil || patch.modelSelection != nil
-                        || patch.contextPolicy != nil || patch.contextBudgetKind != nil
-                        || patch.contextBudgetValue != nil {
+                        || patch.notifications != nil || patch.avatarCrop != nil
+                        || patch.speakReplies != nil
+                        || patch.modelSelection != nil || patch.contextPolicy != nil
+                        || patch.contextBudgetKind != nil || patch.contextBudgetValue != nil
+                        || patch.autoApprove != nil
+                        || patch.autoReview != nil || patch.approvePeerComms != nil
+                        || patch.bypassPermissions != nil || patch.computers != nil
+                        || patch.cwd != nil {
                         try await session.saveBotSettings(patch, target: target)
                     }
                 } else {
