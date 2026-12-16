@@ -85,6 +85,15 @@ export function verifyKernelStop(before, after, grandchildStatus) {
   return delta;
 }
 
+export function verifyFixtureStop(terminal, exitFileCode) {
+  if (terminal.code !== MEMORY_STOP_EXIT || terminal.signal !== null || exitFileCode !== MEMORY_STOP_EXIT) {
+    throw new Error("The actual job wrapper did not return the fixture's memory-stop status");
+  }
+  // The Python workload returns this sentinel after the verified kernel kill.
+  // It carries no implication about how the production registry classifies it.
+  return { evidence: "local cgroup OOM kill", wrapperExitCode: terminal.code, grandchildSignal: "SIGKILL" };
+}
+
 // The job and its fork are the only processes that remain in this unit.
 // The outer supervisor uses private markers to hold the unit open across
 // both independent kernel snapshots. No work starts without its permit.
@@ -285,14 +294,12 @@ async function exercise(signal) {
     const delta = verifyKernelStop(before, after, grandchildStatus);
     writeFileSync(join(scratch, "collected"), "", { mode: 0o600, flag: "wx" });
     const terminal = await until(() => exit);
-    if (terminal.code !== MEMORY_STOP_EXIT || terminal.signal !== null || readExitFile(exitPath) !== MEMORY_STOP_EXIT) {
-      throw new Error("The actual job wrapper did not return the fixture's memory-stop status");
-    }
+    const fixtureStop = verifyFixtureStop(terminal, readExitFile(exitPath));
     await until(() => existsSync(directory) ? undefined : true);
     complete = true;
     return {
       kind: "isolated-job-cgroup", unit, runtimeLimitSeconds: RUNTIME_LIMIT_SECONDS, limits, before, after, delta,
-      job: { status: "stopped", reason: "memory limit", wrapperExitCode: terminal.code, grandchildSignal: "SIGKILL" },
+      fixtureStop,
       supervisor: { pid: process.pid, outsideJobCgroup: true, survived: true },
       unitCollected: true, productionJobEnforcementVerified: false,
     };
@@ -318,8 +325,8 @@ if (import.meta.main) {
   } else {
     const abort = new AbortController();
     const stop = () => abort.abort(new Error("Interrupted fixture"));
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
     try {
       console.log(JSON.stringify(await exercise(abort.signal), null, 2));
     } catch (error) {

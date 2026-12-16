@@ -13,6 +13,8 @@ const script = fileURLToPath(import.meta.url);
 const MiB = 1024 * 1024;
 const prefix = "botfleet-fixture-";
 const servicePattern = /^botfleet-fixture-(health|load)-[0-9a-f-]{36}\.service$/;
+const minuteSeconds = 60;
+const loadSeconds = 600;
 const read = (root, field) => readFileSync(join(root, field), "utf8").trim();
 
 export function verifyEnvelope(role, unit, group, files) {
@@ -74,7 +76,7 @@ async function worker(role, unit) {
   process.exitCode = Number.isFinite(value) ? 0 : 1;
 }
 
-function probe(port) {
+function probe(port, signal) {
   const started = performance.now();
   return new Promise((resolveProbe) => {
     const timer = setTimeout(() => req.destroy(new Error("Health deadline expired")), 900);
@@ -82,7 +84,7 @@ function probe(port) {
       clearTimeout(timer);
       resolveProbe(ok ? performance.now() - started : null);
     };
-    const req = get({ host: "127.0.0.1", port, path: "/health", agent: false }, res => {
+    const req = get({ host: "127.0.0.1", port, path: "/health", agent: false, signal }, res => {
       let body = "";
       res.setEncoding("utf8");
       res.on("data", chunk => { if (body.length < 3) body += chunk; });
@@ -102,27 +104,34 @@ export function summarize(rows) {
   };
 }
 
-async function observe(health, load, seconds) {
+async function observe(health, load, seconds, signal) {
+  signal.throwIfAborted();
   const beginning = performance.now();
   const start = Date.now();
   const samples = [];
   const snapshot = () => ({ health: counters(health.root), ...(load && { load: counters(load.root) }) });
   const before = snapshot();
+  const minuteBoundaries = load ? [{ second: 0, ...before }] : [];
   for (let i = 0; i < seconds; i++) {
     const target = beginning + i * 1000;
-    await sleep(Math.max(0, target - performance.now()));
+    await sleep(Math.max(0, target - performance.now()), undefined, { signal });
+    if (load && i > 0 && i % minuteSeconds === 0) minuteBoundaries.push({ second: i, ...snapshot() });
     const lagMs = performance.now() - target;
-    samples.push({ second: i, lagMs, ms: await probe(health.port) });
+    samples.push({ second: i, lagMs, ms: await probe(health.port, signal) });
   }
-  await sleep(Math.max(0, beginning + seconds * 1000 - performance.now()));
-  return { start, durationMs: performance.now() - beginning, before, after: snapshot(), samples, ...summarize(samples) };
+  await sleep(Math.max(0, beginning + seconds * 1000 - performance.now()), undefined, { signal });
+  const after = snapshot();
+  if (load) minuteBoundaries.push({ second: seconds, ...after });
+  return { start, durationMs: performance.now() - beginning, before, after, minuteBoundaries, samples, ...summarize(samples) };
 }
 
-async function launch(role, directory, units) {
+async function launch(role, directory, units, signal) {
+  signal.throwIfAborted();
   const unit = prefix + role + "-" + randomUUID() + ".service";
   const proc = spawn("/usr/bin/systemd-run", [
     "--user", "--pipe", "--collect", "--wait", "--quiet", "--unit=" + unit,
     "--property=RuntimeMaxSec=" + (role === "load" ? "625s" : "800s"),
+    "--property=TimeoutStopSec=2s", "--property=KillMode=control-group",
     "--property=MemoryMax=96M", "--property=MemorySwapMax=0", "--property=TasksMax=32",
     "--property=CPUQuota=" + (role === "load" ? "10%" : "50%"),
     "--property=NoNewPrivileges=yes", "--working-directory=" + directory,
@@ -131,11 +140,28 @@ async function launch(role, directory, units) {
   units.add(unit);
   const lines = createInterface({ input: proc.stdout });
   const first = await new Promise((resolveFirst, rejectFirst) => {
-    const timeout = setTimeout(() => rejectFirst(new Error("Worker launch deadline expired")), 12000);
-    proc.once("error", rejectFirst);
-    proc.once("exit", () => { clearTimeout(timeout); rejectFirst(new Error("Worker exited before verification")); });
-    lines.once("line", line => { clearTimeout(timeout); resolveFirst(line); });
-  });
+    const finish = () => {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", abort);
+    };
+    const fail = error => {
+      finish();
+      rejectFirst(error);
+    };
+    const abort = () => {
+      proc.kill();
+      fail(signal.reason);
+    };
+    const timeout = setTimeout(() => {
+      proc.kill();
+      fail(new Error("Worker launch deadline expired"));
+    }, 12000);
+    proc.once("error", fail);
+    proc.once("exit", () => fail(new Error("Worker exited before verification")));
+    lines.once("line", line => { finish(); resolveFirst(line); });
+    signal.addEventListener("abort", abort, { once: true });
+  }).finally(() => lines.close());
+  signal.throwIfAborted();
   const data = JSON.parse(first);
   if (data.unit !== unit || data.role !== role || (role === "health" &&
       (!Number.isInteger(data.port) || data.port < 1024 || data.port > 65535))) throw new Error("Invalid worker report");
@@ -150,16 +176,34 @@ function stop(unit, units) {
 }
 
 export function verdict(before, during, after) {
-  const coverage = [before, during, after].every((r, i) =>
-    r.count === [60, 600, 30][i] && r.failed === 0 && r.maxLagMs < 1000 &&
-    r.durationMs >= r.count * 1000 - 5 && r.p95Ms !== null);
-  const busy = during.after.load.throttledUsec > during.before.load.throttledUsec;
-  const noKills = after.after.health.oomKills === before.before.health.oomKills &&
-    during.after.load.oomKills === during.before.load.oomKills;
-  return { coverage, busy, noKills, withinBaseline: coverage && busy && noKills && during.p95Ms <= before.p95Ms };
+  const phases = [before, during, after];
+  const coverage = phases.every((r, i) => r?.count === [60, loadSeconds, 30][i] && r.failed === 0 &&
+    Number.isFinite(r.maxLagMs) && r.maxLagMs >= 0 && r.maxLagMs < 1000 &&
+    Number.isFinite(r.durationMs) && r.durationMs >= r.count * 1000 - 5 &&
+    Number.isFinite(r.p95Ms) && r.p95Ms >= 0);
+  const boundaries = during?.minuteBoundaries;
+  const validCounter = value => Number.isSafeInteger(value) && value >= 0;
+  const completeMinutes = Array.isArray(boundaries) && boundaries.length === loadSeconds / minuteSeconds + 1 &&
+    Array.from(boundaries).every((point, index) => point?.second === index * minuteSeconds && validCounter(point.load?.throttledUsec)) &&
+    boundaries[0].load.throttledUsec === during.before?.load?.throttledUsec &&
+    boundaries.at(-1).load.throttledUsec === during.after?.load?.throttledUsec;
+  const minuteThrottleUsec = completeMinutes
+    ? boundaries.slice(1).map((point, index) => point.load.throttledUsec - boundaries[index].load.throttledUsec)
+    : [];
+  const busy = completeMinutes && minuteThrottleUsec.every(delta => delta > 0);
+  const healthKills = [...phases.flatMap(r => [r?.before, r?.after]), ...(completeMinutes ? boundaries : [])]
+    .map(point => point?.health?.oomKills);
+  const loadKills = [during?.before, ...(completeMinutes ? boundaries : []), during?.after].map(point => point?.load?.oomKills);
+  const noKills = [...healthKills, ...loadKills].every(value => value === 0);
+  return {
+    coverage, busy, noKills, minuteThrottleUsec,
+    withinBaseline: coverage && busy && noKills && during.p95Ms <= before.p95Ms,
+    recoveryWithinBaseline: coverage && noKills && after.p95Ms <= before.p95Ms,
+  };
 }
 
-async function measure(output) {
+async function measure(output, signal) {
+  signal.throwIfAborted();
   if (process.platform !== "linux" || process.getuid() === 0) throw new Error("Use an unprivileged Linux user manager");
   const directory = resolve(output);
   mkdirSync(directory, { mode: 0o700 });
@@ -173,30 +217,44 @@ async function measure(output) {
     mode: 0o600, flag: "wx",
   });
   try {
-    const health = await launch("health", directory, units);
+    const health = await launch("health", directory, units, signal);
     report.health = health;
-    report.baseline = await observe(health, null, 60);
+    report.baseline = await observe(health, null, 60, signal);
     if (report.baseline.failed) throw new Error("Baseline unhealthy");
-    const load = await launch("load", directory, units);
+    const load = await launch("load", directory, units, signal);
     report.load = load;
-    report.during = await observe(health, load, 600);
+    report.during = await observe(health, load, loadSeconds, signal);
     stop(load.unit, units);
-    report.after = await observe(health, null, 30);
-    report.verdict = verdict(report.baseline, report.during, report.after);
-    console.log(JSON.stringify({ verdict: report.verdict, p95Ms: [report.baseline.p95Ms, report.during.p95Ms, report.after.p95Ms] }));
-    if (!report.verdict.withinBaseline) process.exitCode = 1;
+    report.recovery = await observe(health, null, 30, signal);
+    report.verdict = verdict(report.baseline, report.during, report.recovery);
   } finally {
     for (const unit of units) {
       try { stop(unit, units); } catch { process.exitCode = 1; }
     }
     report.cleanup = { confirmedStopped: units.size === 0 };
+    report.interrupted = signal.aborted;
+    report.passed = !report.interrupted && report.cleanup.confirmedStopped &&
+      Boolean(report.verdict?.withinBaseline && report.verdict.recoveryWithinBaseline);
     save();
   }
+  console.log(JSON.stringify({ passed: report.passed, verdict: report.verdict,
+    p95Ms: [report.baseline.p95Ms, report.during.p95Ms, report.recovery.p95Ms] }));
+  if (!report.passed) process.exitCode = 1;
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === script) {
   const [, , verb, argument, unit] = process.argv;
   if (verb === "--worker" && unit) await worker(argument, unit);
-  else if (verb === "--run" && argument && process.argv.length === 4) await measure(argument);
+  else if (verb === "--run" && argument && process.argv.length === 4) {
+    const controller = new AbortController();
+    const interrupt = () => controller.abort(new Error("Neighbor fixture interrupted"));
+    process.on("SIGINT", interrupt);
+    process.on("SIGTERM", interrupt);
+    try { await measure(argument, controller.signal); }
+    finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", interrupt);
+    }
+  }
   else throw new Error("Usage: node scripts/verify-neighbor-impact.mjs --run NEW_PRIVATE_DIRECTORY");
 }

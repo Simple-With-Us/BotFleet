@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { FIXTURE_WORKLOAD, fixtureCgroup, readCounters, validateLimits, verifyKernelStop } from "./verify-job-headroom.mjs";
+import { FIXTURE_WORKLOAD, fixtureCgroup, readCounters, validateLimits, verifyFixtureStop, verifyKernelStop } from "./verify-job-headroom.mjs";
 
 const limits = { "cpu.max": "10000 100000", "memory.max": "100663296", "memory.swap.max": "0", "pids.max": "8" };
 
@@ -73,6 +73,14 @@ test("the CLI prints usage by default and rejects additional arguments", () => {
     assert.equal(result.status, want);
     assert.match(want === 0 ? result.stdout : result.stderr, /Usage:.*--exercise-isolated-job/);
   }
+});
+
+test("the matching fixture sentinel proves the wrapper exit without assigning a registry status", () => {
+  assert.deepEqual(verifyFixtureStop({ code: 42, signal: null }, 42), {
+    evidence: "local cgroup OOM kill", wrapperExitCode: 42, grandchildSignal: "SIGKILL",
+  });
+  assert.throws(() => verifyFixtureStop({ code: 42, signal: null }, null), /fixture's memory-stop status/);
+  assert.throws(() => verifyFixtureStop({ code: null, signal: "SIGKILL" }, 42), /fixture's memory-stop status/);
 });
 
 test("the embedded workload compiles without executing it", { skip: !existsSync("/usr/bin/python3") }, () => {
