@@ -211,13 +211,13 @@ export function readAttachment(name: string): { bytes: Buffer; mime: string } | 
 /** Stream only the bytes measured on this descriptor, even if the path is
  * replaced or new data is appended while a client is reading.
  * The caller must pipe or destroy the stream so its descriptor is released. */
-export async function openAttachmentStream(name: string) {
+export async function openAttachmentStream(name: string, openFile: typeof open = open) {
   if (!SAFE_NAME.test(name) || extname(name) === ".jpeg") return null;
   const listed = join(ATTACHMENTS_DIR, name);
   // Resolve only the directory so O_NOFOLLOW still rejects a linked file.
   const directory = rootOwnedPathSync(ATTACHMENTS_DIR);
   if (directory === null) return null;
-  const file = await open(
+  const file = await openFile(
     join(directory, name),
     fileFlags.O_RDONLY | fileFlags.O_NOFOLLOW | fileFlags.O_NONBLOCK,
   ).catch(() => null);

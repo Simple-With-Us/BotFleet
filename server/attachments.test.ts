@@ -6,12 +6,7 @@ import { once } from "node:events";
 import { buffer } from "node:stream/consumers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-vi.mock("node:fs/promises", async (importOriginal) => {
-  const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, open: vi.fn(fs.open) };
-});
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 // The module reads DATA_DIR at import time, so the env var must be set
 // before the import is evaluated.
@@ -207,10 +202,9 @@ describe("streamed attachment downloads", () => {
   it("refuses and closes a descriptor whose listed path changed after open", async () => {
     const { path } = saveAttachment(Buffer.from("first fixture"), "text/plain");
     const name = path.slice(ATTACHMENTS_DIR.length + 1);
-    const { open: openOnDisk } = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
     let opened: FileHandle | undefined;
-    vi.mocked(open).mockImplementationOnce(async (...args) => {
-      const handle = await openOnDisk(...args);
+    const stale = await openAttachmentStream(name, async (...args) => {
+      const handle = await open(...args);
       try {
         renameSync(path, `${path}.old`);
         writeFileSync(path, "replacement");
@@ -222,7 +216,6 @@ describe("streamed attachment downloads", () => {
       }
     });
 
-    const stale = await openAttachmentStream(name);
     stale?.stream.destroy();
     expect(stale).toBeNull();
     expect(opened?.fd).toBe(-1);
