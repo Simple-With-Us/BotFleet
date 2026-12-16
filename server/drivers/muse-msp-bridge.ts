@@ -50,6 +50,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import readline from "node:readline";
+import { z } from "zod";
 
 /** ACP `sessionUpdate` variants this bridge emits.  Deliberately few:  a
  *  variant BotFleet does not understand is a notification it drops silently,
@@ -106,13 +107,29 @@ interface PermissionDelivery {
 
 /** One server-minted menu entry.  `choiceId` is what `approval/decide` must
  *  echo; `id` is the older fixture spelling of the same field. */
-interface ApprovalChoice {
-  id?: string;
-  choiceId?: string;
-  decision?: string;
-  label?: string;
-  scope?: string;
-}
+const approvalChoiceId = z.string().min(1).refine((id) =>
+  id.trim() === id && Buffer.byteLength(id) <= 1024 && !/[\p{Cc}]/u.test(id));
+const approvalChoiceSchema = z.object({
+  choiceId: approvalChoiceId.optional(),
+  id: approvalChoiceId.optional(),
+  decision: approvalChoiceId.optional(),
+  scope: approvalChoiceId.optional(),
+  label: z.string().optional(),
+  // The SDK also carries display and feedback metadata. Ignore fields that
+  // the bridge never reads, while validating the whole menu before use.
+}).transform(({ choiceId, id, ...choice }, context) => {
+  const resolvedId = choiceId ?? id;
+  if (!resolvedId || (choiceId !== undefined && id !== undefined && choiceId !== id)) {
+    context.addIssue({ code: "custom", message: "Expected one unambiguous Muse choice ID" });
+    return z.NEVER;
+  }
+  return { ...choice, choiceId: resolvedId };
+});
+const approvalMenuSchema = z.array(approvalChoiceSchema)
+  .refine((choices) => new Set(choices.map((choice) => choice.choiceId)).size === choices.length)
+  .refine((choices) => choices.every((choice) => classifyChoice(choice) !== "conflicting"))
+  .default([]);
+type ApprovalChoice = z.output<typeof approvalChoiceSchema>;
 
 /** MSP stage token.  The wire sends `{ approvalId, sourceIndex }`.  A plain
  *  string is accepted so a fixture can name a stage without the object. */
@@ -150,7 +167,7 @@ interface RpcParams {
   turnId?: string;
   terminal?: "completed" | "failed" | "cancelled";
   itemId?: string;
-  availableChoices?: ApprovalChoice[];
+  availableChoices?: unknown;
   toolName?: string;
   subject?: string;
   toolCallId?: string;
@@ -196,7 +213,8 @@ interface PendingApproval {
   /** Set when `approval/updated` moved the stage after presentation.  The
    *  human's answer to the old presentation is re-asked, not forwarded. */
   supersededRequirement: RequirementId | null;
-  availableChoices: ApprovalChoice[];
+  /** Null means an invalid menu; leave it closed until this approval resolves. */
+  availableChoices: ApprovalChoice[] | null;
   /** The exact MSP choice IDs offered on the ACP presentation. */
   presentedChoices: PresentedChoice[];
   receipt: string;
@@ -204,6 +222,7 @@ interface PendingApproval {
   toolCallId: string;
   title: string;
   sessionId: string;
+  turnId?: string;
   prompt: PendingPrompt | null;
   rawArgs?: { command?: string };
   /** 0 is the first presentation.  A re-ask bumps it so the new ACP request id
@@ -308,8 +327,8 @@ function legacyDecision(id: string): ApprovalDecision | undefined {
   }
 }
 
-function classifyChoice(choice: ApprovalChoice, id: string): ApprovalDecision | undefined {
-  const legacy = legacyDecision(id);
+function classifyChoice(choice: ApprovalChoice): ApprovalDecision | "conflicting" | undefined {
+  const legacy = legacyDecision(choice.choiceId);
   let decision: ApprovalDecision | undefined;
   switch (choice.decision) {
     case undefined: decision = legacy; break;
@@ -317,25 +336,21 @@ function classifyChoice(choice: ApprovalChoice, id: string): ApprovalDecision | 
     case "approvedForSession": decision = "session"; break;
     case "approvedPolicyAmendment": decision = "persistent"; break;
     case "denied": case "abort": decision = "deny"; break;
-    default: return undefined;
+    default: return legacy === undefined ? undefined : "conflicting";
   }
+  if (decision === undefined) return undefined;
   const expected = ACP_CHOICES.find((entry) => entry.decision === decision);
-  if (!expected || (choice.scope !== undefined && choice.scope !== expected.scope)) return undefined;
+  if (choice.scope !== undefined && choice.scope !== expected?.scope) return "conflicting";
   // An opaque ID is just a reference. A known legacy ID that contradicts
   // the structured decision is ambiguous, regardless of its display label.
-  return legacy === undefined || legacy === decision ? decision : undefined;
+  return legacy === undefined || legacy === decision ? decision : "conflicting";
 }
 
 function offeredChoices(choices: ApprovalChoice[]): PresentedChoice[] {
-  const classified = choices.flatMap((choice) => {
-    const id = choice?.choiceId ?? choice?.id;
-    // MSP JSON is an external boundary and only opaque string IDs are usable.
-    // oxlint-disable-next-line anti-slop/no-runtime-typeof
-    if (typeof id !== "string" || !id || id.trim() !== id || Buffer.byteLength(id) > 1024
-      || /[\p{Cc}]/u.test(id) || (choice.choiceId !== undefined && choice.id !== undefined && choice.id !== id)) return [];
-    if (choices.filter((candidate) => candidate?.choiceId === id || candidate?.id === id).length !== 1) return [];
-    return [{ choiceId: id, decision: classifyChoice(choice, id) }];
-  });
+  const classified = choices.map((choice) => ({
+    choiceId: choice.choiceId,
+    decision: classifyChoice(choice),
+  }));
   return ACP_CHOICES.flatMap(({ decision, option }) => {
     const matches = classified.filter((candidate) => candidate.decision === decision);
     return matches.length === 1 ? [{ choiceId: matches[0].choiceId, option }] : [];
@@ -461,7 +476,7 @@ export function translateAcpToMsp(message: JsonRpcMessage): JsonRpcMessage[] {
           jsonrpc: "2.0",
           id: null,
           method: "turn/cancel",
-          params: { commandId: commandId(), sessionId: params.sessionId },
+          params: { commandId: commandId(), sessionId: params.sessionId, turnId: params.turnId },
         },
       ];
 
@@ -553,7 +568,8 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
     case "approval/request": {
       const sessionId = String(params.sessionId ?? pendingPrompt?.sessionId ?? currentSessionId ?? "");
       const approvalId = String(params.approvalId ?? "");
-      const choices = Array.isArray(params.availableChoices) ? params.availableChoices : [];
+      if (approvals.get(approvalId)?.availableChoices === null) return [];
+      const choices = approvalMenuSchema.safeParse(params.availableChoices).data ?? null;
       const toolName = String(params.toolName ?? params.subject ?? "tool");
       const toolCallId = String(params.toolCallId ?? approvalId);
       const requirementId = params.currentRequirementId ?? "";
@@ -564,11 +580,12 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
         requirementId,
         supersededRequirement: null,
         availableChoices: choices,
-        presentedChoices: offeredChoices(choices),
+        presentedChoices: offeredChoices(choices ?? []),
         receipt: randomUUID(),
         toolCallId,
         title,
         sessionId,
+        turnId: approvalChoiceId.safeParse(params.turnId).data,
         prompt: pendingPrompt,
         rawArgs: params.rawArgs,
         generation: 0,
@@ -604,7 +621,7 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
       const approvalId = String(params.approvalId ?? "");
       const pending = approvals.get(approvalId);
       const requirementId = params.currentRequirementId;
-      if (!pending) return [];
+      if (!pending || pending.availableChoices === null) return [];
       if (pending.supersededRequirement !== null
         && (requirementId === undefined || sameRequirement(requirementId, pending.requirementId))) return [];
       if (requirementId !== undefined && !sameRequirement(requirementId, pending.supersededRequirement ?? pending.requirementId)) {
@@ -615,7 +632,17 @@ export function translateMspToAcp(message: JsonRpcMessage): JsonRpcMessage[] {
         );
       }
       if (params.availableChoices !== undefined) {
-        pending.availableChoices = Array.isArray(params.availableChoices) ? params.availableChoices : [];
+        pending.availableChoices = approvalMenuSchema.safeParse(params.availableChoices).data ?? null;
+        if (pending.availableChoices === null) {
+          // Invalidate the old presentation and let ACP's empty-option path
+          // cancel immediately. Keep its old receipt so a late tap is refused.
+          pending.supersededRequirement = null;
+          pending.generation += 1;
+          pending.presentedChoices = [];
+          pending.receipt = randomUUID();
+          pending.decisionStatus = null;
+          return [permissionRequestMessage(pending)];
+        }
       }
       return [];
     }
@@ -723,13 +750,13 @@ export function translatePermissionAnswer(approvalId: string, message: JsonRpcMe
     pending.supersededRequirement = null;
     pending.generation += 1;
     pending.decisionStatus = null;
-    pending.presentedChoices = offeredChoices(pending.availableChoices);
+    pending.presentedChoices = offeredChoices(pending.availableChoices ?? []);
     pending.receipt = randomUUID();
     return { toMsp: [], toAcp: [...refused, permissionRequestMessage(pending)] };
   }
   if (pending.decisionStatus) return { toMsp: [], toAcp: refused };
 
-  const current = offeredChoices(pending.availableChoices);
+  const current = offeredChoices(pending.availableChoices ?? []);
   const presented = pending.presentedChoices.find((choice) => choice.option.optionId === selectedId);
   const selected = presented && current.find((choice) =>
     choice.choiceId === presented.choiceId && choice.option.optionId === presented.option.optionId);
@@ -749,7 +776,10 @@ export function translatePermissionAnswer(approvalId: string, message: JsonRpcMe
   }
   if (!choice) {
     // The existing MSP cancel command ends the waiting turn without inventing a choice ID.
-    return { toMsp: translateAcpToMsp({ method: "session/cancel", params: { sessionId } }), toAcp: refused };
+    return {
+      toMsp: translateAcpToMsp({ method: "session/cancel", params: { sessionId, turnId: pending.turnId } }),
+      toAcp: refused,
+    };
   }
   return {
     toMsp: [
