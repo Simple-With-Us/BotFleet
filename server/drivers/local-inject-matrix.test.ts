@@ -411,7 +411,10 @@ describe("loaded host probes", () => {
         }
         if (href.includes(":1234/api/v0/models")) {
           return new Response(
-            JSON.stringify({ data: [{ id: "qwen", state: "loaded" }, { id: "other", state: "not-loaded" }] }),
+            JSON.stringify({ data: [
+              { id: "qwen", state: "loaded", max_context_length: 32_768 },
+              { id: "other", state: "not-loaded", max_context_length: 8_192 },
+            ] }),
             { status: 200 },
           );
         }
@@ -423,8 +426,10 @@ describe("loaded host probes", () => {
     expect(catalog.options.find((o) => o.id === "omlx::Qwen3.8-27B-Abliterated-MLX-BF16")?.loaded).toBeUndefined();
     expect(catalog.options.find((o) => o.id === "ollama::llama3.2:latest")?.loaded).toBe(true);
     expect(catalog.options.find((o) => o.id === "ollama::mistral:latest")?.loaded).toBeUndefined();
-    expect(catalog.options.find((o) => o.id === "lmstudio::qwen")?.loaded).toBe(true);
-    expect(catalog.options.find((o) => o.id === "lmstudio::other")?.loaded).toBeUndefined();
+    expect(catalog.options.find((o) => o.id === "lmstudio::qwen")).toMatchObject({ loaded: true, contextWindow: 32_768 });
+    const other = catalog.options.find((o) => o.id === "lmstudio::other");
+    expect(other?.loaded).toBeUndefined();
+    expect(other?.contextWindow).toBe(8_192);
   });
 });
 

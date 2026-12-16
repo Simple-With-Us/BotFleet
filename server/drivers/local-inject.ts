@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import type { ModelCatalog } from "../contracts.ts";
 import { decodeInjectId, INJECT_MODEL_ID as MODEL_ID, INJECT_SEP } from "../../shared/local-hosts.ts";
+import { lmStudioContextWindows, LmStudioModelListSchema } from "./lm-studio-context.ts";
 import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProviderJson } from "./provider-http.ts";
 
 // The `host::model` id shape lives in shared/ so the desktop picker can read it
@@ -320,15 +321,21 @@ export async function probeLocalInjects(
     hosts.map(async (host) => {
       const catalogUrl = `${host.baseUrl.replace(/\/$/, "")}/models`;
       const extraUrl = loadedProbeUrl(host);
-      const [catalog, extra] = await Promise.all([
+      const [catalog, native] = await Promise.all([
         timedJson(catalogUrl, env, host, fetchImpl),
         extraUrl ? timedJson(extraUrl, env, host, fetchImpl) : Promise.resolve(null),
       ]);
+      const parsed = host.id === "lmstudio" ? LmStudioModelListSchema.safeParse(native) : null;
+      // Discard the whole malformed native payload. The separate compatible
+      // catalog remains independently usable without native context metadata.
+      const extra = parsed === null ? native : parsed.success ? parsed.data : null;
       const catalogIds = catalog ? idsFromModelsPayload(catalog) : [];
       const extraIds = extra ? idsFromModelsPayload(extra) : [];
       const loaded = loadedIdsFromPayloads(host, catalog ?? extra, extra);
       const ids = [...new Set([...catalogIds, ...extraIds, ...loaded])];
-      const windows = contextWindowsFromPs(extra);
+      const windows = parsed?.success
+        ? lmStudioContextWindows(parsed.data)
+        : contextWindowsFromPs(extra);
       return { host, ids, loaded, windows };
     }),
   );

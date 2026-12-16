@@ -136,6 +136,39 @@ public struct NativeMacChatAttachmentStore: Sendable {
         }
     }
 
+    @concurrent func validateQueuedFiles(_ paths: [String]) async throws {
+        try checkDirectory()
+        for path in paths {
+            try Task.checkCancellation()
+            guard let file = queuedFile(at: path) else { throw NativeMacQueueError.invalidAttachment }
+            let descriptor = file.withUnsafeFileSystemRepresentation {
+                $0.map { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) } ?? -1
+            }
+            guard descriptor >= 0 else { throw NativeMacQueueError.invalidAttachment }
+            var metadata = stat()
+            let regular = fstat(descriptor, &metadata) == 0 && metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+            _ = close(descriptor)
+            guard regular else { throw NativeMacQueueError.invalidAttachment }
+        }
+    }
+
+    @concurrent func discardQueuedFiles(_ paths: [String]) async {
+        guard (try? checkDirectory()) != nil else { return }
+        for path in paths {
+            if let file = queuedFile(at: path) { try? FileManager.default.removeItem(at: file) }
+        }
+    }
+
+    private func queuedFile(at path: String) -> URL? {
+        guard !path.utf8.contains(0) else { return nil }
+        let name = (path as NSString).lastPathComponent
+        let ext = (name as NSString).pathExtension
+        guard UUID(uuidString: (name as NSString).deletingPathExtension) != nil,
+              ext == "bin" || Self.extensionsByMIME.values.contains(ext) else { return nil }
+        let file = directory.appendingPathComponent(name)
+        return file.path.utf8.elementsEqual(path.utf8) ? file : nil
+    }
+
     public func containsImagePath(_ path: String) -> Bool {
         imageFile(at: path) != nil
     }

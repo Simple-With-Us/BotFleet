@@ -1,3 +1,4 @@
+import { keepCompositionKey } from "@/lib/composition-key";
 import { createSTTSession, disposeAppleSTTSession, type STTSession } from "@/lib/call-stt";
 import { sessionKeyterms } from "@/lib/stt-keyterms";
 import { acceptComposerTranscript } from "@/lib/composer-dictation";
@@ -1109,6 +1110,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
           onKeyUp={(e) => setCaret((e.target as HTMLTextAreaElement).selectionStart ?? 0)}
           onClick={(e) => setCaret((e.target as HTMLTextAreaElement).selectionStart ?? 0)}
           onKeyDown={(e) => {
+            if (keepCompositionKey(e)) return;
             if (pickerOpen) {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
@@ -1151,7 +1153,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
               return;
             }
             // Shift+Enter inserts a newline; plain Enter sends; Alt/Cmd+Enter steers immediately when busy
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               if (busy && (e.altKey || e.metaKey)) {
                 if (group) send({ steerNow: true });

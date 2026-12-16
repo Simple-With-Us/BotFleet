@@ -5,6 +5,8 @@ import { startFakeOpenAiServer, type FakeOpenAiServer } from "../testing/fake-op
 import { OpenAICompatDriver, isLocalModelEndpoint, replyWaitTimeoutMs, replyWaitTurnBudget, sentryProviderForUrl, usesUnboundedFetchForReplyWait } from "./openai-compat.ts";
 import { DEFAULT_TURN_LOOP_BUDGET } from "./chat-completions/loop.ts";
 import { VOLATILE_CONTEXT_NOTE_PREFIX } from "./prompt-split.ts";
+import { fetchLmStudioContextWindows } from "./lm-studio-context.ts";
+import { PROVIDER_MODELS_MAX_BYTES } from "./provider-http.ts";
 
 describe("OpenAICompatDriver", () => {
   const savedUrl = process.env.OPENAI_COMPAT_URL;
@@ -66,6 +68,7 @@ describe("OpenAICompatDriver", () => {
   });
 
   it("permits a keyless custom instance (e.g. local Ollama/LM Studio) to be available", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
     const inst = await OpenAICompatDriver.create({
       instanceId: "custom-ollama-local",
       displayName: "Ollama Local",
@@ -667,7 +670,105 @@ describe("OpenAICompatDriver tool steps", () => {
     await inst.dispose();
   });
 
+  it("orders sparse tool indexes with nullable vendor fields and keeps usage metadata", async () => {
+    let round = 0;
+    const first = [
+      { choices: [{ index: 0, delta: { content: null, tool_calls: [
+        { index: 4294967294, id: "late", type: null, function: { name: "list_bots", arguments: '{"p":' }, vendor: "meta" },
+      ] } }], usage: null },
+      { choices: [{ delta: { reasoning_content: null, tool_calls: [
+        { index: 3, id: "early", function: { name: "list_bots", arguments: "{}" } },
+        { index: 4294967294, id: null, function: { name: null, arguments: "1}" } },
+      ] } }] },
+      { choices: null, usage: {
+        prompt_tokens: 12, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 4, vendor_tokens: 3 },
+        completion_tokens_details: { reasoning_tokens: "2" },
+      }, vendor: "meta" },
+    ].map((frame) => `data: ${JSON.stringify(frame)}\n`).join("");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(++round === 1
+      ? first + "data: [DONE]\n"
+      : 'data: {"choices":[{"delta":{"content":"done","tool_calls":null}}]}\ndata: [DONE]\n')));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "test-sparse-tool-index", displayName: "Tools", enabled: true,
+      config: { url: "https://example.test/v1", apiKeyEnv: "TEST_KEY", models: ["fake-model"] },
+      environment: {},
+    });
+    const recorder = recordEvents(inst.adapter);
+    const execute = vi.fn(async () => ({ kind: "result" as const, content: "ok" }));
+    try {
+      await inst.adapter.sendTurn({
+        threadId: "sparse-tool-index", text: "list fixture bots", model: "fake-model",
+        tools: [{ name: "list_bots" }], toolHost: { execute },
+      });
+      expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({
+        ok: true, usage: { input: 12, output: 8, cachedInput: 4, reasoning: 2 },
+      });
+      expect(recorder.events.flatMap((e) => e.type === "item.started" && e.itemType === "tool" ? [e.itemId] : []))
+        .toEqual(["early", "late"]);
+      expect(execute).toHaveBeenCalledTimes(2);
+      expect(execute).toHaveBeenCalledWith(
+        { id: "late", name: "list_bots", arguments: { p: 1 } }, expect.anything(),
+      );
+    } finally {
+      recorder.stop();
+      await inst.dispose();
+    }
+  });
+
+  it.each([
+    ["a blank tool call ID", [
+      { index: 0, id: "  ", function: { name: "list_bots", arguments: "{}" } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["the same tool call ID on separate calls", [
+      { index: 0, id: "shared", function: { name: "list_bots", arguments: "{}" } },
+      { index: 1, id: "shared", function: { name: "list_bots", arguments: "{}" } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["an array in place of a tool argument object", [
+      { index: 0, id: "first", function: { name: "list_bots", arguments: "[]" } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["an invalid field after valid arguments", [
+      { index: 0, id: "first", function: { name: "list_bots", arguments: "{}" } },
+      { index: 0, function: { arguments: { marker: "private fixture detail" } } },
+    ], "upstream returned an invalid completion frame", ""],
+    ["truncated JSON in a sibling call", [
+      { index: 0, id: "first", function: { name: "list_bots", arguments: "{}" } },
+      { index: 1, id: "second", function: { name: "list_bots", arguments: '{"private fixture detail":' } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["null arguments with no complete fragment", [
+      { id: "first", function: { name: "list_bots", arguments: null } },
+    ], "upstream returned an incomplete or invalid tool call", ""],
+    ["a discarded JSON object after valid arguments", [
+      { index: 0, id: "first", function: { name: "list_bots", arguments: "{}" } },
+    ], "upstream returned malformed data during a tool call", 'data: {"private fixture detail":\n\n'],
+  ] as const)("refuses all tool dispatch on %s and reports only a fixed error", async (_label, calls, error, rawFrame) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      calls.map((call) => `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] })}\n`).join("")
+        + rawFrame + "data: [DONE]\n",
+    )));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "test-invalid-tool-call", displayName: "Tools", enabled: true,
+      config: { url: "https://example.test/v1", apiKeyEnv: "TEST_KEY", models: ["fake-model"] },
+      environment: {},
+    });
+    const recorder = recordEvents(inst.adapter);
+    const execute = vi.fn(async () => ({ kind: "result" as const, content: "unexpected" }));
+    try {
+      await inst.adapter.sendTurn({
+        threadId: "invalid-tool-call", text: "list fixture bots", model: "fake-model",
+        tools: [{ name: "list_bots" }], toolHost: { execute },
+      });
+      expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({ ok: false });
+      expect(recorder.events).toContainEqual(expect.objectContaining({ type: "runtime.error", message: error }));
+      expect(JSON.stringify(recorder.events)).not.toContain("private fixture detail");
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      recorder.stop();
+      await inst.dispose();
+    }
+  });
+
   it("advertises local-computer capability for host computer execution via toolHost", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
     const inst = await OpenAICompatDriver.create({
       instanceId: "test-caps",
       displayName: "Caps",
@@ -679,6 +780,112 @@ describe("OpenAICompatDriver tool steps", () => {
     expect(await inst.adapter.respondToRequest("t", "r", { behavior: "allow" })).toBe("unavailable");
     await inst.dispose();
   });
+
+  it("contains an unexpected startup discovery failure without logging request material", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(AbortSignal, "timeout").mockImplementationOnce(() => {
+      throw new Error("private provider details");
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [{ id: "recovered" }] })));
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "fixture-discovery", displayName: "Local Fixture", enabled: true,
+      config: { url: "http://127.0.0.1:1234/v1", apiKeyEnv: "FIXTURE_KEY" }, environment: {},
+    });
+    try {
+      await vi.waitFor(() => expect(warning).toHaveBeenCalledWith("[openai-compat] Initial model discovery failed."));
+      expect(JSON.stringify(warning.mock.calls)).not.toContain("private provider details");
+      await instance.refreshModels?.();
+      expect(instance.models.options.map((option) => option.id)).toEqual(["recovered"]);
+    } finally {
+      await instance.dispose();
+    }
+  });
+
+  it("preserves native LM Studio windows under the exact compatible model IDs", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      expect(url.origin).toBe("http://127.0.0.1:1234");
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fixture-only");
+      if (url.pathname === "/v1/models") {
+        return Response.json({ data: [{ id: "local/model" }, { id: "loaded-alias" }, { id: "different-model" }] });
+      }
+      expect(url.pathname).toBe("/api/v1/models");
+      expect(init?.redirect).toBe("manual");
+      return Response.json({ models: [{
+        key: "local/model", max_context_length: 131_072,
+        loaded_instances: [{ id: "loaded-alias", config: { context_length: 8_192 } }],
+      }, { key: "different-model", max_context_length: "32768" }] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "fixture-lm-studio", displayName: "LM Studio", enabled: true,
+      config: { url: "http://127.0.0.1:1234/v1", apiKeyEnv: "FIXTURE_KEY", key: "fixture-only" }, environment: {},
+    });
+    try {
+      await instance.refreshModels?.();
+      expect(instance.models.options).toEqual([
+        { id: "local/model", label: "local/model", contextWindow: 8_192 },
+        { id: "loaded-alias", label: "loaded-alias", contextWindow: 8_192 },
+        { id: "different-model", label: "different-model" },
+      ]);
+    } finally {
+      await instance.dispose();
+    }
+  });
+
+  it("uses native v0 metadata on an older local LM Studio listener", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === "/api/v1/models") return new Response(null, { status: 404 });
+      if (pathname === "/api/v0/models") {
+        return Response.json({ data: [{ id: "local-model", max_context_length: 32_768 }] });
+      }
+      expect(pathname).toBe("/v1/models");
+      return Response.json({ data: [{ id: "local-model" }] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "fixture-lm-studio-v0", displayName: "LM Studio", enabled: true,
+      config: { url: "http://127.0.0.1:1234/v1", apiKeyEnv: "FIXTURE_KEY" }, environment: {},
+    });
+    try {
+      await instance.refreshModels?.();
+      expect(instance.models.options).toEqual([{ id: "local-model", label: "local-model", contextWindow: 32_768 }]);
+    } finally {
+      await instance.dispose();
+    }
+  });
+
+  it.each([307, 429, 200])("refuses an unsafe native metadata response (HTTP %i) without probing the legacy path", async (status) => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (status === 200) {
+          controller.enqueue(new Uint8Array(PROVIDER_MODELS_MAX_BYTES));
+          controller.enqueue(new Uint8Array(1));
+        }
+      },
+      cancel,
+    });
+    const fetchMock = vi.fn(async () => new Response(body, {
+      status,
+      headers: { location: "/other-path" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const signal = new AbortController().signal;
+    try {
+      const windows = await fetchLmStudioContextWindows(new URL("http://127.0.0.1:1234/v1"), "synthetic-key", signal);
+      expect(windows.size).toBe(0);
+      expect(fetchMock).toHaveBeenCalledExactlyOnceWith(new URL("http://127.0.0.1:1234/api/v1/models"), expect.objectContaining({
+        headers: new Headers({ authorization: "Bearer synthetic-key" }),
+        redirect: "manual",
+        signal,
+      }));
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("OpenAICompatDriver driver-owned tool loop", () => {
@@ -689,6 +896,39 @@ describe("OpenAICompatDriver driver-owned tool loop", () => {
     server = undefined;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("publishes multiline and single-line frames in order and settles at done", async () => {
+    const cancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"first"}}]}\r'));
+        controller.enqueue(encoder.encode('\ndata: {\r\ndata: "choices":[{"delta":{"content":"second"}}]\r\ndata: }\r\n\r\n'));
+        controller.enqueue(encoder.encode('data: {"usage":{"prompt_tokens":12,"completion_tokens":4}}\ndata: [DONE]\n'));
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"too late"}}]}\n'));
+      },
+      cancel,
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(stream, { headers: { "content-type": "text/event-stream" } })));
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "framing-fixture", displayName: "Framing fixture", enabled: true,
+      config: { url: "https://example.test/v1", apiKeyEnv: "FIXTURE_KEY", models: ["fixture"] }, environment: {},
+    });
+    const recorder = recordEvents(instance.adapter);
+    try {
+      await instance.adapter.sendTurn({ threadId: "framing-fixture", text: "hi", model: "fixture" });
+      expect(await recorder.until((event) => event.type === "turn.completed")).toMatchObject({
+        ok: true, usage: { input: 12, output: 4 },
+      });
+      expect(recorder.events.flatMap((event) => event.type === "content.delta" ? [[event.streamKind, event.delta]] : [])).toEqual([
+        ["reasoning_text", "first"], ["assistant_text", "second"],
+      ]);
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      recorder.stop();
+      await instance.dispose();
+    }
   });
 
   it("keeps one turn across tool rounds with cumulative usage and an unchanged prefix", async () => {

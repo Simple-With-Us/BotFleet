@@ -4,6 +4,7 @@
 // the only clean slate is a second bot. A task is a real boundary — its
 // own transcript and its own provider session — so sensitive work, a
 // long job and a quick question can sit side by side under one bot.
+import { keepCompositionKey } from "@/lib/composition-key";
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, Eye, Pencil, Plus, Trash2 } from "lucide-react";
 import { useStore, formatTime, getConversationMode, type Bot, type Group, type Task } from "@/state/store";
@@ -277,7 +278,8 @@ function ConversationTaskPicker({
                       onMouseDown={(e) => e.stopPropagation()}
                       onBlur={() => commitRename(task.threadId, true)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        if (keepCompositionKey(e)) return;
+                        if (e.key === "Enter") {
                           e.preventDefault();
                           e.stopPropagation();
                           commitRename(task.threadId, true);

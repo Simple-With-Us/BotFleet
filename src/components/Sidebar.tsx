@@ -1,3 +1,4 @@
+import { keepCompositionKey } from "@/lib/composition-key";
 import { track } from "@/lib/analytics";
 import {
   activeDrain,
@@ -563,6 +564,7 @@ function ThreadListItem({
           onChange={(event) => setDraft(event.target.value)}
           onBlur={commit}
           onKeyDown={(event) => {
+            if (keepCompositionKey(event)) return;
             if (event.key === "Enter") commit();
             if (event.key === "Escape") {
               setDraft(task.title);
@@ -1347,7 +1349,8 @@ function RoomContextMenu({
             onFocus={(event) => event.currentTarget.select()}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (keepCompositionKey(event)) return;
+              if (event.key === "Enter") {
                 event.preventDefault();
                 saveRename();
               }
@@ -1496,6 +1499,7 @@ function NewRoomPanel({ onClose }: { onClose: () => void }) {
           value={name}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => {
+            if (keepCompositionKey(e)) return;
             if (e.key === "Enter") create();
             if (e.key === "Escape") onClose();
           }}
@@ -1507,6 +1511,7 @@ function NewRoomPanel({ onClose }: { onClose: () => void }) {
           maxLength={60}
           onChange={(e) => setSection(e.target.value)}
           onKeyDown={(e) => {
+            if (keepCompositionKey(e)) return;
             if (e.key === "Enter") create();
             if (e.key === "Escape") onClose();
           }}
@@ -2216,6 +2221,7 @@ export function BotListItem({
           }
         }}
         onKeyDown={(event) => {
+          if (keepCompositionKey(event)) return;
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             selectBot();
@@ -2987,7 +2993,7 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+            onKeyDown={(e) => !keepCompositionKey(e) && e.key === "Escape" && setQuery("")}
             placeholder="Search"
             aria-label={`Search ${primary.plural} and Messages`}
             className="w-full bg-transparent text-[14px] text-ink placeholder:text-ink-secondary focus:outline-none"
