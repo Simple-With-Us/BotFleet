@@ -597,6 +597,33 @@ posix("turns without an allowlist", () => {
     expect(seen.results[0].outcome).toEqual({ outcome: "cancelled" });
   });
 
+  it("contains a rejected permission cleanup when the engine exits with an open ask", async () => {
+    const spawn = processes.spawnCli;
+    let child: ReturnType<typeof spawn> | undefined;
+    const spawnSpy = vi.spyOn(processes, "spawnCli").mockImplementation((...args) => (child = spawn(...args)));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await grok(false);
+      instance!.adapter.onEvent((event) => {
+        if (event.type === "request.resolved") throw new Error("sensitive listener detail");
+      });
+      const { done } = await runTurn([{ type: "permission", kind: "execute" }], {
+        policy: null,
+        answerPermissions: async (threadId) => {
+          await recorder!.until((event) => event.type === "request.opened" && event.threadId === threadId);
+          if (!child) throw new Error("Expected an active ACP child");
+          child.kill("SIGTERM");
+        },
+      });
+      expect(done.ok).toBe(false);
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("[acp] Permission cleanup failed"));
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("sensitive listener detail");
+    } finally {
+      spawnSpy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("returns unavailable and stops the turn if stdin cannot confirm an approval write", async () => {
     const spawn = processes.spawnCli;
     let child: ReturnType<typeof spawn> | undefined;
