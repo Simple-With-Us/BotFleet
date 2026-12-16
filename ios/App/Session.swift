@@ -3252,6 +3252,37 @@ final class Session: ObservableObject {
         try? await client?.image(threadId: threadId, messageId: messageId)
     }
 
+    func conversationImages(in target: TranscriptTarget) -> [ConversationImage] {
+        guard isCurrentTranscript(target) else { return [] }
+        return ConversationImage.ordered(
+            in: state.visibleTranscript(forThread: target.threadID), includesHostedImages: nativeChatTextOnly != true
+        )
+    }
+
+    func conversationImageData(_ reference: ConversationImage, in target: TranscriptTarget) async -> Data? {
+        guard conversationImages(in: target).contains(reference), let client,
+              let row = state.messages[target.threadID]?.first(where: { $0.id == reference.id.messageID }),
+              ConversationImage.references(in: row, includesHostedImages: nativeChatTextOnly != true).contains(reference) else { return nil }
+        let data: Data?
+        switch reference.id.origin {
+        case .screenshot:
+            if let png = row.png, png.utf8.count <= ChatAttachments.imageMaxBytes * 2,
+               let inline = Data(base64Encoded: png) {
+                data = inline
+            } else if nativeChatTextOnly != true, row.hasImage == true, ConversationImage.isRouteID(target.threadID) {
+                data = try? await client.image(threadId: target.threadID, messageId: row.id)
+            } else {
+                return nil
+            }
+        case .attachment(_, let path):
+            guard let fetch = ConversationImage.attachmentFetchPath(path) else { return nil }
+            data = await avatarData(forPath: fetch)
+        }
+        guard conversationImages(in: target).contains(reference), let data,
+              data.count <= ChatAttachments.imageMaxBytes else { return nil }
+        return data
+    }
+
     func search(_ query: String) async -> [SearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2, let client else { return [] }

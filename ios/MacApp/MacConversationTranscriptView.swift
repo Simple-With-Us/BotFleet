@@ -10,6 +10,7 @@ struct MacConversationTranscriptView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrollTracking = TranscriptScrollTracking()
     @State private var messageToRestore: String?
+    @State private var imagePreview: MacConversationImageGallery.Request?
 
     private var messages: [Message] { session.state.messages[threadId] ?? [] }
     private var reasoning: String? { session.state.reasoning[threadId] }
@@ -20,6 +21,17 @@ struct MacConversationTranscriptView: View {
     }
 
     var body: some View {
+        transcript
+            .sheet(item: $imagePreview) { request in
+                MacConversationImageGallery(request: request)
+            }
+            .onChange(of: session.composerTarget) { _, _ in imagePreview = nil }
+            .onChange(of: session.status.isConnected) { _, connected in
+                if !connected { imagePreview = nil }
+            }
+    }
+
+    @ViewBuilder private var transcript: some View {
         if messages.isEmpty, reasoning?.isEmpty != false, streaming?.isEmpty != false {
             emptyState
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -213,7 +225,9 @@ struct MacConversationTranscriptView: View {
         case .message(let message) where message.kind == .activity:
             MacTranscriptActivityView(message: message)
         case .message(let message) where message.kind == .screen:
-            MacTranscriptScreenshotView(message: message, threadId: threadId)
+            MacTranscriptScreenshotView(message: message, threadId: threadId) {
+                openImage(.init(messageID: message.id, origin: .screenshot))
+            }
         case .message(let message):
             // A message that carried files says so in its text,  so the
             // window splits the files out and draws them beside the words.
@@ -233,6 +247,9 @@ struct MacConversationTranscriptView: View {
                 displayText: split.display,
                 attachedImages: split.images,
                 attachedFiles: split.files,
+                onPreviewImage: { position, path in
+                    openImage(.init(messageID: message.id, origin: .attachment(position: position, path: path)))
+                },
                 actionContext: actionContext(for: message, versionGroups: versionGroups),
                 onConversationAction: { action in
                     let context = actionContext(for: message, versionGroups: versionGroups)
@@ -240,6 +257,12 @@ struct MacConversationTranscriptView: View {
                 }
             )
         }
+    }
+
+    private func openImage(_ id: ConversationImage.ID) {
+        guard let target = session.composerTarget, target.threadId == threadId,
+              session.conversationImages(for: target).contains(where: { $0.id == id }) else { return }
+        imagePreview = MacConversationImageGallery.Request(target: target, start: id)
     }
 
     /// What one message offers, read from the state the window already holds.

@@ -42,11 +42,13 @@ struct MacAttachmentDropTarget: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-                Task { await session.addPendingAttachments(await MacAttachmentFiles.urls(from: providers)) }
+                guard let target = session.composerTarget, session.canAttachFiles else { return false }
+                Task { await session.addPendingAttachments(await MacAttachmentFiles.urls(from: providers), for: target) }
                 return true
             }
             .onPasteCommand(of: [.fileURL]) { providers in
-                Task { await session.addPendingAttachments(await MacAttachmentFiles.urls(from: providers)) }
+                guard let target = session.composerTarget, session.canAttachFiles else { return }
+                Task { await session.addPendingAttachments(await MacAttachmentFiles.urls(from: providers), for: target) }
             }
     }
 }
@@ -71,13 +73,14 @@ struct MacAttachButton: View {
     }
 
     private func pickFiles() {
+        guard let target = session.composerTarget else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.prompt = "Attach"
         guard panel.runModal() == .OK else { return }
-        Task { await session.addPendingAttachments(panel.urls) }
+        Task { await session.addPendingAttachments(panel.urls, for: target) }
     }
 }
 
@@ -92,6 +95,16 @@ struct MacPendingAttachmentStrip: View {
                     ForEach(session.pendingAttachments) { item in
                         MacPendingAttachmentChip(attachment: item) {
                             session.removePendingAttachment(item)
+                        }
+                        .contextMenu {
+                            if let target = session.composerTarget, session.pendingAttachmentPath(item.id, for: target) != nil {
+                                Button("Copy Full Path", systemImage: "doc.on.clipboard") {
+                                    guard let path = session.pendingAttachmentPath(item.id, for: target) else { return }
+                                    let pasteboard = NSPasteboard.general
+                                    pasteboard.prepareForNewContents(with: .currentHostOnly)
+                                    pasteboard.setString(path, forType: .string)
+                                }
+                            }
                         }
                     }
                 }
@@ -146,16 +159,21 @@ struct MacPendingAttachmentChip: View {
 /// the phone fetches it.
 struct MacAttachedImageView: View {
     let path: String
+    let onPreview: () -> Void
     @EnvironmentObject private var session: MacSession
     @State private var picture: NSImage?
 
     var body: some View {
         Group {
             if let picture {
-                Image(nsImage: picture)
-                    .resizable()
-                    .scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Button(action: onPreview) {
+                    Image(nsImage: picture)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Image Preview")
             } else {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.secondary.opacity(0.13))

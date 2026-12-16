@@ -325,15 +325,17 @@ public struct DeepSeekBalance: Codable, Hashable, Sendable {
     /// `available`, `exhausted` or `unknown`.
     public var availability: String
     public var error: String?
+    public var httpStatus: Int?
 
-    private enum CodingKeys: String, CodingKey { case balanceUsd, grantedUsd, toppedUpUsd, availability, error }
+    private enum CodingKeys: String, CodingKey { case balanceUsd, grantedUsd, toppedUpUsd, availability, error, httpStatus }
 
-    public init(balanceUsd: Double? = nil, grantedUsd: Double? = nil, toppedUpUsd: Double? = nil, availability: String = "unknown", error: String? = nil) {
+    public init(balanceUsd: Double? = nil, grantedUsd: Double? = nil, toppedUpUsd: Double? = nil, availability: String = "unknown", error: String? = nil, httpStatus: Int? = nil) {
         self.balanceUsd = balanceUsd
         self.grantedUsd = grantedUsd
         self.toppedUpUsd = toppedUpUsd
         self.availability = availability
         self.error = error
+        self.httpStatus = httpStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -343,6 +345,13 @@ public struct DeepSeekBalance: Codable, Hashable, Sendable {
         toppedUpUsd = try? container.decodeIfPresent(Double.self, forKey: .toppedUpUsd)
         availability = (try? container.decodeIfPresent(String.self, forKey: .availability)) ?? "unknown"
         error = try? container.decodeIfPresent(String.self, forKey: .error)
+        httpStatus = try? container.decodeIfPresent(Int.self, forKey: .httpStatus)
+    }
+
+    public var isReadRateLimited: Bool {
+        if let httpStatus { return httpStatus == 429 }
+        // Legacy balance probes recorded the raw provider status in this field.
+        return error == "HTTP 429"
     }
 
     /// "$4.20 remaining", "$0.00 remaining" or "Balance unavailable".

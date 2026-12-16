@@ -1560,6 +1560,7 @@ struct MacMessageBubbleView: View {
     var attachedImages: [String] = []
     /// The files the message attached.
     var attachedFiles: [String] = []
+    var onPreviewImage: ((Int, String) -> Void)?
     /// What this message offers, when the window is talking to a harness
     /// that accepts writes.  Nil leaves the bubble with the three text
     /// actions it always had.
@@ -1720,8 +1721,8 @@ struct MacMessageBubbleView: View {
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownText(renderedBlocks: renderedBlocks)
-                ForEach(Array(attachedImages.enumerated()), id: \.offset) { _, path in
-                    MacAttachedImageView(path: path)
+                ForEach(Array(attachedImages.enumerated()), id: \.offset) { position, path in
+                    MacAttachedImageView(path: path) { onPreviewImage?(position, path) }
                 }
                 ForEach(Array(attachedFiles.enumerated()), id: \.offset) { _, path in
                     Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")

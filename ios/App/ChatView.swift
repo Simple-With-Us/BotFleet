@@ -42,6 +42,7 @@ struct ChatView: View {
     @State private var sending = false
     @State private var recordingCapabilityTask: Task<Void, Never>?
     @State private var shareFile: ShareFile?
+    @State private var imagePreview: PhoneConversationImageGallery.Request?
     @State private var transcriptShareTask: Task<Void, Never>?
     @State private var composerFocusAfterPlusDismiss = false
     @State private var composerFocused = false
@@ -521,7 +522,20 @@ struct ChatView: View {
                 if shareFile?.id == file.id { shareFile = nil }
             }
         }
+        .sheet(item: $imagePreview) { request in
+            PhoneConversationImageGallery(request: request)
+        }
+        .environment(\.openConversationImage, openImage)
+        .onChange(of: session.transcriptTarget(for: current, threadID: displayedThreadId)) { _, _ in
+            imagePreview = nil
+        }
         .modifier(CloseWhenGone(isGone: chatIsGone, waiting: showingProfile, close: { closeIfGone() }))
+    }
+
+    private func openImage(_ id: ConversationImage.ID) {
+        guard let target = session.transcriptTarget(for: current, threadID: displayedThreadId),
+              session.conversationImages(in: target).contains(where: { $0.id == id }) else { return }
+        imagePreview = PhoneConversationImageGallery.Request(target: target, start: id)
     }
 
     /// Deleted or archived, here or on another device.  Read from the id the
@@ -3031,8 +3045,10 @@ struct TextBubble: View {
                             // bubble's blocks observe the per-word paint.
                             .environment(\.messageKaraoke, KaraokeCenter.shared.karaoke(for: message.id))
                     }
-                    ForEach(Array(split.images.enumerated()), id: \.offset) { _, path in
-                        AttachedImageView(path: path)
+                    ForEach(Array(split.images.enumerated()), id: \.offset) { position, path in
+                        AttachedImageView(path: path, reference: .init(
+                            messageID: message.id, origin: .attachment(position: position, path: path)
+                        ))
                     }
                     ForEach(Array(split.files.enumerated()), id: \.offset) { _, path in
                         Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
@@ -3656,16 +3672,22 @@ struct CardView: View {
 /// A transcript image fetched with the pairing token, never as a bare URL.
 struct AttachedImageView: View {
     let path: String
+    let reference: ConversationImage.ID
     @EnvironmentObject private var session: Session
+    @Environment(\.openConversationImage) private var openImage
     @State private var image: UIImage?
 
     var body: some View {
         Group {
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                Button { openImage?(reference) } label: {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Image Preview")
             } else {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.secondary.opacity(0.13))
@@ -3686,15 +3708,20 @@ struct ScreenShot: View {
     let threadId: String
     let message: Message
     @EnvironmentObject private var session: Session
+    @Environment(\.openConversationImage) private var openImage
     @State private var image: UIImage?
 
     var body: some View {
         Group {
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                Button { openImage?(.init(messageID: message.id, origin: .screenshot)) } label: {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Screenshot Preview")
             } else {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(Color.secondary.opacity(0.13))
