@@ -607,6 +607,8 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
     /// threads are not bot tasks, so they cannot live on the task ledger; a
     /// bot's usage total includes them (`UsageMath.botUsage`).
     public var roomUsageByInstance: UsageBuckets?
+    /// Advertised only by a host that can store and deliver anchored feedback.
+    public var supportsFileComments: Bool? = nil
     public var messages: [Message]?
     public var activeLeafId: String?
     /// Paged responses only: there is more transcript above what you got.
@@ -670,6 +672,7 @@ public struct Room: Codable, Hashable, Identifiable, Sendable {
     /// Covers the whole room operation, including setup and handoff windows
     /// where no individual responder owns the provider turn yet.
     public var working: Bool?
+    public var supportsFileComments: Bool? = nil
     public var messages: [Message]?
     public var hasMore: Bool?
     /// Nested conversations in this channel. Absent on DMs and older harnesses.

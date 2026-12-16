@@ -1,6 +1,6 @@
 // attachments.ts: save + read-back, the mime allowlist, size ceiling, and
 // the name-lock that keeps the serving route inside the attachments dir.
-import { existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ process.env.OMB_DATA_DIR = join(DATA_ROOT, "data");
 const {
   ATTACHMENTS_DIR,
   DEFAULT_AUDIO_RETENTION_DAYS,
+  FILE_MAX_BYTES,
   IMAGE_MAX_BYTES,
   extensionForMime,
   readAttachment,
@@ -108,6 +109,17 @@ describe("readAttachment name lock", () => {
   });
   afterEach(() => {
     rmSync(ATTACHMENTS_DIR, { recursive: true, force: true });
+  });
+
+  it("refuses a generated document replaced by a link or an oversized file", () => {
+    const first = saveAttachment(Buffer.from("first"), "text/plain");
+    const second = saveAttachment(Buffer.from("second"), "text/plain");
+    const name = first.path.split(/[\\/]/).pop()!;
+    rmSync(first.path);
+    symlinkSync(second.path, first.path);
+    expect(readAttachment(name)).toBeNull();
+    truncateSync(second.path, FILE_MAX_BYTES + 1);
+    expect(readAttachment(second.path.split(/[\\/]/).pop()!)).toBeNull();
   });
 
   it("refuses traversal, dotfiles, and names the saver never writes", () => {
