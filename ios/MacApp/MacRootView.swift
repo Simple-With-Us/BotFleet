@@ -13,7 +13,7 @@ public struct MacRootView: View {
 
     public init() {}
 
-    public var body: some View {
+    private var navigation: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             MacSidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
@@ -40,6 +40,19 @@ public struct MacRootView: View {
             }
         }
         .navigationTitle(session.activeTitle)
+    }
+
+    private var searchFleetAction: (() -> Void)? {
+        guard session.canPresentFleetSearch else { return nil }
+        return { session.presentFleetSearch() }
+    }
+
+    public var body: some View {
+        navigation
+        .focusedSceneValue(\.searchFleet, searchFleetAction)
+        .sheet(item: $session.fleetSearchPresentation) { target in
+            MacFleetSearchView(target: target)
+        }
         .sheet(isPresented: $session.isPresentingChatFiles) {
             if let connection = session.chatFileConnection {
                 MacChatFileLibraryView(connection: connection)
@@ -81,6 +94,12 @@ public struct MacRootView: View {
         }
         .sheet(item: $session.teamImportTarget) { target in
             MacImportBotsSheet(target: target)
+        }
+        .sheet(item: Binding(
+            get: { session.skillReview },
+            set: { if $0 == nil { session.dismissSkillReview() } }
+        )) { review in
+            MacConversationSkillReviewSheet(review: review)
         }
         .onAppear {
             #if os(macOS)
@@ -179,9 +198,11 @@ struct MacSidebarView: View {
     #endif
 
     var body: some View {
+        let groups = session.sidebarGroups
+        let displayedSections = groups.filter { $0.id.hasPrefix("section:") }.map(\.title)
         VStack(spacing: 0) {
             List(selection: $session.selection) {
-                if session.sidebarGroups.isEmpty {
+                if groups.isEmpty {
                     Section("Bots") {
                         Text("No bots loaded")
                             .font(.subheadline)
@@ -193,7 +214,7 @@ struct MacSidebarView: View {
                 // The groups are the shared ones:  the phone and the desktop
                 // app put bots and rooms in sections too, and the rules that
                 // decide it live in CompanionCore, so every surface agrees.
-                ForEach(session.sidebarGroups) { group in
+                ForEach(groups) { group in
                     Section {
                         ForEach(group.bots) { bot in
                             // The pill and the mascot expression come from ONE
@@ -223,7 +244,7 @@ struct MacSidebarView: View {
                             }
                         }
                         .onMove(perform: session.botListSortMode == .manual ? { source, destination in
-                            Task { await session.moveBotsInSidebar(group: group, from: source, to: destination) }
+                            session.withCurrentSidebar { await $0.moveBotsInSidebar(group: group, from: source, to: destination) }
                         } : nil)
                         ForEach(group.rooms) { room in
                             HStack {
@@ -248,7 +269,9 @@ struct MacSidebarView: View {
                     }
                 }
                 .onMove { source, destination in
-                    Task { await session.moveSidebarSections(from: source, to: destination) }
+                    session.withCurrentSidebar {
+                        await $0.moveSidebarSections(from: source, to: destination, displayed: displayedSections)
+                    }
                 }
             }
             .listStyle(.sidebar)
@@ -514,10 +537,10 @@ struct MacSectionHeader: View {
             if group.id.hasPrefix("section:") {
                 Menu {
                     Button("Move Up", systemImage: "arrow.up") {
-                        Task { await session.moveSidebarSection(group.title, up: true) }
+                        session.withCurrentSidebar { await $0.moveSidebarSection(group.title, up: true) }
                     }
                     Button("Move Down", systemImage: "arrow.down") {
-                        Task { await session.moveSidebarSection(group.title, up: false) }
+                        session.withCurrentSidebar { await $0.moveSidebarSection(group.title, up: false) }
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -893,47 +916,63 @@ struct MacViewingThreadBanner: View {
 /// The queued lines of the conversation on screen.
 ///
 /// A busy bot holds a message in its queue until its turn ends, and the
-/// window shows that queue here so the message can be steered, edited or
-/// taken back.
+/// window can take back a message or stop the conversation's running turn.
 struct MacQueuedSendsView: View {
     @EnvironmentObject private var session: MacSession
-
-    private var sends: [QueuedSend] { session.onScreenQueuedSends }
+    @State private var stopConfirmation: MacQueuedThreadStopTarget?
 
     var body: some View {
-        if sends.isEmpty == false {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(sends, id: \.queueId) { entry in
-                    MacQueuedSendRow(entry: entry)
-                }
+        if let conversation = session.composerTarget {
+            let sends = session.queuedSends(for: conversation)
+            if !sends.isEmpty {
+                queue(conversation, sends: sends)
             }
         }
     }
+
+    private func queue(_ conversation: MacSession.ComposerTarget, sends: [QueuedSend]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let target = session.queuedThreadStopTarget(for: conversation) {
+                Button("Stop Turn for Queue…") { stopConfirmation = target }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .help("Stop the turn in this conversation and let the host process its queue")
+                    .padding(.horizontal, 16)
+            }
+            ForEach(sends, id: \.queueId) { entry in
+                MacQueuedSendRow(entry: entry, conversation: conversation)
+            }
+        }
+        .confirmationDialog(
+            "Stop the Current Turn?",
+            isPresented: Binding(
+                get: { stopConfirmation != nil },
+                set: { if !$0 { stopConfirmation = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: stopConfirmation
+        ) { target in
+            Button("Stop Turn", role: .destructive) {
+                Task { await session.stopTurnForQueuedMessages(target) }
+            }
+            Button("Keep Running", role: .cancel) {}
+        } message: { target in
+            switch target.conversation.destination {
+            case .bot:
+                Text("Stopping this turn can also cancel the bot’s routine work and close approvals.\u{00A0} The host decides which waiting message runs next.")
+            case .room:
+                Text("Stopping this turn cancels waiting responder rounds in the room and closes approvals.\u{00A0} The host decides which waiting message runs next.")
+            }
+        }
+        .onChange(of: session.composerTarget) { _, _ in stopConfirmation = nil }
+    }
 }
 
-/// One queued line, with the three labeled actions a queued line offers.
-///
-/// Labeled actions, not bare glyphs: three 28pt icons in a row were easy to
-/// mis-tap, and "Steer" beside "Cancel" says which one ends the wait. The
-/// order is Steer, Edit, Cancel -- Edit sits in the middle so neither
-/// neighbour reads as its default, and the accessibility labels stay the ones
-/// the screen readers already use.
+/// One queued line with the actions the host can apply to this exact row.
 struct MacQueuedSendRow: View {
     @EnvironmentObject private var session: MacSession
     let entry: QueuedSend
-
-    private var isBot: Bool {
-        guard let target = session.composerTarget else { return false }
-        if case .bot = target.destination { return true }
-        return false
-    }
-
-    private var actions: MacQueuedSendActionContext {
-        MacQueuedSendActionContext(
-            isBot: isBot,
-            hasHarness: session.canActOnQueuedSends
-        )
-    }
+    let conversation: MacSession.ComposerTarget
 
     var body: some View {
         HStack(spacing: 8) {
@@ -948,16 +987,16 @@ struct MacQueuedSendRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel("Waiting in this conversation: \(entry.text)")
 
-            ForEach(actions.availableActions, id: \.rawValue) { action in
-                Button(action.title) {
-                    let session = session
-                    let entry = entry
-                    Task { await MacQueuedSendRow.run(action, session: session, entry: entry) }
+            if let target = session.queuedSendTarget(for: entry, conversation: conversation) {
+                ForEach(MacQueuedSendAction.allCases, id: \.rawValue) { action in
+                    Button(action.title) {
+                        Task { await session.performQueuedSendAction(action, target: target) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .help(action.help)
+                    .accessibilityLabel(action.accessibilityLabel)
                 }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .help(action.help)
-                .accessibilityLabel(action.accessibilityLabel)
             }
         }
         .padding(.horizontal, 16)
@@ -965,21 +1004,6 @@ struct MacQueuedSendRow: View {
         .accessibilityElement(children: .contain)
     }
 
-    private static func run(
-        _ action: MacQueuedSendAction,
-        session: MacSession,
-        entry: QueuedSend
-    ) async {
-        guard let target = session.composerTarget else { return }
-        switch action {
-        case .steer:
-            await session.steerQueuedSend(target: target)
-        case .edit:
-            await session.editQueuedSend(entry, target: target)
-        case .cancel:
-            await session.cancelQueuedSend(entry.queueId, target: target)
-        }
-    }
 }
 
 // MARK: - Detail Chat View
@@ -988,6 +1012,7 @@ struct MacDetailChatView: View {
     @EnvironmentObject private var session: MacSession
     @State private var findTarget: MacSession.ComposerTarget?
     @State private var findRequest: UUID?
+    @State private var documentTarget: MacSession.DocumentFeedbackTarget?
     @State private var previousFocus: MacConversationInput?
     @FocusState private var inputFocus: MacConversationInput?
 
@@ -1002,9 +1027,16 @@ struct MacDetailChatView: View {
         return "Main Thread"
     }
 
+    private var visibleDocumentTarget: MacSession.DocumentFeedbackTarget? {
+        guard let documentTarget, session.isDocumentFeedbackCurrent(documentTarget) else { return nil }
+        return documentTarget
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let target = session.composerTarget {
+                let fleetMatch = session.visibleFleetSearchMatch
+                let showingMatch = fleetMatch != nil || visibleFindTarget != nil
                 let inputText = Binding(
                     get: { session.composerDraft(for: target).text },
                     set: { session.setComposerText($0, for: target) }
@@ -1013,15 +1045,29 @@ struct MacDetailChatView: View {
                 Divider()
                 factsLine
                 Divider()
-                ZStack {
-                    MacConversationTranscriptView(target: target, inputText: inputText)
-                        .opacity(visibleFindTarget == nil ? 1 : 0)
-                        .allowsHitTesting(visibleFindTarget == nil)
-                        .accessibilityHidden(visibleFindTarget != nil)
-                    if let target = visibleFindTarget {
-                        MacConversationFindView(target: target, focusRequest: findRequest, inputFocus: $inputFocus) {
-                            closeFind(restoreFocus: true)
+                HSplitView {
+                    ZStack {
+                        MacConversationTranscriptView(target: target, inputText: inputText) { target in
+                            guard session.isDocumentFeedbackCurrent(target),
+                                  documentTarget?.refersToSameDocument(as: target) != true else { return }
+                            documentTarget = target
                         }
+                        .opacity(showingMatch ? 0 : 1)
+                        .allowsHitTesting(!showingMatch)
+                        .accessibilityHidden(showingMatch)
+                        if let fleetMatch {
+                            fleetMatchContent(fleetMatch)
+                                .id(fleetMatch.id)
+                        } else if let target = visibleFindTarget {
+                            MacConversationFindView(target: target, focusRequest: findRequest, inputFocus: $inputFocus) {
+                                closeFind(restoreFocus: true)
+                            }
+                        }
+                    }
+                    if let target = visibleDocumentTarget {
+                        MacDocumentFeedbackPane(target: target) { documentTarget = nil }
+                            .id(target.id)
+                            .frame(minWidth: 250, idealWidth: 350)
                     }
                 }
                 .id(session.composerTarget)
@@ -1080,14 +1126,47 @@ struct MacDetailChatView: View {
             }
         }
         .focusedSceneValue(\.findConversation, session.canFindConversation ? requestFind : nil)
-        .onChange(of: session.composerTarget) { _, _ in closeFind(restoreFocus: false) }
-        .onChange(of: session.status.isConnected) { _, connected in
-            if !connected { closeFind(restoreFocus: false) }
+        .onChange(of: session.composerTarget) { _, _ in
+            documentTarget = nil
+            closeFind(restoreFocus: false)
+            if session.visibleFleetSearchMatch == nil { session.closeFleetSearchMatch() }
         }
+        .onChange(of: session.visibleFleetSearchMatch?.id) { _, matchID in
+            if matchID == nil {
+                session.closeFleetSearchMatch()
+            } else {
+                closeFind(restoreFocus: false)
+            }
+        }
+        .onChange(of: visibleDocumentTarget) { _, target in
+            if target == nil { documentTarget = nil }
+        }
+        .onChange(of: session.status.isConnected) { _, connected in
+            if !connected {
+                documentTarget = nil
+                closeFind(restoreFocus: false)
+                session.closeFleetSearchMatch()
+            }
+        }
+    }
+
+    private func fleetMatchContent(_ match: MacSession.FleetSearchMatch) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Button("Back to Conversation", action: session.closeFleetSearchMatch)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(10)
+            Divider()
+            MacConversationMatchContext(messages: match.messages, matchId: match.hit.messageId, senderName: match.hit.name)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
     }
 
     private func requestFind() {
         guard session.canFindConversation, let target = session.composerTarget else { return }
+        session.closeFleetSearchMatch()
         if findTarget != target { previousFocus = inputFocus }
         findTarget = target
         findRequest = UUID()
@@ -1581,6 +1660,8 @@ struct MacMessageBubbleView: View {
     /// The files the message attached.
     var attachedFiles: [String] = []
     let onPreviewImage: (Int, String) -> Void
+    var readableDocuments: [MacSession.DocumentFeedbackTarget] = []
+    var onReadDocument: ((MacSession.DocumentFeedbackTarget) -> Void)?
     /// What this message offers, when the window is talking to a harness
     /// that accepts writes.  Nil leaves the bubble with the three text
     /// actions it always had.
@@ -1753,9 +1834,21 @@ struct MacMessageBubbleView: View {
                     }
                 }
                 ForEach(Array(attachedFiles.enumerated()), id: \.offset) { _, path in
-                    Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
+                    if let target = readableDocuments.first(where: { $0.attachment.path.utf8.elementsEqual(path.utf8) }),
+                       let onReadDocument {
+                        Button {
+                            onReadDocument(target)
+                        } label: {
+                            Label(target.attachment.name, systemImage: "doc.text")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Read This Document")
+                    } else {
+                        Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -1863,10 +1956,18 @@ struct MacComposerBar: View {
     let onFind: () -> Void
 
     private var canSend: Bool {
-        !showsCommands && session.composerTarget == target && session.canSubmitMessage && !emptySideQuestion && (
+        guard !showsCommands, session.composerTarget == target else { return false }
+        if let skillReviewCommand {
+            return skillReviewCommand == .review && session.canReviewConversationSkills
+        }
+        return session.canSubmitMessage && !emptySideQuestion && (
             !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !session.composerDraft(for: target).attachments.isEmpty
         )
+    }
+
+    private var skillReviewCommand: MacConversationSkillReview.Command? {
+        MacConversationSkillReview.command(in: inputText)
     }
 
     /// The question a `/btw ` line carries, when the window can ask one.
@@ -1883,6 +1984,7 @@ struct MacComposerBar: View {
     }
 
     private var sendLabel: String {
+        if skillReviewCommand != nil { return "Review Conversation for Skills" }
         if sideQuestion != nil { return "Ask Side Question" }
         if session.hasActiveTurnOnScreen, session.viewedThread == nil, session.activeRoom == nil {
             return session.busySendMode == .steer ? "Steer Turn" : "Queue Message"
@@ -1897,6 +1999,8 @@ struct MacComposerBar: View {
     }
 
     private var sendHelp: String {
+        if skillReviewCommand == .review { return "Open the skill review for this conversation" }
+        if skillReviewCommand == .hasArguments { return "Use /refine on its own" }
         if !session.status.isConnected { return "Reconnect to send messages" }
         if session.isNativeComposerArchived { return "Restore this conversation before sending" }
         if !session.canSubmitMessage { return "Wait for the current send or turn to finish" }
@@ -1914,7 +2018,12 @@ struct MacComposerBar: View {
     }
 
     private func submitComposer(busyDelivery: BusySendMode? = nil) {
-        guard !showsCommands, let submission = session.composerSubmission(for: target) else { return }
+        guard !showsCommands, session.composerTarget == target else { return }
+        if let skillReviewCommand {
+            if skillReviewCommand == .review { session.presentSkillReview(for: target) }
+            return
+        }
+        guard let submission = session.composerSubmission(for: target) else { return }
         if let question = sideQuestion {
             Task {
                 if await session.askSideQuestion(question, to: target) {
@@ -1948,6 +2057,18 @@ struct MacComposerBar: View {
                 Text("Add a question after /btw to ask beside the conversation.")
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .padding(.horizontal, 12)
+            }
+
+            if skillReviewCommand == .hasArguments {
+                Text("Use /refine on its own to open the skill review.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+            } else if skillReviewCommand == .review, !session.canReviewConversationSkills {
+                Text("Skill review is unavailable in this conversation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
             }
 
@@ -2037,7 +2158,7 @@ struct MacComposerBar: View {
                 .disabled(!canSend)
                 .keyboardShortcut(.return, modifiers: [.command])
                 .contextMenu {
-                    if canSend, session.canActOnQueuedSends, session.activeRoom == nil {
+                    if canSend, skillReviewCommand == nil, session.canActOnQueuedSends, session.activeRoom == nil {
                         if session.viewedThread == nil {
                             Button {
                                 submitComposer(busyDelivery: .steer)

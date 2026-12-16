@@ -408,10 +408,9 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   { method: "POST", path: /^\/api\/threads\/[\w-]+\/approve-all$/ },
   { method: "GET", path: /^\/api\/search$/ },
 
-  // App-owned profile images. Upload is image-only and capped at 10 MB by
-  // the harness; GET is a single bare generated filename, never a path.
+  // Keep existing image names and require a generated UUID for documents.
   { method: "POST", path: /^\/api\/attachments$/ },
-  { method: "GET", path: /^\/api\/attachments\/[\w-]+\.(?:png|jpe?g|gif|webp)$/i },
+  { method: "GET", path: /^\/api\/attachments\/(?:[\w-]+\.(?:png|jpe?g|gif|webp)|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.(?:txt|md|csv|json))$/i },
 
   // Renderer-neutral voice operations. Neither route reads or writes the
   // workspace MiniMax key; the phone receives labels or audio only.

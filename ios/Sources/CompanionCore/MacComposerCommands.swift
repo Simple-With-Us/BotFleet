@@ -4,6 +4,7 @@ public enum MacComposerCommand: String, Identifiable, Sendable {
     case newConversation = "new"
     case find
     case sideQuestion = "btw"
+    case reviewSkills = "refine"
 
     public var id: String { rawValue }
     public var alias: String { "/\(rawValue)" }
@@ -13,6 +14,7 @@ public enum MacComposerCommand: String, Identifiable, Sendable {
         case .newConversation: return "New Conversation"
         case .find: return "Find in Conversation"
         case .sideQuestion: return "Ask Side Question"
+        case .reviewSkills: return "Review Conversation for Skills"
         }
     }
 
@@ -22,11 +24,12 @@ public enum MacComposerCommand: String, Identifiable, Sendable {
         return query.isEmpty || rawValue.hasPrefix(query) || title.lowercased().contains(query)
     }
 
-    public static func available(canCreate: Bool, canFind: Bool, canAsk: Bool) -> [Self] {
+    public static func available(canCreate: Bool, canFind: Bool, canAsk: Bool, canReview: Bool = false) -> [Self] {
         var commands: [Self] = []
         if canCreate { commands.append(.newConversation) }
         if canFind { commands.append(.find) }
         if canAsk { commands.append(.sideQuestion) }
+        if canReview { commands.append(.reviewSkills) }
         return commands
     }
 

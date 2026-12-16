@@ -11,10 +11,19 @@ test("GIF bridge uses the finite SwiftUI proposal rather than image intrinsic si
   assert.match(source, /setContentCompressionResistancePriority\(\.defaultLow, for: \.horizontal\)/);
 });
 
-test("capture harness contains both white and black bounded avatars", () => {
+test("capture harness covers one-file packs and multi-GIF fallback cells", () => {
   const source = readFileSync(new URL("../ios/App/TVFacePreviewHarness.swift", import.meta.url), "utf8");
+  // Multi-GIF fallback rows (registry multiGifOnly states).
   for (const skin of ["white", "black"]) {
     assert.ok(source.includes(`TVFaceAvatar(color: "${skin}"`));
   }
-  assert.equal((source.match(/size: 72/g) || []).length, 2);
+  assert.ok(source.includes('state: .fleet'));
+  assert.ok(source.includes('state: .git'));
+  // One-file pack rows.
+  assert.ok(source.includes('color: "orange"'));
+  assert.ok(source.includes('state: .working'));
+  assert.ok(source.includes('color: "blue"'));
+  assert.ok(source.includes('state: .speaking'));
+  assert.ok(source.includes('oneFileHost: .githubRaw'));
+  assert.equal((source.match(/size: 72/g) || []).length, 4);
 });

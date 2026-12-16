@@ -49,6 +49,7 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
     private let host: HostRecord
     private var credential: HostGateCredential?
     private let session: URLSession
+    private var retired = false
 
     /// The window this backend opened and the server has not closed. The
     /// bridge answers a window only when it opens one, so this is the only
@@ -59,7 +60,7 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
     public private(set) var lastError: ServerBridgeError?
 
     /// The servers this process has a backend for, by record id.
-    private static let registry = ServerBridgePairingRegistry()
+    @MainActor private static let registry = ServerBridgePairingRegistry()
 
     public init(host: HostRecord, credential: HostGateCredential?, session: URLSession = .shared) {
         self.host = host
@@ -75,9 +76,24 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
     /// every lookup that carries one, because a server can be enrolled again;
     /// a lookup with none leaves the enrolled one in place, because a read
     /// that failed once must not cost the tab its pairing until the next one.
+    @MainActor
     public static func shared(host: HostRecord, credential: HostGateCredential?, session: URLSession = .shared) async -> ServerBridgePairingBackend {
         let backend = await registry.backend(for: host, session: session)
         if let credential { await backend.updateCredential(credential) }
+        return backend
+    }
+
+    /// Validate and choose the backend on the same actor as the saved host selection.
+    @MainActor
+    public static func sharedIfCurrent(
+        host: HostRecord, credential: HostGateCredential?, session: URLSession = .shared,
+        isCurrent: @MainActor () -> Bool
+    ) async -> ServerBridgePairingBackend? {
+        guard !Task.isCancelled, isCurrent() else { return nil }
+        let backend = await registry.backend(for: host, session: session)
+        guard !Task.isCancelled, isCurrent() else { return nil }
+        if let credential { await backend.updateCredential(credential) }
+        guard !Task.isCancelled, isCurrent() else { return nil }
         return backend
     }
 
@@ -86,15 +102,29 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
     /// list that was not read (`nil`) forgets nothing: it does not say that
     /// no server is enrolled, and a window a forgotten backend remembered
     /// would stay open on its server with nothing left to close it.
+    @MainActor
     public static func retainOnly(_ hostIDs: Set<String>?) async {
-        guard let hostIDs else { return }
-        await registry.retainOnly(hostIDs)
+        guard let hostIDs, !Task.isCancelled else { return }
+        registry.retainOnly(hostIDs)
+    }
+
+    @MainActor
+    static func retireReplacedAddress(_ host: HostRecord) async {
+        await registry.retireReplacedAddress(host)
     }
 
     /// A credential enrolled again for the same server replaces the old one;
     /// the open window, if any, stays.
     public func updateCredential(_ credential: HostGateCredential?) {
+        guard !retired else { return }
         self.credential = credential
+    }
+
+    fileprivate func retireForAddressReplacement() {
+        retired = true
+        credential = nil
+        opened = nil
+        lastError = nil
     }
 
     public func openPairingWindow() async -> NativePairingWindow? {
@@ -106,6 +136,7 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
             lastError = Self.bridgeError(error)
             return nil
         }
+        guard !retired else { return nil }
         let now = Date().timeIntervalSince1970 * 1_000
         guard wire.code.count == 6, wire.code.allSatisfy({ $0.isASCII && $0.isNumber }),
               wire.token.utf8.count <= 4_096,
@@ -153,17 +184,15 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
         opened = nil
     }
 
-    /// Closes the window this backend remembers, and nothing else. For a
-    /// backend the registry is forgetting: its server keeps that window open
-    /// until it expires, and nothing would be left to close it. The answer
-    /// is not read; a window the server could not close expires there.
+    /// Closes the server's pairing window for an explicitly removed record
+    /// when this backend still remembers opening one.
     func closeRememberedWindow() async {
         guard await activePairingWindow() != nil else { return }
         await closePairingWindow()
     }
 
     public func activePairingWindow() async -> NativePairingWindow? {
-        guard let window = opened else { return nil }
+        guard !retired, let window = opened else { return nil }
         guard window.expiresAt > Date() else {
             opened = nil
             return nil
@@ -269,6 +298,7 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
     /// to it and to nothing else. A redirect to another origin is refused by
     /// the delegate before the credential could follow it.
     private func exchange<Wire: Decodable>(_ request: Request, as type: Wire.Type) async throws -> Wire {
+        guard !retired else { throw ServerBridgeError.unavailable }
         do { try host.validate() } catch { throw ServerBridgeError.invalidResponse }
         guard !host.isLocal else { throw ServerBridgeError.invalidResponse }
         guard let credential else { throw ServerBridgeError.authentication }
@@ -288,6 +318,7 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
         } catch {
             throw ServerBridgeError.unavailable
         }
+        guard !retired else { throw ServerBridgeError.unavailable }
         guard let http = response as? HTTPURLResponse, http.url.map(host.origin.contains) == true else {
             throw ServerBridgeError.invalidResponse
         }
@@ -318,23 +349,31 @@ public actor ServerBridgePairingBackend: PhonePairingBackend {
 
 /// One `ServerBridgePairingBackend` per enrolled server for the life of the
 /// process, so an open pairing window outlives the tab that opened it.
-private actor ServerBridgePairingRegistry {
+@MainActor
+private final class ServerBridgePairingRegistry {
     private var backends: [String: (host: HostRecord, backend: ServerBridgePairingBackend)] = [:]
 
-    /// The backend for one server record. A record enrolled again with
-    /// another address or identity is another server to this app, so it gets
-    /// a new backend and the old one is forgotten, its window closed on the
-    /// server it is still open on; a new name alone changes nothing. The
-    /// session is the one given when the backend was first made.
-    func backend(for host: HostRecord, session: URLSession) -> ServerBridgePairingBackend {
-        if let existing = backends[host.id],
-           existing.host.origin == host.origin, existing.host.hostId == host.hostId {
+    /// A new address, identity, or credential account gets its own backend.
+    /// The old address can still reach the same server. A close there could
+    /// invalidate a new window opened at the repaired address.
+    func backend(for host: HostRecord, session: URLSession) async -> ServerBridgePairingBackend {
+        if let existing = backends[host.id], matchesConnection(existing.host, host) {
             return existing.backend
         }
         let created = ServerBridgePairingBackend(host: host, credential: nil, session: session)
-        if let replaced = backends[host.id]?.backend { forget(replaced) }
-        backends[host.id] = (host, created)
+        let replaced = backends.updateValue((host, created), forKey: host.id)?.backend
+        await replaced?.retireForAddressReplacement()
         return created
+    }
+
+    func retireReplacedAddress(_ host: HostRecord) async {
+        guard let existing = backends[host.id], matchesConnection(existing.host, host) else { return }
+        backends.removeValue(forKey: host.id)
+        await existing.backend.retireForAddressReplacement()
+    }
+
+    private func matchesConnection(_ stored: HostRecord, _ host: HostRecord) -> Bool {
+        stored.origin == host.origin && stored.hostId == host.hostId && stored.credentialID == host.credentialID
     }
 
     func retainOnly(_ hostIDs: Set<String>) {

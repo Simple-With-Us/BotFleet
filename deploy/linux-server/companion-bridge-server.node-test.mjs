@@ -1573,6 +1573,8 @@ function pairPhone(port, credential, options = {}) {
 
 /** A concrete path that one forwarded row's pattern accepts. */
 function samplePath(pattern) {
+  // The attachment route has separate filename rules for images and documents.
+  if (pattern.test('/api/attachments/x1.png')) return '/api/attachments/x1.png';
   // One pass over the pattern's source, so a class is filled in where it
   // stands and the literal words of the route (`api`, `bots`, `skills`) are
   // never mistaken for a class.
@@ -2385,7 +2387,10 @@ test('JSON responses reach the phone without the withheld keys, and everything e
   // A body that names a withheld key nested past any plausible stack: it
   // parses, and the scrubber's recursion gives out.
   const deep = `${'['.repeat(20_000)}{"sshAlias":"prod-vps"}${']'.repeat(20_000)}`;
+  const documentPath = '/api/attachments/46d024a2-9164-43c1-8c3d-b8ad7cbdfd87.txt';
+  const document = Buffer.from('📝 First line\r\n<article>Document & notes</article>\n', 'utf8');
   const answers = {
+    [documentPath]: { type: 'text/plain; charset=utf-8', body: document },
     '/api/instances': { type: 'application/json', body: Buffer.from(clean, 'utf8') },
     '/api/config': { type: 'application/json', body: Buffer.from(dirty, 'utf8') },
     '/api/quotas': { type: 'application/problem+json; charset=utf-8', body: Buffer.from(dirty, 'utf8') },
@@ -2439,6 +2444,15 @@ test('JSON responses reach the phone without the withheld keys, and everything e
     const picture = await get('/api/attachments/a.png');
     assert.equal(picture.status, 200);
     assert.ok(picture.buffer.equals(image));
+
+    // Selection offsets depend on receiving the original characters and line endings.
+    const textFile = await get(documentPath);
+    assert.equal(textFile.status, 200);
+    assert.equal(textFile.headers['content-type'], 'text/plain; charset=utf-8');
+    assert.ok(textFile.buffer.equals(document));
+    const unpaired = await rawCall(bridge.port, { path: documentPath, headers: ownerHeaders({}) });
+    assert.equal(unpaired.status, 401);
+    assert.ok(!unpaired.buffer.equals(document));
 
     // A body the scrubber cannot finish is not forwarded at all.
     const unfinished = await get('/api/jobs');

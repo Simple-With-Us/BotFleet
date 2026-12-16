@@ -115,6 +115,17 @@ describe("readAttachment name lock", () => {
     rmSync(ATTACHMENTS_DIR, { recursive: true, force: true });
   });
 
+  it("refuses a generated document replaced by a link or an oversized file", () => {
+    const first = saveAttachment(Buffer.from("first"), "text/plain");
+    const second = saveAttachment(Buffer.from("second"), "text/plain");
+    const name = first.path.split(/[\\/]/).pop()!;
+    rmSync(first.path);
+    symlinkSync(second.path, first.path);
+    expect(readAttachment(name)).toBeNull();
+    truncateSync(second.path, FILE_MAX_BYTES + 1);
+    expect(readAttachment(second.path.split(/[\\/]/).pop()!)).toBeNull();
+  });
+
   it("refuses traversal, dotfiles, and names the saver never writes", () => {
     expect(readAttachment("..%2F..%2Fconfig.json")).toBeNull();
     expect(readAttachment(".env")).toBeNull();

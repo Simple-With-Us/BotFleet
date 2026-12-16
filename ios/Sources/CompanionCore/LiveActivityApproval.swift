@@ -116,9 +116,14 @@ public struct LiveActivityApprovalTarget: Sendable {
         case allowOnce, alwaysAllow, deny
 
         init?(_ choice: String) {
-            switch choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "allow", "allow once", "approve", "yes": self = .allowOnce
-            case "always allow": self = .alwaysAllow
+            // Keep the in-app refusal vocabulary, but never downgrade a
+            // standing grant to an ordinary background approval.
+            if choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "always allow" {
+                self = .alwaysAllow
+                return
+            }
+            switch OptionCard.responseBehavior(for: choice, isPermission: true) {
+            case "allow": self = .allowOnce
             case "deny": self = .deny
             default: return nil
             }
@@ -133,8 +138,16 @@ public struct LiveActivityApprovalTarget: Sendable {
         }
     }
 
-    /// Validate against the paired host's current transcript and roster.
-    public func answer(fleet: Fleet, messages: [Message]) -> LiveActivityApprovalAnswer? {
+    /// Artwork for a push-to-start card comes from the current roster of
+    /// its authenticated device. Never take an asset path from the push.
+    public func pushedAvatarBot(fleet: Fleet, messages: [Message]) -> Bot? {
+        guard !isLocal, let card = currentCard(fleet: fleet, messages: messages),
+              card.options.contains(where: { same($0, choice) }) else { return nil }
+        let matches = fleet.bots.filter { same($0.id, botID) }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private func currentCard(fleet: Fleet, messages: [Message]) -> OptionCard? {
         let bots = fleet.bots.filter { bot in
             same(bot.threadId, threadID) || bot.tasks?.contains(where: { same($0.threadId, threadID) }) == true
         }
@@ -167,6 +180,12 @@ public struct LiveActivityApprovalTarget: Sendable {
             else { return nil }
         }
 
+        return card
+    }
+
+    /// Validate against the paired host's current transcript and roster.
+    public func answer(fleet: Fleet, messages: [Message]) -> LiveActivityApprovalAnswer? {
+        guard let card = currentCard(fleet: fleet, messages: messages) else { return nil }
         if let verdict {
             // A notification's generic verdict needs one matching choice on the current card.
             // Recognize a standing grant without counting it as a one-time answer.
@@ -179,7 +198,11 @@ public struct LiveActivityApprovalTarget: Sendable {
         // A display alias cannot authorize an option that was not offered.
         let options = card.options.filter { same($0, choice) }
         guard options.count == 1, let original = options.first else { return nil }
-        return isPermission ? Self.backgroundPermissionAnswer(for: original) : .answer(original)
+        guard isPermission else { return .answer(original) }
+        let recognized = card.options.compactMap(PermissionChoice.init)
+        guard recognized.count == card.options.count, let selected = Self.backgroundPermissionAnswer(for: original),
+              recognized.filter({ $0.answer == selected }).count == 1 else { return nil }
+        return selected
     }
 
     fileprivate func key(pairedConnectionID: String) -> [Data] {

@@ -72,14 +72,18 @@ struct BotActivityWidget: Widget {
                   !request.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
             else { return nil }
             let stampID = stamp.hasPrefix("local:") ? String(stamp.dropFirst("local:".count)) : stamp
-            guard [context.attributes.botId, context.attributes.threadId, stampID].allSatisfy(activityRouteID)
+            let messageID = context.state.messageId
+            guard [context.attributes.botId, context.attributes.threadId, stampID].allSatisfy(activityRouteID),
+                  messageID.map(activityRouteID) != false
             else { return nil }
             components.host = "activity-approval"
-            components.queryItems = conversation + [
+            var items = conversation + [
                 URLQueryItem(name: "pairing", value: stamp),
                 URLQueryItem(name: "request", value: request),
                 URLQueryItem(name: "kind", value: context.state.isPermission ? "approval" : "question"),
             ]
+            if let messageID { items.append(URLQueryItem(name: "message", value: messageID)) }
+            components.queryItems = items
         } else {
             components.host = "chat"
             components.queryItems = conversation
@@ -175,8 +179,8 @@ private func backgroundChoices(_ options: [String], isPermission: Bool) -> [Stri
         guard !label.isEmpty, option.utf8.count <= 4096 else { return [] }
         if isPermission {
             switch label.lowercased() {
-            case "allow", "allow once", "approve", "yes": approvals += 1
-            case "deny": denials += 1
+            case "allow", "allow once", "approve", "approve once", "yes": approvals += 1
+            case "deny", "deny once", "reject", "reject once", "no": denials += 1
             case "always allow":
                 hasStandingGrant = true
                 continue
@@ -223,7 +227,8 @@ private struct AnswerButtons: View {
         HStack(spacing: 8) {
             ForEach(options, id: \.self) { option in
                 let normalized = option.trimmingCharacters(in: .whitespacesAndNewlines)
-                let refusal = normalized.caseInsensitiveCompare("Deny") == .orderedSame
+                let refusal = context.state.isPermission
+                    && ["deny", "deny once", "reject", "reject once", "no"].contains(normalized.lowercased())
                 Button(intent: AnswerApprovalIntent(
                     botId: context.attributes.botId,
                     threadId: context.attributes.threadId,

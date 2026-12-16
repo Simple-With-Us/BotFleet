@@ -171,12 +171,11 @@ const PAIRED_PHONE_HARNESS_ROUTE_GROUPS = [
     ],
   },
   {
-    // Upload is image-or-file and capped by the harness; the GET is one bare
-    // generated filename with an image extension, never a path.
+    // Keep existing image names and require a generated UUID for documents.
     description: 'app-owned attachments and profile images',
     routes: [
       ['POST', '/api/attachments', /^\/api\/attachments$/],
-      ['GET', '/api/attachments/:file', /^\/api\/attachments\/[\w-]+\.(?:png|jpe?g|gif|webp)$/i],
+      ['GET', '/api/attachments/:file', /^\/api\/attachments\/(?:[\w-]+\.(?:png|jpe?g|gif|webp)|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.(?:txt|md|csv|json))$/i],
     ],
   },
   {

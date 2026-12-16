@@ -174,6 +174,8 @@ final class Session: ObservableObject {
                 resetChatCapabilities()
                 notificationRouteGeneration &+= 1
                 clearNotificationFocus()
+                if searchFocusedTarget != nil { focusedMessageId = nil }
+                searchFocusedTarget = nil
                 if !hostChanged {
                     // Another address of this pairing resumes its own reply and cursor.
                     flushDeltas()
@@ -420,12 +422,13 @@ final class Session: ObservableObject {
     @Published private var notificationRouteGeneration = 0
     private var notificationOpenGeneration = 0
     private var notificationFocusedMessageID: String?
+    private var searchFocusedTarget: TranscriptTarget?
     private var notificationRetry: (request: ChatOpenRequest, context: NotificationOpenContext)?
     private var linkedTranscriptTarget: TranscriptTarget?
     private var transcriptExportRosterAuthority: TranscriptAuthority?
 
     private enum ChatOpenRequest {
-        case notification(NotificationTarget)
+        case notification(NotificationTarget, expectedMessageID: String?)
         case link(botId: String, threadId: String)
     }
 
@@ -1036,11 +1039,11 @@ final class Session: ObservableObject {
 
     func receiveOpenURL(_ url: URL) {
         if ChatDeepLink.isActivityApproval(url) {
-            guard let target = ChatDeepLink.parseActivityApproval(url) else {
+            guard let approval = ChatDeepLink.parseActivityApproval(url) else {
                 actionError = "This Live Activity can’t identify the pairing and request to open."
                 return
             }
-            Task { await openNotification(target) }
+            Task { await openNotification(approval.target, expectedMessageID: approval.messageID) }
             return
         }
         if let link = ChatDeepLink.parse(url) {
@@ -2706,6 +2709,30 @@ final class Session: ObservableObject {
         }
     }
 
+    /// A push-to-start wake may have no scene or event stream. Read the
+    /// authenticated host's profile and card without changing the selected
+    /// host, navigating, registering a token or sending a decision.
+    func withPushedActivityStill(
+        for target: LiveActivityApprovalTarget,
+        apply: @MainActor (LiveActivityAvatarLoader.PushedStill, String) async -> Bool
+    ) async throws -> Bool {
+        guard !target.isLocal, let route = try await liveActivityClient(for: target),
+              let scope = transcriptRoute, transcriptPairingID?.utf8.elementsEqual(route.pairing.id.utf8) == true
+        else { return false }
+        func stillPaired() -> Bool {
+            status != .unauthorized && holdsSendPairing(route.pairing) && isCurrentTranscriptRoute(scope)
+        }
+        guard stillPaired() else { return false }
+        async let fleet = route.client.fleet(messages: 0)
+        async let page = route.client.messages(threadId: target.threadID, limit: 200)
+        let (snapshot, transcript) = try await (fleet, page)
+        guard stillPaired(),
+              let bot = target.pushedAvatarBot(fleet: snapshot, messages: transcript.messages),
+              let still = await LiveActivityAvatarLoader.pushedStill(for: bot, session: self, client: route.client),
+              stillPaired() else { return false }
+        return await apply(still, route.pairing.id)
+    }
+
     /// Cold launches can answer directly from the saved pairing without a scene
     /// or an event stream. A failed or duplicate tap leaves the card visible.
     func answerFromLiveActivity(_ target: LiveActivityApprovalTarget) async -> Bool {
@@ -3231,9 +3258,84 @@ final class Session: ObservableObject {
         }
     }
 
+    struct DocumentFeedbackTarget: Hashable, Identifiable {
+        fileprivate let transcript: TranscriptTarget
+        fileprivate let messageID: String
+        let attachment: DocumentFeedbackAttachment
+        var id: Self { self }
+    }
+
+    func documentFeedbackTarget(
+        for chat: Chat, threadID: String, messageID: String, attachment: DocumentFeedbackAttachment
+    ) -> DocumentFeedbackTarget? {
+        guard let transcript = transcriptTarget(for: chat, threadID: threadID) else { return nil }
+        let target = DocumentFeedbackTarget(transcript: transcript, messageID: messageID, attachment: attachment)
+        return isCurrentDocumentFeedback(target) ? target : nil
+    }
+
+    func isCurrentDocumentFeedback(_ target: DocumentFeedbackTarget) -> Bool {
+        let transcript = target.transcript
+        // A route change can briefly leave a previous host's transcript on
+        // screen. Require this pairing's hydrated roster and exact row.
+        guard isCurrentTranscript(transcript), transcriptExportRosterAuthority == transcript.route.authority else {
+            return false
+        }
+        if case .bot(let id) = transcript.owner {
+            guard let bot = state.bot(id),
+                  (state.viewingThreadId(forBotId: id) ?? bot.threadId) == transcript.threadID else { return false }
+        }
+        guard let message = state.visibleTranscript(forThread: transcript.threadID).first(where: { $0.id == target.messageID })
+        else { return false }
+        return target.attachment.isReferenced(in: message)
+    }
+
+    private func documentFeedbackDestination(for target: DocumentFeedbackTarget) -> DocumentFeedbackDestination? {
+        guard isCurrentDocumentFeedback(target) else { return nil }
+        let transcript = target.transcript
+        switch transcript.owner {
+        case .bot(let id):
+            guard let bot = state.bot(id), bot.supportsFileComments == true, !bot.isOff,
+                  bot.tasks?.contains(where: { $0.threadId == transcript.threadID && $0.archivedAt != nil }) != true
+            else { return nil }
+            return bot.threadId == transcript.threadID ? .activeBot(id) : .retainedBot(id)
+        case .room(let id):
+            guard let room = state.rooms.first(where: { $0.id == id }), room.supportsFileComments == true,
+                  room.tasks?.contains(where: { $0.threadId == transcript.threadID && $0.archivedAt != nil }) != true
+            else { return nil }
+            return .room(id)
+        }
+    }
+
+    func canSendDocumentFeedback(in target: DocumentFeedbackTarget) -> Bool {
+        documentFeedbackDestination(for: target) != nil
+    }
+
+    func loadDocumentFeedbackText(in target: DocumentFeedbackTarget) async throws -> String {
+        guard isCurrentDocumentFeedback(target), let client else { throw CancellationError() }
+        let text = try await client.documentText(for: target.attachment)
+        guard isCurrentDocumentFeedback(target) else { throw CancellationError() }
+        return text
+    }
+
+    func sendDocumentFeedback(
+        _ submission: DocumentFeedbackDraft.Submission, in target: DocumentFeedbackTarget
+    ) async throws {
+        guard isCurrentDocumentFeedback(target), let client,
+              submission.comment.path.utf8.elementsEqual(target.attachment.path.utf8) else { throw CancellationError() }
+        guard let destination = documentFeedbackDestination(for: target) else {
+            throw APIError.transport("This conversation cannot receive document feedback.")
+        }
+        try await client.sendDocumentFeedback(
+            submission.comment, to: destination, threadID: target.transcript.threadID,
+            idempotencyKey: submission.idempotencyKey
+        )
+        guard isCurrentDocumentFeedback(target) else { throw CancellationError() }
+    }
+
     func loadOlder(in target: TranscriptTarget) async -> Bool {
-        guard isCurrentTranscript(target), let oldest = state.transcript(forThread: target.threadID).first else { return false }
-        return await loadTranscriptPage(in: target, before: oldest.id)
+        guard isCurrentTranscript(target), !state.transcript(forThread: target.threadID).isEmpty else { return false }
+        // A page containing only broker cards needs a fresh persisted boundary.
+        return await loadTranscriptPage(in: target, before: state.persistedTranscriptCursor(forThread: target.threadID))
     }
 
     /// Fetch the newest page of messages for a thread that was hydrated
@@ -3303,48 +3405,88 @@ final class Session: ObservableObject {
         try? await client?.image(threadId: threadId, messageId: messageId)
     }
 
-    func search(_ query: String) async -> [SearchHit] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, let client else { return [] }
-        do { return try await client.search(trimmed) }
-        catch {
-            recordActionError(error)
-            return []
-        }
+    struct SearchRoute: Hashable {
+        fileprivate let transcript: TranscriptRoute
     }
 
-    /// Resolve a SQLite search hit into the live task/branch, load a page
-    /// around it, and hand navigation the current chat record.
-    func open(_ hit: SearchHit) async -> Chat? {
-        guard let client else { return nil }
-        do {
-            if let botId = hit.botId, var bot = state.bot(botId) {
-                if bot.threadId != hit.threadId {
-                    bot = try await client.switchTask(botId: bot.id, threadId: hit.threadId)
-                    state.apply(.bot(bot))
-                }
-                if !hit.onActivePath {
-                    let leaf = try await client.setActiveBranch(botId: bot.id, messageId: hit.messageId)
-                    state.apply(.thread(threadId: hit.threadId, activeLeafId: leaf))
-                }
-                let page = try await client.messages(threadId: hit.threadId, around: hit.messageId)
-                state.merge(page, intoThread: hit.threadId)
-                focusedMessageId = hit.messageId
-                return state.bot(bot.id).map(Chat.bot)
-            }
-            if let groupId = hit.groupId,
-               let room = state.rooms.first(where: { $0.id == groupId }) {
-                let page = try await client.messages(threadId: hit.threadId, around: hit.messageId)
-                state.merge(page, intoThread: hit.threadId)
-                focusedMessageId = hit.messageId
-                return .room(room)
-            }
-        } catch { recordActionError(error) }
-        return nil
+    var searchRoute: SearchRoute? {
+        guard let route = transcriptRoute, transcriptExportRosterAuthority == route.authority,
+              status != .unauthorized else { return nil }
+        return SearchRoute(transcript: route)
+    }
+
+    struct SearchLanding: Identifiable {
+        let route: SearchRoute
+        let transcript: SearchTranscript
+        let messages: [Message]
+
+        var id: Data { Data(transcript.hit.id.utf8) }
+        var hit: SearchHit { transcript.hit }
+    }
+
+    func search(_ query: String, on route: SearchRoute) async throws -> [SearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, trimmed.utf8.count <= CompanionFieldLimits.searchQuery else { return [] }
+        guard route == searchRoute, !Task.isCancelled, let client else { throw CancellationError() }
+        let hits = try await client.search(trimmed)
+        guard route == searchRoute, !Task.isCancelled else { throw CancellationError() }
+        return hits
+    }
+
+    func canDisplaySearchHit(_ hit: SearchHit, on route: SearchRoute) -> Bool {
+        guard route == searchRoute, let pairingID = transcriptPairingID else { return false }
+        return SearchTranscript(hit: hit, pairingID: pairingID).owner(in: state, pairingID: pairingID) != nil
+    }
+
+    func loadSearchHit(_ hit: SearchHit, on route: SearchRoute) async throws -> SearchLanding {
+        guard route == searchRoute, !Task.isCancelled, let client, let pairingID = transcriptPairingID
+        else { throw CancellationError() }
+        let transcript = SearchTranscript(hit: hit, pairingID: pairingID)
+        guard transcript.owner(in: state, pairingID: pairingID) != nil else {
+            throw APIError.status(code: 404, message: "That conversation is no longer available.")
+        }
+        let page = try await client.messages(threadId: hit.threadId, around: hit.messageId, limit: 25)
+        guard route == searchRoute, !Task.isCancelled else { throw CancellationError() }
+        guard transcript.owner(in: state, pairingID: transcriptPairingID) != nil,
+              transcript.containsAnchor(in: page.messages) else {
+            throw APIError.status(code: 404, message: "That message is no longer available.")
+        }
+        return SearchLanding(route: route, transcript: transcript, messages: page.messages)
+    }
+
+    func canPresentSearchLanding(_ landing: SearchLanding) -> Bool {
+        landing.route == searchRoute
+            && landing.transcript.owner(in: state, pairingID: transcriptPairingID) != nil
+    }
+
+    /// Only scroll a held active transcript. An isolated result window has
+    /// its own read-only presentation and never changes the task or draft.
+    func openSearchHitInActiveChat(_ landing: SearchLanding) -> Chat? {
+        guard landing.route == searchRoute, !Task.isCancelled,
+              let owner = landing.transcript.owner(in: state, pairingID: transcriptPairingID),
+              landing.transcript.hasUnambiguousScrollAnchor(in: landing.messages),
+              landing.transcript.canScrollInPlace(in: state, owner: owner) else { return nil }
+        let chat: Chat
+        switch owner {
+        case .bot(let bot): chat = .bot(bot)
+        case .room(let room): chat = .room(room)
+        }
+        guard let target = transcriptTarget(for: chat, threadID: landing.hit.threadId) else { return nil }
+        searchFocusedTarget = target
+        focusedMessageId = landing.hit.messageId
+        return chat
+    }
+
+    func focusedMessage(in target: TranscriptTarget?) -> String? {
+        if let searchFocusedTarget, target != searchFocusedTarget { return nil }
+        return focusedMessageId
     }
 
     func consumeFocus(_ messageId: String) {
-        if focusedMessageId == messageId { focusedMessageId = nil }
+        if focusedMessageId == messageId {
+            focusedMessageId = nil
+            searchFocusedTarget = nil
+        }
         if notificationFocusedMessageID == messageId { notificationFocusedMessageID = nil }
     }
 
@@ -3563,6 +3705,7 @@ final class Session: ObservableObject {
 
     /// Bring one message of the open chat into view, as a search hit does.
     func focus(_ messageId: String) {
+        searchFocusedTarget = nil
         focusedMessageId = messageId
     }
 
@@ -5170,8 +5313,8 @@ final class Session: ObservableObject {
 
     // MARK: - Notification navigation
 
-    func openNotification(_ target: NotificationTarget) async {
-        let request = ChatOpenRequest.notification(target)
+    func openNotification(_ target: NotificationTarget, expectedMessageID: String? = nil) async {
+        let request = ChatOpenRequest.notification(target, expectedMessageID: expectedMessageID)
         guard let (client, context) = beginChatOpen(request) else { return }
         await resolveChatOpen(request, using: client, context: context)
     }
@@ -5223,8 +5366,8 @@ final class Session: ObservableObject {
             }
         }
         switch request {
-        case .notification(let target):
-            await resolveNotification(target, using: client, context: context)
+        case .notification(let target, let expectedMessageID):
+            await resolveNotification(target, expectedMessageID: expectedMessageID, using: client, context: context)
         case .link(let botId, let threadId):
             let link = ChatDeepLink.Request(botId: botId, threadId: threadId, pairingID: client.connection.id)
             await resolveLinkedTranscript(link, using: client, context: context)
@@ -5232,7 +5375,8 @@ final class Session: ObservableObject {
     }
 
     private func resolveNotification(
-        _ target: NotificationTarget, using client: CompanionClient, context: NotificationOpenContext
+        _ target: NotificationTarget, expectedMessageID: String?,
+        using client: CompanionClient, context: NotificationOpenContext
     ) async {
         let wantsExactCard = target.requestId != nil && (target.kind == "approval" || target.kind == "question")
         func isCurrent() -> Bool {
@@ -5258,7 +5402,9 @@ final class Session: ObservableObject {
                     return
                 }
                 let link = ChatDeepLink.Request(botId: target.botId, threadId: target.threadId, pairingID: client.connection.id)
-                await resolveLinkedTranscript(link, using: client, context: context, approval: target)
+                await resolveLinkedTranscript(
+                    link, using: client, context: context, approval: target, expectedMessageID: expectedMessageID
+                )
                 return
             }
             var bot = state.bot(target.botId)
@@ -5331,6 +5477,7 @@ final class Session: ObservableObject {
             guard isCurrent() else { return }
             if let messageID {
                 notificationFocusedMessageID = messageID
+                searchFocusedTarget = nil
                 focusedMessageId = messageID
             }
         } catch {
@@ -5376,7 +5523,7 @@ final class Session: ObservableObject {
 
     private func resolveLinkedTranscript(
         _ link: ChatDeepLink.Request, using client: CompanionClient, context: NotificationOpenContext,
-        approval: NotificationTarget? = nil
+        approval: NotificationTarget? = nil, expectedMessageID: String? = nil
     ) async {
         guard !Task.isCancelled, notificationOpenContext == context, let route = transcriptRoute else { return }
         func isCurrent() -> Bool {
@@ -5446,19 +5593,33 @@ final class Session: ObservableObject {
             notificationRetry = nil
             linkedTranscriptTarget = target
             notificationChat = chat
-            if let approval, let requestID = approval.requestId, let page {
-                let matches = page.messages.filter {
-                    $0.card?.requestId?.utf8.elementsEqual(requestID.utf8) == true
+            if let approval, let page {
+                let transcript: ChatDeepLink.ApprovalTranscript
+                let requiresSender: Bool
+                switch chat {
+                case .bot(let bot):
+                    requiresSender = false
+                    if state.conversationBranchesSupported {
+                        // The roster leaf is for the running thread only. Retained
+                        // threads have no authenticated branch pointer in this API.
+                        let isActive = bot.threadId.utf8.elementsEqual(link.threadId.utf8)
+                        transcript = .activeBranch(leafID: isActive ? bot.activeLeafId : nil)
+                    } else {
+                        transcript = .chronological
+                    }
+                case .room:
+                    requiresSender = true
+                    transcript = .chronological
                 }
-                if matches.count == 1, let message = matches.first, message.role == .bot, message.kind == .options,
-                   message.card?.isPending == true, message.card?.isPermission == (approval.kind == "approval"),
-                   state.visibleTranscript(forThread: link.threadId).contains(where: { $0.id.utf8.elementsEqual(message.id.utf8) }) {
-                    let fromMatches = message.from?.botId.utf8.elementsEqual(approval.botId.utf8)
-                    if case .room = chat, fromMatches != true { return }
-                    guard fromMatches != false else { return }
-                    notificationFocusedMessageID = message.id
-                    focusedMessageId = message.id
+                guard let messageID = ChatDeepLink.pendingApprovalMessageID(
+                    for: approval, expectedMessageID: expectedMessageID, messages: page.messages,
+                    transcript: transcript, requiresSender: requiresSender
+                ) else {
+                    actionError = "That request is no longer available to focus in this conversation."
+                    return
                 }
+                notificationFocusedMessageID = messageID
+                focusedMessageId = messageID
             }
         } catch APIError.status(code: 404, message: _) {
             if isCurrent() { unavailable() }

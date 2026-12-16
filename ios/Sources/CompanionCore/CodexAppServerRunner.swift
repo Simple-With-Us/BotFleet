@@ -98,13 +98,21 @@ public actor CodexAppServerRunner: EngineDriver {
         }
 
         let spec = Self.buildSpawnSpec(executable: executable, input: input)
+        let questionScope = NativeCodexPresetScope.current.flatMap {
+            $0.generation != nil && $0.attempt != nil && $0.matches(input) ? $0 : nil
+        }
+        let approvalTurn = NativeInteractiveApprovalBroker.providerTurn.flatMap { $0.matches(input) ? $0 : nil }
         try Task.checkCancellation()
-        let session = try await launcher.launchTurn(
-            spec: spec,
-            threadId: input.threadId,
-            engineId: engineId,
-            botId: input.botId
-        )
+        let session = try await NativeCodexQuestionWrite.$requiresNonblockingStdin.withValue(
+            questionScope != nil || approvalTurn != nil
+        ) {
+            try await launcher.launchTurn(
+                spec: spec,
+                threadId: input.threadId,
+                engineId: engineId,
+                botId: input.botId
+            )
+        }
         if Task.isCancelled {
             await session.cancelAndWaitForExit()
             throw CancellationError()
@@ -112,9 +120,6 @@ public actor CodexAppServerRunner: EngineDriver {
         let sessionToken = UUID()
         let (stream, continuation) = AsyncStream<TurnEvent>.makeStream()
         let threadId = input.threadId
-        let questionScope = NativeCodexPresetScope.current.flatMap {
-            $0.generation != nil && $0.attempt != nil && $0.matches(input) ? $0 : nil
-        }
         let fullAuto = input.configOptions["fullAuto"] == "true"
         let coordinator = CodexRpcCoordinator(
             session: session,
@@ -124,10 +129,12 @@ public actor CodexAppServerRunner: EngineDriver {
             ownFileReadPolicy: ownFileReadPolicy,
             botId: input.botId,
             workingDirectory: input.workingDirectory ?? "/",
-            questionScope: questionScope
+            questionScope: questionScope,
+            approvalTurn: approvalTurn
         )
         activeSessions[threadId] = ActiveSession(
-            token: sessionToken, session: session, questionCoordinator: questionScope == nil ? nil : coordinator
+            token: sessionToken, session: session,
+            questionCoordinator: questionScope != nil || approvalTurn != nil ? coordinator : nil
         )
 
         Task { [weak self] in
@@ -142,7 +149,7 @@ public actor CodexAppServerRunner: EngineDriver {
             do {
                 // 1. Handshake: initialize + initialized notification.
                 var initialization: [String: Any] = ["clientInfo": ["name": "botfleet", "version": "2"]]
-                if questionScope != nil {
+                if questionScope != nil || approvalTurn != nil {
                     initialization["capabilities"] = ["experimentalApi": true]
                 }
                 _ = try await coordinator.sendRequest(method: "initialize", params: initialization)
@@ -275,6 +282,21 @@ private actor CodexRpcCoordinator {
     private let botId: String
     private let workingDirectory: String
     private let questionScope: NativeCodexPresetScope?
+    private let approvalTurn: NativeInteractiveApprovalBroker.Turn?
+
+    private struct InteractiveRequest {
+        let gate: NativeApprovalAuthorization
+        let task: Task<Void, Never>
+
+        func cancel() {
+            gate.invalidate()
+            task.cancel()
+        }
+    }
+
+    private var interactiveRequests: [CodexPresetWireID: InteractiveRequest] = [:]
+    private var interactiveRequestIDs: Set<CodexPresetWireID> = []
+    private var pairedQuestion: (id: CodexPresetWireID, validity: NativeCodexQuestionValidity)?
 
     private struct PendingQuestion {
         let wireId: CodexPresetWireID
@@ -307,7 +329,8 @@ private actor CodexRpcCoordinator {
         ownFileReadPolicy: NativeOwnFileReadPolicy? = nil,
         botId: String = "",
         workingDirectory: String = "/",
-        questionScope: NativeCodexPresetScope?
+        questionScope: NativeCodexPresetScope?,
+        approvalTurn: NativeInteractiveApprovalBroker.Turn?
     ) {
         self.session = session
         self.continuation = continuation
@@ -317,6 +340,7 @@ private actor CodexRpcCoordinator {
         self.botId = botId
         self.workingDirectory = workingDirectory
         self.questionScope = questionScope
+        self.approvalTurn = approvalTurn
     }
 
     func setCodexThreadId(_ id: String, verified: Bool) {
@@ -328,7 +352,7 @@ private actor CodexRpcCoordinator {
         guard !settled else { throw EngineDriverError.protocolError(code: "turn_ended", message: "Codex turn ended") }
         let requestId = nextId
         nextId += 1
-        if questionScope != nil, method == "turn/start" { turnStartRequestId = requestId }
+        if questionScope != nil || approvalTurn != nil, method == "turn/start" { turnStartRequestId = requestId }
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": requestId,
@@ -379,6 +403,7 @@ private actor CodexRpcCoordinator {
     func settleWithError(code: String, message: String) {
         guard !settled else { return }
         invalidateQuestion()
+        cancelInteractiveRequests()
         settled = true
         continuation.yield(.error(code: code, message: message))
         resumeCompletionWaiters()
@@ -457,10 +482,26 @@ private actor CodexRpcCoordinator {
     }
 
     private func handleServerRequest(msg: [String: Any], method: String) async {
+        guard !settled else { return }
         let rawId = msg["id"] ?? 0
+        if approvalTurn != nil {
+            let wireId = CodexPresetWireID(rawId)
+            if let wireId, interactiveRequestIDs.contains(wireId) { return }
+            guard let wireId, interactiveRequestIDs.count < 256 else {
+                await sendServerReply(id: rawId, key: "error", payload: [
+                    "code": -32602, "message": "Unsupported server request ID"
+                ])
+                return
+            }
+            interactiveRequestIDs.insert(wireId)
+        }
         let params = (msg["params"] as? [String: Any]) ?? [:]
         if method == "item/tool/requestUserInput" {
-            await handleUserInput(rawId: rawId, params: params)
+            if let approvalTurn {
+                await handlePairedQuestion(rawId: rawId, params: params, turn: approvalTurn)
+            } else {
+                await handleUserInput(rawId: rawId, params: params)
+            }
             return
         }
         let isLegacy = (method == "execCommandApproval" || method == "applyPatchApproval")
@@ -484,7 +525,15 @@ private actor CodexRpcCoordinator {
             ?? (params["callId"] as? String)
             ?? "approval-\(rawId)"
 
-        continuation.yield(.permissionRequest(id: reqId, tool: toolName, description: description))
+        if approvalTurn != nil {
+            continuation.yield(.permissionRequest(
+                id: NativeInteractiveApprovalBroker.displayText(reqId, maximumBytes: 512),
+                tool: NativeInteractiveApprovalBroker.displayText(toolName, maximumBytes: 512),
+                description: NativeInteractiveApprovalBroker.displayText(description, maximumBytes: 4_096)
+            ))
+        } else {
+            continuation.yield(.permissionRequest(id: reqId, tool: toolName, description: description))
+        }
 
         // Own-file shell reads never wait for the person when a policy is
         // injected (upstream #3791); edits and MCP elicitations
@@ -501,6 +550,11 @@ private actor CodexRpcCoordinator {
             decision = .accept
         } else if fullAuto {
             decision = .accept
+        } else if let approvalTurn,
+                  method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" {
+            await handlePairedApproval(rawId: rawId, params: params, turn: approvalTurn,
+                                       toolName: toolName, description: description)
+            return
         } else if let approvalHandler {
             decision = await approvalHandler(reqId, toolName, description)
         } else {
@@ -524,6 +578,102 @@ private actor CodexRpcCoordinator {
         }
 
         await sendServerReply(id: rawId, key: "result", payload: resultPayload)
+    }
+
+    private func handlePairedApproval(
+        rawId: Any, params: [String: Any], turn: NativeInteractiveApprovalBroker.Turn,
+        toolName: String, description: String
+    ) async {
+        let offersAccept = (params["availableDecisions"] as? [Any])?.contains { $0 as? String == "accept" }
+        guard let wireId = CodexPresetWireID(rawId), verifiedProviderThread, matchesProviderThread(params),
+              providerTurnId != nil,
+              params["turnId"] == nil || matchesProviderTurn(params["turnId"]),
+              params["availableDecisions"] == nil || offersAccept == true else {
+            await sendServerReply(id: rawId, key: "result", payload: ["decision": "decline"])
+            return
+        }
+        let gate = NativeApprovalAuthorization()
+        let task = Task {
+            let response = await turn.requestForDelivery(tool: toolName, description: description, providerGate: gate)
+            defer { response?.recordDelivery(false) }
+            guard interactiveRequests[wireId] != nil, !settled, !Task.isCancelled else { return }
+            defer { interactiveRequests.removeValue(forKey: wireId) }
+            if let response, response.canDeliver {
+                let decision = response.value == .allowOnce ? "accept" : "decline"
+                let delivered = await response.write {
+                    await self.sendServerReply(id: wireId.jsonValue, key: "result", payload: ["decision": decision])
+                }
+                response.recordDelivery(delivered)
+                if !delivered, gate.isAuthorized, !Task.isCancelled {
+                    settleWithError(code: "codex_error", message: "Codex stopped accepting the permission response")
+                }
+            } else {
+                await sendServerReply(id: wireId.jsonValue, key: "result", payload: ["decision": "decline"])
+            }
+        }
+        interactiveRequests[wireId] = InteractiveRequest(gate: gate, task: task)
+    }
+
+    private func handlePairedQuestion(
+        rawId: Any, params: [String: Any], turn: NativeInteractiveApprovalBroker.Turn
+    ) async {
+        guard let wireId = CodexPresetWireID(rawId) else {
+            await sendServerReply(id: rawId, key: "error", payload: [
+                "code": -32602, "message": "Unsupported user input request"
+            ])
+            return
+        }
+        guard pairedQuestion == nil, verifiedProviderThread, matchesProviderThread(params),
+              matchesProviderTurn(params["turnId"]), let request = CodexPresetInput(wireId: wireId, params: params),
+              let question = NativeInteractiveApprovalBroker.Question(
+                title: request.question.title, prompt: request.question.prompt,
+                choices: request.question.choices.map { .init(label: $0.label, detail: $0.detail) }
+              ) else {
+            await rejectQuestion(wireId)
+            return
+        }
+        offeredPresetDuringTurn = true
+        let gate = NativeApprovalAuthorization()
+        let validity = NativeCodexQuestionValidity()
+        pairedQuestion = (wireId, validity)
+        let task = Task {
+            let response = await turn.askForDelivery(question, providerGate: gate) { [continuation] in
+                _ = validity.present {
+                    if case .terminated = continuation.yield(.questionPresented) { return false }
+                    return true
+                }
+            }
+            defer { response?.recordDelivery(false) }
+            guard interactiveRequests[wireId] != nil, !settled, !Task.isCancelled else { return }
+            defer { interactiveRequests.removeValue(forKey: wireId) }
+            clearPairedQuestion(wireId)
+            if let response, response.canDeliver {
+                let answers = [request.providerQuestionId: ["answers": [response.value]]]
+                let delivered = await response.write {
+                    await self.sendServerReply(id: wireId.jsonValue, key: "result", payload: ["answers": answers])
+                }
+                response.recordDelivery(delivered)
+                if !delivered, gate.isAuthorized, !Task.isCancelled {
+                    settleWithError(code: "codex_error", message: "Codex stopped accepting the question response")
+                }
+            } else {
+                await sendServerReply(id: wireId.jsonValue, key: "result", payload: ["answers": [:] as [String: Any]])
+            }
+        }
+        interactiveRequests[wireId] = InteractiveRequest(gate: gate, task: task)
+    }
+
+    private func cancelInteractiveRequests() {
+        for request in interactiveRequests.values { request.cancel() }
+        interactiveRequests.removeAll()
+        if let pairedQuestion { clearPairedQuestion(pairedQuestion.id) }
+    }
+
+    private func clearPairedQuestion(_ id: CodexPresetWireID) {
+        guard let pairedQuestion, pairedQuestion.id == id else { return }
+        pairedQuestion.validity.invalidate()
+        self.pairedQuestion = nil
+        if pairedQuestion.validity.wasPresented { continuation.yield(.questionResolved) }
     }
 
     private func handleUserInput(rawId: Any, params: [String: Any]) async {
@@ -637,6 +787,14 @@ private actor CodexRpcCoordinator {
         guard !settled else { return }
         let params = (msg["params"] as? [String: Any]) ?? [:]
         if method == "serverRequest/resolved" {
+            if let wireId = CodexPresetWireID(params["requestId"]),
+               params["threadId"] == nil || matchesProviderThread(params),
+               params["turnId"] == nil || matchesProviderTurn(params["turnId"]),
+               let request = interactiveRequests.removeValue(forKey: wireId) {
+                request.cancel()
+                clearPairedQuestion(wireId)
+                return
+            }
             // A missing threadId is not a mismatch: an older app-server omits
             // it, and the request id alone identifies the withdrawn question.
             guard let pendingQuestion, params["threadId"] == nil || matchesProviderThread(params),
@@ -646,7 +804,8 @@ private actor CodexRpcCoordinator {
             invalidateQuestion()
             return
         }
-        if offeredPresetDuringTurn, method == "turn/completed" {
+        let validateTurn = offeredPresetDuringTurn || (approvalTurn != nil && providerTurnId != nil)
+        if validateTurn, method == "turn/completed" {
             // A missing identifier is not a mismatch: an older app-server omits
             // threadId, and the turn id exists only when turn/start reported
             // one.  Mirror the error guard below or the completion is dropped
@@ -656,7 +815,7 @@ private actor CodexRpcCoordinator {
                   turn["id"] == nil || matchesProviderTurn(turn["id"]) else { return }
         }
 
-        if offeredPresetDuringTurn, method == "error" {
+        if validateTurn, method == "error" {
             guard params["threadId"] == nil || matchesProviderThread(params),
                   params["turnId"] == nil || matchesProviderTurn(params["turnId"]) else { return }
         }
@@ -747,6 +906,7 @@ private actor CodexRpcCoordinator {
             }
             if status == "completed" {
                 invalidateQuestion()
+                cancelInteractiveRequests()
                 settled = true
                 let stopReason = (turnObj["stopReason"] as? String) ?? "completed"
                 continuation.yield(.completed(

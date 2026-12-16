@@ -479,13 +479,23 @@ public struct CompanionClient: Sendable {
     private let session: URLSession
     private let gateCredential: HostGateCredential?
     private let hostOrigin: HostOrigin?
+    private let requiresDirectResponse: Bool
 
     public init(connection: Connection, token: String?, session: URLSession = .shared, gateCredential: HostGateCredential? = nil, hostOrigin: HostOrigin? = nil) {
+        self.init(connection: connection, token: token, session: session, gateCredential: gateCredential,
+                  hostOrigin: hostOrigin, requiresDirectResponse: false)
+    }
+
+    private init(
+        connection: Connection, token: String?, session: URLSession, gateCredential: HostGateCredential?,
+        hostOrigin: HostOrigin?, requiresDirectResponse: Bool
+    ) {
         self.connection = connection
         self.token = token
         self.session = session
         self.gateCredential = gateCredential
         self.hostOrigin = hostOrigin ?? gateCredential?.origin
+        self.requiresDirectResponse = requiresDirectResponse
     }
 
     // MARK: - Requests
@@ -542,8 +552,10 @@ public struct CompanionClient: Sendable {
     }
 
     @discardableResult
-    private func send<T: Decodable>(_ request: URLRequest, as type: T.Type) async throws -> T {
-        let (data, response) = try await perform(request)
+    private func send<T: Decodable>(
+        _ request: URLRequest, as type: T.Type, followsRedirects: Bool = true
+    ) async throws -> T {
+        let (data, response) = try await perform(request, followsRedirects: followsRedirects)
         try Self.check(response, data)
         do {
             return try JSONDecoder().decode(T.self, from: data)
@@ -572,10 +584,23 @@ public struct CompanionClient: Sendable {
         }
     }
 
-    private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    private func perform(_ request: URLRequest, followsRedirects: Bool = true) async throws -> (Data, URLResponse) {
         do {
             if let hostOrigin, request.url.map(hostOrigin.contains) != true { throw SavedHostError.differentOrigin }
-            return try await session.data(for: request, delegate: hostOrigin.map { HostOriginRedirectPolicy(origin: $0) })
+            if requiresDirectResponse {
+                var uncached = request
+                uncached.cachePolicy = .reloadIgnoringLocalCacheData
+                let result = try await session.data(for: uncached, delegate: NoRedirectPolicy())
+                guard result.1.url == uncached.url else { throw SavedHostError.differentOrigin }
+                return result
+            }
+            let delegate: URLSessionTaskDelegate?
+            if followsRedirects {
+                delegate = hostOrigin.map { HostOriginRedirectPolicy(origin: $0) }
+            } else {
+                delegate = DocumentFeedbackRedirectPolicy()
+            }
+            return try await session.data(for: request, delegate: delegate)
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled || error is CancellationError {
                 throw CancellationError()
@@ -723,7 +748,8 @@ public struct CompanionClient: Sendable {
     private static func firstHealthy(
         in candidates: [Connection],
         session: URLSession,
-        timeout: TimeInterval = 4
+        timeout: TimeInterval = 4,
+        requiresDirectResponse: Bool = false
     ) async -> (offset: Int, connection: Connection)? {
         await withTaskGroup(
             of: (Int, Bool).self,
@@ -731,7 +757,8 @@ public struct CompanionClient: Sendable {
         ) { group in
             for (offset, candidate) in candidates.enumerated() {
                 group.addTask {
-                    (offset, await healthy(candidate, session: session, timeout: timeout))
+                    (offset, await healthy(candidate, session: session, timeout: timeout,
+                                           requiresDirectResponse: requiresDirectResponse))
                 }
             }
             var results = [Bool?](repeating: nil, count: candidates.count)
@@ -756,12 +783,15 @@ public struct CompanionClient: Sendable {
         let ready: Bool?
     }
 
-    private static func healthy(_ connection: Connection, session: URLSession, timeout: TimeInterval) async -> Bool {
+    static func healthy(
+        _ connection: Connection, session: URLSession, timeout: TimeInterval, requiresDirectResponse: Bool
+    ) async -> Bool {
         do {
-            let client = CompanionClient(connection: connection, token: nil, session: session)
+            let client = CompanionClient(connection: connection, token: nil, session: session, gateCredential: nil,
+                                         hostOrigin: nil, requiresDirectResponse: requiresDirectResponse)
             var request = try client.makeRequest("GET", "/api/health")
             request.timeoutInterval = timeout
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await client.perform(request)
             guard !Task.isCancelled,
                   let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode)
@@ -1292,6 +1322,29 @@ public struct CompanionClient: Sendable {
         return ChatAttachments.isRenderableImageName(String(name))
     }
 
+    /// Fetch only the generated attachment ID through the paired API. Read
+    /// a bounded stream even if a response omits or misstates its length.
+    public func documentText(for attachment: DocumentFeedbackAttachment) async throws -> String {
+        var request = try makeRequest("GET", attachment.fetchPath)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let (bytes, response) = try await session.bytes(for: request, delegate: DocumentFeedbackRedirectPolicy())
+        guard let http = response as? HTTPURLResponse, http.url == request.url else { throw APIError.badURL }
+        try Self.check(http, Data())
+        guard http.statusCode == 200, attachment.acceptsContentType(http.mimeType) else {
+            throw DocumentFeedbackError.notText
+        }
+        guard http.expectedContentLength <= Int64(DocumentFeedbackAttachment.maxBytes) else {
+            throw DocumentFeedbackError.tooLarge
+        }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < DocumentFeedbackAttachment.maxBytes else { throw DocumentFeedbackError.tooLarge }
+            data.append(byte)
+        }
+        return try DocumentFeedbackAttachment.decodeText(data)
+    }
+
     public func voices() async throws -> [Voice] {
         try await send(try makeRequest("GET", "/api/tts/voices"), as: VoiceListResponse.self).voices
     }
@@ -1702,6 +1755,55 @@ public struct CompanionClient: Sendable {
         )
     }
 
+    /// The note and exact quote travel through the structured server contract.
+    /// A retained thread uses its own endpoint and never switches the active one.
+    @discardableResult
+    public func sendDocumentFeedback(
+        _ comment: DocumentFeedbackComment, to destination: DocumentFeedbackDestination,
+        threadID: String, idempotencyKey: String
+    ) async throws -> SendMessageResult {
+        struct Body: Encodable {
+            let text: String
+            let threadId: String?
+            let idempotencyKey: String
+            let fileComments: [DocumentFeedbackComment]
+        }
+        func isRouteID(_ id: String) -> Bool {
+            !id.isEmpty && id.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+            }
+        }
+        guard isRouteID(threadID) else { throw APIError.badURL }
+        let path: String
+        let sendsThreadInBody: Bool
+        switch destination {
+        case .activeBot(let id):
+            guard isRouteID(id) else { throw APIError.badURL }
+            path = "/api/bots/\(id)/messages"
+            sendsThreadInBody = true
+        case .retainedBot(let id):
+            guard isRouteID(id) else { throw APIError.badURL }
+            path = "/api/bots/\(id)/threads/\(threadID)/messages"
+            sendsThreadInBody = false
+        case .room(let id):
+            guard isRouteID(id) else { throw APIError.badURL }
+            path = "/api/groups/\(id)/messages"
+            sendsThreadInBody = true
+        }
+        let body = Body(
+            text: "Feedback on \(comment.name)", threadId: sendsThreadInBody ? threadID : nil,
+            idempotencyKey: idempotencyKey, fileComments: [comment]
+        )
+        let receipt = try await send(
+            try makeRequest("POST", path, encodedBody: body), as: SendMessageResult.self, followsRedirects: false
+        )
+        guard receipt.ok == true, receipt.ignored == nil,
+              receipt.threadId == nil || receipt.threadId == threadID else {
+            throw APIError.transport("BotFleet did not confirm the document feedback.")
+        }
+        return receipt
+    }
+
     /// Sends into one of a bot's other conversations, the conversation on
     /// screen while the bot keeps its active one.  The harness queues it on
     /// that conversation while the bot works (`queued == true` with a
@@ -1763,7 +1865,7 @@ public struct CompanionClient: Sendable {
             throw SavedHostError.differentOrigin
         }
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (bytes, response) = try await session.bytes(for: request, delegate: RecordingRedirectPolicy())
+        let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirectPolicy())
         defer { bytes.task.cancel() }
         try Self.check(response, Data())
         let invalid = APIError.transport("The saved recording could not be played.")
@@ -1781,7 +1883,7 @@ public struct CompanionClient: Sendable {
         return data
     }
 
-    private final class RecordingRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    private final class NoRedirectPolicy: NSObject, URLSessionTaskDelegate {
         func urlSession(
             _ session: URLSession, task: URLSessionTask,
             willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
@@ -1876,8 +1978,9 @@ public struct CompanionClient: Sendable {
     public func respondToLiveActivity(_ target: LiveActivityApprovalTarget, answer: LiveActivityApprovalAnswer) async throws -> Bool {
         var body: [String: Any] = ["requestId": target.requestID, "behavior": answer.behavior]
         if let message = answer.message { body["message"] = message }
-        let receipt = try await send(
-            try makeRequest("POST", "/api/threads/\(target.threadID)/respond", body: body),
+        let client = approvalClient(dialing: connection)
+        let receipt = try await client.send(
+            try client.makeRequest("POST", "/api/threads/\(target.threadID)/respond", body: body),
             as: LiveActivityApprovalReceipt.self
         )
         return answer.confirmed(by: receipt)
@@ -1899,18 +2002,22 @@ public struct CompanionClient: Sendable {
         } else {
             // Probe without credentials, in parallel, respecting the same
             // route consent and security ordering as an ordinary reconnect.
-            guard let winner = await Self.firstHealthy(in: routes, session: session, timeout: 2),
+            guard let winner = await Self.firstHealthy(in: routes, session: session, timeout: 2, requiresDirectResponse: true),
                   !Task.isCancelled else { return nil }
             chosen = winner.connection
         }
-        let route = CompanionClient(connection: chosen, token: token, session: session,
-                                    gateCredential: gateCredential, hostOrigin: hostOrigin)
+        let route = approvalClient(dialing: chosen)
         if !target.isLocal {
             guard let deviceID = try? await route.liveActivityApprovalPairingId(timeout: 2),
                   target.matchesPairing(savedConnectionID: chosen.id, authenticatedDeviceID: deviceID)
             else { return nil }
         }
         return Task.isCancelled ? nil : route
+    }
+
+    private func approvalClient(dialing chosen: Connection) -> CompanionClient {
+        CompanionClient(connection: chosen, token: token, session: session, gateCredential: gateCredential,
+                        hostOrigin: hostOrigin, requiresDirectResponse: true)
     }
 
     /// Identify an APNs card's pairing without changing token registrations.
@@ -2135,6 +2242,28 @@ public struct CompanionClient: Sendable {
             "/api/groups/\(groupId)/interrupt",
             body: ["threadId": threadId]
         ))
+    }
+
+    /// Stops the captured bot turn so its queue can drain in order.
+    public func stopTurnForQueuedMessages(_ target: MacQueuedThreadStopTarget) async throws {
+        struct StopReceipt: Decodable {
+            let ok: Bool
+            let stopped: Bool
+            let refused: Bool
+        }
+        let conversation = target.conversation
+        guard case .bot(let id) = conversation.destination else {
+            throw APIError.transport("Stopping for queued messages is available for bot conversations.")
+        }
+        // Hosts that only accept a string threadId refuse this object before stopping.
+        let thread: [String: Any] = ["id": conversation.threadId, "expectedQueueIds": target.queueIDs]
+        let receipt = try await send(
+            try makeRequest("POST", "/api/bots/\(id)/interrupt", body: ["threadId": thread]),
+            as: StopReceipt.self
+        )
+        guard receipt.ok, receipt.stopped, !receipt.refused else {
+            throw APIError.transport("The computer did not confirm stopping the turn.")
+        }
     }
 
     /// Mint a fresh interactive viewer for an existing cloud computer. The

@@ -95,12 +95,13 @@ public struct MacComposerDraft: Sendable {
     public var attachments: [PendingChatAttachment] = []
     public var attachmentError: String?
     fileprivate var draftID: UUID?
+    fileprivate var attachmentImportID: UUID?
     fileprivate var textRevision: UUID?
 }
 
 public struct MacComposerAttachmentImport: Sendable {
     public let target: MacComposerTarget
-    fileprivate let draftID: UUID
+    fileprivate let attachmentImportID: UUID
 }
 
 public struct MacComposerSubmission: Sendable {
@@ -142,14 +143,15 @@ public struct MacComposerDrafts: Sendable {
     ) -> MacComposerAttachmentImport? {
         guard target == current else { return nil }
         var draft = self[target]
-        let draftID = draft.draftID ?? UUID()
-        draft.draftID = draftID
+        let importID = draft.attachmentImportID ?? UUID()
+        draft.draftID = draft.draftID ?? UUID()
+        draft.attachmentImportID = importID
         drafts[target.address] = draft
-        return MacComposerAttachmentImport(target: target, draftID: draftID)
+        return MacComposerAttachmentImport(target: target, attachmentImportID: importID)
     }
 
     public func canAcceptImport(_ ticket: MacComposerAttachmentImport, whileCurrent current: MacComposerTarget?) -> Bool {
-        ticket.target == current && self[ticket.target].draftID == ticket.draftID
+        ticket.target == current && self[ticket.target].attachmentImportID == ticket.attachmentImportID
     }
 
     public func submission(to target: MacComposerTarget) -> MacComposerSubmission {
@@ -198,6 +200,7 @@ public struct MacComposerDrafts: Sendable {
                 draft.attachments.removeAll { sentIDs.contains($0.id) }
                 if draft.attachmentError == submission.attachmentError { draft.attachmentError = nil }
                 draft.draftID = UUID()
+                draft.attachmentImportID = nil
             }
         }
     }
@@ -207,6 +210,8 @@ public struct MacComposerDrafts: Sendable {
         mutate(target) { draft in
             draft.text = ComposerSendRecovery.restoredQueuedDraft(current: draft.text, restored: text)
             draft.attachments = ComposerSendRecovery.restoredQueuedAttachments(current: draft.attachments, restored: attachments)
+            // A prior send acknowledgement cannot consume the recovered
+            // draft. The picker still belongs to the same attachment shelf.
             draft.draftID = UUID()
         }
     }
