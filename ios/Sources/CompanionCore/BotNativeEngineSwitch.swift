@@ -138,6 +138,20 @@ public actor BotNativeEngineSwitchActor {
         }
     }
 
+    /// Hold admission across the archive check and SQLite update.  A restore
+    /// is safe during an existing turn and still serializes with a bot delete.
+    func updateDesktopThreadArchive(
+        botId: String, archiving: Bool, update: @Sendable (BotRuntimeOwner) async throws -> BotTask
+    ) async throws -> BotTask {
+        guard !transitioningBots.contains(botId) else { throw NativeDesktopThreadArchiveError.changed }
+        if archiving && activeTurnsByBot[botId]?.isEmpty == false {
+            throw NativeDesktopThreadArchiveError.working
+        }
+        transitioningBots.insert(botId)
+        defer { transitioningBots.remove(botId) }
+        return try await update(owner(for: botId))
+    }
+
     /// A delete must fence native and Node admission before its first suspension.
     /// A completed deletion forgets this owner, so previously prepared native
     /// work still fails admission after the fence lifts.

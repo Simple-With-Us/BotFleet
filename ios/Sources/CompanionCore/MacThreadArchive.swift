@@ -1,22 +1,21 @@
 // Per-thread archive in the Mac window.
 //
-// The harness owns the archive: a thread carries `archivedAt` (epoch
-// milliseconds, absent while the thread is live) and `PATCH
-// /api/bots/:id/tasks/:tid` with `{"archived": true}` or `{"archived":
-// false}` puts one conversation away or brings it back (BF-2769).
+// A thread carries `archivedAt` in epoch milliseconds while archived.  The
+// harness sets it through the bot task PATCH (BF-2769), and the standalone
+// Mac sets it in its native SQLite store (BF-2795).
 //
 // Archiving hides ONE conversation from the active list and never stops
 // it: the transcript stays, the bot keeps working it, and nothing
 // unarchives a thread on its own.  A thread that is running right now
-// refuses to be put away, and the harness says so in its own words.
+// refuses to be put away.
 //
 // The rules live here rather than in a view, so `swift test` can hold
-// them to the harness's answers.
+// them to the stored archive state.
 import Foundation
 
 /// Which conversations the Mac window shows, and where.
 public enum MacThreadArchive {
-    /// Whether the harness has put this conversation away.  The stamp says
+    /// Whether this conversation has been put away.  The stamp says
     /// when it was put away, and it never expires on its own.
     public static func isArchived(_ task: BotTask) -> Bool {
         task.archivedAt != nil
@@ -41,7 +40,7 @@ public enum MacThreadArchive {
     }
 
     /// The conversations the window lists under Archived: the bot's other
-    /// conversations that the harness has put away, newest first.
+    /// archived conversations, newest first.
     ///
     /// The conversation on screen is not repeated there: it stays in
     /// Conversations while it is being read.
@@ -51,7 +50,7 @@ public enum MacThreadArchive {
         }
     }
 
-    /// The bot's own conversation when the harness has put it away and the
+    /// The bot's own conversation when it has been put away and the
     /// window is not reading it.  The Main Thread row names
     /// that conversation, so an archived one belongs under Archived rather
     /// than under Conversations -- unless it is the conversation on screen,
@@ -62,7 +61,7 @@ public enum MacThreadArchive {
         return task
     }
 
-    /// The bot's own conversation when the harness has put it away, wherever
+    /// The bot's own conversation when it has been put away, wherever
     /// the window lists it.  What the Main Thread row's own
     /// action reads.
     public static func archivedMainThreadTask(of bot: Bot) -> BotTask? {

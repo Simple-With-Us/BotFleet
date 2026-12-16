@@ -3452,6 +3452,9 @@ const wireTask = ({ resumeCursors, lastInstanceId, snoozedUntil, ...task }: Task
   // read; only activity in the thread clears that one.
   return {
     ...task,
+    // Older task routes interpret an unknown PATCH body as an empty rename.
+    // Advertise the archive contract on bot tasks only, never on a room.
+    supportsThreadArchive: true,
     ...(isThreadSnoozed(snoozedUntil) ? { snoozedUntil } : {}),
     lastActivity: last?.at ?? task.createdAt,
     lastMessage: last,
