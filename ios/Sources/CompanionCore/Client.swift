@@ -803,16 +803,20 @@ public struct CompanionClient: Sendable {
 
     /// Ask the existing roster route for no transcript rows and decode only
     /// the advertised write features. Older fleet envelopes omit both flags.
-    public func chatCapabilities() async throws -> (supportsDirectConversationSend: Bool, nativeChatTextOnly: Bool) {
+    public func chatCapabilities() async throws -> (
+        supportsDirectConversationSend: Bool, nativeChatTextOnly: Bool, supportsNativeBotProfile: Bool
+    ) {
         struct Response: Decodable {
             let supportsDirectConversationSend: Bool?
             let nativeChatTextOnly: Bool?
+            let supportsNativeBotProfile: Bool?
         }
         let response = try await send(
             try makeRequest("GET", "/api/bots", query: [URLQueryItem(name: "messages", value: "0")]),
             as: Response.self
         )
-        return (response.supportsDirectConversationSend ?? false, response.nativeChatTextOnly ?? false)
+        return (response.supportsDirectConversationSend ?? false, response.nativeChatTextOnly ?? false,
+                response.supportsNativeBotProfile ?? false)
     }
 
     /// Scrollback: the page before a message already held.
@@ -1374,6 +1378,15 @@ public struct CompanionClient: Sendable {
         return try await send(
             try makeRequest("PATCH", "/api/bots/\(botId)/profile", encodedBody: patch),
             as: BotResponse.self
+        ).bot
+    }
+
+    /// The native capability belongs to the endpoint that advertised it.
+    public func updateNativeDisplayProfile(botId: String, patch: BotProfilePatch) async throws -> Bot {
+        guard NativeBotProfile.isValidBotId(botId) else { throw APIError.badURL }
+        return try await send(
+            try makeRequest("PATCH", "/api/bots/\(botId)/profile", encodedBody: patch),
+            as: BotResponse.self, followsRedirects: false
         ).bot
     }
 

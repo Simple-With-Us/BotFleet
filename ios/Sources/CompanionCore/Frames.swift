@@ -62,6 +62,47 @@ public struct RuntimeEvent: Codable, Hashable, Sendable {
     /// content.delta only
     public var delta: String?
     public var streamKind: String?
+    public var nativeBotProfile: NativeBotProfile? = nil
+
+    public static let nativeBotProfileChanged = "nativeBotProfile.changed"
+}
+
+/// The saved display fields are independent of a conversation's live state.
+public struct NativeBotProfile: Codable, Hashable, Sendable {
+    public let id: String
+    public let threadId: String
+    public let name: String
+    public let title: String
+    public let description: String
+    public let notifications: Bool
+    public let avatarCrop: AvatarCrop?
+
+    static func isValidBotId(_ id: String) -> Bool {
+        (1...200).contains(id.utf8.count) && id.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_"
+        }
+    }
+
+    init(bot: Bot) {
+        id = bot.id
+        threadId = bot.threadId
+        name = bot.name
+        title = bot.title
+        description = bot.description
+        notifications = bot.notifications
+        avatarCrop = bot.avatarCrop.flatMap { $0.isNativeProfileChoice ? $0 : nil }
+    }
+
+    func applying(to bot: Bot) -> Bot {
+        guard bot.id.utf8.elementsEqual(id.utf8), bot.threadId.utf8.elementsEqual(threadId.utf8) else { return bot }
+        var result = bot
+        result.name = name
+        result.title = title
+        result.description = description
+        result.notifications = notifications
+        if let avatarCrop, avatarCrop.isNativeProfileChoice { result.avatarCrop = avatarCrop }
+        return result
+    }
 }
 
 public enum Frame: Sendable {

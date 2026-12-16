@@ -625,6 +625,8 @@ public struct CompanionState: Sendable {
         switch frame {
         case .message, .messagePatch, .thread, .bot, .botDeleted, .room, .roomDeleted:
             hydrationRevision &+= 1
+        case let .runtime(event) where event.type == RuntimeEvent.nativeBotProfileChanged && event.nativeBotProfile != nil:
+            hydrationRevision &+= 1
         case .hello, .notify, .screen, .computer, .config, .instances, .runtime, .updateStatus, .jobs, .unknown:
             break
         }
@@ -829,8 +831,15 @@ public struct CompanionState: Sendable {
     /// and the authoritative record when the turn ends. Rendering only the
     /// settled message — which is what this did until now — means a long
     /// answer looks like nothing is happening for thirty seconds.
+    public mutating func apply(nativeBotProfile profile: NativeBotProfile) {
+        guard let index = bots.firstIndex(where: { $0.id.utf8.elementsEqual(profile.id.utf8) }) else { return }
+        bots[index] = profile.applying(to: bots[index])
+    }
+
     private mutating func apply(runtime event: RuntimeEvent) {
         switch event.type {
+        case RuntimeEvent.nativeBotProfileChanged:
+            if let profile = event.nativeBotProfile { apply(nativeBotProfile: profile) }
         case "content.delta":
             guard let delta = event.delta, !delta.isEmpty else { return }
             switch event.streamKind {

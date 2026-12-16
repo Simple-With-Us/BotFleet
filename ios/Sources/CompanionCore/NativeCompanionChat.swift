@@ -72,6 +72,7 @@ actor NativeCompanionChat {
     enum Event: Sendable {
         case busy(Destination, Bool)
         case foregroundTerminal(Destination, NativeForegroundChatActivity.Ending)
+        case profile(NativeBotProfile)
         case frame(Frame)
         // Only this actor can project provider permissions and questions as paired cards.
         case interaction(Frame)
@@ -142,6 +143,7 @@ actor NativeCompanionChat {
     private let foreground: NativeForegroundChatActivity?
     private let approvals = NativeInteractiveApprovalBroker()
     private var foregroundObserver: Task<Void, Never>?
+    private var profileObserver: Task<Void, Never>?
     private var approvalSubscription: Task<AsyncStream<NativeInteractiveApprovalBroker.Event>, Never>?
     private var approvalObserver: Task<Void, Never>?
     private var projectedInteractions: [String: InteractionCard] = [:]
@@ -300,7 +302,7 @@ actor NativeCompanionChat {
         turns.values.map(\.destination) + (foreground?.activeDestinations() ?? [])
     }
 
-    func events() -> AsyncStream<Event> {
+    func events() async -> AsyncStream<Event> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<Event>.makeStream(bufferingPolicy: .bufferingNewest(4096))
         observers[id] = continuation
@@ -315,11 +317,23 @@ actor NativeCompanionChat {
                 }
             }
         }
+        if profileObserver == nil {
+            let changes = await database.nativeBotProfileChanges()
+            if profileObserver == nil {
+                profileObserver = Task { [weak self] in
+                    for await profile in changes {
+                        guard let self, !Task.isCancelled else { return }
+                        await self.publish(.profile(profile))
+                    }
+                }
+            }
+        }
         return stream
     }
 
     deinit {
         foregroundObserver?.cancel()
+        profileObserver?.cancel()
         approvalSubscription?.cancel()
         approvalObserver?.cancel()
     }
