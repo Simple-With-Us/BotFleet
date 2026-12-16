@@ -145,6 +145,9 @@ function GroupTextRow({
   const [copied, setCopied] = useState(false);
   const copyContent = attachedImages?.display ?? m.text ?? "";
   const requestId = m.card?.requestId;
+  const replyAttachmentScope = useMemo(() => (
+    m.role === "bot" || m.from?.botId ? { threadId: group.threadId, messageId: m.id } : undefined
+  ), [group.threadId, m.id, m.role, m.from?.botId]);
 
   const handleBubbleClick = (e: React.MouseEvent) => {
     const selection = window.getSelection()?.toString();
@@ -224,7 +227,10 @@ function GroupTextRow({
               <FileCommentText comments={m.fileComments} />
             </>
           ) : (
-            <ChatMarkdown text={m.text ?? ""} />
+            <ChatMarkdown
+              text={m.text ?? ""}
+              reply={replyAttachmentScope}
+            />
           )}
         </div>
         {!user && (

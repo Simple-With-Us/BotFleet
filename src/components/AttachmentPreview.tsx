@@ -147,13 +147,19 @@ function Thumbnail({ image, onPreview }: { image: PreviewImage; onPreview: () =>
   );
 }
 
-export function AttachedFileChips({ paths, className }: { paths: string[]; className?: string }) {
+export type ReplyAttachmentMessage = { threadId: string; messageId: string };
+
+export function AttachedFileChips({ paths, className, reply }: {
+  paths: string[];
+  className?: string;
+  reply?: ReplyAttachmentMessage;
+}) {
   if (paths.length === 0) return null;
   return (
     <div className={cn("mb-2 flex flex-wrap gap-2", className)}>
       {paths.map((path) => {
         const name = attachmentBasename(path) || "File";
-        const href = attachmentFileUrl(path);
+        const href = reply ? replyAttachmentUrl(reply, name) : attachmentFileUrl(path);
         const inner = (
           <>
             <FileIcon size={16} className="shrink-0 text-ink-secondary" />
@@ -163,7 +169,15 @@ export function AttachedFileChips({ paths, className }: { paths: string[]; class
         const chipClass =
           "flex max-w-[220px] items-center gap-2 rounded-xl border border-hairline/40 bg-inset px-2.5 py-2 text-left hover:border-hairline hover:bg-panel";
         return href ? (
-          <a key={path} href={href} target="_blank" rel="noreferrer" className={chipClass} aria-label={`Open ${name}`}>
+          <a
+            key={path}
+            href={href}
+            target={reply ? undefined : "_blank"}
+            download={reply ? name : undefined}
+            rel="noreferrer"
+            className={chipClass}
+            aria-label={reply ? `Download ${name}` : `Open ${name}`}
+          >
             {inner}
           </a>
         ) : (
@@ -174,6 +188,30 @@ export function AttachedFileChips({ paths, className }: { paths: string[]; class
       })}
     </div>
   );
+}
+
+const REPLY_ATTACHMENT_NAME =
+  /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.(?:pdf|txt|md|csv|json|zip|gz|mp3|wav|ogg|opus|m4a|aac|webm|mp4|doc|docx|xls|xlsx)$/;
+const ROUTE_ID = /^[A-Za-z0-9_-]+$/;
+
+function replyAttachmentUrl({ threadId, messageId }: ReplyAttachmentMessage, name: string): string | null {
+  if (!ROUTE_ID.test(threadId) || !ROUTE_ID.test(messageId) || !REPLY_ATTACHMENT_NAME.test(name)) return null;
+  return `/api/threads/${threadId}/messages/${messageId}/attachments/${name}`;
+}
+
+/** Match only the wire marker for a generated file stored on this host. */
+export function replyAttachmentName(line: string): string | null {
+  const path = /^<attached-file path="([^"<>]+)"[ \t]*\/?>[ \t]*$/.exec(line)?.[1];
+  if (!path || path.length > 4096 || /[\p{Cc}\u2028\u2029]/u.test(path)) return null;
+  const name = attachmentBasename(path);
+  if (!REPLY_ATTACHMENT_NAME.test(name)) return null;
+  if (path === `/api/attachments/${name}`) return name;
+  // Only the generated basename reaches the chip; the server verifies the
+  // actual storage root and exact message reference before serving it.
+  const absolute = path.replaceAll("\\", "/");
+  if (!/^(?:[A-Za-z]:)?\/(?!\/)/.test(absolute)) return null;
+  const parts = absolute.split("/");
+  return parts.at(-2) === "attachments" && !parts.some((part) => part === "." || part === "..") ? name : null;
 }
 
 export function AttachedImageGallery({ paths, className }: { paths: string[]; className?: string }) {

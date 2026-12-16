@@ -117,6 +117,7 @@ import {
   type SavedAttachment,
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
+import { messageAttachmentRequest, serveMessageAttachment } from "./message-attachments.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
@@ -15260,6 +15261,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         req.on("error", (e) => fail(400, e instanceof Error ? e.message : String(e)));
       });
       return json(res, 201, saved);
+    }
+
+    const messageAttachment = method === "GET" ? messageAttachmentRequest(path) : null;
+    if (messageAttachment) {
+      const { threadId, messageId, filename } = messageAttachment;
+      if (await serveMessageAttachment(store, res, threadId, messageId, filename)) return;
+      return json(res, 404, { error: "no such attachment" });
     }
 
     // The download owns one verified descriptor until completion or disconnect.
