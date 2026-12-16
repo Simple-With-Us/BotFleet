@@ -113,6 +113,34 @@ final class ActivityAvatarFileTests: XCTestCase {
         }
     }
 
+    func testVerifiedWriteCreatesOnlyNewVerifiedEntries() throws {
+        try withCache { cache in
+            let marker = cache.directory.appendingPathComponent(ActivityAvatarFile.markerName)
+            XCTAssertTrue(cache.writeVerified(bytes, to: ActivityAvatarFile.markerName))
+            XCTAssertEqual(cache.read(ActivityAvatarFile.markerName, limit: 256), bytes)
+            XCTAssertEqual(try Data(contentsOf: marker), bytes)
+            // An existing entry is never replaced through a listed path.
+            XCTAssertFalse(cache.writeVerified(Data("replaced".utf8), to: ActivityAvatarFile.markerName))
+            XCTAssertEqual(cache.read(ActivityAvatarFile.markerName, limit: 256), bytes)
+
+            let name = avatarName()
+            XCTAssertTrue(cache.writeVerified(bytes, to: name))
+            XCTAssertEqual(cache.read(name, limit: 256), bytes)
+            XCTAssertFalse(cache.writeVerified(Data(), to: avatarName()))
+            XCTAssertFalse(cache.writeVerified(bytes, to: "backup.png"))
+            XCTAssertFalse(cache.writeVerified(bytes, to: "../active.json"))
+
+            // A symlink already occupying the name is left untouched and the
+            // write fails instead of following it outside the cache.
+            let outside = cache.container.appendingPathComponent("outside-write")
+            let linked = cache.directory.appendingPathComponent(avatarName())
+            try manager.createSymbolicLink(at: linked, withDestinationURL: outside)
+            XCTAssertFalse(cache.writeVerified(bytes, to: linked.lastPathComponent))
+            XCTAssertFalse(manager.fileExists(atPath: outside.path))
+            XCTAssertNoThrow(try manager.destinationOfSymbolicLink(atPath: linked.path))
+        }
+    }
+
     private func withCache(_ run: (ActivityAvatarFile) throws -> Void) throws {
         let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: root, withIntermediateDirectories: false)

@@ -31,6 +31,17 @@ struct ActivityAvatarFile {
         }
     }
 
+    /// Creates a cache entry without following links and verifies the new
+    /// file's identity against the listed directory entry before, during
+    /// and after the write.  An existing entry is never replaced: callers
+    /// remove the old entry through the verified cleanup first.
+    @discardableResult
+    func writeVerified(_ data: Data, to name: String) -> Bool {
+        guard name == Self.markerName || Self.isAvatarName(name),
+              !data.isEmpty, data.count <= 65_536 else { return false }
+        return withDirectory { cache in cache.createVerified(data, as: name) } ?? false
+    }
+
     func removeAvatar(_ name: String) {
         guard Self.isAvatarName(name) else { return }
         _ = withDirectory { cache in cache.list(name).map { cache.remove($0) } }
@@ -162,6 +173,56 @@ struct ActivityAvatarFile {
             defer { close(opened) }
             guard hasCurrentIdentity(entry, opened: opened) else { return nil }
             return action(opened)
+        }
+
+        func createVerified(_ data: Data, as name: String) -> Bool {
+            let createdFD = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(S_IRUSR | S_IWUSR))
+            guard createdFD >= 0 else { return false }
+            let handle = FileHandle(fileDescriptor: createdFD, closeOnDealloc: true)
+            var created = stat()
+            guard fstat(createdFD, &created) == 0 else { return false }
+            guard isOwnedFile(created), created.st_size == 0,
+                  let listed = list(name), sameIdentity(created, listed.info) else {
+                removeCreated(name: name, identity: created)
+                return false
+            }
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                removeCreated(name: name, identity: created)
+                return false
+            }
+            var finished = stat()
+            guard fstat(createdFD, &finished) == 0, sameIdentity(created, finished),
+                  finished.st_size == data.count,
+                  hasCurrentIdentity(Entry(name: name, info: finished), opened: createdFD) else {
+                removeCreated(name: name, identity: created)
+                return false
+            }
+            #if os(iOS) || os(tvOS) || os(watchOS)
+            // Match the data-protection class the previous path-based write
+            // requested, then confirm the entry is still the verified file.
+            do {
+                try FileManager.default.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: containerPath + "/" + ActivityAvatarFile.directoryName + "/" + name
+                )
+            } catch {
+                removeCreated(name: name, identity: created)
+                return false
+            }
+            guard let protected = list(name), sameIdentity(protected.info, finished) else {
+                removeCreated(name: name, identity: created)
+                return false
+            }
+            #endif
+            try? handle.close()
+            return true
+        }
+
+        private func removeCreated(name: String, identity: stat) {
+            guard let current = list(name), sameIdentity(current.info, identity) else { return }
+            _ = remove(current)
         }
 
         func hasCurrentIdentity(_ entry: Entry, opened: Int32) -> Bool {

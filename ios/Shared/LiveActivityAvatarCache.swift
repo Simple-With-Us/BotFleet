@@ -54,15 +54,9 @@ struct LiveActivityAvatarCache {
         if let scope, scope.pairingDigest == pairingDigest { return scope.generation }
         guard files.prepareDirectory(), files.deactivate() else { return nil }
         let scope = Scope(pairingDigest: pairingDigest, generation: UUID())
-        do {
-            try JSONEncoder().encode(scope).write(
-                to: files.directory.appendingPathComponent(ActivityAvatarFile.markerName),
-                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-            )
-            return scope.generation
-        } catch {
-            return nil
-        }
+        guard let encoded = try? JSONEncoder().encode(scope),
+              files.writeVerified(encoded, to: ActivityAvatarFile.markerName) else { return nil }
+        return scope.generation
     }
 
     func deactivate() {
@@ -72,14 +66,9 @@ struct LiveActivityAvatarCache {
     func store(_ data: Data, crop: BotActivityAvatar.Crop, generation: UUID, botId: String, threadId: String) -> BotActivityAvatar? {
         guard scope?.generation == generation, !data.isEmpty, data.count <= Self.maxBytes else { return nil }
         let avatar = BotActivityAvatar(generation: generation, id: UUID(), crop: crop)
-        let url = files.directory.appendingPathComponent(filename(for: avatar, botId: botId, threadId: threadId))
-        do {
-            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            files.trim(keeping: Self.maxEntries)
-            return avatar
-        } catch {
-            return nil
-        }
+        guard files.writeVerified(data, to: filename(for: avatar, botId: botId, threadId: threadId)) else { return nil }
+        files.trim(keeping: Self.maxEntries)
+        return avatar
     }
 
     func remove(_ avatar: BotActivityAvatar, botId: String, threadId: String) {
