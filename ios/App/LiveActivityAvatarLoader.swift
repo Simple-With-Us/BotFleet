@@ -11,6 +11,17 @@ final class LiveActivityAvatarLoader {
         case upload(path: String, crop: BotActivityAvatar.Crop)
         case pack(urls: [URL], face: String)
 
+        static func == (left: Self, right: Self) -> Bool {
+            switch (left, right) {
+            case let (.upload(leftPath, leftCrop), .upload(rightPath, rightCrop)):
+                return leftCrop == rightCrop && leftPath.utf8.elementsEqual(rightPath.utf8)
+            case let (.pack(leftURLs, leftFace), .pack(rightURLs, rightFace)):
+                return leftURLs == rightURLs && leftFace.utf8.elementsEqual(rightFace.utf8)
+            default:
+                return false
+            }
+        }
+
         var crop: BotActivityAvatar.Crop {
             switch self {
             case .upload(_, let crop): return crop
@@ -89,23 +100,34 @@ final class LiveActivityAvatarLoader {
         }
     }
 
+    typealias Key = LiveActivityCoordinator.ActivityKey
+
+    private struct Preparation: Equatable {
+        let target: Session.TranscriptTarget
+        let source: Source
+    }
+
     private struct Entry {
         let id = UUID()
-        let botId: String
-        let threadId: String
-        let source: Source
+        let preparation: Preparation
+        let pending: ChatUpdate.PendingApproval?
         let started: Date
         var task: Task<Void, Never>?
         var avatar: BotActivityAvatar?
+
+        func matches(_ pending: ChatUpdate.PendingApproval?) -> Bool {
+            if let pending { return self.pending?.matches(pending) == true }
+            return self.pending == nil
+        }
     }
 
     private lazy var cache = LiveActivityAvatarCache.shared
-    private var entries: [Data: Entry] = [:]
+    private var entries: [Key: Entry] = [:]
     private var pairingID: String?
     private var generation: UUID?
 
     func bind(to next: String?) {
-        guard pairingID != next else { return }
+        guard pairingID.map({ Data($0.utf8) }) != next.map({ Data($0.utf8) }) else { return }
         cancelEntries()
         pairingID = next
         if let next {
@@ -123,51 +145,66 @@ final class LiveActivityAvatarLoader {
         cache?.deactivate()
     }
 
-    func retain(botIDs: Set<String>) {
-        let keys = Set(botIDs.map { Data($0.utf8) })
+    func retain(_ keys: Set<Key>) {
         for key in Array(entries.keys) where !keys.contains(key) { removeEntry(key: key) }
     }
 
+    func discardInvalid(in session: Session) {
+        for (key, entry) in Array(entries) {
+            if preparation(for: key, pending: entry.pending, in: session) != entry.preparation {
+                removeEntry(key: key)
+            }
+        }
+    }
+
     func reference(
-        for bot: Bot,
+        for key: Key,
+        pending: ChatUpdate.PendingApproval?,
         in session: Session,
         onReady: @escaping @MainActor () -> Void
     ) -> BotActivityAvatar? {
-        guard session.status != .unauthorized else { return nil }
-        let pairing = session.transcriptPairingID
+        guard session.status != .unauthorized,
+              session.liveActivityApprovalStamp?.utf8.elementsEqual(key.pairingID.utf8) == true,
+              let pairing = session.transcriptPairingID else { return nil }
         bind(to: pairing)
-        guard let pairing, let generation else { return nil }
-        guard let current = session.state.bot(bot.id),
-              current.id.utf8.elementsEqual(bot.id.utf8),
-              current.threadId.utf8.elementsEqual(bot.threadId.utf8),
-              current.avatarUrl == bot.avatarUrl, current.avatarCrop == bot.avatarCrop, current.color == bot.color else { return nil }
-        let key = Data(bot.id.utf8)
-        let source = source(for: current, in: session)
+        guard let generation,
+              let preparation = self.preparation(for: key, pending: pending, in: session) else {
+            removeEntry(key: key)
+            return nil
+        }
+
         if let entry = entries[key] {
-            if entry.threadId.utf8.elementsEqual(bot.threadId.utf8), entry.source == source {
+            if entry.preparation == preparation, entry.matches(pending) {
                 if let avatar = entry.avatar { return avatar }
                 if entry.task != nil || Date().timeIntervalSince(entry.started) < 15 { return nil }
             }
             removeEntry(key: key)
         }
-        guard let source, entries.count < 32,
-              entries.values.filter({ $0.task != nil }).count < 4 else { return nil }
+        guard entries.count < 32, entries.values.filter({ $0.task != nil }).count < 4 else { return nil }
 
-        var entry = Entry(botId: bot.id, threadId: bot.threadId, source: source, started: Date())
+        var entry = Entry(preparation: preparation, pending: pending, started: Date())
         let id = entry.id
         entry.task = Task { [weak self, weak session] in
-            guard let session else { return }
-            let bytes = await source.thumbnail(using: session)
-            guard let self, self.entries[key]?.id == id else { return }
-            self.entries[key]?.task = nil
-            guard let bytes, !Task.isCancelled, self.generation == generation,
-                  session.transcriptPairingID == pairing, session.status != .unauthorized,
-                  let current = session.state.bot(bot.id), current.id.utf8.elementsEqual(bot.id.utf8),
-                  current.threadId.utf8.elementsEqual(bot.threadId.utf8)
-            else { return }
-            guard self.source(for: current, in: session) == source,
-                  let avatar = self.cache?.store(bytes, crop: source.crop, generation: generation, botId: bot.id, threadId: bot.threadId)
-            else { return }
+            guard let self, let session, self.entries[key]?.id == id else { return }
+            defer {
+                if self.entries[key]?.id == id { self.entries[key]?.task = nil }
+            }
+            guard !Task.isCancelled, self.generation == generation,
+                  self.preparation(for: key, pending: pending, in: session) == preparation else {
+                self.removeEntry(key: key)
+                return
+            }
+            let bytes = await preparation.source.thumbnail(using: session)
+            guard self.entries[key]?.id == id else { return }
+            guard !Task.isCancelled, self.generation == generation,
+                  self.preparation(for: key, pending: pending, in: session) == preparation else {
+                self.removeEntry(key: key)
+                return
+            }
+            guard let bytes, let avatar = self.cache?.store(
+                bytes, crop: preparation.source.crop, generation: generation,
+                botId: key.botID, threadId: key.threadID
+            ) else { return }
             self.entries[key]?.avatar = avatar
             onReady()
         }
@@ -175,18 +212,37 @@ final class LiveActivityAvatarLoader {
         return nil
     }
 
-    private func source(for bot: Bot, in session: Session) -> Source? {
-        let face = bot.avatarCrop == .tvface
-            ? BotState.forBot(bot, last: session.state.visibleTranscript(forThread: bot.threadId).last).rawValue
-            : ""
-        return Source(bot: bot, face: face, connection: session.connection)
+    private func preparation(
+        for key: Key, pending: ChatUpdate.PendingApproval?, in session: Session
+    ) -> Preparation? {
+        let state = session.state
+        guard session.status != .unauthorized,
+              session.liveActivityApprovalStamp?.utf8.elementsEqual(key.pairingID.utf8) == true,
+              let pairingID, session.transcriptPairingID?.utf8.elementsEqual(pairingID.utf8) == true,
+              let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(key.botID.utf8) }),
+              let target = session.transcriptTarget(for: .bot(bot), threadID: key.threadID) else { return nil }
+        if !bot.threadId.utf8.elementsEqual(key.threadID.utf8) {
+            let tasks = (bot.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(key.threadID.utf8) }
+            guard pending != nil, tasks.count == 1, tasks[0].archivedAt == nil else { return nil }
+        }
+        if let pending {
+            guard pending.threadID.utf8.elementsEqual(key.threadID.utf8),
+                  state.pendingApproval(matching: pending, in: .bot(bot)) != nil else { return nil }
+        }
+
+        let face = bot.avatarCrop == .tvface ? key.face(for: bot, pending: pending, in: state).rawValue : ""
+        let primary = session.connection
+        let connection = [primary, primary?.bridgeConnection].compactMap { $0 }
+            .first { $0.id.utf8.elementsEqual(pairingID.utf8) }
+        guard let source = Source(bot: bot, face: face, connection: connection) else { return nil }
+        return Preparation(target: target, source: source)
     }
 
-    private func removeEntry(key: Data) {
+    private func removeEntry(key: Key) {
         guard let entry = entries.removeValue(forKey: key) else { return }
         entry.task?.cancel()
         if let avatar = entry.avatar {
-            cache?.remove(avatar, botId: entry.botId, threadId: entry.threadId)
+            cache?.remove(avatar, botId: key.botID, threadId: key.threadID)
         }
     }
 

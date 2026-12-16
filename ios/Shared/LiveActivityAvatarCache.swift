@@ -43,7 +43,7 @@ struct LiveActivityAvatarCache {
 
     func image(for avatar: BotActivityAvatar, botId: String, threadId: String) -> UIImage? {
         guard scope?.generation == avatar.generation,
-              let data = Self.read(file(for: avatar, botId: botId, threadId: threadId), limit: Self.maxBytes),
+              let data = ActivityAvatarFile.read(file(for: avatar, botId: botId, threadId: threadId), limit: Self.maxBytes),
               let image = Self.decodeStill(data),
               scope?.generation == avatar.generation else { return nil }
         return image
@@ -93,7 +93,7 @@ struct LiveActivityAvatarCache {
     private var marker: URL { directory.appendingPathComponent("active.json") }
 
     private var scope: Scope? {
-        guard let data = Self.read(marker, limit: 256) else { return nil }
+        guard let data = ActivityAvatarFile.read(marker, limit: 256) else { return nil }
         return try? JSONDecoder().decode(Scope.self, from: data)
     }
 
@@ -104,16 +104,6 @@ struct LiveActivityAvatarCache {
 
     private static func digest(_ text: String) -> String {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func read(_ url: URL, limit: Int) -> Data? {
-        guard let resource = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              resource.isRegularFile == true, resource.isSymbolicLink != true,
-              let size = resource.fileSize, (1...limit).contains(size),
-              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: limit + 1), data.count == size else { return nil }
-        return data
     }
 
     private static func decodeStill(_ data: Data) -> UIImage? {
