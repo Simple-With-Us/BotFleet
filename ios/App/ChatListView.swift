@@ -20,8 +20,11 @@ struct ChatListView: View {
     @State private var path = NavigationPath()
     /// iPad split view selection. Phone keeps `path` and a pushed ChatView.
     @State private var selectedChat: Chat?
-    @State private var searchHits: [SearchHit] = []
-    @State private var searching = false
+    @State private var searchResponse: (request: SearchRequest, hits: [SearchHit])?
+    @State private var searchExecution: UUID?
+    @State private var searchingRequest: SearchRequest?
+    @State private var openingSearchHit: Task<Void, Never>?
+    @State private var searchContext: Session.SearchLanding?
     @State private var searchOpen = false
     @State private var showingUpdates = false
     @State private var showingNewGroup = false
@@ -62,6 +65,23 @@ struct ChatListView: View {
         if case .live = session.status { return true }
         return false
     }
+
+    private struct SearchRequest: Hashable {
+        let query: String
+        let route: Session.SearchRoute?
+    }
+
+    private var searchRequest: SearchRequest {
+        SearchRequest(query: query.trimmingCharacters(in: .whitespacesAndNewlines), route: session.searchRoute)
+    }
+
+    private var searchHits: [SearchHit] {
+        guard let searchResponse, searchResponse.request == searchRequest,
+              let route = searchResponse.request.route else { return [] }
+        return searchResponse.hits.filter { session.canDisplaySearchHit($0, on: route) }
+    }
+
+    private var searching: Bool { searchingRequest == searchRequest }
 
     var body: some View {
         Group {
@@ -184,26 +204,73 @@ struct ChatListView: View {
             Text(openMacConfirmationMessage(session.connection?.name))
         }
         .modifier(rosterManagement)
-        .task(id: query) {
-            let expected = query
-            guard expected.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 else {
-                searchHits = []
-                searching = false
-                return
+        .onChange(of: searchRequest) { previous, current in
+            cancelSearchOpening()
+            if previous.route != current.route { searchContext = nil }
+        }
+        .onChange(of: path.count) { _, _ in cancelSearchOpening() }
+        .onChange(of: searchContext.map { session.canPresentSearchLanding($0) }) { _, canPresent in
+            if canPresent == false { searchContext = nil }
+        }
+        .sheet(item: $searchContext) { landing in
+            if session.canPresentSearchLanding(landing) { SearchTranscriptContext(landing: landing) }
+        }
+        .task(id: searchRequest) {
+            guard !Task.isCancelled else { return }
+            let request = searchRequest
+            let execution = UUID()
+            searchExecution = execution
+            searchResponse = nil
+            searchingRequest = nil
+            guard request.query.count >= 2, let route = request.route else { return }
+            searchingRequest = request
+            defer {
+                if searchExecution == execution { searchingRequest = nil }
             }
-            searching = true
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, query == expected else { return }
-            searchHits = await session.search(expected)
-            searching = false
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+                guard searchRequest == request, searchExecution == execution else { return }
+                let hits = try await session.search(request.query, on: route)
+                guard !Task.isCancelled, searchRequest == request, searchExecution == execution else { return }
+                searchResponse = (request, hits)
+            } catch {
+                if searchRequest == request, searchExecution == execution { session.recordActionError(error) }
+            }
         }
     }
 
     private func open(_ chat: Chat) {
+        cancelSearchOpening()
         if usesSplitView {
             selectedChat = chat
         } else {
             path.append(chat)
+        }
+    }
+
+    private func cancelSearchOpening() {
+        openingSearchHit?.cancel()
+        openingSearchHit = nil
+    }
+
+    private func open(_ hit: SearchHit, from request: SearchRequest) {
+        guard searchRequest == request, let route = request.route else { return }
+        cancelSearchOpening()
+        openingSearchHit = Task {
+            do {
+                let landing = try await session.loadSearchHit(hit, on: route)
+                guard !Task.isCancelled, searchRequest == request,
+                      session.canPresentSearchLanding(landing) else { return }
+                openingSearchHit = nil
+                // A split-view chat may have a draft in its mounted composer.
+                if (!usesSplitView || selectedChat == nil), let chat = session.openSearchHitInActiveChat(landing) {
+                    open(chat)
+                } else {
+                    searchContext = landing
+                }
+            } catch {
+                if !Task.isCancelled, searchRequest == request { session.recordActionError(error) }
+            }
         }
     }
 
@@ -262,7 +329,7 @@ struct ChatListView: View {
                             .padding(.top, 14)
                         }
 
-                        if !query.isEmpty, !searchHits.isEmpty {
+                        if !query.isEmpty, searching || !searchHits.isEmpty {
                             HStack {
                                 sectionLabel("Messages")
                                 Spacer()
@@ -271,11 +338,10 @@ struct ChatListView: View {
                             .padding(.top, 10)
                             .padding(.bottom, 4)
 
-                            ForEach(searchHits) { hit in
+                            let request = searchRequest
+                            ForEach(searchHits, id: \.searchResultIdentity) { hit in
                                 Button {
-                                    Task {
-                                        if let chat = await session.open(hit) { open(chat) }
-                                    }
+                                    open(hit, from: request)
                                 } label: {
                                     SearchHitRow(hit: hit)
                                 }
@@ -407,9 +473,9 @@ struct ChatListView: View {
                 }
                 .refreshable { await session.refresh() }
                 .overlay {
-                    if query.isEmpty
+                    if !searching && (query.isEmpty
                         ? botRows.isEmpty && roomRows.isEmpty && botChatRows.isEmpty && searchHits.isEmpty
-                        : matches.isEmpty && searchHits.isEmpty
+                        : matches.isEmpty && searchHits.isEmpty)
                     {
                         ContentUnavailableView(
                             query.isEmpty ? "No chats yet" : "Nothing matches",
@@ -1546,6 +1612,74 @@ fileprivate func openMacFailureCopy(_ error: Error) -> String {
         return "\(lead)\u{00A0} \(message)"
     }
     return "\(lead)\u{00A0} Check that your Mac is awake and reachable."
+}
+
+private struct SearchTranscriptContext: View {
+    let landing: Session.SearchLanding
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(landing.messages, id: \.searchContextIdentity) { message in
+                            let isMatch = message.id.utf8.elementsEqual(landing.hit.messageId.utf8)
+                            if let text = displayText(message, isMatch: isMatch) {
+                                row(message, text: text, isMatch: isMatch)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                }
+                .task(id: landing.id) {
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(Data(landing.hit.messageId.utf8), anchor: .center)
+                }
+            }
+            .navigationTitle(landing.hit.task ?? (landing.hit.name.isEmpty ? "Message Context" : landing.hit.name))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+
+    private func displayText(_ message: Message, isMatch: Bool) -> String? {
+        let text = message.text ?? message.card?.title ?? message.tool?.name
+        if let text, !text.isEmpty { return text }
+        return isMatch ? landing.hit.snippet : nil
+    }
+
+    private func row(_ message: Message, text: String, isMatch: Bool) -> some View {
+        let speaker: String
+        switch message.role {
+        case .user: speaker = "You"
+        case .bot: speaker = message.from?.name ?? landing.hit.name
+        case .system: speaker = "System"
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(speaker).font(.subheadline.weight(.semibold))
+                if isMatch { Text("Search Match").font(.caption).foregroundStyle(.secondary) }
+            }
+            Text(verbatim: text).textSelection(.enabled)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isMatch ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+        .id(message.searchContextIdentity)
+    }
+}
+
+private extension Message {
+    var searchContextIdentity: Data { Data(id.utf8) }
+}
+
+private extension SearchHit {
+    var searchResultIdentity: Data { Data(id.utf8) }
 }
 
 struct SearchHitRow: View {

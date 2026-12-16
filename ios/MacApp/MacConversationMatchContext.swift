@@ -4,21 +4,24 @@ import SwiftUI
 struct MacConversationMatchContext: View {
     let messages: [Message]
     let matchId: String
+    var senderName: String? = nil
 
     @EnvironmentObject private var session: MacSession
+    @AccessibilityFocusState private var isMatchFocused: Bool
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 10) {
-                    ForEach(messages) { message in
-                        let isMatch = message.id == matchId
+                    ForEach(messages, id: \.matchContextIdentity) { message in
+                        let isMatch = message.id.utf8.elementsEqual(matchId.utf8)
                         VStack(alignment: .leading, spacing: 6) {
                             if isMatch {
                                 Label("Matched Message", systemImage: "magnifyingglass")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.tint)
                                     .accessibilityAddTraits(.isHeader)
+                                    .accessibilityFocused($isMatchFocused)
                             }
                             row(message)
                         }
@@ -28,7 +31,7 @@ struct MacConversationMatchContext: View {
                             isMatch ? Color.accentColor.opacity(0.11) : .clear,
                             in: RoundedRectangle(cornerRadius: 10)
                         )
-                        .id(message.id)
+                        .id(message.matchContextIdentity)
                     }
                 }
                 .frame(maxWidth: 760)
@@ -36,9 +39,12 @@ struct MacConversationMatchContext: View {
                 .padding(.vertical, 14)
                 .frame(maxWidth: .infinity)
             }
-            .task(id: matchId) {
+            .task(id: Data(matchId.utf8)) {
                 await Task.yield()
-                if !Task.isCancelled { proxy.scrollTo(matchId, anchor: .center) }
+                if !Task.isCancelled {
+                    proxy.scrollTo(Data(matchId.utf8), anchor: .center)
+                    isMatchFocused = true
+                }
             }
         }
     }
@@ -55,7 +61,7 @@ struct MacConversationMatchContext: View {
                 .foregroundStyle(.secondary)
         default:
             VStack(alignment: .leading, spacing: 4) {
-                let sender = message.from?.name ?? (message.role == .user ? "You" : session.activeTitle)
+                let sender = message.from?.name ?? fallbackSender(for: message)
                 Text(sender).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 if let card = message.card {
                     Text(card.title).font(.callout.weight(.semibold))
@@ -69,4 +75,16 @@ struct MacConversationMatchContext: View {
             }
         }
     }
+
+    private func fallbackSender(for message: Message) -> String {
+        switch message.role {
+        case .user: return "You"
+        case .system: return "System"
+        case .bot: return senderName ?? session.activeTitle
+        }
+    }
+}
+
+private extension Message {
+    var matchContextIdentity: Data { Data(id.utf8) }
 }

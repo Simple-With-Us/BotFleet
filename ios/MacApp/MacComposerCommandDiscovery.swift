@@ -118,13 +118,15 @@ private struct MacComposerCommandPanel: View {
     private var commandList: some View {
         let matches = commands.filter { $0.matches(search) }
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let showsFleetSearch = session.canPresentFleetSearch
+            && (query.isEmpty || "search fleet".contains(query) || "/search".contains(query))
         let skillQuery = query.hasPrefix("/") ? String(query.dropFirst()) : query
         let matchingSkills = skills.filter { skillQuery.isEmpty || $0.name.contains(skillQuery) }
         return VStack(alignment: .leading, spacing: 8) {
             TextField("Search Commands", text: $search)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Search Commands")
-            if matches.isEmpty && matchingSkills.isEmpty {
+            if matches.isEmpty && matchingSkills.isEmpty && !showsFleetSearch {
                 Text("No Matching Commands").font(.caption).foregroundStyle(.secondary)
             }
             ScrollView {
@@ -135,6 +137,20 @@ private struct MacComposerCommandPanel: View {
                                 Text(command.title)
                                 Spacer()
                                 Text(command.alias).monospaced().foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if showsFleetSearch {
+                        Button {
+                            guard isCurrent, request == nil, session.canPresentFleetSearch else { return }
+                            dismiss()
+                            session.presentFleetSearch()
+                        } label: {
+                            HStack {
+                                Text("Search Fleet…")
+                                Spacer()
                             }
                             .contentShape(Rectangle())
                         }
