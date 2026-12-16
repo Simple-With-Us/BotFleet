@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, un
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
 import { DATA_DIR } from "./config.ts";
+import { openedFileIsListedSync, rootOwnedPathSync } from "./opened-file.ts";
 import { CODE_FILE_CONTENT_TYPE, CODE_FILE_STORED_EXTENSION } from "../shared/code-file.ts";
 
 export const ATTACHMENTS_DIR = join(DATA_DIR, "attachments");
@@ -212,21 +213,25 @@ export function readAttachment(name: string): { bytes: Buffer; mime: string } | 
  * The caller must pipe or destroy the stream so its descriptor is released. */
 export async function openAttachmentStream(name: string) {
   if (!SAFE_NAME.test(name) || extname(name) === ".jpeg") return null;
+  const listed = join(ATTACHMENTS_DIR, name);
+  // Resolve only the directory so O_NOFOLLOW still rejects a linked file.
+  const directory = rootOwnedPathSync(ATTACHMENTS_DIR);
+  if (directory === null) return null;
   const file = await open(
-    join(ATTACHMENTS_DIR, name),
+    join(directory, name),
     fileFlags.O_RDONLY | fileFlags.O_NOFOLLOW | fileFlags.O_NONBLOCK,
   ).catch(() => null);
   if (!file) return null;
   try {
     const info = await file.stat();
-    if (info.isFile() && info.size > 0 && info.size <= FILE_MAX_BYTES) {
+    if (info.size > 0 && info.size <= FILE_MAX_BYTES && openedFileIsListedSync(info, listed)) {
       const stream = file.createReadStream({ start: 0, end: info.size - 1, autoClose: true });
       return { stream, size: info.size, mime: mimeForExt(extname(name)) };
     }
   } catch {
     // Disappearing or inaccessible files receive the same response as a miss.
   }
-  await file.close();
+  await file.close().catch(() => {});
   return null;
 }
 

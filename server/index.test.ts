@@ -2171,6 +2171,13 @@ describe("harness HTTP API", () => {
   });
 
   it("streams a download through cancellation and keeps the response policies", async () => {
+    const receipt = z.object({
+      path: z.string().min(1).refine((path) =>
+        dirname(path) === join(home, ".botfleet", "attachments") &&
+        /[\\/][a-f0-9-]{36}\.(pdf|svg)$/.test(path)),
+      mime: z.string().min(1),
+      bytes: z.number().int().positive(),
+    });
     const body = Buffer.alloc(3 * 1024 * 1024, 97);
     const upload = await fetch(`${BASE}/api/attachments`, {
       method: "POST",
@@ -2178,7 +2185,7 @@ describe("harness HTTP API", () => {
       body,
     });
     expect(upload.status).toBe(201);
-    const { path } = await upload.json() as { path: string };
+    const { path } = receipt.parse(await upload.json());
     const target = `${BASE}/api/attachments/${path.split(/[\\/]/).pop()}`;
     const [slow, complete] = await Promise.all([fetch(target), fetch(target)]);
     const reader = slow.body!.getReader();
@@ -2195,7 +2202,8 @@ describe("harness HTTP API", () => {
       headers: { "content-type": "image/svg+xml" },
       body: "<svg/>",
     });
-    const svg = (await vector.json() as { path: string }).path.split(/[\\/]/).pop();
+    expect(vector.status).toBe(201);
+    const svg = receipt.parse(await vector.json()).path.split(/[\\/]/).pop();
     const preview = await fetch(`${BASE}/api/attachments/${svg}`);
     expect(preview.headers.get("content-security-policy")).toBe("default-src 'none'; style-src 'unsafe-inline'; sandbox");
     expect(await preview.text()).toBe("<svg/>");
