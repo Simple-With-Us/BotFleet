@@ -4,6 +4,10 @@ import Testing
 
 struct MacComposerCommandsTests {
     @Test func onlyOffersSupportedActions() {
+        let review = MacComposerCommand.available(canCreate: false, canFind: false, canAsk: false, canReview: true)
+        #expect(review == [.reviewSkills])
+        #expect(review.first?.matches("/REF") == true)
+        #expect(review.first?.alias == "/refine")
         #expect(MacComposerCommand.available(canCreate: true, canFind: true, canAsk: false) == [.newConversation, .find])
         #expect(MacComposerCommand.available(canCreate: false, canFind: true, canAsk: true) == [.find, .sideQuestion])
         #expect(MacComposerCommand.available(canCreate: false, canFind: true, canAsk: false) == [.find])

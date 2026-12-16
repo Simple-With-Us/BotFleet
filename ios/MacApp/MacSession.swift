@@ -82,17 +82,24 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         didSet {
             reconcileViewedThreadPick()
             reconcileComposerCapture()
+            invalidateSkillReview()
         }
     }
-    @Published public var status: MacConnectionStatus = .disconnected
+    @Published public var status: MacConnectionStatus = .disconnected {
+        didSet { invalidateSkillReview() }
+    }
     @Published public var selection: SidebarSelection? {
         didSet {
             reconcileWaitingThreadPin()
             reconcileComposerCapture()
+            invalidateSkillReview()
         }
     }
     @Published public var selectedThreadId: String? {
-        didSet { reconcileComposerCapture() }
+        didSet {
+            reconcileComposerCapture()
+            invalidateSkillReview()
+        }
     }
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
@@ -2851,6 +2858,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        skillReview = nil
         reconcileComposerCapture()
         applySidebarPreferences(MacSidebarPreferences())
         busySendDefault = nil
@@ -3501,7 +3509,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let text = submission.text
         let attachments = submission.attachments
         let hasAttachments = !attachments.isEmpty
-        guard canSubmitMessage, isCurrentSend(submission),
+        guard MacConversationSkillReview.command(in: text) == nil,
+              canSubmitMessage, isCurrentSend(submission),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments,
               composerDrafts.beginSend(submission, whileCurrent: composerTarget) else { return false }
         defer { composerDrafts.finishSend(submission) }
@@ -3621,6 +3630,82 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             text: text,
             attachments: attachments
         )
+    }
+
+    // MARK: - Conversation Skill Review (BF-2810)
+
+    @Published private(set) var skillReview: MacConversationSkillReview?
+    @Published private var skillReviewsInFlight: Set<MacComposerDraftAddress> = []
+
+    var canReviewConversationSkills: Bool {
+        guard let target = composerTarget, status.isConnected else { return false }
+        if target.address.host != .nativeThisMac, state.conversationBranchesSupported,
+           case .bot = target.destination, activeBot?.threadId.utf8.elementsEqual(target.threadId.utf8) != true {
+            return false
+        }
+        switch target.address.host {
+        case .nativeThisMac: return nativeChat != nil
+        case .thisMac: return harnessClient != nil
+        case .server: return canAskSideQuestion
+        }
+    }
+
+    func presentSkillReview() {
+        guard let target = composerTarget else { return }
+        presentSkillReview(for: target)
+    }
+
+    func presentSkillReview(for target: ComposerTarget) {
+        guard skillReview == nil, composerTarget == target, canReviewConversationSkills else { return }
+        let messages = MacConversationSkillReview.transcript(for: target, in: state)
+        let source: MacConversationSkillReview.Source
+        switch target.address.host {
+        case .nativeThisMac, .thisMac:
+            source = .local(MacConversationSkillReview.recentPrompts(in: messages))
+        case .server:
+            source = .paired(MacConversationSkillReview.pairedPrompts(in: messages))
+        }
+        skillReview = MacConversationSkillReview(
+            target: target, source: source, activeLeafID: MacConversationSkillReview.activeLeaf(for: target, in: state)
+        )
+    }
+
+    func dismissSkillReview() {
+        skillReview = nil
+    }
+
+    func isCurrentSkillReview(_ review: MacConversationSkillReview) -> Bool {
+        canReviewConversationSkills && review.isCurrent(
+            target: composerTarget, presentedID: skillReview?.id,
+            activeLeafID: MacConversationSkillReview.activeLeaf(for: review.target, in: state)
+        )
+    }
+
+    func canStartPairedSkillReview(_ review: MacConversationSkillReview) -> Bool {
+        isCurrentSkillReview(review) && !skillReviewsInFlight.contains(review.target.address)
+    }
+
+    private func invalidateSkillReview() {
+        if let review = skillReview, !isCurrentSkillReview(review) { dismissSkillReview() }
+    }
+
+    /// Ask only about the exact prompts selected in the current review.
+    func reviewSkillsOnPairedHost(
+        _ review: MacConversationSkillReview, selecting selected: Set<Data>
+    ) async throws -> MacConversationSkillReview.PairedSuggestion {
+        guard canStartPairedSkillReview(review), !Task.isCancelled, case .server = review.target.address.host,
+              case .bot(let botId) = review.target.destination, let client = harnessClient,
+              let prompts = review.selectedPairedPrompts(
+                  selected, in: MacConversationSkillReview.transcript(for: review.target, in: state)
+              ), skillReviewsInFlight.insert(review.target.address).inserted
+        else { throw CancellationError() }
+
+        defer { skillReviewsInFlight.remove(review.target.address) }
+        let answer = try await client.reviewSelectedSkillPrompts(
+            botId: botId, threadId: review.target.threadId, prompts: prompts
+        )
+        guard isCurrentSkillReview(review), !Task.isCancelled else { throw CancellationError() }
+        return MacConversationSkillReview.pairedSuggestion(in: answer)
     }
 
     // MARK: - Side Question (BF-2769)

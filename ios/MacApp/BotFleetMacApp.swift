@@ -193,6 +193,10 @@ struct BotFleetMacApp: App {
             }
 
             CommandMenu("Bot") {
+                Button("Review Conversation for Skills…", action: session.presentSkillReview)
+                    .disabled(!session.canReviewConversationSkills)
+                    .help("Open /refine for the current conversation")
+                Divider()
                 Button("Bot Settings…") {
                     if let bot = session.activeBot { session.presentBotSettings(bot) }
                 }

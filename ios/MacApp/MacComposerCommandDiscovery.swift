@@ -81,7 +81,8 @@ private struct MacComposerCommandPanel: View {
         return MacComposerCommand.available(
             canCreate: session.canCreateThreadOnActiveBot && allowsNew,
             canFind: session.canFindConversation,
-            canAsk: session.canAskSideQuestion && !session.isAskingSideQuestion
+            canAsk: session.canAskSideQuestion && !session.isAskingSideQuestion,
+            canReview: session.canReviewConversationSkills && session.skillReview == nil
         )
     }
 
@@ -216,6 +217,9 @@ private struct MacComposerCommandPanel: View {
         case .find:
             dismiss()
             onFind()
+        case .reviewSkills:
+            dismiss()
+            session.presentSkillReview(for: target)
         case .newConversation:
             request = Request(command: .newConversation, question: "")
         case .sideQuestion:
@@ -231,7 +235,7 @@ private struct MacComposerCommandPanel: View {
         }
         let succeeded: Bool
         switch current.command {
-        case .find:
+        case .find, .reviewSkills:
             request = nil
             return
         case .newConversation:
