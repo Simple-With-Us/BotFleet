@@ -37,7 +37,8 @@ private func pairedBridge() -> Connection {
         activeEndpoint: Routes.server,
         endpoints: [Routes.server],
         allowedRouteKinds: [.hosted],
-        allowedLocalRouteURLs: []
+        allowedLocalRouteURLs: [],
+        pairedHostKind: .server
     )
 }
 
@@ -161,11 +162,112 @@ struct BridgePreferenceTests {
         #expect(onBridge.id == bridge.id, "the token that goes with this route is the bridge's")
         #expect(onBridge.name == "BotFleet Server")
         #expect(onBridge.baseURL?.absoluteString == Routes.server.url)
-        #expect(mac.isBridgeRoute(Routes.server))
+        #expect(mac.isAdditionalBridgeRoute(Routes.server))
 
         let onMac = mac.dialing(Routes.macHosted)
         #expect(onMac.id == mac.id)
-        #expect(!mac.isBridgeRoute(Routes.macHosted))
+        #expect(!mac.isAdditionalBridgeRoute(Routes.macHosted))
+    }
+
+    @Test("A server that redeems a first pairing keeps its own identity and primary token across restore and reconnect")
+    func primaryServerPairingOwnsItsRoutesAndToken() throws {
+        let response = try JSONDecoder().decode(PairResponse.self, from: Data(#"""
+            {"token":"server-device-token","device":{"id":"phone","name":"iPhone","createdAt":1,"lastSeenAt":1},
+             "serverName":"BotFleet Server","isBridge":true}
+            """#.utf8))
+        let fallback = try #require(CompanionEndpoint(url: "https://server-alternate.example.com", kind: .hosted, priority: 1))
+        var connection = pairedBridge()
+        connection.pairedHostKind = nil
+        connection.endpoints = [Routes.server, fallback]
+        let pair = PairingOutcome(response: response, connection: connection)
+        let saved = try JSONEncoder().encode(pair.connection)
+        let restored = try JSONDecoder().decode(Connection.self, from: saved)
+
+        #expect(restored.pairing(activeID: nil).name == "BotFleet Server")
+        #expect(restored.pairing(activeID: restored.id).isServerPairing)
+        #expect(!restored.supportsMacControls)
+        #expect(!restored.allowsAdditionalServerPairing)
+        #expect(restored.bridgeConnection == nil)
+        #expect(!restored.isAdditionalBridgeRoute(Routes.server))
+        #expect(!String(decoding: saved, as: UTF8.self).contains(response.token))
+
+        var rotation = CandidateRotation(endpoints: restored.syncEndpoints)
+        let primary = try #require(rotation.currentEndpoint)
+        let next = try #require(rotation.advanceEndpoint(after: URLError(.cannotConnectToHost)))
+        #expect(primary.url == Routes.server.url)
+        #expect(next.url == fallback.url)
+        for endpoint in [primary, next] {
+            let dial = try #require(restored.pairedDial(to: endpoint))
+            #expect(dial.connection.id == restored.id)
+            #expect(dial.connection.baseURL?.absoluteString == endpoint.url)
+            #expect(dial.slot == .primary)
+            #expect(dial.token(primary: response.token, additionalServer: "different-token") == response.token)
+            #expect(dial.token(primary: nil, additionalServer: "different-token") == nil)
+        }
+        #expect(restored.pairedDial(to: Routes.macHosted) == nil)
+        #expect(rotation.advanceEndpoint(after: APIError.status(code: 401, message: nil)) == nil)
+        let advice = ConnectionAdvice.message(
+            for: .cannotConnectToHost, host: Routes.server.host, port: Routes.server.port, hostKind: .server
+        )
+        #expect(advice.contains("BotFleet server"))
+        #expect(!advice.contains("Settings → Phone"))
+    }
+
+    @Test("A server in the primary slot uses the same exact LAN origin consent as a Mac pairing")
+    func primaryServerPairingKeepsLocalOriginConsent() throws {
+        let selected = try #require(CompanionEndpoint.direct(host: "192.168.1.40", port: 8810, kind: .lan, priority: 0))
+        let otherLAN = try #require(CompanionEndpoint.direct(host: "192.168.1.41", port: 8810, kind: .lan, priority: 1))
+        var server = pairedBridge()
+        server.activeEndpoint = selected
+        server.endpoints = [selected, otherLAN, Routes.server]
+        server.establishRoutePolicyFromInvite()
+
+        #expect(server.pairedDial(to: selected)?.slot == .primary)
+        #expect(server.pairedDial(to: Routes.server)?.slot == .primary)
+        #expect(server.pairedDial(to: otherLAN) == nil)
+        #expect(server.pairedDial(to: Routes.macHosted) == nil)
+    }
+
+    @Test("When both pairings advertise one route, its credential follows the selected pairing")
+    func overlappingOriginFollowsTheReconnectPreference() throws {
+        var mac = pairedMac(placement: .localOnly)
+        mac.endpoints = [Routes.server]
+        mac.activeEndpoint = Routes.server
+        mac.bridgeConnection = pairedBridge()
+        let macDial = try #require(mac.pairedDial(to: Routes.server))
+        #expect(macDial.slot == .primary)
+        #expect(macDial.connection.id == mac.id)
+        #expect(mac.pairing(activeID: macDial.connection.id).supportsMacControls)
+        #expect(macDial.token(primary: "mac-token", additionalServer: "attached-token") == "mac-token")
+
+        mac.placement = .serverFirst
+        let serverDial = try #require(mac.pairedDial(to: Routes.server))
+        #expect(serverDial.slot == .additionalServer)
+        #expect(serverDial.connection.id == pairedBridge().id)
+        #expect(!mac.pairing(activeID: serverDial.connection.id).supportsMacControls)
+        #expect(serverDial.token(primary: "mac-token", additionalServer: "attached-token") == "attached-token")
+        #expect(serverDial.token(primary: "mac-token", additionalServer: nil) == nil)
+        #expect(mac.dialingOwnRoute(Routes.server)?.id == mac.id)
+    }
+
+    @Test("A legacy server-only record learns its role from the paired host without repinning or borrowing a token")
+    func legacyPairingLearnsTheServerRole() throws {
+        var legacy = pairedBridge()
+        legacy.pairedHostKind = nil
+        let legacyID = legacy.id
+        let decoded = try JSONDecoder().decode(Connection.self, from: JSONEncoder().encode(legacy))
+        #expect(decoded.pairedHostKind == nil)
+        legacy.reconcile(try metadata(isBridge: true, url: Routes.server.url))
+        #expect(legacy.id == legacyID)
+        #expect(legacy.isServerPairing)
+        #expect(legacy.pairedDial(to: Routes.server)?.slot == .primary)
+        #expect(legacy.pairedDial(to: Routes.macHosted) == nil)
+
+        var knownMac = pairedMac(placement: nil)
+        knownMac.pairedHostKind = .mac
+        knownMac.reconcile(try metadata(isBridge: true, url: Routes.macHosted.url))
+        #expect(knownMac.pairedHostKind == .mac)
+        #expect(knownMac.allowsAdditionalServerPairing)
     }
 
     @Test("An address failure on the bridge falls to the Mac, and a refusal does not move the dial")
@@ -215,6 +317,7 @@ struct BridgePreferenceTests {
         #expect(back.bridge == nil)
         #expect(back.placement == nil)
         #expect(!back.prefersBridge)
+        #expect(back.supportsMacControls)
     }
 
     @Test("The server holds no server of its own, whichever way it is written")
