@@ -722,7 +722,8 @@ public struct CompanionClient: Sendable {
     /// selected as soon as every route before it has conclusively failed.
     private static func firstHealthy(
         in candidates: [Connection],
-        session: URLSession
+        session: URLSession,
+        timeout: TimeInterval = 4
     ) async -> (offset: Int, connection: Connection)? {
         await withTaskGroup(
             of: (Int, Bool).self,
@@ -730,7 +731,7 @@ public struct CompanionClient: Sendable {
         ) { group in
             for (offset, candidate) in candidates.enumerated() {
                 group.addTask {
-                    (offset, await healthy(candidate, session: session))
+                    (offset, await healthy(candidate, session: session, timeout: timeout))
                 }
             }
             var results = [Bool?](repeating: nil, count: candidates.count)
@@ -755,11 +756,11 @@ public struct CompanionClient: Sendable {
         let ready: Bool?
     }
 
-    private static func healthy(_ connection: Connection, session: URLSession) async -> Bool {
+    private static func healthy(_ connection: Connection, session: URLSession, timeout: TimeInterval) async -> Bool {
         do {
             let client = CompanionClient(connection: connection, token: nil, session: session)
             var request = try client.makeRequest("GET", "/api/health")
-            request.timeoutInterval = 4
+            request.timeoutInterval = timeout
             let (data, response) = try await session.data(for: request)
             guard !Task.isCancelled,
                   let http = response as? HTTPURLResponse,
@@ -1835,10 +1836,40 @@ public struct CompanionClient: Sendable {
     /// Addressed by thread rather than by bot on purpose: a request raised
     /// inside a room belongs to whichever member is speaking, and the
     /// harness already knows which that is.
-    public func respond(threadId: String, requestId: String, behavior: String, message: String? = nil) async throws {
+    public func respond(
+        threadId: String, requestId: String, behavior: String, message: String? = nil,
+        verifiesDelivery: Bool = false
+    ) async throws {
         var body: [String: Any] = ["requestId": requestId, "behavior": behavior]
         if let message { body["message"] = message }
-        try await send(try makeRequest("POST", "/api/threads/\(threadId)/respond", body: body))
+        let request = try makeRequest("POST", "/api/threads/\(threadId)/respond", body: body)
+        guard verifiesDelivery else {
+            try await send(request)
+            return
+        }
+
+        let (data, response) = try await perform(request)
+        try Self.check(response, data)
+        // Older hosts send an empty success or omit the delivery outcome.
+        guard !data.isEmpty else { return }
+        struct Receipt: Decodable {
+            let ok: Bool?
+            let outcome: String?
+            let alreadySettled: Bool?
+        }
+        guard let receipt = try? JSONDecoder().decode(Receipt.self, from: data) else {
+            throw APIError.transport("The computer sent an unreadable answer receipt.")
+        }
+        if receipt.outcome == "unavailable" {
+            throw APIError.transport("The request is no longer open.\u{00A0} Your answer wasn’t delivered.")
+        }
+        if receipt.alreadySettled == true {
+            throw APIError.transport("This request has already been answered.")
+        }
+        let expected = ["allow": "allowed-once", "deny": "rejected", "answer": "answered"][behavior]
+        guard receipt.ok != false, receipt.outcome == nil || receipt.outcome == expected else {
+            throw APIError.transport("The computer couldn’t confirm delivery of your answer.")
+        }
     }
 
     /// A background answer needs a positive receipt before its card disappears.
@@ -1852,11 +1883,41 @@ public struct CompanionClient: Sendable {
         return answer.confirmed(by: receipt)
     }
 
+    /// Only read-only discovery may fail over. Keep the chosen client for
+    /// the preflight and the single POST, even if its response is lost.
+    public func routeForBackgroundApproval(_ target: LiveActivityApprovalTarget) async -> CompanionClient? {
+        if target.isLocal, !target.matchesPairing(savedConnectionID: connection.id) { return nil }
+        let routes = connection.automaticEndpoints.compactMap { endpoint -> Connection? in
+            guard let route = connection.dialingOwnRoute(endpoint), let url = route.baseURL,
+                  hostOrigin?.contains(url) != false else { return nil }
+            return route
+        }
+        guard let first = routes.first, !Task.isCancelled else { return nil }
+        let chosen: Connection
+        if routes.count == 1 {
+            chosen = first
+        } else {
+            // Probe without credentials, in parallel, respecting the same
+            // route consent and security ordering as an ordinary reconnect.
+            guard let winner = await Self.firstHealthy(in: routes, session: session, timeout: 2),
+                  !Task.isCancelled else { return nil }
+            chosen = winner.connection
+        }
+        let route = CompanionClient(connection: chosen, token: token, session: session,
+                                    gateCredential: gateCredential, hostOrigin: hostOrigin)
+        if !target.isLocal {
+            guard let deviceID = try? await route.liveActivityApprovalPairingId(timeout: 2),
+                  target.matchesPairing(savedConnectionID: chosen.id, authenticatedDeviceID: deviceID)
+            else { return nil }
+        }
+        return Task.isCancelled ? nil : route
+    }
+
     /// Identify an APNs card's pairing without changing token registrations.
-    public func liveActivityApprovalPairingId() async throws -> String? {
+    public func liveActivityApprovalPairingId(timeout: TimeInterval = 5) async throws -> String? {
         struct Identity: Decodable { let approvalPairingId: String? }
         var request = try makeRequest("GET", "/api/companion/endpoints")
-        request.timeoutInterval = 5
+        request.timeoutInterval = timeout
         return try await send(request, as: Identity.self).approvalPairingId
     }
 

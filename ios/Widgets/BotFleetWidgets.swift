@@ -2,6 +2,7 @@
 // on the Lock Screen. Use a locally prepared still for the chosen avatar.
 // When unavailable, draw the bot's state with the built-in mascot.
 import ActivityKit
+import Foundation
 import SwiftUI
 import WidgetKit
 
@@ -60,12 +61,36 @@ struct BotActivityWidget: Widget {
     private func chatURL(_ context: ActivityViewContext<BotActivityAttributes>) -> URL? {
         var components = URLComponents()
         components.scheme = "botfleet"
-        components.host = "chat"
-        components.queryItems = [
+        let conversation = [
             URLQueryItem(name: "bot", value: context.attributes.botId),
             URLQueryItem(name: "thread", value: context.attributes.threadId),
         ]
+        if context.state.kind == "needsYou" {
+            guard let stamp = context.attributes.approvalPairingId, stamp.utf8.count <= 256,
+                  let request = context.state.requestId, !request.isEmpty, request.utf8.count <= 512,
+                  request.utf8.elementsEqual(request.trimmingCharacters(in: .whitespacesAndNewlines).utf8),
+                  !request.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+            else { return nil }
+            let stampID = stamp.hasPrefix("local:") ? String(stamp.dropFirst("local:".count)) : stamp
+            guard [context.attributes.botId, context.attributes.threadId, stampID].allSatisfy(activityRouteID)
+            else { return nil }
+            components.host = "activity-approval"
+            components.queryItems = conversation + [
+                URLQueryItem(name: "pairing", value: stamp),
+                URLQueryItem(name: "request", value: request),
+                URLQueryItem(name: "kind", value: context.state.isPermission ? "approval" : "question"),
+            ]
+        } else {
+            components.host = "chat"
+            components.queryItems = conversation
+        }
         return components.url
+    }
+
+    private func activityRouteID(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 256 && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }
     }
 
     @ViewBuilder
@@ -137,7 +162,33 @@ private struct LockScreenView: View {
     }
 }
 
-/// The card's options, as pills — exactly the options the card offered.
+/// Preserve the original value of every button sent to the intent. A
+/// standing grant must neither masquerade as nor hide a genuine Allow.
+private func backgroundChoices(_ options: [String], isPermission: Bool) -> [String] {
+    guard !options.isEmpty, options.count <= 3, Set(options).count == options.count else { return [] }
+    var supported: [String] = []
+    var hasStandingGrant = false
+    var approvals = 0
+    var denials = 0
+    for option in options {
+        let label = option.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, option.utf8.count <= 4096 else { return [] }
+        if isPermission {
+            switch label.lowercased() {
+            case "allow", "allow once", "approve", "yes": approvals += 1
+            case "deny": denials += 1
+            case "always allow":
+                hasStandingGrant = true
+                continue
+            default: return []
+            }
+        }
+        supported.append(option)
+    }
+    guard approvals <= 1, denials <= 1, !hasStandingGrant || approvals == 1 else { return [] }
+    return supported
+}
+
 private struct AnswerButtons: View {
     let context: ActivityViewContext<BotActivityAttributes>
     let chatURL: URL?
@@ -146,29 +197,15 @@ private struct AnswerButtons: View {
     var body: some View {
         if context.state.kind == "needsYou",
            let requestId = context.state.requestId, !requestId.isEmpty, !context.state.options.isEmpty {
-            if let pairingId = context.attributes.approvalPairingId, !pairingId.isEmpty,
-               context.state.options.count <= 3,
-               Set(context.state.options).count == context.state.options.count,
-               context.state.options.allSatisfy(canAnswerInBackground) {
+            let options = backgroundChoices(context.state.options, isPermission: context.state.isPermission)
+            if let pairingId = context.attributes.approvalPairingId, !pairingId.isEmpty, !options.isEmpty {
                 ViewThatFits(in: .horizontal) {
-                    choices(requestId: requestId, pairingId: pairingId)
+                    choices(options, requestId: requestId, pairingId: pairingId)
                     openForDetails
                 }
             } else {
                 openForDetails
             }
-        }
-    }
-
-    // The widget has no CompanionCore dependency. Match the app's permission
-    // vocabulary so an unfamiliar verdict never appears as an approval.
-    private func canAnswerInBackground(_ option: String) -> Bool {
-        let label = option.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !label.isEmpty, option.utf8.count <= 4096 else { return false }
-        guard context.state.isPermission else { return true }
-        switch label.lowercased() {
-        case "allow", "allow once", "approve", "always allow", "yes", "deny": return true
-        default: return false
         }
     }
 
@@ -182,13 +219,11 @@ private struct AnswerButtons: View {
         }
     }
 
-    private func choices(requestId: String, pairingId: String) -> some View {
+    private func choices(_ options: [String], requestId: String, pairingId: String) -> some View {
         HStack(spacing: 8) {
-            ForEach(context.state.options, id: \.self) { option in
+            ForEach(options, id: \.self) { option in
                 let normalized = option.trimmingCharacters(in: .whitespacesAndNewlines)
                 let refusal = normalized.caseInsensitiveCompare("Deny") == .orderedSame
-                let label = context.state.isPermission && normalized.caseInsensitiveCompare("Always allow") == .orderedSame
-                    ? "Allow once" : option
                 Button(intent: AnswerApprovalIntent(
                     botId: context.attributes.botId,
                     threadId: context.attributes.threadId,
@@ -198,7 +233,7 @@ private struct AnswerButtons: View {
                     pairingId: pairingId,
                     messageId: context.state.messageId
                 )) {
-                    Text(verbatim: label)
+                    Text(verbatim: option)
                         .font(.headline)
                         .foregroundStyle(refusal ? Color.white : BotPalette.contrastingForeground(for: context.state.avatarColor ?? context.attributes.color))
                         .lineLimit(1)

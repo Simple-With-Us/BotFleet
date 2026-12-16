@@ -57,10 +57,27 @@ public struct LiveActivityApprovalTarget: Sendable {
     }
 
     public static func backgroundPermissionAnswer(for choice: String) -> LiveActivityApprovalAnswer? {
-        switch choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "allow", "allow once", "approve", "always allow", "yes": .allow
-        case "deny": .deny
-        default: nil
+        PermissionChoice(choice)?.answer
+    }
+
+    private enum PermissionChoice {
+        case allowOnce, alwaysAllow, deny
+
+        init?(_ choice: String) {
+            switch choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "allow", "allow once", "approve", "yes": self = .allowOnce
+            case "always allow": self = .alwaysAllow
+            case "deny": self = .deny
+            default: return nil
+            }
+        }
+
+        var answer: LiveActivityApprovalAnswer? {
+            switch self {
+            case .allowOnce: .allow
+            case .alwaysAllow: nil
+            case .deny: .deny
+            }
         }
     }
 
@@ -99,15 +116,16 @@ public struct LiveActivityApprovalTarget: Sendable {
         }
 
         if let verdict {
-            // A notification identifies a verdict, while a Live Activity
-            // identifies a specific button. Only one offered button may
-            // carry the notification's verdict on this exact pending card.
-            let recognized = card.options.compactMap(Self.backgroundPermissionAnswer(for:))
+            // A notification's generic verdict needs one matching choice on the current card.
+            // Recognize a standing grant without counting it as a one-time answer.
+            let recognized = card.options.compactMap(PermissionChoice.init)
             guard recognized.count == card.options.count else { return nil }
-            let offered = recognized.filter { $0 == verdict }
+            let offered = recognized.filter { $0.answer == verdict }
             return offered.count == 1 ? verdict : nil
         }
-        let options = card.options.filter { same($0, choice) || same(card.displayChoice(for: $0), choice) }
+        // The widget sends the original button value.
+        // A display alias cannot authorize an option that was not offered.
+        let options = card.options.filter { same($0, choice) }
         guard options.count == 1, let original = options.first else { return nil }
         return isPermission ? Self.backgroundPermissionAnswer(for: original) : .answer(original)
     }

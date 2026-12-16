@@ -8,6 +8,7 @@ public enum ChatDeepLink: Sendable {
     public static let scheme = CompanionURLScheme.primary
     public static let legacyScheme = CompanionURLScheme.legacy
     public static let host = "chat"
+    private static let approvalHost = "activity-approval"
 
     public static func url(botId: String, threadId: String) -> URL? {
         var components = URLComponents()
@@ -33,6 +34,44 @@ public enum ChatDeepLink: Sendable {
         let threadId = nonempty(value("thread") ?? value("threadId"))
         guard let botId, let threadId else { return nil }
         return (botId, threadId)
+    }
+
+    public static func isActivityApproval(_ url: URL) -> Bool {
+        CompanionURLScheme.accepts(url.scheme) && url.host?.lowercased() == approvalHost
+    }
+
+    /// Pending-card links always name the matching pairing. They have their
+    /// own host so an invalid approval cannot fall through as a chat link.
+    public static func parseActivityApproval(_ url: URL) -> NotificationTarget? {
+        guard isActivityApproval(url),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.user == nil, components.password == nil, components.port == nil,
+              components.path.isEmpty, components.fragment == nil,
+              let items = components.queryItems, items.count == 5 else { return nil }
+        var fields: [String: String] = [:]
+        for item in items {
+            guard fields[item.name] == nil, let value = item.value else { return nil }
+            fields[item.name] = value
+        }
+        guard let botID = fields["bot"], botID.utf8.count <= 256, ConversationImage.isRouteID(botID),
+              let threadID = fields["thread"], threadID.utf8.count <= 256, ConversationImage.isRouteID(threadID),
+              let requestID = fields["request"], !requestID.isEmpty, requestID.utf8.count <= 512,
+              requestID.utf8.elementsEqual(requestID.trimmingCharacters(in: .whitespacesAndNewlines).utf8),
+              !requestID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let stamp = fields["pairing"], stamp.utf8.count <= 256,
+              let kind = fields["kind"], kind == "approval" || kind == "question" else { return nil }
+        let pairing: NotificationTarget.ApprovalPairing
+        if stamp.hasPrefix("local:") {
+            let slot = String(stamp.dropFirst("local:".count))
+            guard ConversationImage.isRouteID(slot) else { return nil }
+            pairing = .local(slot)
+        } else {
+            guard ConversationImage.isRouteID(stamp) else { return nil }
+            pairing = .remote(stamp)
+        }
+        return NotificationTarget(
+            botId: botID, threadId: threadID, requestId: requestID, kind: kind, approvalPairing: pairing
+        )
     }
 
     private static func nonempty(_ value: String?) -> String? {

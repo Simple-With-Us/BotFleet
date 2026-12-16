@@ -80,6 +80,7 @@ import type {
   ProviderInstance,
   ProviderSnapshot,
   ModelCatalog,
+  RequestOutcome,
   RuntimeEvent,
   RuntimeEventListener,
   SendTurnInput,
@@ -498,6 +499,7 @@ const DEFAULT_PROMPT_IDLE_MS = 180_000;
 const MIN_PROMPT_IDLE_MS = 1_000;
 const MAX_PROMPT_IDLE_MS = 20 * 60_000;
 const CANCEL_FLUSH_GRACE_MS = 50;
+const PERMISSION_REPLY_WRITE_TIMEOUT_MS = 1_000;
 const FORCE_EXIT_AFTER_MS = 2_000;
 
 /** "3 minutes" at the real default, "N s" for anything not a whole number
@@ -862,11 +864,15 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         new Promise<void>((resolve) => setTimeout(resolve, BOOT_MODEL_DISCOVERY_TIMEOUT_MS).unref?.()),
       ]);
       const listeners = new Set<RuntimeEventListener>();
+      type FinishPermission = (
+        behavior: "allow" | "deny" | "cancel",
+        source?: "user" | "timeout" | "system",
+      ) => Promise<RequestOutcome>;
       interface Turn {
         stop: () => void;
         interrupt: () => void;
         turnId: string;
-        asks: Map<string, (behavior: string, source?: "user" | "timeout" | "system") => void>;
+        asks: Map<string, FinishPermission>;
       }
       const active = new Map<string, Turn>();
       let disposed = false;
@@ -1088,7 +1094,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
         const cwd = turn.cwd ?? config.workspace ?? homedir();
         const env = childEnv(turnConfig);
         let preflightCancelled = false;
-        const preflightAsks = new Map<string, (behavior: string, source?: "user" | "timeout" | "system") => void>();
+        const preflightAsks = new Map<string, FinishPermission>();
         const cancelPreflight = () => {
           preflightCancelled = true;
           retry.cancelled = true;
@@ -1254,7 +1260,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           retrying: false,
           text: "",
         };
-        const asks = new Map<string, (behavior: string, source?: "user" | "timeout" | "system") => void>();
+        const asks = new Map<string, FinishPermission>();
         // Tool calls that started but have not reported completed/failed yet.
         // A long quiet build is work, not a wedge — the idle guard consults
         // this the same way it consults `asks`.
@@ -1296,7 +1302,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           }
         >();
 
-        const send = (obj: unknown) => {
+        const send = (obj: unknown, didWrite?: (ok: boolean) => void) => {
           // A reply to a server->client request (permission, most likely)
           // resumes an agent that was waiting on US — give it a fresh idle
           // window from the moment it can act again, rather than whatever
@@ -1306,18 +1312,21 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             for (const pending of rpcPending.values()) pending.armIdle();
           }
           try {
-            child.stdin.write(JSON.stringify(obj) + "\n");
-          } catch {}
+            const line = JSON.stringify(obj) + "\n";
+            if (didWrite) child.stdin.write(line, (error) => didWrite(!error));
+            else child.stdin.write(line);
+          } catch {
+            didWrite?.(false);
+          }
           appendNative(threadId, { dir: "out", source: SOURCE, msg: obj });
         };
         const sendAndFlush = (obj: unknown) =>
-          new Promise<void>((resolve) => {
-            try {
-              child.stdin.write(JSON.stringify(obj) + "\n", () => resolve());
-            } catch {
-              resolve();
-            }
-            appendNative(threadId, { dir: "out", source: SOURCE, msg: obj });
+          new Promise<boolean>((resolve) => {
+            const timeout = setTimeout(() => resolve(false), PERMISSION_REPLY_WRITE_TIMEOUT_MS);
+            send(obj, (written) => {
+              clearTimeout(timeout);
+              resolve(written);
+            });
           });
         const request = (method: string, params: unknown, timeoutMs?: number, idleMs?: number) =>
           new Promise<any>((resolve, reject) => {
@@ -1485,7 +1494,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           state.settled = true;
           retryState.delete(threadId);
           if (interruptTimer) clearTimeout(interruptTimer);
-          for (const finish of [...asks.values()]) finish("cancel", "system");
+          for (const finish of [...asks.values()]) void finish("cancel", "system");
           for (const p of rpcPending.values()) {
             if (p.timer) clearTimeout(p.timer);
             p.clearIdle();
@@ -1546,7 +1555,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           // Retire the failed attempt: no card, no pending RPC, and no child
           // may outlive it into the relaunch.
           if (interruptTimer) clearTimeout(interruptTimer);
-          for (const finish of [...asks.values()]) finish("cancel", "system");
+          for (const finish of [...asks.values()]) void finish("cancel", "system");
           asks.clear();
           for (const p of rpcPending.values()) {
             if (p.timer) clearTimeout(p.timer);
@@ -1716,28 +1725,52 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
           if (remoteComputerAsk) tool = `mcp__${toolCall.rawInput.serverName}__${toolCall.rawInput.toolName}`;
           const approvalScope = remoteComputerAsk && toolCall.rawInput?.serverName === "computer" ? "disposable-computer"
             : controlsHost && !remoteComputerAsk ? "local-computer" : undefined;
-          const finish = (behavior: string, source: "user" | "timeout" | "system" = "user") => {
-            if (!asks.delete(requestId)) return;
+          const onceOption = (kind: "allow_once" | "reject_once") => {
+            const candidates = options.filter((option) => option?.kind === kind);
+            if (candidates.length !== 1) return null;
+            const id = z.string().min(1).safeParse(candidates[0].optionId).data;
+            if (!id || id.trim() !== id || Buffer.byteLength(id) > 1024 || /\p{Cc}/u.test(id)) return null;
+            // A provider can give a standing grant or an opposite choice the same ID.
+            return options.filter((option) => option?.optionId === id).length === 1 ? id : null;
+          };
+          const canAnswer = () => !state.settled && !state.retrying && !state.deadlineTerminating && !retry.cancelled;
+          const finish: FinishPermission = async (behavior, source = "user") => {
+            if (!asks.delete(requestId)) return "unavailable";
             clearTimeout(timer);
-            const want = behavior === "allow" ? "allow" : "reject";
-            const optionId = behavior === "cancel" ? null : optionFor(want);
-            if (behavior !== "cancel" && !optionId) missing(want);
-            send({
-              jsonrpc: "2.0",
-              id: msg.id,
+            const resolved = (answer: "allow" | "deny", origin: typeof source | "unavailable") =>
+              emit({ ...base(threadId, turnId), type: "request.resolved", requestId, behavior: answer, source: origin, approvalScope });
+            if (behavior === "cancel" || !canAnswer()) {
+              send({ jsonrpc: "2.0", id: msg.id, result: cancelled });
+              resolved("deny", "system");
+              return "unavailable";
+            }
+            const optionKind = behavior === "allow" ? "allow_once" : "reject_once";
+            const optionId = onceOption(optionKind);
+            if (!optionId) {
+              emit({
+                ...base(threadId, turnId),
+                type: "runtime.error",
+                message: `${DRIVER_KIND} offered no unambiguous "${optionKind}" permission option — cancelling the request`,
+              });
+            }
+            const written = await sendAndFlush({
+              jsonrpc: "2.0", id: msg.id,
               result: optionId ? { outcome: { outcome: "selected", optionId } } : cancelled,
             });
-            emit({
-              ...base(threadId, turnId),
-              type: "request.resolved",
-              requestId,
-              behavior: optionId && behavior === "allow" ? "allow" : "deny",
-              source: optionId ? source : "system",
-              approvalScope,
-            });
+            if (!canAnswer()) return "unavailable";
+            if (!written || !optionId) {
+              resolved("deny", "unavailable");
+              if (!written) {
+                emit({ ...base(threadId, turnId), type: "runtime.error", message: `${DRIVER_KIND} could not confirm the permission reply was written` });
+                settle(false, "permission_reply_unavailable");
+              }
+              return "unavailable";
+            }
+            resolved(behavior, source);
+            return behavior === "allow" ? "allowed-once" : "rejected";
           };
           const timer = setTimeout(() => {
-            finish("deny", "timeout");
+            void finish("deny", "timeout");
           }, 15 * 60_000);
           timer.unref?.();
           asks.set(requestId, finish);
@@ -3039,8 +3072,7 @@ export function createAcpDriver(support: AcpSupport): ProviderDriver<AcpConfig> 
             const turn = active.get(threadId);
             const finish = turn?.asks.get(requestId);
             if (!finish) return "unavailable"; // settled, timed out, or turn gone
-            finish(decision.behavior === "allow" ? "allow" : "deny", "user");
-            return decision.behavior === "allow" ? "allowed-once" : "rejected";
+            return finish(decision.behavior === "answer" ? "cancel" : decision.behavior, "user");
           },
           hasSession: (threadId) => active.has(threadId),
           stopAll: async () => {
