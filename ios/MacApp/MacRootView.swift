@@ -216,7 +216,7 @@ struct MacSidebarView: View {
                             }
                         }
                         .onMove(perform: session.botListSortMode == .manual ? { source, destination in
-                            Task { await session.moveBotsInSidebar(group: group, from: source, to: destination) }
+                            session.withCurrentSidebar { await $0.moveBotsInSidebar(group: group, from: source, to: destination) }
                         } : nil)
                         ForEach(group.rooms) { room in
                             HStack {
@@ -241,7 +241,7 @@ struct MacSidebarView: View {
                     }
                 }
                 .onMove { source, destination in
-                    Task { await session.moveSidebarSections(from: source, to: destination) }
+                    session.withCurrentSidebar { await $0.moveSidebarSections(from: source, to: destination) }
                 }
             }
             .listStyle(.sidebar)
@@ -501,10 +501,10 @@ struct MacSectionHeader: View {
             if group.id.hasPrefix("section:") {
                 Menu {
                     Button("Move Up", systemImage: "arrow.up") {
-                        Task { await session.moveSidebarSection(group.title, up: true) }
+                        session.withCurrentSidebar { await $0.moveSidebarSection(group.title, up: true) }
                     }
                     Button("Move Down", systemImage: "arrow.down") {
-                        Task { await session.moveSidebarSection(group.title, up: false) }
+                        session.withCurrentSidebar { await $0.moveSidebarSection(group.title, up: false) }
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -880,47 +880,63 @@ struct MacViewingThreadBanner: View {
 /// The queued lines of the conversation on screen.
 ///
 /// A busy bot holds a message in its queue until its turn ends, and the
-/// window shows that queue here so the message can be steered, edited or
-/// taken back.
+/// window can take back a message or stop the conversation's running turn.
 struct MacQueuedSendsView: View {
     @EnvironmentObject private var session: MacSession
-
-    private var sends: [QueuedSend] { session.onScreenQueuedSends }
+    @State private var stopConfirmation: MacQueuedThreadStopTarget?
 
     var body: some View {
-        if sends.isEmpty == false {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(sends, id: \.queueId) { entry in
-                    MacQueuedSendRow(entry: entry)
-                }
+        if let conversation = session.composerTarget {
+            let sends = session.queuedSends(for: conversation)
+            if !sends.isEmpty {
+                queue(conversation, sends: sends)
             }
         }
     }
+
+    private func queue(_ conversation: MacSession.ComposerTarget, sends: [QueuedSend]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let target = session.queuedThreadStopTarget(for: conversation) {
+                Button("Stop Turn for Queue…") { stopConfirmation = target }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .help("Stop the turn in this conversation and let the host process its queue")
+                    .padding(.horizontal, 16)
+            }
+            ForEach(sends, id: \.queueId) { entry in
+                MacQueuedSendRow(entry: entry, conversation: conversation)
+            }
+        }
+        .confirmationDialog(
+            "Stop the Current Turn?",
+            isPresented: Binding(
+                get: { stopConfirmation != nil },
+                set: { if !$0 { stopConfirmation = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: stopConfirmation
+        ) { target in
+            Button("Stop Turn", role: .destructive) {
+                Task { await session.stopTurnForQueuedMessages(target) }
+            }
+            Button("Keep Running", role: .cancel) {}
+        } message: { target in
+            switch target.conversation.destination {
+            case .bot:
+                Text("Stopping this turn can also cancel the bot’s routine work and close approvals.\u{00A0} The host decides which waiting message runs next.")
+            case .room:
+                Text("Stopping this turn cancels waiting responder rounds in the room and closes approvals.\u{00A0} The host decides which waiting message runs next.")
+            }
+        }
+        .onChange(of: session.composerTarget) { _, _ in stopConfirmation = nil }
+    }
 }
 
-/// One queued line, with the three labeled actions a queued line offers.
-///
-/// Labeled actions, not bare glyphs: three 28pt icons in a row were easy to
-/// mis-tap, and "Steer" beside "Cancel" says which one ends the wait. The
-/// order is Steer, Edit, Cancel -- Edit sits in the middle so neither
-/// neighbour reads as its default, and the accessibility labels stay the ones
-/// the screen readers already use.
+/// One queued line with the actions the host can apply to this exact row.
 struct MacQueuedSendRow: View {
     @EnvironmentObject private var session: MacSession
     let entry: QueuedSend
-
-    private var isBot: Bool {
-        guard let target = session.composerTarget else { return false }
-        if case .bot = target.destination { return true }
-        return false
-    }
-
-    private var actions: MacQueuedSendActionContext {
-        MacQueuedSendActionContext(
-            isBot: isBot,
-            hasHarness: session.canActOnQueuedSends
-        )
-    }
+    let conversation: MacSession.ComposerTarget
 
     var body: some View {
         HStack(spacing: 8) {
@@ -935,16 +951,16 @@ struct MacQueuedSendRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel("Waiting in this conversation: \(entry.text)")
 
-            ForEach(actions.availableActions, id: \.rawValue) { action in
-                Button(action.title) {
-                    let session = session
-                    let entry = entry
-                    Task { await MacQueuedSendRow.run(action, session: session, entry: entry) }
+            if let target = session.queuedSendTarget(for: entry, conversation: conversation) {
+                ForEach(MacQueuedSendAction.allCases, id: \.rawValue) { action in
+                    Button(action.title) {
+                        Task { await session.performQueuedSendAction(action, target: target) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .help(action.help)
+                    .accessibilityLabel(action.accessibilityLabel)
                 }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .help(action.help)
-                .accessibilityLabel(action.accessibilityLabel)
             }
         }
         .padding(.horizontal, 16)
@@ -952,21 +968,6 @@ struct MacQueuedSendRow: View {
         .accessibilityElement(children: .contain)
     }
 
-    private static func run(
-        _ action: MacQueuedSendAction,
-        session: MacSession,
-        entry: QueuedSend
-    ) async {
-        guard let target = session.composerTarget else { return }
-        switch action {
-        case .steer:
-            await session.steerQueuedSend(target: target)
-        case .edit:
-            await session.editQueuedSend(entry, target: target)
-        case .cancel:
-            await session.cancelQueuedSend(entry.queueId, target: target)
-        }
-    }
 }
 
 // MARK: - Detail Chat View

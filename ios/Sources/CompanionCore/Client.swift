@@ -1997,6 +1997,28 @@ public struct CompanionClient: Sendable {
         ))
     }
 
+    /// Stops the captured conversation. The host drains its own queue order.
+    public func stopTurnForQueuedMessages(_ target: MacQueuedThreadStopTarget) async throws {
+        struct StopReceipt: Decodable {
+            let ok: Bool
+            let stopped: Bool
+            let refused: Bool
+        }
+        let conversation = target.conversation
+        let path: String
+        switch conversation.destination {
+        case .bot(let id): path = "/api/bots/\(id)/interrupt"
+        case .room(let id): path = "/api/groups/\(id)/interrupt"
+        }
+        let receipt = try await send(
+            try makeRequest("POST", path, body: ["threadId": conversation.threadId]),
+            as: StopReceipt.self
+        )
+        guard receipt.ok, receipt.stopped, !receipt.refused else {
+            throw APIError.transport("The computer did not confirm stopping the turn.")
+        }
+    }
+
     /// Mint a fresh interactive viewer for an existing cloud computer. The
     /// response URL is a bearer credential: the caller presents it directly
     /// and never stores it. The sidecar additionally requires this paired

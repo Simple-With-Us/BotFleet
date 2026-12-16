@@ -99,4 +99,46 @@ final class MacSidebarOrganizationTests: XCTestCase {
         let groups = MacSidebarOrganization.groups(bots: [], rooms: [], order: [])
         XCTAssertTrue(groups.isEmpty)
     }
+
+    func testNativePreferencesRestoreManualBotAndSectionOrderOnReopen() throws {
+        let suite = "MacSidebarOrganizationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let url = URL(fileURLWithPath: "/fixture/native/companion.sqlite")
+        let store = MacSidebarPreferencesStore(nativeStoreURL: url, defaults: defaults)
+        XCTAssertEqual(store.load(), MacSidebarPreferences())
+        let saved = MacSidebarPreferences(sectionOrder: ["Second", "First"], sortMode: .manual, botOrder: ["b", "a"])
+        store.save(saved)
+
+        let reopenedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let reopened = MacSidebarPreferencesStore(nativeStoreURL: url, defaults: reopenedDefaults).load()
+        XCTAssertEqual(reopened, saved)
+        let groups = MacSidebarOrganization.groups(
+            bots: [try makeBot(id: "a", section: "First"), try makeBot(id: "b", section: "First"),
+                   try makeBot(id: "c", section: "Second")],
+            rooms: [], order: reopened.sectionOrder,
+            manualBotOrder: reopened.sortMode == .manual ? reopened.botOrder : nil
+        )
+        XCTAssertEqual(groups.map(\.title), ["Second", "First"])
+        XCTAssertEqual(groups.last?.bots.map(\.id), ["b", "a"])
+    }
+
+    func testNativePreferencesAreIsolatedByStoreWithTheSameBotIDs() throws {
+        let suite = "MacSidebarOrganizationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = MacSidebarPreferencesStore(
+            nativeStoreURL: URL(fileURLWithPath: "/fixture/first/native/companion.sqlite"), defaults: defaults
+        )
+        let second = MacSidebarPreferencesStore(
+            nativeStoreURL: URL(fileURLWithPath: "/fixture/second/native/companion.sqlite"), defaults: defaults
+        )
+        let firstOrder = MacSidebarPreferences(sectionOrder: ["Work"], sortMode: .manual, botOrder: ["a", "b"])
+        let secondOrder = MacSidebarPreferences(sectionOrder: ["Home"], sortMode: .recent, botOrder: ["b", "a"])
+        first.save(firstOrder)
+        XCTAssertEqual(second.load(), MacSidebarPreferences())
+        second.save(secondOrder)
+        XCTAssertEqual(first.load(), firstOrder)
+        XCTAssertEqual(second.load(), secondOrder)
+    }
 }

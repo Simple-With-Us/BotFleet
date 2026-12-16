@@ -142,7 +142,9 @@ public struct NativeDesktopFleetSource: Sendable {
             nativeRooms[index].messages = page.messages
             nativeRooms[index].hasMore = page.hasMore
         }
-        return NativeDesktopFleetSnapshot(fleet: Fleet(bots: bots, groups: rooms + nativeRooms), skipped: skipped)
+        return NativeDesktopFleetSnapshot(
+            fleet: Fleet(bots: bots, groups: rooms + nativeRooms, usesChronologicalTranscript: true), skipped: skipped
+        )
     }
 
     static func matchesStoredRoomIdentity(_ room: Room, record: StoredRoomRecord) -> Bool {

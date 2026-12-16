@@ -389,6 +389,7 @@ struct NativeDesktopChatTests {
         #expect(start.nativeBots == ["bot-a"])
         #expect(start.cutoverSkipped.isEmpty)
         #expect(start.snapshot.fleet.bots.map(\.id).sorted() == ["bot-a", "bot-b"])
+        #expect(start.snapshot.fleet.usesChronologicalTranscript)
         #expect(await fixture.owner("bot-a") == .nativeSwift)
         // A stored bot that did not register is never moved.
         #expect(await fixture.owner("bot-b") == .nodeHarness)

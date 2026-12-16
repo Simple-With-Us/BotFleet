@@ -707,10 +707,14 @@ public struct Fleet: Decodable, Sendable {
         case bots, groups, usesChronologicalTranscript, supportsDirectConversationSend, nativeChatTextOnly
     }
 
-    public init(bots: [Bot], groups: [Room], supportsDirectConversationSend: Bool = false) {
+    public init(
+        bots: [Bot], groups: [Room], supportsDirectConversationSend: Bool = false,
+        usesChronologicalTranscript: Bool = false
+    ) {
         self.bots = bots
         self.groups = groups
         self.supportsDirectConversationSend = supportsDirectConversationSend
+        self.usesChronologicalTranscript = usesChronologicalTranscript
     }
 
     public init(from decoder: Decoder) throws {

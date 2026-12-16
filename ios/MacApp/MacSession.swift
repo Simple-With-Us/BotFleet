@@ -285,6 +285,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// has opened it (BF-2730).  The window reads it for the conversations
     /// export, which the native engine answers from its own store.
     private var nativeStore: DatabaseService?
+    private let nativeSidebarPreferences: MacSidebarPreferencesStore
     /// Whether the current connection is the native one, from the moment it
     /// starts, so an installed-state read does not start it twice.
     private var isNativeConnection = false
@@ -375,6 +376,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let storeURL = policyStore.dataDir
             .appendingPathComponent("native", isDirectory: true)
             .appendingPathComponent("companion.sqlite")
+        self.nativeSidebarPreferences = MacSidebarPreferencesStore(nativeStoreURL: storeURL)
         self.nativeAttachmentStore = NativeMacChatAttachmentStore(
             directory: storeURL.deletingLastPathComponent().appendingPathComponent("attachments", isDirectory: true)
         )
@@ -874,7 +876,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let usesNativeStore = target.address.host == .nativeThisMac && nativeChat != nil
         let usesHarness = transcriptHarness(for: target) != nil
         // Use the same rows as the Mac transcript, including earlier pages.
-        return state.transcript(forThread: target.threadId).flatMap { row in
+        return state.macConversationProjection(for: target.threadId).visible.flatMap { row in
             let references = ConversationImage.references(
                 in: row, includesHostedImages: usesHarness || (usesNativeStore && row.role == .user)
             )
@@ -890,7 +892,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func conversationImageData(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
         guard !Task.isCancelled, conversationImages(for: target).contains(reference),
-              let row = state.transcript(forThread: target.threadId).first(where: {
+              let row = state.macConversationProjection(for: target.threadId).visible.first(where: {
                   $0.id.utf8.elementsEqual(reference.id.messageID.utf8)
               }) else { return nil }
         let data: Data?
@@ -2668,6 +2670,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     public func disconnect() {
         connectionGeneration = UUID()
         reconcileComposerCapture()
+        applySidebarPreferences(MacSidebarPreferences())
         busySendDefault = nil
         busySendConfigLoaded = false
         routineRunAvailability = nil
@@ -2898,6 +2901,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
         nativeStore = store
         nativeChat = chat
+        applySidebarPreferences(nativeSidebarPreferences.load())
         state.hydrate(start.snapshot.fleet)
         if selection == nil, let first = start.snapshot.fleet.bots.first {
             selection = .bot(first.id)
@@ -2907,9 +2911,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         reconnectAttempt = 0
         syncViewedThreadPin()
         syncSystemSurfaces(force: true)
-        // The order of the sidebar's sections belongs to the harness, so the
-        // window reads it once it is connected.
-        await refreshSidebarSectionOrder()
     }
 
     private var activeNativeTurnThreadId: String? {
@@ -3408,9 +3409,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         text: String,
         attachments: [PendingChatAttachment]
     ) {
-        guard result.queued == true, let queueId = result.queueId, !queueId.isEmpty else { return }
+        guard result.queued == true, let queueId = result.queueId, Self.isTranscriptRouteID(queueId),
+              result.threadId?.utf8.elementsEqual(threadId.utf8) != false else { return }
         state.rememberPendingQueued(
-            threadId: result.threadId ?? threadId,
+            threadId: threadId,
             queueId: queueId,
             text: text,
             attachments: attachments
@@ -3784,96 +3786,80 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// The messages queued on the conversation on screen, waiting for the
-    /// bot's turn to end.
-    ///
-    /// This is the bot's own conversation when the window shows that one,
-    /// and one of its others when the window is reading one.
-    public var onScreenQueuedSends: [QueuedSend] {
-        if let viewedId = viewedThread?.threadId {
-            return (state.pendingQueued[viewedId] ?? []).filter(\.queued)
-        }
-        guard let threadId = activeThreadId else { return [] }
-        return (state.pendingQueued[threadId] ?? []).filter(\.queued)
+    @Published private var queuedRowActions: Set<MacQueuedSendTarget> = []
+    @Published private var queuedThreadStops: Set<ComposerTarget> = []
+
+    func queuedSends(for target: ComposerTarget) -> [QueuedSend] {
+        guard composerTarget == target else { return [] }
+        return (state.pendingQueued[target.threadId] ?? []).filter(\.queued)
     }
 
-    /// Whether the window can act on a queued message at all: a harness is
-    /// connected, so the host can be told about the queue.
-    public var canActOnQueuedSends: Bool {
-        client != nil && status.isConnected
+    public var canActOnQueuedSends: Bool { harnessClient != nil }
+
+    func queuedSendTarget(for entry: QueuedSend, conversation: ComposerTarget) -> MacQueuedSendTarget? {
+        guard canActOnQueuedSends, let target = MacQueuedSendTarget(conversation: conversation, entry: entry),
+              !queuedRowActions.contains(target), !queuedThreadStops.contains(conversation),
+              target.entry(whileShowing: composerTarget, in: queuedSends(for: conversation)) != nil else { return nil }
+        return target
     }
 
-    /// Steers a queued message.
-    ///
-    /// The running turn is interrupted so the queue drains, and the queued
-    /// message is what runs next. The queued text is what the host
-    /// sends, so nothing canned goes with it (BF-2225). The host
-    /// refuses the interrupt when the bot has left the thread the message
-    /// was queued for, so a queued message in a conversation the window is
-    /// only reading cannot stop another conversation's turn.
-    @discardableResult
-    func steerQueuedSend(target: ComposerTarget) async -> Bool {
-        guard composerTarget == target, let client else { return false }
-        let generation = target.generation
+    func performQueuedSendAction(_ action: MacQueuedSendAction, target: MacQueuedSendTarget) async {
+        let conversation = target.conversation
+        guard !Task.isCancelled, let client = harnessClient, !queuedThreadStops.contains(conversation),
+              let entry = target.entry(whileShowing: composerTarget, in: queuedSends(for: conversation)),
+              queuedRowActions.insert(target).inserted else { return }
+        defer { queuedRowActions.remove(target) }
         do {
-            switch target.destination {
-            case .bot(let botId):
-                if viewedThread != nil {
-                    //  The turn is running in the bot's own conversation, not
-                    //  the one the window is reading, so a thread-scoped
-                    //  interrupt is refused;  the desktop app asks without a
-                    //  thread and the queue drains.
-                    try await client.interrupt(botId: botId)
-                } else {
-                    try await client.interrupt(botId: botId, threadId: target.threadId)
-                }
-            case .room(let roomId):
-                try await client.interrupt(groupId: roomId, threadId: target.threadId)
+            try await client.cancelQueued(botId: target.botID, queueId: target.queueID)
+            if connectionGeneration == conversation.generation {
+                state.cancelPendingQueued(threadId: conversation.threadId, queueId: target.queueID)
             }
-            guard connectionGeneration == generation, !Task.isCancelled else { return false }
-            return true
+            if action == .edit {
+                composerDrafts.didTakeBack(conversation, text: entry.rawText ?? entry.text, attachments: entry.attachments)
+                if composerTarget == conversation { focusComposer() }
+            }
         } catch {
-            guard composerTarget == target, !Task.isCancelled else { return false }
+            guard composerTarget == conversation, !Task.isCancelled else { return }
             fleetActionErrorMessage = error.localizedDescription
-            return false
         }
     }
 
-    /// Takes a queued message out of the queue.
-    ///
-    /// The host owns a bot's queue, so the row is only dropped once the
-    /// host confirms the cancellation. A refusal leaves the row on
-    /// screen and says so, because a row that was only dropped here would
-    /// still send.
-    @discardableResult
-    func cancelQueuedSend(_ queueId: String, target: ComposerTarget) async -> Bool {
-        guard composerTarget == target, status.isConnected, !Task.isCancelled, let client,
-              case .bot(let botId) = target.destination else { return false }
-        let generation = target.generation
+    func queuedThreadStopTarget(for conversation: ComposerTarget) -> MacQueuedThreadStopTarget? {
+        guard canActOnQueuedSends, !queuedThreadStops.contains(conversation),
+              !queuedRowActions.contains(where: { $0.conversation == conversation }) else { return nil }
+        return MacQueuedThreadStopTarget(
+            conversation: conversation, entries: queuedSends(for: conversation),
+            runningThreadID: queuedRunningThread(for: conversation)
+        )
+    }
+
+    func stopTurnForQueuedMessages(_ target: MacQueuedThreadStopTarget) async {
+        let conversation = target.conversation
+        guard !Task.isCancelled, let client = harnessClient,
+              target.isCurrent(whileShowing: composerTarget, entries: queuedSends(for: conversation),
+                               runningThreadID: queuedRunningThread(for: conversation)),
+              !queuedRowActions.contains(where: { $0.conversation == conversation }),
+              queuedThreadStops.insert(conversation).inserted else { return }
+        defer { queuedThreadStops.remove(conversation) }
         do {
-            try await client.cancelQueued(botId: botId, queueId: queueId)
-            if connectionGeneration == generation {
-                state.cancelPendingQueued(threadId: target.threadId, queueId: queueId)
-            }
-            return true
+            try await client.stopTurnForQueuedMessages(target)
         } catch {
-            guard composerTarget == target, !Task.isCancelled else { return false }
+            guard composerTarget == conversation, !Task.isCancelled else { return }
             fleetActionErrorMessage = error.localizedDescription
-            return false
         }
     }
 
-    /// Takes a queued message back to the composer so it can be edited.
-    ///
-    /// The message leaves the queue first -- the host owns the queue, so a
-    /// row that was only dropped here would still send -- and the text it
-    /// carried comes back to the composer.
-    @discardableResult
-    func editQueuedSend(_ entry: QueuedSend, target: ComposerTarget) async -> Bool {
-        guard await cancelQueuedSend(entry.queueId, target: target) else { return false }
-        composerDrafts.didTakeBack(target, text: entry.rawText ?? entry.text, attachments: entry.attachments)
-        if composerTarget == target { focusComposer() }
-        return true
+    private func queuedRunningThread(for conversation: ComposerTarget) -> String? {
+        guard composerTarget == conversation else { return nil }
+        switch conversation.destination {
+        case .bot(let botID):
+            guard let bot = activeBot, bot.id.utf8.elementsEqual(botID.utf8), bot.busy == true,
+                  !state.rooms.contains(where: { $0.busyBotId?.utf8.elementsEqual(botID.utf8) == true }) else { return nil }
+            return bot.inflightThreadId ?? bot.threadId
+        case .room(let roomID):
+            guard let room = activeRoom, room.id.utf8.elementsEqual(roomID.utf8), room.isWorking else { return nil }
+            return room.threadId
+        }
     }
 
     /// Reads a conversation's first page from whichever host the window is
@@ -4093,15 +4079,38 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// The order of the sidebar's sections, as the harness holds it.  Every
-    /// surface reads this one list, so the Mac window and the phone agree.
+    /// Sidebar order for the host shown in the window.
     @Published public private(set) var sidebarSectionOrder: [String] = []
 
-    /// How the sidebar's bots are ordered, and the owner's manual order
-    /// when that is the choice.  The harness holds both, so the phone and
-    /// the Mac window agree.
+    /// The current host's sort mode and manual bot order.
     @Published public private(set) var botListSortMode: BotListSortMode = .recent
     @Published public private(set) var botListOrder: [String] = []
+
+    /// Capture synchronously, before a menu or drag handler schedules its task.
+    func withCurrentSidebar(_ action: @escaping @MainActor (MacSession) async -> Void) {
+        let generation = connectionGeneration
+        guard status.isConnected else { return }
+        Task { [weak self] in
+            guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
+            await action(self)
+        }
+    }
+
+    private func applySidebarPreferences(_ preferences: MacSidebarPreferences) {
+        sidebarSectionOrder = preferences.sectionOrder
+        botListSortMode = preferences.sortMode
+        botListOrder = preferences.botOrder
+    }
+
+    private func updateNativeSidebarPreferences(_ update: (inout MacSidebarPreferences) -> Void) -> Bool {
+        guard shownHost == .thisMac, isNativeConnection, nativeStore != nil else { return false }
+        var preferences = nativeSidebarPreferences.load()
+        update(&preferences)
+        nativeSidebarPreferences.save(preferences)
+        applySidebarPreferences(preferences)
+        fleetActionErrorMessage = nil
+        return true
+    }
 
     /// The groups the sidebar shows.  The rules live in CompanionCore beside
     /// the phone's own, so both surfaces agree on what a section is and on
@@ -4141,10 +4150,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation = connectionGeneration
         do {
             let config = try await client.config()
-            guard connectionGeneration == generation else { return }
-            sidebarSectionOrder = config.sidebarSectionOrder ?? []
-            botListSortMode = BotListSortMode(configValue: config.botListSortMode)
-            botListOrder = config.botListOrder ?? []
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            applySidebarPreferences(MacSidebarPreferences(
+                sectionOrder: config.sidebarSectionOrder ?? [],
+                sortMode: BotListSortMode(configValue: config.botListSortMode),
+                botOrder: config.botListOrder ?? []
+            ))
             busySendDefault = config.busySendDefault
             busySendConfigLoaded = true
         } catch {
@@ -4227,12 +4238,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// Save the order of the sidebar's sections.  The harness holds it, so the
-    /// phone and the Mac window read the same one.
+    /// Save section order on the host shown in the window.
     func saveSidebarSectionOrder(_ order: [String]) async {
         let generation = connectionGeneration
         do {
             try requireBotConnection(generation)
+            if updateNativeSidebarPreferences({ $0.sectionOrder = order }) { return }
             guard let client else { throw MacBotActionError.connectionChanged }
             let status = try await client.updateSidebarSectionOrder(order)
             try requireBotConnection(generation)
@@ -4260,18 +4271,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// places after them, so a drag that starts or ends there is refused.
     func moveSidebarSections(from source: IndexSet, to destination: Int) async {
         let sectionCount = sidebarSectionNames.count
-        guard source.allSatisfy({ $0 < sectionCount }), destination <= sectionCount else { return }
+        guard source.allSatisfy({ $0 < sectionCount }), (0...sectionCount).contains(destination) else { return }
         var names = sidebarSectionNames
         names.move(fromOffsets: source, toOffset: destination)
         await saveSidebarSectionOrder(names)
     }
 
-    /// Save which order the bot list follows.  The harness holds it, so
-    /// the phone reads the same choice.
+    /// Save the sort mode on the host shown in the window.
     func saveBotListSortMode(_ mode: BotListSortMode) async {
         let generation = connectionGeneration
         do {
             try requireBotConnection(generation)
+            if updateNativeSidebarPreferences({ $0.sortMode = mode }) { return }
             guard let client else { throw MacBotActionError.connectionChanged }
             let status = try await client.updateBotListOrder(mode: mode, order: nil)
             try requireBotConnection(generation)
@@ -4288,6 +4299,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let generation = connectionGeneration
         do {
             try requireBotConnection(generation)
+            if updateNativeSidebarPreferences({ $0.botOrder = order }) { return }
             guard let client else { throw MacBotActionError.connectionChanged }
             let status = try await client.updateBotListOrder(mode: nil, order: order)
             try requireBotConnection(generation)
@@ -4304,10 +4316,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// groups as shown, so what the owner sees is what is saved; the
     /// groups themselves do not move.
     func moveBotsInSidebar(group: MacSidebarGroup, from source: IndexSet, to destination: Int) async {
-        let displayed = sidebarGroups.flatMap { $0.bots.map { $0.id } }
+        let groups = sidebarGroups
+        let groupIds = group.bots.map(\.id)
+        guard botListSortMode == .manual, groups.first(where: { $0.id == group.id })?.bots.map(\.id) == groupIds,
+              source.allSatisfy({ $0 < groupIds.count }), (0...groupIds.count).contains(destination)
+        else { return }
+        let displayed = groups.flatMap { $0.bots.map(\.id) }
         let next = BotListOrdering.orderAfterMove(
             displayedIds: displayed,
-            groupIds: group.bots.map { $0.id },
+            groupIds: groupIds,
             from: source,
             to: destination
         )

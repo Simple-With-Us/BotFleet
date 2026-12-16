@@ -1,4 +1,49 @@
+import CryptoKit
 import Foundation
+
+public struct MacSidebarPreferences: Equatable, Sendable {
+    public var sectionOrder: [String]
+    public var sortMode: BotListSortMode
+    public var botOrder: [String]
+
+    public init(sectionOrder: [String] = [], sortMode: BotListSortMode = .defaultValue, botOrder: [String] = []) {
+        self.sectionOrder = sectionOrder
+        self.sortMode = sortMode
+        self.botOrder = botOrder
+    }
+}
+
+/// Window preferences for an app-owned SQLite store. Paired fleets keep their
+/// own order on the server, even when they use the same bot IDs as This Mac.
+public struct MacSidebarPreferencesStore {
+    private let defaults: UserDefaults
+    private let key: String
+
+    public init(nativeStoreURL: URL, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let identity = Data(nativeStoreURL.standardizedFileURL.path.utf8)
+        let digest = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+        key = "botfleet.mac.nativeSidebar.\(digest)"
+    }
+
+    public func load() -> MacSidebarPreferences {
+        let saved = defaults.dictionary(forKey: key) ?? [:]
+        return MacSidebarPreferences(
+            sectionOrder: saved["sectionOrder"] as? [String] ?? [],
+            sortMode: BotListSortMode(configValue: saved["sortMode"] as? String),
+            botOrder: saved["botOrder"] as? [String] ?? []
+        )
+    }
+
+    public func save(_ preferences: MacSidebarPreferences) {
+        let snapshot: [String: Any] = [
+            "sectionOrder": preferences.sectionOrder,
+            "sortMode": preferences.sortMode.rawValue,
+            "botOrder": preferences.botOrder,
+        ]
+        defaults.set(snapshot, forKey: key)
+    }
+}
 
 /// One group of the Mac's sidebar:  a section's bots and rooms, or the plain
 /// Bots and Rooms the window showed before anything was sectioned.
