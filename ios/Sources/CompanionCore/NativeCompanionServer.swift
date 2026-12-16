@@ -1493,7 +1493,6 @@ public actor NativeCompanionServer {
     func handleRequest(
         _ request: CompanionHTTPRequest, acceptedByListener generation: UInt64?
     ) async -> CompanionHTTPResponse {
-        guard generation == nil || generation == activeListenerGeneration else { return .error(404, "no_route") }
         let method = request.method.uppercased()
         let path = request.path
 

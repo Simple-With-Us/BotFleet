@@ -3,6 +3,57 @@ import XCTest
 
 final class ProfileSaveGateTests: XCTestCase {
     @MainActor
+    func testChangingHostsDuringUploadCannotAttachTheOldHostsImage() async {
+        var host = "original"
+        var uploaded: [String] = []
+        var attached: [String] = []
+        let result = await ProfileSaveGate.attachUploadedAvatar(
+            whileCurrent: { host == "original" },
+            upload: {
+                uploaded.append(host)
+                host = "replacement"
+                return "/api/attachments/fixture.png"
+            },
+            attach: { path in
+                attached.append(path)
+                return path
+            }
+        )
+
+        XCTAssertNil(result)
+        XCTAssertEqual(uploaded, ["original"])
+        XCTAssertTrue(attached.isEmpty)
+    }
+
+    @MainActor
+    func testAvatarPickerResultCanOnlyStartOnItsCapturedHost() async {
+        var host = "replacement"
+        var uploadCount = 0
+        let stale = await ProfileSaveGate.attachUploadedAvatar(
+            whileCurrent: { host == "original" },
+            upload: {
+                uploadCount += 1
+                return "fixture"
+            },
+            attach: { $0 }
+        )
+        XCTAssertNil(stale)
+        XCTAssertEqual(uploadCount, 0)
+
+        host = "original"
+        let current = await ProfileSaveGate.attachUploadedAvatar(
+            whileCurrent: { host == "original" },
+            upload: {
+                uploadCount += 1
+                return "fixture"
+            },
+            attach: { $0 }
+        )
+        XCTAssertEqual(current, "fixture")
+        XCTAssertEqual(uploadCount, 1)
+    }
+
+    @MainActor
     func testFailedSaveKeepsDraftForSuccessfulRetry() async {
         var draft = "edited name"
         var attempts = 0
