@@ -5,9 +5,10 @@
 // The rules live in `MacConversationActionContext` (CompanionCore), where the
 // phone's own rules already live, and the wire calls are the same
 // CompanionCore client methods the phone uses.  Nothing here forks a second
-// client: a reaction toggles on `/api/threads/:tid/messages/:mid/reactions`,
+// client: a paired reaction toggles on `/api/threads/:tid/messages/:mid/reactions`,
 // an edit forks and reruns the turn on `/api/bots/:bid/messages/:mid/edit`,
 // and a version switch moves the branch on `/api/bots/:bid/active-branch`.
+// The standalone Mac can write its own reactions without a harness.
 
 import AppKit
 import CompanionCore
@@ -207,7 +208,9 @@ extension MacSession {
             bot: conversationBot(forThread: threadId),
             canWrite: harnessClient != nil,
             supportsBranches: state.conversationBranchesSupported,
-            versionGroups: versionGroups
+            versionGroups: versionGroups,
+            canWriteLocalReactions: nativeReactionChat != nil
+                && composerTarget?.threadId.utf8.elementsEqual(threadId.utf8) == true
         )
     }
 
@@ -218,17 +221,26 @@ extension MacSession {
     /// and an edit forks the turn and runs it again.
     func performConversationAction(
         _ action: MacConversationAction,
-        context: MacConversationActionContext
+        context: MacConversationActionContext,
+        target: ComposerTarget?
     ) async {
+        guard let target, isCurrentConversationAction(target, context: context) else { return }
+        if case .toggleReaction(let emoji) = action, let native = nativeReactionChat {
+            await setNativeConversationReaction(emoji, context: context, target: target, chat: native)
+            return
+        }
         guard let client = harnessClient else { return }
         do {
             switch action {
             case .toggleReaction(let emoji):
+                guard context.canReact else { return }
                 let patched = try await client.toggleReaction(
                     threadId: context.threadId,
                     messageId: context.message.id,
                     emoji: emoji
                 )
+                guard isCurrentConversationAction(target, context: context),
+                      patched.id.utf8.elementsEqual(context.message.id.utf8) else { return }
                 state.apply(.messagePatch(threadId: context.threadId, message: patched))
             case .previousVersion(let messageId), .nextVersion(let messageId):
                 guard let bot = context.bot else { return }
@@ -236,6 +248,7 @@ extension MacSession {
                     botId: bot.id,
                     messageId: messageId
                 )
+                guard isCurrentConversationAction(target, context: context) else { return }
                 state.apply(.thread(threadId: bot.threadId, activeLeafId: leaf))
             case .editMessage(let text):
                 guard let bot = context.bot else { return }
@@ -257,10 +270,50 @@ extension MacSession {
                     text: text
                 )
             }
+            guard isCurrentConversationAction(target, context: context) else { return }
             conversationActionErrorMessage = nil
         } catch {
+            guard isCurrentConversationAction(target, context: context) else { return }
             conversationActionErrorMessage =
                 (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
+    private func isCurrentConversationAction(_ target: ComposerTarget, context: MacConversationActionContext) -> Bool {
+        guard !Task.isCancelled, status.isConnected, let current = composerTarget,
+              current.generation == target.generation,
+              current.threadId.utf8.elementsEqual(target.threadId.utf8),
+              context.threadId.utf8.elementsEqual(target.threadId.utf8) else { return false }
+        switch (current.destination, target.destination) {
+        case let (.bot(currentID), .bot(expectedID)), let (.room(currentID), .room(expectedID)):
+            return currentID.utf8.elementsEqual(expectedID.utf8)
+        default:
+            return false
+        }
+    }
+
+    private func setNativeConversationReaction(
+        _ emoji: String, context: MacConversationActionContext, target: ComposerTarget, chat: NativeDesktopChat
+    ) async {
+        let owner: NativeDesktopReactionRequest.Owner
+        switch target.destination {
+        case .bot(let id): owner = .bot(id)
+        case .room(let id): owner = .room(id)
+        }
+        guard context.canWriteLocalReactions,
+              let request = NativeDesktopReactionRequest(
+                  owner: owner, threadId: target.threadId, message: context.message, emoji: emoji
+              ), state.messages[target.threadId]?.contains(where: request.matches) == true else { return }
+        do {
+            let receipt = try await chat.setReaction(request)
+            guard isCurrentConversationAction(target, context: context), nativeReactionChat != nil,
+                  let current = state.messages[target.threadId]?.first(where: request.matches),
+                  let patch = request.applyingReceipt(receipt, to: current) else { return }
+            state.apply(.messagePatch(threadId: target.threadId, message: patch))
+            conversationActionErrorMessage = nil
+        } catch {
+            guard isCurrentConversationAction(target, context: context) else { return }
+            conversationActionErrorMessage = error.localizedDescription
         }
     }
 }

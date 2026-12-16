@@ -4,24 +4,16 @@ import Foundation
 /// window shows: This Mac, or a server the applied placement names (BF-2721).
 @MainActor
 public enum MacLocalConnectionBootstrap {
-    /// `prefer` names a record to show instead of This Mac, or nil to keep
-    /// This Mac.  It is honoured only when that record dials, and only beside
-    /// a valid This Mac record, which stays the anchor to fall back to.
+    /// Connect or present the selected host's failure after its saved records load.
     public static func run(
         loadHosts: () async -> [HostRecord]?,
         isCurrent: () -> Bool,
-        prefer: (([HostRecord]) -> HostRecord?)? = nil,
-        connect: (HostRecord) -> Void
+        select: ([HostRecord]) -> MacWindowConnectionTarget? = { MacWindowRoute.thisMac.connectionTarget(in: $0) },
+        open: (MacWindowConnectionTarget) -> Void
     ) async {
         guard isCurrent(), !Task.isCancelled else { return }
-        let hosts = await loadHosts()
-        guard isCurrent(), !Task.isCancelled,
-              let local = hosts?.first(where: \.isLocal),
-              (try? local.companionConnection()) != nil else { return }
-        let preferred = prefer?(hosts ?? []).flatMap { record in
-            (try? record.companionConnection()) != nil ? record : nil
-        }
-        // No suspension between eligibility and connecting: a disconnect wins.
-        connect(preferred ?? local)
+        guard let hosts = await loadHosts(), isCurrent(), !Task.isCancelled,
+              let target = select(hosts) else { return }
+        open(target)
     }
 }

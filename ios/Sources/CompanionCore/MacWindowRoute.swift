@@ -14,7 +14,8 @@ import Foundation
 /// reached.  It is never handed to the native engine.
 public enum MacWindowRoute: Equatable, Sendable {
     case thisMac
-    case server(id: String, name: String)
+    /// An applied Server First selection may refer to a missing record.
+    case server(id: String?, name: String)
 
     public var isServer: Bool {
         if case .server = self { return true }
@@ -57,22 +58,45 @@ public enum MacWindowRoute: Equatable, Sendable {
         }
     }
 
-    /// The record the window opens on at launch; nil means This Mac.
     /// Follow the controller's applied placement only when using the default.
-    public static func launchRecord(
+    public static func launchTarget(
         hosts: [HostRecord], placement: PlacementSettings, startup: MacWindowStartupChoice = .currentPlacement
-    ) -> HostRecord? {
-        let serverID: String
+    ) -> MacWindowConnectionTarget? {
+        let serverID: String?
         switch startup {
         case .thisMac:
-            return nil
+            return MacWindowRoute.thisMac.connectionTarget(in: hosts)
         case .server(let id):
             serverID = id
         case .currentPlacement:
-            guard placement.applied.mode == .serverFirst, let id = placement.applied.serverID else { return nil }
-            serverID = id
+            guard placement.applied.mode == .serverFirst else {
+                return MacWindowRoute.thisMac.connectionTarget(in: hosts)
+            }
+            serverID = placement.applied.serverID
         }
-        return startupServers(in: hosts).first { $0.id == serverID }
+        return MacWindowRoute.server(id: serverID, name: "Selected Server").connectionTarget(in: hosts)
+    }
+
+    /// Resolve the selected route again on reconnect without substituting a
+    /// different host if its record is missing or can no longer be dialed.
+    public func connectionTarget(in hosts: [HostRecord]) -> MacWindowConnectionTarget? {
+        switch self {
+        case .thisMac:
+            guard let local = hosts.first(where: \.isLocal), (try? local.companionConnection()) != nil else { return nil }
+            return .connect(local)
+        case .server(let id, let name):
+            guard let id, let record = hosts.first(where: { !$0.isLocal && $0.id == id }) else {
+                return .unavailableServer(self, reason: MacServerWindowPolicy.recordMissing(name: name))
+            }
+            let route = Self.route(for: record)
+            guard record.hostId != nil else {
+                return .unavailableServer(route, reason: MacServerWindowPolicy.credentialMissing(name: record.name))
+            }
+            guard (try? record.companionConnection()) != nil else {
+                return .unavailableServer(route, reason: MacServerWindowPolicy.addressInvalid(name: record.name))
+            }
+            return .connect(record)
+        }
     }
 
     public static func startupServers(in hosts: [HostRecord]) -> [HostRecord] {
@@ -103,6 +127,11 @@ public enum MacWindowRoute: Equatable, Sendable {
     }
 }
 
+public enum MacWindowConnectionTarget: Equatable, Sendable {
+    case connect(HostRecord)
+    case unavailableServer(MacWindowRoute, reason: String)
+}
+
 /// A desktop preference for which chats to open, independent of job placement.
 public enum MacWindowStartupChoice: Hashable, Sendable {
     case currentPlacement
@@ -127,10 +156,6 @@ public enum MacWindowStartupChoice: Hashable, Sendable {
         }
     }
 
-    public func effective(in hosts: [HostRecord]) -> Self {
-        guard case .server(let id) = self else { return self }
-        return MacWindowRoute.startupServers(in: hosts).contains { $0.id == id } ? self : .thisMac
-    }
 }
 
 /// What one window connection does, decided by the host it shows.
@@ -149,6 +174,9 @@ public struct MacWindowConnectionPlan: Equatable, Sendable {
     /// are This Mac's screen; a server has none to send.
     public var wantsScreenFrames: Bool { route == .thisMac }
 
+    /// The in-app engine belongs only to This Mac's chats.
+    public var allowsNativeChat: Bool { route == .thisMac }
+
     /// The sentence that ends the connection for `error`, or nil when the
     /// connection should retry.  This Mac retries everything, as it always
     /// has.  A server stops when the gate refused its saved credential or the
@@ -156,8 +184,16 @@ public struct MacWindowConnectionPlan: Equatable, Sendable {
     /// network failure still retries, with the same backoff as This Mac.
     public func terminalFailure(after error: Error) -> String? {
         guard route.isServer, MacServerWindowPolicy.endsConnection(after: error) else { return nil }
-        if error is SavedHostError { return MacServerWindowPolicy.addressInvalid }
-        return MacServerWindowPolicy.credentialRefused(name: route.endpointLabel(thisMacLabel: ""))
+        let name = route.endpointLabel(thisMacLabel: "This Mac")
+        if error is SavedHostError { return MacServerWindowPolicy.addressInvalid(name: name) }
+        return MacServerWindowPolicy.credentialRefused(name: name)
+    }
+
+    public func retryMessage(in seconds: Int) -> String {
+        let message = route.isServer
+            ? "Connection to \(route.endpointLabel(thisMacLabel: "This Mac")) lost."
+            : "Connection lost."
+        return "\(message)\u{00A0} Retrying in \(seconds)s…"
     }
 }
 
@@ -172,14 +208,19 @@ public enum MacServerWindowPolicy {
         return error is SavedHostError
     }
 
-    /// The sentence when a server is shown before it was ever tested.
-    public static let credentialMissing =
-        "Show this server after testing it: the window connects with the token saved for it."
-    /// The sentence when the saved address no longer parses into a route.
-    public static let addressInvalid =
-        "This server's saved address is not valid.\u{00A0} Remove it and add it again."
+    public static func recordMissing(name: String) -> String {
+        "\(name) is unavailable.\u{00A0} Choose a server or This Mac in Settings › Servers."
+    }
+
+    public static func credentialMissing(name: String) -> String {
+        "\(name) needs a saved token.\u{00A0} Test the server in Settings, then reconnect."
+    }
+
+    public static func addressInvalid(name: String) -> String {
+        "\(name)'s saved address is invalid.\u{00A0} Check the address in Settings › Servers."
+    }
     /// The sentence when the gate refused the saved token.
     public static func credentialRefused(name: String) -> String {
-        "\(name) refused this Mac's saved token.\u{00A0} Test the server in Settings, then show it in the window again."
+        "\(name) refused this Mac's saved token.\u{00A0} Test the server in Settings, then reconnect."
     }
 }

@@ -1,0 +1,202 @@
+import Foundation
+import XCTest
+@testable import CompanionCore
+
+final class MacComposerDraftsTests: XCTestCase {
+    private let local = MacComposerHost.thisMac(origin: HostRecord.thisMac.origin.url)
+    private let server = MacComposerHost.server(
+        recordID: "saved-server", hostID: "server:fixture", origin: URL(string: "https://fleet.example")!
+    )
+
+    private func target(
+        _ host: MacComposerHost, _ destination: MacComposerDestination = .bot("bot"),
+        _ threadId: String = "conversation", generation: UUID = UUID()
+    ) -> MacComposerTarget {
+        MacComposerTarget(
+            generation: generation,
+            address: MacComposerDraftAddress(host: host, destination: destination, threadId: threadId)
+        )
+    }
+
+    private func file(_ name: String) -> PendingChatAttachment {
+        PendingChatAttachment(name: name, mime: "text/plain", data: Data(name.utf8))
+    }
+
+    func testHostIdentityPreservesRenamesAndSeparatesEnrollments() throws {
+        let origin = try HostOrigin("https://fleet.example")
+        let hostID = "server:11111111-2222-4333-8444-555555555555"
+        let record = HostRecord(name: "Fleet", origin: origin, hostId: hostID)
+        var renamed = record
+        renamed.name = "Renamed"
+        XCTAssertEqual(MacComposerHost(record: record), MacComposerHost(record: renamed))
+        XCTAssertNotEqual(MacComposerHost(record: record), MacComposerHost(record: HostRecord(
+            name: record.name, origin: origin, hostId: hostID
+        )))
+        renamed.hostId = "server:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        XCTAssertNotEqual(MacComposerHost(record: record), MacComposerHost(record: renamed))
+        renamed.hostId = nil
+        XCTAssertNil(MacComposerHost(record: renamed))
+        var anotherLocalListener = HostRecord.thisMac
+        anotherLocalListener.origin = try HostOrigin("http://127.0.0.1:8805")
+        XCTAssertNotEqual(local, try XCTUnwrap(MacComposerHost(record: anotherLocalListener)))
+    }
+
+    func testDraftsSeparateHostsBotsRoomsAndRetainedThreads() {
+        let main = target(local)
+        let candidates = [
+            main, target(server), target(local, .room("bot")),
+            target(local, .bot("other-bot")), target(local, .bot("bot"), "retained"),
+        ]
+        var drafts = MacComposerDrafts()
+        for (index, candidate) in candidates.enumerated() {
+            drafts.update(candidate, whileCurrent: candidate) {
+                $0.text = "draft \(index)"
+                $0.attachments = [file("file-\(index)")]
+            }
+        }
+        for (index, candidate) in candidates.enumerated() {
+            let reconnected = MacComposerTarget(generation: UUID(), address: candidate.address)
+            XCTAssertEqual(drafts[reconnected].text, "draft \(index)")
+            XCTAssertEqual(drafts[reconnected].attachments.map(\.name), ["file-\(index)"])
+        }
+    }
+
+    func testLateEditsAndAttachmentResultsRequireTheOriginalConnectionAndConversation() {
+        let original = target(server)
+        let reconnect = target(server)
+        let otherBot = target(server, .bot("other-bot"), generation: original.generation)
+        let otherHost = target(local, generation: original.generation)
+        var drafts = MacComposerDrafts()
+        drafts.update(original, whileCurrent: original) { $0.text = "original" }
+        for current in [reconnect, otherBot, otherHost] {
+            drafts.update(original, whileCurrent: current) {
+                $0.text = "late dictation"
+                $0.attachments = [file("late attachment")]
+                $0.attachmentError = "late upload error"
+            }
+            XCTAssertEqual(drafts[original].text, "original")
+            XCTAssertTrue(drafts[original].attachments.isEmpty)
+            XCTAssertNil(drafts[original].attachmentError)
+        }
+        XCTAssertEqual(drafts[reconnect].text, "original")
+        XCTAssertEqual(drafts[otherHost].text, "")
+        XCTAssertEqual(drafts[otherBot].text, "")
+    }
+
+    func testLateAcknowledgementConsumesOnlyTheOriginalSubmission() {
+        let remote = target(server)
+        let localTarget = target(local)
+        let sentFile = file("sent")
+        let laterFile = file("staged later")
+        var drafts = MacComposerDrafts()
+        drafts.update(remote, whileCurrent: remote) {
+            $0.text = "server draft"
+            $0.attachments = [sentFile]
+            $0.attachmentError = "previous attempt refused"
+        }
+        let submission = drafts.submission(to: remote)
+        // A refusal leaves the draft and files available for retry.
+        XCTAssertEqual(drafts[remote].text, submission.text)
+        XCTAssertEqual(drafts[remote].attachments, submission.attachments)
+        drafts.update(remote, whileCurrent: remote) { $0.attachments.append(laterFile) }
+        drafts.update(localTarget, whileCurrent: localTarget) {
+            $0.text = "local draft"
+            $0.attachments = [file("local file")]
+        }
+        drafts.didSend(submission)
+        XCTAssertEqual(drafts[remote].text, "")
+        XCTAssertEqual(drafts[remote].attachments, [laterFile])
+        XCTAssertNil(drafts[remote].attachmentError)
+        XCTAssertEqual(drafts[localTarget].text, "local draft")
+        XCTAssertEqual(drafts[localTarget].attachments.map(\.name), ["local file"])
+    }
+
+    func testAcknowledgementPreservesReenteredTextAndLaterErrors() {
+        let original = target(local)
+        let reconnected = target(local)
+        var drafts = MacComposerDrafts()
+        drafts.update(original, whileCurrent: original) { $0.text = "same words" }
+        let submission = drafts.submission(to: original)
+        drafts.update(reconnected, whileCurrent: reconnected) { $0.text = "editing" }
+        drafts.update(reconnected, whileCurrent: reconnected) {
+            $0.text = "same words"
+            $0.attachmentError = "new failure"
+        }
+        drafts.didSend(submission)
+        XCTAssertEqual(drafts[reconnected].text, "same words")
+        XCTAssertEqual(drafts[reconnected].attachmentError, "new failure")
+    }
+
+    func testSideQuestionAndQueueRecoveryKeepFilesWithTheirOwnConversation() {
+        let original = target(server)
+        let other = target(local)
+        let staged = file("unsent")
+        let takenBack = file("queued")
+        var drafts = MacComposerDrafts()
+        drafts.update(original, whileCurrent: original) {
+            $0.text = "/btw question"
+            $0.attachments = [staged]
+        }
+        let question = drafts.submission(to: original)
+        drafts.didSend(question, includeAttachments: false)
+        XCTAssertEqual(drafts[original].text, "")
+        XCTAssertEqual(drafts[original].attachments, [staged])
+
+        drafts.update(other, whileCurrent: other) { $0.text = "do not replace" }
+        drafts.didTakeBack(original, text: "restored prompt", attachments: [takenBack])
+        XCTAssertEqual(drafts[original].text, "restored prompt")
+        XCTAssertEqual(drafts[original].attachments, [takenBack, staged])
+        XCTAssertEqual(drafts[other].text, "do not replace")
+        XCTAssertTrue(drafts[other].attachments.isEmpty)
+    }
+
+    func testOpaqueConversationIdentifiersCompareTheirWireBytes() {
+        let first = target(local, .bot("café"), "café")
+        let equivalentBotSpelling = target(local, .bot("cafe\u{301}"), first.threadId)
+        let equivalentThreadSpelling = target(local, first.destination, "cafe\u{301}")
+        XCTAssertEqual(Set([first.address, equivalentBotSpelling.address, equivalentThreadSpelling.address]).count, 3)
+    }
+
+    func testAnAcceptedDraftRetiresItsImportTicketAndCannotDispatchTwice() throws {
+        let original = target(.nativeThisMac)
+        let reconnect = target(.nativeThisMac)
+        var drafts = MacComposerDrafts()
+        let ticket = try XCTUnwrap(drafts.beginImport(to: original, whileCurrent: original))
+        let item = file("draft-file")
+        drafts.update(original, whileCurrent: original) { $0.attachments = [item] }
+        let first = drafts.submission(to: original)
+        XCTAssertTrue(drafts.canAcceptImport(ticket, whileCurrent: original))
+        XCTAssertFalse(drafts.canAcceptImport(ticket, whileCurrent: reconnect))
+        XCTAssertEqual(drafts[reconnect].attachments, [item])
+        XCTAssertTrue(drafts[localTarget(matching: original)].attachments.isEmpty)
+
+        XCTAssertTrue(drafts.beginSend(first, whileCurrent: original))
+        let afterReconnect = drafts.submission(to: reconnect)
+        XCTAssertFalse(drafts.beginSend(afterReconnect, whileCurrent: reconnect))
+        drafts.didSend(first)
+        drafts.finishSend(first)
+        XCTAssertFalse(drafts.canAcceptImport(ticket, whileCurrent: original))
+        XCTAssertFalse(drafts.isCurrent(afterReconnect, whileCurrent: reconnect))
+    }
+
+    func testCopyPathUsesTheOriginalHostAndOpaqueConversationScope() throws {
+        let original = target(.nativeThisMac, .bot("bot/room"), "parent")
+        let reconnect = target(.nativeThisMac, original.destination, original.threadId)
+        let sameSlashes = target(.nativeThisMac, .bot("bot"), "room/parent")
+        let originalURL = URL(fileURLWithPath: "/Users/example/Selected Notes.txt")
+        let source = try XCTUnwrap(PendingChatAttachment.LocalSource(fileURL: originalURL, context: original.address.attachmentCopyContext))
+        let item = PendingChatAttachment(name: "Selected Notes.txt", mime: "text/plain", data: Data([65]), localSource: source)
+        var drafts = MacComposerDrafts()
+        drafts.didTakeBack(original, text: "Restored", attachments: [item])
+        let restored = try XCTUnwrap(drafts[reconnect].attachments.first?.localSource)
+        XCTAssertEqual(restored.path(in: reconnect.address.attachmentCopyContext), originalURL.path)
+        XCTAssertNil(restored.path(in: sameSlashes.address.attachmentCopyContext))
+        XCTAssertNil(restored.path(in: localTarget(matching: original).address.attachmentCopyContext))
+        XCTAssertNil(restored.path(in: target(server, original.destination, original.threadId).address.attachmentCopyContext))
+        XCTAssertNil(PendingChatAttachment.LocalSource(fileURL: URL(string: "https://example.invalid/notes.txt")!, context: original.address.attachmentCopyContext))
+    }
+
+    private func localTarget(matching value: MacComposerTarget) -> MacComposerTarget {
+        target(local, value.destination, value.threadId, generation: value.generation)
+    }
+}
