@@ -869,6 +869,57 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return data
     }
 
+    func conversationImages(for target: ComposerTarget) -> [ConversationImage] {
+        guard composerTarget == target, status.isConnected else { return [] }
+        let usesNativeStore = target.address.host == .nativeThisMac && nativeChat != nil
+        let usesHarness = transcriptHarness(for: target) != nil
+        // Use the same rows as the Mac transcript, including earlier pages.
+        return state.transcript(forThread: target.threadId).flatMap { row in
+            let references = ConversationImage.references(
+                in: row, includesHostedImages: usesHarness || (usesNativeStore && row.role == .user)
+            )
+            guard usesNativeStore else { return references }
+            return references.filter { reference in
+                if case .attachment(_, let path) = reference.id.origin {
+                    return nativeAttachmentStore.containsImagePath(path)
+                }
+                return true
+            }
+        }
+    }
+
+    func conversationImageData(_ reference: ConversationImage, for target: ComposerTarget) async -> Data? {
+        guard !Task.isCancelled, conversationImages(for: target).contains(reference),
+              let row = state.transcript(forThread: target.threadId).first(where: {
+                  $0.id.utf8.elementsEqual(reference.id.messageID.utf8)
+              }) else { return nil }
+        let data: Data?
+        switch reference.id.origin {
+        case .screenshot:
+            let inline: Data?
+            if let png = row.png, png.utf8.count <= ChatAttachments.imageMaxBytes * 2 {
+                inline = await Task.detached { () -> Data? in
+                    guard let bytes = Data(base64Encoded: png), bytes.count <= ChatAttachments.imageMaxBytes,
+                          ChatAttachments.sniffImageMIME(bytes) != nil else { return nil }
+                    return bytes
+                }.value
+            } else {
+                inline = nil
+            }
+            if let inline {
+                data = inline
+            } else {
+                data = try? await historicalTranscriptImage(messageID: row.id, for: target)
+            }
+        case .attachment(_, let path):
+            data = await attachedImageData(at: path, messageID: row.id, for: target)
+        }
+        guard !Task.isCancelled, conversationImages(for: target).contains(reference),
+              let data, data.count <= ChatAttachments.imageMaxBytes,
+              let mime = ChatAttachments.sniffImageMIME(data), ChatAttachments.isDisplayImageMIME(mime) else { return nil }
+        return data
+    }
+
     private func transcriptHarness(for target: ComposerTarget) -> CompanionClient? {
         guard composerTarget == target, status.isConnected, !isNativeConnection, nativeChat == nil,
               Self.isTranscriptRouteID(target.threadId) else { return nil }
@@ -3192,7 +3243,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Fetch only an image still named by the exact row on the current host.
     func attachedImageData(at path: String, messageID: String, for target: ComposerTarget) async -> Data? {
         func current() -> Bool {
-            guard !Task.isCancelled, composerTarget == target, status.isConnected,
+            guard !Task.isCancelled, composerTarget == target, status.isConnected, ConversationImage.isRouteID(messageID),
                   let row = state.messages[target.threadId]?.first(where: { $0.id.utf8.elementsEqual(messageID.utf8) }),
                   row.kind == .text, row.queued != true, row.queueId != row.id else { return false }
             if target.address.host == .nativeThisMac && row.role != .user { return false }
@@ -3202,12 +3253,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let data: Data?
         if target.address.host == .nativeThisMac, nativeChat != nil {
             data = try? await nativeAttachmentStore.imageData(at: path)
-        } else if let client = transcriptHarness(for: target), let fetch = ChatAttachments.fetchPath(forDiskPath: path) {
+        } else if let client = transcriptHarness(for: target), let fetch = ConversationImage.attachmentFetchPath(path) {
             data = try? await client.avatar(path: fetch)
         } else {
             return nil
         }
-        return current() ? data : nil
+        guard current(), let data, data.count <= ChatAttachments.imageMaxBytes,
+              let mime = ChatAttachments.sniffImageMIME(data), ChatAttachments.isDisplayImageMIME(mime) else { return nil }
+        return data
     }
 
     /// Uploads the files the person attached and folds them into the prompt.

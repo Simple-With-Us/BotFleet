@@ -112,8 +112,9 @@ struct MacPendingAttachmentStrip: View {
                             if session.pendingAttachmentPath(item.id, for: target) != nil {
                                 Button("Copy Full Path") {
                                     guard let path = session.pendingAttachmentPath(item.id, for: target) else { return }
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(path, forType: .string)
+                                    let pasteboard = NSPasteboard.general
+                                    pasteboard.prepareForNewContents(with: .currentHostOnly)
+                                    pasteboard.setString(path, forType: .string)
                                 }
                             }
                         }
@@ -170,7 +171,8 @@ struct MacPendingAttachmentChip: View {
 struct MacAttachedImageView: View {
     let path: String
     let messageID: String
-    let threadID: String
+    let target: MacSession.ComposerTarget
+    let onPreview: () -> Void
     @EnvironmentObject private var session: MacSession
     @State private var loaded: Request?
     @State private var picture: NSImage?
@@ -182,18 +184,22 @@ struct MacAttachedImageView: View {
     }
 
     private var request: Request? {
-        guard let target = session.composerTarget, target.threadId.utf8.elementsEqual(threadID.utf8) else { return nil }
+        guard session.composerTarget == target, session.status.isConnected else { return nil }
         return Request(target: target, messageID: messageID, path: path)
     }
 
     var body: some View {
         Group {
             if loaded == request, let picture {
-                Image(nsImage: picture)
-                    .resizable()
-                    .scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            } else if loaded != nil && loaded == request {
+                Button(action: onPreview) {
+                    Image(nsImage: picture)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Image Preview")
+            } else if request == nil || loaded == request {
                 Text("Attachment Unavailable")
                     .font(.caption)
                     .foregroundStyle(.secondary)

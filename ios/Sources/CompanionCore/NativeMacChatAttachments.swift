@@ -130,17 +130,26 @@ public struct NativeMacChatAttachmentStore: Sendable {
         }
     }
 
+    public func containsImagePath(_ path: String) -> Bool {
+        imageFile(at: path) != nil
+    }
+
     @concurrent public func imageData(at path: String) async throws -> Data? {
-        let name = ChatAttachments.attachmentBasename(path)
-        let file = directory.appendingPathComponent(name)
-        let stem = (name as NSString).deletingPathExtension
-        guard file.path.utf8.elementsEqual(path.utf8), UUID(uuidString: stem) != nil,
-              ChatAttachments.isRenderableImageName(name) else { return nil }
+        guard let file = imageFile(at: path) else { return nil }
         try checkDirectory()
         try Task.checkCancellation()
         let data = try MacSelectedAttachment.readRegularFile(file, limit: ChatAttachments.imageMaxBytes)
         guard let mime = ChatAttachments.sniffImageMIME(data), ChatAttachments.isDisplayImageMIME(mime) else { return nil }
         return data
+    }
+
+    private func imageFile(at path: String) -> URL? {
+        let name = ChatAttachments.attachmentBasename(path)
+        let file = directory.appendingPathComponent(name)
+        let stem = (name as NSString).deletingPathExtension
+        guard file.path.utf8.elementsEqual(path.utf8), UUID(uuidString: stem) != nil,
+              ChatAttachments.isRenderableImageName(name) else { return nil }
+        return file
     }
 
     private func checkDirectory() throws {

@@ -60,6 +60,8 @@ struct NativeMacChatAttachmentTests {
         #expect(attached.display == "Review these")
         #expect(attached.images == [imagePath])
         #expect(attached.files == [filePath])
+        #expect(store.containsImagePath(imagePath))
+        #expect(!store.containsImagePath(filePath))
         #expect(try await store.imageData(at: imagePath) == png)
         await store.discard(fileBatch)
         #expect(!FileManager.default.fileExists(atPath: filePath))
@@ -75,6 +77,9 @@ struct NativeMacChatAttachmentTests {
         let name = "\(UUID().uuidString).png"
         let unrelated = base.appendingPathComponent(name)
         try png.write(to: unrelated)
+        #expect(!store.containsImagePath(unrelated.path))
+        #expect(!store.containsImagePath("/api/attachments/\(name)"))
+        #expect(!store.containsImagePath("\(directory.path)/../attachments/\(name)"))
         #expect(try await store.imageData(at: unrelated.path) == nil)
         #expect(try await store.imageData(at: name) == nil)
         let link = directory.appendingPathComponent(name)

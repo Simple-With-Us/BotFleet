@@ -992,7 +992,6 @@ struct MacDetailChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let target = session.composerTarget {
-                let threadId = target.threadId
                 let inputText = Binding(
                     get: { session.composerDraft(for: target).text },
                     set: { session.setComposerText($0, for: target) }
@@ -1002,7 +1001,7 @@ struct MacDetailChatView: View {
                 factsLine
                 Divider()
                 ZStack {
-                    MacConversationTranscriptView(threadId: threadId, inputText: inputText)
+                    MacConversationTranscriptView(target: target, inputText: inputText)
                         .opacity(visibleFindTarget == nil ? 1 : 0)
                         .allowsHitTesting(visibleFindTarget == nil)
                         .accessibilityHidden(visibleFindTarget != nil)
@@ -1555,7 +1554,7 @@ private struct MacProviderMarkBadge: View {
 
 struct MacMessageBubbleView: View {
     let message: Message
-    let threadId: String
+    let target: MacSession.ComposerTarget
     let senderName: String
     var speakerName: String? = nil
     let renderedBlocks: [MacRenderedMarkdownBlock]
@@ -1568,6 +1567,7 @@ struct MacMessageBubbleView: View {
     var attachedImages: [String] = []
     /// The files the message attached.
     var attachedFiles: [String] = []
+    let onPreviewImage: (Int, String) -> Void
     /// What this message offers, when the window is talking to a harness
     /// that accepts writes.  Nil leaves the bubble with the three text
     /// actions it always had.
@@ -1576,6 +1576,8 @@ struct MacMessageBubbleView: View {
     var onConversationAction: ((MacConversationAction) -> Void)?
 
     @State private var editRequest: MacMessageEditRequest?
+
+    private var threadId: String { target.threadId }
 
     private var isUser: Bool {
         message.role == .user
@@ -1728,8 +1730,10 @@ struct MacMessageBubbleView: View {
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownText(renderedBlocks: renderedBlocks)
-                ForEach(Array(attachedImages.enumerated()), id: \.offset) { _, path in
-                    MacAttachedImageView(path: path, messageID: message.id, threadID: threadId)
+                ForEach(Array(attachedImages.enumerated()), id: \.offset) { position, path in
+                    MacAttachedImageView(path: path, messageID: message.id, target: target) {
+                        onPreviewImage(position, path)
+                    }
                 }
                 ForEach(Array(attachedFiles.enumerated()), id: \.offset) { _, path in
                     Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
