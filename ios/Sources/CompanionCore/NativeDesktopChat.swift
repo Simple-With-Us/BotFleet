@@ -310,6 +310,11 @@ public struct NativeDesktopChat: Sendable {
     }
     #endif
 
+    /// Set a reaction on an existing local message without starting a turn.
+    public func setReaction(_ request: NativeDesktopReactionRequest) async throws -> Message {
+        try await service.setReaction(request)
+    }
+
     /// Display-only edits leave engine registration and stored transcripts alone.
     public func updateProfile(botId: String, patch: BotProfilePatch) async throws -> Bot {
         try await service.updateProfile(botId: botId, patch: patch)
@@ -344,11 +349,6 @@ public struct NativeDesktopChat: Sendable {
     /// Creates a conversation in the native store without changing the bot's main thread.
     public func createThread(botId: String) async throws -> BotTask {
         try await service.createThread(botId: botId)
-    }
-
-    /// Set a reaction on an existing local message without starting a turn.
-    public func setReaction(_ request: NativeDesktopReactionRequest) async throws -> Message {
-        try await service.setReaction(request)
     }
 
     /// Runs `text` on the bot's thread as a native turn and returns the
