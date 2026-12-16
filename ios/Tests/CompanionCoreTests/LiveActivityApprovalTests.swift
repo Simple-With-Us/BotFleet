@@ -24,6 +24,34 @@ final class LiveActivityApprovalTests: XCTestCase {
         XCTAssertNil(target.answer(fleet: fleet, messages: [card]))
     }
 
+    func testPushedArtworkRequiresTheExactPendingCardAndUniqueCurrentProfile() throws {
+        var fleet = try fixtureFleet()
+        let card = pendingCard()
+        fleet.bots[0].activeLeafId = card.id
+        fleet.bots[0].avatarCrop = .circle
+        fleet.bots[0].avatarUrl = "/api/attachments/chosen.png"
+        let bot = fleet.bots[0]
+        let target = try makeTarget(bot: bot, messageID: card.id)
+        XCTAssertEqual(target.pushedAvatarBot(fleet: fleet, messages: [card])?.avatarUrl, bot.avatarUrl)
+        fleet.bots[0].avatarCrop = .mascot
+        XCTAssertEqual(target.pushedAvatarBot(fleet: fleet, messages: [card])?.avatarCrop, .mascot)
+        XCTAssertNil(try makeTarget(bot: bot, pairing: "local:pair").pushedAvatarBot(fleet: fleet, messages: [card]))
+        XCTAssertNil(try makeTarget(bot: bot, messageID: "older").pushedAvatarBot(fleet: fleet, messages: [card]))
+        XCTAssertNil(try makeTarget(bot: bot, choice: "unoffered").pushedAvatarBot(fleet: fleet, messages: [card]))
+        XCTAssertNil(target.pushedAvatarBot(fleet: fleet, messages: [card, card]))
+        var answered = card
+        answered.card?.answered = "Deny"
+        XCTAssertNil(target.pushedAvatarBot(fleet: fleet, messages: [answered]))
+        fleet.bots[0].activeLeafId = "other-branch"
+        XCTAssertNil(target.pushedAvatarBot(fleet: fleet, messages: [card]))
+        fleet.bots[0].activeLeafId = card.id
+        var duplicate = bot
+        duplicate.threadId = "different"
+        duplicate.tasks = []
+        fleet.bots.append(duplicate)
+        XCTAssertNil(target.pushedAvatarBot(fleet: fleet, messages: [card]))
+    }
+
     func testChoiceAndKindAreValidatedAgainstTheCanonicalCard() throws {
         var fleet = try fixtureFleet()
         let bot = try XCTUnwrap(fleet.bots.first)

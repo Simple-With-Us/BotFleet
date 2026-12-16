@@ -72,14 +72,18 @@ struct BotActivityWidget: Widget {
                   !request.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
             else { return nil }
             let stampID = stamp.hasPrefix("local:") ? String(stamp.dropFirst("local:".count)) : stamp
-            guard [context.attributes.botId, context.attributes.threadId, stampID].allSatisfy(activityRouteID)
+            let messageID = context.state.messageId
+            guard [context.attributes.botId, context.attributes.threadId, stampID].allSatisfy(activityRouteID),
+                  messageID.map(activityRouteID) != false
             else { return nil }
             components.host = "activity-approval"
-            components.queryItems = conversation + [
+            var items = conversation + [
                 URLQueryItem(name: "pairing", value: stamp),
                 URLQueryItem(name: "request", value: request),
                 URLQueryItem(name: "kind", value: context.state.isPermission ? "approval" : "question"),
             ]
+            if let messageID { items.append(URLQueryItem(name: "message", value: messageID)) }
+            components.queryItems = items
         } else {
             components.host = "chat"
             components.queryItems = conversation

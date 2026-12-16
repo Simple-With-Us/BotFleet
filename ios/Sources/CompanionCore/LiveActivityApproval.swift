@@ -133,8 +133,16 @@ public struct LiveActivityApprovalTarget: Sendable {
         }
     }
 
-    /// Validate against the paired host's current transcript and roster.
-    public func answer(fleet: Fleet, messages: [Message]) -> LiveActivityApprovalAnswer? {
+    /// Artwork for a push-to-start card comes from the current roster of
+    /// its authenticated device. Never take an asset path from the push.
+    public func pushedAvatarBot(fleet: Fleet, messages: [Message]) -> Bot? {
+        guard !isLocal, let card = currentCard(fleet: fleet, messages: messages),
+              card.options.contains(where: { same($0, choice) }) else { return nil }
+        let matches = fleet.bots.filter { same($0.id, botID) }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private func currentCard(fleet: Fleet, messages: [Message]) -> OptionCard? {
         let bots = fleet.bots.filter { bot in
             same(bot.threadId, threadID) || bot.tasks?.contains(where: { same($0.threadId, threadID) }) == true
         }
@@ -167,6 +175,12 @@ public struct LiveActivityApprovalTarget: Sendable {
             else { return nil }
         }
 
+        return card
+    }
+
+    /// Validate against the paired host's current transcript and roster.
+    public func answer(fleet: Fleet, messages: [Message]) -> LiveActivityApprovalAnswer? {
+        guard let card = currentCard(fleet: fleet, messages: messages) else { return nil }
         if let verdict {
             // A notification's generic verdict needs one matching choice on the current card.
             // Recognize a standing grant without counting it as a one-time answer.

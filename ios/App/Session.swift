@@ -425,7 +425,7 @@ final class Session: ObservableObject {
     private var transcriptExportRosterAuthority: TranscriptAuthority?
 
     private enum ChatOpenRequest {
-        case notification(NotificationTarget)
+        case notification(NotificationTarget, expectedMessageID: String?)
         case link(botId: String, threadId: String)
     }
 
@@ -1036,11 +1036,11 @@ final class Session: ObservableObject {
 
     func receiveOpenURL(_ url: URL) {
         if ChatDeepLink.isActivityApproval(url) {
-            guard let target = ChatDeepLink.parseActivityApproval(url) else {
+            guard let approval = ChatDeepLink.parseActivityApproval(url) else {
                 actionError = "This Live Activity can’t identify the pairing and request to open."
                 return
             }
-            Task { await openNotification(target) }
+            Task { await openNotification(approval.target, expectedMessageID: approval.messageID) }
             return
         }
         if let link = ChatDeepLink.parse(url) {
@@ -2704,6 +2704,30 @@ final class Session: ObservableObject {
             }
             return match
         }
+    }
+
+    /// A push-to-start wake may have no scene or event stream. Read the
+    /// authenticated host's profile and card without changing the selected
+    /// host, navigating, registering a token or sending a decision.
+    func withPushedActivityStill(
+        for target: LiveActivityApprovalTarget,
+        apply: @MainActor (LiveActivityAvatarLoader.PushedStill, String) async -> Bool
+    ) async throws -> Bool {
+        guard !target.isLocal, let route = try await liveActivityClient(for: target),
+              let scope = transcriptRoute, transcriptPairingID?.utf8.elementsEqual(route.pairing.id.utf8) == true
+        else { return false }
+        func stillPaired() -> Bool {
+            status != .unauthorized && holdsSendPairing(route.pairing) && isCurrentTranscriptRoute(scope)
+        }
+        guard stillPaired() else { return false }
+        async let fleet = route.client.fleet(messages: 0)
+        async let page = route.client.messages(threadId: target.threadID, limit: 200)
+        let (snapshot, transcript) = try await (fleet, page)
+        guard stillPaired(),
+              let bot = target.pushedAvatarBot(fleet: snapshot, messages: transcript.messages),
+              let still = await LiveActivityAvatarLoader.pushedStill(for: bot, session: self, client: route.client),
+              stillPaired() else { return false }
+        return await apply(still, route.pairing.id)
     }
 
     /// Cold launches can answer directly from the saved pairing without a scene
@@ -5170,8 +5194,8 @@ final class Session: ObservableObject {
 
     // MARK: - Notification navigation
 
-    func openNotification(_ target: NotificationTarget) async {
-        let request = ChatOpenRequest.notification(target)
+    func openNotification(_ target: NotificationTarget, expectedMessageID: String? = nil) async {
+        let request = ChatOpenRequest.notification(target, expectedMessageID: expectedMessageID)
         guard let (client, context) = beginChatOpen(request) else { return }
         await resolveChatOpen(request, using: client, context: context)
     }
@@ -5223,8 +5247,8 @@ final class Session: ObservableObject {
             }
         }
         switch request {
-        case .notification(let target):
-            await resolveNotification(target, using: client, context: context)
+        case .notification(let target, let expectedMessageID):
+            await resolveNotification(target, expectedMessageID: expectedMessageID, using: client, context: context)
         case .link(let botId, let threadId):
             let link = ChatDeepLink.Request(botId: botId, threadId: threadId, pairingID: client.connection.id)
             await resolveLinkedTranscript(link, using: client, context: context)
@@ -5232,7 +5256,8 @@ final class Session: ObservableObject {
     }
 
     private func resolveNotification(
-        _ target: NotificationTarget, using client: CompanionClient, context: NotificationOpenContext
+        _ target: NotificationTarget, expectedMessageID: String?,
+        using client: CompanionClient, context: NotificationOpenContext
     ) async {
         let wantsExactCard = target.requestId != nil && (target.kind == "approval" || target.kind == "question")
         func isCurrent() -> Bool {
@@ -5258,7 +5283,9 @@ final class Session: ObservableObject {
                     return
                 }
                 let link = ChatDeepLink.Request(botId: target.botId, threadId: target.threadId, pairingID: client.connection.id)
-                await resolveLinkedTranscript(link, using: client, context: context, approval: target)
+                await resolveLinkedTranscript(
+                    link, using: client, context: context, approval: target, expectedMessageID: expectedMessageID
+                )
                 return
             }
             var bot = state.bot(target.botId)
@@ -5376,7 +5403,7 @@ final class Session: ObservableObject {
 
     private func resolveLinkedTranscript(
         _ link: ChatDeepLink.Request, using client: CompanionClient, context: NotificationOpenContext,
-        approval: NotificationTarget? = nil
+        approval: NotificationTarget? = nil, expectedMessageID: String? = nil
     ) async {
         guard !Task.isCancelled, notificationOpenContext == context, let route = transcriptRoute else { return }
         func isCurrent() -> Bool {
@@ -5446,19 +5473,33 @@ final class Session: ObservableObject {
             notificationRetry = nil
             linkedTranscriptTarget = target
             notificationChat = chat
-            if let approval, let requestID = approval.requestId, let page {
-                let matches = page.messages.filter {
-                    $0.card?.requestId?.utf8.elementsEqual(requestID.utf8) == true
+            if let approval, let page {
+                let transcript: ChatDeepLink.ApprovalTranscript
+                let requiresSender: Bool
+                switch chat {
+                case .bot(let bot):
+                    requiresSender = false
+                    if state.conversationBranchesSupported {
+                        // The roster leaf is for the running thread only. Retained
+                        // threads have no authenticated branch pointer in this API.
+                        let isActive = bot.threadId.utf8.elementsEqual(link.threadId.utf8)
+                        transcript = .activeBranch(leafID: isActive ? bot.activeLeafId : nil)
+                    } else {
+                        transcript = .chronological
+                    }
+                case .room:
+                    requiresSender = true
+                    transcript = .chronological
                 }
-                if matches.count == 1, let message = matches.first, message.role == .bot, message.kind == .options,
-                   message.card?.isPending == true, message.card?.isPermission == (approval.kind == "approval"),
-                   state.visibleTranscript(forThread: link.threadId).contains(where: { $0.id.utf8.elementsEqual(message.id.utf8) }) {
-                    let fromMatches = message.from?.botId.utf8.elementsEqual(approval.botId.utf8)
-                    if case .room = chat, fromMatches != true { return }
-                    guard fromMatches != false else { return }
-                    notificationFocusedMessageID = message.id
-                    focusedMessageId = message.id
+                guard let messageID = ChatDeepLink.pendingApprovalMessageID(
+                    for: approval, expectedMessageID: expectedMessageID, messages: page.messages,
+                    transcript: transcript, requiresSender: requiresSender
+                ) else {
+                    actionError = "That request is no longer available to focus in this conversation."
+                    return
                 }
+                notificationFocusedMessageID = messageID
+                focusedMessageId = messageID
             }
         } catch APIError.status(code: 404, message: _) {
             if isCurrent() { unavailable() }

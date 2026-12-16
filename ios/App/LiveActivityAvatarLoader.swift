@@ -49,10 +49,16 @@ final class LiveActivityAvatarLoader {
         }
 
         @MainActor
-        func thumbnail(using session: Session) async -> Data? {
+        func thumbnail(using session: Session, pinnedClient: CompanionClient? = nil) async -> Data? {
             switch self {
             case .upload(let path, _):
-                guard let bytes = await session.avatarData(forPath: path), !Task.isCancelled else { return nil }
+                let bytes: Data?
+                if let pinnedClient {
+                    bytes = try? await pinnedClient.avatar(path: path)
+                } else {
+                    bytes = await session.avatarData(forPath: path)
+                }
+                guard let bytes, !Task.isCancelled else { return nil }
                 return await Task.detached(priority: .utility) { Self.makeStill(bytes) }.value
             case .pack(let urls, let face):
                 return await Task.detached(priority: .utility) { () -> Data? in
@@ -101,6 +107,26 @@ final class LiveActivityAvatarLoader {
     }
 
     typealias Key = LiveActivityCoordinator.ActivityKey
+
+    struct PushedStill {
+        let bytes: Data
+        let crop: BotActivityAvatar.Crop
+        let color: String
+    }
+
+    static func pushedStill(for bot: Bot, session: Session, client: CompanionClient) async -> PushedStill? {
+        guard let source = Source(bot: bot, face: BotState.thinking.rawValue, connection: client.connection),
+              let data = await source.thumbnail(using: session, pinnedClient: client),
+              !Task.isCancelled else { return nil }
+        return PushedStill(bytes: data, crop: source.crop, color: String(bot.color.prefix(32)))
+    }
+
+    func store(_ still: PushedStill, for target: LiveActivityApprovalTarget, pairingID: String) -> BotActivityAvatar? {
+        bind(to: pairingID)
+        guard let generation else { return nil }
+        return cache?.store(still.bytes, crop: still.crop, generation: generation,
+                            botId: target.botID, threadId: target.threadID)
+    }
 
     private struct Preparation: Equatable {
         let target: Session.TranscriptTarget

@@ -26,7 +26,7 @@ struct CompanionApp: App {
     @StateObject private var session: Session
     @StateObject private var testFlightUpdate = TestFlightUpdateMonitor()
     @Environment(\.scenePhase) private var scenePhase
-    @State private var liveActivities = LiveActivityCoordinator()
+    @State private var liveActivities: LiveActivityCoordinator
     @State private var approvalIslandPresented = false
 
     init() {
@@ -39,6 +39,10 @@ struct CompanionApp: App {
         // wired on appearance would be nil at exactly the moment a Lock Screen
         // tap needs it.
         LiveActivityApprovalRoute.install(session: session)
+        // A push-to-start wake can end without any scene appearing.
+        let coordinator = LiveActivityCoordinator()
+        _liveActivities = State(initialValue: coordinator)
+        coordinator.observePushedActivities(session: session)
         appDelegate.onDeviceToken = { hex in
             Task { await session.registerPushToken(hex) }
         }

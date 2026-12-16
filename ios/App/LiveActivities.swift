@@ -53,6 +53,62 @@ final class LiveActivityCoordinator {
     private var avatarAuthorizationCancellable: AnyCancellable?
     private let avatarLoader = LiveActivityAvatarLoader()
     private weak var session: Session?
+    private var preparingArtwork: Set<String> = []
+
+    /// ActivityKit grants a short background window for a pushed activity's
+    /// assets. An existing activity may already be present at cold launch.
+    func observePushedActivities(session: Session) {
+        Task { [weak self, weak session] in
+            let updates = Activity<BotActivityAttributes>.activityUpdates
+            for activity in Activity<BotActivityAttributes>.activities {
+                self?.prepareArtwork(activity, session: session)
+            }
+            for await activity in updates {
+                guard let self, let session else { break }
+                self.prepareArtwork(activity, session: session)
+            }
+        }
+    }
+
+    private func prepareArtwork(_ activity: Activity<BotActivityAttributes>, session: Session?) {
+        let original = activity.content
+        let state = original.state
+        let attributes = activity.attributes
+        guard let session, activity.activityState == .active,
+              state.kind == "needsYou", state.avatar == nil,
+              let stamp = attributes.approvalPairingId, let request = state.requestId,
+              let choice = state.options.first(where: { !$0.isEmpty }),
+              let target = LiveActivityApprovalTarget(
+                  pairingID: stamp, botID: attributes.botId, threadID: attributes.threadId,
+                  requestID: request, choice: choice, isPermission: state.isPermission, messageID: state.messageId
+              ), !target.isLocal else { return }
+        if lifecycle.updatesEnabled {
+            scheduleSync(approvalPairingId: session.liveActivityApprovalStamp)
+            return
+        }
+        guard preparingArtwork.count < 4, preparingArtwork.insert(activity.id).inserted else { return }
+        Task {
+            defer { preparingArtwork.remove(activity.id) }
+            let apply: @MainActor @Sendable () async throws -> Bool = {
+                try await session.withPushedActivityStill(for: target) { still, pairingID in
+                    // A foreground sync, a decision, or an APNs update may
+                    // have overtaken the download. Never restore old choices.
+                    guard !Task.isCancelled, !self.lifecycle.updatesEnabled,
+                          activity.activityState == .active, activity.content.state == state,
+                          activity.approvalIdentity?.matches(target.cardIdentity) == true,
+                          let avatar = self.avatarLoader.store(still, for: target, pairingID: pairingID)
+                    else { return false }
+                    var refreshed = state
+                    refreshed.avatar = avatar
+                    refreshed.avatarColor = still.color
+                    await activity.update(ActivityContent(state: refreshed, staleDate: original.staleDate,
+                                                          relevanceScore: original.relevanceScore))
+                    return true
+                }
+            }
+            _ = await BackgroundRefreshCoordinator.run(timeoutNanoseconds: 12_000_000_000) { try await apply() }
+        }
+    }
 
     func attach(to session: Session) {
         self.session = session
