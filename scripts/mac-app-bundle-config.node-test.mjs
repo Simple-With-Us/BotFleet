@@ -52,14 +52,27 @@ describe("BotFleetMac app icon and Settings scene wiring", () => {
     assert.match(rootView, /@Environment\(\\\.openSettings\)\s+private\s+var\s+openSettings/);
     assert.match(rootView, /session\.registerSettingsSceneOpener\s*\{\s*openSettings\(\)\s*\}/);
 
-    const presentStart = macSession.indexOf("public func presentSettingsScene()");
-    assert.ok(presentStart !== -1, "presentSettingsScene() exists");
-    const presentBody = macSession.slice(presentStart, presentStart + 800);
+    // The Settings scene can arrive one main-queue turn later.  Verify
+    // both methods instead of cutting off the asynchronous path at 800 bytes.
+    const bodyOf = (signature) => {
+      const start = macSession.indexOf(signature + " {");
+      assert.notEqual(start, -1, signature);
+      const end = macSession.indexOf("\n    }", start);
+      assert.ok(end > start, `missing end of ${signature}`);
+      return macSession.slice(start, end);
+    };
+    const presentBody = bodyOf("public func presentSettingsScene()");
     const openerCallIndex = presentBody.indexOf("if let opener = settingsSceneOpener");
-    const menuFallbackIndex = presentBody.indexOf("Self.triggerMainMenuSettingsItem()");
-    const legacySelectorIndex = presentBody.indexOf("showSettingsWindow:");
     assert.ok(openerCallIndex !== -1, "presentSettingsScene invokes registered SwiftUI opener");
-    assert.ok(menuFallbackIndex > openerCallIndex, "menu item fallback follows opener");
+    const retry = presentBody.indexOf("DispatchQueue.main.async");
+    assert.ok(retry > openerCallIndex, "allow SwiftUI to present its window");
+    assert.ok(presentBody.indexOf("self.presentSettingsViaAppKitFallbacks()") > retry);
+    assert.ok(presentBody.lastIndexOf("\n        presentSettingsViaAppKitFallbacks()") > retry);
+    const fallback = bodyOf("private func presentSettingsViaAppKitFallbacks()");
+    const menuFallbackIndex = fallback.indexOf("Self.triggerMainMenuSettingsItem()");
+    const legacySelectorIndex = fallback.indexOf('NSSelectorFromString("showSettingsWindow:")');
+    assert.ok(menuFallbackIndex !== -1, "try the menu before the legacy selectors");
     assert.ok(legacySelectorIndex > menuFallbackIndex, "legacy AppKit selector stays last fallback");
+    assert.ok(fallback.indexOf('NSSelectorFromString("showPreferencesWindow:")') > legacySelectorIndex);
   });
 });
