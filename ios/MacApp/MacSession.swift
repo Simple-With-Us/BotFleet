@@ -1342,6 +1342,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return client != nil && bot.busy != true
     }
 
+    func supportsNativeCommandThreadCreation(for target: ComposerTarget) async -> Bool {
+        guard status.isConnected, composerTarget == target, nativeChat != nil,
+              case .bot(let botId) = target.destination, let runtime = nativeRuntimeBox.runtime,
+              let profile = await runtime.macExecutionContext.registeredProfile(forBotId: botId),
+              profile.id.utf8.elementsEqual(botId.utf8),
+              await runtime.runtime.engineSwitch.owner(for: botId) == .nativeSwift else { return false }
+        return !Task.isCancelled && status.isConnected && composerTarget == target && nativeChat != nil
+    }
+
     /// Opens a conversation on the selected bot without overriding a later
     /// choice of host, bot, or conversation while creation was in flight.
     @discardableResult
