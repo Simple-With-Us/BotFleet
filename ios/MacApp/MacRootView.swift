@@ -1721,7 +1721,7 @@ struct MacMessageBubbleView: View {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownText(renderedBlocks: renderedBlocks)
                 ForEach(Array(attachedImages.enumerated()), id: \.offset) { _, path in
-                    MacAttachedImageView(path: path)
+                    MacAttachedImageView(path: path, messageID: message.id, threadID: threadId)
                 }
                 ForEach(Array(attachedFiles.enumerated()), id: \.offset) { _, path in
                     Label(ChatAttachments.attachmentBasename(path), systemImage: "doc")
@@ -1891,9 +1891,10 @@ struct MacComposerBar: View {
             }
             return
         }
+        guard let submission = session.captureComposerAttachments(for: target) else { return }
         Task {
-            let sent = await session.sendMessage(text, to: target, busyDelivery: busyDelivery)
-            if sent, session.composerTarget == target, inputText == text {
+            let sent = await session.sendMessage(text, to: target, busyDelivery: busyDelivery, submission: submission)
+            if sent, session.composerTarget == target, inputText.utf8.elementsEqual(text.utf8) {
                 inputText = ""
             }
         }
