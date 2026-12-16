@@ -1,6 +1,8 @@
 // attachments.ts: save + read-back, the mime allowlist, size ceiling, and
 // the name-lock that keeps the serving route inside the attachments dir.
-import { existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { buffer } from "node:stream/consumers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -13,8 +15,10 @@ process.env.OMB_DATA_DIR = join(DATA_ROOT, "data");
 const {
   ATTACHMENTS_DIR,
   DEFAULT_AUDIO_RETENTION_DAYS,
+  FILE_MAX_BYTES,
   IMAGE_MAX_BYTES,
   extensionForMime,
+  openAttachmentStream,
   readAttachment,
   saveAttachment,
   saveImage,
@@ -116,6 +120,51 @@ describe("readAttachment name lock", () => {
     expect(readAttachment("a/b.png")).toBeNull();
     expect(readAttachment("no-extension")).toBeNull();
     expect(readAttachment("uuid.jpeg")).toBeNull(); // saved as .jpg
+  });
+});
+
+describe("streamed attachment downloads", () => {
+  afterEach(() => {
+    rmSync(ATTACHMENTS_DIR, { recursive: true, force: true });
+  });
+
+  it("uses the verified descriptor and caps the response at its original length", async () => {
+    const body = Buffer.alloc(512 * 1024, 17);
+    const { path } = saveAttachment(body, "text/plain");
+    const download = await openAttachmentStream(path.slice(ATTACHMENTS_DIR.length + 1));
+    expect(download).toMatchObject({ mime: "text/plain", size: body.length });
+    expect(download!.stream.bytesRead).toBe(0);
+    appendFileSync(path, "late append");
+    renameSync(path, path + ".old");
+    writeFileSync(path, "replacement");
+    expect((await buffer(download!.stream)).equals(body)).toBe(true);
+    expect(download!.stream.closed).toBe(true);
+  });
+
+  it("stops a cancelled read without closing another reader or loading the entire file", async () => {
+    const body = Buffer.alloc(2 * 1024 * 1024, 46);
+    const { path } = saveAttachment(body, "application/pdf");
+    const name = path.slice(ATTACHMENTS_DIR.length + 1);
+    const [slow, other] = await Promise.all([openAttachmentStream(name), openAttachmentStream(name)]);
+    const reader = slow!.stream;
+    await once(reader, "readable");
+    expect(reader.bytesRead).toBeLessThan(body.length);
+    const closed = once(reader, "close");
+    reader.destroy();
+    await closed;
+    expect(reader.closed).toBe(true);
+    expect((await buffer(other!.stream)).equals(body)).toBe(true);
+  });
+
+  it("refuses symlinks, oversized files and non-store names", async () => {
+    const { path } = saveAttachment(Buffer.from("sample"), "audio/mpeg");
+    symlinkSync(path, join(ATTACHMENTS_DIR, "link.mp3"));
+    expect(await openAttachmentStream("link.mp3")).toBeNull();
+    truncateSync(path, FILE_MAX_BYTES + 1);
+    expect(await openAttachmentStream(path.slice(ATTACHMENTS_DIR.length + 1))).toBeNull();
+    for (const name of ["../file", "missing.txt", "a/b.png", "uuid.jpeg", ".env"]) {
+      expect(await openAttachmentStream(name)).toBeNull();
+    }
   });
 });
 

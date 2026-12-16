@@ -2,6 +2,7 @@
 // ~/.botfleet/attachments so every CLI engine can open them —
 // the app never ships file bytes through the prompt itself.
 import { randomUUID } from "node:crypto";
+import { constants as fileFlags, open } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -204,6 +205,29 @@ export function readAttachment(name: string): { bytes: Buffer; mime: string } | 
   } catch {
     return null;
   }
+}
+
+/** Stream only the bytes measured on this descriptor, even if the path is
+ * replaced or new data is appended while a client is reading.
+ * The caller must pipe or destroy the stream so its descriptor is released. */
+export async function openAttachmentStream(name: string) {
+  if (!SAFE_NAME.test(name) || extname(name) === ".jpeg") return null;
+  const file = await open(
+    join(ATTACHMENTS_DIR, name),
+    fileFlags.O_RDONLY | fileFlags.O_NOFOLLOW | fileFlags.O_NONBLOCK,
+  ).catch(() => null);
+  if (!file) return null;
+  try {
+    const info = await file.stat();
+    if (info.isFile() && info.size > 0 && info.size <= FILE_MAX_BYTES) {
+      const stream = file.createReadStream({ start: 0, end: info.size - 1, autoClose: true });
+      return { stream, size: info.size, mime: mimeForExt(extname(name)) };
+    }
+  } catch {
+    // Disappearing or inaccessible files receive the same response as a miss.
+  }
+  await file.close();
+  return null;
 }
 
 function mimeForExt(ext: string): string {
