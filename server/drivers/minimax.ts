@@ -41,6 +41,16 @@ import { runTurnLoop, DEFAULT_TURN_LOOP_BUDGET, type ChatMessage, type TurnLoopD
 import { costUsd, type ChatCompletionsPriceTable } from "./chat-completions/pricing.ts";
 import { capReplayedTranscript } from "./chat-completions/replay-cap.ts";
 import { formatGenAiMessages, genAiProvider, withChatSpan } from "../sentry-ai.ts";
+import {
+  cancelProviderBody,
+  fetchProvider,
+  PROVIDER_COMPLETION_MAX_BYTES,
+  PROVIDER_ERROR_MAX_BYTES,
+  PROVIDER_MODELS_MAX_BYTES,
+  readProviderJson,
+  readProviderSseLines,
+  readProviderText,
+} from "./provider-http.ts";
 
 const DRIVER_KIND = "minimax";
 const API_KEY_ENV = "MINIMAX_API_KEY";
@@ -550,7 +560,7 @@ export const MinimaxDriver: ProviderDriver<MinimaxConfig> = {
         reasoning_effort: opts.reasoningEffort,
         max_completion_tokens: opts.maxOutputTokens,
       };
-      const res = await fetch(`${apiUrl}/chat/completions`, {
+      const res = await fetchProvider(`${apiUrl}/chat/completions`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -561,7 +571,8 @@ export const MinimaxDriver: ProviderDriver<MinimaxConfig> = {
       });
 
       if (!res.ok) {
-        const body = await res.text().catch(() => "");
+        const body = await readProviderText(res, PROVIDER_ERROR_MAX_BYTES).catch(() => "");
+        signal.throwIfAborted();
         // A classified status becomes a ProviderError the loop keys off of
         // (`error:<code>` stopReason; `setup: true` on invalid_credentials);
         // an unmapped status stays a plain Error, exactly as before.  The
@@ -573,7 +584,7 @@ export const MinimaxDriver: ProviderDriver<MinimaxConfig> = {
       opts.onChunk?.();
 
       if (!opts.stream) {
-        const json: any = await res.json();
+        const json: any = await readProviderJson(res, PROVIDER_COMPLETION_MAX_BYTES);
         const msg = json.choices?.[0]?.message;
         return {
           text: typeof msg?.content === "string" ? msg.content : "",
@@ -589,14 +600,7 @@ export const MinimaxDriver: ProviderDriver<MinimaxConfig> = {
       let usage: TurnUsage | null = null;
       const streamToolCalls: any[] = [];
       if (!res.body) throw new Error("MiniMax returned no response body");
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
 
-      // One line of an SSE frame. Assumes the caller already trimmed it —
-      // both call sites below do, including the final flush, so a trailing
-      // `data:` line with no terminating newline is parsed the same as one
-      // that had one instead of being silently dropped.
       const takeSseLine = (line: string) => {
         if (!line.startsWith("data:")) return;
         const data = line.slice(5).trim();
@@ -650,32 +654,13 @@ export const MinimaxDriver: ProviderDriver<MinimaxConfig> = {
         }
       };
 
-      try {
-        for (;;) {
-          const { done, value } = opts.idleTimeoutMs
-            ? await readChunkOrStall(reader, opts.idleTimeoutMs)
-            : await reader.read();
-          if (!done) opts.onChunk?.();
-          if (done) {
-            // Flush whatever is left in the decoder and the line buffer.
-            // MiniMax's stream_options.include_usage frame — the one
-            // carrying usage — can arrive as the final line with no
-            // trailing newline; without this flush it was silently dropped.
-            buf += decoder.decode();
-            if (buf.trim()) takeSseLine(buf.trim());
-            break;
-          }
-          buf += decoder.decode(value, { stream: true });
-          let nl;
-          while ((nl = buf.indexOf("\n")) !== -1) {
-            const line = buf.slice(0, nl).trim();
-            buf = buf.slice(nl + 1);
-            takeSseLine(line);
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => {});
-      }
+      const idleTimeoutMs = opts.idleTimeoutMs;
+      await readProviderSseLines(
+        res.body,
+        takeSseLine,
+        opts.onChunk,
+        idleTimeoutMs ? (reader) => readChunkOrStall(reader, idleTimeoutMs) : undefined,
+      );
       return { text, reasoning, usage, tool_calls: streamToolCalls.length > 0 ? streamToolCalls : undefined };
     };
 
@@ -1030,12 +1015,15 @@ export const MinimaxDriver: ProviderDriver<MinimaxConfig> = {
       if (cachedProbe && now - cachedProbe.at < SNAPSHOT_CACHE_MS) return cachedProbe.result;
       const result = (async (): Promise<ModelsProbe> => {
         try {
-          const res = await fetch(`${apiUrl}/models`, {
+          const res = await fetchProvider(`${apiUrl}/models`, {
             headers: { Authorization: `Bearer ${apiKey}` },
             signal: AbortSignal.timeout(SNAPSHOT_PROBE_TIMEOUT_MS),
           });
-          if (!res.ok) return { ok: false, status: res.status, classification: classifyHttpError(res.status) };
-          const json: unknown = await res.json().catch(() => null);
+          if (!res.ok) {
+            cancelProviderBody(res);
+            return { ok: false, status: res.status, classification: classifyHttpError(res.status) };
+          }
+          const json = await readProviderJson(res, PROVIDER_MODELS_MAX_BYTES);
           const rows: unknown[] = Array.isArray(json)
             ? json
             : Array.isArray((json as { data?: unknown })?.data)

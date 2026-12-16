@@ -3,6 +3,7 @@ import type { Pronunciation } from "../../shared/pronunciations.ts";
 import { utterancesWithSpans } from "../../shared/speech-spans.ts";
 import { spokenReply, stripVoiceSummaryTags } from "../../shared/voice-summary.ts";
 import { aiTokensFromChatUsage, ChatUsageSchema } from "../ai-usage.ts";
+import { cancelProviderBody, fetchProvider, PROVIDER_COMPLETION_MAX_BYTES, readProviderJson } from "../drivers/provider-http.ts";
 import { telemetry } from "../telemetry.ts";
 import { sanitizeForTTSByLine } from "./minimax.ts";
 
@@ -315,7 +316,7 @@ export async function summarizeForVoiceDetailed(
 
   try {
     let startedAt = Date.now();
-    const response = await fetch(endpoint, {
+    const response = await fetchProvider(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -335,15 +336,17 @@ export async function summarizeForVoiceDetailed(
     });
 
     if (response.ok) {
-      const parsed = DeepSeekChatResponseSchema.safeParse(await response.json());
+      const parsed = DeepSeekChatResponseSchema.safeParse(await readProviderJson(response, PROVIDER_COMPLETION_MAX_BYTES));
       if (parsed.success) reportSummaryUsage("deepseek-flash", parsed.data, startedAt);
       const verdict = judge(parsed.success ? parsed.data : null);
       if (verdict) return verdict;
+    } else {
+      cancelProviderBody(response);
     }
 
     // Fallback: try deepseek-chat if deepseek-flash returned empty or non-200
     startedAt = Date.now();
-    const fallbackResponse = await fetch(endpoint, {
+    const fallbackResponse = await fetchProvider(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -362,10 +365,12 @@ export async function summarizeForVoiceDetailed(
     });
 
     if (fallbackResponse.ok) {
-      const parsed = DeepSeekChatResponseSchema.safeParse(await fallbackResponse.json());
+      const parsed = DeepSeekChatResponseSchema.safeParse(await readProviderJson(fallbackResponse, PROVIDER_COMPLETION_MAX_BYTES));
       if (parsed.success) reportSummaryUsage("deepseek-chat", parsed.data, startedAt);
       const verdict = judge(parsed.success ? parsed.data : null);
       if (verdict) return verdict;
+    } else {
+      cancelProviderBody(fallbackResponse);
     }
   } catch {
     // Graceful fallback to deterministic spoken text.  Our own deadline (not
@@ -373,9 +378,7 @@ export async function summarizeForVoiceDetailed(
     if (timeoutController.signal.aborted && !effectiveSignal?.aborted) return fallback("timeout");
   } finally {
     clearTimeout(timer);
-    if (options.signal) {
-      options.signal.removeEventListener("abort", onCallerAbort);
-    }
+    effectiveSignal?.removeEventListener("abort", onCallerAbort);
   }
 
   return fallback("unavailable");

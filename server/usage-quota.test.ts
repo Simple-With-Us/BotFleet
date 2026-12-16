@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PROVIDER_MODELS_MAX_BYTES } from "./drivers/provider-http.ts";
 import { parseLocalQuotaPayload } from "./local-usage-monitor.ts";
 import { quotaCooldowns } from "./model-fallback.ts";
 import {
@@ -549,6 +550,31 @@ describe("a handoff row that names a prototype member", () => {
     // Without costing the table the tokens it really holds.
     expect(windowLengthMs("weekly")).toBe(7 * 86_400_000);
     expect(windowLengthMs("session")).toBe(5 * 3_600_000);
+  });
+
+  it.each([
+    { status: 200, error: "invalid quota-windows payload" },
+    { status: 429, error: "HTTP 429" },
+  ])("cancels a rejected quota body (HTTP $status)", async ({ status, error }) => {
+    const poller = new UsageQuotaPoller();
+    poller.configure({
+      settings: () => ({ ingestUrl: "https://usage.example.test", readToken: "tok" }),
+      instances: () => [],
+    });
+    const cancel = vi.fn();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(PROVIDER_MODELS_MAX_BYTES + 1));
+      },
+      cancel,
+    }, { highWaterMark: 0 }), { status }));
+    try {
+      await poller.poll();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(poller.getStatus()).toMatchObject({ lastError: error, lastOkAt: null, windowCount: 0 });
+    } finally {
+      fetchMock.mockRestore();
+    }
   });
 
   it("accepts null optional metadata fields from /api/quota-windows without dropping rows", async () => {

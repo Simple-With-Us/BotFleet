@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import type { ModelCatalog } from "../contracts.ts";
 import { decodeInjectId, INJECT_MODEL_ID as MODEL_ID, INJECT_SEP } from "../../shared/local-hosts.ts";
+import { cancelProviderBody, fetchProvider, PROVIDER_MODELS_MAX_BYTES, readProviderJson } from "./provider-http.ts";
 
 // The `host::model` id shape lives in shared/ so the desktop picker can read it
 // too; re-exported here because every driver imports it from this module.
@@ -211,12 +212,15 @@ async function timedJson(
   const timer = setTimeout(() => controller.abort(), 1200);
   timer.unref?.();
   try {
-    const response = await fetchImpl(url, {
+    const response = await fetchProvider(url, {
       signal: controller.signal,
       headers: { Authorization: `Bearer ${hostApiKey(host, env)}` },
-    });
-    if (!response.ok) return null;
-    return await response.json();
+    }, fetchImpl);
+    if (!response.ok) {
+      cancelProviderBody(response);
+      return null;
+    }
+    return await readProviderJson(response, PROVIDER_MODELS_MAX_BYTES);
   } catch {
     return null;
   } finally {

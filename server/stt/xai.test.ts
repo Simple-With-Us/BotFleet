@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { XAI_STT_MODEL, XAI_STT_REST_URL, buildXaiSttStreamingUrl } from "../../shared/xai-stt.ts";
+import { PROVIDER_COMPLETION_MAX_BYTES, PROVIDER_ERROR_MAX_BYTES } from "../drivers/provider-http.ts";
 import { transcribeFile, openStreamingSession } from "./xai.ts";
 import { createXaiSttSession, appendXaiSttAudio, subscribeXaiSttSession, stopXaiSttSession, resetXaiSttSessions } from "./sessions.ts";
 import type { AuthorizedWs, AuthorizedWsHandlers } from "./authorized-ws.ts";
@@ -47,11 +48,30 @@ describe("transcribeFile", () => {
   });
 
   it("maps a rejected key to a clear error", async () => {
-    const fetchImpl: typeof fetch = async () => new Response("", { status: 401 });
+    const cancel = vi.fn();
+    const fetchImpl: typeof fetch = async () => new Response(new ReadableStream({ cancel }), { status: 401 });
     await expect(transcribeFile("bad", {
       bytes: new Uint8Array([1]),
       filename: "clip.wav",
     }, { fetchImpl })).rejects.toThrow(/rejected this API key/i);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { status: 200, limit: PROVIDER_COMPLETION_MAX_BYTES, message: "xAI returned an unreadable transcription." },
+    { status: 502, limit: PROVIDER_ERROR_MAX_BYTES, message: "xAI speech-to-text failed (HTTP 502)." },
+  ])("cancels a transcription response over its byte budget (HTTP $status)", async ({ status, limit, message }) => {
+    const cancel = vi.fn();
+    const fetchImpl: typeof fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(limit));
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel,
+    }), { status });
+    await expect(transcribeFile("test", { bytes: new Uint8Array([1]), filename: "clip.wav" }, { fetchImpl }))
+      .rejects.toThrow(message);
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });
 

@@ -1,27 +1,14 @@
 // Unit test for the DeepSeek balance fetcher. We don't want to hit the real
 // API in tests, so global fetch is stubbed before the module loads.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PROVIDER_MODELS_MAX_BYTES } from "./drivers/provider-http.ts";
 
-type FetchResponse = {
-  ok: boolean;
-  status: number;
-  json(): Promise<unknown>;
-};
-
-const fetchMock = vi.fn<(input: string | URL, init?: RequestInit) => Promise<FetchResponse>>();
-
-function mockResponse(ok: boolean, status: number, body: unknown): FetchResponse {
-  return {
-    ok,
-    status,
-    json: async () => body,
-  };
-}
+const fetchMock = vi.fn<(input: string | URL, init?: RequestInit) => Promise<Response>>();
 
 beforeEach(() => {
   // The module captures `fetch` at call time, so stubbing globalThis.fetch
   // before each test is enough.
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = fetchMock as unknown as typeof fetch;
+  vi.stubGlobal("fetch", fetchMock);
   fetchMock.mockReset();
   // Reset the module-level cache between tests so different (key, url) pairs
   // don't leak across cases.
@@ -29,6 +16,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -48,7 +36,7 @@ describe("getDeepSeekBalance", () => {
 
   it("parses the USD balance_infos entry and reports availability", async () => {
     fetchMock.mockResolvedValueOnce(
-      mockResponse(true, 200, {
+      Response.json({
         is_available: true,
         balance_infos: [
           { currency: "CNY", total_balance: "1.00", granted_balance: "1.00", topped_up_balance: "0.00" },
@@ -66,7 +54,7 @@ describe("getDeepSeekBalance", () => {
   });
 
   it("returns an error snapshot on a non-2xx response", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(false, 401, null));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 401 }));
     const mod = await loadModule();
     const result = await mod.getDeepSeekBalance("sk-bad", "https://api.deepseek.com");
     expect(result.error).toBe("HTTP 401");
@@ -74,7 +62,7 @@ describe("getDeepSeekBalance", () => {
   });
 
   it("normalizes a host without a scheme to https", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(true, 200, { is_available: false, balance_infos: [] }));
+    fetchMock.mockResolvedValueOnce(Response.json({ is_available: false, balance_infos: [] }));
     const mod = await loadModule();
     await mod.getDeepSeekBalance("sk-test", "proxy.example.test");
     const calledWith = fetchMock.mock.calls[0][0] as string;
@@ -82,7 +70,7 @@ describe("getDeepSeekBalance", () => {
   });
 
   it("falls back to 'unknown' when the API does not include is_available or balance_infos", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse(true, 200, { unrelated: true }));
+    fetchMock.mockResolvedValueOnce(Response.json({ unrelated: true }));
     const mod = await loadModule();
     const result = await mod.getDeepSeekBalance("sk-test", "https://api.deepseek.com");
     expect(result.availability).toBe("unknown");
@@ -97,7 +85,7 @@ describe("getDeepSeekBalance", () => {
       // fires — proving the 4s timeout, not the mock, ends the call.
       fetchMock.mockImplementationOnce(
         (_input, init) =>
-          new Promise<FetchResponse>((_resolve, reject) => {
+          new Promise<Response>((_resolve, reject) => {
             init?.signal?.addEventListener("abort", () => {
               const err = new Error("This operation was aborted");
               err.name = "AbortError";
@@ -114,5 +102,22 @@ describe("getDeepSeekBalance", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    { status: 200, error: "malformed response" },
+    { status: 429, error: "HTTP 429" },
+  ])("cancels a rejected balance body (HTTP $status)", async ({ status, error }) => {
+    const cancel = vi.fn();
+    fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(PROVIDER_MODELS_MAX_BYTES + 1));
+      },
+      cancel,
+    }, { highWaterMark: 0 }), { status }));
+    const mod = await loadModule();
+    await expect(mod.getDeepSeekBalance("test", "https://api.deepseek.com"))
+      .resolves.toMatchObject({ error, balanceUsd: null, availability: "unknown" });
+    expect(cancel).toHaveBeenCalledOnce();
   });
 });

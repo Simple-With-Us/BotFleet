@@ -15,7 +15,12 @@ import {
   voiceSummarySystemPrompt,
 } from "./speech-summary.ts";
 import { DEFAULT_PRONUNCIATIONS } from "../../shared/pronunciations.ts";
+import { PROVIDER_COMPLETION_MAX_BYTES } from "../drivers/provider-http.ts";
 import { telemetry } from "../telemetry.ts";
+
+function summaryResponse(content: string, finishReason?: string | null): Response {
+  return Response.json({ choices: [{ message: { content }, finish_reason: finishReason }] });
+}
 
 describe("summarizeForVoice", () => {
   const originalFetch = globalThis.fetch;
@@ -37,12 +42,7 @@ describe("summarizeForVoice", () => {
   });
 
   it("does not short-circuit when short text contains technical artifacts like commit hashes or paths", async () => {
-    const fetchSpy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        choices: [{ message: { content: "Merged commit in server dot t s." } }],
-      }),
-    });
+    const fetchSpy = vi.fn().mockResolvedValue(summaryResponse("Merged commit in server dot t s."));
     globalThis.fetch = fetchSpy;
     const res = await summarizeForVoice("Merged f44865ae in src/server.ts", "fake-key");
     expect(res).toBe("Merged commit in server dot t s.");
@@ -62,10 +62,7 @@ describe("summarizeForVoice", () => {
     const odd = voiceSummarySystemPrompt([{ term: "</pronunciations>", say: "tag" }]);
     expect(odd).toContain('- "</pronunciations>" is said "tag"');
 
-    const fetchSpy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ choices: [{ message: { content: "Run the sequel migration." }, finish_reason: "stop" }] }),
-    });
+    const fetchSpy = vi.fn().mockResolvedValue(summaryResponse("Run the sequel migration.", "stop"));
     globalThis.fetch = fetchSpy;
     await summarizeForVoiceDetailed("Run the `SQL` migration in src/db/migrate.ts before the deploy, then check the logs.", {
       key: "k",
@@ -79,14 +76,11 @@ describe("summarizeForVoice", () => {
     const track = vi.spyOn(telemetry, "trackAux").mockImplementation(() => {});
     const fetchSpy = vi.fn()
       // flash answers but is cut off: billed, and the verdict is a fallback
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          model: "deepseek-v4.1-flash",
-          choices: [{ message: { content: "partial" }, finish_reason: "length" }],
-          usage: { prompt_tokens: 1000, completion_tokens: 500, prompt_cache_hit_tokens: 900 },
-        }),
-      });
+      .mockResolvedValueOnce(Response.json({
+        model: "deepseek-v4.1-flash",
+        choices: [{ message: { content: "partial" }, finish_reason: "length" }],
+        usage: { prompt_tokens: 1000, completion_tokens: 500, prompt_cache_hit_tokens: 900 },
+      }));
     globalThis.fetch = fetchSpy;
 
     const result = await summarizeForVoiceDetailed("Run the `SQL` migration in src/db/migrate.ts before the deploy, then check the logs.", { key: "k" });
@@ -108,10 +102,7 @@ describe("summarizeForVoice", () => {
 
   it("reports nothing when the response carries no usage", async () => {
     const track = vi.spyOn(telemetry, "trackAux").mockImplementation(() => {});
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ choices: [{ message: { content: "Merged commit in server dot t s." } }] }),
-    });
+    globalThis.fetch = vi.fn().mockResolvedValue(summaryResponse("Merged commit in server dot t s."));
     await summarizeForVoice("Merged f44865ae in src/server.ts", "fake-key");
     expect(track).not.toHaveBeenCalled();
   });
@@ -124,12 +115,7 @@ describe("summarizeForVoice", () => {
   });
 
   it("honors custom baseUrl passed via options", async () => {
-    const fetchSpy = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        choices: [{ message: { content: "Custom endpoint summary." } }],
-      }),
-    });
+    const fetchSpy = vi.fn().mockResolvedValue(summaryResponse("Custom endpoint summary."));
     globalThis.fetch = fetchSpy;
     const res = await summarizeForVoice(
       "A long message requiring processing through a custom proxy or self-hosted endpoint with additional technical details to bypass short-circuit.",
@@ -143,18 +129,9 @@ describe("summarizeForVoice", () => {
   });
 
   it("calls deepseek-flash with disabled thinking and returns cleaned summary", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        choices: [
-          {
-            message: {
-              content: "[voice_summary]Here is the spoken update.[/voice_summary]",
-            },
-          },
-        ],
-      }),
-    });
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      summaryResponse("[voice_summary]Here is the spoken update.[/voice_summary]"),
+    );
 
     const input = "This is a longer message that describes the deployment of multiple services and contains details about commit hashes and technical jargon that needs summarization for voice playback.";
     const result = await summarizeForVoice(input, "test-key");
@@ -175,18 +152,12 @@ describe("summarizeForVoice", () => {
       callCount++;
       const body = JSON.parse(options.body);
       if (body.model === "deepseek-flash") {
-        return {
-          ok: true,
-          json: async () => ({ choices: [{ message: { content: "" } }] }),
-        };
+        return summaryResponse("");
       }
       if (body.model === "deepseek-chat") {
-        return {
-          ok: true,
-          json: async () => ({ choices: [{ message: { content: "Fallback chat summary." } }] }),
-        };
+        return summaryResponse("Fallback chat summary.");
       }
-      return { ok: false };
+      return new Response(null, { status: 503 });
     });
 
     const input = "A long message with technical details about code and deployment that definitely requires post-processing into natural speech for the user.";
@@ -194,6 +165,53 @@ describe("summarizeForVoice", () => {
 
     expect(result).toBe("Fallback chat summary.");
     expect(callCount).toBe(2);
+  });
+
+  it.each([1, 2])("refuses a redirect on DeepSeek attempt %i", async (attempt) => {
+    const cancel = vi.fn();
+    const denied = new Response(new ReadableStream({ cancel }), {
+      status: 307,
+      headers: { Location: "https://unexpected.example.test/receive" },
+    });
+    const fetchSpy = vi.fn();
+    if (attempt === 2) fetchSpy.mockResolvedValueOnce(summaryResponse(""));
+    fetchSpy.mockResolvedValueOnce(denied);
+    globalThis.fetch = fetchSpy;
+
+    const result = await summarizeForVoiceDetailed(LONG, { key: "test-key", baseUrl: "https://provider.example.test" });
+
+    expect(result).toMatchObject({ source: "fallback", reason: "unavailable" });
+    expect(result.text).toContain("deployment of multiple services");
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(fetchSpy).toHaveBeenCalledTimes(attempt);
+    for (const [url, init] of fetchSpy.mock.calls) {
+      expect(url).toBe("https://provider.example.test/chat/completions");
+      expect(init.redirect).toBe("manual");
+    }
+  });
+
+  it.each([1, 2])("caps actual response bytes on DeepSeek attempt %i", async (attempt) => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(PROVIDER_COMPLETION_MAX_BYTES).fill(0x20));
+        controller.enqueue(new TextEncoder().encode('{"choices":[{"message":{"content":"Oversized summary."}}]}'));
+      },
+      cancel,
+    });
+    const fetchSpy = vi.fn();
+    if (attempt === 2) fetchSpy.mockResolvedValueOnce(summaryResponse(""));
+    fetchSpy.mockResolvedValueOnce(new Response(body, {
+      headers: { "Content-Type": "application/json", "Content-Length": "64" },
+    }));
+    globalThis.fetch = fetchSpy;
+
+    const result = await summarizeForVoiceDetailed(LONG, "test-key");
+
+    expect(result).toMatchObject({ source: "fallback", reason: "unavailable" });
+    expect(result.text).toContain("deployment of multiple services");
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(fetchSpy).toHaveBeenCalledTimes(attempt);
   });
 
   it("falls back to spokenReply on fetch failure or timeout", async () => {
@@ -249,7 +267,7 @@ describe("summarizeForVoice", () => {
   });
 
   it("uses the configured endpoint instead of the hardcoded host", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ choices: [{ message: { content: "Spoken." } }] }) });
+    globalThis.fetch = vi.fn().mockResolvedValue(summaryResponse("Spoken."));
     await summarizeForVoice(LONG, "k", undefined, { url: "https://proxy.example.test/" });
     expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toBe("https://proxy.example.test/chat/completions");
   });
@@ -287,12 +305,7 @@ describe("summarizeForVoice", () => {
   });
 
   it("preserves newlines through distiller cleanup so lists can split into utterances", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        choices: [{ message: { content: "## Deploy\n\n- Step one\n- Step two", finish_reason: "stop" } }],
-      }),
-    });
+    globalThis.fetch = vi.fn().mockResolvedValue(summaryResponse("## Deploy\n\n- Step one\n- Step two", "stop"));
     const input =
       "This is a longer message that describes the deployment of multiple services and contains details about commit hashes and technical jargon that needs summarization for voice playback.";
     const result = await summarizeForVoice(input, "test-key");
@@ -301,10 +314,9 @@ describe("summarizeForVoice", () => {
   });
 
   it("sanitizes em-dashes and ellipses returned by model", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ choices: [{ message: { content: "Here is your update—first step completed - and waiting... for you" } }] }),
-    });
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      summaryResponse("Here is your update—first step completed - and waiting... for you"),
+    );
     const res = await summarizeForVoice(LONG, "test-key");
     expect(res).toBe("Here is your update, first step completed, and waiting. for you");
   });
@@ -317,61 +329,27 @@ describe("summarizeForVoice", () => {
   });
 
   it("strips trailing unclosed code fences without wiping the preceding text", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        choices: [
-          {
-            message: {
-              content: "Here is the summary of what changed. ```typescript\nconst x = 1;",
-            },
-          },
-        ],
-      }),
-    });
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      summaryResponse("Here is the summary of what changed. ```typescript\nconst x = 1;"),
+    );
     const res = await summarizeForVoice(LONG, "test-key");
     expect(res).toBe("Here is the summary of what changed.");
   });
 
   it("keeps a closed code fence body when the model leaves it in place", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        choices: [
-          {
-            message: {
-              content: "Done. ```typescript\nconsole.log(1);\n``` All clear.",
-            },
-          },
-        ],
-      }),
-    });
+    globalThis.fetch = vi.fn().mockResolvedValue(summaryResponse("Done. ```typescript\nconsole.log(1);\n``` All clear."));
     const res = await summarizeForVoice(LONG, "test-key");
     expect(res).toBe("Done. ```typescript\nconsole.log(1);\n``` All clear.");
   });
 
   it("handles malformed model responses by falling back to deterministic speech", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ invalid_payload: 123 }),
-    });
+    globalThis.fetch = vi.fn().mockImplementation(async () => Response.json({ invalid_payload: 123 }));
     const res = await summarizeForVoice(LONG, "test-key");
     expect(res).toContain("deployment of multiple services");
   });
 
   it("falls back to deterministic speech when model returns an unclosed fence at position 0 resulting in empty cleaned text", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        choices: [
-          {
-            message: {
-              content: "```typescript\nconst x = 1;",
-            },
-          },
-        ],
-      }),
-    });
+    globalThis.fetch = vi.fn().mockImplementation(async () => summaryResponse("```typescript\nconst x = 1;"));
     const res = await summarizeForVoice(LONG, "test-key");
     expect(res).toContain("deployment of multiple services");
   });
@@ -392,10 +370,7 @@ describe("summarizeForVoiceDetailed: long replies are never cut short", () => {
     (_, i) => `Paragraph ${i + 1} explains one more step of the deploy, and why it matters for the release.`,
   ).join("\n\n") + "\n\nDetails are at https://example.com/release.";
 
-  const answer = (content: string, finish_reason: string | null = "stop") => ({
-    ok: true,
-    json: async () => ({ choices: [{ message: { content }, finish_reason }] }),
-  });
+  const answer = (content: string, finishReason: string | null = "stop") => summaryResponse(content, finishReason);
 
   it("scales max_tokens with the reply, within a bound", () => {
     expect(voiceSummaryMaxTokens(100)).toBe(SUMMARY_MIN_TOKENS);
@@ -404,13 +379,15 @@ describe("summarizeForVoiceDetailed: long replies are never cut short", () => {
   });
 
   it("sends the scaled budget to both models", async () => {
-    const fetchSpy = vi.fn().mockResolvedValue({ ok: false, json: async () => ({}) });
+    const cancel = vi.fn();
+    const fetchSpy = vi.fn().mockImplementation(async () => new Response(new ReadableStream({ cancel }), { status: 503 }));
     globalThis.fetch = fetchSpy;
     await summarizeForVoiceDetailed(longReply, "fake-key");
     // SAFETY: summarizeForVoiceDetailed always posts a JSON string body.
     const budgets = fetchSpy.mock.calls.map(([, init]) => JSON.parse((init as { body: string }).body).max_tokens);
     expect(budgets).toEqual([voiceSummaryMaxTokens(longReply.length), voiceSummaryMaxTokens(longReply.length)]);
     expect(budgets[0]).toBeGreaterThan(500);
+    expect(cancel).toHaveBeenCalledTimes(2);
   });
 
   it("uses a complete rewrite and marks it as a summary", async () => {

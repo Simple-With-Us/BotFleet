@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-import { ROLE_TIERS, stateForBot, stateWithSpeech } from "./mascot";
+import { ACTIVITY_FACE_RULES, ROLE_TIERS, stateForActivity, stateForBot, stateWithSpeech } from "./mascot";
 
 describe("stateForBot role tiers", () => {
   it("matches the iOS app's tiers word for word and in order", () => {
@@ -25,6 +25,56 @@ describe("stateForBot role tiers", () => {
     expect(stateForBot({ name: "Builder", description: "build and deploy" })).toBe("git");
     expect(stateForBot({ name: "UI designer" })).toBe("screen");
     expect(stateForBot({ name: "Coder", description: "writes software" })).toBe("working");
+  });
+});
+
+describe("stateForActivity", () => {
+  it("matches the iOS activity table word for word and in order", () => {
+    const swift = readFileSync(
+      new URL("../../ios/Sources/CompanionCore/ActivityFace.swift", import.meta.url),
+      "utf8",
+    );
+    const ios = [...swift.matchAll(/\("([a-z-]+)", \[([^\]]*)\]\)/g)].map(([, state, words]) => [
+      state,
+      JSON.parse(`[${words}]`) as string[],
+    ]);
+    expect(ios).toEqual(ACTIVITY_FACE_RULES.map(([state, words]) => [state, [...words]]));
+  });
+
+  it("wears the face of the tool that is still running", () => {
+    expect(stateForActivity({ kind: "activity", tool: { name: "Bash" } })).toBe("computer");
+    expect(stateForActivity({ kind: "activity", tool: { name: "Read file.ts" } })).toBe("searching");
+    expect(stateForActivity({ kind: "activity", tool: { name: "Edit" } })).toBe("writing");
+    expect(stateForActivity({ kind: "activity", tool: { name: "Delegated to @Helper" } })).toBe("fleet");
+    expect(stateForActivity({ kind: "activity", tool: { name: "Widget" } })).toBe("tools");
+  });
+
+  it("alerts on a failed step and lets a finished step go", () => {
+    expect(stateForActivity({ kind: "activity", tool: { name: "Bash", ok: false } })).toBe("alerting");
+    expect(stateForActivity({ kind: "activity", tool: { name: "error: model unavailable" } })).toBe("alerting");
+    expect(stateForActivity({ kind: "activity", tool: { name: "Bash", ok: true } })).toBeNull();
+    expect(stateForActivity({ kind: "text" })).toBeNull();
+  });
+
+  it("lets a running tool win over the generic busy face, and a pin win over both", () => {
+    expect(stateForBot({
+      name: "Coder",
+      description: "writes software",
+      busy: true,
+      messages: [{ kind: "activity", tool: { name: "Bash" } }],
+    })).toBe("computer");
+    expect(stateForBot({
+      name: "Coder",
+      description: "writes software",
+      busy: true,
+      messages: [{ kind: "activity", tool: { name: "Bash", ok: true } }],
+    })).toBe("working");
+    expect(stateForBot({
+      name: "Coder",
+      mascotExpression: "happy",
+      busy: true,
+      messages: [{ kind: "activity", tool: { name: "Bash" } }],
+    })).toBe("happy");
   });
 });
 
