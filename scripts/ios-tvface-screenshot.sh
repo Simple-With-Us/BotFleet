@@ -103,17 +103,71 @@ ensure_sim_booted() {
   fi
 }
 
+# Install once while Booted.  Launch+settle+capture is a single sequence that
+# restarts from launch if the device drops to Shutdown mid-settle (Jet mocked
+# 405: reboot without re-launch would screenshot Home and look "nonempty").
 ensure_sim_booted
-
 xcrun simctl install "$UDID" "$APP_PATH"
-xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
-ensure_sim_booted
-xcrun simctl launch "$UDID" "$BUNDLE_ID" -tvface-preview
-# Cold simulator pack fetch needs longer than 4s (MM BF-2627 visual: face
-# by ~8s, UI settled by ~20s; 4s captured a ProgressView spinner).
-sleep 20
-ensure_sim_booted
-xcrun simctl io "$UDID" screenshot "$OUT"
+
+launch_settle_capture() {
+  local attempt="$1"
+  ensure_sim_booted || return 1
+  xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
+  ensure_sim_booted || return 1
+  xcrun simctl launch "$UDID" "$BUNDLE_ID" -tvface-preview || return 1
+  # Cold pack fetch: face ~8s, settle ~20s (MM BF-2627 visual).
+  local waited=0
+  while (( waited < 20 )); do
+    sleep 2
+    waited=$((waited + 2))
+    state="$(xcrun simctl list devices | awk -v id="$UDID" '
+      $0 ~ id {
+        if ($0 ~ /\(Booted\)/) { print "Booted"; exit }
+        if ($0 ~ /\(Shutdown\)/) { print "Shutdown"; exit }
+        print "Other"; exit
+      }')"
+    if [[ "$state" != "Booted" ]]; then
+      echo "simulator left Booted during settle (attempt=$attempt state=$state); restarting preview sequence" >&2
+      bash "$ROOT/scripts/ios-simulator-boot.sh" "$UDID" 480 || return 1
+      return 2
+    fi
+  done
+  ensure_sim_booted || return 1
+  xcrun simctl io "$UDID" screenshot "$OUT" || return 1
+  # Fail empty/tiny captures (Home/lock can be small; face grid is larger).
+  if [[ ! -s "$OUT" ]]; then
+    echo "screenshot missing or empty: $OUT" >&2
+    return 1
+  fi
+  local bytes
+  bytes="$(wc -c < "$OUT" | tr -d ' ')"
+  if (( bytes < 50000 )); then
+    echo "screenshot too small ($bytes bytes); refusing likely non-preview frame" >&2
+    return 1
+  fi
+  return 0
+}
+
+CAPTURE_OK=0
+for (( capture_try = 1; capture_try <= 3; capture_try++ )); do
+  set +e
+  launch_settle_capture "$capture_try"
+  rc=$?
+  set -e
+  if [[ "$rc" -eq 0 ]]; then
+    CAPTURE_OK=1
+    break
+  fi
+  if [[ "$rc" -eq 2 ]]; then
+    echo "retrying full preview launch after mid-settle reboot ($capture_try/3)" >&2
+    continue
+  fi
+  echo "preview capture attempt $capture_try failed (rc=$rc)" >&2
+done
+if [[ "$CAPTURE_OK" -ne 1 ]]; then
+  echo "TV-Face preview capture failed after 3 attempts (device not ready or empty PNG)" >&2
+  exit 1
+fi
 
 # Reuse this job's already-built DEBUG app and simulator, never a paired
 # device or account. Keep the original TV-Face comparison unchanged, then
