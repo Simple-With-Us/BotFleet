@@ -5,9 +5,8 @@
 // pull 480×480 GIF trees into the desktop sidebar.  Pack load failures fall
 // through to the SF Symbol mascot so the sidebar never shows an empty face.
 //
-// Failures are tracked per resolved URL (not one view-wide latch), so a 404 on
-// idle does not suppress a different busy pack, and companion failure can still
-// fall through to GitHub raw.
+// Failures are tracked per resolved URL (not one view-wide latch).  Candidate
+// order is state-across-hosts then idle/default (see TVFaceOneFilePacks).
 
 import SwiftUI
 import CompanionCore
@@ -17,12 +16,9 @@ struct MacTVFaceAvatar: View {
     var state: String = "idle"
     var size: CGFloat = 28
     var animated: Bool = true
-    /// Symbol used when every candidate pack URL fails.
     var fallbackSymbol: String = "tv"
-    /// Paired harness base when available; otherwise GitHub raw only.
     var companionBase: URL? = nil
 
-    /// Absolute-string keys of pack URLs that already 404'd or failed to decode.
     @State private var failedURLs: Set<String> = []
 
     private var hostChain: [TVFaceOneFilePacks.AssetHost] {
@@ -34,31 +30,8 @@ struct MacTVFaceAvatar: View {
         return hosts
     }
 
-    /// Prefer the requested state on every host before dropping to the idle
-    /// shell, so a companion 404 on the requested state cannot hide the same
-    /// pack on GitHub raw behind companion idle/default art.  The default
-    /// pack (orange shell art) is the last resort on each host.
     private var candidateURLs: [URL] {
-        var out: [URL] = []
-        var seen = Set<String>()
-        func append(_ url: URL) {
-            let id = url.absoluteString
-            guard !seen.contains(id) else { return }
-            seen.insert(id)
-            out.append(url)
-        }
-        let stateKeys = [state, "idle"]
-        for key in stateKeys {
-            for host in hostChain {
-                if let url = TVFaceOneFilePacks.packURL(color: color, state: key, host: host) {
-                    append(url)
-                }
-            }
-        }
-        for host in hostChain {
-            append(host.url(forBasename: "tvface-default.webp"))
-        }
-        return out
+        TVFaceOneFilePacks.candidateURLs(color: color, state: state, hosts: hostChain)
     }
 
     private var packURL: URL? {
@@ -77,6 +50,7 @@ struct MacTVFaceAvatar: View {
                         failedURLs.insert(failedURL.absoluteString)
                     }
                 )
+                .id(url.absoluteString)
             } else {
                 symbolFallback
             }
