@@ -290,14 +290,16 @@ struct NativeCompanionPairingContractTests {
         ))
         for (id, owner) in [
             ("thread-bot", "bot-a"), ("thread-detached", "bot-a"), ("thread-ambiguous", "bot-b"),
-            ("thread-orphan", nil), ("thread-legacy", nil)
+            ("thread-orphan", nil), ("thread-legacy", nil), ("routine:fixture", "bot-a")
         ] {
-            try await db.upsertThread(ThreadRecord(id: id, title: id, botId: owner))
+            let title = id == "thread-detached" ? "Release Checklist" : id
+            try await db.upsertThread(ThreadRecord(id: id, title: title, botId: owner))
         }
         for (id, threadID) in [
             ("anchor-bot", "thread-bot"), ("anchor-room", room.threadId),
             ("anchor-legacy", legacy.threadId), ("anchor-detached", "thread-detached"),
-            ("anchor-orphan", "thread-orphan"), ("anchor-ambiguous", "thread-ambiguous")
+            ("anchor-orphan", "thread-orphan"), ("anchor-ambiguous", "thread-ambiguous"),
+            ("anchor-routine", "routine:fixture")
         ] {
             try await db.insertMessage(MessageRecord(
                 id: id, threadId: threadID, role: "assistant", content: "📌 zirconium",
@@ -308,6 +310,11 @@ struct NativeCompanionPairingContractTests {
             id: "hidden-metadata", threadId: "thread-bot", role: "assistant",
             content: #"{"id":"hidden-metadata","at":11,"role":"bot","kind":"text","text":"Visible only","debug":"zirconium"}"#,
             createdAt: 11
+        ))
+        try await db.insertMessage(MessageRecord(
+            id: "retained-activity", threadId: "thread-detached", role: "assistant", kind: "activity",
+            content: #"{"id":"retained-activity","at":7,"role":"bot","kind":"activity","tool":{"name":"Read","detail":"📌 zirconium in the checklist"},"debug":"fixturetransporttag"}"#,
+            createdAt: 7
         ))
         try await db.insertMessage(MessageRecord(
             id: "newer-bot-message", threadId: "thread-bot", role: "assistant",
@@ -331,7 +338,22 @@ struct NativeCompanionPairingContractTests {
         )
         let client = harness.client(token: pairing.token)
         let hits = try await client.search("zirconium")
-        #expect(Set(hits.map(\.messageId)) == ["anchor-bot", "anchor-room", "anchor-legacy"])
+        #expect(Set(hits.map(\.messageId)) == [
+            "anchor-bot", "anchor-room", "anchor-legacy", "anchor-detached", "retained-activity"
+        ])
+        let source = NativeDesktopFleetSource(database: db)
+        #expect(try await source.searchFleet("zirconium") == hits)
+        let retained = try #require(hits.first { $0.messageId == "retained-activity" })
+        #expect(retained.botId == "bot-a" && retained.threadId == "thread-detached")
+        #expect(retained.task == "Release Checklist" && retained.kind == .activity)
+        #expect(retained.snippet == "📌 zirconium in the checklist" && retained.matchStart == 3)
+        let retainedPage = try await client.messages(threadId: retained.threadId, around: retained.messageId, limit: 1)
+        #expect(retainedPage.messages.map(\.id) == [retained.messageId])
+        let wrongThread = await #expect(throws: APIError.self) {
+            _ = try await client.messages(threadId: "thread-bot", around: retained.messageId, limit: 1)
+        }
+        #expect(wrongThread?.statusCode == 404)
+        #expect(try await client.search("fixturetransporttag").isEmpty)
 
         let bot = try #require(hits.first { $0.messageId == "anchor-bot" })
         #expect(bot.threadId == "thread-bot" && bot.botId == "bot-a" && bot.groupId == nil)
@@ -360,7 +382,11 @@ struct NativeCompanionPairingContractTests {
             headers: ["Authorization": "Bearer \(pairing.token)"]
         ))
         let decoded = try wire.decodeJSON(CompanionSearchResponse.self)
-        #expect(decoded.results == raw.map(CompanionSearchItem.init(from:)))
+        #expect(decoded.results.map(\.id) == raw.map(\.id).filter { $0 != "hidden-metadata" })
+        let readableActivity = try #require(decoded.results.first { $0.id == retained.messageId })
+        #expect(readableActivity.content == "📌 zirconium in the checklist")
+        let scoped = try await client.search("zirconium", inThread: retained.threadId)
+        #expect(Set(scoped.map(\.messageId)) == ["anchor-detached", "retained-activity"])
         #expect(decoded.hits == hits)
         #expect(hits.map(\.messageId) == raw.map(\.id).filter(Set(hits.map(\.messageId)).contains))
         // All top-ranked rows in the first fallback window are unopenable.

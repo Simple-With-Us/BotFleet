@@ -231,6 +231,51 @@ public struct NativeDesktopFleetSource: Sendable {
         return ThreadPage(messages: page.messages.compactMap(Self.message(from:)), hasMore: page.hasMore)
     }
 
+    public func searchFleet(_ query: String, limit: Int = 40) async throws -> [SearchHit] {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, query.utf8.count <= CompanionFieldLimits.searchQuery else { return [] }
+        return try await fleetSearchPage(query, threadId: nil, limit: min(max(limit, 1), 100)).hits
+    }
+
+    func fleetSearchPage(
+        _ query: String, threadId: String?, limit: Int
+    ) async throws -> (results: [DatabaseSearchResult], hits: [SearchHit]) {
+        let marker = UUID().uuidString
+        let startMarker = "\u{E000}\(marker)"
+        let endMarker = "\u{E001}\(marker)"
+        let page = try await database.companionSearch(
+            query: query, inThread: threadId, limit: limit, snippetStart: startMarker, snippetEnd: endMarker
+        )
+        try Task.checkCancellation()
+        let hits = page.hits.map { message, threadID, highlighted, owner in
+            let snippet = Self.searchSnippet(highlighted, startMarker: startMarker, endMarker: endMarker)
+            return SearchHit(
+                threadId: threadID, messageId: message.id, at: message.at, role: message.role, kind: message.kind,
+                snippet: snippet.text, matchStart: snippet.match.location, matchLength: snippet.match.length,
+                botId: owner.botId, groupId: owner.groupId, name: owner.name,
+                from: message.from?.name ?? (message.role == .system ? "Scheduled Run" : nil),
+                task: owner.taskTitle, onActivePath: true
+            )
+        }
+        return (page.results, hits)
+    }
+
+    private static func searchSnippet(
+        _ highlighted: String, startMarker: String, endMarker: String
+    ) -> (text: String, match: NSRange) {
+        var match = NSRange(location: 0, length: 0)
+        if let start = highlighted.range(of: startMarker),
+           let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {
+            match = NSRange(
+                location: highlighted[..<start.lowerBound].utf16.count,
+                length: highlighted[start.upperBound..<end.lowerBound].utf16.count
+            )
+        }
+        let text = highlighted.replacingOccurrences(of: startMarker, with: "")
+            .replacingOccurrences(of: endMarker, with: "")
+        return (text, match)
+    }
+
     func search(_ query: String, inThread threadId: String, limit: Int) async throws -> [SearchHit] {
         let resultLimit = min(limit, 100)
         guard resultLimit > 0 else { return [] }
@@ -275,18 +320,10 @@ public struct NativeDesktopFleetSource: Sendable {
         let thread = try await database.loadThread(id: threadId)
         try Task.checkCancellation()
         return matches.map { message, highlighted in
-            var match = NSRange(location: 0, length: 0)
-            if let start = highlighted.range(of: startMarker),
-               let end = highlighted.range(of: endMarker, range: start.upperBound..<highlighted.endIndex) {
-                match = NSRange(
-                    location: highlighted[..<start.lowerBound].utf16.count,
-                    length: highlighted[start.upperBound..<end.lowerBound].utf16.count
-                )
-            }
-            let snippet = highlighted.replacingOccurrences(of: startMarker, with: "").replacingOccurrences(of: endMarker, with: "")
+            let snippet = Self.searchSnippet(highlighted, startMarker: startMarker, endMarker: endMarker)
             return SearchHit(
                 threadId: threadId, messageId: message.id, at: message.at, role: message.role, kind: message.kind,
-                snippet: snippet, matchStart: match.location, matchLength: match.length,
+                snippet: snippet.text, matchStart: snippet.match.location, matchLength: snippet.match.length,
                 botId: thread?.botId, name: thread?.title ?? "", from: message.from?.name, onActivePath: true
             )
         }

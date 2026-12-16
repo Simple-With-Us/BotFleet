@@ -13,7 +13,7 @@ public struct MacRootView: View {
 
     public init() {}
 
-    public var body: some View {
+    private var navigation: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             MacSidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
@@ -40,6 +40,19 @@ public struct MacRootView: View {
             }
         }
         .navigationTitle(session.activeTitle)
+    }
+
+    private var searchFleetAction: (() -> Void)? {
+        guard session.canPresentFleetSearch else { return nil }
+        return { session.presentFleetSearch() }
+    }
+
+    public var body: some View {
+        navigation
+        .focusedSceneValue(\.searchFleet, searchFleetAction)
+        .sheet(item: $session.fleetSearchPresentation) { target in
+            MacFleetSearchView(target: target)
+        }
         .sheet(isPresented: $session.isPresentingChatFiles) {
             if let connection = session.chatFileConnection {
                 MacChatFileLibraryView(connection: connection)
@@ -1011,6 +1024,8 @@ struct MacDetailChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let target = session.composerTarget {
+                let fleetMatch = session.visibleFleetSearchMatch
+                let showingMatch = fleetMatch != nil || visibleFindTarget != nil
                 let inputText = Binding(
                     get: { session.composerDraft(for: target).text },
                     set: { session.setComposerText($0, for: target) }
@@ -1026,10 +1041,13 @@ struct MacDetailChatView: View {
                                   documentTarget?.refersToSameDocument(as: target) != true else { return }
                             documentTarget = target
                         }
-                        .opacity(visibleFindTarget == nil ? 1 : 0)
-                        .allowsHitTesting(visibleFindTarget == nil)
-                        .accessibilityHidden(visibleFindTarget != nil)
-                        if let target = visibleFindTarget {
+                        .opacity(showingMatch ? 0 : 1)
+                        .allowsHitTesting(!showingMatch)
+                        .accessibilityHidden(showingMatch)
+                        if let fleetMatch {
+                            fleetMatchContent(fleetMatch)
+                                .id(fleetMatch.id)
+                        } else if let target = visibleFindTarget {
                             MacConversationFindView(target: target, focusRequest: findRequest, inputFocus: $inputFocus) {
                                 closeFind(restoreFocus: true)
                             }
@@ -1100,6 +1118,14 @@ struct MacDetailChatView: View {
         .onChange(of: session.composerTarget) { _, _ in
             documentTarget = nil
             closeFind(restoreFocus: false)
+            if session.visibleFleetSearchMatch == nil { session.closeFleetSearchMatch() }
+        }
+        .onChange(of: session.visibleFleetSearchMatch?.id) { _, matchID in
+            if matchID == nil {
+                session.closeFleetSearchMatch()
+            } else {
+                closeFind(restoreFocus: false)
+            }
         }
         .onChange(of: visibleDocumentTarget) { _, target in
             if target == nil { documentTarget = nil }
@@ -1108,12 +1134,28 @@ struct MacDetailChatView: View {
             if !connected {
                 documentTarget = nil
                 closeFind(restoreFocus: false)
+                session.closeFleetSearchMatch()
             }
         }
     }
 
+    private func fleetMatchContent(_ match: MacSession.FleetSearchMatch) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Button("Back to Conversation", action: session.closeFleetSearchMatch)
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(10)
+            Divider()
+            MacConversationMatchContext(messages: match.messages, matchId: match.hit.messageId, senderName: match.hit.name)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
     private func requestFind() {
         guard session.canFindConversation, let target = session.composerTarget else { return }
+        session.closeFleetSearchMatch()
         if findTarget != target { previousFocus = inputFocus }
         findTarget = target
         findRequest = UUID()

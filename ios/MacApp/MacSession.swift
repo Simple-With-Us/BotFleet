@@ -97,6 +97,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
     @Published var isPresentingChatFiles = false
+    @Published var fleetSearchPresentation: FleetSearchTarget?
+    @Published private var fleetSearchMatch: FleetSearchMatch?
     @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
     private var historicalImageCache: [String: Data] = [:]
     @Published public var isSending: Bool = false
@@ -5265,5 +5267,193 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func isAllowedPackageLink(_ rawUrl: String) -> Bool {
         PackageLinkAllowlist.packageUrlFromDeepLink(rawUrl) != nil
+    }
+}
+
+// MARK: - Fleet Search
+
+extension MacSession {
+    struct FleetSearchTarget: Equatable, Identifiable {
+        let generation: UUID
+        let host: MacComposerHost
+        var id: UUID { generation }
+    }
+
+    struct FleetSearchChat: Identifiable {
+        let id: SidebarSelection
+        let name: String
+    }
+
+    struct FleetSearchMatch: Identifiable {
+        let id = UUID()
+        let target: ComposerTarget
+        let hit: SearchHit
+        let messages: [Message]
+    }
+
+    var fleetSearchTarget: FleetSearchTarget? {
+        guard status.isConnected, let composerHost,
+              (nativeChat != nil && nativeStore != nil) || harnessClient != nil else { return nil }
+        return FleetSearchTarget(generation: connectionGeneration, host: composerHost)
+    }
+
+    var canPresentFleetSearch: Bool {
+        fleetSearchTarget != nil && fleetSearchPresentation == nil && !isPresentingChatFiles
+    }
+
+    func presentFleetSearch() {
+        guard canPresentFleetSearch else { return }
+        fleetSearchPresentation = fleetSearchTarget
+    }
+
+    func namedFleetChats(matching query: String, target: FleetSearchTarget) -> [FleetSearchChat] {
+        guard fleetSearchTarget == target, !query.isEmpty, query.utf8.count <= 512 else { return [] }
+        let chats = state.bots.map { FleetSearchChat(id: .bot($0.id), name: $0.name) }
+            + state.rooms.map { FleetSearchChat(id: .room($0.id), name: $0.name) }
+        let counts = Dictionary(grouping: chats, by: \.id).mapValues(\.count)
+        return Array(chats.filter { counts[$0.id] == 1 && $0.name.localizedStandardContains(query) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            .prefix(30))
+    }
+
+    func searchFleetMessages(_ query: String, target: FleetSearchTarget) async throws -> [SearchHit] {
+        try Task.checkCancellation()
+        guard fleetSearchTarget == target else { throw CancellationError() }
+        guard query.count >= 2, query.utf8.count <= 512 else { return [] }
+        let hits: [SearchHit]
+        if target.host == .nativeThisMac, let nativeStore {
+            hits = try await NativeDesktopFleetSource(database: nativeStore).searchFleet(query, limit: 40)
+        } else if let harnessClient {
+            hits = try await harnessClient.search(query, limit: 40)
+        } else {
+            throw ConversationFindError.disconnected
+        }
+        try Task.checkCancellation()
+        guard fleetSearchTarget == target else { throw CancellationError() }
+        return hits.filter { ownsFleetSearchHit($0, target: target) }
+    }
+
+    func ownsFleetSearchHit(_ hit: SearchHit, target: FleetSearchTarget) -> Bool {
+        fleetSearchTarget == target && fleetSearchConversation(for: hit, target: target) != nil
+    }
+
+    func fleetSearchContext(_ hit: SearchHit, target: FleetSearchTarget) async throws -> FleetSearchMatch {
+        try Task.checkCancellation()
+        guard fleetSearchTarget == target else { throw CancellationError() }
+        guard let conversation = fleetSearchConversation(for: hit, target: target) else {
+            throw ConversationFindError.missingMessage
+        }
+        let page: ThreadPage
+        if target.host == .nativeThisMac, let nativeChat {
+            page = try await nativeChat.transcript(threadId: hit.threadId, around: hit.messageId, limit: 25)
+        } else if let harnessClient {
+            page = try await harnessClient.messages(threadId: hit.threadId, around: hit.messageId, limit: 25)
+        } else {
+            throw ConversationFindError.disconnected
+        }
+        try Task.checkCancellation()
+        guard fleetSearchTarget == target else { throw CancellationError() }
+        guard fleetSearchConversation(for: hit, target: target) == conversation,
+              page.messages.filter({ $0.id.utf8.elementsEqual(hit.messageId.utf8) }).count == 1 else {
+            throw ConversationFindError.missingMessage
+        }
+        return FleetSearchMatch(target: conversation, hit: hit, messages: page.messages)
+    }
+
+    @discardableResult
+    func openFleetSearchChat(_ id: SidebarSelection, target: FleetSearchTarget) -> Bool {
+        guard fleetSearchTarget == target else { return false }
+        let threadID: String
+        switch id {
+        case .bot(let id):
+            guard let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(id.utf8) }) else { return false }
+            threadID = bot.threadId
+        case .room(let id):
+            guard let room = state.rooms.first(where: { $0.id.utf8.elementsEqual(id.utf8) }) else { return false }
+            threadID = room.threadId
+        }
+        guard let conversation = fleetSearchConversation(id, threadID: threadID, target: target) else { return false }
+        closeFleetSearchMatch()
+        return showFleetSearchConversation(conversation)
+    }
+
+    func canOpenFleetSearchMatch(_ match: FleetSearchMatch, target: FleetSearchTarget) -> Bool {
+        guard fleetSearchTarget == target, fleetSearchConversation(for: match.hit, target: target) == match.target else {
+            return false
+        }
+        if case .room(let id) = match.target.destination {
+            return state.rooms.contains {
+                $0.id.utf8.elementsEqual(id.utf8) && $0.threadId.utf8.elementsEqual(match.target.threadId.utf8)
+            }
+        }
+        return true
+    }
+
+    func openFleetSearchMatch(_ match: FleetSearchMatch, target: FleetSearchTarget) -> Bool {
+        guard canOpenFleetSearchMatch(match, target: target), showFleetSearchConversation(match.target) else { return false }
+        fleetSearchMatch = match
+        return true
+    }
+
+    var visibleFleetSearchMatch: FleetSearchMatch? {
+        guard let match = fleetSearchMatch, let target = fleetSearchTarget, match.target == composerTarget,
+              canOpenFleetSearchMatch(match, target: target) else { return nil }
+        return match
+    }
+
+    func closeFleetSearchMatch() { fleetSearchMatch = nil }
+
+    private func showFleetSearchConversation(_ target: ComposerTarget) -> Bool {
+        if composerTarget == target { return true }
+        // Opening a viewed conversation leaves the server task and stored draft in place.
+        waitingThreadPin.clear()
+        selectedThreadId = nil
+        selection = target.destination
+        if case .bot = target.destination { selectedThreadId = target.threadId }
+        syncViewedThreadPin()
+        return composerTarget == target
+    }
+
+    private func fleetSearchConversation(for hit: SearchHit, target: FleetSearchTarget) -> ComposerTarget? {
+        guard (1...512).contains(hit.messageId.utf8.count), !hit.messageId.utf8.contains(0) else { return nil }
+        let owner: SidebarSelection
+        switch (hit.botId, hit.groupId) {
+        case (.some(let id), nil): owner = .bot(id)
+        case (nil, .some(let id)): owner = .room(id)
+        default: return nil
+        }
+        return fleetSearchConversation(owner, threadID: hit.threadId, target: target)
+    }
+
+    private func fleetSearchConversation(
+        _ owner: SidebarSelection, threadID: String, target: FleetSearchTarget
+    ) -> ComposerTarget? {
+        guard Self.isTranscriptRouteID(threadID) else { return nil }
+        let botOwners = state.bots.filter { MacThreadList.lists(threadID, of: $0) }
+        let roomOwners = state.rooms.filter {
+            $0.threadId == threadID || $0.tasks?.contains(where: { $0.threadId == threadID }) == true
+        }
+        guard botOwners.count + roomOwners.count == 1 else { return nil }
+        switch owner {
+        case .bot(let id):
+            guard let bot = botOwners.first, bot.id.utf8.elementsEqual(id.utf8),
+                  state.bots.filter({ $0.id == id }).count == 1,
+                  Self.matchesFleetSearchThread(threadID, primary: bot.threadId, tasks: bot.tasks) else { return nil }
+        case .room(let id):
+            guard let room = roomOwners.first, room.id.utf8.elementsEqual(id.utf8),
+                  state.rooms.filter({ $0.id == id }).count == 1,
+                  Self.matchesFleetSearchThread(threadID, primary: room.threadId, tasks: room.tasks) else { return nil }
+        }
+        let address = MacComposerDraftAddress(host: target.host, destination: owner, threadId: threadID)
+        return ComposerTarget(generation: target.generation, address: address)
+    }
+
+    private static func matchesFleetSearchThread(_ threadID: String, primary: String, tasks: [BotTask]?) -> Bool {
+        let entries = (tasks ?? []).filter { $0.threadId == threadID }
+        guard entries.count <= 1, entries.allSatisfy({ $0.threadId.utf8.elementsEqual(threadID.utf8) }) else {
+            return false
+        }
+        if primary == threadID { return primary.utf8.elementsEqual(threadID.utf8) }
+        return !entries.isEmpty
     }
 }
