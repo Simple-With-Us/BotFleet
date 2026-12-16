@@ -450,6 +450,20 @@ public struct NativeDesktopChat: Sendable {
         await source.settledFrames(threadId: threadId)
     }
 
+    /// A locally submitted room can store the user row before teardown
+    /// interrupts its reply. The generated attachment paths make this prompt
+    /// unique, so an exact row is a receipt for the original draft.
+    public func hasStoredAttachmentPrompt(_ prompt: String, threadId: String) async throws -> Bool {
+        var page = try await database.loadRecentMessages(forThread: threadId)
+        while true {
+            if page.messages.contains(where: {
+                $0.role == "user" && $0.threadId.utf8.elementsEqual(threadId.utf8) && $0.content.utf8.elementsEqual(prompt.utf8)
+            }) { return true }
+            guard page.hasMore, let oldest = page.messages.first else { return false }
+            page = try await database.loadOlderMessages(forThread: threadId, before: oldest.id)
+        }
+    }
+
     /// Makes a room in the native store, so File > New Room... works on a
     /// Mac that runs the app's own engine.
     public func createRoom(
