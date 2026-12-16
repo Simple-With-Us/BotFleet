@@ -3,6 +3,7 @@
 // The old TaskPicker was a single bubble that hid every other conversation
 // behind a menu. Active threads now sit in a top tab bar: click to switch,
 // double-click or right-click to rename, plus to start a fresh one.
+import { keepCompositionKey } from "@/lib/composition-key";
 import { useEffect, useRef, useState } from "react";
 import { GitMerge, Plus, X } from "lucide-react";
 import { useStore, formatTime, getConversationMode, getRoomTerminology, type Bot, type Group, type Task } from "@/state/store";
@@ -128,7 +129,8 @@ export function ConversationThreadTabs({
                   onChange={(e) => setDraft(e.target.value)}
                   onBlur={() => commitRename(task.threadId, true)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    if (keepCompositionKey(e)) return;
+                    if (e.key === "Enter") {
                       e.preventDefault();
                       commitRename(task.threadId, true);
                     }

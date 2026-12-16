@@ -29,6 +29,7 @@ import {
   DEFAULT_TURN_LOOP_BUDGET,
   runTurnLoop,
   type ChatMessage,
+  type ChatToolCall,
   type TurnLoopBudget,
   type TurnLoopDeps,
   type TurnUsage,
@@ -37,15 +38,16 @@ import {
 import { httpErrorFor } from "./chat-completions/errors.ts";
 import { toTurnUsage } from "./chat-completions/usage.ts";
 import { capReplayedTranscript } from "./chat-completions/replay-cap.ts";
+import { readCompletionSse, type CompletionSseFrame } from "./chat-completions/sse.ts";
+import { fetchLmStudioContextWindows, LmStudioContextLengthSchema } from "./lm-studio-context.ts";
+import { fetchProviderModels } from "./model-discovery.ts";
 import {
   cancelProviderBody,
   fetchProvider,
   PROVIDER_COMPLETION_MAX_BYTES,
   PROVIDER_ERROR_MAX_BYTES,
-  PROVIDER_MODELS_MAX_BYTES,
   ProviderRedirectError,
   readProviderJson,
-  readProviderSseLines,
   readProviderText,
   requireDirectProviderResponse,
 } from "./provider-http.ts";
@@ -71,6 +73,72 @@ const UpstreamResponseSchema = z.object({
   status: z.number().int().min(200).max(599),
   statusText: z.string(),
 });
+const DiscoveredModelSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().optional().catch(undefined),
+  max_context_length: LmStudioContextLengthSchema,
+});
+
+// Vendors add fields to these envelopes, including to usage and tool deltas.
+// Validate the fields we use and retain metadata we do not interpret.
+const CompletionToolDeltaSchema = z.looseObject({
+  index: z.number().int().nonnegative().nullish(),
+  id: z.string().nullish(),
+  type: z.literal("function").nullish(),
+  function: z.looseObject({
+    name: z.string().nullish(),
+    arguments: z.string().nullish(),
+  }).nullish(),
+});
+const CompletionMessageSchema = z.looseObject({
+  content: z.string().nullish(),
+  reasoning_content: z.string().nullish(),
+  tool_calls: z.array(CompletionToolDeltaSchema).nullish(),
+});
+const CompletionErrorSchema = z.looseObject({
+  code: z.union([z.string(), z.number()]).nullish(),
+  status: z.union([z.string(), z.number()]).nullish(),
+});
+const CompletionFrameSchema = z.looseObject({
+  choices: z.array(z.looseObject({
+    delta: CompletionMessageSchema.nullish(),
+    message: CompletionMessageSchema.nullish(),
+  }).nullable()).nullish(),
+  usage: z.looseObject({
+    prompt_tokens: z.number().nullish(),
+    completion_tokens: z.number().nullish(),
+    prompt_cache_hit_tokens: z.number().nullish(),
+    prompt_tokens_details: z.looseObject({ cached_tokens: z.number().nullish() }).nullish(),
+    completion_tokens_details: z.looseObject({
+      reasoning_tokens: z.union([z.number(), z.string()]).nullish(),
+    }).nullish(),
+  }).nullish(),
+  error: z.union([z.string(), CompletionErrorSchema]).nullish(),
+});
+const ProviderHttpStatusSchema = z.number().int().min(400).max(599);
+// Each registered tool owns its argument names. Require an object before
+// dispatch, so malformed or truncated JSON cannot become an empty tool call.
+const CompletionToolArgumentsSchema = z.looseObject({});
+
+function throwCompletionError(error: NonNullable<z.infer<typeof CompletionFrameSchema>["error"]>): never {
+  const parsed = CompletionErrorSchema.safeParse(error);
+  if (parsed.success) {
+    const code = ProviderHttpStatusSchema.safeParse(parsed.data.code);
+    if (code.success) throw httpErrorFor(code.data, "");
+    const status = ProviderHttpStatusSchema.safeParse(parsed.data.status);
+    if (status.success) throw httpErrorFor(status.data, "");
+  }
+  // Error frames can include private request material.
+  throw new Error("upstream reported a completion error");
+}
+
+function hasCompleteToolArguments(raw: string): boolean {
+  try {
+    return CompletionToolArgumentsSchema.safeParse(JSON.parse(raw)).success;
+  } catch {
+    return false;
+  }
+}
 const LOCAL_MODEL_PROBE_INTERVAL_MS = 30_000;
 const LOCAL_MODEL_PROBE_TIMEOUT_MS = 5_000;
 const LOCAL_MODEL_PROBE_MISSES = 3;
@@ -446,7 +514,7 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
     ): Promise<{
       text: string;
       reasoning: string;
-      tool_calls?: any[];
+      tool_calls?: ChatToolCall[];
       usage: TurnUsage | null;
     }> => {
       const bodyPayload: any = { model, messages, stream: opts.stream, ...(opts.stream ? { stream_options: { include_usage: true } } : {}) };
@@ -548,35 +616,34 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
       // headers are progress too: the socket answered
       noteByte();
       if (!opts.stream) {
-        const json: any = await readProviderJson(res, PROVIDER_COMPLETION_MAX_BYTES);
+        const jsonBody = await readProviderJson(res, PROVIDER_COMPLETION_MAX_BYTES).catch((error: Error) => {
+          if (error instanceof SyntaxError) throw new Error("upstream returned an invalid completion");
+          throw error;
+        });
+        const parsed = CompletionFrameSchema.safeParse(jsonBody);
+        if (!parsed.success) throw new Error("upstream returned an invalid completion");
+        const json = parsed.data;
+        if (json.error != null) throwCompletionError(json.error);
         const msg = json.choices?.[0]?.message;
-        const mainContent = typeof msg?.content === "string" ? msg.content : "";
-        const reasoningContent = typeof msg?.reasoning_content === "string" ? msg.reasoning_content : "";
         return {
-          text: mainContent,
-          reasoning: reasoningContent,
-          tool_calls: msg?.tool_calls,
+          text: msg?.content ?? "",
+          reasoning: msg?.reasoning_content ?? "",
           usage: json.usage ? toTurnUsage(json.usage) : null,
         };
       }
       let text = "";
       let reasoning = "";
       let usage: TurnUsage | null = null;
-      let streamToolCalls: any[] = [];
-      const takeSseLine = (line: string) => {
-        if (!line.startsWith("data:")) return;
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") return;
-        let chunk: any;
-        try {
-          chunk = JSON.parse(data);
-        } catch {
-          return;
-        }
+      let discardedFrame = false;
+      const streamToolCalls = new Map<number, ChatToolCall>();
+      const takeFrame = (frame: CompletionSseFrame) => {
+        const parsed = CompletionFrameSchema.safeParse(frame);
+        if (!parsed.success) throw new Error("upstream returned an invalid completion frame");
+        const chunk = parsed.data;
         const delta = chunk.choices?.[0]?.delta;
-        const contentDelta = typeof delta?.content === "string" ? delta.content : undefined;
-        const reasoningDelta = typeof delta?.reasoning_content === "string" ? delta.reasoning_content : undefined;
-        const toolCallsDelta = Array.isArray(delta?.tool_calls) ? delta.tool_calls : undefined;
+        const contentDelta = delta?.content;
+        const reasoningDelta = delta?.reasoning_content;
+        const toolCallsDelta = delta?.tool_calls;
 
         if (reasoningDelta) {
           reasoning += reasoningDelta;
@@ -589,36 +656,46 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
         if (toolCallsDelta) {
           for (const tc of toolCallsDelta) {
             const tcIndex = tc.index ?? 0;
-            if (!streamToolCalls[tcIndex]) {
-              streamToolCalls[tcIndex] = { id: "", type: "function", function: { name: "", arguments: "" } };
-            }
+            const call: ChatToolCall = streamToolCalls.get(tcIndex)
+              ?? { id: "", type: "function", function: { name: "", arguments: "" } };
             // Only the arguments stream in fragments.  A provider that
             // repeats the id and the name on every chunk — several do — used
             // to accumulate `call_acall_acall_a` and `bashbashbash`, so the
             // settled call could never be matched to the step it opened.
-            if (tc.id && !streamToolCalls[tcIndex].id) streamToolCalls[tcIndex].id = tc.id;
-            if (tc.function?.name && !streamToolCalls[tcIndex].function.name) {
-              streamToolCalls[tcIndex].function.name = tc.function.name;
+            const name = tc.function?.name;
+            if ((tc.id && call.id && tc.id !== call.id) || (name && call.function.name && name !== call.function.name)) {
+              throw new Error("upstream returned conflicting tool call fragments");
             }
-            if (tc.function?.arguments) streamToolCalls[tcIndex].function.arguments += tc.function.arguments;
+            if (tc.id) call.id = tc.id;
+            if (name) call.function.name = name;
+            if (tc.function?.arguments) call.function.arguments += tc.function.arguments;
+            streamToolCalls.set(tcIndex, call);
           }
         }
         if (chunk.usage) {
           usage = toTurnUsage(chunk.usage);
           opts.onUsage?.(usage);
         }
-        if (chunk.error) {
-          const status = chunk.error.code ?? chunk.error.status;
-          // Error frames may contain request material.  Keep the status,
-          // never the upstream body, in the user-visible failure.
-          if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599) {
-            throw httpErrorFor(status, "");
-          }
-          throw new Error("upstream reported a streaming error");
-        }
+        if (chunk.error != null) throwCompletionError(chunk.error);
       };
-      await readProviderSseLines(res.body, takeSseLine, noteByte);
-      return { text, reasoning, usage, tool_calls: streamToolCalls.length > 0 ? streamToolCalls : undefined };
+      if (!res.body) throw new Error("upstream returned no streaming response");
+      await readCompletionSse(res.body, {
+        signal, onBytes: noteByte, onFrame: takeFrame,
+        onInvalidFrame: () => { discardedFrame = true; },
+      });
+      // Text streams can recover from stray data, but a discarded object could
+      // have supplied tool arguments. Never dispatch from that partial stream.
+      if (discardedFrame && streamToolCalls.size) throw new Error("upstream returned malformed data during a tool call");
+      const toolCalls = [...streamToolCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
+      const ids = new Set<string>();
+      for (const call of toolCalls) {
+        if (!call.id.trim() || !call.function.name.trim() || ids.has(call.id)
+            || !hasCompleteToolArguments(call.function.arguments)) {
+          throw new Error("upstream returned an incomplete or invalid tool call");
+        }
+        ids.add(call.id);
+      }
+      return { text, reasoning, usage, tool_calls: toolCalls.length > 0 ? toolCalls : undefined };
       } finally {
         stopWatching();
       }
@@ -627,43 +704,39 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
     const fetchModels = async (): Promise<void> => {
       if (config.models && config.models.length > 0) return;
       if (!apiKey && !isCustomInstance) return;
-      try {
-        const headers: Record<string, string> = {};
-        if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-        const res = await fetchProvider(`${config.url}/models`, {
-          headers,
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (!res.ok) {
-          cancelProviderBody(res);
-          return;
-        }
-        const json: any = await readProviderJson(res, PROVIDER_MODELS_MAX_BYTES);
-        const rows: Array<{ id?: unknown; name?: unknown }> = Array.isArray(json)
-          ? json
-          : Array.isArray(json?.data)
-            ? json.data
-            : [];
-        const seen = new Set<string>();
-        const options: ModelCatalog["options"] = [];
-        for (const row of rows) {
-          const id = typeof row.id === "string" ? row.id : "";
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-          const label =
-            typeof row.name === "string" && row.name.trim()
-              ? row.name
-              : id;
-          options.push({ id, label });
-        }
-        if (options.length) {
-          catalog = stampMaxOutput({ default: options[0].id, options });
-        }
-      } catch {
-        // keep DEFAULT_MODELS — never fail the instance on a catalog miss
+      // The configured /models endpoint may already supply native v0 data.
+      // On the standard local LM Studio listener, also ask for the loaded
+      // instance settings. Arbitrary compatible hosts get only their /models read.
+      const localUrl = localEndpoint ? new URL(config.url) : undefined;
+      const isStandardLmStudio = localUrl?.port === "1234" && localUrl.pathname === "/v1" &&
+        /^https?:$/.test(localUrl.protocol) && !localUrl.username && !localUrl.password && !localUrl.search && !localUrl.hash;
+      const metadataSignal = isStandardLmStudio ? AbortSignal.timeout(8_000) : undefined;
+      const compatible = await fetchProviderModels({ baseUrl: config.url, apiKey });
+      if (!compatible.ok || !compatible.rows?.length) return;
+      const native = isStandardLmStudio && metadataSignal && !metadataSignal.aborted
+        ? await fetchLmStudioContextWindows(localUrl, apiKey, metadataSignal)
+        : undefined;
+      const previous = new Map(catalog.options.map((option) => [option.id, option.contextWindow]));
+      const seen = new Set<string>();
+      const options: ModelCatalog["options"] = [];
+      for (const candidate of compatible.rows) {
+        const row = DiscoveredModelSchema.safeParse(candidate).data;
+        if (!row || seen.has(row.id)) continue;
+        const { id } = row;
+        seen.add(id);
+        const option: ModelCatalog["options"][number] = { id, label: row.name?.trim() ? row.name : id };
+        const contextWindow = native?.get(id) ?? row.max_context_length ?? previous.get(id);
+        if (contextWindow !== undefined) option.contextWindow = contextWindow;
+        options.push(option);
       }
+      if (options.length) catalog = stampMaxOutput({ default: options[0].id, options });
     };
-    if (apiKey || isCustomInstance) void fetchModels();
+    if (apiKey || isCustomInstance) {
+      void fetchModels().catch(() => {
+        // Keep the existing catalog and avoid logging provider request material.
+        console.warn("[openai-compat] Initial model discovery failed.");
+      });
+    }
 
     const sendTurn = async (turn: SendTurnInput) => {
       const { threadId } = turn;

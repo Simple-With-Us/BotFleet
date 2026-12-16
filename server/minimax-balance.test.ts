@@ -362,11 +362,23 @@ describe("getMiniMaxBalance", () => {
     const result = await mod.getMiniMaxBalance("sk-api-bad", "https://api.minimax.io");
     expect(result.error).toBe("HTTP 401");
     expect(result.source).toBe("unavailable");
+    expect(result.httpStatus).toBe(401);
+  });
+
+  it("reports a throttled token-plan read without applying an account cap", async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ available_amount: 0 }, { status: 429 }));
+    const mod = await loadModule();
+    const result = await mod.getMiniMaxBalance("fixture-only", "https://minimax.example.test");
+    expect(result).toMatchObject({
+      source: "unavailable", status: "unknown", capExists: false, httpStatus: 429,
+      error: "MiniMax is rate limiting usage requests (HTTP 429).",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it.each([
     { status: 200, error: "malformed response" },
-    { status: 429, error: "HTTP 429" },
+    { status: 429, error: "MiniMax is rate limiting usage requests (HTTP 429)." },
   ])("cancels a rejected balance body (HTTP $status)", async ({ status, error }) => {
     const cancel = vi.fn();
     fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({

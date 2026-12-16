@@ -1,3 +1,4 @@
+import { keepCompositionKey } from "@/lib/composition-key";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 
@@ -84,6 +85,7 @@ export function ChatFindBar({ threadId, onClose }: { threadId: string; onClose: 
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
+            if (keepCompositionKey(event)) return;
             if (event.key === "Escape") {
               event.preventDefault();
               onClose();

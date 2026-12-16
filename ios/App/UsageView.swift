@@ -235,7 +235,12 @@ struct UsageView: View {
             }
             .padding(.vertical, 2)
         }
-        if let balance = snapshot.deepseek, balance.balanceUsd != nil {
+        let balanceReadRateLimited = snapshot.deepseek?.isReadRateLimited == true
+        if balanceReadRateLimited {
+            Text("DeepSeek is temporarily limiting balance checks.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else if let balance = snapshot.deepseek, balance.balanceUsd != nil {
             LabeledContent("DeepSeek Balance", value: balance.line)
         }
         if let notice {
@@ -243,7 +248,7 @@ struct UsageView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
-        if groups.isEmpty && snapshot.cooldowns.isEmpty && held.isEmpty && notice == nil {
+        if groups.isEmpty && snapshot.cooldowns.isEmpty && held.isEmpty && notice == nil && !balanceReadRateLimited {
             Text("No usage limits reported yet.")
                 .foregroundStyle(.secondary)
         }
