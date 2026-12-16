@@ -13,6 +13,7 @@ test("requires all four exact hard kernel limits before the fixture can run", ()
   for (const [file, value] of [
     ["cpu.max", "max 100000"], ["cpu.max", "20000 100000"], ["cpu.max", "0 0"], ["cpu.max", "9007199254740992 100000"],
     ["memory.max", "max"], ["memory.max", "101711872"], ["memory.swap.max", "1"], ["pids.max", "max"], ["pids.max", "9"],
+    ["memory.max", 100663296], ["pids.max", ["8"]], ["cpu.max", ["10000 100000"]],
   ]) {
     assert.throws(() => validateLimits({ ...limits, [file]: value }), /kernel number|quota|fixed limits/);
   }

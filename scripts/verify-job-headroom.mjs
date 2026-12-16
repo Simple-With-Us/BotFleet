@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { z } from "zod";
 
 import { DEFAULT_ADMISSION } from "../server/jobs/admission.ts";
 import { readExitFile, spawnJobProcess } from "../server/jobs/runner.ts";
@@ -18,16 +19,22 @@ const EXERCISE = "--exercise-isolated-job";
 const UNIT_NAME = /^botfleet-job-headroom-[a-f0-9-]{36}\.service$/;
 const USAGE = `Usage: node scripts/verify-job-headroom.mjs ${EXERCISE}`;
 
+const kernelUnsigned = z.string().regex(/^\d+$/).transform(Number).refine(Number.isSafeInteger);
+const cpuLimit = z.string().regex(/^\d+ \d+$/);
+
 function uint(raw) {
-  if (typeof raw !== "string" || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+  const parsed = kernelUnsigned.safeParse(raw);
+  if (!parsed.success) {
     throw new Error("Missing or invalid kernel number");
   }
-  return Number(raw);
+  return parsed.data;
 }
 
 export function validateLimits(limits) {
-  const cpu = /^(\d+) (\d+)$/.exec(limits["cpu.max"] ?? "");
-  if (!cpu || uint(cpu[1]) === 0 || uint(cpu[2]) === 0 || BigInt(cpu[1]) * 100n !== BigInt(cpu[2]) * BigInt(CPU_QUOTA_PERCENT)) {
+  const cpu = cpuLimit.safeParse(limits["cpu.max"]);
+  if (!cpu.success) throw new Error("Invalid fixture CPU quota");
+  const [quota, period] = cpu.data.split(" ").map(uint);
+  if (quota === 0 || period === 0 || BigInt(quota) * 100n !== BigInt(period) * BigInt(CPU_QUOTA_PERCENT)) {
     throw new Error("Fixture CPU quota differs from its fixed 10% limit");
   }
   if (uint(limits["memory.max"]) !== MEMORY_LIMIT_BYTES || uint(limits["memory.swap.max"]) !== 0 || uint(limits["pids.max"]) !== PID_LIMIT) {
