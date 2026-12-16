@@ -21,12 +21,24 @@ public struct NativeMacQueuedSend: Identifiable, Sendable {
     public let at: Double
     public let state: State
     public let failureMessage: String?
+    public let revision: Int64
 
     static let messageIDPrefix = "queued-mac-"
     static let interruptedCopy = "This Mac couldn’t confirm how this turn ended.\u{00A0} Review the conversation before sending again."
 
     static func messageID(for submissionID: UUID) -> String {
         messageIDPrefix + submissionID.uuidString.lowercased()
+    }
+
+    func matchesWaiting(_ expected: Self) -> Bool {
+        state == .waiting && expected.state == .waiting
+            && revision == expected.revision && submissionID == expected.submissionID
+            && id.utf8.elementsEqual(expected.id.utf8)
+            && botId.utf8.elementsEqual(expected.botId.utf8)
+            && threadId.utf8.elementsEqual(expected.threadId.utf8)
+            && text.utf8.elementsEqual(expected.text.utf8)
+            && attachmentCount == expected.attachmentCount && at == expected.at
+            && failureMessage.map { Data($0.utf8) } == expected.failureMessage.map { Data($0.utf8) }
     }
 }
 
@@ -226,7 +238,8 @@ public actor NativeMacSendQueue {
                 id: row.id, submissionID: row.submissionID, botId: row.botId, threadId: row.threadId,
                 text: row.text, attachmentCount: row.attachmentCount, at: row.at, state: interrupted ? .interrupted : .blocked,
                 failureMessage: interrupted ? NativeMacQueuedSend.interruptedCopy
-                    : "This Mac could not update the queue.\u{00A0} Retry or remove this message."
+                    : "This Mac could not update the queue.\u{00A0} Retry or remove this message.",
+                revision: row.revision
             )
         }
     }
@@ -235,17 +248,15 @@ public actor NativeMacSendQueue {
         botId: String, threadId: String, text: String, attachments: [PendingChatAttachment],
         submissionID: UUID
     ) async throws -> NativeMacQueuedSend {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let split = ChatAttachments.split(text)
-        guard !text.utf8.contains(0), text.utf8.count <= CompanionFieldLimits.messageContent,
-              split.images.isEmpty, split.files.isEmpty, split.display == text,
-              !text.isEmpty || !attachments.isEmpty else { throw NativeMacQueueError.invalidPrompt }
+        let text = try Self.checkedText(text, hasAttachments: !attachments.isEmpty)
         try await start()
         try Task.checkCancellation()
         let id = NativeMacQueuedSend.messageID(for: submissionID)
         let digest = Self.digest(text: text, attachments: attachments)
         if let prior = try await database.loadNativeMacQueue(id: id) {
-            return try accepted(prior, botId: botId, threadId: threadId, text: text, digest: digest)
+            let row = try accepted(prior, botId: botId, threadId: threadId, text: text, digest: digest)
+            if row.state == .waiting { kick(botId: botId) }
+            return row
         }
         try await database.requireWritableDesktopThread(botId: botId, threadId: threadId)
         let store = await database.nativeMacQueueAttachmentStore()
@@ -276,7 +287,13 @@ public actor NativeMacSendQueue {
                                             [.committed, .interrupted, .settled].contains(state) {
                         try await database.loadMessage(id: id)?.content
                     } else { stored?.prompt }
-                    if acceptedPrompt?.utf8.elementsEqual(prompt.utf8) != true { await store.discard(batch) }
+                    // An edit can replace the text before we resolve a
+                    // lost receipt. The original files still belong to it.
+                    let accepted = ChatAttachments.split(acceptedPrompt ?? "")
+                    let usedPaths = Set((accepted.images + accepted.files).map { Data($0.utf8) })
+                    if batch.attachments.allSatisfy({ !usedPaths.contains(Data($0.path.utf8)) }) {
+                        await store.discard(batch)
+                    }
                 } catch {
                     // A subsequent retry will resolve the durable receipt.
                 }
@@ -288,6 +305,32 @@ public actor NativeMacSendQueue {
         if result.inserted { publish(.changed) }
         if row.state == .waiting { kick(botId: botId) }
         return row
+    }
+
+    /// Edit only the waiting revision displayed to the caller. The original
+    /// acceptance receipt and ordered attachment paths stay with this row.
+    @discardableResult
+    public func edit(_ expected: NativeMacQueuedSend, text: String) async throws -> Bool {
+        guard expected.state == .waiting else { return false }
+        try await start()
+        try Task.checkCancellation()
+        guard let record = try await database.loadNativeMacQueue(id: expected.id),
+              record.entry.matchesWaiting(expected) else { return false }
+        let attachments = try Self.originalAttachments(record)
+        let text = try Self.checkedText(text, hasAttachments: !attachments.isEmpty)
+        let prompt = ChatAttachments.composeMessage(text: text, attachments: attachments)
+        guard prompt.utf8.count <= CompanionFieldLimits.messageContent else { throw NativeMacQueueError.invalidPrompt }
+        if !attachments.isEmpty {
+            guard let store = await database.nativeMacQueueAttachmentStore() else { throw NativeMacQueueError.invalidAttachment }
+            try await store.validateQueuedFiles(attachments.map(\.path))
+        }
+        try Task.checkCancellation()
+        guard try await database.editNativeMacSend(record, text: text, prompt: prompt, authorization: authorization) else {
+            return false
+        }
+        publish(.changed)
+        kick(botId: expected.botId)
+        return true
     }
 
     @discardableResult
@@ -354,12 +397,13 @@ public actor NativeMacSendQueue {
               record.entry.threadId.utf8.elementsEqual(threadId.utf8), record.digest == digest,
               record.entry.state != .cancelled else { throw NativeMacQueueError.conflict }
         let row = record.entry
-        // A settled entry retains only the receipt metadata and digest.
-        // Echo the caller's verified text without keeping a second copy.
-        guard [.committed, .interrupted, .settled].contains(row.state) else { return row }
+        // The digest always describes the initial submission. Echo that
+        // text so a lost acceptance reply can be recovered after any edit.
         return NativeMacQueuedSend(
             id: row.id, submissionID: row.submissionID, botId: row.botId, threadId: row.threadId,
-            text: text, attachmentCount: row.attachmentCount, at: row.at, state: row.state, failureMessage: nil
+            text: text, attachmentCount: row.attachmentCount, at: row.at, state: row.state,
+            failureMessage: [.committed, .interrupted, .settled].contains(row.state) ? nil : row.failureMessage,
+            revision: row.revision
         )
     }
 
@@ -474,6 +518,42 @@ public actor NativeMacSendQueue {
         guard !paths.isEmpty else { return }
         guard let store = await database.nativeMacQueueAttachmentStore() else { throw NativeMacQueueError.invalidAttachment }
         try await store.validateQueuedFiles(paths)
+    }
+
+    private static func checkedText(_ text: String, hasAttachments: Bool) throws -> String {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let split = ChatAttachments.split(text)
+        guard !text.utf8.contains(0), text.utf8.count <= CompanionFieldLimits.messageContent,
+              split.images.isEmpty, split.files.isEmpty, split.display.utf8.elementsEqual(text.utf8),
+              !text.isEmpty || hasAttachments else { throw NativeMacQueueError.invalidPrompt }
+        return text
+    }
+
+    private static func originalAttachments(_ record: NativeMacQueueRecord) throws -> [ChatPromptAttachment] {
+        let text = record.entry.text
+        guard let checked = try? checkedText(text, hasAttachments: record.entry.attachmentCount > 0),
+              checked.utf8.elementsEqual(text.utf8) else {
+            throw NativeMacQueueError.invalidAttachment
+        }
+        if record.entry.attachmentCount == 0 {
+            guard record.prompt.utf8.elementsEqual(text.utf8) else { throw NativeMacQueueError.invalidAttachment }
+            return []
+        }
+        let prefix = text.isEmpty ? "" : text + "\n\n"
+        guard record.prompt.utf8.starts(with: prefix.utf8) else { throw NativeMacQueueError.invalidAttachment }
+        let suffix = String(decoding: record.prompt.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
+        let markers = suffix.components(separatedBy: "\n\n")
+        guard markers.count == record.entry.attachmentCount else { throw NativeMacQueueError.invalidAttachment }
+        let attachments = try markers.map { marker in
+            let split = ChatAttachments.split(marker)
+            guard split.display.isEmpty, split.images.count + split.files.count == 1,
+                  let path = split.images.first ?? split.files.first else { throw NativeMacQueueError.invalidAttachment }
+            return ChatPromptAttachment(kind: split.images.isEmpty ? .file : .image, path: path)
+        }
+        guard Set(attachments.map { Data($0.path.utf8) }).count == attachments.count,
+              ChatAttachments.composeMessage(text: text, attachments: attachments).utf8.elementsEqual(record.prompt.utf8)
+        else { throw NativeMacQueueError.invalidAttachment }
+        return attachments
     }
 
     private static func isBusy(_ error: Error) -> Bool {

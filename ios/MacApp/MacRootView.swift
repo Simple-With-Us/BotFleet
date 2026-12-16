@@ -955,34 +955,64 @@ struct MacQueuedSendsView: View {
 
 private struct MacNativeQueuedSendsView: View {
     @EnvironmentObject private var session: MacSession
+    @State private var edit: Edit?
+    @State private var editText = ""
+    @State private var editError: String?
+    @State private var saveTask: Task<Void, Never>?
+    @FocusState private var editFocused: Bool
     let conversation: MacSession.ComposerTarget
+
+    private struct Edit {
+        let id = UUID()
+        let entry: NativeMacQueuedSend
+        let conversation: MacSession.ComposerTarget
+
+        func matches(_ row: NativeMacQueuedSend, in target: MacSession.ComposerTarget) -> Bool {
+            conversation == target && entry.submissionID == row.submissionID && entry.id.utf8.elementsEqual(row.id.utf8)
+        }
+    }
 
     var body: some View {
         let sends = session.nativeQueuedSends(for: conversation)
-        if sends.count > 3 {
-            ScrollView {
+        VStack(alignment: .leading, spacing: 4) {
+            if sends.count > 3 {
+                ScrollView {
+                    rows(sends)
+                }
+                .frame(height: 144)
+            } else if !sends.isEmpty {
                 rows(sends)
             }
-            .frame(height: 144)
-        } else if !sends.isEmpty {
-            rows(sends)
-        }
-        if session.nativeQueueUnavailable(for: conversation) {
-            HStack {
-                Text("Couldn’t load queued messages.")
-                Button("Reload Queue") { Task { await session.reloadNativeQueue(for: conversation) } }
-            }
-            .font(.caption)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-        }
-        if let message = session.nativeQueueErrorMessage(for: conversation) {
-            Text(verbatim: message)
+            if session.nativeQueueUnavailable(for: conversation) {
+                HStack {
+                    Text("Couldn’t load queued messages.")
+                    Button("Reload Queue") { Task { await session.reloadNativeQueue(for: conversation) } }
+                }
                 .font(.caption)
-                .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
+            }
+            if let edit, edit.conversation == conversation, saveTask == nil,
+               !sends.contains(where: { edit.matches($0, in: conversation) }) {
+                HStack {
+                    Text(verbatim: unavailableEditMessage)
+                    Button("Close", action: closeEditor)
+                        .keyboardShortcut(.cancelAction)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+            }
+            if let message = session.nativeQueueErrorMessage(for: conversation) {
+                Text(verbatim: message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+            }
         }
+        .onChange(of: conversation) { _, _ in closeEditor() }
+        .onDisappear(perform: closeEditor)
     }
 
     private func rows(_ entries: [NativeMacQueuedSend]) -> some View {
@@ -995,12 +1025,13 @@ private struct MacNativeQueuedSendsView: View {
     }
 
     private func row(_ entry: NativeMacQueuedSend) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        let activeEdit = edit.flatMap { $0.matches(entry, in: conversation) ? $0 : nil }
+        return HStack(alignment: .top, spacing: 8) {
             Image(systemName: "clock")
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                if !entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if activeEdit == nil && !entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(verbatim: entry.text).lineLimit(1)
                 }
                 HStack {
@@ -1018,15 +1049,28 @@ private struct MacNativeQueuedSendsView: View {
                     Text(verbatim: failure)
                         .foregroundStyle(.secondary)
                 }
+                if let activeEdit {
+                    editor(activeEdit)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let action = session.nativeQueueActionInFlight(entry, for: conversation) {
+            if activeEdit != nil {
+                EmptyView()
+            } else if let action = session.nativeQueueActionInFlight(entry, for: conversation) {
                 HStack(spacing: 4) {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
                     Text(progressTitle(action))
                 }
                 .foregroundStyle(.secondary)
             } else {
+                if edit == nil, session.isNativeQueueEditCurrent(entry, for: conversation) {
+                    Button("Edit") {
+                        editText = entry.text
+                        editError = nil
+                        edit = Edit(entry: entry, conversation: conversation)
+                    }
+                    .accessibilityLabel("Edit Queued Message")
+                }
                 if MacSession.NativeQueueAction.cancel.permits(entry) {
                     Button("Cancel") {
                         Task { await session.performNativeQueueAction(.cancel, entry: entry, for: conversation) }
@@ -1052,6 +1096,67 @@ private struct MacNativeQueuedSendsView: View {
         .accessibilityElement(children: .contain)
     }
 
+    private var unavailableEditMessage: String {
+        if session.nativeQueueUnavailable(for: conversation) { return "Reload the queue before saving this edit." }
+        return "This queued message changed before your edit could be saved."
+    }
+
+    private func editor(_ edit: Edit) -> some View {
+        let current = session.isNativeQueueEditCurrent(edit.entry, for: edit.conversation)
+        let replacement = editText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 4) {
+            TextField("Queued Message", text: $editText, axis: .vertical)
+                .lineLimit(2...4)
+                .focused($editFocused)
+                .onAppear { editFocused = true }
+                .disabled(saveTask != nil || !current)
+            if saveTask == nil, let message = current ? editError : unavailableEditMessage {
+                Text(verbatim: message)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Cancel", action: closeEditor)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("Cancel Editing Queued Message")
+                    .disabled(saveTask != nil)
+                Button("Save") { saveEdit(edit, replacement: replacement) }
+                    .keyboardShortcut(.return, modifiers: [.command])
+                    .accessibilityLabel("Save Queued Message Edit")
+                    .disabled(saveTask != nil || !current || replacement.utf8.elementsEqual(edit.entry.text.utf8)
+                        || (replacement.isEmpty && edit.entry.attachmentCount == 0))
+                if saveTask != nil {
+                    ProgressView().controlSize(.small).accessibilityLabel("Saving Queued Message")
+                }
+            }
+        }
+    }
+
+    private func closeEditor() {
+        saveTask?.cancel()
+        saveTask = nil
+        edit = nil
+        editText = ""
+        editError = nil
+        editFocused = false
+    }
+
+    private func saveEdit(_ expected: Edit, replacement: String) {
+        guard edit?.id == expected.id, saveTask == nil else { return }
+        editError = nil
+        saveTask = Task {
+            do {
+                let saved = try await session.editNativeQueueEntry(expected.entry, text: replacement, for: expected.conversation)
+                guard !Task.isCancelled, edit?.id == expected.id else { return }
+                saveTask = nil
+                if saved { closeEditor() } else { editError = unavailableEditMessage }
+            } catch {
+                guard !Task.isCancelled, edit?.id == expected.id else { return }
+                saveTask = nil
+                editError = error.localizedDescription
+            }
+        }
+    }
+
     private func status(_ entry: NativeMacQueuedSend) -> String {
         switch entry.state {
         case .waiting: return "Waiting"
@@ -1069,6 +1174,7 @@ private struct MacNativeQueuedSendsView: View {
         case .cancel: return "Cancelling…"
         case .retry: return "Retrying…"
         case .dismiss: return "Dismissing…"
+        case .edit: return "Saving…"
         }
     }
 }

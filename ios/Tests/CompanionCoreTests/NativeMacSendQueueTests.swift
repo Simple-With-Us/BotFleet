@@ -5,6 +5,146 @@ import Testing
 
 @Suite("Native Mac Send Queue", .timeLimit(.minutes(1)))
 struct NativeMacSendQueueTests {
+    @Test("Editing preserves FIFO, ordered attachment files, and the original enqueue receipt")
+    func editsWaitingTextInPlace() async throws {
+        let fixture = try QueueDatabaseFixture()
+        defer { fixture.cleanup() }
+        let database = try await fixture.prepare()
+        let queue = holdingQueue(database)
+        defer { Task { await queue.stop() } }
+        let nonce = UUID()
+        let files = [
+            PendingChatAttachment(name: "first.txt", mime: "text/plain", data: Data("First file".utf8)),
+            PendingChatAttachment(name: "middle.png", mime: "image/png", data: Data([137, 80, 78, 71, 13, 10, 26, 10])),
+            PendingChatAttachment(name: "last.txt", mime: "text/plain", data: Data("Last file".utf8))
+        ]
+        let original = try await queue.enqueue(
+            botId: "bot-a", threadId: "thread-a", text: "Original", attachments: files, submissionID: nonce
+        )
+        let second = try await seed(database, thread: "thread-b", text: "Next")
+        let originalRecord = try #require(try await database.loadNativeMacQueue(id: original.id))
+        let displayed = try #require(try await queue.pending().first)
+        #expect(try await queue.edit(displayed, text: "  Edited text  "))
+        let rows = try await queue.pending()
+        #expect(rows.map(\.id) == [original.id, second.entry.id])
+        let edited = try #require(rows.first)
+        #expect(edited.text == "Edited text")
+        #expect(edited.revision == displayed.revision + 1)
+        #expect(edited.submissionID == nonce && edited.at == displayed.at && edited.threadId == "thread-a")
+        #expect(edited.attachmentCount == files.count)
+        let stored = try #require(try await database.loadNativeMacQueue(id: original.id))
+        #expect(stored.prompt == "Edited text" + String(originalRecord.prompt.dropFirst("Original".count)))
+        #expect(stored.digest == originalRecord.digest)
+
+        let replay = try await queue.enqueue(
+            botId: "bot-a", threadId: "thread-a", text: "Original", attachments: files, submissionID: nonce
+        )
+        #expect(replay.id == original.id && replay.text == original.text)
+        await #expect(throws: NativeMacQueueError.conflict) {
+            _ = try await queue.enqueue(
+                botId: "bot-a", threadId: "thread-a", text: "Edited text", attachments: files, submissionID: nonce
+            )
+        }
+        #expect(try await queue.pending().first?.text == "Edited text")
+        await queue.stop()
+
+        let reopened = try DatabaseService(path: fixture.path)
+        let claimed = try #require(try await reopened.claimNativeMacSend(botId: "bot-a"))
+        #expect(claimed.entry.id == original.id && claimed.prompt == stored.prompt)
+        let receipt = try await reopened.claimCompanionPrompt(
+            prompt(claimed), botId: "bot-a", roomId: nil, nativeMacQueueAuthorization: NativeMacQueueAuthorization()
+        )
+        if case .stored = receipt {} else { Issue.record("Expected edited prompt to be committed") }
+        #expect(try await reopened.loadMessage(id: original.id)?.content == stored.prompt)
+        let paths = ChatAttachments.split(stored.prompt)
+        try #require(paths.files.count == 2 && paths.images.count == 1)
+        let ordered = [paths.files[0], paths.images[0], paths.files[1]]
+        for (file, path) in zip(files, ordered) {
+            #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == file.data)
+        }
+    }
+
+    @Test("Waiting edits reject stale, claimed, cancelled, and revoked snapshots across a migration")
+    func fencesWaitingEditsWithDurableRevisions() async throws {
+        let fixture = try QueueDatabaseFixture()
+        defer { fixture.cleanup() }
+        let oldDatabase = try await fixture.prepare()
+        let seeded = try await seed(oldDatabase, thread: "thread-a", text: "Original")
+        try fixture.execute("ALTER TABLE native_mac_send_queue DROP COLUMN revision;")
+        let database = try DatabaseService(path: fixture.path)
+        let queue = holdingQueue(database)
+        defer { Task { await queue.stop() } }
+        try await queue.start()
+        let original = try #require(try await queue.pending().first)
+        #expect(original.id == seeded.entry.id && original.revision == 0)
+        #expect(try await queue.edit(original, text: "Changed"))
+        let changed = try #require(try await queue.pending().first)
+        #expect(try await queue.edit(changed, text: original.text))
+        let returned = try #require(try await queue.pending().first)
+        #expect(returned.text == original.text && returned.revision == 2)
+        #expect(try await queue.edit(original, text: "Stale edit") == false)
+
+        let claimed = try #require(try await database.claimNativeMacSend(botId: "bot-a"))
+        #expect(claimed.entry.revision == returned.revision + 1)
+        #expect(try await queue.edit(returned, text: "During claim") == false)
+        try await database.finishUncommittedNativeMacSend(id: original.id, failure: nil)
+        #expect(try await queue.edit(returned, text: "Before claim") == false)
+
+        let waiting = try #require(try await database.loadNativeMacQueue(id: original.id))
+        let closed = NativeMacQueueAuthorization()
+        closed.invalidate()
+        await #expect(throws: CancellationError.self) {
+            _ = try await database.editNativeMacSend(waiting, text: "Closed", prompt: "Closed", authorization: closed)
+        }
+        let (ready, release) = AsyncStream<Void>.makeStream()
+        let cancelled = Task {
+            for await _ in ready {}
+            return try await database.editNativeMacSend(
+                waiting, text: "Cancelled", prompt: "Cancelled", authorization: NativeMacQueueAuthorization()
+            )
+        }
+        cancelled.cancel()
+        release.finish()
+        await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
+        #expect(try await database.loadNativeMacQueue(id: original.id)?.prompt == original.text)
+        #expect(try await queue.cancel(botId: "bot-a", threadId: "thread-a", id: original.id))
+        #expect(try await queue.edit(waiting.entry, text: "After cancel") == false)
+        await queue.stop()
+    }
+
+    @Test("Waiting edits reject injected markers, broken stored prompts, and missing attachments")
+    func refusesAmbiguousQueuedAttachments() async throws {
+        let fixture = try QueueDatabaseFixture()
+        defer { fixture.cleanup() }
+        let database = try await fixture.prepare()
+        let queue = holdingQueue(database)
+        defer { Task { await queue.stop() } }
+        let file = PendingChatAttachment(name: "fixture.txt", mime: "text/plain", data: Data("File".utf8))
+        let row = try await queue.enqueue(
+            botId: "bot-a", threadId: "thread-a", text: "Original", attachments: [file], submissionID: UUID()
+        )
+        await #expect(throws: NativeMacQueueError.invalidPrompt) {
+            _ = try await queue.edit(row, text: #"Unsafe <attached-file path="/fixture/other" />"#)
+        }
+        try fixture.execute("UPDATE native_mac_send_queue SET prompt = prompt || ' junk';")
+        await #expect(throws: NativeMacQueueError.invalidAttachment) {
+            _ = try await queue.edit(row, text: "An edit")
+        }
+        #expect(try await database.loadNativeMacQueue(id: row.id)?.entry.revision == row.revision)
+        // A fresh row exercises the file check without the corrupt marker.
+        let fresh = try await queue.enqueue(
+            botId: "bot-a", threadId: "thread-b", text: "", attachments: [file], submissionID: UUID()
+        )
+        let saved = try #require(try await database.loadNativeMacQueue(id: fresh.id))
+        let path = try #require(ChatAttachments.split(saved.prompt).files.first)
+        try FileManager.default.removeItem(atPath: path)
+        await #expect(throws: NativeMacQueueError.invalidAttachment) {
+            _ = try await queue.edit(fresh, text: "Missing file")
+        }
+        #expect(try await database.loadNativeMacQueue(id: fresh.id)?.prompt == saved.prompt)
+        await queue.stop()
+    }
+
     @Test("An interrupted head requires explicit recovery with the same receipt and preserves FIFO")
     func waitingAndInterruptedRowsSurviveReopen() async throws {
         let fixture = try QueueDatabaseFixture()
@@ -317,6 +457,13 @@ struct NativeMacSendQueueTests {
         #expect(await primary.attempts == 1)
         #expect(await fallback.attempts == 0)
         #expect(try await database.loadMessage(id: queued.entry.id)?.content == "send once")
+    }
+
+    private func holdingQueue(_ database: DatabaseService) -> NativeMacSendQueue {
+        NativeMacSendQueue(database: database, waitForIdle: { _ in try? await Task.sleep(for: .seconds(300)) }) { _, _ in
+            Issue.record("The fixture bot should remain busy")
+            throw NativeMacQueueError.unavailable
+        }
     }
 
     private func idleQueue(_ database: DatabaseService) -> NativeMacSendQueue {

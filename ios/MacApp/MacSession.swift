@@ -3277,13 +3277,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     enum NativeQueueAction {
-        case cancel, retry, dismiss
+        case cancel, retry, dismiss, edit
 
         func permits(_ entry: NativeMacQueuedSend) -> Bool {
             switch self {
             case .cancel: return entry.state == .waiting || entry.state == .blocked
             case .retry: return entry.state == .blocked
             case .dismiss: return entry.state == .interrupted
+            case .edit: return entry.state == .waiting
             }
         }
     }
@@ -3306,6 +3307,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 changed = try await queue.retry(botId: botId, threadId: target.threadId, id: row.id)
             case .dismiss:
                 changed = try await queue.acknowledge(botId: botId, threadId: target.threadId, id: row.id)
+            case .edit:
+                // Edits use the captured revision and text in editNativeQueueEntry.
+                return
             }
             guard observesNativeQueue(queue, generation: target.generation) else { return }
             if !changed, composerTarget == target {
@@ -3316,6 +3320,34 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             if composerTarget == target { nativeQueueError = (target, error.localizedDescription) }
         }
         await refreshNativeQueue(queue, generation: target.generation)
+    }
+
+    func isNativeQueueEditCurrent(_ entry: NativeMacQueuedSend, for target: ComposerTarget) -> Bool {
+        guard !isNativeComposerArchived, entry.state == .waiting else { return false }
+        return nativeQueuedSends(for: target).contains {
+            $0.state == .waiting && $0.id.utf8.elementsEqual(entry.id.utf8)
+                && $0.submissionID == entry.submissionID && $0.revision == entry.revision
+        }
+    }
+
+    /// The queue owns the revision check and mutation. This window owns
+    /// only the exact waiting entry it displayed and the proposed text.
+    func editNativeQueueEntry(_ entry: NativeMacQueuedSend, text: String, for target: ComposerTarget) async throws -> Bool {
+        let key = NativeQueueRowTarget(entry, conversation: target)
+        guard !Task.isCancelled, let queue = nativeSendQueue,
+              isNativeQueueEditCurrent(entry, for: target), nativeQueueActions[key] == nil else { return false }
+        nativeQueueActions[key] = .edit
+        defer { nativeQueueActions[key] = nil }
+        let result: Result<Bool, Error>
+        do {
+            result = .success(try await queue.edit(entry, text: text))
+        } catch {
+            result = .failure(error)
+        }
+        guard observesNativeQueue(queue, generation: target.generation), composerTarget == target else { return false }
+        await refreshNativeQueue(queue, generation: target.generation)
+        guard observesNativeQueue(queue, generation: target.generation), composerTarget == target else { return false }
+        return try result.get()
     }
 
     private var activeNativeTurnThreadId: String? {
