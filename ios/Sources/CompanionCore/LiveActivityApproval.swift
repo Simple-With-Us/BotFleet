@@ -9,6 +9,7 @@ public struct LiveActivityApprovalTarget: Sendable {
     public let choice: String
     public let isPermission: Bool
     public var isLocal: Bool { pairingID.hasPrefix("local:") }
+    private let verdict: LiveActivityApprovalAnswer?
 
     public static func localPairingID(_ savedConnectionID: String) -> String {
         "local:" + savedConnectionID
@@ -16,7 +17,27 @@ public struct LiveActivityApprovalTarget: Sendable {
 
     public init?(pairingID: String, botID: String, threadID: String, requestID: String,
                  choice: String, isPermission: Bool, messageID: String? = nil) {
-        guard !pairingID.isEmpty, pairingID.utf8.count <= 256, !requestID.isEmpty, requestID.utf8.count <= 512,
+        self.init(
+            pairingID: pairingID, botID: botID, threadID: threadID, requestID: requestID,
+            choice: choice, isPermission: isPermission, messageID: messageID, verdict: nil
+        )
+    }
+
+    init?(pairingID: String, botID: String, threadID: String, requestID: String, approve: Bool) {
+        self.init(
+            pairingID: pairingID, botID: botID, threadID: threadID, requestID: requestID,
+            choice: approve ? "Approve" : "Deny", isPermission: true, messageID: nil,
+            verdict: approve ? .allow : .deny
+        )
+    }
+
+    private init?(
+        pairingID: String, botID: String, threadID: String, requestID: String, choice: String,
+        isPermission: Bool, messageID: String?, verdict: LiveActivityApprovalAnswer?
+    ) {
+        guard !pairingID.isEmpty, pairingID != "local:", pairingID.utf8.count <= 256, !pairingID.utf8.contains(0),
+              !requestID.isEmpty, requestID.utf8.count <= 512, !requestID.utf8.contains(0),
+              same(requestID, requestID.trimmingCharacters(in: .whitespacesAndNewlines)),
               !choice.isEmpty, choice.utf8.count <= 4096,
               ConversationImage.isRouteID(botID), ConversationImage.isRouteID(threadID),
               messageID.map(ConversationImage.isRouteID) != false else { return nil }
@@ -27,6 +48,20 @@ public struct LiveActivityApprovalTarget: Sendable {
         self.messageID = messageID
         self.choice = choice
         self.isPermission = isPermission
+        self.verdict = verdict
+    }
+
+    public func matchesPairing(savedConnectionID: String, authenticatedDeviceID: String? = nil) -> Bool {
+        if isLocal { return same(pairingID, Self.localPairingID(savedConnectionID)) }
+        return authenticatedDeviceID.map { same(pairingID, $0) } == true
+    }
+
+    public static func backgroundPermissionAnswer(for choice: String) -> LiveActivityApprovalAnswer? {
+        switch choice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "allow", "allow once", "approve", "always allow", "yes": .allow
+        case "deny": .deny
+        default: nil
+        }
     }
 
     /// Validate against the paired host's current transcript and roster.
@@ -63,13 +98,18 @@ public struct LiveActivityApprovalTarget: Sendable {
             else { return nil }
         }
 
+        if let verdict {
+            // A notification identifies a verdict, while a Live Activity
+            // identifies a specific button. Only one offered button may
+            // carry the notification's verdict on this exact pending card.
+            let recognized = card.options.compactMap(Self.backgroundPermissionAnswer(for:))
+            guard recognized.count == card.options.count else { return nil }
+            let offered = recognized.filter { $0 == verdict }
+            return offered.count == 1 ? verdict : nil
+        }
         let options = card.options.filter { same($0, choice) || same(card.displayChoice(for: $0), choice) }
         guard options.count == 1, let original = options.first else { return nil }
-        switch card.responseBehavior(for: original) {
-        case "allow": return .allow
-        case "deny": return .deny
-        default: return .answer(original)
-        }
+        return isPermission ? Self.backgroundPermissionAnswer(for: original) : .answer(original)
     }
 
     fileprivate func key(pairedConnectionID: String) -> [Data] {

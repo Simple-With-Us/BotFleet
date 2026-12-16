@@ -130,10 +130,8 @@ final class NotificationActionsTests: XCTestCase {
         )
     }
 
-    /// An older harness never sent `requestId` at all.  Routing must still
-    /// reach `.approve` — with the id absent, not a crash — so
-    /// `Session.answerPendingRequest` can fall back to resolving the
-    /// thread's pending card.
+    /// Old alerts still reach the Open-only follow-up when the request
+    /// cannot be identified.
     func testApproveActionWithoutRequestIdStillRoutesWithTheIdAbsent() {
         let route = NotificationTarget.actionRoute(
             actionIdentifier: NotificationActionIdentifier.approve,
@@ -143,8 +141,54 @@ final class NotificationActionsTests: XCTestCase {
             return XCTFail("expected .approve, got \(route)")
         }
         XCTAssertNil(target.requestId)
+        XCTAssertNil(target.approvalTarget(approve: true))
         XCTAssertEqual(target.threadId, "task-2")
         XCTAssertEqual(target.botId, "bot-1")
+    }
+
+    func testRemoteApprovalRequiresExactTopLevelPairingAndRequest() throws {
+        let addressed = payload.merging(["approvalPairingId": "recipient-device"]) { _, incoming in incoming }
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(addressed))
+        let action = try XCTUnwrap(target.approvalTarget(approve: true))
+        XCTAssertEqual(action.requestID, "req-9")
+        XCTAssertTrue(action.matchesPairing(savedConnectionID: "saved-remote", authenticatedDeviceID: "recipient-device"))
+        XCTAssertFalse(action.matchesPairing(savedConnectionID: "saved-mac", authenticatedDeviceID: "another-device"))
+        XCTAssertFalse(action.matchesPairing(savedConnectionID: "recipient-device"))
+
+        let invalidPayloads: [[AnyHashable: Any]] = [
+            [:],
+            ["approvalPairingId": 123],
+            ["approvalPairingId": " recipient-device"],
+            ["approvalPairingId": "local:forged"],
+            ["approvalPairingId": "recipient-device", "localPairingId": "saved-mac"],
+            ["aps": ["approvalPairingId": "recipient-device"]],
+            ["approvalPairingId": "recipient-device", "requestId": "req-9 "],
+            ["approvalPairingId": "recipient-device", "threadId": " task-2"],
+            ["approvalPairingId": "recipient-device", "requestId": ""],
+            ["approvalPairingId": "recipient-device", "kind": "question"]
+        ]
+        for invalid in invalidPayloads {
+            let parsed = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(payload.merging(invalid) { _, value in value }))
+            XCTAssertNil(parsed.approvalTarget(approve: false), "Unexpected verdict for \(invalid.keys)")
+        }
+    }
+
+    func testLocalApprovalCannotBeImpersonatedByAPNsAndFollowUpRetainsOrigin() throws {
+        let addressed = payload.merging(["localPairingId": "saved-mac"]) { _, incoming in incoming }
+        let local = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(addressed, acceptsLocalPairing: true))
+        let action = try XCTUnwrap(local.approvalTarget(approve: true))
+        XCTAssertTrue(action.matchesPairing(savedConnectionID: "saved-mac"))
+        XCTAssertFalse(action.matchesPairing(savedConnectionID: "replacement"))
+        XCTAssertNil(NotificationTarget.fromRemoteUserInfo(addressed)?.approvalTarget(approve: true))
+        XCTAssertEqual(
+            NotificationTarget.actionRoute(
+                actionIdentifier: NotificationActionIdentifier.open,
+                userInfo: local.followUpUserInfo, acceptsLocalPairing: true
+            ),
+            .open(local)
+        )
+        let apns = addressed.merging(["aps": ["thread-id": "task-2"]]) { _, incoming in incoming }
+        XCTAssertNil(NotificationTarget.fromRemoteUserInfo(apns, acceptsLocalPairing: true)?.approvalTarget(approve: true))
     }
 
     func testOpenActionAndDefaultTapBothRouteToOpen() {

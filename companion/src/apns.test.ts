@@ -605,7 +605,7 @@ describe("watchHarnessNotifications", () => {
       notification: { kind, title: "Scout finished", body, threadId: "t1", botId: "b1" },
     })}\n\n`;
 
-  const notifyFrame = (kind: string, identity: { requestId?: string; tool?: string } = {}) =>
+  const notifyFrame = (kind: string, identity: { requestId?: string; tool?: string; approvalPairingId?: string } = {}) =>
     `data: ${JSON.stringify({
       kind: "notify",
       notification: { kind, title: "Scout finished", body: "done", threadId: "t1", botId: "b1", ...identity },
@@ -648,29 +648,50 @@ describe("watchHarnessNotifications", () => {
     expect(forgotten).toEqual(["stale"]);
   });
 
-  it("forwards the request identity from the harness frame to the alert", async () => {
-    const sent: { requestId?: string; tool?: string; kind?: string }[] = [];
+  it("binds an approval alert to its paired recipient across independent queues", async () => {
+    const slow = deferred();
+    const targets = [
+      { deviceId: "slow-phone", token: "aa".repeat(32) },
+      { deviceId: "fast-phone", token: "bb".repeat(32) },
+    ];
+    const sent: { token: string; payload: ApnsPayload }[] = [];
+    const frames = [
+      notifyFrame("approval", { requestId: "req-7", tool: "Bash", approvalPairingId: "from-harness" }),
+      notifyFrame("approval", { approvalPairingId: "from-harness" }),
+      notifyFrame("question", { requestId: "req-8", approvalPairingId: "from-harness" }),
+      notifyFrame("done", { requestId: "req-9", approvalPairingId: "from-harness" }),
+    ].join("");
     const watch = watchHarnessNotifications({
       harnessPort: 1,
       connectedIds: () => [],
-      tokensForDisconnected: () => [{ deviceId: "offline", token: "bb".repeat(32) }],
+      tokensForDisconnected: () => targets,
       config: testConfig(),
       fetchImpl: async () =>
-        new Response(notifyFrame("approval", { requestId: "req-7", tool: "Bash" }), {
-          status: 200,
-          headers: { "content-type": "text/event-stream" },
-        }),
-      send: async (_config, _token, alert) => {
-        sent.push({ requestId: alert.requestId, tool: alert.tool, kind: alert.kind });
+        new Response(frames, { status: 200, headers: { "content-type": "text/event-stream" } }),
+      send: async (_config, token, alert) => {
+        if (token === targets[0].token && alert.requestId === "req-7") await slow.promise;
+        sent.push({ token, payload: apnsPayload(alert) });
         return { ok: true, status: 200, attempts: 1 };
       },
     });
-    const started = Date.now();
-    while (sent.length === 0 && Date.now() - started < 2000) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    try {
+      expect(await waitFor(() => sent.filter(({ token }) => token === targets[1].token).length === 4)).toBe(true);
+      expect(sent.some(({ token }) => token === targets[0].token)).toBe(false);
+      slow.resolve();
+      expect(await waitFor(() => sent.length === 8)).toBe(true);
+      for (const { deviceId, token } of targets) {
+        const payloads = sent.filter((row) => row.token === token).map((row) => row.payload);
+        expect(payloads.map(({ kind, requestId }) => [kind, requestId])).toEqual([
+          ["approval", "req-7"], ["approval", undefined], ["question", "req-8"], ["done", "req-9"],
+        ]);
+        expect(payloads[0]).toMatchObject({ approvalPairingId: deviceId, tool: "Bash" });
+        for (const payload of payloads.slice(1)) expect(payload).not.toHaveProperty("approvalPairingId");
+        expect(JSON.stringify(payloads[0])).not.toContain(token);
+      }
+    } finally {
+      slow.resolve();
+      watch.stop();
     }
-    watch.stop();
-    expect(sent[0]).toEqual({ requestId: "req-7", tool: "Bash", kind: "approval" });
   });
 
   it("reports health: configured, tokens, the last send and the last error", async () => {
