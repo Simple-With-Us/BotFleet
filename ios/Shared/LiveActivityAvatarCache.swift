@@ -27,11 +27,11 @@ struct LiveActivityAvatarCache {
         let generation: UUID
     }
 
-    let directory: URL
+    private let files: ActivityAvatarFile
 
     static var shared: Self? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.app.botfleet")
-            .map { Self(directory: $0.appendingPathComponent("live-activity-avatars-v1", isDirectory: true)) }
+            .map { Self(files: ActivityAvatarFile(container: $0)) }
     }
 
     /// The widget reads only an image belonging to the current local pairing
@@ -43,7 +43,7 @@ struct LiveActivityAvatarCache {
 
     func image(for avatar: BotActivityAvatar, botId: String, threadId: String) -> UIImage? {
         guard scope?.generation == avatar.generation,
-              let data = ActivityAvatarFile.read(file(for: avatar, botId: botId, threadId: threadId), limit: Self.maxBytes),
+              let data = files.read(filename(for: avatar, botId: botId, threadId: threadId), limit: Self.maxBytes),
               let image = Self.decodeStill(data),
               scope?.generation == avatar.generation else { return nil }
         return image
@@ -52,12 +52,11 @@ struct LiveActivityAvatarCache {
     func activate(pairingID: String) -> UUID? {
         let pairingDigest = Self.digest(pairingID)
         if let scope, scope.pairingDigest == pairingDigest { return scope.generation }
-        deactivate()
+        guard files.prepareDirectory(), files.deactivate() else { return nil }
         let scope = Scope(pairingDigest: pairingDigest, generation: UUID())
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try JSONEncoder().encode(scope).write(
-                to: marker,
+                to: files.directory.appendingPathComponent(ActivityAvatarFile.markerName),
                 options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
             )
             return scope.generation
@@ -67,19 +66,16 @@ struct LiveActivityAvatarCache {
     }
 
     func deactivate() {
-        // Remove the authorization marker first so an old reference cannot
-        // read remaining files while they are being deleted.
-        try? FileManager.default.removeItem(at: marker)
-        try? FileManager.default.removeItem(at: directory)
+        _ = files.deactivate()
     }
 
     func store(_ data: Data, crop: BotActivityAvatar.Crop, generation: UUID, botId: String, threadId: String) -> BotActivityAvatar? {
         guard scope?.generation == generation, !data.isEmpty, data.count <= Self.maxBytes else { return nil }
         let avatar = BotActivityAvatar(generation: generation, id: UUID(), crop: crop)
-        let url = file(for: avatar, botId: botId, threadId: threadId)
+        let url = files.directory.appendingPathComponent(filename(for: avatar, botId: botId, threadId: threadId))
         do {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            trim()
+            files.trim(keeping: Self.maxEntries)
             return avatar
         } catch {
             return nil
@@ -87,19 +83,17 @@ struct LiveActivityAvatarCache {
     }
 
     func remove(_ avatar: BotActivityAvatar, botId: String, threadId: String) {
-        try? FileManager.default.removeItem(at: file(for: avatar, botId: botId, threadId: threadId))
+        files.removeAvatar(filename(for: avatar, botId: botId, threadId: threadId))
     }
 
-    private var marker: URL { directory.appendingPathComponent("active.json") }
-
     private var scope: Scope? {
-        guard let data = ActivityAvatarFile.read(marker, limit: 256) else { return nil }
+        guard let data = files.read(ActivityAvatarFile.markerName, limit: 256) else { return nil }
         return try? JSONDecoder().decode(Scope.self, from: data)
     }
 
-    private func file(for avatar: BotActivityAvatar, botId: String, threadId: String) -> URL {
+    private func filename(for avatar: BotActivityAvatar, botId: String, threadId: String) -> String {
         let identity = Self.digest("\(botId.utf8.count):\(botId)\(threadId.utf8.count):\(threadId)")
-        return directory.appendingPathComponent("\(avatar.generation.uuidString)-\(avatar.id.uuidString)-\(identity).png")
+        return "\(avatar.generation.uuidString)-\(avatar.id.uuidString)-\(identity).png"
     }
 
     private static func digest(_ text: String) -> String {
@@ -114,19 +108,6 @@ struct LiveActivityAvatarCache {
               let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...maxDimension).contains(height),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
         return UIImage(cgImage: image)
-    }
-
-    private func trim() {
-        let key = URLResourceKey.contentModificationDateKey
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [key])) ?? []
-        let images = files.filter { $0.pathExtension == "png" }
-        guard images.count > Self.maxEntries else { return }
-        let oldest = images.map { url in
-            (url, (try? url.resourceValues(forKeys: [key]).contentModificationDate) ?? .distantPast)
-        }.sorted { $0.1 < $1.1 }
-        for (url, _) in oldest.prefix(images.count - Self.maxEntries) {
-            try? FileManager.default.removeItem(at: url)
-        }
     }
 }
 #endif
