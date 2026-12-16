@@ -1,3 +1,4 @@
+import { keepCompositionKey } from "@/lib/composition-key";
 import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   
@@ -246,8 +247,8 @@ function BubbleEditor({
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
-          // isComposing: an IME confirm-Enter must not submit the edit
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+          if (keepCompositionKey(e)) return;
+          if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             submit();
           }

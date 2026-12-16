@@ -1,3 +1,4 @@
+import { keepCompositionKey } from "@/lib/composition-key";
 import { ProviderMark } from "./ProviderIcons";
 import { DispatchedModelMark } from "./DispatchedModelMark";
 
@@ -1409,6 +1410,7 @@ export function GroupView({ group }: { group: Group }) {
               onChange={(e) => setBulletinDraft(e.target.value)}
               onBlur={saveBulletin}
               onKeyDown={(e) => {
+                if (keepCompositionKey(e)) return;
                 if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveBulletin();
                 if (e.key === "Escape") {
                   setBulletinDraft(group.bulletin);
