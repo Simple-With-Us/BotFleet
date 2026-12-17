@@ -530,6 +530,12 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
       if (apiKey) {
         headers.authorization = `Bearer ${apiKey}`;
       }
+      if (sentryProviderForUrl(config.url) === "openrouter") {
+        headers["HTTP-Referer"] = "https://botfleet.app";
+        headers["X-OpenRouter-Title"] = "BotFleet";
+        headers["X-OpenRouter-App-Visibility"] = "hidden";
+        headers["X-OpenRouter-Trace-Feature"] = "agent-turn";
+      }
       const requestSignal = opts.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS);
       const livenessAbort = new AbortController();
       let lastByteAt = Date.now();
