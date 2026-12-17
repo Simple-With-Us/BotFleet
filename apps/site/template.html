@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BotFleet — Coordinate Bots on Your Mac</title>
-<meta name="description" content="Set up bots on your Mac, organize their conversations, and review their work.  BotFleet is a beta fork of OpenMausBot with an iOS companion on TestFlight.">
-<meta property="og:title" content="BotFleet — Coordinate Bots on Your Mac">
-<meta property="og:description" content="Set up bots, organize conversations, and review their work from your Mac or the iOS companion beta.">
+<title>BotFleet | Run Your Own Team of AI Bots</title>
+<meta name="description" content="Run a team of AI bots on a host you manage. Choose models for each bot, organize work in channels and threads, and keep up on Mac, web, and iPhone.">
+<meta property="og:title" content="BotFleet | Run Your Own Team of AI Bots">
+<meta property="og:description" content="Choose models for each bot, organize work in channels and threads, and review conversations and approvals on Mac, web, and iPhone.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://botfleet.app/">
 <link rel="icon" type="image/png" href="/favicon-64.png" sizes="64x64">
@@ -15,263 +15,158 @@
 <meta name="twitter:card" content="summary">
 <style>
   :root {
-    --bg: #fafafa;
-    --surface: #ffffff;
-    --ink: #111318;
-    --ink-soft: #4b5160;
-    --ink-muted: #6b7280;
-    --line: #e4e6ea;
-    --tile: #000000;
-    --silver-hi: #e6e8eb;
-    --silver-lo: #848a94;
-    --beta-bg: #fff7e6;
-    --beta-ink: #8a5a00;
-    --beta-line: #f0ddb0;
-    --est-bg: #e9f7ee;
-    --est-ink: #14602e;
-    --est-line: #c4e6cf;
+    --bg: #f5f7fb;
+    --surface: #fff;
+    --ink: #111a2a;
+    --ink-soft: #47556b;
+    --line: #d8e0ea;
+    --blue: #164a87;
     --radius: 14px;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  * { box-sizing: border-box; }
   body {
+    margin: 0;
     background: var(--bg);
     color: var(--ink);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    line-height: 1.6;
-    -webkit-font-smoothing: antialiased;
+    font: 1rem/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   }
-  a { color: inherit; }
-  .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
+  h1, h2, h3, p { margin: 0; }
+  a { color: inherit; text-underline-offset: .19em; }
+  :is(a, summary):focus-visible { outline: 3px solid #2574c6; outline-offset: 4px; }
+  .wrap { width: min(100%, 70rem); margin-inline: auto; padding-inline: clamp(1rem, 4vw, 2.25rem); }
+  header.site { border-bottom: 1px solid var(--line); background: var(--surface); }
+  .nav { display: flex; align-items: center; justify-content: space-between; gap: .5rem 1.5rem; padding-block: .65rem; }
+  .word { display: inline-flex; align-items: center; gap: .58rem; font-weight: 750; font-size: 1.22rem; text-decoration: none; }
+  .word img { width: 38px; height: auto; }
+  .nav .links { display: flex; align-items: center; flex-wrap: wrap; gap: .15rem 1.15rem; }
+  .nav .links a { padding-block: .5rem; color: var(--ink-soft); font-size: .9375rem; font-weight: 600; text-decoration: none; }
+  .nav .links a:hover { color: var(--blue); text-decoration: underline; }
 
-  header.site {
-    border-bottom: 1px solid var(--line);
-    background: var(--surface);
-  }
-  .nav {
-    display: flex; align-items: center; gap: 12px;
-    padding-top: 18px; padding-bottom: 18px;
-  }
-  .nav img { width: 40px; height: 40px; border-radius: 9px; }
-  .nav .word { font-weight: 700; font-size: 1.15rem; letter-spacing: -0.01em; }
-  .nav .links { margin-left: auto; display: flex; gap: 18px; font-size: 0.92rem; flex-wrap: wrap; }
-  .nav .links a { color: var(--ink-soft); text-decoration: none; }
-  .nav .links a:hover { color: var(--ink); text-decoration: underline; }
-  @media (max-width: 600px) {
-    .nav { flex-wrap: wrap; gap: 8px 10px; padding-top: 12px; padding-bottom: 12px; }
-    .nav .links { flex-basis: 100%; margin-left: 0; gap: 6px 14px; font-size: 0.84rem; line-height: 1.4; }
-  }
+  .hero { display: grid; grid-template-columns: 1.18fr 1fr; gap: clamp(1rem, 4vw, 3rem); align-items: center; padding-block: clamp(2rem, 5vw, 4rem) 2.5rem; }
+  .hero > * { min-width: 0; }
+  .eyebrow { color: var(--blue); font-size: 1rem; font-weight: 750; }
+  .hero h1 { max-width: 13ch; font-size: clamp(2.35rem, 4.7vw, 4rem); line-height: 1.05; letter-spacing: -.045em; margin: .55rem 0 .9rem; text-wrap: balance; }
+  .hero .lede { font-size: clamp(1rem, 1.75vw, 1.2rem); color: var(--ink-soft); max-width: 37rem; }
+  .hero-image { display: block; width: 100%; height: auto; max-width: 27rem; justify-self: center; filter: drop-shadow(0 1rem 1.25rem rgb(36 65 99 / .14)); }
+  .cta-row { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1.3rem; }
+  .cta { display: grid; place-items: center; min-height: 44px; padding: .58rem .95rem; border: 1px solid var(--blue); border-radius: .65rem; background: var(--blue); color: #fff; font-weight: 700; text-decoration: none; text-align: center; }
+  .cta:hover { background: #103663; }
+  .cta.secondary { background: var(--surface); color: var(--blue); border-color: var(--line); }
+  .cta.secondary:hover { border-color: var(--blue); }
+  .availability { color: var(--ink-soft); font-size: .9375rem; margin-top: .65rem; }
 
-  .hero { padding: 56px 0 44px; }
-  .hero .hero-image {
-    max-width: 440px; width: 100%; height: auto; border-radius: 24px;
-    box-shadow: 0 12px 36px rgba(0,0,0,0.12);
-    margin-bottom: 28px;
-    display: block;
-  }
-  .hero h1 {
-    font-size: clamp(2.1rem, 5vw, 3.1rem);
-    letter-spacing: -0.02em;
-    line-height: 1.12;
-    margin-bottom: 14px;
-  }
-  .hero h1 .thin { color: var(--ink-soft); font-weight: 500; }
-  .hero p.lede { font-size: 1.08rem; color: var(--ink-soft); max-width: 46rem; margin-bottom: 20px; }
-  .workflow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; padding: 28px 0 8px; }
-  .workflow article { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
-  .workflow h2 { font-size: 1rem; margin-bottom: 6px; }
-  .workflow p { color: var(--ink-soft); font-size: 0.92rem; }
-  @media (max-width: 720px) { .workflow { grid-template-columns: 1fr; } }
-  .cta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-bottom: 26px; }
-  .cta {
-    display: inline-block; background: var(--tile); color: #ffffff;
-    text-decoration: none; font-weight: 600; font-size: 0.95rem;
-    border-radius: 10px; padding: 10px 18px;
-  }
-  .cta:hover { background: #24262c; }
-  .cta-note { font-size: 0.85rem; color: var(--ink-soft); }
-  .roster-label { font-size: 0.85rem; color: var(--ink-soft); margin-bottom: 8px; }
-  .roster { display: flex; flex-wrap: wrap; gap: 8px; }
-  .roster span {
-    font-size: 0.78rem; color: var(--ink-soft);
-    border: 1px solid var(--line); background: var(--surface);
-    border-radius: 999px; padding: 3px 10px;
-  }
+  .section-title { font-size: clamp(1.45rem, 3vw, 1.85rem); line-height: 1.2; letter-spacing: -.02em; margin-bottom: .8rem; }
+  .workflow, .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .8rem; }
+  .workflow article, .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem 1.08rem; }
+  .workflow h3, .card h3 { font-size: 1.0625rem; line-height: 1.3; margin-bottom: .4rem; }
+  .workflow p, .card p { color: var(--ink-soft); }
+  .card { display: flex; flex-direction: column; }
+  .card p { flex: 1; }
+  .card .prov { color: var(--ink-soft); margin-top: .8rem; border-top: 1px solid var(--line); padding-top: .6rem; font-size: .875rem; }
+  .add-on-details { margin-top: .85rem; border-bottom: 1px solid var(--line); }
+  .add-on-details summary { cursor: pointer; width: fit-content; padding-block: .85rem; font-weight: 700; color: var(--blue); }
+  .features { padding: .65rem 0 1rem; }
+  .features h2 { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; font-size: 1.25rem; }
+  .features .sub { color: var(--ink-soft); margin: .35rem 0 1rem; }
+  .badge { font-size: .8rem; font-weight: 700; border: 1px solid #dfcfac; background: #fff5dd; color: #6c4500; border-radius: 999px; padding: .16rem .55rem; }
 
-  .legend {
-    display: flex; flex-wrap: wrap; gap: 14px;
-    padding: 20px; border: 1px solid var(--line); border-radius: var(--radius);
-    background: var(--surface); margin: 8px 0 0;
-    font-size: 0.92rem; color: var(--ink-soft);
+  footer.site { margin-top: 2.5rem; background: #121a26; color: #f1f5fa; }
+  footer.site .inner { padding-block: 1.4rem max(3.4rem, env(safe-area-inset-bottom)); }
+  .footer-links { display: flex; flex-wrap: wrap; gap: .35rem 1.15rem; font-weight: 650; }
+  .fine { color: #b8c5d4; margin-top: .65rem; font-size: .75rem; line-height: 1.6; }
+  .swu-attribution { display: flex; flex-direction: column; align-items: flex-start; gap: .4rem; width: fit-content; max-width: 100%; margin-top: .8rem; border: 1px solid #536176; border-radius: .68rem; padding: .55rem .78rem; text-decoration: none; }
+  .swu-attribution:hover { border-color: #91c6fb; }
+  .swu-attribution img { display: block; width: min(288px, 100%); height: auto; }
+  footer.site a:focus-visible { outline-color: #91c6fb; }
+  @media (max-width: 57rem) { .workflow, .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 43rem) {
+    .hero { grid-template-columns: 1fr; gap: 1rem; padding-block: 1.55rem 1.65rem; }
+    .hero-image { max-width: min(56vw, 15rem); }
+    .cta-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; max-width: 27rem; }
+    .cta { padding-inline: .4rem; }
+    footer.site .inner { padding-bottom: max(5.75rem, calc(env(safe-area-inset-bottom) + 4rem)); }
   }
-  .legend div { flex: 1 1 260px; }
-  .legend .lineage { flex: 1 1 100%; font-size: 0.85rem; border-top: 1px solid var(--line); padding-top: 12px; }
-
-  .badge {
-    display: inline-block; font-size: 0.78rem; font-weight: 700;
-    letter-spacing: 0.02em;
-    border-radius: 999px; padding: 3px 10px; vertical-align: middle;
+  @media (max-width: 34rem) {
+    .nav { gap: .3rem .8rem; }
+    .nav .links { gap: 0 .7rem; justify-content: flex-end; }
+    .nav .links a { font-size: .875rem; }
+    .workflow, .grid { grid-template-columns: 1fr; gap: .6rem; }
+    footer.site { margin-top: 1.8rem; }
   }
-  .badge.beta { background: var(--beta-bg); color: var(--beta-ink); border: 1px solid var(--beta-line); }
-  .badge.est  { background: var(--est-bg);  color: var(--est-ink);  border: 1px solid var(--est-line); }
-
-  section.features { padding: 44px 0 8px; }
-  section.features h2 {
-    font-size: 1.5rem; letter-spacing: -0.01em; margin-bottom: 6px;
-    display: flex; align-items: center; gap: 12px;
+  @media (max-width: 23rem) {
+    .word img { width: 30px; }
+    .nav .links { gap: 0 .45rem; }
+    .cta-row { grid-template-columns: 1fr; }
   }
-  section.features p.sub { color: var(--ink-soft); margin-bottom: 22px; font-size: 0.95rem; }
-  .grid {
-    display: grid; gap: 16px;
-    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  }
-  .card {
-    background: var(--surface); border: 1px solid var(--line);
-    border-radius: var(--radius); padding: 20px 20px 16px;
-    display: flex; flex-direction: column; gap: 8px;
-  }
-  .card h3 { font-size: 1.02rem; letter-spacing: -0.01em; }
-  .card p { font-size: 0.92rem; color: var(--ink-soft); flex: 1; }
-  .card .prov {
-    font-size: 0.8rem; color: var(--ink-soft);
-    border-top: 1px solid var(--line); padding-top: 10px;
-  }
-  .card .prov a { color: var(--ink-soft); text-decoration: none; }
-  .card .prov a:hover { text-decoration: underline; }
-  .add-on-details { margin-top: 40px; }
-  .add-on-details summary { cursor: pointer; font-weight: 650; font-size: 1.1rem; padding: 14px 0; }
-  .add-on-details summary:focus-visible, a:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
-
-  section.from-upstream { padding: 44px 0 8px; }
-  section.from-upstream h2 {
-    font-size: 1.5rem; letter-spacing: -0.01em; margin-bottom: 6px;
-  }
-  section.from-upstream p.sub { color: var(--ink-soft); margin-bottom: 18px; font-size: 0.95rem; }
-  section.from-upstream .upstream-link {
-    display: block; background: var(--surface); border: 2px solid var(--ink);
-    border-radius: var(--radius); padding: 18px 20px; margin-bottom: 22px;
-    text-decoration: none;
-  }
-  section.from-upstream .upstream-link strong { display: block; font-size: 1.05rem; margin-bottom: 4px; }
-  section.from-upstream .upstream-link span { color: var(--ink-soft); font-size: 0.92rem; }
-  section.from-upstream ul {
-    margin: 0; padding-left: 1.2rem; color: var(--ink-soft); font-size: 0.95rem;
-    display: grid; gap: 10px;
-  }
-  section.from-upstream li { padding-left: 4px; }
-
-  footer.site {
-    margin-top: 64px; border-top: 1px solid var(--line);
-    background: var(--tile); color: var(--silver-hi);
-  }
-  footer.site .inner { padding-top: 36px; padding-bottom: 44px; font-size: 0.9rem; }
-  footer.site a { color: var(--silver-hi); }
-  footer.site a:focus-visible { outline-color: var(--silver-hi); }
-  footer.site .fine { color: var(--silver-lo); margin-top: 10px; font-size: 0.82rem; }
-  footer.site .swu-attribution { display: inline-flex; align-items: center; gap: 5px; margin-top: 12px; color: var(--silver-lo); font-size: 0.72rem; text-decoration: none; }
-  footer.site .swu-attribution:hover { color: var(--silver-hi); }
-  footer.site .swu-attribution img { display: block; width: min(288px, calc(100vw - 92px)); height: auto; }
 </style>
 </head>
 <body>
 
-<header class="site">
+<header class="site" id="top">
   <div class="wrap nav">
-    <img src="/logo-256.png" alt="BotFleet app icon">
-    <span class="word">BotFleet</span>
-    <nav class="links">
-      <a href="#workflow">How It Works</a>
-      <a href="#add-on-list">Add-Ons</a>
-      <a href="#from-openmausbot">From OpenMausBot</a>
+    <a class="word" href="#top"><img src="/hero-bots.png" alt="" width="1274" height="929">BotFleet</a>
+    <nav class="links" aria-label="Main">
+      <a href="#workflow">Features</a>
       <a href="{{TESTFLIGHT_URL}}">TestFlight</a>
       <a href="{{REPO_URL}}">GitHub</a>
-      <a href="{{RELEASES_URL}}">Releases</a>
     </nav>
   </div>
 </header>
 
 <main class="wrap">
-
-  <section class="hero">
-    <img class="hero-image" src="/hero-bots.png" alt="Illustration of three BotFleet robots">
-    <h1>Give Each Bot a Job. <span class="thin">Keep the Work Together.</span></h1>
-    <p class="lede">
-      Set up bots on your Mac, give them channels for different projects, and review their conversations and approvals in one place. 
-      BotFleet builds on the open-source <a href="{{UPSTREAM_URL}}">OpenMausBot</a> desktop app.  BotFleet add-ons are in testing.
-    </p>
-    <div class="cta-row" style="gap: 16px;">
-      <div style="display: flex; flex-direction: column; gap: 8px; align-items: center;">
-        <a class="cta" href="{{MAC_DOWNLOAD_URL}}">Download Native Mac beta (Apple Silicon)</a>
-        <a href="{{RELEASES_URL}}" style="font-size: 13px; color: var(--ink-muted); text-decoration: underline;">Release archive</a>
+  <section class="hero" aria-labelledby="hero-title">
+    <div>
+      <p class="eyebrow">Self-Hosted AI Workspace</p>
+      <h1 id="hero-title">Run Your Own Team of AI Bots</h1>
+      <p class="lede">Choose which model each bot uses, keep project work in channels and threads, and review conversations and approvals from your Mac, browser, or iPhone.</p>
+      <div class="cta-row">
+        <a class="cta" href="{{MAC_DOWNLOAD_URL}}">Download Mac Beta</a>
+        <a class="cta secondary" href="{{TESTFLIGHT_URL}}">Check iPhone Beta</a>
       </div>
-      <div style="display: flex; flex-direction: column; gap: 8px; align-items: center;">
-        <a class="cta" href="{{TESTFLIGHT_URL}}" style="background: var(--surface); color: var(--ink); border: 1px solid var(--line);">Join the iOS TestFlight</a>
-        <span class="cta-note" style="margin: 0; max-width: 250px; text-align: center;">Public beta of the iOS companion.</span>
-      </div>
+      <p class="availability">Apple silicon required for Mac.  Check TestFlight for iPhone access.</p>
     </div>
-    <p class="roster-label">For example, a project can have:</p>
-    <div class="roster" role="group" aria-label="Example bot roster">
-      {{ROSTER}}
-    </div>
+    <img class="hero-image" src="/hero-bots.png" alt="" width="1274" height="929">
   </section>
 
-  <section class="workflow" id="workflow" aria-label="How BotFleet works">
-    <article><h2>Set Up Your Bots</h2><p>Choose a bot's engine and role in the Mac app.  Use the accounts and tools you configure.</p></article>
-    <article><h2>Organize Conversations</h2><p>Put project work in channels and task threads so the team and its context stay together.</p></article>
-    <article><h2>Review and Continue</h2><p>Follow replies and approval requests on your Mac.  The iOS companion is available as a public TestFlight beta.</p></article>
+  <section id="workflow" aria-labelledby="features-title">
+    <h2 class="section-title" id="features-title">What You Can Do With BotFleet</h2>
+    <div class="workflow">
+      <article><h3>Choose Models Per Bot</h3><p>Pick a model from your configured engines.  Use your own API keys or supported subscriptions, and set fallback models for usage limits.</p></article>
+      <article><h3>Organize Work by Project</h3><p>Keep conversations in channels and task threads.  Attach repositories to give bots the right project context.</p></article>
+      <article><h3>Review Work on iPhone</h3><p>Pair the iPhone companion with your running host to follow conversations and respond to approval requests away from your Mac.</p></article>
+      <article><h3>Customize Bot Avatars</h3><p>Choose a built-in mascot or TV face, or upload an avatar.  Supported animated avatars change expression with the bot's activity.</p></article>
+      <article><h3>Run It on Your Own Host</h3><p>Run BotFleet on a computer you manage and open the same workspace in the Mac app or a browser.</p></article>
+      <article><h3>Connect Tools and Automate</h3><p>Use routines and webhooks to start work, and configure connections to external tools through MCP.</p></article>
+    </div>
   </section>
-
-  <div class="legend">
-    <div><span class="badge beta">In Testing</span>  Every BotFleet add-on on this page is in testing.  Some add-ons are used regularly, but their behavior and setup may change.</div>
-    <div class="lineage">The detailed add-on list below includes source links where available.</div>
-  </div>
 
   <details class="add-on-details" id="add-on-list">
-    <summary>Explore BotFleet Add-Ons in Testing</summary>
+    <summary>More Features in Testing</summary>
   {{SECTIONS}}
   </details>
-
-  <section class="from-upstream" id="from-openmausbot">
-    <h2>From OpenMausBot</h2>
-    <p class="sub">BotFleet is a friendly fork.  The core app still comes from OpenMausBot by Milind Soni and contributors.</p>
-    <a class="upstream-link" href="{{UPSTREAM_URL}}">
-      <strong>github.com/milind-soni/OpenMausBot</strong>
-      <span>Upstream source — open this repository for the current OpenMausBot project, including later changes this fork has not pulled.</span>
-    </a>
-    <p class="sub">When we forked, OpenMausBot already shipped:</p>
-    <ul>
-      <li>Bring-your-own Claude, Codex, Grok, Cursor, and OpenCode engines on your own logins</li>
-      <li>A local-first harness on 127.0.0.1 with transcripts and keys on disk</li>
-      <li>Per-bot model picker, cloud / Local VM / this-computer, and live screen preview</li>
-      <li>Approval cards, Composio connected apps, and a messaging-app roster</li>
-      <li>Channels, Markdown team import, hosted voice, and macOS dictation</li>
-      <li>Streaming tool-run chips, an MCP control plane, routines, and webhooks</li>
-      <li>Packaged macOS, Windows, and Ubuntu desktop shells</li>
-    </ul>
-  </section>
-
 </main>
 
 <footer class="site">
   <div class="wrap inner">
-    <div>BotFleet builds on <a href="{{UPSTREAM_URL}}">OpenMausBot</a>, an
-      open-source project by Milind Soni and contributors.  BotFleet source lives at
-      <a href="{{REPO_URL}}">github.com/Simple-With-Us/BotFleet</a>.  iOS companion:
-      <a href="{{TESTFLIGHT_URL}}">public TestFlight</a>.</div>
-    <div class="fine">© 2026 BotFleet.  Last updated {{UPDATED}}.</div>
-    <a class="swu-attribution" href="https://simplewithus.com/" aria-label="From Simple With Us"><span>From</span><img src="/swu-wordmark-dark.webp" alt="Simple With Us by Jay Wedgeworth" width="288" height="30"></a>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="{{REPO_URL}}">GitHub</a>
+      <a href="{{RELEASES_URL}}">Release Archive</a>
+      <a href="{{TESTFLIGHT_URL}}">TestFlight</a>
+    </nav>
+    <p class="fine">© 2026 BotFleet.  Updated {{UPDATED}}.  Originally based on <a href="{{UPSTREAM_URL}}">OpenMausBot</a> by Milind Soni and contributors.</p>
+    <a class="swu-attribution fine" href="https://simplewithus.com/" aria-label="From Simple With Us">
+      <span>From</span>
+      <img src="/swu-wordmark-footer.webp" alt="Simple With Us by Jay Wedgeworth" width="288" height="30">
+    </a>
   </div>
 </footer>
 
 <script>
-  // A fragment pointing at a closed <details> only reaches its summary.
-  // Open before scrolling, both on direct links and when nav is clicked again.
+  // Keep old direct links to the expanded feature list working.
   const addOns = document.getElementById("add-on-list");
   const revealAddOns = () => {
     if (window.location.hash === "#add-on-list" && addOns) addOns.open = true;
   };
-  document.querySelector('a[href="#add-on-list"]')?.addEventListener("click", () => {
-    if (addOns) addOns.open = true;
-  });
   window.addEventListener("hashchange", revealAddOns);
   revealAddOns();
 </script>

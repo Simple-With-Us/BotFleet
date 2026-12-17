@@ -4,16 +4,15 @@
     "repo": "https://github.com/Simple-With-Us/BotFleet",
     "upstream": "https://github.com/milind-soni/OpenMausBot",
     "releases": "https://github.com/Simple-With-Us/BotFleet/releases",
-    "macDownload": "https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202612031201-native/BotFleetMac-0.1.0.dmg"
+    "macDownload": "https://github.com/Simple-With-Us/BotFleet/releases/download/v0.1.0-202612161826-native/BotFleetMac-0.1.0.dmg"
   },
-  "exampleFleet": ["Builder", "Reviewer", "Scout"],
   "sections": [
     {
       "id": "addons",
-      "title": "BotFleet Add-Ons",
+      "title": "Additional Features",
       "badge": "beta",
       "badgeLabel": "In Testing",
-      "sub": "Everything this fork layered on after OpenMausBot.  All of these are in testing — some are used regularly on this fleet, but none are a finished product surface and their behavior can still change.",
+      "sub": "These features are in testing.  Setup and behavior may change.",
       "features": [
         {
           "title": "Always-On iMessage Relay",
@@ -21,9 +20,9 @@
           "prov": { "type": "host", "note": "In testing" }
         },
         {
-          "title": "iOS Companion on Public TestFlight",
-          "desc": "The public TestFlight companion pairs with a running Mac host to show conversations and approvals.  Notification behavior depends on the Mac sidecar and iOS permissions; iPad runs in compatibility mode.",
-          "prov": { "type": "pr", "prs": [26, 155], "state": "merged", "note": "Public TestFlight · in testing" }
+          "title": "iOS Companion on TestFlight",
+          "desc": "The TestFlight companion pairs with a running Mac host to show conversations and approvals.  Notification behavior depends on the Mac sidecar and iOS permissions; iPad runs in compatibility mode.",
+          "prov": { "type": "pr", "prs": [26, 155], "state": "merged", "note": "TestFlight · in testing" }
         },
         {
           "title": "Nested Conversations Under Channels",
@@ -51,16 +50,6 @@
           "prov": { "type": "pr", "prs": [137], "state": "merged", "note": "In testing" }
         },
         {
-          "title": "Native DeepSeek Engine &amp; Pricing Breakdown",
-          "desc": "Native API and ACP drivers for DeepSeek models, complete with an in-app model rates and token pricing reference in Settings.",
-          "prov": { "type": "host", "note": "In testing" }
-        },
-        {
-          "title": "Antigravity Engine &amp; Gemini Models",
-          "desc": "Antigravity is the engine, and it serves Google's Gemini 3.7 and 3.8 Flash catalog alongside its own models.  Tool access and local computer dispatch work where configured and approved.  There is no separate Gemini engine — Gemini appears under Antigravity.",
-          "prov": { "type": "pr", "prs": [144, 151], "state": "merged", "note": "In testing" }
-        },
-        {
           "title": "Multi-Tier Model Fallback Chains",
           "desc": "Assign 1st, 2nd, and 3rd choice fallback models to each bot.  Quota, usage-cap, and session-limit chips fail over automatically, including after tools already ran and in rooms.  Other streamed error paths are still in review.",
           "prov": { "type": "pr", "prs": [89, 95], "state": "merged", "note": "In testing" }
@@ -74,11 +63,6 @@
           "title": "Usage Telemetry &amp; Central Accounting",
           "desc": "Live token consumption (prompt, completion, cache hits) and model costs stream to a Usage Monitor instance you configure, with automatic project and repo classification.",
           "prov": { "type": "host", "note": "In testing" }
-        },
-        {
-          "title": "Provider Marks &amp; Picker Filtering",
-          "desc": "Official-style marks for Grok, Claude, DeepSeek, Gemini/Antigravity, and others.  Unconfigured models stay out of the picker.",
-          "prov": { "type": "pr", "prs": [148], "state": "merged", "note": "In testing" }
         },
         {
           "title": "Fleet Recall",
@@ -108,11 +92,6 @@
         {
           "title": "Mid-Task Crash &amp; Restart Recovery",
           "desc": "The Mac host checks interrupted turns on restart and can resume work that is safe to retry.",
-          "prov": { "type": "host", "note": "In testing" }
-        },
-        {
-          "title": "One-Command TestFlight Ship",
-          "desc": "Automated signing, archiving, and TestFlight upload pipeline from the Mac build environment.",
           "prov": { "type": "host", "note": "In testing" }
         }
       ]
