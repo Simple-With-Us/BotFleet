@@ -108,12 +108,14 @@ describe("OpenAICompatDriver", () => {
     expect(fetchMock).toHaveBeenCalled();
   });
 
-  it("sends max_tokens on an OpenRouter endpoint and marks its catalog", async () => {
+  it("attributes OpenRouter generations and keeps max_tokens on their requests", async () => {
+    const headers: Headers[] = [];
     const bodies: Array<{ max_tokens?: number; max_completion_tokens?: number }> = [];
     const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
       bodies.push(JSON.parse(String(init?.body ?? "{}")));
+      headers.push(new Headers(init?.headers));
       return new Response("data: [DONE]\n", { status: 200, headers: { "content-type": "text/event-stream" } });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -128,6 +130,10 @@ describe("OpenAICompatDriver", () => {
     const recorder = recordEvents(inst.adapter);
     await inst.adapter.sendTurn({ threadId: "t-or", text: "hi", maxOutputTokens: 2048 });
     await recorder.until((event) => event.type === "turn.completed");
+    expect(headers[0].get("HTTP-Referer")).toBe("https://botfleet.app");
+    expect(headers[0].get("X-OpenRouter-Title")).toBe("BotFleet");
+    expect(headers[0].get("X-OpenRouter-App-Visibility")).toBe("hidden");
+    expect(headers[0].get("X-OpenRouter-Trace-Feature")).toBe("agent-turn");
     expect(bodies[0].max_tokens).toBe(2048);
     expect(bodies[0]).not.toHaveProperty("max_completion_tokens");
     recorder.stop();

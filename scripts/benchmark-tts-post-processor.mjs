@@ -219,6 +219,10 @@ async function callModel(modelConfig) {
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+        "HTTP-Referer": "https://botfleet.app",
+        "X-OpenRouter-Title": "BotFleet",
+        "X-OpenRouter-App-Visibility": "hidden",
+        "X-OpenRouter-Trace-Feature": "tts-post-processor-benchmark",
       },
       body: JSON.stringify({
         model: modelConfig.id,
