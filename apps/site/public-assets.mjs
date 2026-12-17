@@ -20,6 +20,7 @@ export const PUBLIC_ASSETS = [
   "icon-transparent-1024.png",
   "logo-256.png",
   "swu-wordmark-dark.webp",
+  "swu-wordmark-footer.webp",
   "wide-banner-transparent.png",
   "wide-banner.png",
   ".well-known/apple-app-site-association",
