@@ -70,6 +70,9 @@ jobs:
             echo '::notice::Vercel catch-up is paused until its dedicated token and non-root Infisical folder are bound.'
             echo 'Vercel catch-up is paused until its dedicated token and non-root Infisical folder are bound.' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Install pnpm from package.json before loading deploy credentials
+        if: steps.credentials.outputs.available == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - name: Load deploy token through its dedicated Fleet-OPS read binding
         if: steps.credentials.outputs.available == 'true'
         env:
