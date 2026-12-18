@@ -271,6 +271,25 @@ struct NativePairedApprovalRouteTests {
             let eventSeq = try #require(eventID.split(separator: ":").last.flatMap { Int($0) })
             // Both the live stream and this replay are buffered before the authorization change.
             let replay = await fixture.server.subscribeSSEFrames(deviceId: deviceID, sinceSeq: hello.seq)
+            let thread = CompanionHTTPRequest(method: "GET", path: "/api/threads/\(Self.threadID)/messages", headers: auth)
+            let fleet = CompanionHTTPRequest(method: "GET", path: "/api/bots?messages=10", headers: auth)
+            let focused = CompanionHTTPRequest(
+                method: "GET", path: thread.path, queryItems: ["around": row.id], headers: auth
+            )
+            let snapshots = [
+                await fixture.server.handleRequest(thread),
+                await fixture.server.handleRequest(fleet),
+                await fixture.server.handleRequest(focused),
+            ]
+            for snapshot in snapshots {
+                #expect(snapshot.statusCode == 200)
+                #expect(Self.httpWire(snapshot).contains(row.id))
+            }
+            let ordinarySnapshot = await fixture.server.handleRequest(CompanionHTTPRequest(
+                method: "GET", path: thread.path, headers: ["Authorization": "Bearer \(otherPhone.token)"]
+            ))
+            #expect(ordinarySnapshot.statusCode == 200)
+            #expect(!Self.httpWire(ordinarySnapshot).contains(row.id))
 
             switch change {
             case .disable:
@@ -283,6 +302,13 @@ struct NativePairedApprovalRouteTests {
                 replacement.credentialID = UUID().uuidString
                 try await relay.store.replaceRemoteOrigin(of: relay.host, with: replacement, placement: PlacementSettings())
             }
+
+            for snapshot in snapshots {
+                let wire = Self.httpWire(snapshot)
+                #expect(wire.hasPrefix("HTTP/1.1 409 "))
+                #expect(!wire.contains(row.id))
+            }
+            #expect(Self.httpWire(ordinarySnapshot).hasPrefix("HTTP/1.1 200 "))
 
             let expected = "\(eventID)\ndata: {\"kind\":\"noop\",\"seq\":\(eventSeq)}\n\n"
             var replayReader = replay.stream.makeAsyncIterator()
@@ -308,6 +334,12 @@ struct NativePairedApprovalRouteTests {
         var result = ""
         frame.deliver(to: deviceID) { result = $0 }
         return result
+    }
+
+    private static func httpWire(_ response: CompanionHTTPResponse) -> String {
+        var wire = ""
+        NativeCompanionServer.deliverHTTPResponse(response) { wire = String(decoding: $0, as: UTF8.self) }
+        return wire
     }
 
     private static func frame(
@@ -408,12 +440,14 @@ struct NativePairedApprovalRouteTests {
                 destination, generation: generation, authorization: NativeApprovalAuthorization(), questions: questions
             ))
             let result = Task {
-                guard let response = await turn.requestForDelivery(
-                    tool: "Window Fixture Tool", description: "Review a fixture update in the Mac window"
-                ) else { return false }
-                let delivered = response.canDeliver
-                response.recordDelivery(delivered)
-                return delivered && response.value == .allowOnce
+                await NativeWindowApprovalAttempt.$current.withValue(NativeWindowApprovalAttempt()) {
+                    guard let response = await turn.requestForDelivery(
+                        tool: "Window Fixture Tool", description: "Review a fixture update in the Mac window"
+                    ) else { return false }
+                    let delivered = response.canDeliver
+                    response.recordDelivery(delivered)
+                    return delivered && response.value == .allowOnce
+                }
             }
             return (questions, result)
         }
