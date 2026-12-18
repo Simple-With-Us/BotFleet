@@ -118,7 +118,7 @@ import {
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
 import { messageAttachmentRequest, serveMessageAttachment } from "./message-attachments.ts";
-import { runScopedConversationAction, scopedConversationActionRequest } from "./scoped-conversation-actions.ts";
+import { hasConversationScope, runScopedConversationAction } from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
@@ -18037,9 +18037,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "POST") {
       const messageId = m[2];
       const body = await readBody(req);
-      const scoped = scopedConversationActionRequest.safeParse(body);
-      if (scoped.success) {
-        const reply = await runScopedConversationAction(scopedConversationActions, m[1], messageId, scoped.data);
+      if (hasConversationScope(body)) {
+        const reply = await runScopedConversationAction(scopedConversationActions, m[1], messageId, body);
         return json(res, reply.status, reply.body);
       }
       const bot = store.bot(m[1]);
@@ -18083,9 +18082,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     m = path.match(/^\/api\/bots\/([\w-]+)\/active-branch$/);
     if (m && method === "POST") {
       const body = await readBody(req);
-      const scoped = scopedConversationActionRequest.safeParse(body);
-      if (scoped.success) {
-        const reply = await runScopedConversationAction(scopedConversationActions, m[1], undefined, scoped.data);
+      if (hasConversationScope(body)) {
+        const reply = await runScopedConversationAction(scopedConversationActions, m[1], undefined, body);
         return json(res, reply.status, reply.body);
       }
       const bot = store.bot(m[1]);

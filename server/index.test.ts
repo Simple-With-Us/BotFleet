@@ -4665,6 +4665,14 @@ describe("harness HTTP API", () => {
       };
       const mixed = await api("POST", edit, { scope, text: "Unscoped fallback" });
       expect(mixed.status).toBe(400);
+      expect((await api("POST", edit, { scope, typo: true })).status).toBe(400);
+      const change = {
+        threadId: bot.threadId, expectedActiveLeafId: current.activeLeafId,
+        requestId: crypto.randomUUID(), messageId: source.id,
+      };
+      for (const body of [{ scope: null, messageId: source.id }, { scope: change, messageId: source.id }, { scope: change, typo: true }]) {
+        expect((await api("POST", `${path}/active-branch`, body)).status).toBe(400);
+      }
       const accepted = await api("POST", edit, { scope });
       expect(accepted).toMatchObject({ status: 202, body: { ok: true, threadId: bot.threadId, messageId: expect.any(String) } });
       expect(accepted.body.activeLeafId).toBe(accepted.body.messageId);

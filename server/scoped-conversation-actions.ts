@@ -15,19 +15,22 @@ const key = {
 const maxPromptBytes = 64 * 1024;
 const changed = "This conversation changed.\u00A0 Reload and try again.";
 const editText = z.string().trim().min(1).refine((text) => Buffer.byteLength(text) <= maxPromptBytes);
-const editScope = z.object({
+const editScope = z.strictObject({
   scope: z.discriminatedUnion("action", [
     z.strictObject({ ...key, action: z.literal("edit"), anchorMessageId: id, text: editText }),
     z.strictObject({ ...key, action: z.literal("retry"), anchorMessageId: id }),
     z.strictObject({ ...key, action: z.literal("regenerate"), anchorMessageId: id }),
   ]),
-}).strict();
+});
 const switchScope = z.strictObject({ scope: z.strictObject({ ...key, messageId: id }) });
-export const scopedConversationActionRequest = z.looseObject({ scope: z.unknown() })
-  .refine((body) => Object.hasOwn(body, "scope"));
+
+// Route by presence before validation so a malformed scoped request can never
+// fall through to a legacy edit or switch that lacks the active-leaf guard.
+export function hasConversationScope(body: unknown): boolean {
+  return typeof body === "object" && body !== null && Object.hasOwn(body, "scope");
+}
 
 type BranchScope = z.infer<typeof editScope>["scope"];
-type ScopedRequest = z.infer<typeof scopedConversationActionRequest>;
 type Refusal = { status: number; body: { error: string; code?: string } };
 type Accepted = { status: 200 | 202; body: { ok: true; threadId: string; activeLeafId: string; messageId?: string } };
 type Reply = Refusal | Accepted;
@@ -135,7 +138,7 @@ export async function runScopedConversationAction(
   deps: ScopedConversationActionDeps,
   botId: string,
   sourceId: string | undefined,
-  body: ScopedRequest,
+  body: unknown,
 ): Promise<Reply> {
   const switchOnly = sourceId === undefined;
   const parsed = (switchOnly ? switchScope : editScope).safeParse(body);
