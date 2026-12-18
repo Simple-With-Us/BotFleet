@@ -6231,6 +6231,9 @@ bus.subscribe((event: RuntimeEvent) => {
         if (!asker) return;
         const card = store.messagesFor(event.threadId).find((candidate) => candidate.id === message.id)?.card;
         if (!card || card.answered) return;
+        const exactQuestion = event.requestType === "question" && event.requestId &&
+          card.requestId === event.requestId &&
+          askMessageByRequest.get(`${event.threadId}:${event.requestId}`) === message.id;
         // the bot is not working now — it is waiting on a person
         if (asker.busy) store.setWaiting(asker.id, event.threadId);
         // The request id travels with the frame so a phone can answer THIS
@@ -6242,6 +6245,8 @@ bus.subscribe((event: RuntimeEvent) => {
         notify(
           buildNotification(permission ? "approval" : "question", asker, event.threadId, event.summary, {
             requestId: event.requestId,
+            messageId: exactQuestion ? message.id : undefined,
+            textReply: exactQuestion ? event.textReply : undefined,
             tool: event.tool,
             options: card.options,
             isPermission: permission,

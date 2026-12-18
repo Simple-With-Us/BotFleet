@@ -3575,6 +3575,56 @@ describe("harness HTTP API", () => {
     }
   }, 30_000);
 
+  it("publishes the matching transcript card ID for each open text question", async () => {
+    const instances = (await api("GET", "/api/instances")).body.instances;
+    const claude = instances.find((instance: { instanceId: string }) => instance.instanceId === "claude");
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    let stream: Awaited<ReturnType<typeof openSse>> | undefined;
+    let socket: Socket | undefined;
+    try {
+      expect((await api("PATCH", `/api/bots/${bot.id}`, {
+        modelSelection: { instanceId: "claude", model: claude.models.default },
+        notifications: true,
+        autoApprove: false,
+      })).status).toBe(200);
+      stream = await openSse(`${BASE}/api/events`);
+      await stream.until((frame) => frame.kind === "hello");
+      rmSync(fakeClaudeDump, { force: true });
+      expect((await api("POST", `/api/bots/${bot.id}/messages`, { text: "Ask two questions" })).status).toBe(202);
+      await expect.poll(() => existsSync(fakeClaudeDump), { timeout: 5_000 }).toBe(true);
+      const dump = JSON.parse(readFileSync(fakeClaudeDump, "utf8")) as {
+        mcpConfig: { mcpServers: { botfleet: { args: string[] } } };
+      };
+      socket = await connectSocket(dump.mcpConfig.mcpServers.botfleet.args[1]);
+      const ask = [
+        { id: "text-branch", kind: "question", tool: "ask_user", input: { question: "Which branch?", choices: ["main", "next"] } },
+        { id: "text-owner", kind: "question", tool: "ask_user", input: { question: "Who should own it?" } },
+        { id: "permission", tool: "Bash", input: { command: "echo safe" } },
+      ];
+      socket.write(ask.map((value) => JSON.stringify({ t: "ask", ...value }) + "\n").join(""));
+      const cards = new Set<string>();
+      for (const { id, kind } of ask) {
+        const { message } = await stream.until((frame) =>
+          frame.kind === "message" && frame.threadId === bot.threadId && frame.message?.card?.requestId === id);
+        const { notification } = await stream.until((frame) => frame.kind === "notify" && frame.notification?.requestId === id);
+        expect(notification).toMatchObject({ botId: bot.id, threadId: bot.threadId, requestId: id });
+        if (kind === "question") {
+          expect(notification).toMatchObject({ kind, messageId: message.id, textReply: true });
+          cards.add(notification.messageId);
+        } else {
+          expect(notification.kind).toBe("approval");
+          expect(notification).not.toHaveProperty("textReply");
+        }
+      }
+      expect(cards.size).toBe(2);
+    } finally {
+      stream?.close();
+      socket?.destroy();
+      await api("POST", `/api/bots/${bot.id}/interrupt`, {});
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  }, 30_000);
+
   it("records a quota cooldown against the fallback engine that actually ran", async () => {
     expect((await api("PATCH", "/api/instances/quota", { enabled: true })).status).toBe(200);
     const instances = (await api("GET", "/api/instances?fresh=1")).body.instances;

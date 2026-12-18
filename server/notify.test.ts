@@ -95,6 +95,30 @@ describe("buildNotification", () => {
     expect(Object.hasOwn(frame ?? {}, "requestId")).toBe(false);
   });
 
+  it("advertises typed replies only for an exact text question", () => {
+    const exact = { requestId: "request", messageId: "card", isPermission: false, textReply: true } as const;
+    expect(buildNotification("question", bot, "thread-1", "Which branch?", exact)).toMatchObject({
+      requestId: "request", messageId: "card", textReply: true,
+    });
+    const preset = buildNotification("question", bot, "thread-1", "Choose a branch", { ...exact, textReply: undefined });
+    expect(preset?.messageId).toBe("card");
+    expect(preset).not.toHaveProperty("textReply");
+    expect(buildNotification("question", bot, "thread-1", "Which branch?", {
+      ...exact, requestId: "é".repeat(257),
+    })).not.toHaveProperty("textReply");
+    for (const [kind, extra] of [
+      ["question", { ...exact, requestId: " " }],
+      ["question", { ...exact, messageId: undefined }],
+      ["question", { ...exact, isPermission: true }],
+      ["approval", exact],
+      ["done", exact],
+    ] as const) {
+      const frame = buildNotification(kind, bot, "thread-1", "Which branch?", extra);
+      expect(frame).not.toHaveProperty("messageId");
+      expect(frame).not.toHaveProperty("textReply");
+    }
+  });
+
   // A phone that starts this ask as a Live Activity has no transcript open,
   // so these three fields are the only thing it has to draw the card and to
   // offer the card's real verbs from.  Getting them wrong means showing

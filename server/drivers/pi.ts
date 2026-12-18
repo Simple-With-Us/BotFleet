@@ -814,6 +814,7 @@ export const PiDriver: ProviderDriver<PiConfig> = {
                 requestId: reqId,
                 type: "request.opened",
                 requestType: isQuestion ? "question" : "permission",
+                textReply: isQuestion ? true : undefined,
                 tool: String(evt.title ?? "pi"),
                 summary: String(evt.title ?? "pi wants confirmation"),
                 approvalScope: controlsHost ? "local-computer" : undefined,

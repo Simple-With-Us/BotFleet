@@ -776,6 +776,31 @@ describe("CodexDriver turns (fake app-server)", () => {
     expect(JSON.parse(readFileSync(dump, "utf8")).decision).toEqual({ decision: "approved" });
   });
 
+  it.each([
+    ["question-text", true],
+    ["question-preset", undefined],
+    ["question-secret", undefined],
+    ["question-multiple", undefined],
+  ])("exposes text reply capability for %s only when one ordinary answer is supported", async (mode, allowsText) => {
+    await create({ mode });
+    const dump = join(scratch, "question.json");
+    process.env.FAKE_CODEX_DUMP = dump;
+    await instance.adapter.sendTurn({ threadId: "t-question", text: "Ask a question" });
+    const opened = await recorder.until((e) => e.type === "request.opened");
+    if (opened.type !== "request.opened" || !opened.requestId) throw new Error("No request opened");
+    expect(opened.requestType).toBe("question");
+    expect(opened.textReply).toBe(allowsText);
+    if (allowsText) {
+      expect(await instance.adapter.respondToRequest("t-question", opened.requestId, {
+        behavior: "answer", message: "Take the eastern road",
+      })).toBe("answered");
+      await recorder.until((e) => e.type === "turn.completed");
+      expect(JSON.parse(readFileSync(dump, "utf8")).decision).toEqual({
+        answers: { direction: { answers: ["Take the eastern road"] } },
+      });
+    }
+  });
+
   it("answers Codex 0.149 MCP elicitation with the MCP result shape", async () => {
     await create({ mode: "mcp-elicitation" });
     const dump = join(scratch, "mcp-elicitation.json");

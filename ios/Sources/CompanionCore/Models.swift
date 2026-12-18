@@ -10,6 +10,7 @@
 // strictly than it has to be — a phone that refuses to show a conversation
 // because one message gained a field is worse than one that ignores it.
 import Foundation
+import CoreFoundation
 
 // MARK: - Messages
 public struct IncomingRecording: Codable, Hashable, Sendable {
@@ -1898,10 +1899,21 @@ public struct NotificationTarget: Equatable, Sendable {
     public let kind: String?
     public let approvalPairing: ApprovalPairing?
     public let approvalMessageID: String?
+    public let acceptsTextReply: Bool
 
     public init?(
         botId: String?, threadId: String?, requestId: String? = nil, kind: String? = nil,
         approvalPairing: ApprovalPairing? = nil, approvalMessageID: String? = nil
+    ) {
+        self.init(
+            botId: botId, threadId: threadId, requestId: requestId, kind: kind,
+            approvalPairing: approvalPairing, approvalMessageID: approvalMessageID, acceptsTextReply: false
+        )
+    }
+
+    private init?(
+        botId: String?, threadId: String?, requestId: String?, kind: String?,
+        approvalPairing: ApprovalPairing?, approvalMessageID: String?, acceptsTextReply: Bool
     ) {
         guard let botId, let threadId,
               !botId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1913,6 +1925,7 @@ public struct NotificationTarget: Equatable, Sendable {
         self.kind = kind
         self.approvalPairing = approvalPairing
         self.approvalMessageID = approvalMessageID
+        self.acceptsTextReply = acceptsTextReply
     }
 
     public init?(payload: [String: String]) {
@@ -1940,34 +1953,64 @@ public struct NotificationTarget: Equatable, Sendable {
                   raw.utf8.elementsEqual(normalized.utf8), !raw.utf8.contains(0) else { return nil }
             return raw
         }
+        func boolean(_ value: Any?) -> Bool? {
+            // NSNumber also bridges non-boolean numbers to Bool.
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+            return number.boolValue
+        }
         let remoteStamp = userInfo["approvalPairingId"]
         let localStamp = userInfo["localPairingId"]
+        let exactBotID = exact(userInfo["botId"])
+        let exactThreadID = exact(userInfo["threadId"])
+        let exactRequestID = exact(userInfo["requestId"])
+        let rawMessageID = userInfo["messageId"]
+        let validMessageID = exact(rawMessageID).flatMap { ConversationImage.isRouteID($0) ? $0 : nil }
+        let action = exact(userInfo["kind"])
+        let nestedThreadStamp = nested?["thread-id"]
+        let matchesNestedThread = nestedThreadStamp.map { nestedThread in
+            guard let nestedID = exact(nestedThread), let exactThreadID else { return false }
+            return exactThreadID.utf8.elementsEqual(nestedID.utf8)
+        } ?? true
+        let reservedKeys = [
+            "botId", "threadId", "requestId", "messageId", "kind", "isPermission", "textReply",
+            "localPairingId", "approvalPairingId",
+        ]
+        let exactQuestion = action == "question"
+            && exactBotID.map(ConversationImage.isRouteID) == true
+            && exactThreadID.map(ConversationImage.isRouteID) == true
+            && exactRequestID.map({ $0.utf8.count <= 512 }) == true
+            && validMessageID != nil
+            && (userInfo["isPermission"] == nil || boolean(userInfo["isPermission"]) == false)
+            && matchesNestedThread
+            && !reservedKeys.contains(where: { nested?[$0] != nil })
+            && (userInfo["aps"] == nil || nested != nil)
         var pairing: ApprovalPairing?
-        // A stamped question can open its originating host. Only a permission
-        // request can be converted into a background approval verdict.
-        if let action = exact(userInfo["kind"]),
-           action == "approval" || (action == "question" && remoteStamp != nil && userInfo["messageId"] != nil),
-           exact(userInfo["botId"]) != nil,
-           exact(userInfo["threadId"] ?? nested?["thread-id"]) != nil, exact(userInfo["requestId"]) != nil {
+        if exactQuestion || (action == "approval" && exactBotID != nil
+            && exact(userInfo["threadId"] ?? nested?["thread-id"]) != nil && exactRequestID != nil) {
             if localStamp == nil, let remote = exact(remoteStamp), remote.utf8.count <= 256, !remote.hasPrefix("local:") {
                 pairing = .remote(remote)
-            } else if acceptsLocalPairing, nested == nil, remoteStamp == nil, let local = exact(localStamp),
+            } else if acceptsLocalPairing, userInfo["aps"] == nil, remoteStamp == nil, let local = exact(localStamp),
                       local.utf8.count <= 250, !local.hasPrefix("local:") {
                 pairing = .local(local)
             }
         }
-        var messageID: String?
-        if kind == "approval" || kind == "question", (remoteStamp != nil || localStamp != nil),
-           let raw = userInfo["messageId"] {
-            guard pairing != nil, let id = exact(raw), ConversationImage.isRouteID(id) else { return nil }
-            messageID = id
+        if kind == "approval", rawMessageID != nil, remoteStamp != nil || localStamp != nil {
+            guard pairing != nil, validMessageID != nil else { return nil }
         }
+        let matchesDelivery: Bool
+        switch pairing {
+        case .local: matchesDelivery = acceptsLocalPairing
+        case .remote: matchesDelivery = !acceptsLocalPairing
+        case nil: matchesDelivery = false
+        }
+        let acceptsTextReply = exactQuestion && matchesDelivery && boolean(userInfo["textReply"]) == true
         return NotificationTarget(
             botId: botId,
             threadId: threadId,
             requestId: requestId,
             kind: kind,
-            approvalPairing: pairing, approvalMessageID: messageID
+            approvalPairing: pairing, approvalMessageID: pairing == nil ? nil : validMessageID,
+            acceptsTextReply: acceptsTextReply
         )
     }
 

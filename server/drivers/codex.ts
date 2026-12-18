@@ -61,6 +61,9 @@ export { decodeCodexSelection, readCodexModelCatalog, STATIC_CODEX_MODELS } from
 
 const DRIVER_KIND = "codex";
 const codexNonemptyString = z.string().min(1);
+const codexTextReplyQuestions = z.tuple([
+  z.object({ id: codexNonemptyString, isOther: z.literal(true), isSecret: z.literal(false) }),
+]);
 
 /** The part of a Codex item that is the step's INPUT: the command, the files
  * it changes, the tool and its arguments, the search.  The item also carries
@@ -585,6 +588,9 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
           requestId,
           itemId: askedItem.success ? askedItem.data : undefined,
           requestType: isQuestion ? "question" : "permission",
+          // One banner has one answer. A preset-only or secret question
+          // stays in chat, as does a request that combines several questions.
+          textReply: isQuestion && codexTextReplyQuestions.safeParse(params.questions).success ? true : undefined,
           tool,
           summary,
           choices,

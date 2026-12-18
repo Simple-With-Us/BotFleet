@@ -94,6 +94,27 @@ public struct LiveActivityApprovalTarget: Sendable {
         )
     }
 
+    /// Only a notification with an explicit text capability can carry arbitrary
+    /// text. Activity buttons remain restricted to the exact offered labels.
+    public init?(question: NotificationTarget, reply: String) {
+        guard question.acceptsTextReply, question.kind == "question",
+              let request = question.requestId, let message = question.approvalMessageID,
+              let pairing = question.approvalPairing,
+              !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !reply.utf8.contains(0) else { return nil }
+        let stamp: String
+        switch pairing {
+        case .local(let savedID): stamp = Self.localPairingID(savedID)
+        case .remote(let deviceID):
+            guard !deviceID.hasPrefix("local:") else { return nil }
+            stamp = deviceID
+        }
+        self.init(
+            pairingID: stamp, botID: question.botId, threadID: question.threadId, requestID: request,
+            choice: reply, isPermission: false, messageID: message, verdict: .answer(reply)
+        )
+    }
+
     private init?(
         pairingID: String, botID: String, threadID: String, requestID: String, choice: String,
         isPermission: Bool, messageID: String?, verdict: LiveActivityApprovalAnswer?
@@ -204,6 +225,10 @@ public struct LiveActivityApprovalTarget: Sendable {
             return nil
         }
         if let verdict {
+            if case .answer(let reply) = verdict {
+                guard messageID != nil, !card.isPermission, !fleet.usesChronologicalTranscript else { return nil }
+                return .answer(reply)
+            }
             // A notification's generic verdict needs one matching choice on the current card.
             // Recognize a standing grant without counting it as a one-time answer.
             let recognized = card.options.compactMap(PermissionChoice.init)
@@ -275,19 +300,30 @@ struct LiveActivityApprovalReceipt: Decodable {
 /// One active answer per card, independent of which button was tapped.
 public struct LiveActivityApprovalAttempts {
     private var inFlight = Set<[Data]>()
-    private var delivered: [[Data]] = []
+    private struct Delivery {
+        var request: [Data]
+        var question: Data?
+    }
+    private var delivered: [Delivery] = []
 
     public init() {}
 
     public mutating func begin(_ target: LiveActivityApprovalTarget, pairedConnectionID: String) -> Bool {
         let key = target.key(pairedConnectionID: pairedConnectionID)
-        return !delivered.contains(key) && inFlight.insert(key).inserted
+        // A provider can reuse a request ID after settlement. Only a distinct
+        // authenticated question row permits reuse. Unanchored taps stay blocked.
+        let question = target.isPermission ? nil : target.messageID.map { Data($0.utf8) }
+        let duplicate = delivered.contains {
+            $0.request == key && ($0.question == nil || question == nil || $0.question == question)
+        }
+        return !duplicate && inFlight.insert(key).inserted
     }
 
     public mutating func finish(_ target: LiveActivityApprovalTarget, pairedConnectionID: String, confirmed: Bool) {
         let key = target.key(pairedConnectionID: pairedConnectionID)
         guard inFlight.remove(key) != nil, confirmed else { return }
-        delivered.append(key)
+        let question = target.isPermission ? nil : target.messageID.map { Data($0.utf8) }
+        delivered.append(Delivery(request: key, question: question))
         if delivered.count > 64 { delivered.removeFirst() }
     }
 }
