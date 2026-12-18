@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Coins, Gauge, Globe, KeyRound, Layers, Monitor, Smartphone, Terminal, User, X } from "lucide-react";
 import { ApiError, api, useStore, type AppSettingsSection, type ConfigStatus } from "@/state/store";
 import { searchSettings, type SettingsSearchItem } from "@/lib/settings-search";
+import { isCompositionKey } from "@/lib/composition-key";
 import { SettingsSearchResultsView } from "./SettingsSearchResultsView";
 import { SETTINGS_SECTIONS, SettingsNav } from "./SettingsNav";
 import {
@@ -1359,7 +1360,7 @@ export function SettingsModal() {
     dialog?.focus();
 
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isCompositionKey(event)) {
         event.preventDefault();
         dispatch({ type: "toggleAppSettings", open: false });
         return;
