@@ -5348,6 +5348,24 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return nil
     }
 
+    func canImportSkillFolder(for target: MacBotEditorTarget) -> Bool {
+        guard shownHost == .thisMac, connectedNotificationSource == .localHarness,
+              case let .success((client, botID)) = skillAccess(for: target),
+              let original = target.bot else { return false }
+        let matches = state.bots.filter { $0.id.utf8.elementsEqual(botID.utf8) }
+        return matches.count == 1 && matches[0].createdAt == original.createdAt
+            && client.canImportLocalSkillFolder
+    }
+
+    func importSkillFolder(_ folder: URL, for target: MacBotEditorTarget) async throws -> SkillListing {
+        guard canImportSkillFolder(for: target) else { throw MacBotActionError.connectionChanged }
+        let imported = try await withBotSkills(for: target) { client, botId in
+            try await client.importLocalSkillFolder(botId: botId, folder: folder)
+        }
+        guard canImportSkillFolder(for: target) else { throw MacBotActionError.connectionChanged }
+        return imported
+    }
+
     func withBotSkills<Value>(
         for target: MacBotEditorTarget,
         _ operation: (CompanionClient, String) async throws -> Value
