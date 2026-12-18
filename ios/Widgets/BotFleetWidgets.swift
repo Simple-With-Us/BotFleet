@@ -1,6 +1,4 @@
-// The widget extension: the bot's Live Activity, in the Dynamic Island and
-// on the Lock Screen. Use a locally prepared still for the chosen avatar.
-// When unavailable, draw the bot's state with the built-in mascot.
+// The Home Screen chat shortcut and the bot's Live Activity.
 import ActivityKit
 import Foundation
 import SwiftUI
@@ -10,6 +8,98 @@ import WidgetKit
 struct BotFleetWidgets: WidgetBundle {
     var body: some Widget {
         BotActivityWidget()
+        ChatShortcutWidget()
+    }
+}
+
+private struct ChatShortcutWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "ChatShortcut", provider: ChatShortcutProvider()) { _ in
+            ChatShortcutView()
+                .widgetURL(URL(string: "botfleet://home-chat"))
+        }
+        .configurationDisplayName("Chat Shortcut")
+        .description("Open the chat you choose in BotFleet.")
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+private struct ChatShortcutProvider: TimelineProvider {
+    struct Entry: TimelineEntry {
+        let date: Date
+    }
+
+    func placeholder(in context: Context) -> Entry {
+        Entry(date: .now)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (Entry) -> Void) {
+        completion(placeholder(in: context))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<Entry>) -> Void) {
+        completion(Timeline(entries: [placeholder(in: context)], policy: .never))
+    }
+}
+
+private struct ChatShortcutView: View {
+    @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let accent = BotPalette.color("purple")
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            card(showSetupTip: family == .systemMedium)
+            title
+                .lineLimit(2)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .containerBackground(for: .widget) {
+            Color(uiColor: .systemBackground)
+                .overlay {
+                    LinearGradient(
+                        colors: [accent.opacity(colorScheme == .dark ? 0.30 : 0.14), .clear],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Opens your chosen chat in BotFleet")
+    }
+
+    private func card(showSetupTip: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: "bubble.left.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(colorScheme == .dark ? Color.white : BotPalette.color("black"))
+                    .padding(11)
+                    .background(accent.opacity(colorScheme == .dark ? 0.35 : 0.17), in: Circle())
+                Spacer()
+                Image(systemName: "arrow.up.forward")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityHidden(true)
+
+            Spacer(minLength: 6)
+            title.fixedSize(horizontal: false, vertical: true)
+            if showSetupTip {
+                Text("In a chat, tap **+**, then **Use for Widget**.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var title: some View {
+        Text("Open Chat")
+            .font(.title3.weight(.semibold))
     }
 }
 
@@ -59,33 +149,34 @@ struct BotActivityWidget: Widget {
     }
 
     private func chatURL(_ context: ActivityViewContext<BotActivityAttributes>) -> URL? {
+        guard let stamp = context.attributes.approvalPairingId, stamp.utf8.count <= 256 else { return nil }
+        let stampID = stamp.hasPrefix("local:") ? String(stamp.dropFirst("local:".count)) : stamp
+        guard [context.attributes.botId, context.attributes.threadId, stampID].allSatisfy(activityRouteID)
+        else { return nil }
+
         var components = URLComponents()
         components.scheme = "botfleet"
         let conversation = [
             URLQueryItem(name: "bot", value: context.attributes.botId),
             URLQueryItem(name: "thread", value: context.attributes.threadId),
+            URLQueryItem(name: "pairing", value: stamp),
         ]
         if context.state.kind == "needsYou" {
-            guard let stamp = context.attributes.approvalPairingId, stamp.utf8.count <= 256,
-                  let request = context.state.requestId, !request.isEmpty, request.utf8.count <= 512,
+            guard let request = context.state.requestId, !request.isEmpty, request.utf8.count <= 512,
                   request.utf8.elementsEqual(request.trimmingCharacters(in: .whitespacesAndNewlines).utf8),
                   !request.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
             else { return nil }
-            let stampID = stamp.hasPrefix("local:") ? String(stamp.dropFirst("local:".count)) : stamp
             let messageID = context.state.messageId
-            guard [context.attributes.botId, context.attributes.threadId, stampID].allSatisfy(activityRouteID),
-                  messageID.map(activityRouteID) != false
-            else { return nil }
+            guard messageID.map(activityRouteID) != false else { return nil }
             components.host = "activity-approval"
             var items = conversation + [
-                URLQueryItem(name: "pairing", value: stamp),
                 URLQueryItem(name: "request", value: request),
                 URLQueryItem(name: "kind", value: context.state.isPermission ? "approval" : "question"),
             ]
             if let messageID { items.append(URLQueryItem(name: "message", value: messageID)) }
             components.queryItems = items
         } else {
-            components.host = "chat"
+            components.host = "activity-chat"
             components.queryItems = conversation
         }
         return components.url
