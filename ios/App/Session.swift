@@ -144,6 +144,12 @@ final class Session: ObservableObject {
     private var voiceTask: Task<Void, Never>?
     private var voiceGeneration = UUID()
     private var voicePlayer: AVAudioPlayer?
+    @Published var messagePlaybackSpeed = MessagePlaybackSpeed.load() {
+        didSet {
+            messagePlaybackSpeed.save()
+            voicePlayer?.rate = messagePlaybackSpeed.rate
+        }
+    }
     private var replyVoiceThreadID: String?
     private var replyVoicePause: VoicePlaybackPause?
     private var resumeHostedClip = false
@@ -4830,6 +4836,8 @@ final class Session: ObservableObject {
         let player = try AVAudioPlayer(data: data)
         let playback = ClipPlayback()
         player.delegate = playback
+        player.enableRate = true
+        player.rate = messagePlaybackSpeed.rate
         guard player.prepareToPlay(), player.play() else { throw APIError.transport("Voice clip could not be played.") }
         voicePlayer = player
         voicePlayback = playback
@@ -4924,6 +4932,8 @@ final class Session: ObservableObject {
                 try audioSession.setCategory(.playback, mode: .spokenAudio)
                 try audioSession.setActive(true)
                 let player = try AVAudioPlayer(data: data)
+                player.enableRate = true
+                player.rate = (self?.messagePlaybackSpeed ?? .normal).rate
                 guard player.prepareToPlay(), player.play() else { throw APIError.transport("Recording could not be played.") }
                 self?.voicePlayer = player
                 while player.isPlaying && !Task.isCancelled {

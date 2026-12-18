@@ -11,6 +11,31 @@
 //     once a job was forgotten (a restart, or a failure aged out).
 import Foundation
 
+/// Device-local presets for playback of generated message clips and recordings.
+public enum MessagePlaybackSpeed: String, CaseIterable, Sendable {
+    case threeQuarter = "0.75"
+    case normal = "1"
+    case oneAndQuarter = "1.25"
+    case oneAndHalf = "1.5"
+    case oneAndThreeQuarter = "1.75"
+    case double = "2"
+
+    public static let defaultsKey = "botfleet.messageAudio.playbackSpeed"
+
+    public var rate: Float { Float(rawValue) ?? 1 }
+    public var displayTitle: String { "\(rate.formatted())×" }
+
+    public static func load(from defaults: UserDefaults = .standard) -> Self {
+        guard let stored = defaults.object(forKey: defaultsKey) as? String,
+              let speed = Self(rawValue: stored) else { return .normal }
+        return speed
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
+
 public struct MessageVoice: Decodable, Equatable, Sendable {
     /// The clips ready when the harness answered, in order.  Possibly none.
     public var audio: [VoiceClip]
