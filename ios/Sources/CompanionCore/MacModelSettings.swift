@@ -9,11 +9,19 @@ import Foundation
 
 /// The rules for one bot's model settings.
 public enum MacModelSettings {
+    public static func canEditNativeModel(instanceID: String) -> Bool {
+        guard let engine = MacBotProfileDerivation.matrixEngine(forInstanceId: instanceID) else { return false }
+        // These drivers can change the credential provider as part of model
+        // selection.  Keep those choices read-only without a provider binding.
+        return engine != .mcode && engine != .muse
+    }
+
     /// A native turn uses its registered engine.  A model edit keeps the
     /// engine, limits and fallbacks already stored on that bot.
     public static func nativeSelection(_ model: String, from stored: ModelSelection) -> ModelSelection? {
         let value = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, !value.hasPrefix("-"), value.utf8.count <= 256,
+        guard canEditNativeModel(instanceID: stored.instanceId),
+              !value.isEmpty, !value.hasPrefix("-"), value.utf8.count <= 256,
               !value.unicodeScalars.contains(where: {
                   CharacterSet.controlCharacters.union(.whitespacesAndNewlines).contains($0)
               }) else { return nil }
