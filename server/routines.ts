@@ -112,6 +112,28 @@ export type RoutineRunStatus =
   | "cancelled"
   | "missed";
 
+export const selectedRunCancellationSchema = z.strictObject({
+  expectedRun: z.strictObject({
+    id: z.string().regex(/^[\w-]{1,128}$/),
+    botId: z.string().min(1).max(128),
+    routineId: z.string().min(1).max(512),
+    createdAt: z.number().finite(),
+    scheduledFor: z.number().finite(),
+    runOn: z.enum(["bot", "cloud"]),
+    status: z.enum(["queued", "running", "waiting"]),
+    threadId: z.string().min(1).max(512).optional(),
+    startedAt: z.number().finite().optional(),
+  }),
+});
+export type SelectedRunCancellation = z.infer<typeof selectedRunCancellationSchema>;
+
+export function matchesSelectedRun(run: RoutineRun, { expectedRun }: SelectedRunCancellation): boolean {
+  return run.id === expectedRun.id && run.botId === expectedRun.botId && run.routineId === expectedRun.routineId &&
+    run.createdAt === expectedRun.createdAt && run.scheduledFor === expectedRun.scheduledFor &&
+    run.runOn === expectedRun.runOn && run.status === expectedRun.status &&
+    run.threadId === expectedRun.threadId && run.startedAt === expectedRun.startedAt;
+}
+
 export interface Routine {
   id: string;
   name: string;
@@ -1351,6 +1373,58 @@ export class RoutineManager {
     if (changed) this.save();
   }
 
+  /** A combined or ambiguous receipt never authorizes cancelling the whole batch. */
+  private individualRun(id: string): RoutineRun | null {
+    if (this.passive) return null;
+    let selected: RoutineRun | undefined;
+    for (const run of this.runs) {
+      if (run.coalescedInto === id) return null;
+      if (run.id !== id) continue;
+      if (selected || run.coalescedInto !== undefined) return null;
+      selected = run;
+    }
+    return selected ?? null;
+  }
+
+  selectedRun(id: string): RoutineRun | null {
+    const run = this.individualRun(id);
+    return run && ["queued", "running", "waiting"].includes(run.status) ? structuredClone(run) : null;
+  }
+
+  cancelSelectedQueuedRun(id: string): RoutineRun | null {
+    const run = this.individualRun(id);
+    if (!run || run.status !== "queued") return null;
+    // Never interrupt the old thread ID a requeued run can still carry.
+    return this.commitSelectedCancellation(run);
+  }
+
+  cancelSelectedActiveRun(id: string, botId: string, threadId: string): RoutineRun | null {
+    const run = this.individualRun(id);
+    if (!run || run.botId !== botId || run.threadId !== threadId ||
+        (run.status !== "running" && run.status !== "waiting")) return null;
+    return this.commitSelectedCancellation(run);
+  }
+
+  private commitSelectedCancellation(run: RoutineRun): RoutineRun {
+    if (this.writesRefused) throw new Error("Routine history cannot be saved");
+    const checkInId = run.sentryCheckInId;
+    this.commitMutation(() => {
+      this.setRunCancelled(run);
+      if (checkInId) this.stageCheckInClose(run, checkInId, false);
+    });
+    this.emitRun(run);
+    if (checkInId) this.sendCheckInClose(run, checkInId, false);
+    queueMicrotask(() => void this.tick());
+    return structuredClone(run);
+  }
+
+  selectedCancellationReceipt(selection: SelectedRunCancellation): RoutineRun | null {
+    const run = this.individualRun(selection.expectedRun.id);
+    if (!run || run.status !== "cancelled" || run.finishedAt === undefined) return null;
+    return matchesSelectedRun({ ...run, status: selection.expectedRun.status }, selection)
+      ? structuredClone(run) : null;
+  }
+
   async cancelRun(id: string): Promise<RoutineRun | null> {
     if (this.passive) return null;
     let run = this.runs.find((r) => r.id === id);
@@ -1373,11 +1447,15 @@ export class RoutineManager {
     return true;
   }
 
-  private markRunCancelled(run: RoutineRun): void {
+  private setRunCancelled(run: RoutineRun): void {
     this.leaveQueued(run, "cancelled");
     run.outcomeCode = "cancelled";
     run.failurePhase = "lifecycle";
     run.finishedAt = this.now();
+  }
+
+  private markRunCancelled(run: RoutineRun): void {
+    this.setRunCancelled(run);
     this.save();
     this.emitRun(run);
     // The later turn.completed cannot close the check-in: handleRuntimeEvent
@@ -2175,20 +2253,28 @@ export class RoutineManager {
     this.options.onRunFailed?.({ ...run });
   }
 
-  private closeCheckIn(run: RoutineRun, checkInId: string, ok: boolean): void {
-    const canonical = this.runs.find((r) => r.id === run.id) ?? run;
-    canonical.pendingClose = {
+  private stageCheckInClose(run: RoutineRun, checkInId: string, ok: boolean): void {
+    run.pendingClose = {
       status: ok ? "ok" : "error",
-      attempts: canonical.pendingClose?.attempts ?? 0,
+      attempts: run.pendingClose?.attempts ?? 0,
       checkInId,
     };
+  }
+
+  private closeCheckIn(run: RoutineRun, checkInId: string, ok: boolean): void {
+    const canonical = this.runs.find((r) => r.id === run.id) ?? run;
+    this.stageCheckInClose(canonical, checkInId, ok);
     if (run !== canonical) {
       run.pendingClose = canonical.pendingClose;
     }
     this.save();
     this.flushNow();
-    this.options.checkInFinish?.(canonical, checkInId, ok, (delivered) => {
-      this.onCheckInSettled(canonical.id, delivered);
+    this.sendCheckInClose(canonical, checkInId, ok);
+  }
+
+  private sendCheckInClose(run: RoutineRun, checkInId: string, ok: boolean): void {
+    this.options.checkInFinish?.(run, checkInId, ok, (delivered) => {
+      this.onCheckInSettled(run.id, delivered);
     });
   }
 
@@ -2326,6 +2412,7 @@ export class RoutineManager {
       routines: this.routines.map((routine) => ({ ...routine, schedule: { ...routine.schedule } })),
       runs: this.runs.map((run) => ({ ...run, denials: run.denials ? [...run.denials] : undefined })),
       receipts: this.routineRequestReceipts.map((receipt) => ({ ...receipt })),
+      holdBuckets: new Map(this.publishedHoldBuckets),
     };
     try {
       mutate();
@@ -2335,6 +2422,8 @@ export class RoutineManager {
       this.routines = before.routines;
       this.runs = before.runs;
       this.routineRequestReceipts = before.receipts;
+      this.publishedHoldBuckets.clear();
+      for (const [id, bucket] of before.holdBuckets) this.publishedHoldBuckets.set(id, bucket);
       throw error;
     }
   }

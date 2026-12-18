@@ -2294,6 +2294,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         routineList.finish(request, current: routineListTarget, result: result, runs: runs)
     }
 
+    func cancelSelectedRoutineRun(_ run: RoutineRun, on target: MacRoutineList.Target) async throws {
+        let client = try routineWriter(for: target)
+        guard routineList.canCancel(run, on: target) else {
+            throw APIError.transport("The run changed.\u{00A0} Refresh the history and check its status.")
+        }
+        do {
+            _ = try await client.cancelSelectedRoutineRun(run)
+        } catch {
+            // A lost response can follow a successful stop.  Refresh without repeating it.
+            if routineListTarget == target { await loadRoutines(for: target) }
+            throw error
+        }
+        try confirmRoutineConnection(target)
+        await loadRoutines(for: target)
+        try confirmRoutineConnection(target)
+    }
+
     func acknowledgeRoutineRun(_ run: RoutineRun, on target: MacRoutineList.Target) async throws {
         let client = try routineWriter(for: target)
         guard routineList.canAcknowledge(run, on: target) else {

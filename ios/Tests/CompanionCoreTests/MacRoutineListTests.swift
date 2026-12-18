@@ -248,6 +248,30 @@ final class MacRoutineListTests: XCTestCase {
         XCTAssertFalse(list.canAcknowledge(run, on: target))
     }
 
+    func testCancelRejectsCombinedStaleAndUnidentifiedRuns() throws {
+        let target = hostedTarget()
+        var parent = try sampleRun(status: "running")
+        var child = try sampleRun(id: "run_2", status: "running")
+        XCTAssertFalse(loaded(on: target, runs: [parent]).canCancel(parent, on: target))
+        parent.startedAt = 11
+        child.startedAt = 11
+        child.coalescedInto = parent.id
+        var list = loaded(on: target, runs: [child, parent])
+        XCTAssertFalse(list.canCancel(parent, on: target))
+        XCTAssertFalse(list.canCancel(child, on: target))
+        list = loaded(on: target, runs: [parent])
+        XCTAssertTrue(list.canCancel(parent, on: target))
+        XCTAssertFalse(list.canCancel(parent, on: hostedTarget()))
+        var changed = parent
+        changed.startedAt = 12
+        XCTAssertFalse(list.canCancel(changed, on: target))
+        let refresh = list.begin(for: target)
+        XCTAssertFalse(list.canCancel(parent, on: target))
+        list.finish(refresh, current: target, result: .loaded(.scheduled([])), runs: [changed])
+        XCTAssertFalse(list.canCancel(parent, on: target))
+        XCTAssertTrue(list.canCancel(changed, on: target))
+    }
+
     func testWaitingRunLinksRequireAUniqueCurrentRowAndTheSameConnection() throws {
         let target = hostedTarget()
         let run = try sampleRun(status: "waiting")
