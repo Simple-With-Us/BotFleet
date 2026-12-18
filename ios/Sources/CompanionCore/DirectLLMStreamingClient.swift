@@ -141,24 +141,48 @@ public protocol DirectLLMStreamTransportProtocol: Sendable {
 private final class URLSessionTaskCancellationBox: DirectLLMStreamTaskHandle, @unchecked Sendable {
     private let lock = NSLock()
     private var task: Task<Void, Never>?
-    private var isCancelled = false
+    private var transport: (any DirectLLMStreamTaskHandle)?
+    private enum State { case running, finished, cancelled }
+    private var state: State = .running
 
     func bind(_ task: Task<Void, Never>) {
         lock.lock()
-        let shouldCancel = isCancelled
-        self.task = task
+        let shouldCancel = state == .cancelled
+        if state == .running { self.task = task }
         lock.unlock()
         if shouldCancel {
             task.cancel()
         }
     }
 
-    func cancel() {
+    func bindTransport(_ handle: any DirectLLMStreamTaskHandle) {
         lock.lock()
-        isCancelled = true
-        let currentTask = task
+        let shouldCancel = state == .cancelled
+        if state == .running { transport = handle }
         lock.unlock()
-        currentTask?.cancel()
+        if shouldCancel { handle.cancel() }
+    }
+
+    func cancel() { terminate(cancel: true) }
+
+    func terminate(cancel: Bool) {
+        lock.lock()
+        guard state == .running else {
+            lock.unlock()
+            return
+        }
+        state = cancel ? .cancelled : .finished
+        let currentTask = task
+        let currentTransport = transport
+        task = nil
+        transport = nil
+        lock.unlock()
+        // The stream consumer can stop before the driver reaches its next
+        // suspension. Release the HTTP request directly in that case.
+        if cancel {
+            currentTransport?.cancel()
+            currentTask?.cancel()
+        }
     }
 }
 
@@ -347,9 +371,7 @@ public final class DirectLLMStreamingClient: Sendable {
                     }
 
                     let lineStream = transport.openLineStream(for: request) { taskHandle in
-                        if Task.isCancelled {
-                            taskHandle.cancel()
-                        }
+                        handleBox.bindTransport(taskHandle)
                     }
 
                     var sseParser = SSEParser()
@@ -385,8 +407,12 @@ public final class DirectLLMStreamingClient: Sendable {
             }
 
             handleBox.bind(driverTask)
-            continuation.onTermination = { _ in
-                handleBox.cancel()
+            continuation.onTermination = { termination in
+                switch termination {
+                case .cancelled: handleBox.cancel()
+                case .finished: handleBox.terminate(cancel: false)
+                @unknown default: handleBox.cancel()
+                }
             }
         }
     }
