@@ -273,6 +273,17 @@ final class TaskSafetyClientTests: XCTestCase {
         XCTAssertEqual(state.rooms[0].defaultResponder, room.defaultResponder)
     }
 
+    func testHostedRoomNameUsesTheSameBoundaryAsTheServer() throws {
+        let room = hostedRoomFixture()
+        XCTAssertEqual(HostedRoomChange.trimmedName(" \u{FEFF}Planning\u{2009}\u{FEFF}"), "Planning")
+        XCTAssertEqual(HostedRoomChange.trimmedName("\u{0085}Planning"), "\u{0085}Planning")
+        XCTAssertEqual(HostedRoomChange.trimmedName("In\u{FEFF}side"), "In\u{FEFF}side")
+        for raw in ["\u{FEFF}Planning", "Planning\u{FEFF}", "\u{FEFF}"] {
+            XCTAssertThrowsError(try HostedRoomChange.rename(raw).payload(for: room))
+        }
+        XCTAssertNoThrow(try HostedRoomChange.rename("In\u{FEFF}side").payload(for: room))
+    }
+
     func testHostedRoomEditRefusesAnOlderHostOrInvalidIDBeforeSending() async throws {
         let room = hostedRoomFixture()
         var missingCapability = room
@@ -286,7 +297,11 @@ final class TaskSafetyClientTests: XCTestCase {
         directMessage.dm = true
         var working = room
         working.working = true
-        for unavailableRoom in [missingCapability, disabledCapability, invalidID, directMessage, working] {
+        var waiting = room
+        waiting.roomEditsBlocked = true
+        var tooLong = room
+        tooLong.threadId = String(repeating: "t", count: 129)
+        for unavailableRoom in [missingCapability, disabledCapability, invalidID, directMessage, working, waiting, tooLong] {
             do {
                 _ = try await client.editHostedRoom(unavailableRoom, change: .rename("Planning"))
                 XCTFail("Expected the room edit to be refused before sending")

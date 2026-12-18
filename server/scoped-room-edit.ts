@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { GroupDefaultResponder, GroupRecord } from "./store.ts";
 
-const id = z.string().regex(/^[\w-]+$/);
+const id = z.string().max(128).regex(/^[\w-]+$/);
 const roomIdentity = { threadId: id, createdAt: z.number().int().nonnegative() };
 const responder = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("member"), botId: id }),
@@ -26,7 +26,7 @@ export const scopedRoomEditSchema = z.strictObject({
   ]),
 });
 
-type RoomEdit = z.output<typeof scopedRoomEditSchema>["roomEdit"];
+export type RoomEdit = z.infer<typeof scopedRoomEditSchema>["roomEdit"];
 type CurrentRoom = Pick<GroupRecord, "threadId" | "createdAt" | "name" | "memberIds" | "defaultResponder">;
 type RoomEditResult =
   | { ok: true; patch: { name: string } | { defaultResponder: GroupDefaultResponder } }

@@ -21,6 +21,11 @@ describe("scoped room edit", () => {
     { roomEdit: rename, name: "Other name" },
     { roomEdit: { ...rename, ...members } },
     { roomEdit: { ...rename, threadId: "" } },
+    { roomEdit: { ...rename, threadId: "t".repeat(129) } },
+    { roomEdit: { ...reroute, expectedMemberIds: ["b".repeat(129)] } },
+    { roomEdit: { ...reroute, defaultResponder: { kind: "member", botId: "b".repeat(129) } } },
+    { roomEdit: { ...rename, name: "\ufeffAfter" } },
+    { roomEdit: { ...rename, name: "After\ufeff" } },
     { roomEdit: { ...rename, createdAt: "123" } },
     { roomEdit: { ...rename, name: "   " } },
     { roomEdit: { ...rename, name: "\ufeffAfter" } },
@@ -32,6 +37,10 @@ describe("scoped room edit", () => {
     { roomEdit: { ...reroute, expectedDefaultResponder: { kind: "everyone", botId: "bot-a" } } },
   ])("rejects malformed or mixed edits", (payload) => {
     expect(scopedRoomEditSchema.safeParse(payload).success).toBe(false);
+  });
+
+  it("accepts a route identifier at the length limit", () => {
+    expect(scopedRoomEditSchema.safeParse({ roomEdit: { ...rename, threadId: "t".repeat(128) } }).success).toBe(true);
   });
 
   it("compares the original name exactly and preserves the submitted spelling", () => {

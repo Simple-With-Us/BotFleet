@@ -76,6 +76,34 @@ describe("Store", () => {
     expect(store.messagesFor(bot.threadId).find((m) => m.id === ask.id)?.card?.dismissed).toBeUndefined();
   });
 
+  it("tracks warm room requests through answers, dismissals and card kind changes", () => {
+    const store = new Store(selection);
+    const threadId = "warm-room";
+    const card = { title: "Approval needed", subtitle: "Review", options: ["Allow", "Deny"], requestId: "ask-1" };
+    const changes: Array<boolean | undefined> = [];
+    store.onChange((change) => {
+      if (change.type === "message.patch") changes.push(change.roomRequestChanged);
+    });
+    store.appendMessage(threadId, { role: "bot", kind: "options", card: { ...card, requestId: undefined } });
+    expect(store.hasPendingRoomRequest(threadId)).toBe(false);
+
+    const first = store.appendMessage(threadId, { role: "bot", kind: "options", card });
+    const secondCard = { ...card, requestId: "ask-2" };
+    const second = store.appendMessage(threadId, { role: "bot", kind: "options", card: secondCard });
+    expect(store.threadIsCachedForTests(threadId)).toBe(true);
+    expect(store.hasPendingRoomRequest(threadId)).toBe(true);
+    store.patchMessage(threadId, first.id, { card: { ...card, answered: "allow" } });
+    expect(store.hasPendingRoomRequest(threadId)).toBe(true);
+    store.patchMessage(threadId, second.id, { card: { ...secondCard, dismissed: true } });
+    expect(store.hasPendingRoomRequest(threadId)).toBe(false);
+
+    const third = store.appendMessage(threadId, { role: "bot", kind: "options", card: { ...card, requestId: "ask-3" } });
+    expect(store.hasPendingRoomRequest(threadId)).toBe(true);
+    store.patchMessage(threadId, third.id, { kind: "text" });
+    expect(store.hasPendingRoomRequest(threadId)).toBe(false);
+    expect(changes).toEqual([undefined, undefined, true]);
+  });
+
   it("does not dismiss the quiz for bot-authored messages", () => {
     const store = new Store(selection);
     const bot = store.createBot();

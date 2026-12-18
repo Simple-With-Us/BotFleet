@@ -82,6 +82,8 @@ function open(): DatabaseSync {
       PRIMARY KEY (thread_id, id)
     );
     CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
+    CREATE INDEX IF NOT EXISTS messages_options_by_thread ON messages(thread_id)
+      WHERE kind = 'options';
     CREATE INDEX IF NOT EXISTS messages_written_user_text ON messages(thread_id, at DESC)
       WHERE ${WRITTEN_USER_TEXT};
     CREATE TABLE IF NOT EXISTS thread_state (
@@ -391,6 +393,31 @@ export function readMessageById(threadId: string, messageId: string): Message | 
  * without hydrating either. */
 export function hasThreadRows(threadId: string): boolean {
   return db().prepare("SELECT 1 AS one FROM messages WHERE thread_id = ? LIMIT 1").get(threadId) !== undefined;
+}
+
+export function isPendingRoomRequest(message: Message | null | undefined): boolean {
+  return Boolean(message?.kind === "options" && message.card?.requestId && !message.card.answered && !message.card.dismissed);
+}
+
+/** Probe just the option rows, including requests older than the scrollback page. */
+export function hasPendingRoomRequest(threadId: string, legacyFile: string): boolean {
+  // SAFETY: the query selects only the non-null TEXT column json from messages.
+  for (const row of db()
+    .prepare("SELECT json FROM messages WHERE thread_id = ? AND kind = 'options'")
+    .iterate(threadId) as Iterable<{ json: string }>) {
+    if (isPendingRoomRequest(rowToMessage(row))) return true;
+  }
+  // SQLite wins even when the thread has no option rows.
+  // Inspect a legacy-only thread without importing it into SQLite or the LRU.
+  if (hasThreadRows(threadId)) return false;
+  try {
+    const raw: unknown = JSON.parse(readFileSync(legacyFile, "utf8"));
+    if (Array.isArray(raw)) return raw.some(isPendingRoomRequest);
+    if (!raw || typeof raw !== "object" || !("messages" in raw)) return false;
+    return Array.isArray(raw.messages) && raw.messages.some(isPendingRoomRequest);
+  } catch {
+    return false;
+  }
 }
 
 /** The first user text in a thread, read at the SQL boundary — naming a

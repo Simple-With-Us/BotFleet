@@ -701,7 +701,10 @@ private struct MacRoomEditSheet: View {
         _text = State(initialValue: edit.field == .name ? edit.room.name : "")
     }
 
-    private var value: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var value: String {
+        if edit.field == .name && !session.hasNativeRooms { return HostedRoomChange.trimmedName(text) }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private var limit: Int { edit.field == .name ? 100 : BotOrganize.sectionMaxLength }
     private var canSave: Bool {
         guard !saving, session.archiveRoute == edit.route,

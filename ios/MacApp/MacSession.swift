@@ -5684,13 +5684,20 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published private var pendingRoomEdits: Set<RoomEditTarget> = []
 
     func canEditHostedRoom(_ room: Room) -> Bool {
-        harnessClient != nil && HostedRoomChange.isAvailable(in: room) && !room.isWorking &&
+        harnessClient != nil && HostedRoomChange.canEdit(in: room) &&
             !pendingRoomEdits.contains(RoomEditTarget(connection: connectionGeneration, roomID: room.id))
     }
 
     func canRenameRoom(_ room: Room) -> Bool {
-        if hasNativeRooms { return canOrganizeRoom(room) }
-        guard let current = state.rooms.first(where: { $0.id == room.id }) else { return false }
+        guard let current = state.rooms.first(where: { $0.id.utf8.elementsEqual(room.id.utf8) }) else { return false }
+        if hasNativeRooms {
+            // Imported Rooms are read-only even when they have valid route IDs.
+            return canOrganizeRoom(room) && canOrganizeRoom(current) &&
+                !room.isBotToBot && !current.isBotToBot &&
+                ConversationImage.isRouteID(current.id) && ConversationImage.isRouteID(current.threadId) &&
+                current.threadId.utf8.elementsEqual(room.threadId.utf8) &&
+                current.name.utf8.elementsEqual(room.name.utf8)
+        }
         return canEditHostedRoom(current) && HostedRoomChange.rename(room.name).isCurrent(in: current, original: room)
     }
 
