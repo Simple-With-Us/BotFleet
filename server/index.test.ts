@@ -412,16 +412,22 @@ beforeAll(async () => {
       {
         id: "test-recording-room",
         threadId: "test-recording-thread",
-        tasks: [
-          { threadId: "test-recording-thread", title: "Recorded notes", createdAt: 40 },
-          { threadId: "test-archived-recording-thread", title: "Archived notes", createdAt: 41, archivedAt: 44 },
-        ],
         name: "Recording review fixtures",
         memberIds: [],
         defaultResponder: { kind: "mentions" },
         bulletin: "",
         unread: false,
         createdAt: 40,
+      },
+      {
+        id: "test-archive-recording-room",
+        threadId: "test-archived-recording-thread",
+        name: "Recording archive fixture",
+        memberIds: [],
+        defaultResponder: { kind: "mentions" },
+        bulletin: "",
+        unread: false,
+        createdAt: 41,
       },
     ]),
   );
@@ -8912,6 +8918,8 @@ describe("scoped recording review over HTTP", () => {
     expectedAt: 42, expectedPath: recordingFixture.path,
     correction: "Updated wording", comment: "Review note",
   };
+  const recordingConflict = { status: 409, body: { error: "this recording or its review changed" } };
+  const conversationConflict = { status: 409, body: { error: "this conversation changed or is archived" } };
 
   it("rejects stale targets and mixed or escaped requests without changing the saved recording", async () => {
     const audio = async () => {
@@ -8923,12 +8931,12 @@ describe("scoped recording review over HTTP", () => {
     expect(await audio()).toEqual(recordingFixtureBytes);
     expect((await api("PATCH", reviewPath, { recordingEdit: edit, comment: "Mixed body" })).status).toBe(400);
     expect((await api("PATCH", `${threadPath}/messages/${"x".repeat(129)}/recording-review`, { recordingEdit: edit })).status).toBe(400);
-    expect((await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedAt: 43 } })).status).toBe(409);
-    expect((await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedPath: "/api/attachments/other.wav" } })).status).toBe(409);
-    expect((await api("PATCH", "/api/threads/unknown-thread/messages/active-recording/recording-review", { recordingEdit: edit })).status).toBe(409);
-    expect((await api("PATCH", `${threadPath}/messages/inactive-recording/recording-review`, {
+    expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedAt: 43 } })).toEqual(recordingConflict);
+    expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedPath: "/api/attachments/other.wav" } })).toEqual(recordingConflict);
+    expect(await api("PATCH", "/api/threads/unknown-thread/messages/active-recording/recording-review", { recordingEdit: edit })).toEqual(conversationConflict);
+    expect(await api("PATCH", `${threadPath}/messages/inactive-recording/recording-review`, {
       recordingEdit: { ...edit, expectedAt: 43 },
-    })).status).toBe(409);
+    })).toEqual(recordingConflict);
 
     // Send the raw path so the client does not remove the escape before the server sees it.
     const escaped = await new Promise<number | undefined>((resolve, reject) => {
@@ -8958,15 +8966,16 @@ describe("scoped recording review over HTTP", () => {
     expect(fromPhone.status).toBe(200);
     expect(fromPhone.body.message.recordingReview).toMatchObject({ correction: "caf\u00e9", comment: edit.comment });
     const expectedReview = fromPhone.body.message.recordingReview;
-    expect((await api("PATCH", reviewPath, { recordingEdit: edit })).status).toBe(409);
+    expect(await api("PATCH", reviewPath, { recordingEdit: edit })).toEqual(recordingConflict);
     for (const mismatch of [{ correction: "cafe\u0301" }, { updatedAt: expectedReview.updatedAt + 1 }]) {
-      expect((await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview: { ...expectedReview, ...mismatch } } })).status).toBe(409);
+      expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview: { ...expectedReview, ...mismatch } } })).toEqual(recordingConflict);
     }
 
     const replies = await Promise.all(["One note", "Another note"].map((comment) =>
       api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview, comment } }),
     ));
     expect(replies.map((reply) => reply.status).sort()).toEqual([200, 409]);
+    expect(replies.find((reply) => reply.status === 409)).toEqual(recordingConflict);
     const winner = replies.find((reply) => reply.status === 200)!.body.message;
     const transcript = await api("GET", `${threadPath}/messages`);
     expect(transcript.body.messages).toContainEqual(winner);
@@ -8975,21 +8984,39 @@ describe("scoped recording review over HTTP", () => {
     expect(await audio()).toEqual(recordingFixtureBytes);
   });
 
-  it("refuses an archived recording review in both a Room and a bot task", async () => {
+  it("refuses an archived recording review in both a bot task and a Room", async () => {
+    const groupId = "test-archive-recording-room";
     const threadId = "test-archived-recording-thread";
     const path = `/api/threads/${threadId}/messages/archived-recording/recording-review`;
     const body = { recordingEdit: { ...edit, expectedAt: 43 } };
-    expect((await api("PATCH", path, body)).status).toBe(409);
 
     const created = await api("POST", "/api/bots", { name: "Recording review fixture bot" });
     expect(created.status).toBe(201);
     const botId = created.body.bot.id;
     try {
-      const moved = await api("PATCH", `/api/groups/test-recording-room/tasks/${threadId}`, { botId });
-      expect(moved.status).toBe(200);
-      expect((await api("PATCH", path, body)).status).toBe(409);
+      // Start with just the recording thread so the earlier workspace-wide merge keeps it.
+      const extra = await api("POST", `/api/groups/${groupId}/tasks`, { title: "Spare conversation" });
+      expect(extra.status, JSON.stringify(extra.body)).toBe(201);
+      const moved = await api("PATCH", `/api/groups/${groupId}/tasks/${threadId}`, { botId });
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+
+      const botTaskPath = `/api/bots/${botId}/tasks/${threadId}`;
+      const archived = await api("PATCH", botTaskPath, { archived: true });
+      expect(archived.status, JSON.stringify(archived.body)).toBe(200);
+      expect(archived.body.task).toMatchObject({ threadId, archivedAt: expect.any(Number) });
+      expect(await api("PATCH", path, body)).toEqual(conversationConflict);
+
+      const returned = await api("PATCH", botTaskPath, { groupId });
+      expect(returned.status, JSON.stringify(returned.body)).toBe(200);
+      const transcript = await api("GET", `/api/threads/${threadId}/messages`);
+      expect(transcript.status).toBe(200);
+      const recording = transcript.body.messages.find((message: { id: string }) => message.id === "archived-recording");
+      expect(recording).toMatchObject({ at: 43, recording: recordingFixture });
+      expect(recording.recordingReview).toBeUndefined();
+      expect(await api("PATCH", path, body)).toEqual(conversationConflict);
     } finally {
       await api("DELETE", `/api/bots/${botId}`);
+      await api("DELETE", `/api/groups/${groupId}`);
     }
   });
 });
