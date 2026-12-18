@@ -4270,19 +4270,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    func downloadAttachment(_ file: ConversationAttachment, for target: ComposerTarget) async throws -> Data {
+    func downloadAttachment(
+        _ file: ConversationAttachment, for target: ComposerTarget, progress: ConversationAttachmentProgressHandler? = nil
+    ) async throws -> Data {
         guard isCurrentConversationAttachment(file, for: target) else { throw ConversationAttachmentError.unavailable }
         let data: Data
         if target.address.host == .nativeThisMac {
             guard let nativeChat, let stored = try await nativeChat.messageAttachment(
-                threadId: target.threadId, messageId: file.messageID, filename: file.filename
+                threadId: target.threadId, messageId: file.messageID, filename: file.filename, progress: progress
             ), file.accepts(data: stored.data, mime: stored.mime) else { throw ConversationAttachmentError.unavailable }
             data = stored.data
         } else {
             guard let client = transcriptHarness(for: target) else { throw ConversationAttachmentError.unavailable }
-            data = try await client.conversationAttachment(file)
+            data = try await client.conversationAttachment(file, progress: progress)
         }
+        try Task.checkCancellation()
         guard isCurrentConversationAttachment(file, for: target) else { throw ConversationAttachmentError.unavailable }
+        if target.address.host == .nativeThisMac { progress?(data.count, data.count) }
         return data
     }
 

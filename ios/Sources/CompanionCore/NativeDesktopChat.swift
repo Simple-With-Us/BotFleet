@@ -559,8 +559,13 @@ public struct NativeDesktopChat: Sendable {
     }
 
     /// Reads an inert attachment of the exact saved message in this host.
-    public func messageAttachment(threadId: String, messageId: String, filename: String) async throws -> (data: Data, mime: String)? {
-        try await database.messageAttachment(threadId: threadId, messageId: messageId, filename: filename)
+    public func messageAttachment(
+        threadId: String, messageId: String, filename: String,
+        progress: ConversationAttachmentProgressHandler? = nil
+    ) async throws -> (data: Data, mime: String)? {
+        try await database.messageAttachment(
+            threadId: threadId, messageId: messageId, filename: filename, progress: progress
+        )
     }
 
     /// A locally submitted room can store the user row before teardown

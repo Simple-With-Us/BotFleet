@@ -4,6 +4,7 @@ import XCTest
 
 private let fixtureName = "8d6ad85f-30e2-40ba-9aad-44ed00bd35a9.pdf"
 private let fixturePDF = Data([37, 80, 68, 70, 45, 49, 46, 55, 10, 0, 0xff, 10])
+private let progressFixturePDF = fixturePDF + Data(repeating: 0, count: 128 * 1024 - fixturePDF.count)
 private let fixturePath = "/fixture/attachments/\(fixtureName)"
 
 private final class FileRequestProtocol: URLProtocol, @unchecked Sendable {
@@ -18,23 +19,31 @@ private final class FileRequestProtocol: URLProtocol, @unchecked Sendable {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Encoding"), "identity")
         XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
         XCTAssertNil(url.query)
+        var body = fixturePDF
         var headers = ["Content-Type": "application/pdf", "Content-Length": String(fixturePDF.count)]
         var status = 200
         var responseURL = url
         switch url.host {
         case "success.example": break
+        case "progress.example":
+            body = progressFixturePDF
+            headers["Content-Length"] = String(body.count)
         case "mismatch.example": headers["Content-Type"] = "text/html"
         case "error.example": status = 404
         case "partial.example": status = 206
-        case "long.example": headers["Content-Length"] = String(fixturePDF.count - 1)
-        case "short.example": headers["Content-Length"] = String(fixturePDF.count + 1)
+        case "long.example":
+            body = progressFixturePDF + Data([0])
+            headers["Content-Length"] = String(progressFixturePDF.count)
+        case "short.example":
+            body = progressFixturePDF
+            headers["Content-Length"] = String(body.count + 1)
         case "limit.example": headers["Content-Length"] = String(ChatAttachments.fileMaxBytes + 1)
         case "changed.example": responseURL = URL(string: "https://different.example/file")!
         default: XCTFail("Unrecognized fixture host")
         }
         let http = HTTPURLResponse(url: responseURL, statusCode: status, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: fixturePDF)
+        client?.urlProtocol(self, didLoad: body)
         client?.urlProtocolDidFinishLoading(self)
     }
 }
@@ -316,23 +325,73 @@ final class ConversationAttachmentTests: XCTestCase {
         XCTAssertEqual(ConversationAttachment.mime(for: String(fixtureName.dropLast(3)) + "json"), "application/json")
     }
 
-    func testScopedDownloadRejectsChangedOriginTypeLengthAndPartialResults() async throws {
-        let file = try XCTUnwrap(file(row()))
+    private func downloadSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [FileRequestProtocol.self]
-        let session = URLSession(configuration: config)
+        return URLSession(configuration: config)
+    }
+
+    private func downloadClient(_ host: String, session: URLSession) throws -> CompanionClient {
+        let connection = try XCTUnwrap(Connection.parse("https://\(host).example"))
+        return CompanionClient(connection: connection, token: "fixture", session: session)
+    }
+
+    @MainActor
+    func testScopedDownloadRejectsChangedOriginTypeLengthAndPartialResults() async throws {
+        let file = try XCTUnwrap(file(row()))
+        let session = downloadSession()
         defer { session.invalidateAndCancel() }
-        func client(_ host: String) throws -> CompanionClient {
-            let connection = try XCTUnwrap(Connection.parse("https://\(host).example"))
-            return CompanionClient(connection: connection, token: "fixture", session: session)
-        }
-        let data = try await client("success").conversationAttachment(file)
+        let data = try await downloadClient("success", session: session).conversationAttachment(file)
         XCTAssertEqual(data, fixturePDF)
+
+        var samples: [(received: Int, total: Int)] = []
+        let streamed = try await downloadClient("progress", session: session).conversationAttachment(file) {
+            samples.append(($0, $1))
+        }
+        XCTAssertEqual(streamed, progressFixturePDF)
+        XCTAssertEqual(samples.map { $0.received }, [0, 64 * 1024, progressFixturePDF.count])
+        XCTAssertTrue(samples.allSatisfy { $0.total == progressFixturePDF.count })
+
         for host in ["mismatch", "error", "partial", "long", "short", "limit", "changed"] {
+            samples.removeAll()
             do {
-                _ = try await client(host).conversationAttachment(file)
+                _ = try await downloadClient(host, session: session).conversationAttachment(file) {
+                    samples.append(($0, $1))
+                }
                 XCTFail("Accepted invalid download from \(host)")
             } catch { }
+            switch host {
+            case "long":
+                XCTAssertEqual(samples.map { $0.received }, [0, 64 * 1024])
+            case "short":
+                XCTAssertEqual(samples.map { $0.received }, [0, 64 * 1024, progressFixturePDF.count])
+            default:
+                XCTAssertTrue(samples.isEmpty, host)
+            }
+            XCTAssertTrue(samples.allSatisfy { $0.received < $0.total }, host)
         }
+    }
+
+    @MainActor
+    func testScopedDownloadCancelsAfterPartialProgress() async throws {
+        let file = try XCTUnwrap(file(row()))
+        let session = downloadSession()
+        defer { session.invalidateAndCancel() }
+        let client = try downloadClient("progress", session: session)
+        var received: [Int] = []
+        let download = Task {
+            try await client.conversationAttachment(file) { bytes, _ in
+                received.append(bytes)
+                if bytes > 0 {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+        do {
+            _ = try await download.value
+            XCTFail("Completed a cancelled download")
+        } catch is CancellationError {
+        }
+        XCTAssertEqual(received, [0, 64 * 1024])
     }
 }
