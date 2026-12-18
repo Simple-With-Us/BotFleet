@@ -47,8 +47,21 @@ final class Session: ObservableObject {
     }
 
     @Published private(set) var state = CompanionState()
-    @Published private(set) var connection: Connection?
-    @Published private(set) var status: Status = .unpaired
+    @Published private(set) var connection: Connection? {
+        didSet {
+            if let oldValue, !Self.samePairingID(oldValue.id, connection?.id) {
+                revokeInactiveMacArtwork()
+            }
+        }
+    }
+    @Published private(set) var status: Status = .unpaired {
+        didSet {
+            if status == .unauthorized, let connection, connection.supportsMacControls,
+               Self.samePairingID(client?.connection.id, connection.id) {
+                revokeInactiveMacArtwork()
+            }
+        }
+    }
     /// Transient, user-facing failures from an action they just took.
     @Published var actionError: String?
 
@@ -784,6 +797,7 @@ final class Session: ObservableObject {
         launchRestoreDecision = decision
         switch decision {
         case .unpaired:
+            revokeInactiveMacArtwork()
             restorePending = false
         case .waitForKeychain(let saved, let message):
             // Keep the connection and say why.  `.offline` rather than
@@ -795,6 +809,11 @@ final class Session: ObservableObject {
             status = .offline(message)
         case .connect(let saved, let stored):
             connection = saved
+            if saved.supportsMacControls, saved.bridgeConnection?.isServerPairing == true {
+                LiveActivityAvatarCache.pushedMacFiles?.keepOnly(savedPairingID: saved.id)
+            } else {
+                revokeInactiveMacArtwork()
+            }
             token = stored
             switch serverToken {
             case let .token(server):
@@ -1761,6 +1780,7 @@ final class Session: ObservableObject {
 
     private func forgetServerSendState(for pairingID: String) {
         bridgeSendGeneration &+= 1
+        revokeInactiveMacArtwork()
         hostStateCache.forget(pairingID: pairingID)
         rejectedSendDrafts = rejectedSendDrafts.filter { $0.key.pairing.id != pairingID }
         if client?.connection.id == pairingID {
@@ -2652,6 +2672,7 @@ final class Session: ObservableObject {
                 }, isCurrent: { self.isCurrentMacApprovalLink(scope) })
             case .some(false):
                 macApprovalLinkTokenReceipt = nil
+                revokeInactiveMacArtwork()
                 status = try await MacApprovalLink.disable(hosts, isCurrent: { self.isCurrentMacApprovalLink(scope) })
             case .none:
                 status = try await MacApprovalLink.read(hosts, isCurrent: { self.isCurrentMacApprovalLink(scope) })
@@ -2878,7 +2899,38 @@ final class Session: ObservableObject {
         let pairing: SendPairing
     }
 
-    private func liveActivityClient(for target: LiveActivityApprovalTarget) async throws -> LiveActivityPairedClient? {
+    private enum LiveActivityPairingProbe: Sendable {
+        case match(LiveActivityPairedClient)
+        case unauthorized(SendPairing)
+        case unavailable
+    }
+
+    private var inactiveMacArtworkRevision = 0
+
+    private static func samePairingID(_ first: String?, _ second: String?) -> Bool {
+        first.map { Data($0.utf8) } == second.map { Data($0.utf8) }
+    }
+
+    private func revokeInactiveMacArtwork() {
+        inactiveMacArtworkRevision &+= 1
+        LiveActivityAvatarCache.pushedMacFiles?.revoke()
+    }
+
+    private func revokeInactiveMacArtwork(for pairing: SendPairing) {
+        guard holdsSendPairing(pairing), pairing.bridgeGeneration == nil,
+              let connection, connection.supportsMacControls, Self.samePairingID(connection.id, pairing.id) else { return }
+        revokeInactiveMacArtwork()
+    }
+
+    var canPrepareInactiveMacArtwork: Bool {
+        guard let mac = connection, mac.supportsMacControls, let server = mac.bridgeConnection,
+              server.isServerPairing, !Self.samePairingID(mac.id, server.id) else { return false }
+        return Self.samePairingID(server.id, client?.connection.id)
+    }
+
+    private func liveActivityClient(
+        for target: LiveActivityApprovalTarget, observingArtworkRevocation: Bool = false
+    ) async throws -> LiveActivityPairedClient? {
         while !launchRestoreSettled || restorePending {
             scheduleLaunchRestore(yieldsFirst: false)
             try await Task.sleep(nanoseconds: 100_000_000)
@@ -2916,20 +2968,34 @@ final class Session: ObservableObject {
         if target.isLocal, candidates.count != 1 { return nil }
         // Keep duplicate detection across pairings, while trying only the
         // authorized transport routes belonging to each pairing.
-        return await withTaskGroup(of: LiveActivityPairedClient?.self) { group in
+        return await withTaskGroup(of: LiveActivityPairingProbe.self) { group in
             for candidate in candidates {
                 group.addTask {
-                    guard let route = await candidate.client.routeForBackgroundApproval(target) else { return nil }
-                    return LiveActivityPairedClient(client: route, pairing: candidate.pairing)
+                    do {
+                        let route: CompanionClient?
+                        if observingArtworkRevocation {
+                            route = try await candidate.client.routeForPushedApprovalArtwork(target)
+                        } else {
+                            route = await candidate.client.routeForBackgroundApproval(target)
+                        }
+                        guard let route else { return .unavailable }
+                        return .match(LiveActivityPairedClient(client: route, pairing: candidate.pairing))
+                    } catch let error as APIError where error.isUnauthorized {
+                        return .unauthorized(candidate.pairing)
+                    } catch {
+                        return .unavailable
+                    }
                 }
             }
-            var match: LiveActivityPairedClient?
+            var matches: [LiveActivityPairedClient] = []
             for await result in group {
-                guard let result else { continue }
-                guard match == nil else { return nil }
-                match = result
+                switch result {
+                case .match(let route): matches.append(route)
+                case .unauthorized(let pairing): revokeInactiveMacArtwork(for: pairing)
+                case .unavailable: break
+                }
             }
-            return match
+            return matches.count == 1 ? matches.first : nil
         }
     }
 
@@ -2938,23 +3004,53 @@ final class Session: ObservableObject {
     /// host, navigating, registering a token or sending a decision.
     func withPushedActivityStill(
         for target: LiveActivityApprovalTarget,
-        apply: @MainActor (LiveActivityAvatarLoader.PushedStill, String) async -> Bool
+        inactiveMacKey: PushedActivityAvatarKey?,
+        allowsSelected: Bool,
+        apply: @MainActor (LiveActivityAvatarLoader.PushedStill, String, LiveActivityAvatarPlacement) async -> Bool
     ) async throws -> Bool {
-        guard !target.isLocal, let route = try await liveActivityClient(for: target),
-              let scope = transcriptRoute, transcriptPairingID?.utf8.elementsEqual(route.pairing.id.utf8) == true
+        let revision = inactiveMacArtworkRevision
+        let initialScope = transcriptRoute
+        guard !target.isLocal, let route = try await liveActivityClient(for: target, observingArtworkRevocation: true),
+              let scope = transcriptRoute,
+              initialScope.map(isCurrentTranscriptRoute) != false,
+              let placement = LiveActivityAvatarPlacement.resolve(
+                  origin: route.pairing.id, selected: scope.authority.pairing.id,
+                  mac: canPrepareInactiveMacArtwork ? connection?.id : nil,
+                  server: canPrepareInactiveMacArtwork ? connection?.bridgeConnection?.id : nil
+              ), allowsSelected || placement == .inactiveMac
         else { return false }
         func stillPaired() -> Bool {
-            status != .unauthorized && holdsSendPairing(route.pairing) && isCurrentTranscriptRoute(scope)
+            guard holdsSendPairing(route.pairing), isCurrentTranscriptRoute(scope) else { return false }
+            switch placement {
+            case .selected: return status != .unauthorized
+            case .inactiveMac:
+                return revision == inactiveMacArtworkRevision && canPrepareInactiveMacArtwork
+                    && inactiveMacKey?.isFresh(at: Date()) == true
+            }
         }
         guard stillPaired() else { return false }
-        async let fleet = route.client.fleet(messages: 0)
-        async let page = route.client.messages(threadId: target.threadID, limit: 200)
-        let (snapshot, transcript) = try await (fleet, page)
-        guard stillPaired(),
-              let bot = target.pushedAvatarBot(fleet: snapshot, messages: transcript.messages),
-              let still = await LiveActivityAvatarLoader.pushedStill(for: bot, session: self, client: route.client),
-              stillPaired() else { return false }
-        return await apply(still, route.pairing.id)
+        do {
+            async let fleet = route.client.fleet(messages: 0)
+            async let page = route.client.messages(threadId: target.threadID, limit: 200)
+            let (snapshot, transcript) = try await (fleet, page)
+            guard stillPaired(),
+                  let bot = target.pushedAvatarBot(fleet: snapshot, messages: transcript.messages),
+                  let still = try await LiveActivityAvatarLoader.pushedStill(for: bot, session: self, client: route.client, placement: placement),
+                  stillPaired() else { return false }
+            if placement == .inactiveMac {
+                async let currentFleet = route.client.fleet(messages: 0)
+                async let currentPage = route.client.messages(threadId: target.threadID, limit: 200)
+                let (latest, messages) = try await (currentFleet, currentPage)
+                guard stillPaired(), let current = target.pushedAvatarBot(fleet: latest, messages: messages.messages),
+                      current.avatarCrop == bot.avatarCrop,
+                      current.avatarUrl.map({ Data($0.utf8) }) == bot.avatarUrl.map({ Data($0.utf8) }),
+                      current.color.utf8.elementsEqual(bot.color.utf8) else { return false }
+            }
+            return await apply(still, route.pairing.id, placement)
+        } catch let error as APIError where error.isUnauthorized {
+            revokeInactiveMacArtwork(for: route.pairing)
+            return false
+        }
     }
 
     /// Cold launches can answer directly from the saved pairing without a scene

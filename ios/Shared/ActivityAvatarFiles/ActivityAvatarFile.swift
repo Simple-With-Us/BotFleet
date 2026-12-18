@@ -10,9 +10,22 @@ struct ActivityAvatarFile {
     static let directoryName = "live-activity-avatars-v1"
     static let markerName = "active.json"
 
-    let container: URL
+    enum Namespace {
+        case selected
+        case pushedMacApproval
 
-    var directory: URL { container.appendingPathComponent(Self.directoryName, isDirectory: true) }
+        var directoryName: String {
+            switch self {
+            case .selected: return ActivityAvatarFile.directoryName
+            case .pushedMacApproval: return "live-activity-mac-approval-avatars-v1"
+            }
+        }
+    }
+
+    let container: URL
+    var namespace: Namespace = .selected
+
+    var directory: URL { container.appendingPathComponent(namespace.directoryName, isDirectory: true) }
 
     func prepareDirectory() -> Bool {
         withDirectory(create: true) { _ in true } ?? false
@@ -85,11 +98,12 @@ struct ActivityAvatarFile {
     private func withDirectory<T>(create: Bool = false, _ action: (Directory) -> T?) -> T? {
         guard container.isFileURL, let root = Self.openContainer(container.path) else { return nil }
         defer { close(root) }
-        if create, mkdirat(root, Self.directoryName, mode_t(S_IRWXU)) != 0, errno != EEXIST { return nil }
-        let fd = openat(root, Self.directoryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let name = namespace.directoryName
+        if create, mkdirat(root, name, mode_t(S_IRWXU)) != 0, errno != EEXIST { return nil }
+        let fd = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
-        let cache = Directory(containerPath: container.path, root: root, fd: fd)
+        let cache = Directory(containerPath: container.path, name: name, root: root, fd: fd)
         guard cache.isCurrent() else { return nil }
         return action(cache)
     }
@@ -126,6 +140,7 @@ struct ActivityAvatarFile {
 
     private struct Directory {
         let containerPath: String
+        let name: String
         let root: Int32
         let fd: Int32
 
@@ -139,7 +154,7 @@ struct ActivityAvatarFile {
             return fstat(root, &oldRoot) == 0 && fstat(reopened, &currentRoot) == 0
                 && sameIdentity(oldRoot, currentRoot)
                 && fstat(fd, &folder) == 0 && folder.st_uid == geteuid()
-                && fstatat(root, ActivityAvatarFile.directoryName, &currentFolder, AT_SYMLINK_NOFOLLOW) == 0
+                && fstatat(root, name, &currentFolder, AT_SYMLINK_NOFOLLOW) == 0
                 && currentFolder.st_mode & S_IFMT == S_IFDIR && sameIdentity(folder, currentFolder)
         }
 
@@ -205,7 +220,7 @@ struct ActivityAvatarFile {
             do {
                 try FileManager.default.setAttributes(
                     [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                    ofItemAtPath: containerPath + "/" + ActivityAvatarFile.directoryName + "/" + name
+                    ofItemAtPath: containerPath + "/" + self.name + "/" + name
                 )
             } catch {
                 removeCreated(name: name, identity: created)

@@ -16,6 +16,7 @@ private final class ApprovalRouteProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let payload: String
+        var status = 200
         switch (url.host, url.path) {
         case ("asleep.example", "/api/health"):
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
@@ -31,12 +32,16 @@ private final class ApprovalRouteProtocol: URLProtocol, @unchecked Sendable {
         case ("server.example", "/api/companion/endpoints"):
             XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
             payload = #"{"approvalPairingId":"server-device"}"#
+        case ("revoked.example", "/api/companion/endpoints"):
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
+            status = 401
+            payload = #"{"error":"Pair this device again."}"#
         default:
             XCTFail("Outside the authorized pairing or unexpected route")
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(payload.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -98,6 +103,33 @@ final class BackgroundApprovalRouteTests: XCTestCase {
             }
         }
         XCTAssertEqual(client.connection.activeEndpoint, routes[0])
+    }
+
+    func testArtworkDiscoveryDistinguishesRevocationFromAnUnmatchedStamp() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ApprovalRouteProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let target = try XCTUnwrap(LiveActivityApprovalTarget(
+            pairingID: "this-device", botID: "bot", threadID: "thread", requestID: "request",
+            choice: "Deny", isPermission: true, messageID: "message"
+        ))
+        func client(_ hostname: String) throws -> CompanionClient {
+            let endpoint = try XCTUnwrap(CompanionEndpoint(url: "https://\(hostname)", kind: .hosted, priority: 0))
+            let connection = Connection(id: "original", name: "Mac", host: endpoint.host, port: 443,
+                                        activeEndpoint: endpoint, endpoints: [endpoint], allowedRouteKinds: [.hosted])
+            return CompanionClient(connection: connection, token: "fixture", session: session)
+        }
+        let valid = try await client("online.example").routeForPushedApprovalArtwork(target)
+        XCTAssertEqual(valid?.connection.id, "original")
+        let mismatch = try await client("server.example").routeForPushedApprovalArtwork(target)
+        XCTAssertNil(mismatch)
+        do {
+            _ = try await client("revoked.example").routeForPushedApprovalArtwork(target)
+            XCTFail("The paired host rejected these credentials")
+        } catch let error as APIError {
+            XCTAssertTrue(error.isUnauthorized)
+        }
     }
 
     #if canImport(Network)
@@ -166,6 +198,24 @@ final class BackgroundApprovalRouteTests: XCTestCase {
         let foreground = try await client.fleet(messages: 0)
         XCTAssertTrue(foreground.bots.isEmpty)
         XCTAssertEqual(fixture.requests.last?.path, "/redirect-target/api/bots")
+    }
+
+    func testPushedApprovalAvatarIsReadOnlyAndNeverFollowsRedirects() async throws {
+        let path = "/api/attachments/chosen.png"
+        let fixture = try ApprovalLoopbackServer(redirecting: [path])
+        defer { fixture.stop() }
+        let client = try await loopbackClient(fixture)
+        let target = try XCTUnwrap(LiveActivityApprovalTarget(
+            pairingID: "this-device", botID: "bot", threadID: "thread", requestID: "request",
+            choice: "Deny", isPermission: true, messageID: "message"
+        ))
+        let candidate = try await client.routeForPushedApprovalArtwork(target)
+        let route = try XCTUnwrap(candidate)
+        await expectRedirectRefused { _ = try await route.approvalAvatar(path: path) }
+        XCTAssertEqual(fixture.requests, [
+            .init(method: "GET", path: "/api/companion/endpoints", authenticated: true),
+            .init(method: "GET", path: path, authenticated: true),
+        ])
     }
 
     private func localTarget() throws -> LiveActivityApprovalTarget {
