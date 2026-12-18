@@ -7,6 +7,7 @@ import { Activity, Coins, Gauge, Globe, KeyRound, Layers, Monitor, Search, Smart
 import type { AppSettingsSection } from "@/state/store";
 import type { SettingsSearchResult } from "@/lib/settings-search";
 import { cn } from "@/lib/cn";
+import { keepCompositionKey } from "@/lib/composition-key";
 
 export interface SettingsSectionEntry {
   id: AppSettingsSection;
@@ -104,7 +105,7 @@ export function SettingsNav({
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key !== "Escape") return;
+            if (e.key !== "Escape" || keepCompositionKey(e)) return;
             e.stopPropagation();
             if (query) onClearQuery();
             else onEscapeEmpty();

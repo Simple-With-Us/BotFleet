@@ -9,7 +9,7 @@ import { track } from "@/lib/analytics";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { currentCall, useOnCall } from "@/lib/call";
 import { ArrowUp, Check, Clock, Hand, Mic, Paperclip, ShieldCheck, Square, Users, Zap, Hash, AppWindow, MessageSquare, Pencil, Trash2, Terminal } from "lucide-react";
-import { useStore, visibleMessages, type Bot, type Group, type Message } from "@/state/store";
+import { canStopBotTurn, useStore, visibleMessages, type Bot, type Group, type Message } from "@/state/store";
 import { botSupportsImageAttachments } from "@/lib/model-images";
 import { cn } from "@/lib/cn";
 import { botThreadDraftId, foldSentDrafts, getDraft, getDraftAttachments, getStore, migrateThreadDraft, useComposerDraft, useFailedSendRestore, type SentDraft } from "@/lib/drafts";
@@ -224,6 +224,7 @@ function ComposerInner({
     !group && Boolean(bot) && state.instances.find((i) => i.instanceId === bot!.modelSelection.instanceId)?.capabilities?.queueing === true;
   // a pending approval blocks the prompt until it is answered
   const threadId = group?.threadId ?? bot?.threadId ?? "";
+  const hasStopTarget = group !== undefined || (bot !== undefined && canStopBotTurn(state, bot.id, threadId));
   // the VISIBLE branch only — an approval left on a branch you edited away
   // from must not keep blocking the composer
   const approvals = pendingApprovals(group ? group.messages : bot ? visibleMessages(bot) : []);
@@ -514,13 +515,23 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
     }
   }, [group, bot, dispatch]);
 
-  const handleSteerQueued = useCallback(() => {
+  const stopTurn = useCallback(() => {
     if (group) {
       dispatch({ type: "interruptGroup", groupId: group.id });
-    } else if (bot) {
-      dispatch({ type: "interrupt", botId: bot.id });
+    } else if (bot && hasStopTarget) {
+      dispatch({ type: "interruptTurn", botId: bot.id, threadId });
     }
-  }, [group, bot, dispatch]);
+  }, [group, bot, hasStopTarget, threadId, dispatch]);
+  const steerQueued = useCallback(() => {
+    if (group) {
+      stopTurn();
+    } else if (bot && hasStopTarget && pendingItems.length > 0) {
+      dispatch({
+        type: "interruptTurn", botId: bot.id, threadId,
+        expectedQueueIds: pendingItems.map((item) => item.queueId),
+      });
+    }
+  }, [group, bot, hasStopTarget, pendingItems, threadId, dispatch, stopTurn]);
   // While an update holds new work, a queued send waits for the restart and
   // not for the bot, which may be idle.  The chip says so.
   const updateHolding = useUpdateDrain() !== null;
@@ -564,7 +575,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
   };
 
   const hasContent = Boolean(text.trim()) || attachments.length > 0;
-  const busySendDefault = parseBusySendDefault(state.config?.busySendDefault);
+  const busySendDefault = hasStopTarget ? parseBusySendDefault(state.config?.busySendDefault) : "queue";
   const send = (opts?: { steerNow?: boolean; queueOnly?: boolean }) => {
     if (locked) return;
     if (attachments.some((attachment) => attachment.kind === "image")) {
@@ -602,9 +613,9 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
     } else if (bot) {
       let busyDelivery: BusySendDefault | undefined;
       if (opts?.queueOnly) busyDelivery = "queue";
-      else if (opts?.steerNow) busyDelivery = "steer";
+      else if (opts?.steerNow && hasStopTarget) busyDelivery = "steer";
       else if (busy) busyDelivery = busySendDefault;
-      const interruptForSteer = shouldInterruptForBusySteer(busy, busyDelivery, canSteer);
+      const interruptForSteer = hasStopTarget && shouldInterruptForBusySteer(busy, busyDelivery, canSteer);
       dispatch({
         type: "send",
         botId: bot.id,
@@ -617,9 +628,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
         onError,
         busyDelivery,
       });
-      if (interruptForSteer) {
-        dispatch({ type: "interrupt", botId: bot.id });
-      }
+      if (interruptForSteer) stopTurn();
       track("message_sent", {
         driver: bot.modelSelection?.instanceId,
         queued: busy && busyDelivery === "queue",
@@ -891,9 +900,9 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
                     accessible names stay the ones the screen readers and the
                     tests already use. */}
                 <div className="flex shrink-0 items-center gap-2">
-                  <button
+                  {hasStopTarget && <button
                     type="button"
-                    onClick={handleSteerQueued}
+                    onClick={steerQueued}
                     className={cn(
                       "inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11.5px] font-medium leading-none transition-colors",
                       "border-accent/30 bg-accent/10 text-accent hover:bg-accent/15",
@@ -903,7 +912,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
                   >
                     <ArrowUp size={12} strokeWidth={2.5} aria-hidden="true" />
                     Steer
-                  </button>
+                  </button>}
                   <button
                     type="button"
                     onClick={() => handleEditQueued(entry)}
@@ -1023,10 +1032,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
               threadId={threadId}
               bot={approvalBot}
               totalCount={approvals.length}
-              onCancelTurn={() => {
-                if (group) dispatch({ type: "interruptGroup", groupId: group.id });
-                else if (bot) dispatch({ type: "interrupt", botId: bot.id });
-              }}
+              onCancelTurn={hasStopTarget ? stopTurn : undefined}
             />
           </div>
         )}
@@ -1147,15 +1153,15 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
               return;
             }
             // When queued messages exist and input is empty, Cmd/Ctrl+Enter steers all queued messages
-            if (pendingItems.length > 0 && !hasContent && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            if (hasStopTarget && pendingItems.length > 0 && !hasContent && (e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
-              handleSteerQueued();
+              steerQueued();
               return;
             }
             // Shift+Enter inserts a newline; plain Enter sends; Alt/Cmd+Enter steers immediately when busy
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
-              if (busy && (e.altKey || e.metaKey)) {
+              if (busy && hasStopTarget && (e.altKey || e.metaKey)) {
                 if (group) send({ steerNow: true });
                 else send(busySendDefault === "queue" ? { steerNow: true } : { queueOnly: true });
               } else {
@@ -1172,7 +1178,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
               ? "Answer the approval above to continue"
               : recording
               ? "Listening…"
-              : pendingItems.length > 0
+              : hasStopTarget && pendingItems.length > 0
               ? "Cmd/Ctrl+Enter steers all queued messages"
               : busy && busySendDefault === "steer" && canSteer
                 ? `${busyName} is working — Enter sends this into the running turn`
@@ -1190,12 +1196,9 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
             className="col-span-full row-start-1 max-h-[9rem] min-h-6 w-full resize-none overflow-y-auto self-center bg-transparent px-1 py-1 text-[length:var(--chat-text-body)] leading-6 text-ink placeholder:italic placeholder:text-ink-secondary focus:outline-none"
           />
           <div className="col-start-3 row-start-2 mt-1 flex items-center gap-1">
-          {busy && !locked && (
+          {busy && !locked && hasStopTarget && (
           <button
-            onClick={() => {
-              if (group) dispatch({ type: "interruptGroup", groupId: group.id });
-              else if (bot) dispatch({ type: "interrupt", botId: bot.id });
-            }}
+            onClick={stopTurn}
             aria-label="Stop This Turn"
             className="flex size-8 shrink-0 items-center justify-center rounded-full text-ink-secondary hover:bg-raised hover:text-ink"
             title="Stop"
@@ -1218,7 +1221,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
             <Mic size={18} aria-hidden="true" />
           </button>
         )}
-        {hasContent && !locked && busy && busySendDefault === "queue" && (
+        {hasContent && !locked && busy && hasStopTarget && busySendDefault === "queue" && (
           <button
             type="button"
             onClick={() => send({ steerNow: true })}
@@ -1246,7 +1249,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
           <button
             type="button"
             onClick={(e) => {
-              if (busy && e.altKey) {
+              if (busy && hasStopTarget && e.altKey) {
                 if (group) send({ steerNow: true });
                 else send(busySendDefault === "queue" ? { steerNow: true } : { queueOnly: true });
               } else {
@@ -1258,7 +1261,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
                 ? "Send into the running turn"
                 : busy
                   ? busySendDefault === "queue"
-                    ? "Queue Message (Alt+Click to Steer Now)"
+                    ? (hasStopTarget ? "Queue Message (Alt+Click to Steer Now)" : "Queue Message")
                     : "Steer after stopping the turn (Alt+Click to queue)"
                   : "Send Message"
             }
@@ -1267,7 +1270,7 @@ const handleEditQueued = useCallback((entry: { queueId: string; text: string; ra
                 ? "Send into the running turn"
                 : busy
                   ? busySendDefault === "queue"
-                    ? "Sends when the current turn finishes (Alt+Click to Steer Now)"
+                    ? (hasStopTarget ? "Sends when the current turn finishes (Alt+Click to Steer Now)" : "Sends when the current turn finishes")
                     : "Stops the turn and sends now (Alt+Click to queue)"
                   : "Send"
             }

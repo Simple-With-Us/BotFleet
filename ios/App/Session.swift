@@ -6114,16 +6114,144 @@ final class Session: ObservableObject {
         } catch { recordActionError(error) }
     }
 
-    func edit(_ message: Message, for bot: Bot, text: String) async {
-        await perform { try await $0.edit(botId: bot.id, messageId: message.id, text: text) }
+    struct ConversationActionTarget: Hashable {
+        let transcript: TranscriptTarget
+        let leafID: String?
+        let scoped: Bool
     }
 
-    func switchVersion(to message: Message, for bot: Bot) async {
-        guard let client else { return }
+    struct ConversationActionControls {
+        let target: ConversationActionTarget
+        let branch: ScopedConversationActions.Branch?
+        let isOff: Bool
+    }
+
+    static let staleConversationAction = APIError.transport(
+        "The conversation changed.\u{00A0} Open the message again to make this change."
+    )
+
+    enum ConversationAction: Equatable {
+        case edit(messageID: String, originalText: String, text: String)
+        case rerun(ScopedConversationActions.Action)
+        case version(sourceID: String, destinationID: String)
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            switch (lhs, rhs) {
+            case let (.edit(leftID, leftOriginal, leftText), .edit(rightID, rightOriginal, rightText)):
+                return leftID == rightID && leftOriginal.utf8.elementsEqual(rightOriginal.utf8)
+                    && leftText.utf8.elementsEqual(rightText.utf8)
+            case let (.rerun(left), .rerun(right)):
+                return left == right
+            case let (.version(leftSource, leftDestination), .version(rightSource, rightDestination)):
+                return leftSource == rightSource && leftDestination == rightDestination
+            default:
+                return false
+            }
+        }
+    }
+
+    func conversationActionControls(in transcript: TranscriptTarget) -> ConversationActionControls? {
+        // The host marks turn activity before dispatching the provider.
+        // Gate before projecting the branch so no token rebuilds its controls.
+        guard let bot = conversationActionBot(in: transcript),
+              state.isConversationActionIdle(for: bot) else { return nil }
+        let target = ConversationActionTarget(
+            transcript: transcript, leafID: bot.activeLeafId, scoped: bot.supportsScopedConversationActions == true
+        )
+        return ConversationActionControls(target: target, branch: scopedConversationBranch(for: target), isOff: bot.isOff)
+    }
+
+    func isCurrentConversationActionTarget(_ target: ConversationActionTarget) -> Bool {
+        guard let bot = conversationActionBot(in: target.transcript) else { return false }
+        return bot.activeLeafId == target.leafID && (bot.supportsScopedConversationActions == true) == target.scoped
+    }
+
+    private func conversationActionBot(in transcript: TranscriptTarget) -> Bot? {
+        guard status == .live, nativeChatTextOnly == false, state.conversationBranchesSupported,
+              isCurrentTranscript(transcript), transcript.route.authority == transcriptExportRosterAuthority,
+              case let .bot(botID) = transcript.owner,
+              let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(botID.utf8) }),
+              bot.threadId.utf8.elementsEqual(transcript.threadID.utf8), bot.hidden != true,
+              bot.supportsScopedConversationActions != false,
+              state.viewingThreadId(forBotId: botID) == nil,
+              !(bot.tasks ?? []).contains(where: { $0.threadId == transcript.threadID && $0.archivedAt != nil })
+        else { return nil }
+        return bot
+    }
+
+    private func scopedConversationBranch(for target: ConversationActionTarget) -> ScopedConversationActions.Branch? {
+        guard target.scoped, let leaf = target.leafID,
+              let visible = state.confirmedVisibleTranscript(forThread: target.transcript.threadID, activeLeafId: leaf)
+        else { return nil }
+        return ScopedConversationActions.Branch(visible: visible, expectedLeafID: leaf)
+    }
+
+    func runConversationAction(_ action: ConversationAction, in target: ConversationActionTarget, requestID: UUID) async throws {
+        let unavailable = Self.staleConversationAction
+        let transcript = target.transcript
+        let threadID = transcript.threadID
+        guard let bot = conversationActionBot(in: transcript), bot.activeLeafId == target.leafID,
+              (bot.supportsScopedConversationActions == true) == target.scoped, let client else { throw unavailable }
+        guard state.isConversationActionIdle(for: bot)
+        else { throw APIError.transport("Wait for the current turn to finish.") }
+        let visible = state.confirmedVisibleTranscript(forThread: threadID, activeLeafId: target.leafID) ?? []
+        let branch = scopedConversationBranch(for: target)
+
         do {
-            let leaf = try await client.setActiveBranch(botId: bot.id, messageId: message.id)
-            state.apply(.thread(threadId: bot.threadId, activeLeafId: leaf))
-        } catch { recordActionError(error) }
+            switch action {
+            case let .edit(messageID, originalText, text):
+                guard ScopedConversationActions.isID(messageID),
+                      let row = visible.first(where: { $0.id == messageID }),
+                      row.text?.utf8.elementsEqual(originalText.utf8) == true,
+                      !bot.isOff, !ScopedConversationActions.hasAttachmentPayload(row) else { throw unavailable }
+                if target.scoped {
+                    guard let leaf = target.leafID, let edit = branch?.edit(messageID) else { throw unavailable }
+                    _ = try await client.runScopedConversationAction(
+                        edit, botID: bot.id, threadID: threadID, expectedLeafID: leaf, requestID: requestID, text: text
+                    )
+                } else {
+                    guard Self.offersLegacyConversationEdit(row) else { throw unavailable }
+                    try await client.edit(botId: bot.id, messageId: messageID, text: text)
+                }
+            case let .rerun(rerun):
+                guard rerun.kind != .edit, !bot.isOff, let leaf = target.leafID, branch?.contains(rerun) == true
+                else { throw unavailable }
+                _ = try await client.runScopedConversationAction(
+                    rerun, botID: bot.id, threadID: threadID, expectedLeafID: leaf, requestID: requestID
+                )
+            case let .version(sourceID, destinationID):
+                guard ScopedConversationActions.isID(destinationID), sourceID != destinationID,
+                      let source = visible.first(where: { $0.id == sourceID }),
+                      let destination = state.versions(of: source, inThread: threadID).first(where: { $0.id == destinationID })
+                else { throw unavailable }
+                if target.scoped {
+                    guard let leaf = target.leafID, branch?.canSwitchVersion(from: sourceID, to: destination) == true
+                    else { throw unavailable }
+                    // The ordered stream owns branch projection. A receipt can
+                    // arrive after a newer stream frame or before its messages.
+                    _ = try await client.setScopedActiveBranch(
+                        botID: bot.id, threadID: threadID, expectedLeafID: leaf, messageID: destinationID, requestID: requestID
+                    )
+                } else {
+                    let leaf = try await client.setActiveBranch(botId: bot.id, messageId: destinationID)
+                    if let current = conversationActionBot(in: transcript), current.activeLeafId == target.leafID,
+                       current.supportsScopedConversationActions == nil {
+                        state.apply(.thread(threadId: threadID, activeLeafId: leaf))
+                    }
+                }
+            }
+            guard conversationActionBot(in: transcript) != nil else { throw CancellationError() }
+        } catch let error as APIError where error.isUnauthorized {
+            if conversationActionBot(in: transcript) != nil { status = .unauthorized }
+            throw error
+        }
+    }
+
+    static func offersLegacyConversationEdit(_ message: Message) -> Bool {
+        (message.role == .user || (message.role == .system && message.automationSource == "delegation"))
+            && message.kind == .text && message.queued != true && message.queueId != message.id
+            && !ScopedConversationActions.hasAttachmentPayload(message)
+            && WebhookMessageView.parse(message.text) == nil && ImessageMessageView.parse(message.text) == nil
     }
 
     struct TranscriptExportRoute: Equatable {

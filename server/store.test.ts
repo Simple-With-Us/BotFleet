@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DATA_DIR } from "./config.ts";
 import type { ModelSelection } from "./contracts.ts";
-import { insertMessage } from "./message-db.ts";
+import { hasThreadRows, insertMessage } from "./message-db.ts";
 import { peerAllowKey } from "./peer-approval-key.ts";
 import { resolveRoomMemberIds, Store, type BotRecord } from "./store.ts";
 
@@ -603,6 +603,21 @@ describe("Store", () => {
     expect(store.setActiveLeaf(bot.threadId, "nope")).toBeNull();
   });
 
+  it("picks the last inserted child for equal times at each depth", () => {
+    const store = new Store(selection);
+    const { threadId } = store.createBot({}, { seedMessages: false });
+    const root = store.appendMessage(threadId, { role: "user", kind: "text", text: "root", at: 1 });
+    const earlyChild = store.appendMessage(threadId, { role: "bot", kind: "text", text: "first", parentId: root.id, at: 2 });
+    store.appendMessage(threadId, { role: "bot", kind: "text", text: "newer leaf on first sibling", parentId: earlyChild.id, at: 99 });
+    const lastChild = store.appendMessage(threadId, { role: "bot", kind: "text", text: "second", parentId: root.id, at: 2 });
+    store.appendMessage(threadId, { role: "bot", kind: "text", text: "older timestamp", parentId: root.id, at: 1 });
+    store.appendMessage(threadId, { role: "bot", kind: "text", text: "first leaf", parentId: lastChild.id, at: 3 });
+    const lastLeaf = store.appendMessage(threadId, { role: "bot", kind: "text", text: "last leaf", parentId: lastChild.id, at: 3 });
+
+    expect(store.setActiveLeaf(threadId, root.id)).toBe(lastLeaf.id);
+    expect(store.activePath(threadId).map((row) => row.id)).toEqual([root.id, lastChild.id, lastLeaf.id]);
+  });
+
   it("persists the branch tree and active leaf across a restart", () => {
     const store = new Store(selection);
     const bot = store.createBot();
@@ -1140,6 +1155,99 @@ describe("Store task usage", () => {
     const store = new Store(selection);
     const bot = store.createBot();
     expect(store.addTaskUsage(bot.id, "nope", { input: 1, output: 1, costUsd: null })).toBeNull();
+  });
+});
+
+describe("Store task deletion", () => {
+  beforeEach(() => {
+    rmSync(DATA_DIR, { recursive: true, force: true });
+  });
+
+  it("reopens the most recently written visible task and mirrors only its cursor", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({}, { seedMessages: false });
+    const winner = bot.threadId;
+    const other = store.createTask(bot.id, "Older writing", false)!.threadId;
+    const empty = store.createTask(bot.id, "Empty", false)!.threadId;
+    const archived = store.createTask(bot.id, "Archived", false)!.threadId;
+    const deleted = store.createTask(bot.id, "Active")!.threadId;
+    store.patchTask(bot.id, archived, { archived: true });
+    store.setResumeCursor(bot.id, "claude", "winner-cursor", winner);
+    store.setResumeCursor(bot.id, "codex", "other-cursor", other);
+    store.setResumeCursor(bot.id, "claude", "deleted-cursor", deleted);
+
+    insertMessage(winner, { id: "winner", role: "user", kind: "text", text: "latest visible writing", at: 20 });
+    insertMessage(other, { id: "other", role: "user", kind: "text", text: "previous writing", at: 10 });
+    insertMessage(other, { id: "reply", role: "bot", kind: "text", text: "more recent reply", at: 30 });
+    insertMessage(other, { id: "routine", role: "system", kind: "text", text: "routine", at: 31 });
+    insertMessage(empty, { id: "empty", role: "user", kind: "text", text: " \t\n\u00A0 ", at: 32 });
+    insertMessage(archived, { id: "archived", role: "user", kind: "text", text: "archived writing", at: 40 });
+    insertMessage(deleted, { id: "deleted", role: "user", kind: "text", text: "deleted writing", at: 50 });
+
+    expect(store.deleteTask(bot.id, deleted)).toMatchObject({ threadId: winner });
+    expect(bot.resumeCursors).toEqual({ claude: "winner-cursor" });
+    expect(bot.resumeCursors).not.toBe(store.taskByThread(bot.id, winner)?.resumeCursors);
+    expect(store.taskByThread(bot.id, other)?.resumeCursors).toEqual({ codex: "other-cursor" });
+    expect(store.taskByThread(bot.id, archived)?.archivedAt).toBeDefined();
+    expect(hasThreadRows(archived)).toBe(true);
+    expect(hasThreadRows(deleted)).toBe(false);
+    for (const id of [winner, other, empty, archived]) {
+      expect(store.threadIsCachedForTests(id)).toBe(false);
+    }
+    store.flushBotsNow();
+    const reloaded = new Store(selection);
+    expect(reloaded.bot(bot.id)).toMatchObject({ threadId: winner, resumeCursors: { claude: "winner-cursor" } });
+  });
+
+  it("falls back to the first visible task when no visible task has user writing", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({}, { seedMessages: false });
+    const visible = store.createTask(bot.id, "Visible empty", false)!;
+    const archived = store.createTask(bot.id, "Archived", false)!;
+    const deleted = store.createTask(bot.id, "Active")!;
+    store.patchTask(bot.id, archived.threadId, { archived: true });
+    insertMessage(archived.threadId, { id: "archived", role: "user", kind: "text", text: "hidden", at: 40 });
+
+    expect(store.deleteTask(bot.id, deleted.threadId)).toMatchObject({ threadId: visible.threadId });
+    expect(bot.resumeCursors).toEqual({});
+  });
+
+  it("keeps the existing fallback order and archive state when all survivors are archived", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({}, { seedMessages: false });
+    const oldest = bot.threadId;
+    const next = store.createTask(bot.id, "Archived", false)!;
+    const deleted = store.createTask(bot.id, "Active")!;
+    store.patchTask(bot.id, oldest, { archived: true });
+    store.patchTask(bot.id, next.threadId, { archived: true });
+
+    expect(store.deleteTask(bot.id, deleted.threadId)).toMatchObject({ threadId: next.threadId });
+    expect(store.activeTask(bot.id)?.archivedAt).toBeDefined();
+  });
+
+  it("keeps the active thread and its cursor when deleting an inactive conversation", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({}, { seedMessages: false });
+    const active = bot.threadId;
+    const recent = store.createTask(bot.id, "Recent writing", false)!;
+    const inactive = store.createTask(bot.id, "Inactive", false)!;
+    store.setResumeCursor(bot.id, "claude", "active-cursor", active);
+    insertMessage(recent.threadId, { id: "recent", role: "user", kind: "text", text: "recent", at: 10 });
+
+    expect(store.deleteTask(bot.id, inactive.threadId)).toMatchObject({ threadId: active, resumeCursors: { claude: "active-cursor" } });
+    expect(store.deleteTask(bot.id, recent.threadId)).not.toBeNull();
+    expect(store.deleteTask(bot.id, active)).toBeNull();
+  });
+
+  it("preserves the former task-order fallback when merging the active conversation", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({}, { seedMessages: false });
+    const destination = bot.threadId;
+    const next = store.createTask(bot.id, "First surviving task", false)!;
+    const source = store.createTask(bot.id, "Active")!;
+    insertMessage(destination, { id: "recent", role: "user", kind: "text", text: "recent", at: 10 });
+
+    expect(store.mergeBotTasks(bot.id, source.threadId, destination)).toMatchObject({ threadId: next.threadId });
   });
 });
 

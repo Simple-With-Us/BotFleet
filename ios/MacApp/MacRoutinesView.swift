@@ -1,48 +1,54 @@
 import SwiftUI
 import CompanionCore
 
-/// Fleet › Routines…:  the routines of the host the window shows (BF-2769).
-///
-/// The Mac window could not list, make, edit, pause or delete a routine;
-/// only the phone could.  This is the Mac's copy of that screen:  the same
-/// fields, the same rules, and the same harness routes.
+/// The routine list follows the host whose fleet is open in this window.
 struct MacRoutinesView: View {
+    private struct ScheduledRow {
+        let routine: Routine
+        let target: MacRoutineList.Target
+    }
+
+    private enum Action { case toggle, run, delete }
+
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
-    @State private var routineToDelete: Routine?
-    @State private var workingId: String?
+    @State private var routineToDelete: ScheduledRow?
+    @State private var working: [String: UUID] = [:]
     @State private var notice: String?
     @State private var failure: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let target = session.routineListTarget
+        let list = session.displayedRoutineList
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Routines")
+                Text(target?.source == .native ? "Saved Routines" : "Routines")
                     .font(.headline)
                 Spacer()
-                Button("New Routine…") { session.presentNewRoutine() }
-                    .disabled(!session.canManageRoutines)
-                    .help("Make a new routine for this fleet")
+                if let target, target.source == .harness {
+                    Button("New Routine…") { session.presentNewRoutine(on: target) }
+                        .help("Make a new routine for this fleet")
+                }
             }
 
-            if session.isLoadingRoutines && session.routines.isEmpty {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel("Loading Routines")
-            } else if session.routines.isEmpty {
-                Text("No routine yet.\u{00A0} A routine runs bot work on a schedule.")
+            if target?.source == .native {
+                Text("These definitions are saved on This Mac.\u{00A0} Scheduling and Run Now are available on a BotFleet Server.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(session.routines) { routine in
-                            row(for: routine)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let target {
+                listContent(list, on: target)
+                if let failure = list.failure {
+                    Label(failure, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Retry") { Task { await session.loadRoutines(for: target) } }
                 }
-                .frame(maxHeight: 320)
+            } else {
+                emptyMessage("Connect to view routines.")
             }
 
             if let notice {
@@ -50,8 +56,8 @@ struct MacRoutinesView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if let message = failure ?? session.routineActionErrorMessage {
-                Label(message, systemImage: "exclamationmark.circle")
+            if let failure {
+                Label(failure, systemImage: "exclamationmark.circle")
                     .font(.callout)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -66,14 +72,20 @@ struct MacRoutinesView: View {
         }
         .padding(20)
         .frame(width: 560)
-        //  A window that moves to another host reads that host's routines,
-        //  so an open sheet never keeps showing the fleet it left.
-        .task(id: session.shownHost) { await session.loadRoutines() }
+        .task(id: target) {
+            if let target { await session.loadRoutines(for: target) }
+        }
+        .onChange(of: target) { _, _ in
+            routineToDelete = nil
+            working.removeAll()
+            notice = nil
+            failure = nil
+        }
         .sheet(item: $session.routineEditor) { target in
             MacRoutineEditorSheet(target: target)
         }
         .confirmationDialog(
-            "Delete \(routineToDelete?.name ?? "this routine")?",
+            "Delete \(routineToDelete?.routine.name ?? "this routine")?",
             isPresented: Binding(
                 get: { routineToDelete != nil },
                 set: { if !$0 { routineToDelete = nil } }
@@ -81,20 +93,89 @@ struct MacRoutinesView: View {
             titleVisibility: .visible
         ) {
             Button("Delete Routine", role: .destructive) {
-                guard let routine = routineToDelete else { return }
+                guard let row = routineToDelete else { return }
                 routineToDelete = nil
-                Task { await delete(routine) }
+                Task { await perform(.delete, row: row) }
             }
         } message: {
             Text("The routine stops.\u{00A0} Its past run receipts stay in the harness.")
         }
     }
 
-    /// One routine:  what it is, when it runs, and what can be done to it.
-    private func row(for routine: Routine) -> some View {
+    @ViewBuilder
+    private func listContent(_ list: MacRoutineList, on target: MacRoutineList.Target) -> some View {
+        switch list.rows {
+        case .saved(let definitions):
+            if definitions.isEmpty {
+                emptyMessage("No routines are saved on This Mac.")
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(definitions) { savedRow($0) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 320)
+            }
+        case .scheduled(let routines):
+            if routines.isEmpty {
+                emptyMessage("No routines yet.")
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(routines) { scheduledRow(.init(routine: $0, target: target)) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 320)
+            }
+        case nil:
+            if list.failure == nil || list.isLoading {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Loading Routines")
+            }
+        }
+    }
+
+    private func emptyMessage(_ text: String) -> some View {
+        Text(text)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+    }
+
+    private func savedRow(_ definition: MacSavedRoutineDefinition) -> some View {
+        let bot = session.state.bot(definition.botId)?.name ?? "Bot Unavailable"
+        let schedule = definition.schedule.map { MacRoutineEditorModel.summary(for: $0) } ?? "Schedule Details Unavailable"
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(definition.name)
+                .font(.body.weight(.medium))
+            Text("\(bot) · \(schedule)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(definition.savedEnabled ? "Saved as Enabled" : "Saved as Disabled")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let prompt = definition.prompt, !prompt.isEmpty {
+                DisclosureGroup("Prompt") {
+                    Text(verbatim: prompt)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
+                }
+                .font(.callout)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func scheduledRow(_ row: ScheduledRow) -> some View {
+        let routine = row.routine
         let bot = session.state.bot(routine.botId)
         let canToggle = routine.canToggle()
-        let working = workingId == routine.id
+        let busy = working[routine.id] != nil
         return HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(routine.name)
@@ -112,65 +193,58 @@ struct MacRoutinesView: View {
                     .accessibilityLabel(canToggle ? "Paused" : "Completed")
             }
             Button(routine.enabled ? "Pause" : "Resume") {
-                Task { await toggle(routine) }
+                Task { await perform(.toggle, row: row) }
             }
-            .disabled(!canToggle || working)
+            .disabled(!canToggle || busy)
             .help(canToggle ? "Stop this routine from running on its schedule" : "This routine has already run")
             Button("Run Now") {
-                Task { await runNow(routine) }
+                Task { await perform(.run, row: row) }
             }
-            .disabled(working)
+            .disabled(busy)
             .help("Start this routine now")
-            Button("Edit…") { session.presentRoutineEditor(routine) }
-                .disabled(working)
+            Button("Edit…") { session.presentRoutineEditor(routine, on: row.target) }
+                .disabled(busy)
                 .help("Change what this routine does and when it runs")
         }
         .padding(10)
-        .background(Color.secondary.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
         .contextMenu {
-            Button("Delete…", role: .destructive) { routineToDelete = routine }
+            Button("Delete…", role: .destructive) { routineToDelete = row }
+                .disabled(busy)
         }
     }
 
-    /// Where a routine runs:  a cloud desktop, or the computer the window
-    /// shows -- which is a server's own setup when a server is shown.
     private func runLocation(for routine: Routine) -> String {
         routine.runOn == MacRoutineEditorModel.cloudRunOn ? "Cloud desktop" : session.routineHostLabel
     }
 
-    private func toggle(_ routine: Routine) async {
-        workingId = routine.id
-        defer { workingId = nil }
-        do {
-            try await session.setRoutineEnabled(routine, enabled: !routine.enabled)
-            notice = routine.enabled ? "Paused \(routine.name)." : "Resumed \(routine.name)."
-            failure = nil
-        } catch {
-            failure = error.localizedDescription
+    private func perform(_ action: Action, row: ScheduledRow) async {
+        let routine = row.routine
+        guard session.routineListTarget == row.target, working[routine.id] == nil else { return }
+        let operation = UUID()
+        working[routine.id] = operation
+        defer {
+            if working[routine.id] == operation { working[routine.id] = nil }
         }
-    }
-
-    private func runNow(_ routine: Routine) async {
-        workingId = routine.id
-        defer { workingId = nil }
         do {
-            try await session.runRoutineNow(routine)
-            notice = "Started \(routine.name)."
+            let message: String
+            switch action {
+            case .toggle:
+                try await session.setRoutineEnabled(routine, enabled: !routine.enabled, on: row.target)
+                message = routine.enabled ? "Paused \(routine.name)." : "Resumed \(routine.name)."
+            case .run:
+                try await session.runRoutineNow(routine, on: row.target)
+                message = "Started \(routine.name)."
+            case .delete:
+                try await session.deleteRoutine(routine, on: row.target)
+                message = "Deleted \(routine.name)."
+            }
+            guard !Task.isCancelled, session.routineListTarget == row.target else { return }
+            notice = message
             failure = nil
         } catch {
-            failure = error.localizedDescription
-        }
-    }
-
-    private func delete(_ routine: Routine) async {
-        workingId = routine.id
-        defer { workingId = nil }
-        do {
-            try await session.deleteRoutine(routine)
-            notice = "Deleted \(routine.name)."
-            failure = nil
-        } catch {
+            guard !Task.isCancelled, session.routineListTarget == row.target else { return }
+            notice = nil
             failure = error.localizedDescription
         }
     }

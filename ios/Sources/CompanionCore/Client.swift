@@ -2305,6 +2305,57 @@ public struct CompanionClient: Sendable {
         ).activeLeafId
     }
 
+    public func runScopedConversationAction(
+        _ action: ScopedConversationActions.Action, botID: String, threadID: String,
+        expectedLeafID: String, requestID: UUID, text: String? = nil
+    ) async throws -> String {
+        guard [botID, threadID, expectedLeafID, action.sourceID, action.anchorID].allSatisfy(ScopedConversationActions.isID)
+        else { throw APIError.badURL }
+        let edited: String?
+        if action.kind == .edit {
+            guard action.anchorID == action.sourceID, let text,
+                  let valid = ScopedConversationActions.editedText(text) else {
+                throw APIError.transport("Enter a plain-text message of up to 64 KiB.")
+            }
+            edited = valid
+        } else {
+            guard text == nil else { throw APIError.transport("A retry uses the original message.") }
+            edited = nil
+        }
+        let body = ScopedConversationActions.RerunBody(scope: .init(
+            threadId: threadID, expectedActiveLeafId: expectedLeafID,
+            requestId: requestID.uuidString.lowercased(), action: action.kind, anchorMessageId: action.anchorID, text: edited
+        ))
+        let request = try makeRequest("POST", "/api/bots/\(botID)/messages/\(action.sourceID)/edit", encodedBody: body)
+        return try await scopedConversationReceipt(request, threadID: threadID, leaf: expectedLeafID, startsTurn: true)
+    }
+
+    public func setScopedActiveBranch(
+        botID: String, threadID: String, expectedLeafID: String, messageID: String, requestID: UUID
+    ) async throws -> String {
+        guard [botID, threadID, expectedLeafID, messageID].allSatisfy(ScopedConversationActions.isID)
+        else { throw APIError.badURL }
+        let body = ScopedConversationActions.VersionBody(scope: .init(
+            threadId: threadID, expectedActiveLeafId: expectedLeafID,
+            requestId: requestID.uuidString.lowercased(), messageId: messageID
+        ))
+        let request = try makeRequest("POST", "/api/bots/\(botID)/active-branch", encodedBody: body)
+        return try await scopedConversationReceipt(request, threadID: threadID, leaf: expectedLeafID, startsTurn: false)
+    }
+
+    private func scopedConversationReceipt(
+        _ request: URLRequest, threadID: String, leaf: String, startsTurn: Bool
+    ) async throws -> String {
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard let http = response as? HTTPURLResponse, http.url == request.url,
+              http.statusCode == (startsTurn ? 202 : 200),
+              let receipt = try? JSONDecoder().decode(ScopedConversationActions.Receipt.self, from: data),
+              let confirmed = receipt.confirmedLeaf(for: threadID, previousLeaf: leaf, startsTurn: startsTurn)
+        else { throw APIError.transport("The computer didn’t confirm the conversation change.") }
+        return confirmed
+    }
+
     public func createTask(botId: String, title: String? = nil) async throws -> Bot {
         var body: [String: Any] = [:]
         if let title, !title.isEmpty { body["title"] = title }
@@ -2550,14 +2601,16 @@ public struct CompanionClient: Sendable {
 
     /// Every job the harness knows; the screen sorts for display.  A job the
     /// phone cannot read is left out rather than failing the list.
-    public func jobs() async throws -> [JobSnapshot] {
-        try await send(try makeRequest("GET", "/api/jobs"), as: JobListResponse.self).jobs
+    public func jobs(followsRedirects: Bool = true) async throws -> [JobSnapshot] {
+        try await send(try makeRequest("GET", "/api/jobs"), as: JobListResponse.self, followsRedirects: followsRedirects).jobs
     }
 
     /// The newest bytes of one job's log (the harness's default 64 KB).
     /// Output is never on a frame, so it is read here, on demand.
-    public func jobOutput(id: String) async throws -> JobOutputResponse {
-        try await send(try makeRequest("GET", "/api/jobs/\(id)/output"), as: JobOutputResponse.self)
+    public func jobOutput(id: String, followsRedirects: Bool = true) async throws -> JobOutputResponse {
+        try await send(
+            try makeRequest("GET", "/api/jobs/\(id)/output"), as: JobOutputResponse.self, followsRedirects: followsRedirects
+        )
     }
 
     /// The owner's Stop: the job gets SIGTERM, then SIGKILL after five

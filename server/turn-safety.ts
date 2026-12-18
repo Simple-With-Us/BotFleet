@@ -83,6 +83,12 @@ export class ActiveTurnOwners {
     return this.latestDispatchByThread.get(threadId) === dispatchId;
   }
 
+  /** A version switch is a newer branch selection without a provider turn.
+   * A settled turn's late launch receipt must leave the new rewind intact. */
+  fenceSettledDispatch(threadId: string): void {
+    if (!this.byThread.has(threadId)) this.latestDispatchByThread.delete(threadId);
+  }
+
   forEvent(threadId: string, providerInstanceId?: string): ActiveTurnOwner | undefined {
     const owners = this.byThread.get(threadId);
     if (!owners) return undefined;

@@ -614,6 +614,12 @@ public struct CompanionState: Sendable {
     /// controls that move between them stay off.
     public var conversationBranchesSupported: Bool { supportsConversationBranches }
 
+    /// The host's busy flag and this thread's queue gate branch actions.
+    /// Cached deltas can outlive a reconnect.
+    public func isConversationActionIdle(for bot: Bot) -> Bool {
+        bot.busy != true && pendingQueued[bot.threadId]?.isEmpty != false
+    }
+
     /// Turn-starter alternatives created by edit-and-retry or Regenerate,
     /// oldest first.  A turn starter is a person's "user" message OR an
     /// auto-delivered routine/webhook/resource instruction stored as

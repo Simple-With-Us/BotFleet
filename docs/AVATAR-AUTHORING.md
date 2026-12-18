@@ -3,7 +3,8 @@
 One file.  That is the whole handoff: you hand BotFleet a single animated
 WebP, and the avatar is live.
 
-This document is the formula.  It says how many frames to draw, how long to
+This document is the formula.  For how crops, players, and TV-Face fit the
+product, start with `docs/AVATAR-FRAMEWORK.md`.  It says how many frames to draw, how long to
 hold each one, how to mark which frames are the transition in, the loop, and
 the transition out, and what to type to turn a folder of pictures into the
 file.
