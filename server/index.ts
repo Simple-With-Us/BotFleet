@@ -4047,6 +4047,13 @@ function closeOpenApprovals(threadId: string): void {
   }
 }
 
+// Preserve the exact request ID and answer bytes after checking that neither is blank.
+const scopedAnswerSchema = z.object({
+  requestId: z.string().refine((value) => value.trim().length > 0),
+  behavior: z.literal("answer"),
+  message: z.string().refine((value) => value.trim().length > 0),
+}).strict();
+
 function requestBehavior(value: unknown): "allow" | "deny" | "answer" | null {
   return value === "allow" || value === "deny" || value === "answer" ? value : null;
 }
@@ -18087,16 +18094,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && method === "POST") {
       const threadId = m[1];
       const body = await readBody(req);
-      const behavior = requestBehavior(body.behavior);
       const expectedQuestionIds = url.searchParams.getAll("expectedQuestionId");
       if (expectedQuestionIds.length > 0) {
         const [expectedQuestionId] = expectedQuestionIds;
-        const { requestId } = body;
-        if (expectedQuestionIds.length !== 1 || !expectedQuestionId?.trim() ||
-            behavior !== "answer" || typeof requestId !== "string" || !requestId.trim() ||
-            typeof body.message !== "string" || !body.message.trim()) {
+        const parsed = scopedAnswerSchema.safeParse(body);
+        if (!parsed.success || expectedQuestionIds.length !== 1 || !expectedQuestionId?.trim()) {
           return json(res, 400, { error: "a scoped answer requires one question ID, a request ID and an answer" });
         }
+        const { requestId, behavior, message } = parsed.data;
         const stale = { error: "this question is no longer waiting for an answer" };
         if (askMessageByRequest.get(`${threadId}:${requestId}`) !== expectedQuestionId) return json(res, 409, stale);
         const pending = store.activePath(threadId).filter(({ role, kind, card }) =>
@@ -18104,9 +18109,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           card.tool === undefined && !card.routineRequest && card.answered === undefined && !card.dismissed,
         );
         if (pending.length !== 1 || pending[0]?.id !== expectedQuestionId) return json(res, 409, stale);
-        const outcome = await answerRequest(threadId, "", requestId, behavior, body.message, undefined, expectedQuestionId);
+        const outcome = await answerRequest(threadId, "", requestId, behavior, message, undefined, expectedQuestionId);
         return outcome === "answered" ? json(res, 200, { ok: true, outcome }) : json(res, 409, stale);
       }
+      const behavior = requestBehavior(body.behavior);
       if (!behavior) return json(res, 400, { error: "behavior must be allow, deny, or answer" });
       const requestId = String(body.requestId);
       const routineCard = store.messagesFor(threadId).find(
