@@ -1,0 +1,246 @@
+import Foundation
+import XCTest
+@testable import CompanionCore
+
+final class HostedMessageReplyTests: XCTestCase {
+    func testReplyCapturesSelectedMessageAndCurrentLeaf() throws {
+        let (bot, state, source, leaf) = try fixture()
+
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+
+        XCTAssertEqual(reply.botID, bot.id)
+        XCTAssertEqual(reply.threadID, bot.threadId)
+        XCTAssertEqual(reply.sourceID, source.id)
+        XCTAssertEqual(reply.leafID, leaf.id)
+        XCTAssertTrue(reply.isCurrent(bot: bot, state: state))
+    }
+
+    func testReplyBecomesStaleWhenTheActiveLeafChanges() throws {
+        let (bot, state, source, _) = try fixture()
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        var changed = state
+        var changedBot = bot
+        changedBot.activeLeafId = "other-leaf"
+        changed.bots = [changedBot]
+
+        XCTAssertFalse(reply.isCurrent(bot: changedBot, state: changed))
+    }
+
+    func testDuplicateMessageIDsOnTheActiveBranchAreAmbiguous() throws {
+        let (bot, state, source, leaf) = try fixture()
+        var ambiguous = state
+        var duplicate = source
+        duplicate.text = "Different content with the same ID"
+        ambiguous.messages[bot.threadId] = [source, duplicate, leaf]
+
+        XCTAssertNil(HostedMessageReply(bot: bot, message: source, state: ambiguous))
+    }
+
+    func testBothReplyCapabilitiesAreRequired() throws {
+        let (bot, state, source, _) = try fixture()
+        var unsupportedBot = bot
+        unsupportedBot.supportsScopedReplies = false
+        XCTAssertNil(HostedMessageReply(bot: unsupportedBot, message: source, state: state))
+
+        var chronological = state
+        chronological.hydrate(Fleet(bots: [bot], groups: [], usesChronologicalTranscript: true))
+        XCTAssertNil(HostedMessageReply(bot: bot, message: source, state: chronological))
+    }
+
+    func testAChangedSourceMessageInvalidatesTheCapturedReply() throws {
+        let (bot, state, source, leaf) = try fixture()
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        var changed = state
+        var edited = source
+        edited.text = "Edited after selection"
+        changed.messages[bot.threadId] = [edited, leaf]
+
+        XCTAssertFalse(reply.isCurrent(bot: bot, state: changed))
+    }
+
+    func testSameMessageIDInAnotherBotsThreadDoesNotChangeTheReplyOwner() throws {
+        let (bot, state, source, _) = try fixture()
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        let (otherBot, _, otherSource, otherLeaf) = try fixture(botID: "bot-two", threadID: "thread-two")
+        var withOtherBot = state
+        withOtherBot.bots.append(otherBot)
+        withOtherBot.messages[otherBot.threadId] = [otherSource, otherLeaf]
+
+        XCTAssertTrue(reply.isCurrent(bot: bot, state: withOtherBot))
+        XCTAssertFalse(reply.isCurrent(bot: otherBot, state: withOtherBot))
+    }
+
+    func testOnlyUnqueuedTextMessagesWithoutStructuredPayloadCanBeSelected() throws {
+        let (bot, state, source, _) = try fixture()
+
+        var queued = source
+        queued.queued = true
+        assertRejected(queued, bot: bot, state: state)
+
+        var system = source
+        system.role = .system
+        assertRejected(system, bot: bot, state: state)
+
+        var nonText = source
+        nonText.kind = .activity
+        assertRejected(nonText, bot: bot, state: state)
+
+        var empty = source
+        empty.text = " \n"
+        assertRejected(empty, bot: bot, state: state)
+
+        var command = source
+        command.command = MessageCommand(id: "command-one", name: "compact", source: "fixture", role: "user")
+        assertRejected(command, bot: bot, state: state)
+
+        var card = source
+        card.card = OptionCard(title: "Choose", subtitle: "Pick one", options: [])
+        assertRejected(card, bot: bot, state: state)
+
+        var recording = source
+        recording.recording = IncomingRecording(path: "/fixture/audio.wav", transcript: "spoken words")
+        assertRejected(recording, bot: bot, state: state)
+
+        var attachment = source
+        attachment.text = "Review <attached-file path=\"/fixture/private.pdf\" />"
+        assertRejected(attachment, bot: bot, state: state)
+    }
+
+    func testPreviewIsBoundedAndRedactsSensitiveText() throws {
+        let (bot, state, _, _) = try fixture(text: "Bearer sk-test-secret123 " + String(repeating: "long ", count: 300))
+        let source = try XCTUnwrap(state.messages[bot.threadId]?.first)
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+
+        XCTAssertLessThanOrEqual(reply.preview.count, 240)
+        XCTAssertFalse(reply.preview.contains("sk-test-secret123"))
+    }
+
+    func testFormattingCannotHideAnAssignmentFromTheExcerpt() throws {
+        let value = String(repeating: "123", count: 10)
+        let (bot, state, source, _) = try fixture(text: "**API_TOKEN**=" + value)
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        XCTAssertFalse(reply.preview.contains(value))
+        XCTAssertTrue(reply.preview.contains("redacted"))
+    }
+
+    func testSendReplyUsesScopedIdempotentWireBody() async throws {
+        let (bot, state, source, _) = try fixture()
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        let (client, session) = buildClient()
+        defer { session.invalidateAndCancel() }
+        ReplyRequest.reset()
+        let requestID = "9a7ce8c4-6220-4731-9c2a-138a9cf68344"
+
+        let result = try await client.sendReply(text: "Continue from here", to: reply, requestID: requestID)
+
+        XCTAssertEqual(result.ok, true)
+        let capture = try XCTUnwrap(ReplyRequest.captured().first)
+        XCTAssertEqual(capture.method, "POST")
+        XCTAssertEqual(capture.path, "/api/bots/bot-one/messages")
+        XCTAssertEqual(capture.authorization, "Bearer fixture-only")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: capture.body) as? [String: String])
+        XCTAssertEqual(body, [
+            "text": "Continue from here", "threadId": "thread-one", "idempotencyKey": requestID,
+            "replyToId": "source-one", "expectedReplyLeafId": "leaf-one",
+        ])
+        XCTAssertEqual(Set(body.keys), ["text", "threadId", "idempotencyKey", "replyToId", "expectedReplyLeafId"])
+        XCTAssertEqual(ReplyRequest.captured().count, 1)
+    }
+
+    private func fixture(
+        botID: String = "bot-one", threadID: String = "thread-one", text: String = "Question from the user"
+    ) throws -> (Bot, CompanionState, Message, Message) {
+        let botData = Data("""
+        {"id":"\(botID)","threadId":"\(threadID)","name":"Fixture","title":"Assistant",
+         "description":"","notifications":false,"color":"#3366ff","unread":false,"createdAt":1,
+         "modelSelection":{"instanceId":"fixture","model":"fixture"},"supportsScopedReplies":true,
+         "activeLeafId":"leaf-one"}
+        """.utf8)
+        var bot = try JSONDecoder().decode(Bot.self, from: botData)
+        bot.activeLeafId = "leaf-one"
+        var source = Message(id: "source-one", role: .user, kind: .text, at: 1)
+        source.text = text
+        var leaf = Message(id: "leaf-one", role: .bot, kind: .text, at: 2)
+        leaf.text = "Answer"
+        leaf.parentId = source.id
+        bot.messages = [source, leaf]
+        var state = CompanionState()
+        state.bots = [bot]
+        state.messages[threadID] = [source, leaf]
+        return (bot, state, source, leaf)
+    }
+
+    private func buildClient() -> (CompanionClient, URLSession) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ReplyRequest.self]
+        let session = URLSession(configuration: configuration)
+        let client = CompanionClient(
+            connection: Connection(name: "Fixture", host: "127.0.0.1", port: 8810),
+            token: "fixture-only", session: session
+        )
+        return (client, session)
+    }
+
+    private func assertRejected(_ message: Message, bot: Bot, state: CompanionState,
+                                file: StaticString = #filePath, line: UInt = #line) {
+        var currentBot = bot
+        currentBot.messages = [message, state.messages[bot.threadId]?.last].compactMap { $0 }
+        var currentState = state
+        currentState.messages[bot.threadId] = currentBot.messages
+        XCTAssertNil(HostedMessageReply(bot: currentBot, message: message, state: currentState), file: file, line: line)
+    }
+}
+
+private final class ReplyRequest: URLProtocol {
+    struct Capture {
+        let method: String?
+        let path: String
+        let authorization: String?
+        let body: Data
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var captures: [Capture] = []
+
+    static func reset() { lock.withLock { captures = [] } }
+    static func captured() -> [Capture] { lock.withLock { captures } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private static func readBody(from request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1_024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count >= 0 else { return nil }
+            if count == 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        Self.lock.withLock {
+            Self.captures.append(Capture(
+                method: request.httpMethod,
+                path: url.path,
+                authorization: request.value(forHTTPHeaderField: "Authorization"),
+                body: Self.readBody(from: request) ?? Data()
+            ))
+        }
+        let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"ok":true}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}

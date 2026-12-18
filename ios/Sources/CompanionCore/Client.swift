@@ -1913,6 +1913,25 @@ public struct CompanionClient: Sendable {
         )
     }
 
+    /// One attempt against the selected host. A manual retry uses the same
+    /// request ID and body while the host still remembers the first receipt.
+    public func sendReply(
+        text: String, to target: HostedMessageReply, requestID: String
+    ) async throws -> SendMessageResult {
+        guard UUID(uuidString: requestID) != nil,
+              let text = ScopedConversationActions.editedText(text) else { throw APIError.badURL }
+        let request = try makeRequest("POST", "/api/bots/\(target.botID)/messages", body: [
+            "text": text, "threadId": target.threadID, "replyToId": target.sourceID,
+            "expectedReplyLeafId": target.leafID, "idempotencyKey": requestID
+        ])
+        try Task.checkCancellation()
+        let result = try await send(request, as: SendMessageResult.self, followsRedirects: false)
+        guard result.ok == true, result.ignored == nil, result.queued != true, result.steered != true,
+              result.threadId.map({ $0.utf8.elementsEqual(target.threadID.utf8) }) ?? true
+        else { throw APIError.transport("The computer did not confirm the reply.") }
+        return result
+    }
+
     /// The note and exact quote travel through the structured server contract.
     /// A retained thread uses its own endpoint and never switches the active one.
     @discardableResult
