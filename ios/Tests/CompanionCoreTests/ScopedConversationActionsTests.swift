@@ -3,6 +3,20 @@ import XCTest
 @testable import CompanionCore
 
 final class ScopedConversationActionsTests: XCTestCase {
+    func testOlderPartialFeedbackStaysReadableAndCannotBecomeAPlainEdit() throws {
+        let data = Data(#"""
+        {"role":"user","id":"previous","kind":"text","at":1,"text":"Review the selection",
+         "fileComments":[{"selectedText":"private annotation"}]}
+        """#.utf8)
+        let message = try JSONDecoder().decode(Message.self, from: data)
+        XCTAssertEqual(message.fileComments?.first?.selectedText, "private annotation")
+        XCTAssertTrue(ScopedConversationActions.hasAttachmentPayload(message))
+        let branch = try XCTUnwrap(ScopedConversationActions.Branch(visible: [message], expectedLeafID: message.id))
+        XCTAssertNil(branch.edit(message.id))
+        let decoded = try JSONDecoder().decode(Message.self, from: JSONEncoder().encode(message))
+        XCTAssertEqual(decoded.fileComments, message.fileComments)
+    }
+
     private func user(_ id: String, _ text: String = "Do the work", parent: String? = nil) -> Message {
         var row = Message(id: id, role: .user, kind: .text, at: 1)
         row.text = text

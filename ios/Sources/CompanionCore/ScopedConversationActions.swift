@@ -188,7 +188,7 @@ public struct MessageFileComment: Codable, Hashable, Sendable {
             }
         }
 
-        public let kind: String
+        public let kind: String?
         public let start: Boundary?
         public let end: Boundary?
         public let page: Int?
@@ -197,12 +197,15 @@ public struct MessageFileComment: Codable, Hashable, Sendable {
         public let length: Int?
     }
 
-    public let kind: String
-    public let path: String
-    public let name: String
-    public let anchor: Anchor
-    public let quote: String
+    // Older exported rows can carry only selectedText. Any comment,
+    // including an incomplete one, still blocks a plain-text rewrite.
+    public let kind: String?
+    public let path: String?
+    public let name: String?
+    public let anchor: Anchor?
+    public let quote: String?
+    public let selectedText: String?
     public let before: String?
     public let after: String?
-    public let note: String
+    public let note: String?
 }
