@@ -9,6 +9,7 @@ public struct NativeMacApprovalRelay: Sendable {
         let hostID: String
         let gateOrigin: String
         let bridgeOrigin: String
+        let credentialID: String?
         let nonce: UUID
 
         init?(host: HostRecord, bridgeOrigin: String) {
@@ -19,12 +20,15 @@ public struct NativeMacApprovalRelay: Sendable {
             self.hostID = pin
             self.gateOrigin = host.origin.url.absoluteString
             self.bridgeOrigin = bridgeOrigin
+            self.credentialID = host.credentialID
             self.nonce = UUID()
         }
 
         func matches(_ host: HostRecord) -> Bool {
-            !host.isLocal && host.id == recordID && host.hostId == hostID && hostID.hasPrefix("server:")
-                && host.origin.url.absoluteString == gateOrigin && host.origin.url.scheme == "https"
+            !host.isLocal && host.id.utf8.elementsEqual(recordID.utf8)
+                && host.hostId?.utf8.elementsEqual(hostID.utf8) == true && hostID.hasPrefix("server:")
+                && host.origin.url.absoluteString.utf8.elementsEqual(gateOrigin.utf8) && host.origin.url.scheme == "https"
+                && host.credentialID == credentialID
                 && MacApprovalLink.canonicalBridgeOrigin(bridgeOrigin) == bridgeOrigin
         }
 
@@ -125,8 +129,11 @@ public struct NativeMacApprovalRelay: Sendable {
         return result
     }
 
-    func saved(_ link: Link) async -> HostRecord? {
-        try? await store.hosts().first(where: link.matches)
+    func saved(_ link: Link, observing authorization: NativeApprovalAuthorization? = nil) async -> HostRecord? {
+        if let authorization {
+            return try? await store.observeApprovalBinding(matching: link.matches, authorization: authorization)
+        }
+        return try? await store.hosts().first(where: link.matches)
     }
 
     /// Perform the network checks before the server's final local revocation,

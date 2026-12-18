@@ -546,6 +546,7 @@ public actor TurnDispatcherActor {
         let origin: NativeTurnOrigin
         let transcriptOwner: NativeTranscriptOwner
         let foreground: NativeForegroundChatActivity?
+        let windowApprovalAuthorization: NativeApprovalAuthorization?
         let roomInvocation: NativeRoomInvocationLifetime?
         var currentEngine: any EngineDriver
         var currentModelId: String?
@@ -681,20 +682,20 @@ public actor TurnDispatcherActor {
             && cancellation?.botId.utf8.elementsEqual(botId.utf8) == true
             && cancellation?.threadId.utf8.elementsEqual(threadId.utf8) == true
         guard ownsActive || ownsCancellation else { return false }
-        let pipeline = unsettledTasks[generation]
         await cancelTurn(threadId: threadId, generation: generation)
-        await pipeline?.value
         return true
     }
 
     private func cancelTurn(threadId: String, generation: UUID) async {
         guard let task = beginCancellation(threadId: threadId, generation: generation) else { return }
         let cancellation = cancellations[generation]
-        let ownedPipeline: Task<Void, Never>? = if cancellation?.transcriptOwner == .room || cancellation?.origin.isQueuedMac == true {
+        let ownedPipeline: Task<Void, Never>? = if cancellation?.foreground != nil
+            || cancellation?.transcriptOwner == .room || cancellation?.origin.isQueuedMac == true {
             unsettledTasks[generation]
         } else { nil }
         await task.value
-        // A Room cannot release its speaker while the launcher still owns the process handoff.
+        if cancellation?.foreground != nil { finishCancellation(threadId: threadId, generation: generation) }
+        // The retiring pipeline still owns its process handoff or window approval scope.
         await ownedPipeline?.value
         await cancellation?.roomInvocation?.cancelProcessesAndWait()
         finishCancellation(threadId: threadId, generation: generation)
@@ -703,9 +704,11 @@ public actor TurnDispatcherActor {
     /// Register teardown ownership before yielding, so every stop caller joins the same driver cancellation.
     private func beginCancellation(threadId: String, generation: UUID) -> Task<Void, Never>? {
         if let cancellation = cancellations[generation] {
-            return cancellation.threadId == threadId ? cancellation.task : nil
+            return cancellation.threadId.utf8.elementsEqual(threadId.utf8) ? cancellation.task : nil
         }
-        guard let active = activeTurns[threadId], active.generation == generation else { return nil }
+        guard let active = activeTurns[threadId], active.generation == generation,
+              active.threadId.utf8.elementsEqual(threadId.utf8) else { return nil }
+        active.windowApprovalAuthorization?.invalidate()
         active.origin.queueAuthorization?.invalidate()
         active.roomInvocation?.promptGate.revoke()
         let driver = active.currentEngine
@@ -721,7 +724,7 @@ public actor TurnDispatcherActor {
     }
 
     private func finishCancellation(threadId: String, generation: UUID) {
-        guard let cancellation = cancellations[generation] else { return }
+        guard let cancellation = cancellations[generation], cancellation.threadId.utf8.elementsEqual(threadId.utf8) else { return }
         if (cancellation.foreground != nil || cancellation.origin.isQueuedMac), unsettledTasks[generation] != nil {
             cancellations[generation]?.driverStopped = true
             return
@@ -812,6 +815,7 @@ public actor TurnDispatcherActor {
 
         let generation = UUID()
         let foreground = origin.isMacWindow && transcriptOwner == .dispatcher ? foreground : nil
+        let windowApprovalAuthorization = foreground.map { _ in NativeApprovalAuthorization() }
         var presetScope: NativeCodexPresetScope?
         if transcriptOwner == .dispatcher, origin.userMessageId == nil,
            var requested = NativeCodexPresetScope.current, requested.generation == nil, requested.matches(input) {
@@ -831,19 +835,35 @@ public actor TurnDispatcherActor {
             } else {
                 scope = nil
             }
-            await NativeCodexPresetScope.$current.withValue(scope) {
-                await self.runTurnPipeline(
-                    input: input,
-                    fallbackChain: fallbackChain,
-                    transcriptOwner: transcriptOwner,
-                    generation: generation,
-                    continuation: continuation,
-                    origin: origin,
-                    pendingAdmission: admission.map { ($0, stream) },
-                    turnTools: turnTools
+            let destination = NativeCompanionChat.Destination(botId: input.botId, threadId: input.threadId)
+            let broker = foreground?.approvalBroker(for: destination, generation: generation)
+            let windowInteraction: NativeInteractiveApprovalBroker.Turn?
+            if let broker, let scope, let windowApprovalAuthorization {
+                windowInteraction = await broker.openWindowInteraction(
+                    destination, generation: generation, authorization: windowApprovalAuthorization, questions: scope.questions
                 )
+            } else {
+                windowInteraction = nil
             }
+            let ending = await NativeInteractiveApprovalBroker.$providerTurn.withValue(windowInteraction ?? NativeInteractiveApprovalBroker.providerTurn) {
+                await NativeCodexPresetScope.$current.withValue(scope) {
+                    await self.runTurnPipeline(
+                        input: input,
+                        fallbackChain: fallbackChain,
+                        transcriptOwner: transcriptOwner,
+                        generation: generation,
+                        continuation: continuation,
+                        origin: origin,
+                        pendingAdmission: admission.map { ($0, stream) },
+                        turnTools: turnTools
+                    )
+                }
+            }
+            // Hold the generation's admission until its local and paired cards are retired.
             await scope?.questions.close()
+            if let windowInteraction { await broker?.closeWindowInteraction(windowInteraction) }
+            self.finishTurn(threadId: input.threadId, generation: generation, ending: ending)
+            continuation.finish()
         }
 
         activeTurns[input.threadId] = ActiveTurnContext(
@@ -853,6 +873,7 @@ public actor TurnDispatcherActor {
             origin: origin,
             transcriptOwner: transcriptOwner,
             foreground: foreground,
+            windowApprovalAuthorization: windowApprovalAuthorization,
             roomInvocation: transcriptOwner == .room ? NativeRoomLaunchAuthority.current?.lifetime : nil,
             currentEngine: fallbackChain[0],
             currentModelId: input.modelId,
@@ -887,7 +908,8 @@ public actor TurnDispatcherActor {
             finishCancellation(threadId: threadId, generation: generation)
             return
         }
-        guard let active = activeTurns[threadId], active.generation == generation else { return }
+        guard let active = activeTurns[threadId], active.generation == generation,
+              active.threadId.utf8.elementsEqual(threadId.utf8) else { return }
         activeTurns.removeValue(forKey: threadId)
         active.foreground?.finish(
             .bot(id: active.botId, threadId: active.threadId), generation: generation, ending: ending
@@ -1029,12 +1051,8 @@ public actor TurnDispatcherActor {
         origin: NativeTurnOrigin,
         pendingAdmission: (CheckedContinuation<AsyncStream<TurnEvent>, Error>, AsyncStream<TurnEvent>)?,
         turnTools: NativeTurnToolsActor?
-    ) async {
+    ) async -> NativeForegroundChatActivity.Ending {
         var ending: NativeForegroundChatActivity.Ending = .failed
-        defer {
-            finishTurn(threadId: originalInput.threadId, generation: generation, ending: ending)
-            continuation.finish()
-        }
 
         let input: TurnInput
         if let userMessageId = origin.userMessageId, let (admission, stream) = pendingAdmission {
@@ -1045,10 +1063,10 @@ public actor TurnDispatcherActor {
                 admission.resume(returning: stream)
             } catch is CancellationError {
                 admission.resume(throwing: EngineDriverError.cancelled(threadId: originalInput.threadId))
-                return
+                return .aborted
             } catch {
                 admission.resume(throwing: error)
-                return
+                return .failed
             }
         } else {
             input = originalInput
@@ -1091,7 +1109,7 @@ public actor TurnDispatcherActor {
                         message: "Native turn input could not be persisted",
                         continuation: continuation
                     )
-                    return
+                    return .failed
                 }
             }
         }
@@ -1101,7 +1119,7 @@ public actor TurnDispatcherActor {
         var lastErrorEvent: TurnEvent?
 
         engineLoop: for (engineIndex, driver) in fallbackChain.enumerated() {
-            if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return }
+            if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
             let engineInput = engineIndex == 0 ? input : input.forBackupEngine()
             let route = NativeEngineRoute(botId: input.botId, engineId: driver.engineId, modelId: engineInput.modelId)
             if await recovery.hold(for: route) != nil { continue }
@@ -1109,7 +1127,7 @@ public actor TurnDispatcherActor {
 
             var attempt = 0
             while attempt <= maxRetriesPerEngine {
-                if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return }
+                if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
                 var sawVisibleOutput = false
                 var terminalError: (code: String, message: String)?
                 var didComplete = false
@@ -1117,14 +1135,18 @@ public actor TurnDispatcherActor {
                 var pendingWorkTools: Set<String> = []
                 var presetScope = NativeCodexPresetScope.current
                 presetScope?.attempt = UUID()
+                let windowApprovalAttempt = NativeInteractiveApprovalBroker.providerTurn?.isWindow == true
+                    ? NativeWindowApprovalAttempt() : nil
 
                 do {
-                    let driverStream = try await NativeCodexPresetScope.$current.withValue(presetScope) {
-                        if let authorization = origin.queueAuthorization {
-                            try Task.checkCancellation()
-                            try authorization.whileOpen {}
+                    let driverStream = try await NativeWindowApprovalAttempt.$current.withValue(windowApprovalAttempt) {
+                        try await NativeCodexPresetScope.$current.withValue(presetScope) {
+                            if let authorization = origin.queueAuthorization {
+                                try Task.checkCancellation()
+                                try authorization.whileOpen {}
+                            }
+                            return try await driver.sendTurn(input: engineInput)
                         }
-                        return try await driver.sendTurn(input: engineInput)
                     }
                     let outcome = await consumeWithStallWatchdog(
                         driverStream: driverStream,
@@ -1180,8 +1202,9 @@ public actor TurnDispatcherActor {
                 } catch {
                     terminalError = ("spawn_error", error.localizedDescription)
                 }
+                if windowApprovalAttempt?.finish() == true { sawVisibleOutput = true }
 
-                if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return }
+                if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
 
                 if let err = terminalError, !didComplete {
                     // The watchdog can stop the event stream just before the
@@ -1189,7 +1212,7 @@ public actor TurnDispatcherActor {
                     // owns that visible work even if its marker was dropped.
                     if !sawVisibleOutput, let presetScope, let attempt = presetScope.attempt {
                         sawVisibleOutput = await presetScope.questions.didPresent(generation: generation, attempt: attempt)
-                        guard !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation) else { return }
+                        guard !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation) else { return .aborted }
                     }
                     await recovery.markUnhealthy(route: route)
                     let limit = NativeEngineLimitClassifier.classify(code: err.code, message: err.message)
@@ -1231,7 +1254,7 @@ public actor TurnDispatcherActor {
                             continuation: continuation
                         )
                     }
-                    return
+                    return ending
                 }
 
                 if didComplete {
@@ -1265,7 +1288,7 @@ public actor TurnDispatcherActor {
                             }
                         }
                     }
-                    return
+                    return ending
                 }
 
                 // The engine stream ended without a terminal event and without an error.
@@ -1279,7 +1302,7 @@ public actor TurnDispatcherActor {
                         message: "Engine stream ended before completing the turn after visible output",
                         continuation: continuation
                     )
-                    return
+                    return .failed
                 }
 
                 if !origin.isQueuedMac && (engineIndex + 1) < fallbackChain.count {
@@ -1294,7 +1317,7 @@ public actor TurnDispatcherActor {
                     message: "Engine stream ended before completing the turn",
                     continuation: continuation
                 )
-                return
+                return .failed
             }
         }
 
@@ -1315,6 +1338,7 @@ public actor TurnDispatcherActor {
                 continuation: continuation
             )
         }
+        return ending
     }
 
     private enum StreamConsumptionOutcome {

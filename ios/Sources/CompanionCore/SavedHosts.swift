@@ -125,10 +125,27 @@ public struct PlacementSettings: Codable, Equatable, Sendable {
 /// Tokens are deliberately absent from the Codable store; callers use HostTokenStore.
 public actor HostStore {
     private struct File: Codable { var schema = 1; var hosts = [HostRecord.thisMac]; var placement = PlacementSettings() }
+    private struct ApprovalBinding {
+        let matches: @Sendable (HostRecord) -> Bool
+        weak var authorization: NativeApprovalAuthorization?
+    }
+
     private let fileURL: URL
+    private var approvalBindings: [ObjectIdentifier: ApprovalBinding] = [:]
     public init(fileURL: URL) { self.fileURL = fileURL }
 
     public func hosts() throws -> [HostRecord] { try read().hosts }
+
+    /// Validate and register the exact binding in the same store operation.
+    func observeApprovalBinding(
+        matching matches: @escaping @Sendable (HostRecord) -> Bool, authorization: NativeApprovalAuthorization
+    ) throws -> HostRecord? {
+        approvalBindings = approvalBindings.filter { $0.value.authorization?.isAuthorized == true }
+        guard authorization.isAuthorized, let host = try read().hosts.first(where: matches) else { return nil }
+        approvalBindings[ObjectIdentifier(authorization)] = ApprovalBinding(matches: matches, authorization: authorization)
+        return host
+    }
+
     public func settings() throws -> PlacementSettings { try read().placement }
     public func upsert(_ host: HostRecord) throws {
         try host.validate()
@@ -264,6 +281,12 @@ public actor HostStore {
         defer { flock(fd, LOCK_UN) }
         try validateFile(fd, at: lockURL)
         var file = try read(); try change(&file); try write(file)
+        approvalBindings = approvalBindings.filter { _, binding in
+            guard let authorization = binding.authorization, authorization.isAuthorized else { return false }
+            if file.hosts.contains(where: binding.matches) { return true }
+            authorization.invalidate()
+            return false
+        }
     }
     private func validateFile(_ fd: Int32, at url: URL) throws {
         var opened = stat(), listed = stat()
