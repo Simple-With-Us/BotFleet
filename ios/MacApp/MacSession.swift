@@ -613,12 +613,23 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public var activeBot: Bot? {
         if let id = selectedBotId {
-            return state.bots.first(where: { $0.id == id })
+            return state.bots.first { $0.hidden != true && $0.id.utf8.elementsEqual(id.utf8) }
         }
         if selection == nil {
-            return state.bots.first
+            return BotOrganize.visibleSelection(nil, among: state.bots)
         }
         return nil
+    }
+
+    private func reconcileVisibleBot() {
+        guard selectedRoomId == nil else { return }
+        let next = BotOrganize.visibleSelection(selectedBotId, among: state.bots)
+        if let selectedBotId, let next, selectedBotId.utf8.elementsEqual(next.id.utf8) { return }
+        guard selectedBotId != nil || next != nil else { return }
+        waitingThreadPin.clear()
+        selectedThreadId = nil
+        selection = next.map { .bot($0.id) }
+        syncViewedThreadPin()
     }
 
     public var activeRoom: Room? {
@@ -2129,6 +2140,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// True while the sheet that makes a room is open.  File › New Room…
     /// opens it, and the window owns the sheet.
     @Published public var isPresentingNewRoom = false
+    @Published var newBotSection: MacBotSectionTarget?
 
     public var canCreateRoom: Bool { status.isConnected && (nativeChat != nil || client != nil) }
 
@@ -3321,9 +3333,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                         guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
                         if let authenticatedHost { self.servers.recordHostContact(authenticatedHost) }
                         self.state.hydrate(fleet)
-                        if self.selection == nil, let first = fleet.bots.first {
-                            self.selection = .bot(first.id)
-                        }
+                        self.reconcileVisibleBot()
                     },
                     refreshLifecycleSettings: { [weak self] in
                         guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
@@ -3358,6 +3368,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     if Task.isCancelled || connectionGeneration != generation { break }
                     if let authenticatedHost { servers.recordHostContact(authenticatedHost, minimumInterval: 30) }
                     self.state.apply(frame)
+                    if case .bot(let updated) = frame.frame, updated.hidden == true,
+                       self.selectedBotId?.utf8.elementsEqual(updated.id.utf8) == true {
+                        self.reconcileVisibleBot()
+                    }
                     if case let .messagePatch(threadId, message) = frame.frame,
                        let card = message.card, !card.isPending, let requestId = card.requestId {
                         self.transcriptCardReplies.removeValue(forKey: TranscriptCardReplyKey(
@@ -3434,6 +3448,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 for await profile in profiles {
                     guard let self, self.observesNativeQueue(queue, generation: generation) else { return }
                     self.state.apply(nativeBotProfile: profile)
+                    if profile.organization != nil {
+                        self.reconcileVisibleBot()
+                        self.syncSystemSurfaces(force: true)
+                    }
                 }
             }
             let roomSettingsTask = Task { [weak self] in
@@ -3514,9 +3532,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         nativeSendQueue = queue
         applySidebarPreferences(nativeSidebarPreferences.load())
         state.hydrate(start.snapshot.fleet)
-        if selection == nil, let first = start.snapshot.fleet.bots.first {
-            selection = .bot(first.id)
-        }
+        reconcileVisibleBot()
         await refreshNativeQueue(queue, generation: generation, start: true)
         guard observesNativeQueue(queue, generation: generation) else { return nil }
         status = .connected(endpoint: Self.nativeEndpointLabel)
@@ -5123,7 +5139,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             try requireBotConnection(target.generation)
             state.apply(.botDeleted(botId: id))
             if selection == .bot(id) {
-                let nextBot = state.bots.first
+                let nextBot = BotOrganize.visibleSelection(nil, among: state.bots)
                 selection = nextBot.map { SidebarSelection.bot($0.id) }
                 selectedThreadId = nextBot?.threadId
                 syncViewedThreadPin()
@@ -5224,19 +5240,30 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Pin, unpin, archive, restore, mark unread, chief of staff and move to
     /// a section.  The desktop app and the phone both offer these on the
     /// roster, and the Mac window offers them now.
-    func organizeBot(_ bot: Bot, _ patch: BotOrganizePatch, notice: String) async {
-        let generation = connectionGeneration
+    func organizeBot(_ bot: Bot, _ patch: BotOrganizePatch, on generation: UUID, notice: String) async {
         do {
             try requireBotConnection(generation)
-            guard state.bots.contains(where: { $0.id == bot.id }) else { throw MacBotActionError.botUnavailable }
-            guard let client else { throw MacBotActionError.connectionChanged }
-            let updated = try await client.organizeBot(id: bot.id, patch: patch)
-            try requireBotConnection(generation)
-            // A new Chief of Staff demotes the old one in its section, and
-            // the harness sends that bot as its own frame too.
-            for folded in BotOrganize.botsToApply(after: updated, in: state.bots) {
-                state.apply(.bot(folded))
+            guard state.bots.contains(where: {
+                $0.id.utf8.elementsEqual(bot.id.utf8) && $0.threadId.utf8.elementsEqual(bot.threadId.utf8)
+            }) else { throw MacBotActionError.botUnavailable }
+            if let nativeChat, isNativeConnection {
+                // The ordered profile stream applies this write to every window.
+                try await nativeChat.organizeBot(bot, patch: patch)
+            } else if let client = harnessClient {
+                let updated = try await client.organizeBot(id: bot.id, patch: patch)
+                try requireBotConnection(generation)
+                guard updated.id.utf8.elementsEqual(bot.id.utf8),
+                      updated.threadId.utf8.elementsEqual(bot.threadId.utf8),
+                      state.bot(bot.id)?.threadId.utf8.elementsEqual(bot.threadId.utf8) == true
+                else { throw MacBotActionError.botUnavailable }
+                for folded in BotOrganize.botsToApply(after: updated, in: state.bots) {
+                    state.apply(.bot(folded))
+                }
+                reconcileVisibleBot()
+            } else {
+                throw MacBotActionError.connectionChanged
             }
+            try requireBotConnection(generation)
             fleetActionErrorMessage = nil
             fleetActionNotice = notice
         } catch {

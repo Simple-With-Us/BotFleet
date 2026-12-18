@@ -317,6 +317,22 @@ enum NativeBotMessagePinError: Error, Equatable, LocalizedError {
     }
 }
 
+enum NativeBotOrganizationError: Error, Equatable, LocalizedError {
+    case unsupportedChange, unavailable, changed, invalidSection, archiveChief, archiveLastActiveBot, chiefConflict
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedChange: return "Choose one supported bot organization action."
+        case .unavailable: return "This bot is unavailable."
+        case .changed: return "This setting changed.\u{00A0} Open the bot menu and try again."
+        case .invalidSection: return "Enter a section name of up to \(BotOrganize.sectionMaxLength) characters."
+        case .archiveChief: return BotOrganize.archiveChiefFirst
+        case .archiveLastActiveBot: return BotOrganize.archiveKeepOneBot
+        case .chiefConflict: return "That section already has a Chief of Staff."
+        }
+    }
+}
+
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Native Swift SQLite persistence engine with WAL mode and FTS5 full-text search.
@@ -868,9 +884,157 @@ public actor DatabaseService {
 
     private func removeProfileObserver(_ id: UUID) { profileObservers.removeValue(forKey: id) }
 
-    private func publishProfile(_ bot: Bot, includesMessagePin: Bool = false) {
-        let profile = NativeBotProfile(bot: bot, includesMessagePin: includesMessagePin)
+    private func publishProfile(_ bot: Bot, includesMessagePin: Bool = false, includesOrganization: Bool = false) {
+        let profile = NativeBotProfile(
+            bot: bot, includesMessagePin: includesMessagePin, includesOrganization: includesOrganization
+        )
         for continuation in profileObservers.values { continuation.yield(profile) }
+    }
+
+    func changeNativeBotOrganization(_ original: Bot, patch: BotOrganizePatch) throws -> Bot {
+        guard patch.pinnedMessageId == nil, patch.chiefOfStaff == nil else {
+            throw NativeBotOrganizationError.unsupportedChange
+        }
+        guard !original.id.isEmpty, !original.threadId.isEmpty,
+              !original.id.utf8.contains(0), !original.threadId.utf8.contains(0) else {
+            throw NativeBotOrganizationError.unavailable
+        }
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        let saved: Bot
+        do {
+            guard let current = try nativeBotOrganizationRecords(id: original.id).first,
+                  current.bot.threadId.utf8.elementsEqual(original.threadId.utf8) else {
+                throw NativeBotOrganizationError.unavailable
+            }
+            let fields = try nativeBotOrganizationFields(patch, original: original, current: current.bot)
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
+            try Task.checkCancellation()
+            let changed = try executeBotMutation(
+                "UPDATE bots SET raw_json = json_patch(raw_json, ?2) WHERE id = ?1;", id: original.id, patch: json
+            )
+            guard changed == 1, let updated = try nativeBotOrganizationRecords(id: original.id).first,
+                  updated.bot.threadId.utf8.elementsEqual(original.threadId.utf8) else {
+                throw NativeBotOrganizationError.unavailable
+            }
+            var bot = updated.bot
+            bot.messages = nil
+            bot.hasMore = nil
+            bot.supportsScopedMessagePins = NativeDesktopFleetSource.ownsBotMessagePinScope(
+                bot, record: updated.record, thread: try loadThread(id: bot.threadId)
+            ) ? true : nil
+            try Task.checkCancellation()
+            try execute(sql: "COMMIT;")
+            saved = bot
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+        publishProfile(saved, includesOrganization: true)
+        return saved
+    }
+
+    private func nativeBotOrganizationFields(
+        _ patch: BotOrganizePatch, original: Bot, current: Bot
+    ) throws -> [String: Any] {
+        switch (patch.hidden, patch.pinned, patch.unread, patch.section) {
+        case let (hidden?, nil, nil, nil):
+            guard (current.hidden == true) == (original.hidden == true) else { throw NativeBotOrganizationError.changed }
+            if hidden {
+                guard current.chiefOfStaff != true else { throw NativeBotOrganizationError.archiveChief }
+                if current.hidden != true {
+                    let roster = try nativeBotOrganizationRecords()
+                    guard roster.contains(where: { !$0.bot.id.utf8.elementsEqual(current.id.utf8) && $0.bot.hidden != true }) else {
+                        throw NativeBotOrganizationError.archiveLastActiveBot
+                    }
+                    if try hasUnfinishedNativeMacSends(botId: current.id) || hasBlockingDesktopThreadWait(botId: current.id) {
+                        throw NativeDesktopThreadArchiveError.working
+                    }
+                }
+            }
+            return ["hidden": hidden]
+        case let (nil, pinned?, nil, nil):
+            guard (current.pinned == true) == (original.pinned == true) else { throw NativeBotOrganizationError.changed }
+            return ["pinned": pinned]
+        case let (nil, nil, unread?, nil):
+            guard current.unread == original.unread else { throw NativeBotOrganizationError.changed }
+            return ["unread": unread]
+        case let (nil, nil, nil, section?):
+            guard current.section.map({ Data($0.utf8) }) == original.section.map({ Data($0.utf8) }) else {
+                throw NativeBotOrganizationError.changed
+            }
+            let name: String?
+            switch section {
+            case let .set(value):
+                guard let normalized = BotOrganize.sectionName(from: value), !normalized.utf8.contains(0) else {
+                    throw NativeBotOrganizationError.invalidSection
+                }
+                name = normalized
+            case .clear:
+                name = nil
+            }
+            let sectionKey = name.map { Data($0.utf8) }
+            if current.chiefOfStaff == true, BotOrganize.normalizedSection(current.section).map({ Data($0.utf8) }) != sectionKey {
+                let roster = try nativeBotOrganizationRecords()
+                if roster.contains(where: { candidate in
+                    !candidate.bot.id.utf8.elementsEqual(current.id.utf8) && candidate.bot.chiefOfStaff == true
+                        && BotOrganize.normalizedSection(candidate.bot.section).map { Data($0.utf8) } == sectionKey
+                }) {
+                    throw NativeBotOrganizationError.chiefConflict
+                }
+            }
+            return ["section": name.map { $0 as Any } ?? NSNull()]
+        default:
+            throw NativeBotOrganizationError.unsupportedChange
+        }
+    }
+
+    /// Check the persisted roster inside the write transaction.  Require the
+    /// JSON identity, bot columns, and owning thread to agree byte for byte.
+    private func nativeBotOrganizationRecords(id: String? = nil) throws -> [(bot: Bot, record: StoredBotRecord)] {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let idFilter = id == nil ? "" : "AND bots.id = ?1"
+        let sql = """
+            SELECT bots.id, bots.name, bots.thread_id, bots.created_at, bots.snoozed_until, bots.raw_json
+            FROM bots JOIN threads ON threads.id = bots.thread_id AND threads.bot_id = bots.id
+            WHERE instr(bots.id, char(0)) = 0 AND instr(bots.thread_id, char(0)) = 0
+              AND instr(bots.raw_json, char(0)) = 0
+              AND CASE WHEN json_valid(bots.raw_json) THEN
+                  json_extract(bots.raw_json, '$.id') = bots.id
+                  AND json_extract(bots.raw_json, '$.threadId') = bots.thread_id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM json_each(bots.raw_json)
+                      WHERE key IN ('id', 'threadId', 'hidden', 'pinned', 'unread', 'section', 'chiefOfStaff')
+                      GROUP BY key HAVING count(*) > 1
+                  )
+              ELSE 0 END
+              \(idFilter);
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        if let id { sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT) }
+        let decoder = JSONDecoder()
+        var records: [(bot: Bot, record: StoredBotRecord)] = []
+        while true {
+            try Task.checkCancellation()
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW:
+                let record = storedBot(from: stmt)
+                guard !record.id.isEmpty, let threadId = record.threadId, !threadId.isEmpty,
+                      let bot = try? decoder.decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                      bot.id.utf8.elementsEqual(record.id.utf8), bot.threadId.utf8.elementsEqual(threadId.utf8) else {
+                    continue
+                }
+                records.append((bot, record))
+            case SQLITE_DONE:
+                return records
+            default:
+                throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
     }
 
     static func isNativeBotMessagePinID(_ id: String) -> Bool {
@@ -1282,15 +1446,15 @@ public actor DatabaseService {
         }
     }
 
-    private func hasBlockingDesktopThreadWait(botId: String, threadId: String) throws -> Bool {
+    private func hasBlockingDesktopThreadWait(botId: String, threadId: String? = nil) throws -> Bool {
         guard let db else { throw DatabaseError.openFailed("Database connection closed") }
         let sql = """
             SELECT 1 FROM native_event_waits
             WHERE bot_id = ?1 AND status NOT IN ('completed', 'cancelled', 'expired')
-              AND CASE WHEN json_valid(snapshot_json) THEN
+              AND (?2 IS NULL OR CASE WHEN json_valid(snapshot_json) THEN
                     CASE WHEN json_type(snapshot_json, '$.threadId') = 'text'
                          THEN json_extract(snapshot_json, '$.threadId') = ?2 ELSE 1 END
-                  ELSE 1 END
+                  ELSE 1 END)
             LIMIT 1;
             """
         var stmt: OpaquePointer?
@@ -1299,7 +1463,7 @@ public actor DatabaseService {
         }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, (botId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if let threadId { sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT) }
         switch sqlite3_step(stmt) {
         case SQLITE_ROW: return true
         case SQLITE_DONE: return false
