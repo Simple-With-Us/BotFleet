@@ -527,7 +527,147 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts.isEmpty)
         #expect(try await fixture.database.loadRecentMessages(forThread: "thread-a").messages.isEmpty)
     }
+
+    @Test("A foreground quota refusal tries the selected Codex model once and stores its exact route")
+    func macBackupUsesOneFreshAttemptAndNeverCarriesIntoTheNextSend() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let driver = MacBackupFixtureEngine(turns: [
+            [MacBackupFixtureEngine.quotaError],
+            [.textDelta("Answer from Luna"), .completed(stopReason: "end_turn", inputTokens: 1, outputTokens: 1)]
+        ])
+        let choice = try await prepareMacBackup(in: fixture, driver: driver)
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+
+        for await _ in try await chat.sendFromMacWindow(
+            botId: "bot-a", threadId: "thread-a", text: "One foreground prompt",
+            presetQuestions: NativeMacPresetQuestions(), backup: choice
+        ) {}
+
+        let attempts = await driver.inputs
+        #expect(attempts.map(\.modelId) == ["gpt-6-sol", "gpt-6-luna"])
+        #expect(attempts.map(\.prompt) == ["One foreground prompt", "One foreground prompt"])
+        #expect(attempts.last?.threadId == "thread-a")
+        #expect(attempts.last?.botId == "bot-a")
+        #expect(attempts.last?.resumeSessionId == nil)
+        #expect(attempts.last?.requiresConfirmedModel == true)
+        #expect(attempts.last?.macBackup == nil)
+
+        let rows = try await fixture.database.loadAllMessages(forThread: "thread-a")
+        #expect(rows.filter { $0.role == "user" }.map(\.content) == ["One foreground prompt"])
+        let reply = try #require(rows.first { $0.content == "Answer from Luna" })
+        let selection = try #require(StoredTranscriptMessage(reply).metadata["modelSelection"] as? [String: String])
+        #expect(reply.model == "gpt-6-luna")
+        #expect(selection == ["instanceId": "codex", "model": "gpt-6-luna"])
+
+        // The primary is still on a quota hold. An ordinary send cannot use the prior backup.
+        for await _ in try await chat.sendFromMacWindow(
+            botId: "bot-a", threadId: "thread-a", text: "Next ordinary prompt",
+            presetQuestions: NativeMacPresetQuestions()
+        ) {}
+        #expect(await driver.inputs.count == 2)
+        let nextRows = try await fixture.database.loadAllMessages(forThread: "thread-a")
+        #expect(nextRows.filter { $0.role == "user" }.map(\.content) == ["One foreground prompt", "Next ordinary prompt"])
+        #expect(nextRows.filter { $0.model == "gpt-6-luna" }.map(\.content) == ["Answer from Luna"])
+    }
+
+    @Test("A stale or unsupported saved backup is rejected before recording a prompt")
+    func macBackupRechecksTheRawSavedChain() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let driver = MacBackupFixtureEngine(turns: [])
+        let choice = try await prepareMacBackup(in: fixture, driver: driver)
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+
+        for slots in [
+            #"[{"instanceId":"codex","model":"gpt-5.4-mini"},{"instanceId":"codex","model":"gpt-6-luna"}]"#,
+            #"[{"instanceId":"codex","model":"gpt-6-luna"},{"instanceId":"codex","model":"gpt-5.3-codex"}]"#,
+            #"[{"instanceId":"codex","model":"gpt-6-luna","advisorModel":"gpt-5.3-codex"},{"instanceId":"codex","model":"gpt-5.4-mini"}]"#
+        ] {
+            try await saveMacBackupBot(in: fixture, slots: slots)
+            await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+                _ = try await chat.sendFromMacWindow(
+                    botId: "bot-a", threadId: "thread-a", text: "Stale backup",
+                    presetQuestions: NativeMacPresetQuestions(), backup: choice
+                )
+            }
+        }
+        #expect(await driver.inputs.isEmpty)
+        #expect(try await fixture.database.loadAllMessages(forThread: "thread-a").isEmpty)
+    }
+
+    @Test("A backup choice is scoped to its exact bot and native main thread")
+    func macBackupRefusesAnotherBotOrRetainedThread() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let driver = MacBackupFixtureEngine(turns: [])
+        let choice = try await prepareMacBackup(in: fixture, driver: driver)
+        _ = try await prepareMacBackup(in: fixture, driver: driver, botId: "bot-b", threadId: "thread-b")
+        let chat = fixture.chat(registered: ["bot-a", "bot-b"])
+        _ = try await chat.start()
+        let retained = try await chat.createThread(botId: "bot-a")
+
+        for (botId, threadId) in [("bot-b", "thread-b"), ("bot-a", retained.threadId)] {
+            await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+                _ = try await chat.sendFromMacWindow(
+                    botId: botId, threadId: threadId, text: "Wrong conversation",
+                    presetQuestions: NativeMacPresetQuestions(), backup: choice
+                )
+            }
+            #expect(try await fixture.database.loadAllMessages(forThread: threadId).isEmpty)
+        }
+        #expect(await driver.inputs.isEmpty)
+    }
+
+    @Test("A foreground backup requires a quota refusal before any visible work")
+    func macBackupDoesNotReplayOutputWorkOrOtherFailures() async throws {
+        let scenarios: [[TurnEvent]] = [
+            [.textDelta("Partial answer"), MacBackupFixtureEngine.quotaError],
+            [.toolCall(id: "tool-1", name: "write_file", argumentsJSON: "{}"), MacBackupFixtureEngine.quotaError],
+            [.error(code: "invalid_request", message: "Invalid request")],
+            [.completed(stopReason: "cancelled", inputTokens: nil, outputTokens: nil)]
+        ]
+        for primaryEvents in scenarios {
+            let fixture = try await makeFixture()
+            defer { fixture.cleanup() }
+            let driver = MacBackupFixtureEngine(turns: [primaryEvents])
+            let choice = try await prepareMacBackup(in: fixture, driver: driver)
+            let chat = fixture.chat(registered: ["bot-a"])
+            _ = try await chat.start()
+
+            for await _ in try await chat.sendFromMacWindow(
+                botId: "bot-a", threadId: "thread-a", text: "Do this once",
+                presetQuestions: NativeMacPresetQuestions(), backup: choice
+            ) {}
+            #expect(await driver.inputs.map(\.modelId) == ["gpt-6-sol"])
+        }
+    }
     #endif
+
+    @Test("Serialized turn input cannot carry backup consent or model confirmation")
+    func macBackupAndConfirmationAreProcessLocal() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let choice = try await prepareMacBackup(in: fixture, driver: MacBackupFixtureEngine(turns: []))
+        let input = TurnInput(threadId: "thread-a", botId: "bot-a", prompt: "One prompt", modelId: "gpt-6-sol")
+        let trusted = input.choosingMacBackup(choice).requiringConfirmedModel()
+        #expect(trusted.macBackup == choice)
+        #expect(trusted.requiresConfirmedModel)
+
+        let data = try JSONEncoder().encode(trusted)
+        var wire = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(wire["macBackup"] == nil)
+        #expect(wire["requiresConfirmedModel"] == nil)
+        #expect(try JSONDecoder().decode(TurnInput.self, from: data) == input)
+
+        wire["macBackup"] = ["model": choice.model, "primaryModel": choice.primaryModel,
+                             "botID": choice.botID, "threadID": choice.threadID]
+        wire["requiresConfirmedModel"] = true
+        let injected = try JSONSerialization.data(withJSONObject: wire)
+        #expect(try JSONDecoder().decode(TurnInput.self, from: injected) == input)
+    }
 
     @Test("A turn the engine cannot start stays in the conversation with a plain explanation")
     func missingEngineIsExplainedInTheConversation() async throws {
@@ -1225,6 +1365,35 @@ struct NativeDesktopChatTests {
 
     // MARK: - Fixture
 
+    private func prepareMacBackup(
+        in fixture: Fixture, driver: MacBackupFixtureEngine, botId: String = "bot-a", threadId: String = "thread-a"
+    ) async throws -> NativeMacModelBackup {
+        let raw = try await saveMacBackupBot(in: fixture, botId: botId, threadId: threadId)
+        try await fixture.runtime.registerBot(
+            MacBotExecutionProfile(id: botId, threadId: threadId, engineId: "codex", modelId: "gpt-6-sol"),
+            driver: driver
+        )
+        let bot = try JSONDecoder().decode(Bot.self, from: Data(raw.utf8))
+        return try #require(NativeMacModelBackup.choices(for: bot, threadID: threadId).first)
+    }
+
+    @discardableResult
+    private func saveMacBackupBot(
+        in fixture: Fixture, botId: String = "bot-a", threadId: String = "thread-a",
+        slots: String = #"[{"instanceId":"codex","model":"gpt-6-luna"},{"instanceId":"codex","model":"gpt-5.4-mini"}]"#
+    ) async throws -> String {
+        let raw = Self.botJSON(id: botId, threadId: threadId).replacingOccurrences(
+            of: #"{"instanceId":"claude","model":"sonnet"}"#,
+            with: """
+            {"instanceId":"codex","model":"gpt-6-sol","fallbacks":\(slots)}
+            """
+        )
+        try await fixture.database.upsertBot(StoredBotRecord(
+            id: botId, name: botId, threadId: threadId, createdAt: 1, rawJSON: raw
+        ))
+        return raw
+    }
+
     private struct Fixture {
         let base: URL
         let database: DatabaseService
@@ -1318,6 +1487,31 @@ private struct ChatFixtureCredentials: NativeServiceCredentialSource {
     func credentials(forBotId botId: String) async throws -> NativeServiceCredentialResult {
         .available(environment: ["FIXTURE_TOKEN": "present"])
     }
+}
+
+private actor MacBackupFixtureEngine: EngineDriver {
+    static let quotaError = TurnEvent.error(code: "quota_exceeded", message: "Weekly usage limit reached")
+    nonisolated let engineId = "codex"
+    private(set) var inputs: [TurnInput] = []
+    private var turns: [[TurnEvent]]
+
+    init(turns: [[TurnEvent]]) {
+        self.turns = turns
+    }
+
+    func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        inputs.append(input)
+        guard !turns.isEmpty else {
+            throw EngineDriverError.protocolError(code: "unexpected_attempt", message: "Unexpected fixture attempt")
+        }
+        let events = turns.removeFirst()
+        return AsyncStream { output in
+            for event in events { output.yield(event) }
+            output.finish()
+        }
+    }
+
+    func cancelTurn(threadId: String) async {}
 }
 
 private actor ChatFixtureEngine: EngineDriver {

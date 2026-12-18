@@ -471,7 +471,8 @@ public struct NativeDesktopChat: Sendable {
     /// answer transient Codex presets, combining the preset scope with the
     /// foreground activity the paired clients mirror.
     public func sendFromMacWindow(
-        botId: String, threadId: String, text: String, presetQuestions: NativeMacPresetQuestions
+        botId: String, threadId: String, text: String, presetQuestions: NativeMacPresetQuestions,
+        backup: NativeMacModelBackup? = nil
     ) async throws -> AsyncStream<Frame> {
         guard !threadId.utf8.contains(0), !botId.utf8.contains(0),
               let thread = try await database.loadThread(id: threadId),
@@ -482,7 +483,7 @@ public struct NativeDesktopChat: Sendable {
         let scope = NativeCodexPresetScope(questions: presetQuestions, threadId: threadId, botId: botId)
         let events = try await NativeCodexPresetScope.$current.withValue(scope) {
             try await service.sendFromMacWindow(
-                botId: botId, threadId: threadId, text: text, foreground: runtime.foregroundChat
+                botId: botId, threadId: threadId, text: text, foreground: runtime.foregroundChat, backup: backup
             )
         }
         return windowFrames(from: events, threadId: threadId, includeInitialTranscript: true)

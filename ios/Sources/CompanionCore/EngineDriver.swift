@@ -17,6 +17,23 @@ public struct TurnInput: Equatable, Sendable, Codable {
     /// Trusted in-process preparation is never accepted from or exported to serialized turn input.
     public let toolPreparation: NativeTurnToolPreparation?
 
+    // In-process consent for a single foreground submission. A serialized turn,
+    // a paired request or a saved queue entry cannot opt into a backup.
+    private(set) var macBackup: NativeMacModelBackup?
+    private(set) var requiresConfirmedModel = false
+
+    func choosingMacBackup(_ backup: NativeMacModelBackup) -> TurnInput {
+        var copy = self
+        copy.macBackup = backup
+        return copy
+    }
+
+    func requiringConfirmedModel() -> TurnInput {
+        var copy = self
+        copy.requiresConfirmedModel = true
+        return copy
+    }
+
     private enum CodingKeys: String, CodingKey {
         case threadId, botId, prompt, modelId, resumeSessionId, workingDirectory, environment, configOptions
     }
@@ -58,9 +75,12 @@ public struct TurnInput: Equatable, Sendable, Codable {
 
     public func withToolPreparation(_ preparation: NativeTurnToolPreparation?) throws -> TurnInput {
         try preparation?.validate(forBot: botId)
-        return TurnInput(threadId: threadId, botId: botId, prompt: prompt, modelId: modelId,
+        var copy = TurnInput(threadId: threadId, botId: botId, prompt: prompt, modelId: modelId,
             resumeSessionId: resumeSessionId, workingDirectory: workingDirectory, environment: environment,
             configOptions: configOptions, toolPreparation: preparation)
+        copy.macBackup = macBackup
+        copy.requiresConfirmedModel = requiresConfirmedModel
+        return copy
     }
 }
 
@@ -1157,7 +1177,7 @@ public actor TurnDispatcherActor {
 
         engineLoop: for (engineIndex, driver) in fallbackChain.enumerated() {
             if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
-            let engineInput = engineIndex == 0 ? input : input.forBackupEngine()
+            let engineInput = engineIndex == 0 ? input : (input.macBackup?.freshAttempt(input) ?? input.forBackupEngine())
             let route = NativeEngineRoute(botId: input.botId, engineId: driver.engineId, modelId: engineInput.modelId)
             if await recovery.hold(for: route) != nil { continue }
             updateCurrentEngine(threadId: input.threadId, generation: generation, engine: driver, modelId: engineInput.modelId)
@@ -1165,6 +1185,24 @@ public actor TurnDispatcherActor {
             var attempt = 0
             while attempt <= maxRetriesPerEngine {
                 if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
+                if let backup = input.macBackup {
+                    do {
+                        guard case .macWindow = origin, transcriptOwner == .dispatcher,
+                              driver.engineId == "codex", backup.matches(input), let database else {
+                            throw NativeDesktopBotManagementError.invalidModelSelection
+                        }
+                        try await database.requireCurrentBackup(backup)
+                    } catch {
+                        await endUnanswered(
+                            threadId: input.threadId, code: "backup_selection_changed",
+                            message: "The saved backup or conversation changed before the model could start.",
+                            continuation: continuation
+                        )
+                        return .failed
+                    }
+                    guard !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation)
+                    else { return .aborted }
+                }
                 var sawVisibleOutput = false
                 var terminalError: (code: String, message: String)?
                 var didComplete = false
@@ -1268,7 +1306,7 @@ public actor TurnDispatcherActor {
                         sawVisibleOutput: sawVisibleOutput
                     )
 
-                    if !origin.isQueuedMac && limit == nil && verdict.isTransient && attempt < maxRetriesPerEngine {
+                    if input.macBackup == nil && !origin.isQueuedMac && limit == nil && verdict.isTransient && attempt < maxRetriesPerEngine {
                         attempt += 1
                         if retryDelaySeconds > 0 {
                             try? await Task.sleep(nanoseconds: UInt64(retryDelaySeconds * 1_000_000_000))
@@ -1276,7 +1314,8 @@ public actor TurnDispatcherActor {
                         continue
                     }
 
-                    if !origin.isQueuedMac && verdict.isFailoverEligible && (engineIndex + 1) < fallbackChain.count {
+                    if !origin.isQueuedMac && verdict.isFailoverEligible && (engineIndex + 1) < fallbackChain.count
+                        && (input.macBackup == nil || limit != nil) {
                         // Advance to the next fallback engine in the chain.
                         continue engineLoop
                     }
@@ -1346,7 +1385,7 @@ public actor TurnDispatcherActor {
                     return .failed
                 }
 
-                if !origin.isQueuedMac && (engineIndex + 1) < fallbackChain.count {
+                if input.macBackup == nil && !origin.isQueuedMac && (engineIndex + 1) < fallbackChain.count {
                     // Nothing was produced, so the next engine can safely take the turn.
                     continue engineLoop
                 }
@@ -1465,7 +1504,19 @@ public actor EngineCoordinatorActor {
         // chain registered for this speaker may receive that room context.
         let chainIds = botFallbackChains[input.botId] ?? (transcriptOwner == .room ? [] : driversById.keys.sorted())
         guard !isShutdown else { throw EngineDriverError.cancelled(threadId: input.threadId) }
-        let chain = chainIds.compactMap { driversById[$0] }
+        let chain: [any EngineDriver]
+        if let backup = preparedInput.macBackup {
+            // Do not install a bot-wide fallback. A Room, phone, queued
+            // message or subsequent send must never inherit this choice.
+            guard case .macWindow = origin, foreground != nil, transcriptOwner == .dispatcher,
+                  backup.matches(preparedInput), botFallbackChains[input.botId] == ["codex"],
+                  let driver = driversById["codex"], driver.engineId == "codex" else {
+                throw NativeDesktopBotManagementError.invalidModelSelection
+            }
+            chain = [driver, driver]
+        } else {
+            chain = chainIds.compactMap { driversById[$0] }
+        }
         guard !chain.isEmpty else {
             throw EngineDriverError.noEnginesConfigured(botId: input.botId)
         }

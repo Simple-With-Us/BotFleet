@@ -4,6 +4,87 @@ import Testing
 
 @Suite("Upstream Native Engine Protocol Regressions")
 struct UpstreamNativeEngineProtocolTests {
+    @Test("Codex withholds the backup prompt unless thread/start confirms the exact model",
+          arguments: [
+              #"{"thread":{"id":"backup-thread","model":"fixture-mod\u00e9l"}}"#,
+              #"{"thread":{"id":"backup-thread"},"model":null}"#,
+              #"{"thread":{"id":"backup-thread"},"model":"another-model"}"#,
+              #"{"thread":{"id":"backup-thread"},"model":"fixture-mode\u0301l"}"#
+          ])
+    func codexBackupWithoutExactModelDoesNotSendPrompt(threadStartResult: String) async throws {
+        let input = codexBackupInput().requiringConfirmedModel()
+        let fixture = codexBackupFixture(input: input, threadStartResult: threadStartResult, expectedEvents: [
+            .error(code: "backup_model_unconfirmed", message: "Codex did not confirm the requested backup model")
+        ])
+
+        let replay = try await EngineReplayHarness.runFixture(fixture)
+        #expect(replay.passed)
+        let requests = try rpcRequests(replay.recordedClientStdinLines)
+        #expect(requests.map(\.method) == ["initialize", "initialized", "thread/start"])
+        #expect(replay.recordedClientStdinLines.allSatisfy { !$0.contains(input.prompt) })
+    }
+
+    @Test("Codex pins the confirmed model when sending the backup prompt")
+    func codexBackupSendsPromptWithConfirmedModel() async throws {
+        let input = codexBackupInput().requiringConfirmedModel()
+        let fixture = codexBackupFixture(
+            input: input,
+            threadStartResult: #"{"thread":{"id":"backup-thread"},"model":"fixture-mod\u00e9l"}"#,
+            expectedEvents: codexBackupCompletion
+        )
+
+        let replay = try await EngineReplayHarness.runFixture(fixture)
+        #expect(replay.passed)
+        let requests = try rpcRequests(replay.recordedClientStdinLines)
+        #expect(requests.map(\.method) == ["initialize", "initialized", "thread/start", "turn/start"])
+        #expect(requests.first(where: { $0.method == "thread/start" })?.params["model"] as? String == input.modelId)
+        let turnParams = requests.first(where: { $0.method == "turn/start" })?.params
+        #expect(turnParams?["model"] as? String == input.modelId)
+        #expect((turnParams?["input"] as? [[String: String]])?.first?["text"] == input.prompt)
+    }
+
+    @Test("Codex still submits ordinary turns when thread/start omits a model receipt")
+    func codexOrdinaryTurnDoesNotRequireModelReceipt() async throws {
+        let fixture = codexBackupFixture(input: codexBackupInput(), expectedEvents: codexBackupCompletion)
+
+        let replay = try await EngineReplayHarness.runFixture(fixture)
+        #expect(replay.passed)
+        let requests = try rpcRequests(replay.recordedClientStdinLines)
+        let turn = try #require(requests.first { $0.method == "turn/start" })
+        #expect(turn.params["model"] == nil)
+    }
+
+    @Test("Codex rejects backup resume before launching the app-server")
+    func codexBackupRejectsResume() async throws {
+        let input = codexBackupInput(resumeSessionId: "previous-codex-thread").requiringConfirmedModel()
+        let launcher = ScriptedProcessLauncher(fixture: codexBackupFixture(input: input, expectedEvents: []))
+        let runner = CodexAppServerRunner(launcher: launcher)
+
+        await #expect(throws: EngineDriverError.protocolError(
+            code: "backup_resume_unsupported", message: "A Codex backup requires a new provider thread"
+        )) {
+            _ = try await runner.sendTurn(input: input)
+        }
+        #expect(await launcher.getCapturedSpawnSpec() == nil)
+        #expect(await launcher.getCapturedStdinLines().isEmpty)
+    }
+
+    @Test("Codex rejects backup turns without an explicit model before launching the app-server",
+          arguments: [nil, "", " \n"] as [String?])
+    func codexBackupRejectsMissingModel(modelId: String?) async throws {
+        let input = codexBackupInput(modelId: modelId).requiringConfirmedModel()
+        let launcher = ScriptedProcessLauncher(fixture: codexBackupFixture(input: input, expectedEvents: []))
+        let runner = CodexAppServerRunner(launcher: launcher)
+
+        await #expect(throws: EngineDriverError.protocolError(
+            code: "backup_model_required", message: "A Codex backup requires an explicit model"
+        )) {
+            _ = try await runner.sendTurn(input: input)
+        }
+        #expect(await launcher.getCapturedSpawnSpec() == nil)
+        #expect(await launcher.getCapturedStdinLines().isEmpty)
+    }
+
     @Test("Codex does not replay after a tool action precedes a transient turn/start error")
     func codexEarlyToolDoesNotRetryOrFallback() async throws {
         let fixture = EngineReplayHarness.codexEarlyToolBeforeTurnStartErrorFixture()
@@ -151,6 +232,44 @@ struct UpstreamNativeEngineProtocolTests {
             #expect(serialized?["authorization"] == nil)
         }
     }
+}
+
+private func codexBackupInput(modelId: String? = "fixture-mod\u{00E9}l", resumeSessionId: String? = nil) -> TurnInput {
+    TurnInput(
+        threadId: "local-thread", botId: "codex-backup-bot", prompt: "Backup prompt fixture",
+        modelId: modelId, resumeSessionId: resumeSessionId, workingDirectory: "/tmp/codex"
+    )
+}
+
+private let codexBackupCompletion: [TurnEvent] = [
+    .sessionStarted(sessionId: "backup-thread"),
+    .completed(stopReason: "completed", inputTokens: nil, outputTokens: nil)
+]
+
+private func codexBackupFixture(
+    input: TurnInput,
+    threadStartResult: String = #"{"thread":{"id":"backup-thread"}}"#,
+    expectedEvents: [TurnEvent]
+) -> EngineReplayFixture {
+    EngineReplayFixture(
+        id: "codex-backup-model-confirmation",
+        family: .codex,
+        title: "Codex backup model confirmation",
+        input: input,
+        expectedSpawnSpec: CodexAppServerRunner.buildSpawnSpec(input: input),
+        steps: [
+            .onClientRequest(method: "initialize", replyResultJSON: #"{}"#),
+            .onClientRequest(method: "thread/start", replyResultJSON: threadStartResult),
+            .onClientRequest(
+                method: "turn/start",
+                replyResultJSON: #"{"turn":{"id":"backup-turn"}}"#,
+                notificationsAfterReply: [
+                    #"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"backup-thread","turn":{"id":"backup-turn","status":"completed","stopReason":"completed"}}}"#
+                ]
+            )
+        ],
+        expectedEvents: expectedEvents
+    )
 }
 
 private struct RpcRequestRecord {
