@@ -8,6 +8,8 @@ public struct MacRootView: View {
     @EnvironmentObject private var session: MacSession
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var history = MacConversationHistory()
+    @State private var canStepBack = false
+    @State private var canStepForward = false
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
     #endif
@@ -48,9 +50,29 @@ public struct MacRootView: View {
         return { session.presentFleetSearch() }
     }
 
+    private var rememberedNavigation: some View {
+        navigation
+            .onChange(of: session.historyTarget, initial: true) { _, target in
+                history.visit(target)
+                refreshHistoryActions()
+            }
+            .onChange(of: session.state.bots) { _, _ in refreshHistoryActions() }
+            .onChange(of: session.state.rooms) { _, _ in refreshHistoryActions() }
+    }
+
+    // Avoid scanning roster ownership for every streamed token and composer keystroke.
+    private func refreshHistoryActions() {
+        guard let current = session.historyTarget else {
+            canStepBack = false
+            canStepForward = false
+            return
+        }
+        canStepBack = history.destination(.back, from: current, allowing: session.canRevisitConversation) != nil
+        canStepForward = history.destination(.forward, from: current, allowing: session.canRevisitConversation) != nil
+    }
+
     private func historyAction(_ direction: MacConversationHistory.Direction) -> (() -> Void)? {
-        guard let current = session.historyTarget,
-              history.destination(direction, from: current, allowing: session.canRevisitConversation) != nil
+        guard (direction == .back ? canStepBack : canStepForward), let current = session.historyTarget
         else { return nil }
         return {
             guard session.historyTarget == current else { return }
@@ -64,8 +86,7 @@ public struct MacRootView: View {
     public var body: some View {
         let back = historyAction(.back)
         let forward = historyAction(.forward)
-        navigation
-        .onChange(of: session.historyTarget, initial: true) { _, target in history.visit(target) }
+        rememberedNavigation
         .focusedSceneValue(\.previousConversation, back)
         .focusedSceneValue(\.nextConversation, forward)
         .focusedSceneValue(\.searchFleet, searchFleetAction)
