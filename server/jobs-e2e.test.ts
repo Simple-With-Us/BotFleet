@@ -288,7 +288,9 @@ posixOnly("background jobs on an HTTP-lane bot", () => {
       expect((await api("POST", stopPath, { expectedJob: null })).status).toBe(400);
       expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, host: "invalid" } })).status).toBe(400);
       expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, botId: "x".repeat(129) } })).status).toBe(400);
+      // Extra top-level fields are malformed even when they match the nested receipt.
       expect((await api("POST", stopPath, { expectedJob, threadId: bot.threadId })).status).toBe(400);
+      expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, threadId: "different-thread" } })).status).toBe(409);
       expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, status: "running" } })).status).toBe(400);
       expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, id: retry!.id } })).status).toBe(409);
       expect((await api("POST", stopPath, { expectedJob: { ...identity, controllerHostId: long!.controllerHostId! } })).status).toBe(409);
