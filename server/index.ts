@@ -208,6 +208,7 @@ import { spendCeilingDecision } from "./rolling-spend.ts";
 import {
   DEFAULT_CONTEXT_POLICY,
   DEFAULT_HYBRID_EXCHANGES,
+  MAX_HISTORY_TURNS,
   effectiveToolRounds,
   toolBudgetPrompt,
   type ContextPolicy,
@@ -3545,9 +3546,14 @@ function resolveBotCompactionSettings(bot: BotRecordForCompaction) {
   } else if (bot.contextBudgetKind === "exchanges") {
     keepExchanges = bot.contextBudgetValue ?? DEFAULT_HYBRID_EXCHANGES;
   } else if (bot.contextBudgetKind === "tokens") {
-    keepExchanges = bot.maxHistoryTurns ?? DEFAULT_HYBRID_EXCHANGES;
+    keepExchanges = bot.maxHistoryTurns !== undefined ? Math.ceil(bot.maxHistoryTurns / 2) : DEFAULT_HYBRID_EXCHANGES;
+  } else if (bot.maxHistoryTurns !== undefined) {
+    // A legacy cap counts turns (messages);  an exchange is two of them.
+    keepExchanges = Math.ceil(bot.maxHistoryTurns / 2);
   } else {
-    keepExchanges = bot.maxHistoryTurns ?? DEFAULT_HYBRID_EXCHANGES;
+    // No budget kind and no saved cap:  the settings screens show this state
+    // as keeping everything, so replay stays unbounded.
+    keepExchanges = undefined;
   }
   return { contextPolicy, keepExchanges };
 }
@@ -4308,6 +4314,13 @@ async function interruptBotThread(
       }
       await instance.adapter.interruptTurn(threadId);
     }
+    // A stop ends the turn without a settle or a dispatch failure, so the
+    // staged manual compaction is released here;  the settle and failure
+    // paths re-check the flag and find it already cleared.
+    const stoppedForCompact = store.bot(bot.id);
+    if (stoppedForCompact?.pendingManualCompaction) {
+      applyBotCompaction(stoppedForCompact, true);
+    }
     return { ok: true, stopped: true, refused: false, cancelledRuns };
   } catch (error) {
     console.error(`scoped interrupt failed for thread ${threadId}:`, error);
@@ -4360,6 +4373,12 @@ async function interruptBot(bot: BotRecord): Promise<InterruptBotOutcome> {
   if (liveOutcome.refused) refused = true;
   closeOpenApprovals(liveThreadId);
   if (liveThreadId !== bot.threadId) closeOpenApprovals(bot.threadId);
+  if (stopped) {
+    const stoppedForCompact = store.bot(bot.id);
+    if (stoppedForCompact?.pendingManualCompaction) {
+      applyBotCompaction(stoppedForCompact, true);
+    }
+  }
   return { ok: true, stopped, refused, cancelledRuns: cancelledRunCount };
 }
 
@@ -8043,6 +8062,7 @@ async function startTurn(
   );
   const compaction = resolveBotCompactionSettings(bot);
   const activeSummaryNote = bot.contextSummary?.threadId === threadId ? bot.contextSummary.text : undefined;
+  const activeSummaryCovered = bot.contextSummary?.threadId === threadId ? bot.contextSummary.coveredMessages : undefined;
   // A command is written bare, so the conversation is never replayed in front
   // of it.  Whether the native session continues is decided the same way.
   const { turnText, resume } = opts?.command ? { turnText: text, resume: !rewound && !fresh } : buildTurnContext({
@@ -8060,12 +8080,14 @@ async function startTurn(
     keepExchanges: compaction.keepExchanges,
     contextPolicy: compaction.contextPolicy,
     summaryNote: activeSummaryNote,
+    summaryCoveredMessages: activeSummaryCovered,
   });
   const driverTranscript = instance.adapter.capabilities.replaysTranscript === true
     ? boundNativeTranscript(transcript, {
         keepExchanges: compaction.keepExchanges,
         policy: compaction.contextPolicy,
         summaryNote: activeSummaryNote,
+        summaryCoveredMessages: activeSummaryCovered,
       })
     : transcript;
 
@@ -8083,6 +8105,7 @@ async function startTurn(
         keepExchanges: compaction.keepExchanges,
         contextPolicy: compaction.contextPolicy,
         summaryNote: activeSummaryNote,
+        summaryCoveredMessages: activeSummaryCovered,
       }).turnText
     : undefined;
 
@@ -8778,11 +8801,17 @@ async function startTurn(
         historySummaryModel?: true;
       }
       const historySettings: HistoryTurnSettings = {};
-      const savedMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
-      if (savedMaxHistoryTurns.success) {
-        historySettings.maxHistoryTurns = savedMaxHistoryTurns.data;
-      } else if (compaction.keepExchanges !== undefined) {
-        historySettings.maxHistoryTurns = compaction.keepExchanges;
+      if (compaction.keepExchanges !== undefined) {
+        // The resolved budget leads:  a saved legacy cap must not override a
+        // budget set from a native client.  Exchanges convert to the turns
+        // this cap counts (two per exchange), clamped to the schema range.
+        const converted = maxHistoryTurnsSchema.safeParse(Math.min(compaction.keepExchanges * 2, MAX_HISTORY_TURNS));
+        if (converted.success) historySettings.maxHistoryTurns = converted.data;
+      } else {
+        const savedMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
+        if (savedMaxHistoryTurns.success) {
+          historySettings.maxHistoryTurns = savedMaxHistoryTurns.data;
+        }
       }
       if (bot.historySummaryModel === true) historySettings.historySummaryModel = true;
       // The advisor this turn runs under.  The property is absent when the
@@ -11303,11 +11332,14 @@ async function runGroupMemberTurn(
       }
       const roomHistorySettings: HistoryTurnSettings = {};
       const roomCompaction = resolveBotCompactionSettings(bot);
-      const roomMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
-      if (roomMaxHistoryTurns.success) {
-        roomHistorySettings.maxHistoryTurns = roomMaxHistoryTurns.data;
-      } else if (roomCompaction.keepExchanges !== undefined) {
-        roomHistorySettings.maxHistoryTurns = roomCompaction.keepExchanges;
+      if (roomCompaction.keepExchanges !== undefined) {
+        const converted = maxHistoryTurnsSchema.safeParse(Math.min(roomCompaction.keepExchanges * 2, MAX_HISTORY_TURNS));
+        if (converted.success) roomHistorySettings.maxHistoryTurns = converted.data;
+      } else {
+        const roomMaxHistoryTurns = maxHistoryTurnsSchema.safeParse(bot.maxHistoryTurns);
+        if (roomMaxHistoryTurns.success) {
+          roomHistorySettings.maxHistoryTurns = roomMaxHistoryTurns.data;
+        }
       }
       if (bot.historySummaryModel === true) roomHistorySettings.historySummaryModel = true;
       attemptLocation = turnAttemptLocation(instance.driverKind, roomDispatch.localVm);

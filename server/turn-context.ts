@@ -23,6 +23,10 @@ export interface TurnContextInput {
   contextPolicy?: ContextPolicy;
   /** Pre-computed or rolling summary note for older omitted history. */
   summaryNote?: string;
+  /** How many dropped messages `summaryNote` covers;  beyond that the
+   *  omission marker rides along, so a stale note never stands in for
+   *  history it does not summarize. */
+  summaryCoveredMessages?: number;
 }
 
 /** Does this engine need the thread replayed to it? True when a DIFFERENT
@@ -101,6 +105,7 @@ export function boundNativeTranscript(
     keepExchanges?: number;
     policy?: ContextPolicy;
     summaryNote?: string;
+    summaryCoveredMessages?: number;
   },
 ): Array<{ role: "user" | "assistant"; text: string }> {
   let working = transcript;
@@ -111,9 +116,12 @@ export function boundNativeTranscript(
     droppedByExchange = sliced.dropped.length > 0;
   }
 
+  const sliceDropped = transcript.length - working.length;
   const noticeText =
     options?.policy !== "cutoff" && options?.summaryNote
-      ? options.summaryNote
+      ? options.summaryCoveredMessages !== undefined && sliceDropped > options.summaryCoveredMessages
+        ? `${options.summaryNote}\n${OMITTED_HISTORY}`
+        : options.summaryNote
       : OMITTED_HISTORY;
   // Leave space for the notice and message framing in the provider payload.
   const contentBudget = MAX_REPLAY_BYTES - Buffer.byteLength(noticeText, "utf8") - 64;
@@ -185,7 +193,7 @@ export function buildTurnContext(input: TurnContextInput): {
   /** false when the native session must not be resumed */
   resume: boolean;
 } {
-  const { text, transcript, rewound, fresh, replaysNatively, keepExchanges, contextPolicy, summaryNote } = input;
+  const { text, transcript, rewound, fresh, replaysNatively, keepExchanges, contextPolicy, summaryNote, summaryCoveredMessages } = input;
   const resume = !rewound && !fresh;
   const replay = !resume && !replaysNatively && transcript.length > 0;
   if (!replay) return { turnText: text, resume };
@@ -219,7 +227,13 @@ export function buildTurnContext(input: TurnContextInput): {
   }
 
   const preamble = rewound ? REWOUND_PREAMBLE : FRESH_PREAMBLE;
-  const noticeLine = contextPolicy !== "cutoff" && summaryNote ? summaryNote : OMITTED_HISTORY;
+  const sliceDropped = transcript.length - working.length;
+  const noticeLine =
+    contextPolicy !== "cutoff" && summaryNote
+      ? summaryCoveredMessages !== undefined && sliceDropped > summaryCoveredMessages
+        ? `${summaryNote}\n${OMITTED_HISTORY}`
+        : summaryNote
+      : OMITTED_HISTORY;
   return {
     turnText: [
       preamble,

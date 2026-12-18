@@ -186,6 +186,18 @@ describe("historySummaryGate", () => {
     expect(gate).toMatchObject({ visible: true, editable: true, note: null });
   });
 
+  it("names the limit on an engine that keeps its own session", () => {
+    const gate = historySummaryGate([CLI], {
+      modelSelection: selection("claude"),
+      maxHistoryTurns: null,
+      historySummaryModel: undefined,
+    });
+    expect(gate.visible).toBe(true);
+    expect(gate.editable).toBe(true);
+    expect(gate.note).toContain("keeps its own session");
+    expect(gate.note).toContain("Claude Code");
+  });
+
   it("stays visible and editable when a saved cap is set on any engine", () => {
     const gate = historySummaryGate([TOOL_LOOP], {
       modelSelection: selection("minimax"),

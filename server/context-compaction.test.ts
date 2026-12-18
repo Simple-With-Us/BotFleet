@@ -109,4 +109,50 @@ describe("BF-2444 Hybrid Context Compaction", () => {
     expect(cutoff.turnText).not.toContain("Summary of archived-topic");
     expect(cutoff.turnText).toContain("u2");
   });
+
+  it("marks history the summary does not cover when more was dropped than the summary holds", () => {
+    const transcript = [
+      { role: "user" as const, text: "u1" },
+      { role: "assistant" as const, text: "a1" },
+      { role: "user" as const, text: "u2" },
+      { role: "assistant" as const, text: "a2" },
+      { role: "user" as const, text: "u3" },
+      { role: "assistant" as const, text: "a3" },
+    ];
+    const stale = buildTurnContext({
+      text: "latest",
+      transcript,
+      rewound: true,
+      fresh: false,
+      replaysNatively: false,
+      keepExchanges: 1,
+      contextPolicy: "hybrid",
+      summaryNote: "Summary of archived-topic",
+      summaryCoveredMessages: 2,
+    });
+    expect(stale.turnText).toContain("Summary of archived-topic");
+    expect(stale.turnText).toContain("[Earlier conversation omitted for length]");
+
+    const covered = buildTurnContext({
+      text: "latest",
+      transcript,
+      rewound: true,
+      fresh: false,
+      replaysNatively: false,
+      keepExchanges: 1,
+      contextPolicy: "hybrid",
+      summaryNote: "Summary of archived-topic",
+      summaryCoveredMessages: 4,
+    });
+    expect(covered.turnText).toContain("Summary of archived-topic");
+    expect(covered.turnText).not.toContain("[Earlier conversation omitted for length]");
+
+    const bounded = boundNativeTranscript(transcript, {
+      keepExchanges: 1,
+      summaryNote: "Summary of archived-topic",
+      summaryCoveredMessages: 2,
+    });
+    expect(bounded[0]?.text).toContain("Summary of archived-topic");
+    expect(bounded[0]?.text).toContain("[Earlier conversation omitted for length]");
+  });
 });

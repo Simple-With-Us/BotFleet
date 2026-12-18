@@ -213,7 +213,21 @@ export function historySummaryGate(
       note: rolloverNote,
     };
   }
-  return { visible: true, editable: true, caption, note: rolloverNote };
+  // An engine that neither budgets its own prompt nor runs the app's tool
+  // loop keeps a native session:  the cap reaches it only when a turn replays
+  // the conversation, so name that instead of presenting the control as
+  // always in force.
+  const applies = honorsHistorySummary(engine) || honorsToolRounds(engine);
+  if (applies) {
+    return { visible: true, editable: true, caption, note: rolloverNote };
+  }
+  const nativeNote = `${engine.displayName} keeps its own session, so this cap applies only when a turn replays the conversation to it.`;
+  return {
+    visible: true,
+    editable: true,
+    caption,
+    note: rolloverNote ? `${nativeNote} ${rolloverNote}` : nativeNote,
+  };
 }
 
 /** One read of the engine's capabilities for the whole panel. */

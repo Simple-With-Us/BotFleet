@@ -217,6 +217,7 @@ struct MacBotEditorSheet: View {
                     }
                     Section("Execution & Safety") {
                         Toggle("Auto Approve", isOn: $autoApprove)
+                            .disabled(computers.contains("local"))
                         Picker("Auto Review", selection: $autoReview) {
                             ForEach(AutoReviewMode.allCases, id: \.self) { mode in
                                 Text(mode.rawValue.capitalized).tag(mode)
@@ -224,6 +225,12 @@ struct MacBotEditorSheet: View {
                         }
                         Toggle("Approve Peer Comms", isOn: $approvePeerComms)
                         Toggle("Bypass Permissions", isOn: $bypassPermissions)
+                            .disabled(computers.contains("local"))
+                        if computers.contains("local") {
+                            Text("Auto Approve and Bypass Permissions cannot be turned on for a bot that can use This Mac; the computer refuses that combination, so the save would be rejected.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
                     Section("Computers & Workspace") {
                         Toggle("This Mac (local)", isOn: computerBinding("local"))
