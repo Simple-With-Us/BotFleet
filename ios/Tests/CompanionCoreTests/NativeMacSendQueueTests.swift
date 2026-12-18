@@ -5,6 +5,45 @@ import Testing
 
 @Suite("Native Mac Send Queue", .timeLimit(.minutes(1)))
 struct NativeMacSendQueueTests {
+    @Test("Sidebar summaries isolate exact bot and task ownership and queue states")
+    func sidebarSummaries() {
+        let owners = [
+            NativeMacQueueSidebarSummary.Owner(botId: "bot-a", threadIds: ["main-a", "task-a"]),
+            NativeMacQueueSidebarSummary.Owner(botId: "bot-b", threadIds: ["main-b"]),
+            NativeMacQueueSidebarSummary.Owner(botId: "é", threadIds: ["accent"])
+        ]
+        func row(_ bot: String, _ thread: String, _ state: NativeMacQueuedSend.State) -> NativeMacQueuedSend {
+            let submissionID = UUID()
+            return NativeMacQueuedSend(
+                id: NativeMacQueuedSend.messageID(for: submissionID), submissionID: submissionID,
+                botId: bot, threadId: thread, text: "Send", attachmentCount: 0,
+                at: 1, state: state, failureMessage: nil, revision: 0
+            )
+        }
+        let startedFromWaiting = row("bot-a", "main-a", .waiting)
+        let claimed = row("bot-a", "task-a", .claimed)
+        let started = row("bot-a", "main-a", .committed)
+        let rows = [
+            startedFromWaiting, row("bot-a", "task-a", .waiting), claimed,
+            row("bot-a", "task-a", .blocked), row("bot-a", "main-a", .interrupted),
+            row("bot-b", "main-b", .waiting), row("bot-b", "main-b", .cancelled),
+            row("bot-a", "main-b", .waiting), row("bot-b", "main-a", .blocked),
+            row("e\u{301}", "accent", .waiting), row("é", "accent", .settled)
+        ]
+        let summaries = NativeMacQueueSidebarSummary.byBot(
+            owners: owners, rows: rows,
+            activeTurns: [startedFromWaiting, claimed, started, row("bot-b", "main-b", .claimed)]
+        )
+        #expect(summaries[Data("bot-a".utf8)]?.waiting == 1)
+        #expect(summaries[Data("bot-a".utf8)]?.active == 3)
+        #expect(summaries[Data("bot-a".utf8)]?.attention == 2)
+        #expect(summaries[Data("bot-b".utf8)]?.waiting == 1)
+        #expect(summaries[Data("bot-b".utf8)]?.active == 1)
+        #expect(summaries[Data("bot-b".utf8)]?.attention == 0)
+        #expect(summaries[Data("é".utf8)] == nil)
+        #expect(NativeMacQueueSidebarSummary.byBot(owners: owners, rows: nil, activeTurns: [started]).isEmpty)
+    }
+
     @Test("Editing preserves FIFO, ordered attachment files, and the original enqueue receipt")
     func editsWaitingTextInPlace() async throws {
         let fixture = try QueueDatabaseFixture()
