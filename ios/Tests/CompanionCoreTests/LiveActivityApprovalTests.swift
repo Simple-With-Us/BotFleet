@@ -2,6 +2,16 @@ import XCTest
 @testable import CompanionCore
 
 final class LiveActivityApprovalTests: XCTestCase {
+    func testOnlyTheSavedInactiveMacCanUseTheSecondArtworkCache() {
+        XCTAssertEqual(LiveActivityAvatarPlacement.resolve(origin: "mac", selected: "linux", mac: "mac", server: "linux"), .inactiveMac)
+        XCTAssertEqual(LiveActivityAvatarPlacement.resolve(origin: "linux", selected: "linux", mac: "mac", server: "linux"), .selected)
+        XCTAssertEqual(LiveActivityAvatarPlacement.resolve(origin: "mac", selected: "mac", mac: nil, server: nil), .selected)
+        XCTAssertNil(LiveActivityAvatarPlacement.resolve(origin: "linux", selected: "mac", mac: "mac", server: "linux"))
+        XCTAssertNil(LiveActivityAvatarPlacement.resolve(origin: "mac", selected: "another", mac: "mac", server: "linux"))
+        XCTAssertNil(LiveActivityAvatarPlacement.resolve(origin: "other-mac", selected: "linux", mac: "mac", server: "linux"))
+        XCTAssertNil(LiveActivityAvatarPlacement.resolve(origin: "ma\u{0063}\u{0301}", selected: "linux", mac: "ma\u{0107}", server: "linux"))
+    }
+
     func testOfferMustStillBePendingOnTheExactBotAndBranch() throws {
         var fleet = try fixtureFleet()
         let bot = try XCTUnwrap(fleet.bots.first)

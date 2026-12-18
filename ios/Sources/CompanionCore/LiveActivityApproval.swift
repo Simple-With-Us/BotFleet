@@ -1,5 +1,16 @@
 import Foundation
 
+public enum LiveActivityAvatarPlacement: Equatable, Sendable {
+    case selected
+    case inactiveMac
+
+    public static func resolve(origin: String, selected: String, mac: String?, server: String?) -> Self? {
+        if same(origin, selected) { return .selected }
+        guard let mac, let server, !same(mac, server), same(origin, mac), same(selected, server) else { return nil }
+        return .inactiveMac
+    }
+}
+
 /// Two stamps for the same authenticated saved profile: locally created
 /// activities use its local stamp and pushed activities use its device ID.
 public struct LiveActivityPairingAlias: Equatable, Sendable {
