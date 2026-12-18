@@ -88,6 +88,13 @@ function open(): DatabaseSync {
       thread_id TEXT PRIMARY KEY,
       active_leaf_id TEXT
     );
+    CREATE TABLE IF NOT EXISTS conversation_action_receipts (
+      thread_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      leaf_id TEXT NOT NULL,
+      PRIMARY KEY (thread_id, request_id)
+    );
     CREATE TABLE IF NOT EXISTS running_helpers (
       thread_id TEXT NOT NULL,
       message_id TEXT NOT NULL,
@@ -598,14 +605,35 @@ export function insertMessage(threadId: string, message: Message): void {
   syncRunningHelper(threadId, message);
 }
 
-/** Persist a new message and the branch head as one crash-safe mutation. */
-export function appendMessage(threadId: string, message: Message): void {
+export interface ConversationActionKey {
+  requestId: string;
+  fingerprint: string;
+}
+
+const ConversationActionReceipt = z.strictObject({ fingerprint: z.string(), leafId: z.string() });
+
+export function readConversationActionReceipt(threadId: string, requestId: string) {
+  const row = db().prepare(`
+    SELECT fingerprint, leaf_id AS leafId FROM conversation_action_receipts WHERE thread_id = ? AND request_id = ?
+  `).get(threadId, requestId);
+  return row ? ConversationActionReceipt.parse(row) : undefined;
+}
+
+function saveConversationActionReceipt(threadId: string, leafId: string, key: ConversationActionKey): void {
+  db().prepare(`
+    INSERT INTO conversation_action_receipts (thread_id, request_id, fingerprint, leaf_id) VALUES (?, ?, ?, ?)
+  `).run(threadId, key.requestId, key.fingerprint, leafId);
+}
+
+/** Persist a new message, the branch head, and any action receipt together. */
+export function appendMessage(threadId: string, message: Message, key?: ConversationActionKey): void {
   const database = db();
   const previousSummary = threadSummaryCache.get(threadId);
   database.exec("BEGIN IMMEDIATE");
   try {
     insertMessage(threadId, message);
     setActiveLeaf(threadId, message.id);
+    if (key) saveConversationActionReceipt(threadId, message.id, key);
     database.exec("COMMIT");
     if (previousSummary) {
       cacheThreadSummary(threadId, {
@@ -739,10 +767,24 @@ export function setActiveLeaf(threadId: string, leafId: string | null): void {
   activePathCache.delete(threadId);
 }
 
+export function switchConversationBranch(threadId: string, leafId: string, key: ConversationActionKey): void {
+  const database = db();
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    setActiveLeaf(threadId, leafId);
+    saveConversationActionReceipt(threadId, leafId, key);
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export function deleteThread(threadId: string): void {
   db().prepare("DELETE FROM messages WHERE thread_id = ?").run(threadId);
   db().prepare("DELETE FROM thread_state WHERE thread_id = ?").run(threadId);
   db().prepare("DELETE FROM running_helpers WHERE thread_id = ?").run(threadId);
+  db().prepare("DELETE FROM conversation_action_receipts WHERE thread_id = ?").run(threadId);
   activePathCache.delete(threadId);
   threadSummaryCache.delete(threadId);
 }
@@ -863,11 +905,13 @@ export function pruneDeadThreads(
   let threadStateDeleted = 0;
   const deleteMessages = database.prepare("DELETE FROM messages WHERE thread_id = ?");
   const deleteState = database.prepare("DELETE FROM thread_state WHERE thread_id = ?");
+  const deleteReceipts = database.prepare("DELETE FROM conversation_action_receipts WHERE thread_id = ?");
   database.exec("BEGIN IMMEDIATE");
   try {
     for (const threadId of dead) {
       messagesDeleted += Number(deleteMessages.run(threadId).changes ?? 0);
       threadStateDeleted += Number(deleteState.run(threadId).changes ?? 0);
+      deleteReceipts.run(threadId);
     }
     database.exec("COMMIT");
     for (const threadId of dead) {

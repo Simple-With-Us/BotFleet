@@ -210,6 +210,7 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     public var audio: [VoiceClip]?
     public var recording: IncomingRecording?
     public var recordingReview: RecordingReview?
+    public var fileComments: [MessageFileComment]? = nil
     public var translation: SavedTranslation?
     /// For a `role == .system` message: what actually fired it —
     /// "schedule", "manual", "webhook", or "resource". Raw string (not an
@@ -222,6 +223,8 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     /// The message this one follows; nil at the thread root. Two messages
     /// sharing a parent are a fork.
     public var parentId: String?
+    /// An existing quoted message must remain an ancestor when forking.
+    public var replyToId: String? = nil
     /// Rooms: which member said this.
     public var from: Sender?
     public var reactions: [Reaction]?
@@ -627,6 +630,8 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
     public var roomUsageByInstance: UsageBuckets?
     /// Advertised only by a host that can store and deliver anchored feedback.
     public var supportsFileComments: Bool? = nil
+    /// Advertised by hosted writers that require an exact thread and branch.
+    public var supportsScopedConversationActions: Bool? = nil
     public var messages: [Message]?
     public var activeLeafId: String?
     /// Paged responses only: there is more transcript above what you got.
