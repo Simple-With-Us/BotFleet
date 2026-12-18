@@ -1152,20 +1152,16 @@ private struct MacHostedJobSection: View {
         feedback = nil
         Task {
             defer { submitting = false }
-            let count: Int
+            let report: MacJobStopReport
             do {
-                count = try await session.requestJobStops(request)
+                report = try await session.requestJobStops(request)
             } catch {
                 guard session.isCurrentJobVisit(request) else { return }
                 feedback = error.localizedDescription
                 return
             }
             guard session.isCurrentJobVisit(request) else { return }
-            if count == request.jobs.count {
-                feedback = count == 1 ? "Stop requested." : "Stop requested for \(count) jobs."
-            } else {
-                feedback = "Confirmed \(count) of \(request.jobs.count) stop requests.\u{00A0} Check the current jobs before trying again."
-            }
+            feedback = report.feedback(total: request.jobs.count)
         }
     }
 }

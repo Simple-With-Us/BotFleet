@@ -19605,7 +19605,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         // Older clients treat a 409 as a completed job, so keep a refused stop distinct.
         const decision = await jobRegistry.requestOwnerStop(jobId);
         if (!decision.ok || !decision.job) {
-          return json(res, 422, { accepted: false, error: "The computer could not confirm this stop request." });
+          const error = decision.error ? redactSecretsInText(decision.error) : "The computer could not confirm this stop request.";
+          return json(res, 422, { accepted: false, error, job: decision.job });
         }
         return json(res, 202, { accepted: true, job: decision.job });
       }
