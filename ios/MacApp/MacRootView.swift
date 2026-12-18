@@ -67,8 +67,9 @@ public struct MacRootView: View {
             canStepForward = false
             return
         }
-        canStepBack = history.destination(.back, from: current, allowing: session.canRevisitConversation) != nil
-        canStepForward = history.destination(.forward, from: current, allowing: session.canRevisitConversation) != nil
+        let eligible = session.historyDestinations(in: history, from: current)
+        canStepBack = history.destination(.back, from: current, allowing: eligible.contains) != nil
+        canStepForward = history.destination(.forward, from: current, allowing: eligible.contains) != nil
     }
 
     private func historyAction(_ direction: MacConversationHistory.Direction) -> (() -> Void)? {
@@ -77,8 +78,9 @@ public struct MacRootView: View {
         return {
             // A second key press may arrive before SwiftUI renders the first move.
             guard session.fleetSearchTarget == connection, let current = session.historyTarget else { return }
+            let eligible = session.historyDestinations(in: history, from: current)
             var updated = history
-            guard let next = updated.move(direction, from: current, allowing: session.canRevisitConversation),
+            guard let next = updated.move(direction, from: current, allowing: eligible.contains),
                   session.revisitConversation(next) else { return }
             history = updated
             refreshHistoryActions()

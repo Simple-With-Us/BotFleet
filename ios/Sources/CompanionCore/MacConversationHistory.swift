@@ -57,6 +57,59 @@ public struct MacConversationHistory: Sendable {
         position = entries.count - 1
     }
 
+    /// Index only threads in this window’s history.  Hidden bots and secondary
+    /// Room threads still count toward ownership even when they cannot open.
+    public func eligibleDestinations(
+        from current: MacComposerTarget, bots: [Bot], rooms: [Room],
+        validThreadID: (String) -> Bool
+    ) -> Set<MacComposerTarget> {
+        guard entries.count > 1, entries[position] == current else { return [] }
+        let wanted = Set(entries.map(\.threadId))
+        var seenOwners = Set<MacComposerDestination>()
+        var duplicateOwners = Set<MacComposerDestination>()
+        var seenThreads = Set<String>()
+        var ambiguousThreads = Set<String>()
+        var candidates = Set<MacComposerTarget>()
+
+        func index(_ owner: MacComposerDestination, primary: String, tasks: [BotTask]?,
+                   visible: Bool, allowsTasks: Bool) {
+            if !seenOwners.insert(owner).inserted { duplicateOwners.insert(owner) }
+            func add(_ id: String, selectable: Bool) {
+                guard wanted.contains(id) else { return }
+                if !seenThreads.insert(id).inserted {
+                    ambiguousThreads.insert(id)
+                    return
+                }
+                guard visible, selectable, validThreadID(id) else { return }
+                candidates.insert(.init(generation: current.generation, address: .init(
+                    host: current.address.host, destination: owner, threadId: id
+                )))
+            }
+            add(primary, selectable: true)
+            var listedPrimary = false
+            for task in tasks ?? [] {
+                let id = task.threadId
+                if id == primary {
+                    // One byte-identical copy of the active thread in tasks is normal.
+                    if listedPrimary || !id.utf8.elementsEqual(primary.utf8) { ambiguousThreads.insert(id) }
+                    listedPrimary = true
+                } else {
+                    add(id, selectable: allowsTasks)
+                }
+            }
+        }
+        for bot in bots {
+            index(.bot(bot.id), primary: bot.threadId, tasks: bot.tasks, visible: bot.hidden != true, allowsTasks: true)
+        }
+        for room in rooms {
+            index(.room(room.id), primary: room.threadId, tasks: room.tasks, visible: true, allowsTasks: false)
+        }
+        let visited = Set(entries)
+        return candidates.filter {
+            visited.contains($0) && !duplicateOwners.contains($0.destination) && !ambiguousThreads.contains($0.threadId)
+        }
+    }
+
     public func destination(
         _ direction: Direction, from current: MacComposerTarget,
         allowing: (MacComposerTarget) -> Bool
