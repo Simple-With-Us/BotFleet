@@ -113,10 +113,42 @@ final class ActivityAvatarFileTests: XCTestCase {
         }
     }
 
+    func testSubstitutionBeforeProtectionLeavesBothTheTargetAndTheUnlinkedAvatarUntouched() throws {
+        try withCache { cache in
+            let name = avatarName()
+            let original = cache.directory.appendingPathComponent(name)
+            let moved = cache.container.appendingPathComponent("moved")
+            let target = cache.container.appendingPathComponent("outside")
+            let sentinel = Data("private fixture".utf8)
+            try sentinel.write(to: target)
+            let previous = try manager.attributesOfItem(atPath: target.path)
+            let saved = cache.writeVerified(Data("avatar".utf8), to: name) {
+                do {
+                    try manager.moveItem(at: original, to: moved)
+                    try manager.createSymbolicLink(at: original, withDestinationURL: target)
+                } catch { XCTFail("Could not substitute the cache entry: \(error)") }
+            }
+            XCTAssertFalse(saved)
+            XCTAssertTrue(try Data(contentsOf: moved).isEmpty)
+            XCTAssertEqual(try Data(contentsOf: target), sentinel)
+            XCTAssertNoThrow(try manager.destinationOfSymbolicLink(atPath: original.path))
+            let after = try manager.attributesOfItem(atPath: target.path)
+            XCTAssertEqual(previous[.posixPermissions] as? NSNumber, after[.posixPermissions] as? NSNumber)
+            #if os(iOS) && !targetEnvironment(simulator)
+            XCTAssertEqual(previous[.protectionKey] as? FileProtectionType, after[.protectionKey] as? FileProtectionType)
+            #endif
+        }
+    }
+
     func testVerifiedWriteCreatesOnlyNewVerifiedEntries() throws {
         try withCache { cache in
             let marker = cache.directory.appendingPathComponent(ActivityAvatarFile.markerName)
             XCTAssertTrue(cache.writeVerified(bytes, to: ActivityAvatarFile.markerName))
+            #if os(iOS) && !targetEnvironment(simulator)
+            let markerPath = cache.directory.appendingPathComponent(ActivityAvatarFile.markerName).path
+            let attributes = try manager.attributesOfItem(atPath: markerPath)
+            XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
+            #endif
             XCTAssertEqual(cache.read(ActivityAvatarFile.markerName, limit: 256), bytes)
             XCTAssertEqual(try Data(contentsOf: marker), bytes)
             // An existing entry is never replaced through a listed path.
