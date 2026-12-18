@@ -140,7 +140,55 @@ test("composer capture reuses the isolated simulator and requires exact successf
   assert.match(SCRIPT, /value is not True/);
   assert.match(SCRIPT, /ios-join-preview-captures\.swift/);
   assert.equal((SCRIPT.match(/  capture_composer_regression\n/g) ?? []).length, 1);
-  assert.ok(SCRIPT.endsWith("capture_composer_regression\ncapture_chat_text_legibility\ncapture_chat_keyboard_regression\n"));
+  const sequence = ["capture_composer_regression", "capture_pinned_reply", "capture_chat_text_legibility", "capture_chat_keyboard_regression"];
+  assert.ok(SCRIPT.includes("  " + sequence.join("\n  ") + "\n  exit 0"));
+  assert.ok(SCRIPT.endsWith(sequence.join("\n") + "\n"));
+});
+
+test("the pin capture requires a new marker from the exact banner before joining its screenshot", () => {
+  const capture = SCRIPT.slice(SCRIPT.indexOf("capture_pinned_reply() {"), SCRIPT.indexOf("capture_chat_text_legibility() {"));
+  const fixture = mkdtempSync(join(tmpdir(), "bf-pin-capture-"));
+  try {
+    const stub = `
+      set -euo pipefail
+      ROOT="$PWD"
+      mkdir -p Documents artifacts
+      OUT="$PWD/artifacts/preview.png"
+      UDID=isolated
+      BUNDLE_ID=app.botfleet.ios
+      echo fixture-pinned-reply > Documents/pinned-banner.ready
+      require_sim_booted_readonly() { return 0; }
+      sleep() { return 0; }
+      xcrun() {
+        test "$1" = simctl && test "$3" = isolated || return 1
+        case "$2" in
+          terminate) return 0 ;;
+          get_app_container) echo "$PWD" ;;
+          launch)
+            test "$*" = "simctl launch isolated app.botfleet.ios -store-preview -open-first -chat-fixture -chat-fixture-settled -chat-fixture-pin"
+            if [[ -n "$MARKER" ]]; then echo "$MARKER" > Documents/pinned-banner.ready; fi
+            ;;
+          io) test "$4" = screenshot && echo pixels > "$5" ;;
+          *) return 1 ;;
+        esac
+      }
+      swift() { test "$2" = "$OUT" && test "$4" = "$OUT" && grep -Fxq pixels "$3" && echo joined; }
+    `;
+    for (const marker of ["", "wrong-row", "fixture-pinned-reply"]) {
+      const result = spawnSync("bash", ["-c", stub + capture + "\ncapture_pinned_reply"], {
+        cwd: fixture, env: { PATH: process.env.PATH, MARKER: marker }, encoding: "utf8",
+      });
+      if (marker === "fixture-pinned-reply") {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), "joined");
+      } else {
+        assert.notEqual(result.status, 0);
+        assert.equal(result.stdout, "");
+      }
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 // The legibility proof is a build gate, not a picture to look at:  the three
