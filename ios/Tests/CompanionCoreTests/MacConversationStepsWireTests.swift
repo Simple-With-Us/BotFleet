@@ -38,9 +38,31 @@ final class MacConversationStepsWireTests: XCTestCase {
         }
     }
 
+    func testUnexpectedOptionalMetadataKeepsTheSurroundingStepsReadable() async throws {
+        let payload = try page(entries: [
+            entry(overrides: ["title": "Read File", "target": ["name": "unknown"]]),
+            entry(overrides: ["eventId": "event-2", "type": "item.completed", "detail": 42, "ok": "yes"]),
+            entry(overrides: ["eventId": "event-3", "type": "turn.completed", "usage": "unknown", "ok": false]),
+        ])
+        try await withFixture(body: payload) { client, _ in
+            let events = try await client.conversationSteps(threadID: "thread-1", limit: 3).events
+            XCTAssertEqual(events.map(\.eventId), ["event-1", "event-2", "event-3"])
+            guard events.count == 3 else { return }
+            XCTAssertEqual(events[0].title, "Read File")
+            XCTAssertNil(events[0].target)
+            XCTAssertNil(events[1].detail)
+            XCTAssertNil(events[1].ok)
+            XCTAssertNil(events[2].usage)
+            XCTAssertEqual(events[2].ok, false)
+        }
+    }
+
     func testRejectsMismatchedThreadNativeEntriesAndMalformedTrajectory() async throws {
         let malformedPages = try [
             page(entries: [entry(overrides: ["threadId": "THREAD-1"])]),
+            page(entries: [entry(overrides: ["turnId": 10])]),
+            page(entries: [entry(overrides: ["itemId": ["name": "guess"]])]),
+            page(entries: [entry(overrides: ["type": "turn.completed", "usage": ["input": -1]])]),
             page(entries: [entry(kind: "native")]),
             page(native: 1),
             page(entries: [entry(overrides: ["type": "content.delta"])]),

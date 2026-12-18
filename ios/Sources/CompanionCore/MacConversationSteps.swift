@@ -93,7 +93,8 @@ public struct MacStepEvent: Decodable, Sendable {
         else { throw MacStepWire.malformed }
 
         func headline(_ key: CodingKeys, for isRelevant: Bool) throws -> String? {
-            guard isRelevant, let value = try container.decodeIfPresent(String.self, forKey: key) else { return nil }
+            // Display metadata varies across drivers, while identity and size checks stay strict.
+            guard isRelevant, let value = try? container.decode(String.self, forKey: key) else { return nil }
             guard value.utf16.count <= MacStepWire.maxHeadlineLength else { throw MacStepWire.malformed }
             return value
         }
@@ -122,8 +123,13 @@ public struct MacStepEvent: Decodable, Sendable {
         preview = try headline(.preview, for: contextInjected)
         text = try headline(.text, for: itemCompleted && stepType == "assistant_text")
         stopReason = try headline(.stopReason, for: turnCompleted)
-        ok = turnCompleted || toolCompleted ? try container.decodeIfPresent(Bool.self, forKey: .ok) : nil
-        usage = turnCompleted ? try container.decodeIfPresent(Usage.self, forKey: .usage) : nil
+        ok = turnCompleted || toolCompleted ? (try? container.decode(Bool.self, forKey: .ok)) : nil
+        do {
+            usage = turnCompleted ? try container.decodeIfPresent(Usage.self, forKey: .usage) : nil
+        } catch is DecodingError {
+            // A driver with a different token report leaves the counts unknown.
+            usage = nil
+        }
     }
 }
 
