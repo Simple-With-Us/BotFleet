@@ -5972,11 +5972,6 @@ extension MacSession {
         var id: UUID { generation }
     }
 
-    struct FleetSearchChat: Identifiable {
-        let id: SidebarSelection
-        let name: String
-    }
-
     struct FleetSearchMatch: Identifiable {
         let id = UUID()
         let target: ComposerTarget
@@ -5999,14 +5994,9 @@ extension MacSession {
         fleetSearchPresentation = fleetSearchTarget
     }
 
-    func namedFleetChats(matching query: String, target: FleetSearchTarget) -> [FleetSearchChat] {
-        guard fleetSearchTarget == target, !query.isEmpty, query.utf8.count <= 512 else { return [] }
-        let chats = state.bots.map { FleetSearchChat(id: .bot($0.id), name: $0.name) }
-            + state.rooms.map { FleetSearchChat(id: .room($0.id), name: $0.name) }
-        let counts = Dictionary(grouping: chats, by: \.id).mapValues(\.count)
-        return Array(chats.filter { counts[$0.id] == 1 && $0.name.localizedStandardContains(query) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            .prefix(30))
+    func namedFleetChats(matching query: String, target: FleetSearchTarget) -> [MacFleetSearchOrder.Chat] {
+        guard fleetSearchTarget == target else { return [] }
+        return MacFleetSearchOrder.chats(in: state, matching: query)
     }
 
     func searchFleetMessages(_ query: String, target: FleetSearchTarget) async throws -> [SearchHit] {
@@ -6023,7 +6013,7 @@ extension MacSession {
         }
         try Task.checkCancellation()
         guard fleetSearchTarget == target else { throw CancellationError() }
-        return hits.filter { ownsFleetSearchHit($0, target: target) }
+        return MacFleetSearchOrder.uniqueMessages(hits).filter { ownsFleetSearchHit($0, target: target) }
     }
 
     func ownsFleetSearchHit(_ hit: SearchHit, target: FleetSearchTarget) -> Bool {
@@ -6129,7 +6119,7 @@ extension MacSession {
         guard botOwners.count + roomOwners.count == 1 else { return nil }
         switch owner {
         case .bot(let id):
-            guard let bot = botOwners.first, bot.id.utf8.elementsEqual(id.utf8),
+            guard let bot = botOwners.first, bot.id.utf8.elementsEqual(id.utf8), bot.hidden != true,
                   state.bots.filter({ $0.id == id }).count == 1,
                   Self.matchesFleetSearchThread(threadID, primary: bot.threadId, tasks: bot.tasks) else { return nil }
         case .room(let id):
