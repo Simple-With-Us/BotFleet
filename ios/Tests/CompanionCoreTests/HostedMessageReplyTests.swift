@@ -18,6 +18,29 @@ final class HostedMessageReplyTests: XCTestCase {
         XCTAssertTrue(reply.isCurrent(bot: bot, state: state))
     }
 
+    func testBusySelectionCanRetryOnlyWhileTheOriginalBranchSurvives() throws {
+        let (original, initialState, source, _) = try fixture()
+        var bot = original
+        var state = initialState
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        bot.busy = true
+        state.bots = [bot]
+        XCTAssertThrowsError(try reply.requireSendable(bot: bot, state: state, canWrite: false)) { error in
+            guard case APIError.status(429, _) = error else { return XCTFail("Expected a busy response") }
+        }
+        bot.busy = false
+        state.bots = [bot]
+        XCTAssertNoThrow(try reply.requireSendable(bot: bot, state: state, canWrite: true))
+        XCTAssertThrowsError(try reply.requireSendable(bot: bot, state: state, canWrite: false))
+        bot.activeLeafId = source.id
+        state.bots = [bot]
+        XCTAssertThrowsError(try reply.requireSendable(bot: bot, state: state, canWrite: true)) { error in
+            guard case APIError.status(409, _) = error else { return XCTFail("Expected a stale branch") }
+        }
+        for code in [408, 425, 429, 503] { XCTAssertFalse(HostedMessageReply.needsNewSelection(after: code)) }
+        for code in [400, 401, 403, 404, 409] { XCTAssertTrue(HostedMessageReply.needsNewSelection(after: code)) }
+    }
+
     func testReplyBecomesStaleWhenTheActiveLeafChanges() throws {
         let (bot, state, source, _) = try fixture()
         let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))

@@ -95,7 +95,9 @@ public struct HostedReplySheet: View {
             do {
                 try await send(current.text, current.id)
                 dismiss()
-            } catch APIError.status(let code, _) where (400...499).contains(code) {
+            } catch APIError.status(429, _) {
+                warning = "The conversation is busy.\u{00A0} Wait a moment, then retry."
+            } catch APIError.status(let code, _) where HostedMessageReply.needsNewSelection(after: code) {
                 needsSelection = true
                 warning = "This selection is no longer available.\u{00A0} Copy your reply and select the message again."
             } catch {
