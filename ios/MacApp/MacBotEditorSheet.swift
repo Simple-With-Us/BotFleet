@@ -22,6 +22,7 @@ struct MacBotEditorSheet: View {
     @State private var cwd: String
     @State private var isSaving = false
     @State private var isShowingSkills = false
+    @State private var isShowingMemory = false
     @State private var canEditNativeModel = false
     @State private var failure: String?
 
@@ -107,6 +108,13 @@ struct MacBotEditorSheet: View {
                         }
                     }
                     if target.isNative {
+                        if let bot = target.bot, bot.hidden != true, bot.off != true {
+                            Section("Workspace on This Mac") {
+                                Button("Bot Memory…", systemImage: "doc.text") {
+                                    isShowingMemory = true
+                                }
+                            }
+                        }
                         Section("Model on This Mac") {
                             LabeledContent("Engine", value: primaryModel.instanceId)
                             if canEditNativeModel {
@@ -232,6 +240,9 @@ struct MacBotEditorSheet: View {
         .padding(20)
         .frame(width: 460)
         .interactiveDismissDisabled(isSaving)
+        .sheet(isPresented: $isShowingMemory) {
+            MacBotMemorySheet(target: target)
+        }
         .sheet(isPresented: $isShowingSkills) {
             MacBotSkillsSheet(target: target)
         }
