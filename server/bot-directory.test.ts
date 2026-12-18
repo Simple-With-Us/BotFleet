@@ -56,6 +56,36 @@ describe("parseBotDirectory", () => {
 });
 
 describe("fetchBotDirectory", () => {
+  it("accepts a split UTF-8 byte order mark and retains the bot name", async () => {
+    const bytes = new TextEncoder().encode("\uFEFF" + JSON.stringify({
+      version: 1, bots: [entry({ name: "Café" })],
+    }));
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    }));
+    await expect(fetchBotDirectory(async () => response)).resolves.toMatchObject([{ name: "Café" }]);
+    expect(response.body?.locked).toBe(false);
+  });
+
+  it.each([
+    [503, "HTTP 503"],
+    [200, "too large"],
+  ] as const)("releases a rejected HTTP %i stream before reading it", async (status, error) => {
+    const cancel = vi.fn();
+    const pull = vi.fn(() => { throw new Error("body should be discarded"); });
+    const body = new ReadableStream<Uint8Array>({ cancel, pull }, { highWaterMark: 0 });
+    const response = new Response(body, {
+      status, headers: { "content-length": "1000001" },
+    });
+    await expect(fetchBotDirectory(async () => response)).rejects.toThrow(error);
+    expect(pull).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(body.locked).toBe(false);
+  });
+
   it("fetches, validates, and passes errors through", async () => {
     const ok = vi.fn(async () => new Response(JSON.stringify({ version: 1, bots: [entry()] })));
     await expect(fetchBotDirectory(ok as unknown as typeof fetch)).resolves.toHaveLength(1);
