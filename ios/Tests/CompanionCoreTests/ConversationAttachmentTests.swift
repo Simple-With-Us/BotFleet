@@ -158,8 +158,10 @@ final class ConversationAttachmentTests: XCTestCase {
         XCTAssertEqual(url.lastPathComponent, "Preview.pdf")
         XCTAssertEqual(try Data(contentsOf: url), fixturePDF)
         let directory = url.deletingLastPathComponent()
-        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int, 0o700)
-        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o600)
+        let directoryMode = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int)
+        let fileMode = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int)
+        XCTAssertEqual(directoryMode & 0o777, 0o700)
+        XCTAssertEqual(fileMode & 0o777, 0o600)
         preview = nil
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
