@@ -4,6 +4,24 @@ import XCTest
 @testable import CompanionCore
 
 final class MacTranscriptCacheTests: XCTestCase {
+    func testDiagramTailBecomesPreviewableOnlyAfterItSettles() throws {
+        let engine = MacTranscriptEngine()
+        let start = "```mermaid\nflowchart LR\nA --> B"
+        engine.beginStreaming(messageId: "drawing", initialText: "")
+        let partial = engine.appendStreamingDelta(start, messageId: "drawing")
+        XCTAssertTrue(try XCTUnwrap(partial.last).isStreamingTail)
+        let end = "\n```"
+        _ = engine.appendStreamingDelta(end, messageId: "drawing")
+        engine.finishStreaming(messageId: "drawing")
+        var message = Message(id: "drawing", role: .bot, kind: .text, at: 1)
+        message.text = start + end
+        let settled = try XCTUnwrap(engine.renderedBlocks(for: message).last)
+        XCTAssertFalse(settled.isStreamingTail)
+        guard case .code(let language, let code) = settled.block else { return XCTFail("Missing diagram") }
+        XCTAssertEqual(language, "mermaid")
+        XCTAssertNotNil(NativeFlowchart(source: code))
+    }
+
     func testTheCachesFollowTheRosterAndAFinishedStreamIsACacheHit() {
         let engine = MacTranscriptEngine()
         var first = Message(id: "settled-a", role: .user, kind: .text, at: 1)

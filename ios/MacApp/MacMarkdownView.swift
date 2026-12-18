@@ -115,11 +115,18 @@ public struct MarkdownText: View {
                 .padding(.vertical, 6)
                 .background(Color.secondary.opacity(0.12))
 
-                ScrollView(.horizontal, showsIndicators: true) {
+                let source = ScrollView(.horizontal, showsIndicators: true) {
                     Text(page.text)
                         .font(textSize.codeFont())
                         .textSelection(.enabled)
                         .padding(10)
+                }
+                if language?.lowercased() == "mermaid", !item.isStreamingTail, !page.needsPaging {
+                    NativeFlowchartPreview(code: fullCode) { source }
+                        .id(Data(fullCode.utf8))
+                        .padding(10)
+                } else {
+                    source
                 }
 
                 if page.needsPaging {
