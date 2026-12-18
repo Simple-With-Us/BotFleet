@@ -1,5 +1,7 @@
 # Placement T9 Activation Scope
 
+**Historical scope, Nov 22, 2026.**  This proposal predates the retirement of the Mac Node harness and the Dec 8 ruling on autonomous isolated verification.  The sixteen-recipe count, proposed Mac worker and owner-attended run prerequisites below describe that earlier proposal.  The current five assertions, four operational records and two inventory artifacts are specified in [Placement And Ownership Evidence](../verification/placement.md).  A live activation still requires its own authorization.
+
 Refs BF-2559 and BF-2544.  T9 is the reviewed activation slice of [Placement Transport Slices](2026-11-03-placement-transport-slices.md), and the source design is [Native Server Mode](2026-10-29-native-server-mode.md).  This note says what activation would actually require, so the owner can decide whether to scope it at all.  It is a scope and not an execution plan.  It approves nothing, schedules nothing, changes no production source and promotes no assertion.
 
 It was read from the source on Nov 22, 2026, against main at 513bad957.  Nothing here was run, and "exists" means present in source, not proven working.  All sixteen placement assertions stay false.
