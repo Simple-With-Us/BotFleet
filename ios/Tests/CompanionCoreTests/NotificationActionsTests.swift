@@ -146,6 +146,30 @@ final class NotificationActionsTests: XCTestCase {
         XCTAssertEqual(target.botId, "bot-1")
     }
 
+    func testRelayedAlertBindsAnExplicitOpenAndPermissionVerdictToTheOriginalMacRow() throws {
+        var remote: [AnyHashable: Any] = [
+            "botId": "bot-1", "threadId": "task-2", "requestId": "req-9", "messageId": "row-4",
+            "approvalPairingId": "paired-mac", "kind": "question", "aps": ["category": "BOTFLEET_UPDATE"]
+        ]
+        let question = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(remote))
+        XCTAssertEqual(question.approvalPairing, .remote("paired-mac"))
+        XCTAssertEqual(question.approvalMessageID, "row-4")
+        XCTAssertNil(question.approvalTarget(approve: true))
+        XCTAssertEqual(NotificationTarget.actionRoute(actionIdentifier: UNNotificationDefaultActionIdentifier,
+                                                      userInfo: remote), .open(question))
+        XCTAssertEqual(NotificationTarget.actionRoute(actionIdentifier: NotificationActionIdentifier.reply,
+                                                      userInfo: remote, textInputBody: "unexpected"), .ignore)
+        XCTAssertEqual(NotificationTarget.fromRemoteUserInfo(question.followUpUserInfo), question)
+        remote["kind"] = "approval"
+        let approval = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(remote))
+        XCTAssertEqual(approval.approvalTarget(approve: true)?.messageID, "row-4")
+        XCTAssertEqual(approval.approvalTarget(approve: false)?.messageID, "row-4")
+        for invalid: Any in [" row-4", "a/b", "", 4] {
+            remote["messageId"] = invalid
+            XCTAssertNil(NotificationTarget.fromRemoteUserInfo(remote))
+        }
+    }
+
     func testRemoteApprovalRequiresExactTopLevelPairingAndRequest() throws {
         let addressed = payload.merging(["approvalPairingId": "recipient-device"]) { _, incoming in incoming }
         let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(addressed))

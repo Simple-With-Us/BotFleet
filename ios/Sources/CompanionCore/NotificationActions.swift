@@ -130,6 +130,7 @@ public extension NotificationTarget {
         var info = ["botId": botId, "threadId": threadId]
         info["requestId"] = requestId
         info["kind"] = kind
+        info["messageId"] = approvalMessageID
         switch approvalPairing {
         case .local(let savedID): info["localPairingId"] = savedID
         case .remote(let deviceID): info["approvalPairingId"] = deviceID
@@ -150,7 +151,8 @@ public extension NotificationTarget {
             pairingID = deviceID
         }
         return LiveActivityApprovalTarget(
-            pairingID: pairingID, botID: botId, threadID: threadId, requestID: requestId, approve: approve
+            pairingID: pairingID, botID: botId, threadID: threadId, requestID: requestId, approve: approve,
+            messageID: approvalMessageID
         )
     }
 
@@ -192,6 +194,9 @@ public extension NotificationTarget {
         case NotificationActionIdentifier.deny:
             return target.map(NotificationActionRoute.deny) ?? .ignore
         case NotificationActionIdentifier.reply:
+            // Relayed preset questions only accept an offered choice. Never
+            // route free text to the currently selected computer instead.
+            if target?.approvalPairing != nil, target?.kind == "question", target?.approvalMessageID != nil { return .ignore }
             // Empty input is treated as a dismiss: the user opened the
             // notification, saw the text field, and backed out.  Sending
             // an empty answer would either fail server-side or land as
