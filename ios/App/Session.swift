@@ -1467,6 +1467,15 @@ final class Session: ObservableObject {
                         retryNotificationOnReadyRoute(route.transport)
                         Task { await self.registerDevicePushTokenIfNeeded() }
                         Task { await self.synchronizePushToStartToken() }
+                        // Learn the saved opt-in after a cold launch, even when
+                        // Settings never opens.  This only reads link state.
+                        // Token rotation reaches both hosts after they agree.
+                        if let scope = macApprovalLinkScope, scope.bridgeOrigin != nil {
+                            Task { [weak self] in
+                                guard let self, self.isCurrentMacApprovalLink(scope) else { return }
+                                await self.refreshMacApprovalLink()
+                            }
+                        }
                         // Remember what actually carried the stream for
                         // display and legacy ordering. Typed routes retain
                         // their explicit security priority next launch.
@@ -2664,7 +2673,7 @@ final class Session: ObservableObject {
             guard isCurrentMacApprovalLink(scope) else { return }
             let message = needsToken
                 ? "Allow notifications on this iPhone, then try again once its push token is ready."
-                : "Couldn’t confirm the requested change on both computers. You can retry setup or turn it off."
+                : "Couldn’t confirm the change on both computers.\u{00A0} You can retry setup or turn it off."
             macApprovalLinkResult = MacApprovalLinkResult(scope: scope, status: status, error: message)
         }
     }

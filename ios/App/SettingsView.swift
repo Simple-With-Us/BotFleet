@@ -1013,9 +1013,13 @@ struct ConnectionSecurityView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(session.connection?.isServerPairing == true
-                 ? "This removes the connection from this iPhone.\u{00A0} The server keeps this iPhone listed until you remove it there."
-                 : "This removes the connection from this iPhone.\u{00A0} To revoke access on your Mac, open BotFleet → Settings → Phone and remove this device.")
+            if session.macApprovalLinkScope != nil && session.macApprovalLinkStatus != .disabled {
+                Text("Removing these connections only affects this iPhone.\u{00A0} Turn off Mac Approval Relay first to stop relayed notifications.")
+            } else {
+                Text(session.connection?.isServerPairing == true
+                     ? "This removes the connection from this iPhone.\u{00A0} The server keeps this iPhone listed until you remove it there."
+                     : "This removes the connection from this iPhone.\u{00A0} To revoke access on your Mac, open BotFleet → Settings → Phone and remove this device.")
+            }
         }
         .confirmationDialog(
             "Remove the server pairing?",
@@ -1027,7 +1031,9 @@ struct ConnectionSecurityView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes the server from this iPhone only, and your Mac pairing stays.\u{00A0} The server keeps this phone listed until you remove it there.")
+            Text(session.macApprovalLinkScope != nil && session.macApprovalLinkStatus != .disabled
+                 ? "Your Mac stays paired.\u{00A0} Turn off Mac Approval Relay first to stop relayed notifications.\u{00A0} The server keeps this phone listed until you remove it there."
+                 : "This removes the server from this iPhone only, and your Mac pairing stays.\u{00A0} The server keeps this phone listed until you remove it there.")
         }
         .sheet(isPresented: $showingDirectServerPairing) {
             PairingView(
