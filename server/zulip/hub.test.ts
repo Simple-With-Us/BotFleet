@@ -2495,8 +2495,13 @@ describe("peer budget holds", () => {
       },
     });
     await connected(second);
-    fake.postStream(PEER, "Work-In-Progress", "BF nudge", "@**BF-Plumber** nudge", "ZulipPython");
+    // The restart drain can release the held turn before the next stream event.
+    // Prove it does so on its own, then wait for the other topic to dispatch.
     await waitFor(() => turns.some((t) => t.text.includes("held across restart")), "the held unit after the restart");
+    expect(sessionOf(second).state.wakes.filter((w) => w.kind === "peer")).toHaveLength(2);
+    await finishTurn(second);
+    fake.postStream(PEER, "Work-In-Progress", "BF nudge", "@**BF-Plumber** separate topic wake", "ZulipPython");
+    await waitFor(() => turns.some((t) => t.text.includes("separate topic wake")), "the separate nudge after release");
     expect(sessionOf(second).state.wakes.filter((w) => w.kind === "peer")).toHaveLength(3);
   });
 });
