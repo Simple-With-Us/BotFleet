@@ -2208,6 +2208,14 @@ struct MacMessageBubbleView: View {
                     }
                     .replyMarkdownExporter(document: $replyMarkdownDocument)
                     .onChange(of: target) { _, _ in replyMarkdownDocument = nil }
+                if let selection = message.dispatchedModel {
+                    Text("Dispatched Model · \(selection.model) (\(selection.instanceId))")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 13)
+                        .accessibilityLabel("Dispatched Model \(selection.model), Engine Instance \(selection.instanceId)")
+                }
                 if let reference = MacSavedRecording(message: message, target: target) {
                     MacSavedRecordingRow(reference: reference)
                         .padding(.horizontal, isUser ? 11 : 13)
