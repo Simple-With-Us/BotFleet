@@ -19574,8 +19574,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       if (method === "POST" && action === "/stop") {
         if (!isJobActive(job)) return json(res, 409, { error: "the job already ended", job });
-        // A 409 means the job already ended to older clients.  Keep a refusal
-        // distinct even if the controller still reports the same active job.
+        // Older clients treat a 409 as a completed job, so keep a refused stop distinct.
         const decision = await jobRegistry.requestOwnerStop(jobId);
         if (!decision.ok || !decision.job) {
           return json(res, 422, { accepted: false, error: "The computer could not confirm this stop request." });
