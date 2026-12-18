@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -3542,6 +3543,15 @@ describe("harness HTTP API", () => {
         );
       }, { timeout: 5_000 }).toBe(true);
 
+      const transcript = await api("GET", `/api/threads/${room.threadId}/messages?limit=200`);
+      const approval = transcript.body.messages.find(
+        (message: { card?: { requestId?: string } }) => message.card?.requestId === "fallback-room-approval",
+      );
+      const scopedURL = `/api/threads/${room.threadId}/respond?expectedQuestionId=${encodeURIComponent(approval.id)}`;
+      expect((await api("POST", scopedURL, {
+        requestId: "fallback-room-approval", behavior: "answer", message: "Blue",
+      })).status).toBe(409);
+
       const roomGrant = await api("POST", `/api/bots/${bot.id}/always-allow`, {
         allowKey: "Bash:echo", threadId: room.threadId, requestId: "fallback-room-approval",
       });
@@ -4537,6 +4547,80 @@ describe("harness HTTP API", () => {
     });
     expect(nothing.status).toBe(404);
   });
+
+  it("binds a scoped question answer to the displayed card when the provider reuses a request ID", async () => {
+    const claude = (await api("GET", "/api/instances")).body.instances.find(
+      (instance: { instanceId: string }) => instance.instanceId === "claude",
+    );
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const route = `/api/threads/${bot.threadId}/respond`;
+    const transcript = `/api/threads/${bot.threadId}/messages?limit=200`;
+    const requestId = "scoped-question-fixture";
+    const answer = { requestId, behavior: "answer", message: "Blue" };
+    const scopedRoute = (id: string) => `${route}?expectedQuestionId=${encodeURIComponent(id)}`;
+    const askSummary = async (subtitle: string): Promise<{ id: string; card: { answered?: string } } | undefined> =>
+      (await api("GET", transcript)).body.messages.find(
+        (message: { card?: { requestId?: string; subtitle?: string } }) =>
+          message.card?.requestId === requestId && message.card.subtitle === subtitle,
+      );
+    const brokerAnswers: { id: string; behavior: string; message: string }[] = [];
+    let socket: Socket | undefined;
+    try {
+      expect((await api("PATCH", `/api/bots/${bot.id}`, {
+        modelSelection: { instanceId: "claude", model: claude.models.default },
+      })).status).toBe(200);
+      rmSync(fakeClaudeDump, { force: true });
+      expect((await api("POST", `/api/bots/${bot.id}/messages`, { text: "Hold this question test open" })).status).toBe(202);
+      await expect.poll(() => existsSync(fakeClaudeDump), { timeout: 5_000 }).toBe(true);
+      const dump = JSON.parse(readFileSync(fakeClaudeDump, "utf8")) as {
+        mcpConfig: { mcpServers: { botfleet: { args: string[] } } };
+      };
+      socket = await connectSocket(dump.mcpConfig.mcpServers.botfleet.args[1]);
+      createInterface({ input: socket }).on("line", (line) => brokerAnswers.push(JSON.parse(line)));
+      const ask = async (question: string) => {
+        socket!.write(JSON.stringify({
+          t: "ask", kind: "question", id: requestId, tool: "ask_user",
+          input: { question, choices: ["Blue", "Green"] },
+        }) + "\n");
+        await expect.poll(() => askSummary(question), { timeout: 5_000 }).toBeDefined();
+        return (await askSummary(question))!;
+      };
+
+      const first = await ask("First question");
+      expect((await api("POST", `${scopedRoute(first.id)}&expectedQuestionId=${first.id}`, answer)).status).toBe(400);
+      expect((await api("POST", `${route}?expectedQuestionId=`, answer)).status).toBe(400);
+      for (const message of [undefined, 7, "   ", { text: "Blue" }]) {
+        expect((await api("POST", scopedRoute(first.id), { ...answer, message })).status).toBe(400);
+      }
+      expect((await api("POST", scopedRoute(first.id), { ...answer, requestId: 7 })).status).toBe(400);
+      expect((await api("POST", scopedRoute(first.id), { ...answer, behavior: "allow" })).status).toBe(400);
+      expect((await api("POST", scopedRoute(first.id), { ...answer, requestId: "other-request" })).status).toBe(409);
+      expect(await api("POST", scopedRoute(first.id), answer)).toEqual({
+        status: 200, body: { ok: true, outcome: "answered" },
+      });
+      await expect.poll(() => brokerAnswers).toMatchObject([{ id: requestId, behavior: "answer", message: "Blue" }]);
+      expect((await askSummary("First question"))?.card.answered).toBe("answer");
+
+      const replacement = await ask("Replacement question");
+      expect(replacement.id).not.toBe(first.id);
+      const before = (await api("GET", transcript)).body;
+      expect((await api("POST", scopedRoute(first.id), answer)).status).toBe(409);
+      expect((await api("GET", transcript)).body).toEqual(before);
+      expect((await askSummary("Replacement question"))?.card.answered).toBeUndefined();
+      expect(await api("POST", scopedRoute(replacement.id), { ...answer, message: "Green" })).toEqual({
+        status: 200, body: { ok: true, outcome: "answered" },
+      });
+      await expect.poll(() => brokerAnswers).toMatchObject([
+        { id: requestId, behavior: "answer", message: "Blue" },
+        { id: requestId, behavior: "answer", message: "Green" },
+      ]);
+      expect((await api("POST", scopedRoute(replacement.id), answer)).status).toBe(409);
+    } finally {
+      socket?.destroy();
+      await api("POST", `/api/bots/${bot.id}/interrupt`, { threadId: bot.threadId });
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  }, 30_000);
 
   it("approves all pending approvals for a thread or bot", async () => {
     const listRes = await api("GET", "/api/bots");
@@ -5680,6 +5764,15 @@ describe("harness HTTP API", () => {
         routineRequest: { botId: bot.id, threadId: bot.threadId },
       });
       expect(card?.card.answered).toBeUndefined();
+
+      const scopedURL = `/api/threads/${bot.threadId}/respond?expectedQuestionId=${encodeURIComponent(card.id)}`;
+      expect((await api("POST", scopedURL, {
+        requestId: proposal.requestId,
+        behavior: "answer",
+        message: "Blue",
+      })).status).toBe(409);
+      expect((await api("GET", "/api/routines")).body.routines
+        .filter((routine: { botId: string }) => routine.botId === bot.id)).toEqual([]);
 
       const confirmed = await api("POST", `/api/threads/${bot.threadId}/respond`, {
         requestId: proposal.requestId,

@@ -3947,13 +3947,28 @@ async function answerRequest(
   behavior: "allow" | "deny" | "answer",
   message?: string,
   decidedFor?: { id: string; name: string },
+  expectedQuestionId?: string,
 ): Promise<RequestOutcome> {
+  const requestKey = `${threadId}:${requestId}`;
+  if (expectedQuestionId !== undefined) {
+    // A scoped question belongs to its provider, never the permission broker.
+    // The provider settles it through request.resolved. Legacy cleanup after
+    // await could instead settle a new card that reused this request ID.
+    if (askMessageByRequest.get(requestKey) !== expectedQuestionId) return "unavailable";
+    const ownerInstance = askInstanceByRequest.get(requestKey);
+    const instance = ownerInstance && registry.get(ownerInstance);
+    if (!instance) return "unavailable";
+    try {
+      return await instance.adapter.respondToRequest(threadId, requestId, { behavior, message });
+    } catch {
+      return "unavailable";
+    }
+  }
   // Snapshot the card BEFORE delivering the answer: a delivered answer
   // resolves the request synchronously through the fold, which consumes
   // the askMessageByRequest entry — by the time the await returns, nobody
   // remembers which tool this requestId was about.
   const thread = store.messagesFor(threadId);
-  const requestKey = `${threadId}:${requestId}`;
   const cardMessageId = askMessageByRequest.get(requestKey);
   // The map is an in-flight optimization and disappears on restart; the
   // durable transcript still carries the request id and its audit metadata.
@@ -18073,6 +18088,25 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const threadId = m[1];
       const body = await readBody(req);
       const behavior = requestBehavior(body.behavior);
+      const expectedQuestionIds = url.searchParams.getAll("expectedQuestionId");
+      if (expectedQuestionIds.length > 0) {
+        const [expectedQuestionId] = expectedQuestionIds;
+        const { requestId } = body;
+        if (expectedQuestionIds.length !== 1 || !expectedQuestionId?.trim() ||
+            behavior !== "answer" || typeof requestId !== "string" || !requestId.trim() ||
+            typeof body.message !== "string" || !body.message.trim()) {
+          return json(res, 400, { error: "a scoped answer requires one question ID, a request ID and an answer" });
+        }
+        const stale = { error: "this question is no longer waiting for an answer" };
+        if (askMessageByRequest.get(`${threadId}:${requestId}`) !== expectedQuestionId) return json(res, 409, stale);
+        const pending = store.activePath(threadId).filter(({ role, kind, card }) =>
+          role === "bot" && kind === "options" && card?.requestId === requestId &&
+          card.tool === undefined && !card.routineRequest && card.answered === undefined && !card.dismissed,
+        );
+        if (pending.length !== 1 || pending[0]?.id !== expectedQuestionId) return json(res, 409, stale);
+        const outcome = await answerRequest(threadId, "", requestId, behavior, body.message, undefined, expectedQuestionId);
+        return outcome === "answered" ? json(res, 200, { ok: true, outcome }) : json(res, 409, stale);
+      }
       if (!behavior) return json(res, 400, { error: "behavior must be allow, deny, or answer" });
       const requestId = String(body.requestId);
       const routineCard = store.messagesFor(threadId).find(
