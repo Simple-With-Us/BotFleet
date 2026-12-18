@@ -70,6 +70,21 @@ struct MacVoiceSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                GroupBox("Message Audio") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Picker("Playback Speed", selection: $session.messagePlaybackSpeed) {
+                            ForEach(MessagePlaybackSpeed.allCases, id: \.self) { speed in
+                                Text(speed.displayTitle).tag(speed)
+                            }
+                        }
+                        Text("For generated voice clips and saved recordings on this Mac.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 GroupBox("Hosted & System Voices") {
                     VStack(alignment: .leading, spacing: 10) {
                         if session.availableVoices.isEmpty {

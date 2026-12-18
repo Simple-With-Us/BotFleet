@@ -30,11 +30,13 @@ final class MacClipPlayer: ObservableObject {
 
     /// Plays the clip,  and stops the one that was playing.
     @discardableResult
-    func play(_ data: Data, index: Int) -> Bool {
+    func play(_ data: Data, index: Int, speed: MessagePlaybackSpeed) -> Bool {
         stop()
         do {
             let clip = try AVAudioPlayer(data: data)
             clip.delegate = finish
+            clip.enableRate = true
+            clip.rate = speed.rate
             guard clip.play() else { return false }
             player = clip
             playingIndex = index
@@ -42,6 +44,10 @@ final class MacClipPlayer: ObservableObject {
         } catch {
             return false
         }
+    }
+
+    func setSpeed(_ speed: MessagePlaybackSpeed) {
+        player?.rate = speed.rate
     }
 
     /// Stops the clip that is playing.
@@ -92,7 +98,10 @@ struct MacSavedRecordingRow: View {
             let data = await session.savedRecordingData(for: reference)
             guard !Task.isCancelled, self.request == request else { return }
             self.request = nil
-            unavailable = data.map { !player.play($0, index: 0) } ?? true
+            unavailable = data.map { !player.play($0, index: 0, speed: session.messagePlaybackSpeed) } ?? true
+        }
+        .onChange(of: session.messagePlaybackSpeed) { _, speed in
+            player.setSpeed(speed)
         }
         .onChange(of: reference) { _, _ in reset() }
         .onChange(of: session.composerTarget) { _, _ in reset() }
@@ -132,6 +141,9 @@ struct MacVoiceClipRow: View {
                 .help("Play this reply out loud")
             }
         }
+        .onChange(of: session.messagePlaybackSpeed) { _, speed in
+            player.setSpeed(speed)
+        }
     }
 
     private func toggle(_ index: Int) async {
@@ -144,6 +156,6 @@ struct MacVoiceClipRow: View {
             messageId: messageId,
             index: index
         ) else { return }
-        player.play(data, index: index)
+        player.play(data, index: index, speed: session.messagePlaybackSpeed)
     }
 }

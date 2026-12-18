@@ -75,6 +75,24 @@ struct SettingsView: View {
                 }
             }
 
+            Section {
+                Picker(selection: $session.messagePlaybackSpeed) {
+                    ForEach(MessagePlaybackSpeed.allCases, id: \.self) { speed in
+                        Text(speed.displayTitle).tag(speed)
+                    }
+                } label: {
+                    Label {
+                        Text("Playback Speed")
+                    } icon: {
+                        SettingsIcon(symbol: "speedometer", color: .blue)
+                    }
+                }
+            } header: {
+                Text("Message Audio")
+            } footer: {
+                Text("Applies to voice clips and saved recordings on this device.")
+            }
+
             if session.supportsMacHostControls {
                 MacUpdateSection()
             }

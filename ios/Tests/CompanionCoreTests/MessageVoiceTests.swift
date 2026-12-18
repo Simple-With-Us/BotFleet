@@ -2,6 +2,39 @@ import Foundation
 import XCTest
 @testable import CompanionCore
 
+final class MessagePlaybackSpeedTests: XCTestCase {
+    func testMissingAndInvalidValuesUseNormalSpeed() throws {
+        let suite = "MessagePlaybackSpeedTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertNil(defaults.object(forKey: MessagePlaybackSpeed.defaultsKey))
+        XCTAssertEqual(MessagePlaybackSpeed.load(from: defaults), .normal)
+        XCTAssertEqual(MessagePlaybackSpeed.normal.rate, 1)
+
+        for invalid in ["0", "9", "NaN", "1.6"] {
+            defaults.set(invalid, forKey: MessagePlaybackSpeed.defaultsKey)
+            XCTAssertEqual(MessagePlaybackSpeed.load(from: defaults), .normal)
+        }
+        defaults.set(true, forKey: MessagePlaybackSpeed.defaultsKey)
+        XCTAssertEqual(MessagePlaybackSpeed.load(from: defaults), .normal)
+    }
+
+    func testPresetsRoundTripThroughDeviceDefaults() throws {
+        let suite = "MessagePlaybackSpeedTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let presets = MessagePlaybackSpeed.allCases
+        XCTAssertEqual(presets.map(\.rate), [0.75, 1, 1.25, 1.5, 1.75, 2])
+        for speed in presets {
+            speed.save(to: defaults)
+            let reopenedDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            XCTAssertEqual(MessagePlaybackSpeed.load(from: reopenedDefaults), speed)
+        }
+    }
+}
+
 private final class VoiceRequestStub: URLProtocol {
     static var status = 200
     static var responseBody = Data()
