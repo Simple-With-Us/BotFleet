@@ -75,10 +75,10 @@ public struct LiveActivityApprovalTarget: Sendable {
         )
     }
 
-    init?(pairingID: String, botID: String, threadID: String, requestID: String, approve: Bool) {
+    init?(pairingID: String, botID: String, threadID: String, requestID: String, approve: Bool, messageID: String? = nil) {
         self.init(
             pairingID: pairingID, botID: botID, threadID: threadID, requestID: requestID,
-            choice: approve ? "Approve" : "Deny", isPermission: true, messageID: nil,
+            choice: approve ? "Approve" : "Deny", isPermission: true, messageID: messageID,
             verdict: approve ? .allow : .deny
         )
     }
