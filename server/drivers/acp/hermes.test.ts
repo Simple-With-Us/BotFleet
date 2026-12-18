@@ -1,14 +1,17 @@
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { recordEvents } from "../../testing/events.ts";
 import { removeTempDir } from "../../testing/cleanup.ts";
 import {
   HERMES_CONFIG_MODEL_ID,
   HERMES_BOTFLEET_SCREENSHOT_COMPAT,
   HERMES_BOTFLEET_SCREENSHOT_COMPAT_MODEL,
   bindHermesScreenshotCompat,
+  HermesAgentDriver,
   hermesAcpModelId,
   hermesConfiguredModel,
 } from "./hermes.ts";
@@ -57,6 +60,44 @@ describe("hermesConfiguredModel", () => {
     if (cfg !== undefined) writeFileSync(join(h, "config.yaml"), cfg);
     return { HERMES_HOME: h };
   };
+
+  it("applies the advertised context size to the session before sending", async () => {
+    const { HERMES_HOME } = home("", "model:\n  provider: openrouter\n  default: other\n");
+    const model = "openrouter:anthropic/claude-sonnet-4.6[1m]";
+    const dump = join(HERMES_HOME, "hermes-acp.json");
+    const instance = await HermesAgentDriver.create({
+      instanceId: "hermes",
+      displayName: "Hermes",
+      environment: {
+        HOME: dirname(HERMES_HOME),
+        HERMES_HOME,
+        FAKE_ACP_SESSION_MODELS: `openrouter:other,${model}`,
+        FAKE_ACP_DUMP: dump,
+        FAKE_ACP_RPC_DUMP: `${dump}.rpc.json`,
+      },
+      enabled: true,
+      config: { cli: fileURLToPath(new URL("../../testing/fake-acp-cli.ts", import.meta.url)), fullAuto: false },
+    });
+    const recorder = recordEvents(instance.adapter);
+    try {
+      expect(instance.models.options.some((option) => option.id === model)).toBe(true);
+      await instance.adapter.sendTurn({ threadId: "hermes-size", text: "hello", model });
+      await recorder.until((event) => event.type === "turn.completed");
+      const methods: string[] = JSON.parse(readFileSync(`${dump}.rpc.json`, "utf8"));
+      expect(methods.filter((m) => m === "session/set_model" || m === "session/prompt")).toEqual([
+        "session/set_model",
+        "session/prompt",
+      ]);
+      const calls = JSON.parse(readFileSync(`${dump}.config.json`, "utf8"));
+      expect(calls).toContainEqual({
+        method: "session/set_model",
+        params: { sessionId: "fake-acp-session", modelId: model },
+      });
+    } finally {
+      recorder.stop();
+      await instance.dispose();
+    }
+  });
 
   it("offers the configured model when a hosted key is set", () => {
     const env = home("OPENROUTER_API_KEY=sk-or-v1-test\n", "model:\n  default: anthropic/claude-opus-4.6\n");
@@ -205,6 +246,18 @@ describe("hermesAcpModelId", () => {
     );
   });
 
+  it.each(["[1m]", "[128K]", "[200k]", "[1000000]"])("keeps a terminal context size %s exactly", (size) => {
+    const id = `openrouter:vendor/long-model:extended${size}`;
+    expect(hermesAcpModelId(id)).toBe(id);
+  });
+
+  it.each(["[]", "[0]", "[k]", "[1m][2k]", "[1m]more", "[long]", " [1m]", "[+1k]", "[1m\n]"])(
+    "rejects a malformed context suffix %j",
+    (suffix) => {
+      expect(hermesAcpModelId(`openrouter:vendor/model${suffix}`)).toBeNull();
+    },
+  );
+
   it("still maps local inject ids to Hermes' custom:<host>:<model> form", () => {
     expect(hermesAcpModelId("ollama::llama3")).toBe("custom:ollama:llama3");
   });
@@ -215,5 +268,5 @@ describe("hermesAcpModelId", () => {
 
   it("returns null for a bare word that names no provider", () => {
     expect(hermesAcpModelId("gpt-5")).toBeNull();
-});
+  });
 });
