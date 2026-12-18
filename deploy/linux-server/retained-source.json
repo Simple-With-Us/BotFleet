@@ -1563,6 +1563,7 @@
     {"path":"server/runtime/types.ts","category":"runtime","reason":"Import from server/runtime/runtime.ts"},
     {"path":"server/schema.ts","category":"runtime","reason":"Import from server/auto-review.ts"},
     {"path":"server/scoped-conversation-actions.ts","category":"runtime","reason":"Import from server/index.ts"},
+    {"path":"server/scoped-room-edit.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/screen-poller.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/seat-prompt.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"server/secret-map.ts","category":"runtime","reason":"Import from server/index.ts"},

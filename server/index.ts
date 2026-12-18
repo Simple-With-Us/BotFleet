@@ -579,6 +579,7 @@ import {
   type Message,
   type TaskRecord,
 } from "./store.ts";
+import { compareScopedRoomEdit, scopedRoomEditSchema } from "./scoped-room-edit.ts";
 import * as tts from "./tts/index.ts";
 import { speechUsageTotals } from "./tts/usage.ts";
 import { handleXaiSttRoutes, voiceIsOff, VOICE_OFF_ERROR } from "./stt/routes.ts";
@@ -3609,18 +3610,22 @@ function groupIsWorking(group: GroupRecord): boolean {
   return Boolean(group.busyBotId) || Boolean(groupTurnOperations.get(group.id)?.size);
 }
 
-function publicGroupState(group: GroupRecord) {
+function publicGroupMemberIds(group: GroupRecord): string[] {
   // Direct-message channels are a fixed pair, including in tests that seed
   // ids that are not live bots.  Only real rooms drop leftover ghosts.
-  const memberIds = group.dm
+  return group.dm
     ? group.memberIds
     : group.memberIds.filter((id) => store.bot(id));
+}
+
+function publicGroupState(group: GroupRecord) {
   const tasks = group.dm ? undefined : store.groupTasks(group.id).map(wireGroupTask);
   return {
     ...group,
-    memberIds,
+    memberIds: publicGroupMemberIds(group),
     supportsFileComments: true,
     supportsScopedMessagePins: true,
+    supportsScopedRoomEdits: group.dm ? undefined : true,
     working: groupIsWorking(group),
     workingThreadIds: [...new Set(Array.from(groupTurnOperations.get(group.id) ?? [], (operation) => operation.threadId))],
     ...(tasks ? { tasks } : {}),
@@ -16129,6 +16134,26 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       }
       const existing = store.group(m[1]);
       if (!existing) return json(res, 404, { error: "no such room" });
+      if (Object.hasOwn(body, "roomEdit")) {
+        const parsed = scopedRoomEditSchema.safeParse(body);
+        if (!parsed.success) return json(res, 400, { error: "invalid scoped room edit" });
+        if (existing.dm) return json(res, 400, { error: "direct-message channels cannot use scoped room edits" });
+        if (channelTaskBlocked(existing)) {
+          return json(res, 409, { error: "this channel is working or waiting on you — finish that turn first" });
+        }
+        const checked = compareScopedRoomEdit(
+          parsed.data.roomEdit,
+          { ...existing, memberIds: publicGroupMemberIds(existing) },
+          (id) => {
+            const bot = store.bot(id);
+            return Boolean(bot && !bot.hidden && !botIsOff(bot));
+          },
+        );
+        if (!checked.ok) return json(res, checked.status, { error: checked.error });
+        const group = store.patchGroup(existing.id, checked.patch);
+        if (!group) return json(res, 404, { error: "no such room" });
+        return json(res, 200, { group: publicGroupState(group) });
+      }
       if (
         channelTaskBlocked(existing) &&
         (body.memberIds !== undefined || body.defaultResponder !== undefined || body.bulletin !== undefined)

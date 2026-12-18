@@ -1,0 +1,89 @@
+import Foundation
+
+/// A change to one setting of the hosted Room visible when the menu opened.
+/// Send only its original value and the fields needed to identify that Room.
+public enum HostedRoomChange: Sendable {
+    case rename(String)
+    case responder(GroupResponder)
+
+    public static func isAvailable(in room: Room) -> Bool {
+        room.supportsScopedRoomEdits == true && !room.isBotToBot &&
+            BotOrganize.isMessageId(room.id) && BotOrganize.isMessageId(room.threadId) &&
+            room.createdAt.isFinite
+    }
+
+    private func sameRoom(_ room: Room, _ original: Room) -> Bool {
+        Self.isAvailable(in: room) && Self.isAvailable(in: original) &&
+            room.id.utf8.elementsEqual(original.id.utf8) &&
+            room.threadId.utf8.elementsEqual(original.threadId.utf8) &&
+            room.createdAt == original.createdAt
+    }
+
+    private func sameMembers(_ room: Room, _ original: Room) -> Bool {
+        room.memberIds.elementsEqual(original.memberIds) { $0.utf8.elementsEqual($1.utf8) }
+    }
+
+    private func sameResponder(_ a: GroupResponder, _ b: GroupResponder) -> Bool {
+        guard a.kind == b.kind else { return false }
+        switch (a.botId, b.botId) {
+        case (nil, nil): return true
+        case (let lhs?, let rhs?): return lhs.utf8.elementsEqual(rhs.utf8)
+        default: return false
+        }
+    }
+
+    /// Check the live event stream again before dispatch and after the reply.
+    public func isCurrent(in room: Room, original: Room) -> Bool {
+        guard sameRoom(room, original) else { return false }
+        switch self {
+        case .rename: return room.name.utf8.elementsEqual(original.name.utf8)
+        case .responder:
+            return sameMembers(room, original) && sameResponder(room.defaultResponder, original.defaultResponder)
+        }
+    }
+
+    public func isConfirmed(by room: Room, original: Room) -> Bool {
+        guard sameRoom(room, original) else { return false }
+        switch self {
+        case .rename(let name): return room.name.utf8.elementsEqual(name.utf8)
+        case .responder(let choice):
+            return sameMembers(room, original) && sameResponder(room.defaultResponder, choice)
+        }
+    }
+
+    struct Payload: Encodable {
+        let threadId: String
+        let createdAt: Double
+        var expectedName: String?
+        var name: String?
+        var expectedMemberIds: [String]?
+        var expectedDefaultResponder: GroupResponder?
+        var defaultResponder: GroupResponder?
+    }
+
+    func payload(for room: Room) throws -> Payload {
+        guard Self.isAvailable(in: room), !room.isWorking else {
+            throw APIError.transport("This Room can’t be edited right now.")
+        }
+        var body = Payload(threadId: room.threadId, createdAt: room.createdAt)
+        switch self {
+        case .rename(let name):
+            guard !name.isEmpty, name.utf16.count <= 100, !name.utf8.contains(0),
+                  name == name.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                throw APIError.transport("Use a Room name of 1 to 100 characters.")
+            }
+            body.expectedName = room.name
+            body.name = name
+        case .responder(let choice):
+            switch (choice.kind, choice.botId) {
+            case ("everyone", nil), ("mentions", nil): break
+            case ("member", let id?) where room.memberIds.contains(where: { $0.utf8.elementsEqual(id.utf8) }): break
+            default: throw APIError.transport("Choose a current member of this Room.")
+            }
+            body.expectedMemberIds = room.memberIds
+            body.expectedDefaultResponder = room.defaultResponder
+            body.defaultResponder = choice
+        }
+        return body
+    }
+}
