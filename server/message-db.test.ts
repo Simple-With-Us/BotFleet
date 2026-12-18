@@ -250,6 +250,19 @@ describe("message-db", () => {
     expect(store.hasPendingRoomRequest("flat-room")).toBe(false);
   });
 
+  it.each([
+    { answered: false }, { answered: null }, { dismissed: 0 }, { dismissed: null },
+    { answered: "", dismissed: false }, { answered: [] }, { dismissed: "false" },
+  ])("keeps a valid room request pending without a confirmed decision %j", (flags) => {
+    const file = legacy("open-room");
+    const store = new Store(selection);
+    const card = { requestId: "ask", options: ["Continue"], ...flags };
+    writeFileSync(file, JSON.stringify([{ id: "request", kind: "options", card }]));
+    expect(store.hasPendingRoomRequest("open-room")).toBe(true);
+    writeFileSync(file, JSON.stringify([{ id: "request", kind: "options", card: { ...card, dismissed: true } }]));
+    expect(store.hasPendingRoomRequest("open-room")).toBe(false);
+  });
+
   it("checks legacy card fields and invalidates the probe when a transcript is replaced", () => {
     const file = legacy("changed-room");
     const store = new Store(selection);
@@ -257,8 +270,7 @@ describe("message-db", () => {
     const pending = { id: "request", kind: "options", card };
     writeFileSync(file, JSON.stringify([
       { ...pending, card: { ...card, requestId: ["ask"] } },
-      { ...pending, card: { ...card, dismissed: 0 } },
-      { ...pending, card: { ...card, answered: false } },
+      { ...pending, card: { ...card, requestId: " " } },
     ]));
     expect(store.hasPendingRoomRequest("changed-room")).toBe(false);
     const contents = JSON.stringify([pending]);

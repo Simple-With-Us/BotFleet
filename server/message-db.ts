@@ -399,14 +399,17 @@ export function hasThreadRows(threadId: string): boolean {
 }
 
 const LegacyRoomTranscript = z.object({ messages: z.unknown() });
-const PendingRoomRequestSchema = z.object({
+export const PendingRoomRequestSchema = z.object({
   kind: z.literal("options"),
   card: z.object({
     requestId: z.string().trim().min(1),
-    answered: z.string().optional(),
-    dismissed: z.boolean().optional(),
+    // Keep an identifiable request open unless a decision was actually recorded.
+    // Older transcripts can store false or null in an unanswered field.
+    answered: z.string().trim().optional().catch(undefined),
+    dismissed: z.boolean().optional().catch(false),
   }),
 });
+export type PendingRoomRequest = z.infer<typeof PendingRoomRequestSchema>;
 
 export function isPendingRoomRequest(message: unknown): boolean {
   // Avoid running a schema for every ordinary text row on a warm thread.
