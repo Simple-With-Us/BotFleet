@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import { draftFromReply } from "./context-injection.ts";
-import { buildTurnPrompt, exportMessageSpeaker, promptWithReply, replyExcerpt, transcriptText } from "./replies.ts";
+import {
+  buildTurnPrompt, exportMessageSpeaker, markdownWithAttachmentNames, promptWithReply, replyExcerpt, transcriptText,
+} from "./replies.ts";
 import type { FileComment } from "../shared/file-comment.ts";
 import type { Message } from "./store.ts";
 
@@ -44,6 +46,48 @@ describe("flat replies", () => {
     expect(transcriptText(reply, new Map([[target.id, target]]), "Milind")).toBe(
       "[replying to Assistant: “Original answer”]\nWhy?",
     );
+  });
+});
+
+describe("Markdown attachment names", () => {
+  it("replaces isolated blocks without changing Unicode, line endings, or surrounding whitespace", () => {
+    const heading = "  ## Cafe\u0301 🧪\r\n\r\n";
+    const tail = "\r\nA [link](https://example.test/guide).  \r\n\r\n";
+    const source = heading + [
+      '<attached-file path="/fixture/private/first.pdf" />  \r\n',
+      '<attached-image path="C:\\fixture\\private\\screenshot.png"/>\t\r\n',
+      '<attached-file path="/api/attachments/日本語.pdf" >\r\n',
+    ].join("") + tail;
+    expect(markdownWithAttachmentNames(source)).toBe(heading + "first.pdf  \r\nscreenshot.png\t\r\n日本語.pdf\r\n" + tail);
+  });
+
+  it("keeps literal examples inside fences, indentation, prose, comments and pasted text", () => {
+    const marker = '<attached-file path="/example/docs/sample.pdf" />';
+    const example = [
+      `   \`\`\`\`markdown\r\n\`\`\`\r\n\r\n${marker}\r\n\r\n\`\`\`\`\r\n\r\n`,
+      `~~~xml\n${marker}\n~~~\n\n`,
+      `    ${marker}\n\n`,
+      `The literal \`${marker}\` is an example.\n\n`,
+      `Ordinary prose\n${marker}\n\n`,
+      `${marker}\nMore prose in the same block.\n\n`,
+      `<!-- example\n\n${marker}\n\n-->\n\n`,
+      `<pre>\n\n${marker}\n\n</pre>\n\n`,
+      `<pasted-text index="1">\n\n${marker}\n\n</pasted-text>\n\n`,
+    ].join("");
+    expect(markdownWithAttachmentNames(example + marker)).toBe(example + "sample.pdf");
+  });
+
+  it("escapes Markdown filenames and suppresses a marker without a usable basename", () => {
+    const source = '<attached-file path="/private/Cafe\u0301 👩‍💻 &amp; [draft]&#10;copy.md" />\n'
+      + '<attached-file path="/private/" />';
+    expect(markdownWithAttachmentNames(source)).toBe("Cafe\u0301 👩‍💻 \\& \\[draft\\] copy.md\n[attachment]");
+  });
+
+  it("does not partially rewrite a mixed or malformed block and resumes at the next block", () => {
+    const example = '<attached-file path="/example/docs/sample.pdf" />\n'
+      + '<attached-file unsupported="/example/docs/another.pdf" />\n\n';
+    const source = example + '<attached-image path="/fixture/actual.png" />';
+    expect(markdownWithAttachmentNames(source)).toBe(example + "actual.png");
   });
 });
 

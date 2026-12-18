@@ -19,6 +19,7 @@
 // that only exist while it works: the live reply, the typing caret, and the
 // composer's Stop.  `-chat-fixture-settled` ends the turn instead, for the
 // idle screen.
+// Add `-chat-fixture-question` to show a pending question with preset choices.
 //
 // `-chat-fixture-code` seeds a short thread instead, ending on a code block
 // with a line long enough to scroll sideways, plus a failed tool call — the
@@ -189,6 +190,15 @@ enum ChatFixture {
             "tool": "upload",
             "answered": "Not yet",
         ])
+
+        if arguments.contains("-chat-fixture-question") {
+            add(role: "bot", kind: "options", card: [
+                "title": "What Should the Release Be Called?",
+                "subtitle": "Choose a name below or type your own.",
+                "options": ["Spring", "Summer", "The Next Release"],
+                "requestId": "fixture-pending-question",
+            ])
+        }
 
         // Keep the keyboard fixture settled so XCTest can wait for the app to idle.
         if !firstKeystrokeProbe {

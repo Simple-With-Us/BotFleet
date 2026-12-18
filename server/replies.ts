@@ -1,6 +1,6 @@
 import type { Message } from "./store.ts";
 import { draftFromReply, type InjectionDraft } from "./context-injection.ts";
-import { fileCommentBlock, type FileComment } from "../shared/file-comment.ts";
+import { fileCommentBlock, referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 
 const MAX_REPLY_EXCERPT = 900;
 
@@ -24,6 +24,91 @@ export function exportMessageSpeaker(message: Message, userName: string, botName
   if (message.role === "user") return userName;
   if (message.role === "system") return "Scheduled Run";
   return message.from?.name ?? botName ?? "Bot";
+}
+
+function markdownAttachmentName(tag: string): string {
+  const [path] = referencedFilePaths([tag]);
+  const name = path?.split(/[\\/]/).at(-1);
+  if (!name || name === "." || name === "..") return "[attachment]";
+  return name
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ")
+    .replace(/[\\`*_{}[\]<>#!|~&]/g, "\\$&");
+}
+
+/** Match the Apple reply export: only unindented, standalone attachment
+ * blocks become display names, preserving code examples and spacing. */
+export function markdownWithAttachmentNames(value: string): string {
+  const text = String(value);
+  if (!text.includes("<attached-")) return text;
+  const parts = text.split(/(\r\n|[\r\n\u0085\u2028\u2029])/);
+  const markers: Array<{ index: number; tag: string; spacing: string }> = [];
+  let acceptsMarkers = true;
+  let fence: string | undefined;
+  let inComment = false;
+  let rawClose: string | undefined;
+  const replaceBlock = () => {
+    for (const { index, tag, spacing } of markers) parts[index] = markdownAttachmentName(tag) + spacing;
+    markers.length = 0;
+  };
+
+  for (let index = 0; index < parts.length; index += 2) {
+    const line = parts[index]!;
+    const delimiter = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (delimiter && delimiter[1]![0] === fence[0] && delimiter[1]!.length >= fence.length &&
+          /^[ \t]*$/.test(delimiter[2]!)) fence = undefined;
+      continue;
+    }
+    if (rawClose) {
+      if (line.toLowerCase().includes(rawClose)) rawClose = undefined;
+      continue;
+    }
+
+    const raw = !inComment && /^ {0,3}<(pre|script|style|textarea|pasted-text)(?:[ \t>]|$)/i.exec(line);
+    if (raw) {
+      const closing = `</${raw[1]!.toLowerCase()}>`;
+      if (!line.toLowerCase().includes(closing)) rawClose = closing;
+    } else if (!inComment && delimiter && (delimiter[1]![0] !== "`" || !delimiter[2]!.includes("`"))) {
+      fence = delimiter[1]!;
+    } else if (inComment || /^ {0,3}<!--/.test(line)) {
+      const opening = line.lastIndexOf("<!--");
+      inComment = opening < 0 ? !line.includes("-->") : opening > line.lastIndexOf("-->");
+    } else if (/^[ \t]*$/.test(line)) {
+      replaceBlock();
+      acceptsMarkers = true;
+      continue;
+    } else if (acceptsMarkers) {
+      const marker = /^(<attached-(?:image|file) path="[^"<>]+"[ \t]*\/?>)([ \t]*)$/.exec(line);
+      if (marker) {
+        markers.push({ index, tag: marker[1]!, spacing: marker[2]! });
+        continue;
+      }
+    }
+    markers.length = 0;
+    acceptsMarkers = false;
+  }
+  replaceBlock();
+  return parts.join("");
+}
+
+export function exportTranscriptMarkdown(
+  title: string, messages: readonly Message[], userName: string, botName?: string,
+): string {
+  const lines = [`# ${markdownWithAttachmentNames(title)}`, ""];
+  for (const message of messages) {
+    if (message.kind === "text" && message.text) {
+      const speaker = markdownWithAttachmentNames(exportMessageSpeaker(message, userName, botName));
+      lines.push(`**${speaker}:**`, "", markdownWithAttachmentNames(message.text), "");
+    } else if (message.kind === "activity" && message.tool) {
+      lines.push(`> ${markdownWithAttachmentNames(message.tool.name)}`, "");
+    } else if (message.kind === "screen") {
+      lines.push("> [screen capture]", "");
+    } else if (message.kind === "options" && message.card) {
+      const answer = message.card.answered ? ` — answered: ${markdownWithAttachmentNames(message.card.answered)}` : "";
+      lines.push(`> ${markdownWithAttachmentNames(message.card.title)}${answer}`, "");
+    }
+  }
+  return lines.join("\n");
 }
 
 /** Add the reply relationship to a provider turn without altering the text

@@ -329,6 +329,7 @@ final class Session: ObservableObject {
     private var hostStateCache = CompanionHostStateCache()
     private var bridgeSendGeneration = 0
     @Published private var rejectedSendDrafts: [SendDestination: [RejectedSendDraft]] = [:]
+    let questionDrafts = PendingQuestionDraftStore<SendPairing>()
     private var queueCancellations: Set<QueueCancellation> = []
 
     private func resetChatCapabilities() {
@@ -472,7 +473,7 @@ final class Session: ObservableObject {
         let request: Int
     }
 
-    fileprivate struct SendPairing: Hashable, Sendable {
+    struct SendPairing: Hashable, Sendable {
         let id: String
         let generation: Int
         let bridgeGeneration: Int?
@@ -853,6 +854,7 @@ final class Session: ObservableObject {
             if client == nil, let connection { client = CompanionClient(connection: connection, token: stored) }
             pairingGeneration += 1
             rejectedSendDrafts.removeAll()
+            questionDrafts.removeAll()
             cancelPendingSettingsMutations()
             cachedInstances = []
             instanceRoster.reset()
@@ -1077,6 +1079,7 @@ final class Session: ObservableObject {
         pairingGeneration += 1
         hostStateCache = CompanionHostStateCache()
         rejectedSendDrafts.removeAll()
+        questionDrafts.removeAll()
         cancelPendingSettingsMutations()
         self.state = CompanionState()
         instanceDriverKinds = [:]
@@ -1198,6 +1201,7 @@ final class Session: ObservableObject {
         pairingGeneration += 1
         hostStateCache = CompanionHostStateCache()
         rejectedSendDrafts.removeAll()
+        questionDrafts.removeAll()
         cancelPendingSettingsMutations()
         resetAvatarCache()
         NotificationCoordinator.shared.setBadge(0)
@@ -1828,6 +1832,7 @@ final class Session: ObservableObject {
         revokeInactiveMacArtwork()
         hostStateCache.forget(pairingID: pairingID)
         rejectedSendDrafts = rejectedSendDrafts.filter { $0.key.pairing.id != pairingID }
+        questionDrafts.forget(pairingID: pairingID)
         if client?.connection.id == pairingID {
             state.pendingQueued.removeAll()
             state.consumedQueueIds.removeAll()
@@ -2875,6 +2880,88 @@ final class Session: ObservableObject {
             if isCurrentTranscriptRoute(target.route) { recordActionError(error) }
         }
         return false
+    }
+
+    typealias QuestionAnswerTarget = PendingQuestionDraftStore<SendPairing>.Key
+
+    private var questionDraftPairing: SendPairing? {
+#if DEBUG
+        // The simulated question has no client. Allow a local draft without
+        // creating any transport or granting an export or submission route.
+        if client == nil, let connection,
+           ProcessInfo.processInfo.arguments.contains("-store-preview"),
+           ProcessInfo.processInfo.arguments.contains("-chat-fixture-question") {
+            return SendPairing(id: connection.id, generation: pairingGeneration, bridgeGeneration: nil)
+        }
+#endif
+        guard let route = transcriptRoute, transcriptExportRosterAuthority == route.authority else { return nil }
+        return route.authority.pairing
+    }
+
+    func questionAnswerTarget(for chat: Chat, message: Message) -> QuestionAnswerTarget? {
+        guard let pairing = questionDraftPairing,
+              let question = PendingQuestionAnswer(
+                pairingID: pairing.id, threadID: chat.threadId, message: message
+              ) else { return nil }
+        return QuestionAnswerTarget(scope: pairing, question: question)
+    }
+
+    func questionDraft(for target: QuestionAnswerTarget) -> PendingQuestionAnswer.Draft {
+        questionDrafts.draft(for: target)
+    }
+
+    func setQuestionDraft(_ text: String, for target: QuestionAnswerTarget) {
+        guard holdsSendPairing(target.scope), questionDraftPairing == target.scope,
+              target.scope.id.utf8.elementsEqual(target.question.pairingID) else { return }
+        questionDrafts.setText(text, for: target)
+    }
+
+    func answerQuestion(_ choice: String, chat: Chat, target: QuestionAnswerTarget, routeGeneration: Int) async {
+        guard chatRouteGeneration == routeGeneration, let route = transcriptRoute,
+              route.authority.pairing == target.scope,
+              let client, client.connection.id.utf8.elementsEqual(target.question.pairingID),
+              target.question.threadID.elementsEqual(chat.threadId.utf8),
+              !choice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+        func currentPendingQuestion() -> Bool {
+            guard chatRouteGeneration == routeGeneration, isCurrentTranscriptRoute(route),
+                  transcriptExportRosterAuthority == route.authority,
+                  !questionDrafts.hasConflict(for: target) else { return false }
+            let leaf: String?
+            switch chat {
+            case .bot(let displayed):
+                guard let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(displayed.id.utf8) }),
+                      bot.threadId.utf8.elementsEqual(target.question.threadID),
+                      state.viewingThreadId(forBotId: bot.id) == nil,
+                      bot.tasks?.contains(where: {
+                          $0.threadId.utf8.elementsEqual(target.question.threadID) && $0.archivedAt != nil
+                      }) != true else { return false }
+                leaf = bot.activeLeafId
+            case .room(let displayed):
+                guard state.rooms.contains(where: {
+                    $0.id.utf8.elementsEqual(displayed.id.utf8) && $0.threadId.utf8.elementsEqual(target.question.threadID)
+                }) else { return false }
+                leaf = nil
+            }
+            guard let messages = state.confirmedVisibleTranscript(forThread: chat.threadId, activeLeafId: leaf) else { return false }
+            return target.question.isPending(in: messages)
+        }
+
+        guard questionDrafts.begin(for: target) else { return }
+        var outcome: PendingQuestionAnswer.Draft.Phase = .unverified
+        defer { questionDrafts.finish(outcome, for: target) }
+        guard status == .live else { return }
+
+        do {
+            outcome = try await client.answerPendingQuestion(target.question, choice: choice) {
+                self.status == .live && currentPendingQuestion()
+            }
+        } catch let error as APIError where error.isUnauthorized {
+            if isCurrentTranscriptRoute(route) { status = .unauthorized }
+        } catch {
+            // A read or write failed. Keep the answer for a manual retry.
+            outcome = .unconfirmed
+        }
     }
 
     func answer(chat: Chat, card: OptionCard, choice: String) async {
@@ -6442,7 +6529,7 @@ final class Session: ObservableObject {
         return TranscriptExportRoute(route: route)
     }
 
-    private func canExportTranscript(threadId: String, route: TranscriptExportRoute) -> Bool {
+    func canExportTranscript(threadId: String, route: TranscriptExportRoute) -> Bool {
         guard !Task.isCancelled, transcriptExportRoute == route else { return false }
         return state.bots.contains { bot in
             bot.threadId.utf8.elementsEqual(threadId.utf8) ||
