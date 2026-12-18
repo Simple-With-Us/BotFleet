@@ -2,15 +2,16 @@ import Foundation
 import SwiftUI
 import CompanionCore
 
-/// Edits the bots in an existing room without changing its conversation history.
+/// Changes to the roster, lead and brief commit together or leave the Room intact.
 struct MacRoomMembersSheet: View {
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
-
     let room: Room
     let route: UUID
 
-    @State private var selectedIDs: [String]
+    @State private var selected: Set<Data>
+    @State private var responder: GroupResponder
+    @State private var bulletin: String
     @State private var originalBots: [Bot]?
     @State private var saving = false
     @State private var failure: String?
@@ -18,208 +19,181 @@ struct MacRoomMembersSheet: View {
     init(room: Room, route: UUID) {
         self.room = room
         self.route = route
-        _selectedIDs = State(initialValue: Self.uniqueIDs(room.memberIds))
+        _selected = State(initialValue: Set(room.memberIds.map { Data($0.utf8) }))
+        _responder = State(initialValue: room.defaultResponder)
+        _bulletin = State(initialValue: room.bulletin)
     }
 
+    /// Keep the identity seen when the editor opened, even if a bot is replaced.
     private var candidates: [Bot] {
-        let eligible = session.roomMemberCandidates
-        return (originalBots ?? []).filter { bot in
-            eligible.contains {
-                $0.id.utf8.elementsEqual(bot.id.utf8) && $0.threadId.utf8.elementsEqual(bot.threadId.utf8)
-                    && $0.createdAt == bot.createdAt
+        let eligible = Dictionary(grouping: session.roomMemberCandidates, by: { Data($0.id.utf8) })
+        return (originalBots ?? []).filter { original in
+            guard let matches = eligible[Data(original.id.utf8)], matches.count == 1, let bot = matches.first else {
+                return false
             }
+            return bot.threadId.utf8.elementsEqual(original.threadId.utf8) && bot.createdAt == original.createdAt
         }
     }
-    private var candidateIDs: Set<Data> { Set(candidates.map { Data($0.id.utf8) }) }
-    private var selectedKeys: Set<Data> { Set(selectedIDs.map { Data($0.utf8) }) }
-    private var leadID: String? {
-        ["member", "agent"].contains(room.defaultResponder.kind) ? room.defaultResponder.botId : nil
-    }
-    private var missingMembers: [String] {
-        let eligible = candidateIDs
-        return Self.uniqueIDs(room.memberIds + selectedIDs).filter { !eligible.contains(Data($0.utf8)) }
-    }
+
     private var canEdit: Bool {
         originalBots != nil && !saving && session.archiveRoute == route && session.canEditRoomMembers(room)
     }
-    private var canSave: Bool {
-        canEdit && !selectedIDs.isEmpty && selectedKeys.isSubset(of: candidateIDs) &&
-            selectedKeys != Set(room.memberIds.map { Data($0.utf8) }) &&
-            (leadID.map { selectedKeys.contains(Data($0.utf8)) } ?? true)
+
+    private var changed: Bool {
+        selected != Set(room.memberIds.map { Data($0.utf8) }) || responder != room.defaultResponder
+            || !bulletin.utf8.elementsEqual(room.bulletin.utf8)
+    }
+
+    private var leadKey: Data? {
+        guard ["member", "agent"].contains(responder.kind), let id = responder.botId else { return nil }
+        return Data(id.utf8)
+    }
+
+    private func validation(_ bots: [Bot]) -> String? {
+        if selected.isEmpty { return "Select at least one bot." }
+        let eligible = Set(bots.map { Data($0.id.utf8) })
+        if let leadKey, !eligible.contains(leadKey) || !selected.contains(leadKey) {
+            return "Choose a new lead or another responder setting before removing the unavailable lead."
+        }
+        if !selected.isSubset(of: eligible) { return "Remove unavailable bots before saving." }
+        if bulletin.utf8.contains(0) { return "Remove the null character from the bulletin." }
+        if bulletin.utf16.count > 12_000 { return "Keep the bulletin within 12,000 characters." }
+        return nil
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Room Members")
-                .font(.headline)
-            Text(room.name)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-
-            Text("New members can see recent messages when they reply.\u{00A0} Removing a bot keeps its past replies in the Room.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            if originalBots != nil && !saving && !canEdit {
-                Text("This Room is busy or has changed.\u{00A0} Open Edit Members again when it’s idle.")
-                    .foregroundStyle(.secondary)
-            }
-            if originalBots != nil && !missingMembers.isEmpty {
-                Label {
-                    Text("Remove unavailable bots before saving.\u{00A0} If the lead bot is unavailable, restore it first.")
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill")
+        let bots = candidates
+        let warning = validation(bots)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit Room").font(.headline)
+            Text(room.name).foregroundStyle(.secondary).lineLimit(1)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("New members can see recent messages when they reply.\u{00A0} Removing a bot keeps its past replies in the Room.")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    members(bots)
+                    Divider()
+                    responderPicker(bots)
+                    sharedBulletin
                 }
-                .font(.callout)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(missingMembers, id: \.self) { memberID in
-                            memberToggle(id: memberID, title: "Unavailable bot (\(memberID))", unavailable: true)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 100)
+                .disabled(!canEdit)
+                .padding(.trailing, 4)
             }
-
-            Divider()
-            Text("Eligible Bots")
-                .font(.subheadline.weight(.semibold))
-            if originalBots == nil {
-                ProgressView("Checking Available Bots…")
-                    .controlSize(.small)
-            } else if candidates.isEmpty {
-                Text("No eligible bots are available.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(candidates) { bot in
-                            memberToggle(id: bot.id, title: bot.name, unavailable: false)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 240)
-            }
-
-            if selectedIDs.isEmpty {
-                Text("A room must have at least one member.")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            } else if let leadID, !selectedKeys.contains(Data(leadID.utf8)) {
-                Text("Keep the default responder bot as a room member.")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-
             if let failure {
-                Text(failure)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .lineLimit(3)
-                    .accessibilityLabel("Could not save room members: \(failure)")
+                Text(failure).font(.callout).foregroundStyle(.red)
+            } else if originalBots != nil && !saving {
+                if !canEdit {
+                    Text("This Room is busy or has changed.\u{00A0} Open Edit Members again when it’s idle.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else if let warning {
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(.orange)
+                }
             }
-
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(saving)
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction).disabled(saving)
                 Button("Save") { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!canSave)
-                    .help(saveHelp)
+                    .disabled(!canEdit || warning != nil || !changed)
             }
         }
-        .padding(24)
-        .frame(width: 460)
+        .padding(22)
+        .frame(width: 480, height: 580)
         .interactiveDismissDisabled(saving)
         .task(id: route) {
             guard originalBots == nil else { return }
             let bots = await session.availableRoomMembers(on: route)
             if !Task.isCancelled && route == session.archiveRoute { originalBots = bots }
         }
-        .onChange(of: session.archiveRoute) { _, currentRoute in
-            if currentRoute != route && !saving { dismiss() }
+        .onChange(of: session.archiveRoute) { _, current in
+            if current != route && !saving { dismiss() }
         }
     }
 
-    private var saveHelp: String {
-        if selectedIDs.isEmpty { return "Select at least one bot." }
-        if let leadID, !selectedKeys.contains(Data(leadID.utf8)) {
-            return "The default responder must remain a room member."
+    @ViewBuilder
+    private func members(_ bots: [Bot]) -> some View {
+        let available = Set(bots.map { Data($0.id.utf8) })
+        let missing = Self.uniqueIDs(room.memberIds + (originalBots ?? []).map(\.id)).filter {
+            !available.contains(Data($0.utf8)) && selected.contains(Data($0.utf8))
         }
-        return "Save the room members."
-    }
-
-    private func memberToggle(id: String, title: String, unavailable: Bool) -> some View {
-        let key = Data(id.utf8)
-        let isLead = leadID.map { Data($0.utf8) == key } ?? false
-        return Toggle(isOn: membership(id)) {
-            HStack(spacing: 6) {
-                Text(title)
-                if isLead {
-                    Text("Default Responder")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        Text("Members").font(.subheadline.weight(.semibold))
+        if originalBots == nil {
+            ProgressView("Checking Available Bots…").controlSize(.small)
+        } else {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(missing, id: \.self) { id in
+                    memberToggle(id: id, title: "Unavailable bot (\(id))")
                 }
+                ForEach(bots) { bot in memberToggle(id: bot.id, title: bot.name) }
             }
+        }
+    }
+
+    private func memberToggle(id: String, title: String) -> some View {
+        let key = Data(id.utf8)
+        let isLead = leadKey == key && selected.contains(key)
+        let binding = Binding(get: { selected.contains(key) }, set: { joined in
+            if joined { selected.insert(key) } else { selected.remove(key) }
+            failure = nil
+        })
+        return Toggle(isOn: binding) {
+            Text(verbatim: title).lineLimit(1)
+            if isLead { Text("Lead").font(.caption).foregroundStyle(.secondary) }
         }
         .toggleStyle(.checkbox)
-        .disabled(!canEdit || (isLead && selectedKeys.contains(key)))
-        .help(isLead ? "The default responder must remain a room member." :
-            (unavailable ? "Remove this unavailable bot from the room." :
-                (selectedKeys.contains(key) ? "Remove this bot from the room." : "Add this bot to the room.")))
+        .disabled(isLead)
+        .help(isLead ? "Choose another responder before removing the lead." : "Include this bot in the Room.")
     }
 
-    private func membership(_ id: String) -> Binding<Bool> {
-        Binding(
-            get: { selectedKeys.contains(Data(id.utf8)) },
-            set: { joined in
-                let key = Data(id.utf8)
-                let current = selectedIDs.filter { Data($0.utf8) != key }
-                if joined {
-                    selectedIDs = orderedSelection(existing: current, adding: id)
-                } else {
-                    selectedIDs = current
-                }
-                failure = nil
+    private func responderPicker(_ bots: [Bot]) -> some View {
+        let choices = bots.filter { selected.contains(Data($0.id.utf8)) }
+        let leadKind = room.defaultResponder.kind == "agent" ? "agent" : "member"
+        return Picker("Default Responder", selection: $responder) {
+            Text("Everyone Responds").tag(GroupResponder(kind: "everyone"))
+            Text("Only When Mentioned").tag(GroupResponder(kind: "mentions"))
+            if let leadKey, !choices.contains(where: { Data($0.id.utf8) == leadKey }) {
+                Text("Unavailable Lead").tag(responder).disabled(true)
             }
-        )
+            ForEach(choices) { bot in
+                Text("Lead — \(bot.name)").tag(GroupResponder(kind: leadKind, botId: bot.id))
+            }
+        }
+        .onChange(of: responder) { _, _ in failure = nil }
+        .help("Choose who replies when a message has no explicit mention.")
     }
 
-    private func orderedSelection(existing: [String], adding id: String) -> [String] {
-        let existingKeys = Set(existing.map { Data($0.utf8) })
-        let addedKey = Data(id.utf8)
-        let newKeys = existingKeys.union([addedKey])
-        let retainedOriginal = Self.uniqueIDs(room.memberIds).filter {
-            newKeys.contains(Data($0.utf8))
+    private var sharedBulletin: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Shared Bulletin").font(.subheadline.weight(.semibold))
+            Text("Each bot receives this brief every time it replies.")
+                .font(.caption).foregroundStyle(.secondary)
+            TextEditor(text: $bulletin)
+                .font(.body).frame(height: 100)
+                .accessibilityLabel("Shared Room Bulletin")
+                .onChange(of: bulletin) { _, _ in failure = nil }
+            Text("\(bulletin.utf16.count) / 12,000")
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
         }
-        let originalKeys = Set(room.memberIds.map { Data($0.utf8) })
-        let additions = (originalBots ?? candidates).map(\.id).filter {
-            let key = Data($0.utf8)
-            return newKeys.contains(key) && !originalKeys.contains(key)
-        }
-        return Self.uniqueIDs(retainedOriginal + additions)
     }
 
     private func save() {
-        guard canSave else { return }
-        let generation = route
-        let eligible = candidates
-        let members = selectedIDs.compactMap { id in eligible.first { $0.id.utf8.elementsEqual(id.utf8) } }
-        guard members.count == selectedIDs.count else { return }
+        let bots = candidates
+        guard canEdit, changed, validation(bots) == nil else { return }
+        // Keep the existing speaking order and append additions in roster order.
+        let order = Self.uniqueIDs(room.memberIds + bots.map(\.id)).filter { selected.contains(Data($0.utf8)) }
+        let members = order.compactMap { id in bots.first { $0.id.utf8.elementsEqual(id.utf8) } }
+        guard members.count == selected.count else { return }
+        let policy = responder
+        let brief = bulletin
         saving = true
         failure = nil
         Task {
             defer { saving = false }
             do {
-                try await session.changeRoomMembers(room, members: members, on: generation)
+                try await session.changeRoomMembers(room, members: members, responder: policy, bulletin: brief, on: route)
                 dismiss()
             } catch {
                 failure = error.localizedDescription

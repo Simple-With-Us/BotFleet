@@ -508,8 +508,12 @@ public struct NativeDesktopChat: Sendable {
         return eligible
     }
 
-    public func changeRoomMembers(_ room: Room, members: [Bot]) async throws {
-        try await runtime.desktopRoomService.changeMembers(room, members: members)
+    public func changeRoomMembers(
+        _ room: Room, members: [Bot], responder: GroupResponder, bulletin: String
+    ) async throws {
+        try await runtime.desktopRoomService.changeMembers(
+            room, members: members, responder: responder, bulletin: bulletin
+        )
     }
 
     /// Makes this typed Room round visible to the paired iPhone.
