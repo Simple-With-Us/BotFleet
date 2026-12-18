@@ -198,6 +198,44 @@ final class TaskSafetyClientTests: XCTestCase {
         }
     }
 
+    func testNativeBotMessagePinWritesUseTheScopedRouteAndCompareThePreviousPin() async throws {
+        try await client.setBotMessagePin(id: "bot-1", threadId: "main-1",
+                                          pinnedMessageId: "message-1", expectedPinnedMessageId: nil)
+        try await client.setBotMessagePin(id: "bot-1", threadId: "main-1",
+                                          pinnedMessageId: "message-2", expectedPinnedMessageId: "message-1")
+        try await client.setBotMessagePin(id: "bot-1", threadId: "main-1",
+                                          pinnedMessageId: nil, expectedPinnedMessageId: "message-2")
+
+        let requests = TaskSafetyRequestStub.captured()
+        XCTAssertEqual(requests.map(\.method), ["PATCH", "PATCH", "PATCH"])
+        XCTAssertEqual(requests.map(\.path), Array(repeating: "/api/bots/bot-1/message-pin", count: 3))
+        let bodies = try requests.map { request in
+            let raw = try XCTUnwrap(request.body)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        }
+        XCTAssertEqual(bodies.compactMap { $0["threadId"] as? String }, ["main-1", "main-1", "main-1"])
+        XCTAssertEqual(bodies[0]["pinnedMessageId"] as? String, "message-1")
+        XCTAssertTrue(bodies[0]["expectedPinnedMessageId"] is NSNull)
+        XCTAssertEqual(bodies[1]["pinnedMessageId"] as? String, "message-2")
+        XCTAssertEqual(bodies[1]["expectedPinnedMessageId"] as? String, "message-1")
+        XCTAssertTrue(bodies[2]["pinnedMessageId"] is NSNull)
+        XCTAssertEqual(bodies[2]["expectedPinnedMessageId"] as? String, "message-2")
+    }
+
+    func testNativeBotUnpinDoesNotRetryAnUnavailableRouteOrAStalePreviousPin() async throws {
+        for status in [404, 409] {
+            TaskSafetyRequestStub.reset(statusCode: status, responseBody: Data(#"{"error":"pin refused"}"#.utf8))
+            do {
+                try await client.setBotMessagePin(id: "bot-1", threadId: "main-1",
+                                                  pinnedMessageId: nil, expectedPinnedMessageId: "message-1")
+                XCTFail("The host refused the pin change")
+            } catch APIError.status(code: let receivedStatus, message: _) {
+                XCTAssertEqual(receivedStatus, status)
+                XCTAssertEqual(TaskSafetyRequestStub.captured().map(\.path), ["/api/bots/bot-1/message-pin"])
+            }
+        }
+    }
+
     func testRecordedSendLinksWAVAndOriginalTranscriptToTheTask() async throws {
         let recording = IncomingRecording(path: "/api/attachments/one.wav", transcript: "original")
         _ = try await client.send(

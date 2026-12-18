@@ -14,36 +14,44 @@ struct MacConversationTranscriptView: View {
     @State private var imagePreview: MacConversationImageGallery.Request?
     @State private var retrying = false
     @State private var loadingVersion: String?
-    @State private var loadingRoomPin: Task<Void, Never>?
-    @State private var roomPinContext: RoomPinContext?
-    @State private var roomPinLoadFailed = false
+    @State private var loadingPin: Task<Void, Never>?
+    @State private var pinContext: PinContext?
+    @State private var pinLoadFailed = false
 
-    private struct RoomPinContext: Identifiable {
-        let pin: MacRoomPinAnchor
+    private struct PinContext: Identifiable {
+        let pin: MacMessagePinAnchor
         let messages: [Message]
-        var id: MacRoomPinAnchor { pin }
+        var id: MacMessagePinAnchor { pin }
     }
 
     private var threadId: String { target.threadId }
     private var reasoning: String? { session.state.reasoning[threadId] }
     private var streaming: String? { session.state.streaming[threadId] }
-    private var roomPin: MacRoomPinAnchor? { session.roomPinAnchor(for: target) }
+    private var messagePin: MacMessagePinAnchor? { session.messagePinAnchor(for: target) }
+    private var isRoom: Bool {
+        if case .room = target.destination { return true }
+        return false
+    }
     private var canStartConversation: Bool {
         session.canSubmitMessage && session.viewedThreadSendRoute != .readOnly
             && (!session.isViewingOtherThread || session.isViewingNativeThread || session.viewedThreadSendRoute != nil)
     }
 
     var body: some View {
+        let candidates = session.nativePinCandidateRequest(for: target)
         transcript
+            .task(id: candidates) {
+                if let candidates { await session.loadNativePinCandidates(candidates) }
+            }
             .sheet(item: $imagePreview) { request in
                 MacConversationImageGallery(request: request)
             }
-            .sheet(item: $roomPinContext) { context in
-                if roomPin == context.pin {
+            .sheet(item: $pinContext) { context in
+                if messagePin == context.pin {
                     VStack(spacing: 0) {
                         HStack {
                             Spacer()
-                            Button("Back to Conversation") { roomPinContext = nil }
+                            Button("Back to Conversation") { pinContext = nil }
                                 .keyboardShortcut(.cancelAction)
                         }
                         .padding(10)
@@ -55,12 +63,14 @@ struct MacConversationTranscriptView: View {
                     .frame(minWidth: 420, idealWidth: 600, minHeight: 300, idealHeight: 420)
                 }
             }
-            .onChange(of: roomPin) { _, _ in clearRoomPinContext() }
-            .onDisappear(perform: clearRoomPinContext)
-            .alert("Couldn’t Load Pinned Message", isPresented: $roomPinLoadFailed) {
+            .onChange(of: messagePin) { _, _ in clearPinContext() }
+            .onDisappear(perform: clearPinContext)
+            .alert("Couldn’t Load Pinned Message", isPresented: $pinLoadFailed) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text("The pinned message is unavailable in this Room’s history.")
+                Text(isRoom
+                     ? "The pinned message is unavailable in this Room’s history."
+                     : "The pinned message is unavailable in this conversation.")
             }
             .onChange(of: session.composerTarget) { _, _ in imagePreview = nil }
             .onChange(of: session.status.isConnected) { _, connected in
@@ -86,7 +96,7 @@ struct MacConversationTranscriptView: View {
             emptyState
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if let roomPin { pinnedRoomBanner(roomPin, message: nil) }
+                    if let messagePin { pinnedMessageBanner(messagePin, message: nil) }
                 }
         } else {
             let items = groupActivityRuns(messages)
@@ -155,8 +165,8 @@ struct MacConversationTranscriptView: View {
                         }
                     }
                     .safeAreaInset(edge: .top, spacing: 0) {
-                        if let roomPin {
-                            pinnedRoomBanner(roomPin, message: roomPin.message(in: messages)) { message in
+                        if let messagePin {
+                            pinnedMessageBanner(messagePin, message: session.visiblePinnedMessage(messagePin, in: messages)) { message in
                                 cancelPendingFollow()
                                 scrollTracking.historyRestore = nil
                                 scrollTracking.follow.leaveBottom(newestSettledId: newest)
@@ -203,34 +213,36 @@ struct MacConversationTranscriptView: View {
         }
     }
 
-    private func pinnedRoomBanner(
-        _ pin: MacRoomPinAnchor, message: Message?, jump: ((Message) -> Bool)? = nil
+    private func pinnedMessageBanner(
+        _ pin: MacMessagePinAnchor, message: Message?, jump: ((Message) -> Bool)? = nil
     ) -> some View {
         let excerpt = message.map {
             ChatAttachments.split($0.text ?? "").display.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         } ?? ""
-        let action = message.flatMap { session.roomMessagePinTarget(for: $0, in: pin.target) }
+        let action = message.flatMap { session.messagePinTarget(for: $0, in: pin.target) }
         return HStack(spacing: 10) {
             Button {
-                guard roomPin == pin else { return }
+                guard messagePin == pin else { return }
                 let visible = session.state.macConversationProjection(for: pin.target.threadId).visible
-                if let loaded = pin.message(in: visible), jump?(loaded) == true { return }
-                openRoomPinContext(pin)
+                if let loaded = session.visiblePinnedMessage(pin, in: visible), jump?(loaded) == true { return }
+                openPinContext(pin)
             } label: {
                 Label(excerpt.isEmpty ? "Pinned Message" : excerpt, systemImage: "pin.fill")
                     .lineLimit(1)
             }
             .buttonStyle(.plain)
-            .disabled(loadingRoomPin != nil)
+            .disabled(loadingPin != nil)
             .help("Show the pinned message")
-            .accessibilityHint("Shows this message in the Room’s conversation history")
-            if loadingRoomPin != nil {
+            .accessibilityHint(isRoom
+                               ? "Shows this message in the Room’s conversation history"
+                               : "Shows this message in the conversation history")
+            if loadingPin != nil {
                 ProgressView().controlSize(.small).accessibilityLabel("Loading Pinned Message")
             }
             Spacer(minLength: 0)
             if let action, action.clearsPin {
                 Button {
-                    Task { await session.applyRoomMessagePin(action) }
+                    Task { await session.applyMessagePin(action) }
                 } label: {
                     Image(systemName: "xmark")
                 }
@@ -253,25 +265,25 @@ struct MacConversationTranscriptView: View {
         return true
     }
 
-    private func openRoomPinContext(_ pin: MacRoomPinAnchor) {
-        guard roomPin == pin, loadingRoomPin == nil else { return }
-        loadingRoomPin = Task { @MainActor in
-            defer { if !Task.isCancelled { loadingRoomPin = nil } }
+    private func openPinContext(_ pin: MacMessagePinAnchor) {
+        guard messagePin == pin, loadingPin == nil else { return }
+        loadingPin = Task { @MainActor in
+            defer { if !Task.isCancelled { loadingPin = nil } }
             do {
-                let messages = try await session.loadRoomPinContext(pin)
-                guard !Task.isCancelled, roomPin == pin else { return }
-                roomPinContext = RoomPinContext(pin: pin, messages: messages)
+                let messages = try await session.loadMessagePinContext(pin)
+                guard !Task.isCancelled, messagePin == pin else { return }
+                pinContext = PinContext(pin: pin, messages: messages)
             } catch {
-                if !Task.isCancelled, roomPin == pin { roomPinLoadFailed = true }
+                if !Task.isCancelled, messagePin == pin { pinLoadFailed = true }
             }
         }
     }
 
-    private func clearRoomPinContext() {
-        loadingRoomPin?.cancel()
-        loadingRoomPin = nil
-        roomPinContext = nil
-        roomPinLoadFailed = false
+    private func clearPinContext() {
+        loadingPin?.cancel()
+        loadingPin = nil
+        pinContext = nil
+        pinLoadFailed = false
     }
 
     private func loadVersion(_ leaf: String) async {

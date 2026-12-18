@@ -29,6 +29,17 @@ import CompanionCore
 
 @MainActor
 enum ChatFixture {
+    #if targetEnvironment(simulator)
+    // Let the screenshot job wait for the real banner instead of guessing when launch has settled.
+    static func recordPinnedBannerIfRequested(_ message: Message) {
+        let arguments = ProcessInfo.processInfo.arguments
+        let flags = ["-store-preview", "-open-first", "-chat-fixture", "-chat-fixture-settled", "-chat-fixture-pin"]
+        guard flags.allSatisfy(arguments.contains), message.id == "fixture-pinned-reply",
+              let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        try? Data(message.id.utf8).write(to: directory.appendingPathComponent("pinned-banner.ready"), options: .atomic)
+    }
+    #endif
+
     static func startIfRequested(_ session: Session) {
         let arguments = ProcessInfo.processInfo.arguments
         guard arguments.contains("-chat-fixture") || arguments.contains("-chat-fixture-code"),
@@ -188,6 +199,15 @@ enum ChatFixture {
         if arguments.contains("-chat-fixture-settled") {
             if firstKeystrokeProbe {
                 add(role: "bot", kind: "text", text: "Transcript Ready")
+            }
+            if arguments.contains("-chat-fixture-pin") {
+                let id = "fixture-pinned-reply"
+                apply(session, message(threadId, id, role: "bot", kind: "text",
+                                       at: step(), parent: parent, text: "The updated release checklist is ready for review."))
+                session.debugMutateState { state in
+                    guard let index = state.bots.firstIndex(where: { $0.threadId == threadId }) else { return }
+                    state.bots[index].pinnedMessageId = id
+                }
             }
             setBusy(session, threadId: threadId, busy: false)
             return

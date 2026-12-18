@@ -245,6 +245,27 @@ final class BotOrganizeTests: XCTestCase {
         XCTAssertTrue(BotOrganize.canPin(landed))
     }
 
+    func testBotMessagePinRouteKeepsReadOnlyAndOlderNativeHostsOffTheHostedRoute() {
+        XCTAssertEqual(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: true, supportsConversationBranches: false, supportsScopedMessagePins: true
+        ), .native)
+        XCTAssertNil(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: true, supportsConversationBranches: false, supportsScopedMessagePins: nil
+        ))
+        XCTAssertNil(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: false, supportsConversationBranches: false, supportsScopedMessagePins: nil
+        ))
+        XCTAssertNil(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: false, supportsConversationBranches: false, supportsScopedMessagePins: true
+        ))
+        XCTAssertNil(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: nil, supportsConversationBranches: true, supportsScopedMessagePins: nil
+        ))
+        XCTAssertEqual(BotOrganize.botMessagePinRoute(
+            nativeChatTextOnly: false, supportsConversationBranches: true, supportsScopedMessagePins: nil
+        ), .hosted)
+    }
+
     func testPinnedMessageResolvesOnlyToLoadedText() {
         let messages = [
             makeMessage(id: "a", text: "First\n\n  line"),
@@ -258,6 +279,24 @@ final class BotOrganizeTests: XCTestCase {
         XCTAssertNil(BotOrganize.pinnedMessage(id: nil, in: messages))
         XCTAssertNil(BotOrganize.pinnedMessage(id: "", in: messages))
         XCTAssertEqual(BotOrganize.pinnedText(messages[0]), "First line")
+    }
+
+    func testPinFramesIgnoreRetiredThreadsAndKeepTheNewerHostedLeaf() throws {
+        var original = try makeBot(id: "a")
+        original.pinnedMessageId = "prior-pin"
+        var next = original
+        next.threadId = "replacement"
+        next.activeLeafId = "new-leaf"
+        next.pinnedMessageId = "new-pin"
+        var state = CompanionState()
+        state.bots = [next]
+        state.apply(nativeBotProfile: NativeBotProfile(bot: original, includesMessagePin: true))
+        XCTAssertEqual(state.bots.first?.pinnedMessageId, "new-pin")
+        next.pinnedMessageId = nil
+        next.activeLeafId = nil
+        state.apply(.bot(next))
+        XCTAssertNil(state.bots.first?.pinnedMessageId)
+        XCTAssertEqual(state.bots.first?.activeLeafId, "new-leaf")
     }
 
     func testPinnedSenderSaysYouOnlyForWhatThePersonTyped() throws {

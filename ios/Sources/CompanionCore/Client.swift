@@ -1524,7 +1524,21 @@ public struct CompanionClient: Sendable {
     }
 
     public func setRoomMessagePin(id: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?) async throws {
-        guard BotOrganize.isMessageId(id), BotOrganize.isMessageId(threadId),
+        guard BotOrganize.isMessageId(id) else { throw APIError.badURL }
+        try await setScopedMessagePin(path: "/api/groups/\(id)/message-pin", threadId: threadId,
+                                      pinnedMessageId: pinnedMessageId, expectedPinnedMessageId: expectedPinnedMessageId)
+    }
+
+    public func setBotMessagePin(id: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?) async throws {
+        guard NativeBotProfile.isValidBotId(id) else { throw APIError.badURL }
+        try await setScopedMessagePin(path: "/api/bots/\(id)/message-pin", threadId: threadId,
+                                      pinnedMessageId: pinnedMessageId, expectedPinnedMessageId: expectedPinnedMessageId)
+    }
+
+    private func setScopedMessagePin(
+        path: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?
+    ) async throws {
+        guard BotOrganize.isMessageId(threadId),
               pinnedMessageId != nil || expectedPinnedMessageId != nil,
               [pinnedMessageId, expectedPinnedMessageId].compactMap({ $0 }).allSatisfy(BotOrganize.isMessageId)
         else { throw APIError.badURL }
@@ -1545,7 +1559,7 @@ public struct CompanionClient: Sendable {
         struct PinReceipt: Decodable { let ok: Bool }
         let body = PinUpdate(threadId: threadId, pinnedMessageId: pinnedMessageId, expectedPinnedMessageId: expectedPinnedMessageId)
         let receipt = try await send(
-            try makeRequest("PATCH", "/api/groups/\(id)/message-pin", encodedBody: body),
+            try makeRequest("PATCH", path, encodedBody: body),
             as: PinReceipt.self, followsRedirects: false
         )
         guard receipt.ok else { throw APIError.transport("The computer didn’t confirm the pin change.") }

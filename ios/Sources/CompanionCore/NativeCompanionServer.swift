@@ -1615,6 +1615,7 @@ public actor NativeCompanionServer {
                         windowAuthorization = snapshot.authorization
                     }
                 } else {
+                    for index in fleet.bots.indices { fleet.bots[index].supportsScopedMessagePins = nil }
                     for index in fleet.groups.indices { fleet.groups[index].supportsScopedMessagePins = nil }
                 }
                 guard authenticatedDevice(request)?.id == device.id else {
@@ -1706,12 +1707,12 @@ public actor NativeCompanionServer {
                     botId: botId, request: request, deviceId: device.id, acceptedByListener: generation
                 )
             }
-            if method == "PATCH", nativeChat != nil, let roomId = matchNativeRoomMessagePin(path) {
+            if method == "PATCH", nativeChat != nil, let destination = matchNativeMessagePin(path) {
                 guard generation == nil || generation == activeListenerGeneration else {
                     return .error(503, "Reconnect to the Mac to change this pin.")
                 }
-                return await handleNativeRoomMessagePin(
-                    roomId: roomId, request: request, deviceId: device.id, acceptedByListener: generation
+                return await handleNativeMessagePin(
+                    destination: destination, request: request, deviceId: device.id, acceptedByListener: generation
                 )
             }
             if method == "DELETE", let waitId = matchNativeWaitDeleteRoute(path: path) {
@@ -1730,32 +1731,49 @@ public actor NativeCompanionServer {
 
     // MARK: - Route Handlers
 
-    private func matchNativeRoomMessagePin(_ path: String) -> String? {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 5, parts[0].isEmpty, parts[1] == "api", parts[2] == "groups", parts[4] == "message-pin",
-              Self.isValidPairedChatIdentifier(String(parts[3])) else { return nil }
-        return String(parts[3])
+    private enum PinDestination {
+        case bot(String)
+        case room(String)
     }
 
-    private func handleNativeRoomMessagePin(
-        roomId: String, request: CompanionHTTPRequest, deviceId: String, acceptedByListener generation: UInt64?
+    private func matchNativeMessagePin(_ path: String) -> PinDestination? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0].isEmpty, parts[1] == "api", parts[4] == "message-pin",
+              Self.isValidPairedChatIdentifier(String(parts[3])) else { return nil }
+        switch parts[2] {
+        case "bots": return .bot(String(parts[3]))
+        case "groups": return .room(String(parts[3]))
+        default: return nil
+        }
+    }
+
+    private func handleNativeMessagePin(
+        destination: PinDestination, request: CompanionHTTPRequest, deviceId: String, acceptedByListener generation: UInt64?
     ) async -> CompanionHTTPResponse {
         guard request.queryItems.isEmpty, let data = request.body, data.count <= 4_096,
-              let fields = try? JSONDecoder().decode(NativeRoomMessagePinBody.self, from: data),
+              let fields = try? JSONDecoder().decode(NativeMessagePinBody.self, from: data),
               Self.isValidPairedChatIdentifier(fields.threadID),
               fields.pinnedMessageId != nil || fields.expectedPinnedMessageId != nil,
               [fields.pinnedMessageId, fields.expectedPinnedMessageId].compactMap({ $0 })
                   .allSatisfy(Self.isValidPairedChatIdentifier) else {
-            return .error(400, "A room pin needs a conversation and both pin values.")
+            return .error(400, "A pin needs a conversation and both pin values.")
         }
         // Pin writes share the revocation and listener fence used by profile writes.
         let authorization = profileAuthorizations[deviceId] ?? NativeBotProfileAuthorization()
         profileAuthorizations[deviceId] = authorization
         do {
-            try await database.setNativeRoomMessagePin(
-                roomId: roomId, threadId: fields.threadID, pinnedMessageId: fields.pinnedMessageId,
-                expectedPinnedMessageId: fields.expectedPinnedMessageId, authorization: authorization
-            )
+            switch destination {
+            case .bot(let botId):
+                try await database.setNativeBotMessagePin(
+                    botId: botId, threadId: fields.threadID, pinnedMessageId: fields.pinnedMessageId,
+                    expectedPinnedMessageId: fields.expectedPinnedMessageId, authorization: authorization
+                )
+            case .room(let roomId):
+                try await database.setNativeRoomMessagePin(
+                    roomId: roomId, threadId: fields.threadID, pinnedMessageId: fields.pinnedMessageId,
+                    expectedPinnedMessageId: fields.expectedPinnedMessageId, authorization: authorization
+                )
+            }
             guard authenticatedDevice(request)?.id == deviceId else { return .error(401, "Pair this device again.") }
             guard profileAuthorizations[deviceId] === authorization,
                   generation == nil || generation == activeListenerGeneration else {
@@ -1766,6 +1784,12 @@ public actor NativeCompanionServer {
             return authenticatedDevice(request)?.id == deviceId
                 ? .error(503, "Reconnect to the Mac to change this pin.")
                 : .error(401, "Pair this device again.")
+        } catch let error as NativeBotMessagePinError {
+            switch error {
+            case .invalidIDs: return .error(400, error.localizedDescription)
+            case .botMissing, .messageMissing: return .error(404, error.localizedDescription)
+            case .wrongThread, .pinChanged: return .error(409, error.localizedDescription)
+            }
         } catch let error as NativeRoomMessagePinError {
             switch error {
             case .invalidIDs: return .error(400, error.localizedDescription)
@@ -1811,7 +1835,7 @@ public actor NativeCompanionServer {
         let authorization = profileAuthorizations[deviceId] ?? NativeBotProfileAuthorization()
         profileAuthorizations[deviceId] = authorization
         do {
-            let bot = try await database.updatePairedBotProfile(
+            var bot = try await database.updatePairedBotProfile(
                 id: botId, patch: BotProfilePatch(
                     name: fields.name, title: fields.title, description: fields.description,
                     notifications: fields.notifications, avatarCrop: avatarCrop
@@ -1825,6 +1849,7 @@ public actor NativeCompanionServer {
                 return .error(503, "Reconnect to the Mac to edit bot settings.")
             }
             struct Response: Encodable { let bot: Bot }
+            bot.supportsScopedMessagePins = NativeDesktopFleetSource.supportsBotMessagePins(bot)
             return .json(200, Response(bot: bot))
         } catch is NativeBotProfileAuthorization.Revoked {
             return authenticatedDevice(request)?.id == deviceId
@@ -2678,7 +2703,7 @@ public actor NativeCompanionServer {
         }
     }
 
-    private struct NativeRoomMessagePinBody: Decodable {
+    private struct NativeMessagePinBody: Decodable {
         let threadID: String
         let pinnedMessageId: String?
         let expectedPinnedMessageId: String?
@@ -2930,14 +2955,19 @@ public actor NativeCompanionServer {
             let event = RuntimeEvent(type: ending.rawValue, threadId: destination.threadId)
             broadcastNativeChatPayload(event, kind: "runtime", key: "event")
         case .busy(.bot(let id, _), _):
-            guard var bot = try? await nativeChatBot(id),
-                  let nativeChat else { return }
+            guard let nativeChat else { return }
+            let active = await nativeChat.activeDestinations()
+            guard var bot = try? await nativeChatBot(id) else { return }
             // The bot DTO already carries its task list; a busy transition
             // does not re-read every owned thread to rebuild it.  The full
             // list is refreshed by the fleet snapshot, not by turn events.
             bot.messages = nil
             bot.hasMore = nil
-            bot.busy = await nativeChat.activeDestinations().contains { destination in
+            let main = try? await database.loadThread(id: bot.threadId)
+            bot.supportsScopedMessagePins = main?.id.utf8.elementsEqual(bot.threadId.utf8) == true
+                && main?.botId?.utf8.elementsEqual(bot.id.utf8) == true
+                && NativeDesktopFleetSource.supportsBotMessagePins(bot)
+            bot.busy = active.contains { destination in
                 guard case .bot(let activeID, let activeThreadId) = destination else { return false }
                 return activeID.utf8.elementsEqual(id.utf8)
                     && activeThreadId.utf8.elementsEqual(bot.threadId.utf8)
