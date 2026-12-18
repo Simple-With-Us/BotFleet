@@ -27,6 +27,20 @@ struct NativeReplyTimingTests {
     }
 
     @Test
+    func codexUsesExactOpaqueThreadIDForUsage() async {
+        await verifyCodexUsage(
+            thread: "provider thread",
+            afterAcknowledgement: [
+                codexUsage(scope: #""threadId":"provider thread","turnId":"new""#, input: 8, output: 2),
+                codexUsage(scope: #""threadId":"providerthread","turnId":"new""#),
+                codexUsage(scope: #""threadId":"provider thread","turnId":"other""#)
+            ],
+            completion: #"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"provider thread","turn":{"id":"new","status":"completed"}}}"#,
+            expectedInput: 8, expectedOutput: 2
+        )
+    }
+
+    @Test
     func codexRejectsUnscopedMalformedAndMismatchedUsage() async {
         await verifyCodexUsage(
             beforeAcknowledgement: [codexUsage(scope: #""turnId":"new""#)],
@@ -88,6 +102,7 @@ struct NativeReplyTimingTests {
     }
 
     private func verifyCodexUsage(
+        thread: String = "resumed",
         acknowledgement: String = #"{"turn":{"id":"new"}}"#,
         beforeAcknowledgement: [String] = [],
         afterAcknowledgement: [String] = [],
@@ -95,8 +110,8 @@ struct NativeReplyTimingTests {
         expectedInput: Int? = nil,
         expectedOutput: Int? = nil
     ) async {
-        let input = TurnInput(threadId: "timing", botId: "fixture", prompt: "Hello", resumeSessionId: "resumed")
-        let resume = codexUsage(scope: #""threadId":"resumed""#, input: 123, output: 45)
+        let input = TurnInput(threadId: "timing", botId: "fixture", prompt: "Hello", resumeSessionId: thread)
+        let resume = codexUsage(scope: #""threadId":"\#(thread)""#, input: 123, output: 45)
         let fixture = EngineReplayFixture(
             id: "codex-usage-scope", family: .codex, title: "Current turn token usage", input: input,
             expectedSpawnSpec: CodexAppServerRunner.buildSpawnSpec(input: input),
@@ -104,19 +119,19 @@ struct NativeReplyTimingTests {
                 .onClientRequest(method: "initialize", replyResultJSON: #"{"serverInfo":{"name":"codex","version":"0.159.0"}}"#),
                 .onClientRequest(
                     method: "thread/resume", notificationsBeforeReply: [resume],
-                    replyResultJSON: #"{"thread":{"id":"resumed"}}"#
+                    replyResultJSON: #"{"thread":{"id":"\#(thread)"}}"#
                 ),
                 .onClientRequest(
                     method: "turn/start", notificationsBeforeReply: beforeAcknowledgement,
                     replyResultJSON: acknowledgement,
                     notificationsAfterReply: afterAcknowledgement + [
-                        #"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"resumed","delta":"Hello"}}"#,
+                        #"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"\#(thread)","delta":"Hello"}}"#,
                         completion
                     ]
                 )
             ],
             expectedEvents: [
-                .sessionStarted(sessionId: "resumed"),
+                .sessionStarted(sessionId: thread),
                 .textDelta("Hello"),
                 .completed(stopReason: "completed", inputTokens: expectedInput, outputTokens: expectedOutput)
             ]
