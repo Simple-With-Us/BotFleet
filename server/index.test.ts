@@ -11201,6 +11201,8 @@ describe("a step's full input and output, and injected context, over HTTP", () =
       const io = await api("GET", `/api/threads/${bot.threadId}/items/tu-1/io?turnId=${turnId}`);
       expect(io.status).toBe(200);
       expect(io.body.itemId).toBe("tu-1");
+      expect(io.body).not.toHaveProperty("scopedToTurn");
+      expect(io.body).not.toHaveProperty("threadId");
       expect(io.body.input.text).toBe('{\n  "command": "echo hi",\n  "stdin": "TAIL-INPUT-MARKER"\n}');
       expect(io.body.output.text).toContain("TAIL-OUTPUT-MARKER");
       expect(io.body.output.text).toContain("p".repeat(400));
@@ -11235,8 +11237,22 @@ describe("a step's full input and output, and injected context, over HTTP", () =
         scopedToTurn: true,
       });
       expect(scoped.body).not.toHaveProperty("input");
-      for (const query of ["scope=turn", "scope=turn&turnId=one&turnId=two", "scope=other&turnId=one"]) {
-        expect((await api("GET", `/api/threads/${bot.threadId}/items/scope-fixture/io?${query}`)).status).toBe(400);
+      const invalidQueries = [
+        "scope=turn",
+        "scope=turn&turnId=",
+        "scope=turn&turnId=turn-scoped&turnId=other",
+        "scope=turn&scope=turn&turnId=turn-scoped",
+        "scope=other&turnId=turn-scoped",
+        "scope=&turnId=turn-scoped",
+        "turnId=turn-scoped&%74urnId=other",
+        "turnId=a%20b",
+        "turnId=%E0%A4%A",
+        "turnId=" + "a".repeat(201),
+        "scpoe=turn&turnId=turn-scoped",
+      ];
+      for (const query of invalidQueries) {
+        const response = await api("GET", `/api/threads/${bot.threadId}/items/scope-fixture/io?${query}`);
+        expect(response.status, query).toBe(400);
       }
     } finally {
       await api("DELETE", `/api/bots/${bot.id}`);
