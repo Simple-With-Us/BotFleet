@@ -218,6 +218,36 @@ final class BackgroundApprovalRouteTests: XCTestCase {
         ])
     }
 
+    func testPushedApprovalAvatarAcceptsBoundedBytesAndRefusesMissingOrOversizeAssets() async throws {
+        let fixture = try ApprovalLoopbackServer()
+        defer { fixture.stop() }
+        let client = try await loopbackClient(fixture)
+        let target = try XCTUnwrap(LiveActivityApprovalTarget(
+            pairingID: "this-device", botID: "bot", threadID: "thread", requestID: "request",
+            choice: "Deny", isPermission: true, messageID: "message"
+        ))
+        let candidate = try await client.routeForPushedApprovalArtwork(target)
+        let route = try XCTUnwrap(candidate)
+        let served = try await route.approvalAvatar(path: "/api/attachments/chosen.png")
+        XCTAssertEqual(served, Data("fixture-image".utf8))
+        do {
+            _ = try await route.approvalAvatar(path: "/api/attachments/missing.png")
+            XCTFail("Missing art should leave the fallback in place")
+        } catch APIError.status(code: 404, message: _) {}
+        do {
+            _ = try await route.approvalAvatar(path: "/api/attachments/huge.png")
+            XCTFail("An oversized avatar should be rejected before collecting any bytes")
+        } catch APIError.badURL {}
+        do {
+            _ = try await route.approvalAvatar(path: "/api/attachments/../outside.png")
+            XCTFail("An ambiguous path should be rejected before sending a request")
+        } catch APIError.badURL {}
+        XCTAssertEqual(fixture.requests.map(\.path), [
+            "/api/companion/endpoints", "/api/attachments/chosen.png", "/api/attachments/missing.png", "/api/attachments/huge.png",
+        ])
+        XCTAssertTrue(fixture.requests.allSatisfy { $0.method == "GET" && $0.authenticated })
+    }
+
     private func localTarget() throws -> LiveActivityApprovalTarget {
         try XCTUnwrap(LiveActivityApprovalTarget(pairingID: "local:original", botID: "bot", threadID: "thread",
                                                  requestID: "request", choice: "Deny", isPermission: true))
@@ -317,6 +347,13 @@ private final class ApprovalLoopbackServer: @unchecked Sendable {
         let response: String
         if redirecting.contains(request.path) {
             response = "HTTP/1.1 307 Temporary Redirect\r\nLocation: \(prefix)\(request.path)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else if request.path == "/api/attachments/chosen.png" {
+            let payload = "fixture-image"
+            response = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(payload.utf8.count)\r\nConnection: close\r\n\r\n\(payload)"
+        } else if request.path == "/api/attachments/missing.png" {
+            response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else if request.path == "/api/attachments/huge.png" {
+            response = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(ChatAttachments.imageMaxBytes + 1)\r\nConnection: close\r\n\r\n"
         } else {
             let route = request.path.hasPrefix(prefix) ? String(request.path.dropFirst(prefix.count)) : request.path
             let payload: String
