@@ -774,6 +774,31 @@ public actor DatabaseService {
         """) == 1
     }
 
+    /// A typed /new leaves its source intact and requires a writable, nonempty conversation.
+    func insertAfterIdleConversation(_ thread: ThreadRecord, sourceID: String) throws {
+        guard let botID = thread.botId else { throw NativeDesktopThreadArchiveError.unavailable }
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            try requireWritableDesktopThread(botId: botID, threadId: sourceID)
+            guard let bot = try nativeBotOrganizationRecords(id: botID).first?.bot,
+                  bot.id.utf8.elementsEqual(botID.utf8), bot.hidden != true, !bot.isOff,
+                  try !loadMessages(forThread: sourceID, limit: 1).isEmpty else {
+                throw NativeDesktopThreadArchiveError.unavailable
+            }
+            guard bot.busy != true, bot.inflightThreadId == nil,
+                  try !hasUnfinishedNativeMacSends(botId: botID),
+                  try !hasBlockingDesktopThreadWait(botId: botID) else {
+                throw NativeDesktopBotManagementError.botBusy
+            }
+            try Task.checkCancellation()
+            guard try insertThreadForExistingBot(thread) else { throw NativeDesktopThreadArchiveError.unavailable }
+            try execute(sql: "COMMIT;")
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
     private func writeThread(_ thread: ThreadRecord, sql: String) throws -> Int32 {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         var stmt: OpaquePointer?

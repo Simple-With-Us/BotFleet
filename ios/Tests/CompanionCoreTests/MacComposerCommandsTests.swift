@@ -65,8 +65,10 @@ struct MacComposerCommandsTests {
     @Test func sendingNewCommandWithoutAttachmentsPreservesAChangedDraft() {
         let (original, target, candidate) = submission()
         var drafts = original
-        #expect(drafts.beginSend(candidate, whileCurrent: target))
-        #expect(!drafts.beginSend(candidate, whileCurrent: target))
+        let first = drafts.beginSend(candidate, whileCurrent: target)
+        let duplicate = drafts.beginSend(candidate, whileCurrent: target)
+        #expect(first)
+        #expect(!duplicate)
         drafts.update(target, whileCurrent: target) {
             $0.text = "newer edit"
             $0.attachments = [file("keep.txt")]

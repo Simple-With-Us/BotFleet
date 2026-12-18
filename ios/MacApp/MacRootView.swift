@@ -2755,7 +2755,7 @@ struct MacComposerBar: View {
             }
 
             if let newConversationCommand {
-                Text(newConversationCommand.hint)
+                Text(newConversationCommand == .ready ? (session.newConversationError ?? newConversationCommand.hint) : newConversationCommand.hint)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)

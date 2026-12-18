@@ -396,6 +396,11 @@ public struct NativeDesktopChat: Sendable {
         try await service.createThread(botId: botId)
     }
 
+    /// A typed /new starts only from the caller’s idle conversation.
+    public func createThread(botId: String, afterConversation sourceThreadId: String) async throws -> BotTask {
+        try await service.createThread(botId: botId, afterConversation: sourceThreadId)
+    }
+
     /// Updates the locally owned conversation without activating it.
     public func setThreadArchived(botId: String, threadId: String, expectedArchivedAt: Double?, archived: Bool) async throws -> BotTask {
         _ = await registration()
