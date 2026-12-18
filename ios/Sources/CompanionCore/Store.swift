@@ -129,6 +129,27 @@ public struct CompanionState: Sendable {
         messages[threadId] ?? []
     }
 
+    /// An annotation receipt updates only the captured recording's review.
+    @discardableResult
+    public mutating func confirmRecordingEdit(
+        _ edit: MacRecordingEdit, review: RecordingReview, ifUnchangedSince token: HydrationToken
+    ) -> Bool {
+        let target = edit.reference.target
+        guard hydrationStateID == token.stateID,
+              edit.accepts(review),
+              let thread = messages.keys.first(where: { $0.utf8.elementsEqual(target.threadId.utf8) }),
+              var rows = messages[thread]
+        else { return false }
+        let matches = rows.indices.filter { rows[$0].id.utf8.elementsEqual(edit.reference.messageID.utf8) }
+        guard matches.count == 1, let index = matches.first, edit.matchesRecording(rows[index]) else { return false }
+        if MacRecordingEdit.sameReview(rows[index].recordingReview, review) { return true }
+        guard MacRecordingEdit.sameReview(rows[index].recordingReview, edit.expectedReview) else { return false }
+        rows[index].recordingReview = review
+        messages[thread] = rows
+        hydrationRevision &+= 1
+        return true
+    }
+
     /// The earliest held message that can serve as a persisted page boundary.
     /// A broker approval is displayed in place without becoming a database cursor.
     public func persistedTranscriptCursor(forThread threadId: String) -> String? {

@@ -124,7 +124,7 @@ import {
 } from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
-import { incomingRecording, recordingReview } from "./recorded-message.ts";
+import { incomingRecording, recordingReview, sameRecordingReview, scopedRecordingEditSchema } from "./recorded-message.ts";
 import { openBotFleetDesktop } from "./desktop-open.ts";
 import { IdempotencyCache } from "./idempotency.ts";
 import { initializeHarnessOwnership, harnessOwnerProof } from "../electron/harness-ownership.mjs";
@@ -15300,10 +15300,38 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // fork the thread, rerun the bot, or rewrite the recognizer's original.
     m = path.match(/^\/api\/threads\/([\w-]+)\/messages\/([\w-]+)\/recording-review$/);
     if (m && method === "PATCH") {
+      const body = await readBody(req);
+      if (body != null && Object.hasOwn(body, "recordingEdit")) {
+        const [, threadId, messageId] = m;
+        const parsed = scopedRecordingEditSchema.safeParse(body);
+        // URL parsing can remove raw or percent-escaped dot segments.
+        if (!parsed.success || req.url?.split("?", 1)[0] !== path || threadId.length > 128 || messageId.length > 128) {
+          return json(res, 400, { error: "invalid scoped recording edit" });
+        }
+        const bot = store.botByThread(threadId);
+        const group = store.groupByThread(threadId);
+        const owner = bot ?? group;
+        if (!owner || (bot && group) || bot?.hidden ||
+            owner.tasks?.some((task) => task.threadId === threadId && task.archivedAt !== undefined)) {
+          return json(res, 409, { error: "this conversation changed or is archived" });
+        }
+        const message = store.messageById(threadId, messageId);
+        const edit = parsed.data.recordingEdit;
+        if (message?.id !== messageId || message.role !== "user" || message.kind !== "text" ||
+            message.queued || message.queueId === messageId || message.at !== edit.expectedAt ||
+            message.recording?.mime !== "audio/wav" || message.recording.path !== edit.expectedPath ||
+            !store.activePathIds(threadId).has(messageId) || !sameRecordingReview(message.recordingReview, edit.expectedReview)) {
+          return json(res, 409, { error: "this recording or its review changed" });
+        }
+        const updated = store.patchMessage(threadId, messageId, {
+          recordingReview: { correction: edit.correction, comment: edit.comment, updatedAt: Date.now() },
+        });
+        if (!updated) return json(res, 409, { error: "this recording changed" });
+        return json(res, 200, { message: updated });
+      }
       if (!store.botByThread(m[1]) && !store.groupByThread(m[1])) return json(res, 404, { error: "no such conversation" });
       const message = store.messageById(m[1], m[2]);
       if (message?.role !== "user" || !message.recording) return json(res, 404, { error: "no such recording" });
-      const body = await readBody(req);
       const review = recordingReview(message.recordingReview, body);
       if (!review) return json(res, 400, { error: "correction or comment must be text up to 12000 characters" });
       return json(res, 200, { message: store.patchMessage(m[1], m[2], { recordingReview: review }) });

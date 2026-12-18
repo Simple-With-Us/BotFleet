@@ -508,6 +508,92 @@ final class TaskSafetyClientTests: XCTestCase {
         XCTAssertEqual(linked["engine"], "apple-on-device")
     }
 
+    func testScopedRecordingReviewBindsSavedRecordingAndExactPreviousReview() async throws {
+        let host = MacComposerHost.thisMac(origin: try HostOrigin("http://127.0.0.1:8810").url)
+        let target = MacComposerTarget(generation: UUID(), address: .init(
+            host: host, destination: .bot("bot"), threadId: "task-visible"
+        ))
+        var saved = Message(id: "recorded", role: .user, kind: .text, at: 1)
+        saved.recording = .init(path: "/api/attachments/one.wav", transcript: "Original")
+        for expected in [nil, RecordingReview(correction: nil, comment: "Previous", updatedAt: 2)] {
+            saved.recordingReview = expected
+            let edit = try XCTUnwrap(MacRecordingEdit(message: saved, target: target))
+            var reply = saved
+            let review = RecordingReview(correction: "Correction", comment: "", updatedAt: 3)
+            reply.recordingReview = review
+            reply.text = "Ignored response metadata"
+            TaskSafetyRequestStub.reset(responseBody: try JSONEncoder().encode(MessageResponse(message: reply)))
+
+            let confirmed = try await client.reviewRecording(edit, correction: "Correction", comment: "")
+            XCTAssertEqual(confirmed, review)
+            let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only)
+            XCTAssertEqual(request.method, "PATCH")
+            XCTAssertEqual(request.path, "/api/threads/task-visible/messages/recorded/recording-review")
+            let raw = try XCTUnwrap(request.body)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+            XCTAssertEqual(Set(body.keys), ["recordingEdit"])
+            let scope = try XCTUnwrap(body["recordingEdit"] as? [String: Any])
+            var expectedKeys: Set<String> = ["expectedAt", "expectedPath", "correction", "comment"]
+            if expected != nil { expectedKeys.insert("expectedReview") }
+            XCTAssertEqual(Set(scope.keys), expectedKeys)
+            XCTAssertEqual(scope["expectedAt"] as? Double, 1)
+            XCTAssertEqual(scope["expectedPath"] as? String, "/api/attachments/one.wav")
+            XCTAssertEqual(scope["correction"] as? String, "Correction")
+            XCTAssertEqual(scope["comment"] as? String, "")
+            if expected != nil {
+                let review = try XCTUnwrap(scope["expectedReview"] as? [String: Any])
+                XCTAssertEqual(Set(review.keys), ["updatedAt", "comment"])
+                XCTAssertEqual(review["updatedAt"] as? Double, 2)
+                XCTAssertEqual(review["comment"] as? String, "Previous")
+            }
+        }
+    }
+
+    func testScopedRecordingReviewRejectsMismatchedResponsesAndOtherOrigins() async throws {
+        let origin = try HostOrigin("http://127.0.0.1:8810").url
+        let target = MacComposerTarget(generation: UUID(), address: .init(
+            host: .server(recordID: "host-record", hostID: "host", origin: origin),
+            destination: .bot("bot"), threadId: "task-visible"
+        ))
+        var saved = Message(id: "recorded", role: .user, kind: .text, at: 1)
+        saved.recording = .init(path: "/api/attachments/one.wav", transcript: "Original")
+        let edit = try XCTUnwrap(MacRecordingEdit(message: saved, target: target))
+        var good = saved
+        good.recordingReview = .init(correction: "\u{E9}", comment: "", updatedAt: 2)
+        var wrongAt = good
+        wrongAt.at = 2
+        var wrongWAV = good
+        wrongWAV.recording?.path = "/api/attachments/other.wav"
+        var wrongTextBytes = good
+        wrongTextBytes.recordingReview?.correction = "e\u{301}"
+        var wrongTimestamp = good
+        wrongTimestamp.recordingReview?.updatedAt = -1
+
+        for (status, reply) in [(200, wrongAt), (200, wrongWAV), (200, wrongTextBytes), (200, wrongTimestamp), (202, good), (302, good)] {
+            TaskSafetyRequestStub.reset(statusCode: status,
+                                        responseBody: try JSONEncoder().encode(MessageResponse(message: reply)))
+            do {
+                _ = try await client.reviewRecording(edit, correction: "\u{E9}", comment: "")
+                XCTFail("Expected the request to reject an unconfirmed recording edit")
+            } catch is APIError {
+                XCTAssertEqual(TaskSafetyRequestStub.captured().count, 1)
+            }
+        }
+
+        TaskSafetyRequestStub.reset()
+        let otherHost = MacComposerTarget(generation: target.generation, address: .init(
+            host: .thisMac(origin: try HostOrigin("http://127.0.0.1:8811").url),
+            destination: .bot("bot"), threadId: "task-visible"
+        ))
+        let other = try XCTUnwrap(MacRecordingEdit(message: saved, target: otherHost))
+        do {
+            _ = try await client.reviewRecording(other, correction: "Correction", comment: "")
+            XCTFail("Expected the request to stay on the captured host")
+        } catch SavedHostError.differentOrigin {
+            XCTAssertTrue(TaskSafetyRequestStub.captured().isEmpty)
+        }
+    }
+
     func testInterruptBindsTheDisplayedTask() async throws {
         try await client.interrupt(botId: "bot-1", threadId: "task-visible")
 

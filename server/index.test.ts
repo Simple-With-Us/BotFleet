@@ -30,6 +30,13 @@ const PORT = 18800 + Math.floor(Math.random() * 10_000);
 const BASE = `http://127.0.0.1:${PORT}`;
 const WEBHOOK_PORT = 39000 + Math.floor(Math.random() * 10_000);
 const WEBHOOK_BASE = `http://127.0.0.1:${WEBHOOK_PORT}`;
+const recordingFixture = {
+  path: "/api/attachments/review-fixture.wav", mime: "audio/wav",
+  transcript: "Original recognition", engine: "apple-on-device",
+};
+const recordingFixtureBytes = Buffer.from(
+  "524946462600000057415645666d74201000000001000100401f0000803e00000200100064617461020000000000", "hex",
+);
 
 /** A webhook's signing secret lives in Infisical, so the route tests that
  *  create one need the fake vault; where no openssl runs, that pair skips. */
@@ -402,8 +409,43 @@ beforeAll(async () => {
         createdAt: 2,
         pinnedCwd: null,
       },
+      {
+        id: "test-recording-room",
+        threadId: "test-recording-thread",
+        name: "Recording review fixtures",
+        memberIds: [],
+        defaultResponder: { kind: "mentions" },
+        bulletin: "",
+        unread: false,
+        createdAt: 40,
+      },
+      {
+        id: "test-archive-recording-room",
+        threadId: "test-archived-recording-thread",
+        name: "Recording archive fixture",
+        memberIds: [],
+        defaultResponder: { kind: "mentions" },
+        bulletin: "",
+        unread: false,
+        createdAt: 41,
+      },
     ]),
   );
+  const activeRecording = {
+    id: "active-recording", at: 42, parentId: null, role: "user", kind: "text",
+    text: "Published wording", recording: recordingFixture,
+  };
+  writeFileSync(join(home, ".botfleet", "messages-test-recording-thread.json"), JSON.stringify({
+    activeLeafId: activeRecording.id,
+    messages: [activeRecording, { ...activeRecording, id: "inactive-recording", at: 43 }],
+  }));
+  writeFileSync(join(home, ".botfleet", "messages-test-archived-recording-thread.json"), JSON.stringify({
+    activeLeafId: "archived-recording",
+    messages: [{ ...activeRecording, id: "archived-recording", at: 43 }],
+  }));
+  const recordingFixtureDirectory = join(home, ".botfleet", "attachments");
+  mkdirSync(recordingFixtureDirectory, { recursive: true });
+  writeFileSync(join(recordingFixtureDirectory, "review-fixture.wav"), recordingFixtureBytes);
 
   // A room transcript carrying an approval that outlived its turn: the card
   // is durable, but busyBotId is in-memory only and never survives a restart.
@@ -8970,6 +9012,117 @@ describe("GET /api/qdrant/status (Agent RAG connection)", () => {
       hasAccessServiceToken: false,
       accessTokenState: "none",
     });
+  });
+});
+
+describe("scoped recording review over HTTP", () => {
+  const threadPath = "/api/threads/test-recording-thread";
+  const messagePath = `${threadPath}/messages/active-recording`;
+  const reviewPath = `${messagePath}/recording-review`;
+  const edit = {
+    expectedAt: 42, expectedPath: recordingFixture.path,
+    correction: "Updated wording", comment: "Review note",
+  };
+  const recordingConflict = { status: 409, body: { error: "this recording or its review changed" } };
+  const conversationConflict = { status: 409, body: { error: "this conversation changed or is archived" } };
+
+  it("rejects stale targets and mixed or escaped requests without changing the saved recording", async () => {
+    const audio = async () => {
+      const response = await fetch(`${BASE}${messagePath}/recording`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe("audio/wav");
+      return Buffer.from(await response.arrayBuffer());
+    };
+    expect(await audio()).toEqual(recordingFixtureBytes);
+    expect((await api("PATCH", reviewPath, { recordingEdit: edit, comment: "Mixed body" })).status).toBe(400);
+    expect((await api("PATCH", `${threadPath}/messages/${"x".repeat(129)}/recording-review`, { recordingEdit: edit })).status).toBe(400);
+    expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedAt: 43 } })).toEqual(recordingConflict);
+    expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedPath: "/api/attachments/other.wav" } })).toEqual(recordingConflict);
+    expect(await api("PATCH", "/api/threads/unknown-thread/messages/active-recording/recording-review", { recordingEdit: edit })).toEqual(conversationConflict);
+    expect(await api("PATCH", `${threadPath}/messages/inactive-recording/recording-review`, {
+      recordingEdit: { ...edit, expectedAt: 43 },
+    })).toEqual(recordingConflict);
+
+    // Send the raw path so the client does not remove the escape before the server sees it.
+    const escaped = await new Promise<number | undefined>((resolve, reject) => {
+      const body = JSON.stringify({ recordingEdit: edit });
+      const req = request({
+        hostname: "127.0.0.1", port: PORT, method: "PATCH",
+        path: `${threadPath}/ignored/%2e%2e/messages/active-recording/recording-review`,
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+      }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+    expect(escaped).toBe(400);
+
+    const initial = await api("PATCH", reviewPath, { recordingEdit: edit });
+    expect(initial.status).toBe(200);
+    expect(initial.body.message).toMatchObject({
+      id: "active-recording", at: edit.expectedAt, text: "Published wording", recording: recordingFixture,
+      recordingReview: { correction: edit.correction, comment: edit.comment, updatedAt: expect.any(Number) },
+    });
+
+    // The phone's unscoped partial PATCH still preserves the omitted field.
+    const fromPhone = await api("PATCH", reviewPath, { correction: "caf\u00e9" });
+    expect(fromPhone.status).toBe(200);
+    expect(fromPhone.body.message.recordingReview).toMatchObject({ correction: "caf\u00e9", comment: edit.comment });
+    const expectedReview = fromPhone.body.message.recordingReview;
+    expect(await api("PATCH", reviewPath, { recordingEdit: edit })).toEqual(recordingConflict);
+    for (const mismatch of [{ correction: "cafe\u0301" }, { updatedAt: expectedReview.updatedAt + 1 }]) {
+      expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview: { ...expectedReview, ...mismatch } } })).toEqual(recordingConflict);
+    }
+
+    const replies = await Promise.all(["One note", "Another note"].map((comment) =>
+      api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedReview, comment } }),
+    ));
+    expect(replies.map((reply) => reply.status).sort()).toEqual([200, 409]);
+    expect(replies.find((reply) => reply.status === 409)).toEqual(recordingConflict);
+    const winner = replies.find((reply) => reply.status === 200)!.body.message;
+    const transcript = await api("GET", `${threadPath}/messages`);
+    expect(transcript.body.messages).toContainEqual(winner);
+    expect(winner.recording).toEqual(recordingFixture);
+    expect(winner.text).toBe("Published wording");
+    expect(await audio()).toEqual(recordingFixtureBytes);
+  });
+
+  it("refuses an archived recording review in both a bot task and a Room", async () => {
+    const groupId = "test-archive-recording-room";
+    const threadId = "test-archived-recording-thread";
+    const path = `/api/threads/${threadId}/messages/archived-recording/recording-review`;
+    const body = { recordingEdit: { ...edit, expectedAt: 43 } };
+
+    const created = await api("POST", "/api/bots", { name: "Recording review fixture bot" });
+    expect(created.status).toBe(201);
+    const botId = created.body.bot.id;
+    try {
+      // Start with just the recording thread so the earlier workspace-wide merge keeps it.
+      const extra = await api("POST", `/api/groups/${groupId}/tasks`, { title: "Spare conversation" });
+      expect(extra.status, JSON.stringify(extra.body)).toBe(201);
+      const moved = await api("PATCH", `/api/groups/${groupId}/tasks/${threadId}`, { botId });
+      expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+
+      const botTaskPath = `/api/bots/${botId}/tasks/${threadId}`;
+      const archived = await api("PATCH", botTaskPath, { archived: true });
+      expect(archived.status, JSON.stringify(archived.body)).toBe(200);
+      expect(archived.body.task).toMatchObject({ threadId, archivedAt: expect.any(Number) });
+      expect(await api("PATCH", path, body)).toEqual(conversationConflict);
+
+      const returned = await api("PATCH", botTaskPath, { groupId });
+      expect(returned.status, JSON.stringify(returned.body)).toBe(200);
+      const transcript = await api("GET", `/api/threads/${threadId}/messages`);
+      expect(transcript.status).toBe(200);
+      const recording = transcript.body.messages.find((message: { id: string }) => message.id === "archived-recording");
+      expect(recording).toMatchObject({ at: 43, recording: recordingFixture });
+      expect(recording.recordingReview).toBeUndefined();
+      expect(await api("PATCH", path, body)).toEqual(conversationConflict);
+    } finally {
+      await api("DELETE", `/api/bots/${botId}`);
+      await api("DELETE", `/api/groups/${groupId}`);
+    }
   });
 });
 
