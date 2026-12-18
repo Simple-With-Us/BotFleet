@@ -793,6 +793,7 @@ struct ChatView: View {
         let target = session.transcriptTarget(for: current, threadID: displayedThreadId)
         let actionControls = target.flatMap(session.conversationActionControls(in:))
         let transcript = messages
+        let links = session.state.replyLinks(forThread: displayedThreadId, visible: transcript)
         let items = groupMessageRuns(transcript)
         let live = liveRow
         let newestSettled = BottomFollow.newestSettledId(in: transcript)
@@ -857,6 +858,7 @@ struct ChatView: View {
                                 }
                                 switch item {
                                 case let .message(message):
+                                    originalMessageButton(message, links: links, target: target, proxy: proxy)
                                     MessageRow(
                                         chat: current,
                                         message: message,
@@ -868,6 +870,7 @@ struct ChatView: View {
                                         onEditConversationMessage: openConversationEdit,
                                         onConversationAction: runConversationAction
                                     )
+                                    .id(ReplySourceAnchor(message.id))
                                 case let .run(_, runMessages):
                                     if runMessages.allSatisfy(isFoldableActivity) {
                                         ActivityRunView(
@@ -878,6 +881,7 @@ struct ChatView: View {
                                         let rowEndsRun = endsRun(at: index, in: items, live: live)
                                         VStack(alignment: .leading, spacing: 2) {
                                             ForEach(Array(runMessages.enumerated()), id: \.element.id) { msgIndex, message in
+                                                originalMessageButton(message, links: links, target: target, proxy: proxy)
                                                 MessageRow(
                                                     chat: current,
                                                     message: message,
@@ -890,6 +894,7 @@ struct ChatView: View {
                                                     onEditConversationMessage: openConversationEdit,
                                                     onConversationAction: runConversationAction
                                                 )
+                                                .id(ReplySourceAnchor(message.id))
                                             }
                                         }
                                         .accessibilityElement(children: .contain)
@@ -1031,6 +1036,51 @@ struct ChatView: View {
             }
             .id(displayedThreadId)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Per-message anchors also reach the middle of a grouped run.
+    private struct ReplySourceAnchor: Hashable {
+        let bytes: Data
+        init(_ id: String) { bytes = Data(id.utf8) }
+    }
+
+    @ViewBuilder
+    private func originalMessageButton(
+        _ message: Message, links: TranscriptReplyLinks, target: Session.TranscriptTarget?, proxy: ScrollViewProxy
+    ) -> some View {
+        if let target, let link = links.link(for: message) {
+            Button {
+                guard !prepending, session.isCurrentTranscript(target),
+                      displayedThreadId.utf8.elementsEqual(target.threadID.utf8) else { return }
+                let visible = messages
+                let current = session.state.replyLinks(forThread: target.threadID, visible: visible)
+                guard let row = visible.first(where: { $0.id.utf8.elementsEqual(message.id.utf8) }),
+                      let fresh = current.link(for: row), fresh.sourceID.utf8.elementsEqual(link.sourceID.utf8),
+                      fresh.excerpt.utf8.elementsEqual(link.excerpt.utf8) else { return }
+                follow.leaveBottom(newestSettledId: BottomFollow.newestSettledId(in: visible))
+                withAnimation(reduceMotion ? nil : .default) {
+                    proxy.scrollTo(ReplySourceAnchor(link.sourceID), anchor: .center)
+                }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: "arrowshape.turn.up.left")
+                        .foregroundStyle(.tint)
+                    Text(verbatim: link.excerpt)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                }
+                .font(.subheadline)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Original Message")
+            .accessibilityValue(Text(verbatim: link.excerpt))
+            .disabled(prepending)
+            .frame(maxWidth: .infinity, alignment: message.role == .user ? .trailing : .leading)
+        }
     }
 
     /// "Jump to Latest", while the reader is away from the bottom.
