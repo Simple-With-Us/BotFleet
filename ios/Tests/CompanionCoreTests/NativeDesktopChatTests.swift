@@ -981,6 +981,68 @@ struct NativeDesktopChatTests {
         #expect(imported.title == "Imported")
     }
 
+    @Test func nativeModelEditChangesTheNextTurnWithoutSwitchingDrivers() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        #expect(await chat.canEditModel(botId: "bot-a", instanceID: "claude"))
+        #expect(await chat.canEditModel(botId: "bot-b", instanceID: "claude") == false)
+        #expect(await chat.canEditModel(botId: "bot-a", instanceID: "codex") == false)
+        let selection = ModelSelection(instanceId: "claude", model: "next-model")
+        _ = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Saved", modelSelection: selection))
+        for invalid in [
+            ModelSelection(instanceId: "other", model: "next-model"),
+            ModelSelection(instanceId: "claude", model: "-flag"),
+            ModelSelection(instanceId: "claude", model: "next-model", contextCap: 123),
+        ] {
+            await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+                _ = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Rejected", modelSelection: invalid))
+            }
+        }
+        await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+            _ = try await chat.updateProfile(botId: "bot-b", patch: .init(modelSelection: selection))
+        }
+        #expect(try await fixture.database.loadBot(id: "bot-a")?.name == "Saved")
+        for await _ in try await chat.send(botId: "bot-a", threadId: "thread-a", text: "Which model?") {}
+        let inputs = await fixture.engine.inputs
+        #expect(inputs.count == 1)
+        #expect(inputs.first?.modelId == "next-model")
+    }
+
+    @Test func nativeModelEditPreservesStoredLimitsAndClearsFloatingSelection() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let raw = Self.botJSON(id: "bot-a", threadId: "thread-a").replacingOccurrences(
+            of: #""model":"sonnet""#,
+            with: #""model":"sonnet","latest":"sonnet","contextCap":2048,"futureOption":"untouched","fallbacks":[{"instanceId":"other","model":"old","futureKey":"preserve-me"}]"#
+        )
+        try await fixture.database.upsertBot(StoredBotRecord(
+            id: "bot-a", name: "bot-a", threadId: "thread-a", createdAt: 1, rawJSON: raw
+        ))
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let stored = try JSONDecoder().decode(Bot.self, from: Data(raw.utf8)).modelSelection
+        let next = try #require(MacModelSettings.nativeSelection("  new-model  ", from: stored))
+        let saved = try await chat.updateProfile(botId: "bot-a", patch: .init(modelSelection: next))
+        #expect(saved.modelSelection.latest == nil)
+        #expect(saved.modelSelection.contextCap == 2048)
+        #expect(saved.modelSelection.model == "new-model")
+        let record = try #require(try await fixture.database.loadBot(id: "bot-a"))
+        #expect(record.rawJSON.contains("untouched"))
+        #expect(record.rawJSON.contains("preserve-me"))
+    }
+
+    @Test func nativeModelEditsDoNotSelectAnotherProviderAccount() {
+        for id in ["mcode", "muse", "unknown"] {
+            let stored = ModelSelection(instanceId: id, model: "original")
+            #expect(!MacModelSettings.canEditNativeModel(instanceID: id))
+            #expect(MacModelSettings.nativeSelection("alternate", from: stored) == nil)
+        }
+    }
+
     @Test func nativeDeletionFencesInFlightWorkAndDeletesOnlyOwnedHistory() async throws {
         let fixture = try await makeFixture(persistentStore: true)
         defer { fixture.cleanup() }
@@ -1212,7 +1274,7 @@ private struct ChatFixtureCredentials: NativeServiceCredentialSource {
 }
 
 private actor ChatFixtureEngine: EngineDriver {
-    static let id = "chat-host-fixture"
+    static let id = EngineMatrixID.claude.rawValue
     nonisolated let engineId = ChatFixtureEngine.id
     private(set) var inputs: [TurnInput] = []
     private(set) var cancelledThreads: [String] = []

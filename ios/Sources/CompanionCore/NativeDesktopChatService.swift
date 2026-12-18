@@ -103,12 +103,24 @@ public actor NativeDesktopChatService {
         // Imported bots can have readable profiles and histories even when their
         // engine has no native driver.  A registered bot keeps its runtime fence.
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
+            guard patch.modelSelection == nil else { throw NativeDesktopBotManagementError.invalidModelSelection }
             try await database.updateDesktopBotProfile(id: botId, patch: patch)
             return
         }
         let work = try await beginNativeWork(botId: botId)
         do {
-            try await database.updateDesktopBotProfile(id: botId, patch: patch)
+            if let selection = patch.modelSelection {
+                guard let engine = MacBotProfileDerivation.matrixEngine(forInstanceId: selection.instanceId) else {
+                    throw NativeDesktopBotManagementError.invalidModelSelection
+                }
+                try await executionContext.changeModel(
+                    for: botId, engineID: engine.rawValue, to: selection.model
+                ) { [database] in
+                    try await database.updateDesktopBotProfile(id: botId, patch: patch)
+                }
+            } else {
+                try await database.updateDesktopBotProfile(id: botId, patch: patch)
+            }
         } catch {
             await engineSwitch.endTurn(botId: botId, turnId: work)
             throw error
