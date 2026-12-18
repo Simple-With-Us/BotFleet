@@ -97,7 +97,8 @@ public actor BotNativeEngineSwitchActor {
     private var owners: [String: BotRuntimeOwner] = [:]
     private var transitioningBots: Set<String> = []
     private var activeTurnsByBot: [String: Set<String>] = [:]
-    private var conversationAdmissions: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private let conversationAdmissionTimeout: Duration
+    private var conversationAdmissions: [String: [UUID: CheckedContinuation<Bool, Never>]] = [:]
     private var pendingNativeWritesByBot: [String: [PendingNativeTurnWrite]] = [:]
 
     /// Row ceiling used by the parity verification window.  `DatabaseService`
@@ -107,6 +108,12 @@ public actor BotNativeEngineSwitchActor {
 
     public init(database: DatabaseService) {
         self.database = database
+        conversationAdmissionTimeout = .seconds(5)
+    }
+
+    init(database: DatabaseService, conversationAdmissionTimeout: Duration) {
+        self.database = database
+        self.conversationAdmissionTimeout = conversationAdmissionTimeout
     }
 
     /// Returns the current authoritative runtime owner for `botId` (defaults to `.nodeHarness`).
@@ -119,11 +126,13 @@ public actor BotNativeEngineSwitchActor {
     public func beginTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) async throws {
         // A queue or scheduled wait may already hold a durable claim.  Let
         // this short insert finish before deciding whether it can dispatch.
-        while conversationAdmissions[botId] != nil {
-            await withCheckedContinuation { continuation in
-                conversationAdmissions[botId]?.append(continuation)
+        if conversationAdmissions[botId] != nil {
+            let deadline = ContinuousClock.now.advanced(by: conversationAdmissionTimeout)
+            while conversationAdmissions[botId] != nil {
+                let released = await waitForConversation(botId: botId, until: deadline)
+                try Task.checkCancellation()
+                guard released else { throw BotEngineSwitchError.transitionInProgress(botId: botId) }
             }
-            try Task.checkCancellation()
         }
         if transitioningBots.contains(botId) {
             throw BotEngineSwitchError.transitionInProgress(botId: botId)
@@ -137,6 +146,36 @@ public actor BotNativeEngineSwitchActor {
             )
         }
         activeTurnsByBot[botId, default: []].insert(turnId)
+    }
+
+    private func waitForConversation(botId: String, until deadline: ContinuousClock.Instant) async -> Bool {
+        guard ContinuousClock.now < deadline else { return false }
+        let id = UUID()
+        let timeout = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            interruptConversationAdmission(botId: botId, id: id)
+        }
+        defer { timeout.cancel() }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, ContinuousClock.now < deadline else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                guard conversationAdmissions[botId] != nil else {
+                    continuation.resume(returning: true)
+                    return
+                }
+                conversationAdmissions[botId]?[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.interruptConversationAdmission(botId: botId, id: id) }
+        }
+    }
+
+    private func interruptConversationAdmission(botId: String, id: UUID) {
+        conversationAdmissions[botId]?.removeValue(forKey: id)?.resume(returning: false)
     }
 
     /// Marks an in-flight turn as finished for `botId`.
@@ -158,10 +197,12 @@ public actor BotNativeEngineSwitchActor {
         guard owner(for: botId) == .nativeSwift else { throw NativeDesktopChatError.runtimeNotNative(botId: botId) }
         guard activeTurnsByBot[botId]?.isEmpty != false else { throw NativeDesktopBotManagementError.botBusy }
         transitioningBots.insert(botId)
-        conversationAdmissions[botId] = []
+        conversationAdmissions[botId] = [:]
         defer {
             transitioningBots.remove(botId)
-            for waiter in conversationAdmissions.removeValue(forKey: botId) ?? [] { waiter.resume() }
+            if let waiters = conversationAdmissions.removeValue(forKey: botId) {
+                for waiter in waiters.values { waiter.resume(returning: true) }
+            }
         }
         try Task.checkCancellation()
         try await insert()

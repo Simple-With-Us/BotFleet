@@ -85,6 +85,35 @@ struct NativeRuntimeServicesTests {
         await runtime.shutdown()
     }
 
+    @Test("An accepted wait is held once if a desktop conversation insert stalls")
+    func desktopConversationAdmissionExpires() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        try await insertBotAndThread(database)
+        let engine = RuntimeServicesFixtureEngine()
+        let engineSwitch = BotNativeEngineSwitchActor(database: database, conversationAdmissionTimeout: .milliseconds(50))
+        try await switchBotToNative(engineSwitch: engineSwitch)
+        let runtime = NativeRuntimeServices(
+            database: database,
+            engineCoordinator: EngineCoordinatorActor(drivers: [engine], botFallbackChains: ["bot-a": ["fixture"]]),
+            engineSwitch: engineSwitch,
+            workspaceSource: EmptyRuntimeWorkspaceSource(),
+            processOwnershipSource: EmptyRuntimeProcessSource()
+        )
+        try await runtime.activate()
+        let wait = try await runtime.registerWait(
+            botId: "bot-a", threadId: "thread-a", prompt: "continue", predicate: .botIdle
+        )
+        try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") {
+            #expect(try await runtime.tick() == [wait.id])
+            await runtime.waitRegistry.waitForDispatches()
+            #expect(await engineSwitch.waitingForDesktopConversation(botId: "bot-a") == 0)
+            #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .held)
+        }
+        #expect(try await runtime.tick().isEmpty)
+        #expect(await engine.callCount == 0)
+        await runtime.shutdown()
+    }
+
     @Test("An accepted dispatch recovered after restart stays held and is never replayed")
     func acceptedDispatchRecoversHeld() async throws {
         let database = try DatabaseService(path: ":memory:")
