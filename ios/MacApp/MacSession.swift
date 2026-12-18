@@ -2443,6 +2443,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     func loadRoutines(for target: MacRoutineList.Target) async {
         guard !Task.isCancelled, routineListTarget == target else { return }
         let request = routineList.begin(for: target)
+        var runs: [RoutineRun] = []
         let result: MacRoutineList.Result
         do {
             let rows: MacRoutineList.Rows
@@ -2452,14 +2453,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 rows = .saved(try await MacSavedRoutineDefinition.read(from: store))
             case .harness:
                 guard let client = harnessClient else { throw MacRoutineActionError.connectionChanged }
-                rows = .scheduled(try await client.routines().routines)
+                let snapshot = try await client.hostedRoutines()
+                rows = .scheduled(snapshot.routines)
+                runs = snapshot.runs
             }
             try Task.checkCancellation()
             result = .loaded(rows)
         } catch {
             result = Task.isCancelled || error is CancellationError ? .cancelled : .failed(error.localizedDescription)
         }
-        routineList.finish(request, current: routineListTarget, result: result)
+        routineList.finish(request, current: routineListTarget, result: result, runs: runs)
+    }
+
+    func acknowledgeRoutineRun(_ run: RoutineRun, on target: MacRoutineList.Target) async throws {
+        let client = try routineWriter(for: target)
+        guard routineList.canAcknowledge(run, on: target) else {
+            throw APIError.transport("The run changed.\u{00A0} Refresh the history and check its status.")
+        }
+        let receipt = try await client.acknowledgeHostedRoutineRun(run)
+        try confirmRoutineConnection(target)
+        guard routineList.recordAcknowledgement(receipt, for: run, on: target) else {
+            throw APIError.transport("The run list changed.\u{00A0} Refresh to confirm the result.")
+        }
     }
 
     /// Makes a routine, or saves the changes to one.

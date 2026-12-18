@@ -87,14 +87,20 @@ public struct MacRoutineList: Sendable {
 
     public private(set) var target: Target?
     public private(set) var rows: Rows?
+    public private(set) var runs: [RoutineRun] = []
     public private(set) var failure: String?
     public var isLoading: Bool { pending != nil }
     private var pending: Request?
+    private var runIndices: [String: Int] = [:]
 
     public init() {}
 
     public mutating func begin(for target: Target) -> Request {
-        if self.target != target { rows = nil }
+        if self.target != target {
+            rows = nil
+            runs = []
+            runIndices = [:]
+        }
         self.target = target
         failure = nil
         let request = Request(target: target)
@@ -102,7 +108,7 @@ public struct MacRoutineList: Sendable {
         return request
     }
 
-    public mutating func finish(_ request: Request, current: Target?, result: Result) {
+    public mutating func finish(_ request: Request, current: Target?, result: Result, runs: [RoutineRun] = []) {
         guard pending == request else { return }
         guard request.target == current else {
             self = Self()
@@ -114,6 +120,15 @@ public struct MacRoutineList: Sendable {
             rows = .saved(saved)
         case (.harness, .loaded(.scheduled(let scheduled))):
             rows = .scheduled(Self.sorted(scheduled))
+            self.runs = runs.sorted {
+                let first = $0.scheduledFor.isFinite ? $0.scheduledFor : -.infinity
+                let second = $1.scheduledFor.isFinite ? $1.scheduledFor : -.infinity
+                if first != second { return first > second }
+                return $0.id.utf8.lexicographicallyPrecedes($1.id.utf8)
+            }
+            // A repeated route cannot identify one row for an acknowledgement.
+            runIndices = Dictionary(self.runs.enumerated().map { ($0.element.id, $0.offset) },
+                                    uniquingKeysWith: { _, _ in -1 })
         case (_, .failed(let reason)):
             failure = reason
         case (_, .loaded):
@@ -133,6 +148,46 @@ public struct MacRoutineList: Sendable {
         rows = .scheduled(Self.sorted(scheduled))
         failure = nil
         pending = nil
+    }
+
+    public func canAcknowledge(_ run: RoutineRun, on target: Target) -> Bool {
+        acknowledgementIndex(of: run, on: target) != nil
+    }
+
+    /// Apply only the acknowledgment timestamp from the receipt, after checking the row again.
+    public mutating func recordAcknowledgement(_ receipt: RoutineRun, for run: RoutineRun, on target: Target) -> Bool {
+        guard let seenAt = receipt.seenAt, seenAt.isFinite, seenAt > 0,
+              let index = acknowledgementIndex(of: run, on: target) else { return false }
+        var expected = run
+        expected.seenAt = seenAt
+        guard Self.sameSnapshot(expected, receipt) else { return false }
+        runs[index].seenAt = seenAt
+        return true
+    }
+
+    private func acknowledgementIndex(of run: RoutineRun, on target: Target) -> Int? {
+        guard target.source == .harness, self.target == target, failure == nil, !isLoading,
+              run.needsAcknowledgement, BotOrganize.isMessageId(run.id),
+              let index = runIndices[run.id], runs.indices.contains(index),
+              Self.sameSnapshot(runs[index], run) else { return nil }
+        return index
+    }
+
+    private static func sameSnapshot(_ lhs: RoutineRun, _ rhs: RoutineRun) -> Bool {
+        guard lhs == rhs else { return false }
+        // Swift String equality folds canonically equivalent spellings.  The receipt
+        // must describe the exact wire values of the row that was selected.
+        func strings(_ run: RoutineRun) -> [String?] {
+            [run.id, run.routineId, run.routineName, run.prompt, run.botId, run.runOn,
+             run.status, run.triggerSource, run.threadId, run.output, run.error]
+        }
+        return strings(lhs).elementsEqual(strings(rhs)) { left, right in
+            switch (left, right) {
+            case (nil, nil): true
+            case (let left?, let right?): left.utf8.elementsEqual(right.utf8)
+            default: false
+            }
+        }
     }
 
     private static func sorted(_ rows: [Routine]) -> [Routine] {
