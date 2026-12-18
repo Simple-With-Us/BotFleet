@@ -10,7 +10,7 @@
 // Legacy JSON thread files import lazily: the first read of a thread with
 // no rows pulls the old file in, after which the DB is the source of
 // truth (the JSON file is left behind as a one-time backup).
-import { chmodSync, closeSync, existsSync, openSync, readFileSync, renameSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, openSync, readFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -181,6 +181,8 @@ export function clipTaskLastMessage(message: Message | undefined): Message | und
 
 const THREAD_SUMMARY_CACHE_LIMIT = 512;
 const threadSummaryCache = new Map<string, ThreadSummary>();
+// Keep only the file identity and a Boolean to avoid retaining cold transcripts.
+const legacyRoomRequests = new Map<string, { revision: string; pending: boolean }>();
 
 function cacheThreadSummary(threadId: string, summary: ThreadSummary): ThreadSummary {
   const clipped: ThreadSummary = {
@@ -253,6 +255,7 @@ function db(): DatabaseSync {
   }
   activePathCache.clear();
   threadSummaryCache.clear();
+  legacyRoomRequests.clear();
   handle = open();
   handlePath = DB_FILE();
   return handle;
@@ -395,8 +398,41 @@ export function hasThreadRows(threadId: string): boolean {
   return db().prepare("SELECT 1 AS one FROM messages WHERE thread_id = ? LIMIT 1").get(threadId) !== undefined;
 }
 
-export function isPendingRoomRequest(message: Message | null | undefined): boolean {
-  return Boolean(message?.kind === "options" && message.card?.requestId && !message.card.answered && !message.card.dismissed);
+const LegacyRoomTranscript = z.object({ messages: z.unknown() });
+const PendingRoomRequestSchema = z.object({
+  kind: z.literal("options"),
+  card: z.object({
+    requestId: z.string().trim().min(1),
+    answered: z.string().optional(),
+    dismissed: z.boolean().optional(),
+  }),
+});
+
+export function isPendingRoomRequest(message: unknown): boolean {
+  // Avoid running a schema for every ordinary text row on a warm thread.
+  if (!message || typeof message !== "object" || !("kind" in message) || message.kind !== "options") return false;
+  const parsed = PendingRoomRequestSchema.safeParse(message);
+  return parsed.success && !parsed.data.card.answered && !parsed.data.card.dismissed;
+}
+
+function legacyRoomHasRequest(legacyFile: string): boolean {
+  const stat = statSync(legacyFile, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isFile()) {
+    legacyRoomRequests.delete(legacyFile);
+    return false;
+  }
+  const revision = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  const cached = legacyRoomRequests.get(legacyFile);
+  if (cached?.revision === revision) return cached.pending;
+  const raw: unknown = JSON.parse(readFileSync(legacyFile, "utf8"));
+  const messages = Array.isArray(raw) ? raw : LegacyRoomTranscript.safeParse(raw).data?.messages;
+  const pending = Array.isArray(messages) && messages.some(isPendingRoomRequest);
+  if (!cached && legacyRoomRequests.size >= THREAD_SUMMARY_CACHE_LIMIT) {
+    const oldest = legacyRoomRequests.keys().next().value;
+    if (oldest !== undefined) legacyRoomRequests.delete(oldest);
+  }
+  legacyRoomRequests.set(legacyFile, { revision, pending });
+  return pending;
 }
 
 /** Probe just the option rows, including requests older than the scrollback page. */
@@ -411,10 +447,7 @@ export function hasPendingRoomRequest(threadId: string, legacyFile: string): boo
   // Inspect a legacy-only thread without importing it into SQLite or the LRU.
   if (hasThreadRows(threadId)) return false;
   try {
-    const raw: unknown = JSON.parse(readFileSync(legacyFile, "utf8"));
-    if (Array.isArray(raw)) return raw.some(isPendingRoomRequest);
-    if (!raw || typeof raw !== "object" || !("messages" in raw)) return false;
-    return Array.isArray(raw.messages) && raw.messages.some(isPendingRoomRequest);
+    return legacyRoomHasRequest(legacyFile);
   } catch {
     return false;
   }
@@ -1093,6 +1126,7 @@ export function activePathIds(threadId: string): Set<string> {
 export function closeMessageDb(): void {
   activePathCache.clear();
   threadSummaryCache.clear();
+  legacyRoomRequests.clear();
   try {
     handle?.close();
   } catch {
