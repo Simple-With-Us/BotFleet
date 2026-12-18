@@ -649,6 +649,10 @@ struct NativeCompanionPairingContractTests {
         await #expect(throws: NativeBotProfileAuthorization.Revoked.self) {
             try await db.markPairedNativeBotRead(botId: "bot-a", threadId: "thread-a", authorization: revoked)
         }
+        do {
+            try await client.markRead(botId: "../bot-a", nativeThreadId: "thread-a")
+            Issue.record("An invalid bot cannot be used as a URL path")
+        } catch APIError.badURL {}
         #expect(try await client.fleet(messages: 0).bots.first?.unread == true)
         try await client.markRead(botId: "bot-a", nativeThreadId: "thread-a")
         state.apply(try profileFrame(await frames.next()))
