@@ -51,6 +51,24 @@ struct MacComposerCommandsTests {
         }
     }
 
+    @Test func delayedCommandChecksCannotCrossVisitsOrReplacedDrafts() throws {
+        let (original, target, submission) = self.submission()
+        let visit = UUID()
+        var drafts = original
+        func check(_ navigation: UUID, visible: Bool = false) -> MacNewConversationCommand.Check? {
+            .init(submission: drafts.submission(to: target), navigation: navigation, visibleHistory: visible)
+        }
+        let first = try #require(check(visit))
+        #expect(MacNewConversationCommand.evaluate(submission, isAvailable: true, isBusy: false, hasMessages: nil) == .checking)
+        #expect(first == check(visit))
+        #expect(first != check(UUID()))
+        #expect(first != check(visit, visible: true))
+        drafts.update(target, whileCurrent: target) { $0.text = "replacement" }
+        #expect(check(visit) == nil)
+        drafts.update(target, whileCurrent: target) { $0.text = "/new" }
+        #expect(first != check(visit))
+    }
+
     @Test func newCommandRequiresTheCapturedDraftToRemainCurrent() {
         let (original, target, candidate) = submission()
         var drafts = original
