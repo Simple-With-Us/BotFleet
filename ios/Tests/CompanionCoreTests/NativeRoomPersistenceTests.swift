@@ -215,6 +215,145 @@ struct NativeRoomPersistenceTests {
         #expect(try await DatabaseService(path: path).loadNativeRoom(id: room.id)?.pinnedMessageId == nil)
     }
 
+    @Test("Room organization compares only the edited field and publishes the committed Room", .timeLimit(.minutes(1)))
+    func nativeRoomOrganizationPersistence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("room-organization.sqlite").path
+        let database = try DatabaseService(path: path)
+        let room = makeRoom()
+        try await database.insertNativeRoom(room)
+        let original = try #require(try await database.loadNativeRoom(id: room.id))
+        let message = try await database.saveNativeRoomMessage(userMessage(threadId: room.threadId), roomId: room.id)
+        let previousThread = try #require(try await database.loadThread(id: room.threadId))
+
+        let secondWindow = try DatabaseService(path: path)
+        try await secondWindow.setNativeRoomMessagePin(
+            roomId: room.id, threadId: room.threadId, pinnedMessageId: message.id, expectedPinnedMessageId: nil
+        )
+        var raw: OpaquePointer?
+        try #require(sqlite3_open_v2(path, &raw, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        try #require(sqlite3_exec(raw, """
+        UPDATE native_rooms SET settings_json = json_set(settings_json,
+            '$.memberIds[#]', 'bot-c', '$.futureRoomSetting', json('{"order":[1,2]}'))
+        WHERE id = 'room-a';
+        """, nil, nil, nil) == SQLITE_OK)
+
+        let changes = await database.nativeRoomSettingsChanges()
+        var events = changes.makeAsyncIterator()
+        try await database.changeNativeRoomOrganization(original, change: .rename("  Dispatch Room  "))
+        await #expect(throws: NativeRoomOrganizationError.nameChanged) {
+            try await secondWindow.changeNativeRoomOrganization(original, change: .rename("Conflicting Name"))
+        }
+        let renamed = try #require(await events.next())
+        #expect(renamed.name == "Dispatch Room")
+        #expect(renamed.memberIds == room.memberIds + ["bot-c"])
+        #expect(renamed.pinnedMessageId == message.id)
+        #expect(renamed.defaultResponder == room.defaultResponder)
+        #expect(renamed.bulletin == room.bulletin)
+        #expect(renamed.cwd == room.cwd)
+        #expect(try await database.loadNativeRoom(id: room.id) == renamed)
+
+        try await database.changeNativeRoomOrganization(original, change: .section("  Operations  "))
+        await #expect(throws: NativeRoomOrganizationError.sectionChanged) {
+            try await secondWindow.changeNativeRoomOrganization(original, change: .section("Conflicting Section"))
+        }
+        let moved = try #require(await events.next())
+        #expect(moved.section == "Operations")
+        #expect(moved.name == "Dispatch Room")
+        let reopened = try DatabaseService(path: path)
+        #expect(try await reopened.loadNativeRoom(id: room.id) == moved)
+        let thread = try #require(try await reopened.loadThread(id: room.threadId))
+        #expect(thread.title == moved.name)
+        #expect(thread.createdAt == previousThread.createdAt)
+        #expect(thread.updatedAt == previousThread.updatedAt)
+        #expect(try await reopened.loadAllMessages(forThread: room.threadId) == [message])
+
+        try await database.changeNativeRoomOrganization(moved, change: .section(nil))
+        let cleared = try #require(await events.next())
+        #expect(cleared.section == nil)
+        #expect(cleared.pinnedMessageId == message.id)
+        #expect(try await reopened.loadNativeRoom(id: room.id) == cleared)
+        var row: OpaquePointer?
+        let sql = """
+        SELECT json_extract(settings_json, '$.futureRoomSetting.order[1]'), json_type(settings_json, '$.section')
+        FROM native_rooms WHERE id = 'room-a';
+        """
+        try #require(sqlite3_prepare_v2(raw, sql, -1, &row, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(row) }
+        try #require(sqlite3_step(row) == SQLITE_ROW)
+        #expect(sqlite3_column_int(row, 0) == 2)
+        #expect(sqlite3_column_type(row, 1) == SQLITE_NULL)
+    }
+
+    @Test("Room organization rejects malformed input, unsupported rooms and canceled edits")
+    func nativeRoomOrganizationAdmission() async throws {
+        let database = try DatabaseService()
+        let room = makeRoom()
+        let foreign = makeRoom(id: "foreign-room", threadId: "foreign-thread")
+        try await database.insertNativeRoom(room)
+        try await database.insertNativeRoom(foreign)
+        for invalid in [" \n ", "Name\0Tail", String(repeating: "😀", count: 51)] {
+            await #expect(throws: NativeRoomOrganizationError.invalidName) {
+                try await database.changeNativeRoomOrganization(room, change: .rename(invalid))
+            }
+        }
+        for invalid in [" \n ", "Section\0Tail", String(repeating: "😀", count: 31)] {
+            await #expect(throws: NativeRoomOrganizationError.invalidSection) {
+                try await database.changeNativeRoomOrganization(room, change: .section(invalid))
+            }
+        }
+        var wrongThread = room
+        wrongThread.threadId = foreign.threadId
+        await #expect(throws: NativeRoomOrganizationError.wrongThread) {
+            try await database.changeNativeRoomOrganization(wrongThread, change: .rename("Wrong Thread"))
+        }
+        var truncatedID = room
+        truncatedID.id += "\0tail"
+        await #expect(throws: NativeRoomOrganizationError.unavailable) {
+            try await database.changeNativeRoomOrganization(truncatedID, change: .rename("Wrong ID"))
+        }
+        var dm = room
+        dm.dm = true
+        await #expect(throws: NativeRoomOrganizationError.unavailable) {
+            try await database.changeNativeRoomOrganization(dm, change: .rename("DM"))
+        }
+        let legacy = makeRoom(id: "imported-room", threadId: "imported-thread")
+        let payload = String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self)
+        try await database.upsertRoom(.init(
+            id: legacy.id, name: legacy.name, threadId: legacy.threadId, createdAt: legacy.createdAt, rawJSON: payload
+        ))
+        await #expect(throws: NativeRoomOrganizationError.unavailable) {
+            try await database.changeNativeRoomOrganization(legacy, change: .section("Imported"))
+        }
+        let canceled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await database.changeNativeRoomOrganization(room, change: .rename("Canceled"))
+        }
+        await #expect(throws: CancellationError.self) { try await canceled.value }
+        #expect(try await database.loadNativeRoom(id: room.id)?.name == room.name)
+        #expect(try await database.loadNativeRoom(id: room.id)?.section == nil)
+        #expect(try await database.loadNativeRoom(id: foreign.id)?.name == foreign.name)
+        #expect(try await database.loadRoom(id: legacy.id) == legacy)
+    }
+
+    @Test("Room organization detects a change to the original field’s UTF-8 bytes")
+    func nativeRoomOrganizationOriginalBytes() async throws {
+        let database = try DatabaseService()
+        var room = makeRoom()
+        room.name = "Caf\u{E9}"
+        try await database.insertNativeRoom(room)
+        let decomposed = "Cafe\u{301}"
+        try await database.changeNativeRoomOrganization(room, change: .rename(decomposed))
+        let saved = try #require(try await database.loadNativeRoom(id: room.id))
+        #expect(saved.name.utf8.elementsEqual(decomposed.utf8))
+        await #expect(throws: NativeRoomOrganizationError.nameChanged) {
+            try await database.changeNativeRoomOrganization(room, change: .rename("Stale Name"))
+        }
+    }
+
     private func makeRoom(id: String = "room-a", threadId: String = "room-thread") -> Room {
         Room(
             id: id, threadId: threadId, name: "Launch Room", memberIds: ["bot-b", "bot-a"],
