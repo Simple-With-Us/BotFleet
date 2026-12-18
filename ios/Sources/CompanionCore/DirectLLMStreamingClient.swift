@@ -224,7 +224,6 @@ public struct URLSessionDirectLLMStreamTransport: DirectLLMStreamTransportProtoc
                     box.bindTransport(DirectHTTPTask(task: bytes.task))
                     try Task.checkCancellation()
                     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                        bytes.task.cancel()
                         throw DirectLLMStreamError.httpStatus(code: http.statusCode)
                     }
 
@@ -250,6 +249,7 @@ public struct URLSessionDirectLLMStreamTransport: DirectLLMStreamTransportProtoc
                         }
                         continuation.yield(String(decoding: lineBuffer, as: UTF8.self))
                     }
+                    box.terminate(cancel: false)
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish(throwing: DirectLLMStreamError.cancelled)
@@ -392,6 +392,7 @@ public final class DirectLLMStreamingClient: Sendable {
         AsyncThrowingStream { continuation in
             let driverTask = Task {
                 do {
+                    try Task.checkCancellation()
                     let request = try await buildAuthenticatedRequest(for: spec)
                     if Task.isCancelled {
                         throw DirectLLMStreamError.cancelled
