@@ -57,6 +57,40 @@ struct NativeDesktopRoomServiceTests {
         #expect(rows.filter { $0.role == "user" }.map(\.content) == ["Paired question", "Desktop question"])
     }
 
+    @Test func roomStoresTheCompletedRouteForEachSpeaker() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let backup = RoomFixtureEngine(engineId: "room-backup", hold: false, replies: ["a": "Backup reply"])
+        await fixture.coordinator.registerDriver(backup)
+        await fixture.coordinator.setFallbackChain(forBot: "a", engineIds: [fixture.engine.engineId, backup.engineId])
+        await fixture.engine.rejectForQuota(botId: "a")
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let frames = try await fixture.send("hello", room: room)
+        let settled = frames.compactMap { frame -> Message? in
+            guard case .message(_, let message) = frame, message.role == .bot else { return nil }
+            return message
+        }
+        #expect(settled.map(\.from?.botId) == ["a", "b"])
+        #expect(settled.first?.dispatchedModel == nil)
+        #expect(settled.last?.dispatchedModel?.instanceId == fixture.engine.engineId)
+        #expect(settled.last?.dispatchedModel?.model == "fixture")
+
+        let rows = try await fixture.database.loadAllMessages(forThread: room.threadId)
+        let replies = rows.filter { $0.role == "assistant" }
+        #expect(replies.map(\.content) == ["Backup reply", "Reply from b"])
+        let fallbackReply = try #require(replies.first)
+        let primaryReply = try #require(replies.last)
+        #expect(fallbackReply.model == nil)
+        #expect(StoredTranscriptMessage(fallbackReply).metadata["modelSelection"] == nil)
+        #expect(primaryReply.model == "fixture")
+        #expect(StoredTranscriptMessage(primaryReply).metadata["modelSelection"] as? [String: String] == [
+            "instanceId": fixture.engine.engineId, "model": "fixture",
+        ])
+        let backupInputs = await backup.inputs
+        #expect(backupInputs.count == 1)
+        #expect(backupInputs.first?.modelId == nil)
+    }
+
     @Test func pairedRoomReplaysOnceWithOrderedNativeAttribution() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.clean() }
@@ -426,7 +460,7 @@ struct NativeDesktopRoomServiceTests {
         func addNativeBot(id: String, name: String) async throws {
             let thread = ThreadRecord(id: "main-" + id, title: name, botId: id)
             try await registerBot(id: id, name: name)
-            try await context.register(.init(id: id, threadId: thread.id, engineId: engine.engineId))
+            try await context.register(.init(id: id, threadId: thread.id, engineId: engine.engineId, modelId: "fixture"))
             await coordinator.setFallbackChain(forBot: id, engineIds: [engine.engineId])
             _ = try await engineSwitch.switchToNativeSwift(botId: id,
                 historySnapshot: .init(botId: id, threads: [thread], messagesByThread: [:]))
@@ -471,21 +505,30 @@ struct NativeDesktopRoomServiceTests {
 }
 
 private actor RoomFixtureEngine: EngineDriver {
-    nonisolated let engineId = "room-fixture"
+    nonisolated let engineId: String
     private let hold: Bool
     private let replies: [String: String]
+    private var quotaBots: Set<String> = []
     private var pending: [String: AsyncStream<TurnEvent>.Continuation] = [:]
     private(set) var inputs: [TurnInput] = []
     private(set) var cancelled: [String] = []
 
-    init(hold: Bool, replies: [String: String]) {
+    init(engineId: String = "room-fixture", hold: Bool, replies: [String: String]) {
+        self.engineId = engineId
         self.hold = hold
         self.replies = replies
     }
 
+    func rejectForQuota(botId: String) { quotaBots.insert(botId) }
+
     func sendTurn(input: TurnInput) -> AsyncStream<TurnEvent> {
         inputs.append(input)
         let (stream, output) = AsyncStream<TurnEvent>.makeStream()
+        if quotaBots.contains(input.botId) {
+            output.yield(.error(code: "quota_exceeded", message: "Weekly usage limit reached"))
+            output.finish()
+            return stream
+        }
         output.yield(.textDelta(replies[input.botId] ?? "Reply from " + input.botId))
         if hold { pending[input.threadId] = output }
         else {

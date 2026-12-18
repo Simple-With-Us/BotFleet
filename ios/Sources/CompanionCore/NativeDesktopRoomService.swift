@@ -308,11 +308,11 @@ actor NativeDesktopRoomService {
         guard completed else { throw NativeDesktopRoomError.replyFailed }
         if !answer.isEmpty {
             let sender = Sender(botId: speaker.id, name: speaker.name, color: speaker.color)
-            let data = try JSONEncoder().encode(["from": sender])
+            let route = authority.lifetime.completedRoute
             let storedText = redactStoredReply ? Redact.redactSecretsInText(answer) : answer
             let row = MessageRecord(id: "assistant-\(UUID().uuidString)", threadId: state.threadId,
-                                    role: "assistant", content: storedText, model: input.modelId,
-                                    metadataJSON: String(decoding: data, as: UTF8.self))
+                                    role: "assistant", content: storedText, model: route?.modelId,
+                                    metadataJSON: try NativeReplyMetadata(route: route, from: sender).encodedJSON())
             let storedReply = try await database.saveNativeRoomMessage(row, roomId: state.id)
             emit(storedReply, to: output)
         }

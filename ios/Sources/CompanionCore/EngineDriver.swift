@@ -536,6 +536,27 @@ enum NativeTranscriptOwner: Sendable {
     case dispatcher, room
 }
 
+struct NativeReplyMetadata: Encodable {
+    let from: Sender?
+    let modelSelection: ModelSelection?
+
+    init(route: NativeEngineRoute?, from: Sender? = nil) {
+        self.from = from
+        if let route, let model = route.modelId,
+           !route.engineId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            modelSelection = ModelSelection(instanceId: route.engineId, model: model)
+        } else {
+            modelSelection = nil
+        }
+    }
+
+    func encodedJSON() throws -> String? {
+        guard from != nil || modelSelection != nil else { return nil }
+        return String(decoding: try JSONEncoder().encode(self), as: UTF8.self)
+    }
+}
+
 /// Per-thread turn dispatcher managing active turn state, stall detection, retry/failover across
 /// a fallback chain of `EngineDriver`s, and SQLite transcript persistence via `DatabaseService`.
 public actor TurnDispatcherActor {
@@ -1275,6 +1296,8 @@ public actor TurnDispatcherActor {
 
                 if didComplete {
                     ending = .completed
+                    // Room storage reads the selected route after the dispatcher closes its stream.
+                    activeTurns[input.threadId]?.roomInvocation?.recordCompletedRoute(route)
                     await recovery.markHealthy(route: route)
                     await recovery.clearSuccessfulQuota(route: route)
                     if transcriptOwner == .dispatcher, let database, !accumulatedText.isEmpty {
@@ -1288,7 +1311,8 @@ public actor TurnDispatcherActor {
                                     content: origin.userMessageId != nil
                                         ? Redact.redactSecretsInText(accumulatedText) : accumulatedText,
                                     createdAt: Date().timeIntervalSince1970,
-                                    model: input.modelId
+                                    model: route.modelId,
+                                    metadataJSON: try NativeReplyMetadata(route: route).encodedJSON()
                                 )
                             )
                         } catch {
