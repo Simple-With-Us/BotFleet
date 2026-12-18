@@ -88,7 +88,8 @@ private struct HostedPlanUsage: View {
                     if request != nil {
                         ProgressView().controlSize(.small).accessibilityLabel("Loading Plan Usage")
                     }
-                    Button(checked == nil && !failed ? "Show Plan Usage" : "Refresh") {
+                    Button(checked == nil && !failed && request == nil ? "Show Plan Usage" : "Refresh") {
+                        failed = false
                         request = UUID()
                     }
                     .disabled(request != nil)
