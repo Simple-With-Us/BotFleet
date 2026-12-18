@@ -3,7 +3,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DATA_DIR } from "./config.ts";
 import { closeMessageDb } from "./message-db.ts";
-import { activeBranchBody, conversationEditBody, conversationReplyTarget, runScopedConversationAction } from "./scoped-conversation-actions.ts";
+import { activeBranchBody, branchReplyContext, conversationEditBody, conversationReplyTarget, quoteStillCurrent, replayPath, runScopedConversationAction } from "./scoped-conversation-actions.ts";
 import { drainSteeredMessages, dropSteeredMessages, queueSteeredMessage } from "./steer-queue.ts";
 import { Store, type Message } from "./store.ts";
 
@@ -37,6 +37,35 @@ describe("Scoped hosted conversation actions", () => {
   afterEach(() => {
     closeMessageDb();
     vi.useRealTimers();
+  });
+
+  it("replays only earlier quotes on this path and drops legacy cross-fork references", () => {
+    const f = fixture();
+    const earlier = f.addUser("Earlier");
+    const later = f.addReply("Later");
+    const legacy = f.addUser("Legacy", { replyToId: "abandoned" });
+    const future = { ...earlier, replyToId: later.id };
+    const valid = { ...later, replyToId: earlier.id };
+    const quoteFor = branchReplyContext([future, valid, legacy]);
+    expect(quoteFor(valid).get(earlier.id)).toBe(future);
+    expect(quoteFor(future).size).toBe(0);
+    expect(quoteFor(legacy).size).toBe(0);
+    expect(branchReplyContext([future, valid, valid])(valid).size).toBe(0);
+  });
+
+  it("rechecks a deferred steer against the selected branch before queueing its quote", () => {
+    const f = fixture();
+    const root = f.addUser("Start");
+    const quote = f.addReply("Only on the old branch");
+    const next = f.addUser("Continue");
+    const sibling = { ...next, id: "sibling", parentId: root.id };
+    const rows = [root, quote, next, sibling];
+    expect(quoteStillCurrent(rows, next.id, quote)).toBe(true);
+    expect(quoteStillCurrent(rows, sibling.id, quote)).toBe(false);
+    expect(quoteStillCurrent(rows, next.id, { ...quote, text: "Updated" })).toBe(false);
+    expect(replayPath(rows, sibling.id)).toEqual([root, sibling]);
+    expect(replayPath([...rows, quote], next.id)).toEqual([]);
+    expect(replayPath([{ ...root, parentId: quote.id }, quote], quote.id)).toEqual([]);
   });
 
   it("quotes only settled text on a unique complete path and only ancestors of an edited prompt", () => {

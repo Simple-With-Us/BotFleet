@@ -119,7 +119,7 @@ import {
 import { isCodeFile } from "../shared/code-file.ts";
 import { messageAttachmentRequest, serveMessageAttachment } from "./message-attachments.ts";
 import {
-  activeBranchBody, conversationEditBody, conversationReplyTarget, runScopedConversationAction,
+  activeBranchBody, branchReplyContext, conversationEditBody, conversationReplyTarget, quoteStillCurrent, replayPath, runScopedConversationAction,
   scopedConversationHasPendingSends,
 } from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
@@ -7933,17 +7933,14 @@ async function startTurn(
   // transcript for API-backed drivers: settled text turns on the ACTIVE
   // branch only — abandoned forks never reach the model
   const skipTranscript = new Set<string>([userMessage.id, ...(opts?.excludeMessageIds ?? [])]);
-  const activeMessages = store.activePath(threadId);
-  // A flat reply may deliberately point across a fork in the same thread.
-  // Resolve its quote from full storage, while the replay itself remains
-  // strictly limited to the selected branch below.
-  const messagesById = new Map(store.messagesFor(threadId).map((message) => [message.id, message]));
+  const activeMessages = replayPath(store.messagesFor(threadId), store.activeLeaf(threadId));
+  const quoteFor = branchReplyContext(activeMessages);
   let transcript = activeMessages
     .filter((m) => m.kind === "text" && m.text && !m.command && !skipTranscript.has(m.id))
     .slice(-40)
     .map((m) => ({
       role: m.role === "user" || m.role === "system" ? ("user" as const) : ("assistant" as const),
-      text: transcriptText(m, messagesById, cfg.profile?.name?.trim() || "User"),
+      text: transcriptText(m, quoteFor(m), cfg.profile?.name?.trim() || "User"),
     }));
   if (opts?.ephemeralDispatch) {
     store.setResumeCursor(bot.id, selection.instanceId, undefined, threadId);
@@ -9712,12 +9709,12 @@ const GROUP_CONTEXT_MESSAGES = 30;
 const MAX_GROUP_HOPS = 1;
 
 function serializeRoomContext(threadId: string, userName: string, preserveNewest = true): string {
-  const messages = store.messagesFor(threadId);
-  const messagesById = new Map(messages.map((message) => [message.id, message]));
+  const messages = replayPath(store.messagesFor(threadId), store.activeLeaf(threadId));
+  const quoteFor = branchReplyContext(messages);
   const lines = messages
     .filter((m) => m.kind === "text" && m.text)
     .slice(-GROUP_CONTEXT_MESSAGES)
-    .map((m) => `${m.role === "user" ? userName : m.role === "system" ? "Scheduled Run" : (m.from?.name ?? "Bot")}: ${transcriptText(m, messagesById, userName)}`);
+    .map((m) => `${m.role === "user" ? userName : m.role === "system" ? "Scheduled Run" : (m.from?.name ?? "Bot")}: ${transcriptText(m, quoteFor(m), userName)}`);
   return boundRoomContextLines(lines, preserveNewest);
 }
 
@@ -17707,6 +17704,21 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 409, { error: "the bot switched tasks before it could receive the message" });
       }
 
+      // An accepted reply can outlive the in-memory receipt cache. Match
+      // the original selection and input before acknowledging a retry.
+      if (scopedReply?.success) {
+        const choice = scopedReply.data;
+        const prior = store.messagesFor(expectedThreadId).filter((row) => row.clientNonce === choice.idempotencyKey);
+        if (prior.length) {
+          const row = prior[0];
+          if (prior.length !== 1 || row.role !== "user" || row.kind !== "text" || row.queued || row.queueId === row.id
+            || row.replyToId !== choice.replyToId || row.parentId !== choice.expectedReplyLeafId || row.text !== choice.text) {
+            return json(res, 409, { error: "This reply identifier is already in use." });
+          }
+          return json(res, 202, { ok: true, replayed: true });
+        }
+      }
+
       // Audit log the incoming message source
       const userAgent = Array.isArray(req.headers["user-agent"]) ? req.headers["user-agent"][0] : req.headers["user-agent"] ?? "unknown";
       const origin = req.headers.origin ?? "direct";
@@ -17770,7 +17782,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
 
       // Server-side loop breaker: drop duplicate echoes of the bot's own recent output
       const recentBotMessages = store.messagesFor(bot.threadId).slice(-5).filter((msg) => msg.role === "bot" && msg.text && !msg.command);
-      const isSelfEcho = recentBotMessages.some((msg) => {
+      const isSelfEcho = (!scopedReply || fromImessage || fromLinq) && recentBotMessages.some((msg) => {
         const botText = outboundImessageText(msg.text ?? "") ?? msg.text?.trim() ?? "";
         return botText === rawText || (rawText.length > 50 && botText.includes(rawText));
       });
@@ -17789,7 +17801,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // message dispatches unattended and the approval layer still asks.
       // An owner-typed message is untouched: it stays attended.
       const relaySourced = fromImessage || fromLinq;
-      const clientNonce = relaySourced ? undefined : nonce.data;
+      const clientNonce = relaySourced ? undefined : (scopedReply?.data?.idempotencyKey ?? nonce.data);
       const deliver = async (): Promise<RouteReply> => {
         // Resolving inside replyOnce preserves the receipt of a send that
         // already succeeded before the user switched conversation versions.
@@ -17832,7 +17844,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
             const steered = await instance.adapter
               .steer(expectedThreadId, turnPrompt)
               .catch(() => false);
-            const ownsThread = queuedThreadStillOwned({ botId: bot.id, threadId: expectedThreadId });
+            // A declined steer can return after the turn settled and the user
+            // switched branches. Never queue its pre-expanded quote on a new path.
+            const ownsThread = queuedThreadStillOwned({ botId: bot.id, threadId: expectedThreadId })
+              && (!replyTo || quoteStillCurrent(store.messagesFor(expectedThreadId), store.activeLeaf(expectedThreadId), replyTo));
             if (steered) {
               // The provider accepted the steer even if the conversation was removed during the write.
               if (ownsThread) {
