@@ -2684,14 +2684,16 @@ public struct CompanionClient: Sendable {
 
     /// Every job the harness knows; the screen sorts for display.  A job the
     /// phone cannot read is left out rather than failing the list.
-    public func jobs() async throws -> [JobSnapshot] {
-        try await send(try makeRequest("GET", "/api/jobs"), as: JobListResponse.self).jobs
+    public func jobs(followsRedirects: Bool = true) async throws -> [JobSnapshot] {
+        try await send(try makeRequest("GET", "/api/jobs"), as: JobListResponse.self, followsRedirects: followsRedirects).jobs
     }
 
     /// The newest bytes of one job's log (the harness's default 64 KB).
     /// Output is never on a frame, so it is read here, on demand.
-    public func jobOutput(id: String) async throws -> JobOutputResponse {
-        try await send(try makeRequest("GET", "/api/jobs/\(id)/output"), as: JobOutputResponse.self)
+    public func jobOutput(id: String, followsRedirects: Bool = true) async throws -> JobOutputResponse {
+        try await send(
+            try makeRequest("GET", "/api/jobs/\(id)/output"), as: JobOutputResponse.self, followsRedirects: followsRedirects
+        )
     }
 
     /// The owner's Stop: the job gets SIGTERM, then SIGKILL after five
