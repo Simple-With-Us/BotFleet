@@ -14,6 +14,7 @@ struct MacConversationImageGallery: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selected: ConversationImage.ID
     @State private var picture: CGImage?
+    @State private var exportableOriginal: ConversationImageOriginalPreview?
     @State private var unavailable = false
 
     init(request: Request) {
@@ -36,8 +37,21 @@ struct MacConversationImageGallery: View {
                 Button("Next Image", systemImage: "chevron.right") { step(1) }
                     .keyboardShortcut(.rightArrow, modifiers: [])
                     .disabled(index.map { $0 + 1 == images.count } ?? true)
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                if let preview = exportableOriginal {
+                    let original = preview.image
+                    ConversationImageOriginalSaveButton(preview: preview) {
+                        exportableOriginal == preview && selected == original.id
+                            && session.isCurrentConversationImageOriginal(original, for: request.target)
+                    } load: {
+                        await session.conversationImageOriginal(original, for: request.target)
+                    }
+                    .id(preview)
+                }
+                Button("Done") {
+                    exportableOriginal = nil
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
             }
             Group {
                 if let picture, index != nil {
@@ -63,7 +77,9 @@ struct MacConversationImageGallery: View {
         .padding(16)
         .frame(minWidth: 480, idealWidth: 720, minHeight: 360, idealHeight: 540)
         .task(id: visible) {
+            guard !Task.isCancelled else { return }
             picture = nil
+            exportableOriginal = nil
             unavailable = false
             if let visible { await load(visible) }
         }
@@ -73,6 +89,7 @@ struct MacConversationImageGallery: View {
         let images = session.conversationImages(for: request.target)
         guard let index = images.firstIndex(where: { $0.id == selected }), images.indices.contains(index + delta) else { return }
         picture = nil
+        exportableOriginal = nil
         unavailable = false
         selected = images[index + delta].id
     }
@@ -81,12 +98,16 @@ struct MacConversationImageGallery: View {
         guard !Task.isCancelled, selected == image.id else { return }
         let data = await session.conversationImageData(image, for: request.target)
         guard !Task.isCancelled else { return }
-        let thumbnail = await Task.detached {
-            data.flatMap { ComposerPendingThumbnailCache.downsample(data: $0, maxPixelSize: 1_920)?.cgImage }
+        let (thumbnail, preview) = await Task.detached { () -> (CGImage?, ConversationImageOriginalPreview?) in
+            guard let data,
+                  let thumbnail = ComposerPendingThumbnailCache.downsample(data: data, maxPixelSize: 1_920)?.cgImage
+            else { return (nil, nil) }
+            return (thumbnail, ConversationImageOriginalPreview(image, data: data))
         }.value
         guard !Task.isCancelled, selected == image.id,
               session.conversationImages(for: request.target).contains(image) else { return }
         picture = thumbnail
+        exportableOriginal = preview
         unavailable = picture == nil
     }
 }

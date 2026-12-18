@@ -102,28 +102,41 @@ public struct ConversationAttachment: Hashable, Sendable {
     public enum TranscriptScope: Sendable {
         case primary(activeLeafID: String?)
         case roomOrRetained
+
+        /// A chronological fallback may show sibling replies while the
+        /// selected branch loads.  Require a unique row on the active path
+        /// before acting on a recording or file in that conversation.
+        public func currentMessage(_ messageID: String, threadID: String, in state: CompanionState) -> Message? {
+            let rows = state.transcript(forThread: threadID)
+            guard state.conversationBranchesSupported, case let .primary(leaf) = self else {
+                let matches = rows.filter { $0.id.utf8.elementsEqual(messageID.utf8) }
+                return matches.count == 1 ? matches.first : nil
+            }
+            let row = Self.activeRows(rows, leaf: leaf, through: messageID)[messageID]
+            return row?.id.utf8.elementsEqual(messageID.utf8) == true ? row : nil
+        }
+
+        static func activeRows(_ rows: [Message], leaf: String?, through stop: String? = nil) -> [String: Message] {
+            guard let leaf, !leaf.isEmpty else { return [:] }
+            var index: [String: Message] = [:]
+            for row in rows {
+                guard index.updateValue(row, forKey: row.id) == nil else { return [:] }
+            }
+            var next: String? = leaf
+            var result: [String: Message] = [:]
+            while let id = next, result[id] == nil,
+                  let row = index[id], row.id.utf8.elementsEqual(id.utf8) {
+                result[id] = row
+                if let stop, id.utf8.elementsEqual(stop.utf8) { break }
+                next = row.parentId
+            }
+            return result
+        }
     }
 
-    /// A missing branch pointer must not expose a file from a sibling reply.
-    /// The screen can display a chronological fallback during hydration, but
-    /// saving a file requires the exact row both before and after transfer.
     public func isCurrent(in state: CompanionState, scope: TranscriptScope) -> Bool {
-        let rows = state.transcript(forThread: threadID)
-        guard isCurrent(in: rows) else { return false }
-        guard state.conversationBranchesSupported, case let .primary(leaf) = scope else { return true }
-        guard let leaf, !leaf.isEmpty else { return false }
-        var index: [String: Message] = [:]
-        for row in rows {
-            guard index.updateValue(row, forKey: row.id) == nil else { return false }
-        }
-        var next: String? = leaf
-        var visited = Set<String>()
-        while let id = next, visited.insert(id).inserted {
-            guard let row = index[id], row.id.utf8.elementsEqual(id.utf8) else { return false }
-            if row.id.utf8.elementsEqual(messageID.utf8) { return true }
-            next = row.parentId
-        }
-        return false
+        guard let row = scope.currentMessage(messageID, threadID: threadID, in: state) else { return false }
+        return isReferenced(in: row)
     }
 
     var fetchPath: String { "/api/threads/\(threadID)/messages/\(messageID)/attachments/\(filename)" }

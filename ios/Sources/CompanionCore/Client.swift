@@ -1371,7 +1371,22 @@ public struct CompanionClient: Sendable {
     /// approval route. Bound the received bytes even without Content-Length.
     public func approvalAvatar(path: String) async throws -> Data {
         guard requiresDirectResponse, Self.validAvatarPath(path) else { throw APIError.badURL }
+        return try await boundedImage(path: path, original: false)
+    }
+
+    /// Download the original attachment directly, without using the preview cache.
+    public func originalImage(for image: ConversationImage) async throws -> Data {
+        guard case .attachment(let position, let file) = image.id.origin, position >= 0,
+              ConversationImage.isRouteID(image.id.messageID),
+              let path = ConversationImage.attachmentFetchPath(file), Self.validAvatarPath(path) else {
+            throw APIError.badURL
+        }
+        return try await boundedImage(path: path, original: true)
+    }
+
+    private func boundedImage(path: String, original: Bool) async throws -> Data {
         var request = try makeRequest("GET", path)
+        if original { request.setValue("identity", forHTTPHeaderField: "Accept-Encoding") }
         guard let url = request.url, hostOrigin?.contains(url) != false else { throw APIError.badURL }
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
@@ -1390,6 +1405,10 @@ public struct CompanionClient: Sendable {
             data.append(byte)
         }
         try Task.checkCancellation()
+        if original {
+            guard !data.isEmpty, Int64(data.count) == http.expectedContentLength,
+                  ChatAttachments.sniffImageMIME(data) == mime.lowercased() else { throw APIError.badURL }
+        }
         return data
     }
 
