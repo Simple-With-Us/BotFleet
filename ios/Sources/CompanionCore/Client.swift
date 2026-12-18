@@ -2568,8 +2568,18 @@ public struct CompanionClient: Sendable {
         )
     }
 
-    public func markRead(botId: String) async throws {
-        try await send(try makeRequest("POST", "/api/bots/\(botId)/read"))
+    public func markRead(botId: String, nativeThreadId: String? = nil) async throws {
+        guard let nativeThreadId else {
+            try await send(try makeRequest("POST", "/api/bots/\(botId)/read"))
+            return
+        }
+        guard NativeBotProfile.isValidBotId(botId), !nativeThreadId.isEmpty else { throw APIError.badURL }
+        struct ReadReceipt: Decodable { let ok: Bool }
+        let receipt = try await send(
+            try makeRequest("POST", "/api/bots/\(botId)/read", body: ["threadId": nativeThreadId]),
+            as: ReadReceipt.self, followsRedirects: false
+        )
+        guard receipt.ok else { throw APIError.transport("The Mac didn’t confirm the read receipt.") }
     }
 
     public func markRead(roomId: String) async throws {
