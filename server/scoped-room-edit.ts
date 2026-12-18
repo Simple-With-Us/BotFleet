@@ -9,12 +9,15 @@ const responder = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("mentions") }),
 ]);
 const nameWithoutNul = z.string().refine((value) => !value.includes("\0"));
+// Allow longer names from legacy project imports to be replaced while
+// keeping the current limit for new names.
+const MAX_EXPECTED_ROOM_NAME_LENGTH = 16_384;
 
 export const scopedRoomEditSchema = z.strictObject({
   roomEdit: z.union([
     z.strictObject({
       ...roomIdentity,
-      expectedName: nameWithoutNul,
+      expectedName: z.string().max(MAX_EXPECTED_ROOM_NAME_LENGTH).pipe(nameWithoutNul),
       name: nameWithoutNul.pipe(z.string().min(1).max(100).refine((value) => value === value.trim())),
     }),
     z.strictObject({

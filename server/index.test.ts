@@ -1831,6 +1831,7 @@ describe("harness HTTP API", () => {
       expect(room).toMatchObject({ supportsScopedRoomEdits: true, roomEditsBlocked: false });
       expect((await api("PATCH", path, { roomEdit, bulletin: "Mixed patch" })).status).toBe(400);
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, name: "Bad\0Name" } })).status).toBe(400);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, expectedName: "x".repeat(16_385) } })).status).toBe(400);
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, createdAt: room.createdAt + 1 } })).status).toBe(409);
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, threadId: "stale-thread" } })).status).toBe(409);
       const accepted = await api("PATCH", path, { roomEdit });
@@ -1874,6 +1875,15 @@ describe("harness HTTP API", () => {
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, defaultResponder: { kind: "everyone" } } })).status).toBe(409);
       const state = (await api("GET", "/api/bots?messages=0")).body;
       expect(state.groups.find((group: { id: string }) => group.id === room.id).defaultResponder).toEqual(roomEdit.defaultResponder);
+      let expectedDefaultResponder = changed.body.group.defaultResponder;
+      for (const kind of ["everyone", "mentions"]) {
+        const updated = await api("PATCH", path, {
+          roomEdit: { ...roomEdit, expectedDefaultResponder, defaultResponder: { kind } },
+        });
+        expect(updated.status).toBe(200);
+        expect(updated.body.group.defaultResponder).toEqual({ kind });
+        expectedDefaultResponder = updated.body.group.defaultResponder;
+      }
     } finally {
       await api("DELETE", path);
       for (const bot of [first, second]) await api("DELETE", `/api/bots/${bot.id}`);
@@ -2616,9 +2626,16 @@ describe("harness HTTP API", () => {
       await stream.until((frame) => frame.kind === "group" && frame.group?.id === created.body.group.id);
 
       // an explicit name wins over the team name, and the folder is optional
-      const named = await api("POST", "/api/teams/import?mode=project&room=Client%20XY%20-%20Ads", exported.body);
-      expect(named.body.group).toMatchObject({ name: "Client XY - Ads" });
+      const importedName = `Client XY - ${"Ads and creative ".repeat(7).trimEnd()}`;
+      const named = await api("POST", `/api/teams/import?mode=project&room=${encodeURIComponent(importedName)}`, exported.body);
+      expect(named.body.group).toMatchObject({ name: importedName });
       expect(named.body.group.cwd).toBeUndefined();
+      const { id, threadId, createdAt } = named.body.group;
+      const renamed = await api("PATCH", `/api/groups/${id}`, {
+        roomEdit: { threadId, createdAt, expectedName: importedName, name: "Client XY - Ads" },
+      });
+      expect(renamed.status).toBe(200);
+      expect(renamed.body.group.name).toBe("Client XY - Ads");
 
       for (const room of [created.body.group, named.body.group]) {
         expect((await api("DELETE", `/api/groups/${room.id}`)).status).toBe(200);

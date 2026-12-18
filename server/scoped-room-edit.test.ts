@@ -27,6 +27,7 @@ describe("scoped room edit", () => {
     { roomEdit: { ...rename, name: "\ufeffAfter" } },
     { roomEdit: { ...rename, name: "After\ufeff" } },
     { roomEdit: { ...rename, createdAt: "123" } },
+    { roomEdit: { ...rename, expectedName: "x".repeat(16_385) } },
     { roomEdit: { ...rename, name: "   " } },
     { roomEdit: { ...rename, name: "\ufeffAfter" } },
     { roomEdit: { ...rename, name: "After " } },
@@ -48,6 +49,15 @@ describe("scoped room edit", () => {
     const room = { ...current, memberIds: [], defaultResponder: { kind: "mentions" } as const };
     expect(compareScopedRoomEdit(roomEdit, room, () => false)).toEqual({ ok: true, patch: { name: "After" } });
     expect(compareScopedRoomEdit({ ...roomEdit, expectedName: " Before " }, room, () => false))
+      .toMatchObject({ ok: false, status: 409 });
+  });
+
+  it("can replace a legacy name at the expected-name limit without trimming it", () => {
+    const expectedName = ` ${"x".repeat(16_382)} `;
+    const { roomEdit } = scopedRoomEditSchema.parse({ roomEdit: { ...rename, expectedName } });
+    expect(compareScopedRoomEdit(roomEdit, { ...current, name: expectedName }, () => false))
+      .toEqual({ ok: true, patch: { name: "After" } });
+    expect(compareScopedRoomEdit(roomEdit, { ...current, name: expectedName.trim() }, () => false))
       .toMatchObject({ ok: false, status: 409 });
   });
 

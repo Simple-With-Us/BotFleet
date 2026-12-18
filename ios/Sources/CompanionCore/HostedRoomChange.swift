@@ -31,6 +31,20 @@ public enum HostedRoomChange: Sendable {
             room.createdAt.isFinite
     }
 
+    public static func availableResponders(in room: Room, bots: [Bot]) -> [Bot] {
+        let members = Set(room.memberIds.map { Data($0.utf8) })
+        var matches: [Data: Int] = [:]
+        for bot in bots {
+            let id = Data(bot.id.utf8)
+            if members.contains(id) {
+                matches[id, default: 0] += 1
+            }
+        }
+        return bots.filter { bot in
+            matches[Data(bot.id.utf8)] == 1 && bot.hidden != true && !bot.isOff
+        }
+    }
+
     private func sameRoom(_ room: Room, _ original: Room) -> Bool {
         Self.isAvailable(in: room) && Self.isAvailable(in: original) &&
             room.id.utf8.elementsEqual(original.id.utf8) &&
@@ -80,7 +94,7 @@ public enum HostedRoomChange: Sendable {
         var defaultResponder: GroupResponder?
     }
 
-    func payload(for room: Room) throws -> Payload {
+    func payload(for room: Room, bots: [Bot] = []) throws -> Payload {
         guard Self.canEdit(in: room) else {
             throw APIError.transport("This Room can’t be edited right now.")
         }
@@ -91,6 +105,9 @@ public enum HostedRoomChange: Sendable {
                   name.utf8.elementsEqual(Self.trimmedName(name).utf8) else {
                 throw APIError.transport("Use a Room name of 1 to 100 characters.")
             }
+            guard room.name.utf16.count <= 16_384, !room.name.utf8.contains(0) else {
+                throw APIError.transport("The current Room name cannot be used for a scoped rename.")
+            }
             body.expectedName = room.name
             body.name = name
         case .responder(let choice):
@@ -100,8 +117,10 @@ public enum HostedRoomChange: Sendable {
             }
             switch (choice.kind, choice.botId) {
             case ("everyone", nil), ("mentions", nil): break
-            case ("member", let id?) where room.memberIds.contains(where: { $0.utf8.elementsEqual(id.utf8) }): break
-            default: throw APIError.transport("Choose a current member of this Room.")
+            case ("member", let id?) where Self.availableResponders(in: room, bots: bots).contains(where: {
+                $0.id.utf8.elementsEqual(id.utf8)
+            }): break
+            default: throw APIError.transport("Choose an available member of this Room.")
             }
             body.expectedMemberIds = room.memberIds
             body.expectedDefaultResponder = room.defaultResponder

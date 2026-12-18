@@ -16153,6 +16153,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           },
         );
         if (!checked.ok) return json(res, checked.status, { error: checked.error });
+        // This synchronous write keeps the non-DM room and its roster
+        // unchanged, so normalization preserves the validated responder.
         const group = store.patchGroup(existing.id, checked.patch);
         if (!group) return json(res, 404, { error: "no such room" });
         return json(res, 200, { group: publicGroupState(group) });

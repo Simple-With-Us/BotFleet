@@ -102,17 +102,17 @@ public struct CompanionState: Sendable {
     public mutating func confirmRoomEdit(
         _ change: HostedRoomChange, original: Room, ifUnchangedSince token: HydrationToken
     ) -> Bool {
-        guard let index = rooms.firstIndex(where: { $0.id.utf8.elementsEqual(original.id.utf8) }) else { return false }
+        guard hydrationStateID == token.stateID,
+              let index = rooms.firstIndex(where: { $0.id.utf8.elementsEqual(original.id.utf8) }) else { return false }
         if change.isConfirmed(by: rooms[index], original: original) { return true }
-        guard change.isCurrent(in: rooms[index], original: original) else { return false }
         // Once the stream has advanced, its ordered Room event owns the update.
-        if hydrationToken == token {
-            switch change {
-            case .rename(let name): rooms[index].name = name
-            case .responder(let choice): rooms[index].defaultResponder = choice
-            }
-            hydrationRevision &+= 1
+        guard hydrationRevision == token.revision,
+              change.isCurrent(in: rooms[index], original: original) else { return false }
+        switch change {
+        case .rename(let name): rooms[index].name = name
+        case .responder(let choice): rooms[index].defaultResponder = choice
         }
+        hydrationRevision &+= 1
         return true
     }
 
