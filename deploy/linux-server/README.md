@@ -214,6 +214,16 @@ It is default-off in two layers, and neither is optional:
 - The installer writes and enables the unit only when the host asks for it:  `BF_COMPANION_BRIDGE=1`.  Without that, `install.sh`, `update.sh` and `uninstall.sh` behave exactly as they do without it, and no bridge unit, route or file exists.
 - The process itself refuses to start without an owner credential, so an installed but unconfigured unit fails loudly instead of serving an open route.
 
+### Mac Approval Relay
+
+The relay is off by default.  It lets a native Mac send an approval to an iPhone that is already paired with both that Mac and this Linux bridge.  Only Linux needs the APNs signing key.  Each host keeps its own phone pairing and the Mac continues to own the pending request.
+
+1. On the Mac, save and test the HTTPS Linux host.  Its authenticated bridge advertisement must match the phone’s saved HTTPS bridge address.  Setup stops if two saved hosts match.
+2. With both computers reachable, open **Settings → Connection & Security → Mac Approval Relay** on the paired phone and choose **Turn On**.  The phone registers its notification tokens on each host and checks that both hosts report the same link before showing **On**.
+3. If either computer was unavailable, choose **Check Again** or **Retry Setup**.  Choose **Turn Off** before forgetting a pairing.  Removing a saved connection on the phone alone cannot revoke a remote registration.
+
+Linux can deliver the request while the phone app is in the background.  The Mac must still be reachable to answer it.  A supported Lock Screen choice checks the original pending card on the Mac and waits for a receipt.  An alert for a question opens the conversation.  If Apple definitively rejects a Live Activity start token, the bridge can send a regular alert to that same phone.  An uncertain send is never retried as an alert.
+
 ### Installing It
 
 ```sh
