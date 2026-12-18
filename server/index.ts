@@ -4050,12 +4050,18 @@ function closeOpenApprovals(threadId: string): void {
   }
 }
 
-// Preserve the exact request ID and answer bytes after checking that neither is blank.
-const scopedAnswerSchema = z.object({
-  requestId: z.string().max(4_096).refine((value) => value.trim().length > 0),
-  behavior: z.literal("answer"),
-  message: z.string().max(4_096).refine((value) => value.trim().length > 0),
+// Validate the full query list together with the body. Preserve the exact
+// IDs and answer text when checking for blanks so no other card can match.
+const scopedAnswerValue = z.string().max(4_096).refine((value) => value.trim().length > 0);
+export const scopedAnswerSchema = z.object({
+  expectedQuestionIds: z.tuple([scopedAnswerValue]),
+  body: z.object({
+    requestId: scopedAnswerValue,
+    behavior: z.literal("answer"),
+    message: scopedAnswerValue,
+  }).strict(),
 }).strict();
+export type ScopedAnswer = z.infer<typeof scopedAnswerSchema>;
 
 function requestBehavior(value: unknown): "allow" | "deny" | "answer" | null {
   return value === "allow" || value === "deny" || value === "answer" ? value : null;
@@ -18156,12 +18162,11 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const body = await readBody(req);
       const expectedQuestionIds = url.searchParams.getAll("expectedQuestionId");
       if (expectedQuestionIds.length > 0) {
-        const [expectedQuestionId] = expectedQuestionIds;
-        const parsed = scopedAnswerSchema.safeParse(body);
-        if (!parsed.success || expectedQuestionIds.length !== 1 || !expectedQuestionId?.trim() || expectedQuestionId.length > 4_096) {
+        const parsed = scopedAnswerSchema.safeParse({ expectedQuestionIds, body });
+        if (!parsed.success) {
           return json(res, 400, { error: "a scoped answer requires one question ID, a request ID and an answer, each up to 4096 characters" });
         }
-        const { requestId, behavior, message } = parsed.data;
+        const { expectedQuestionIds: [expectedQuestionId], body: { requestId, behavior, message } } = parsed.data;
         const stale = { error: "this question is no longer waiting for an answer" };
         if (askMessageByRequest.get(`${threadId}:${requestId}`) !== expectedQuestionId) return json(res, 409, stale);
         const pending = store.activePath(threadId).filter(({ role, kind, card }) =>
