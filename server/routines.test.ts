@@ -19,6 +19,9 @@ const routinesOnDiskSchema = z.object({
 function routinesOnDisk(file: string): z.infer<typeof routinesOnDiskSchema> {
   return routinesOnDiskSchema.parse(JSON.parse(readFileSync(file, "utf8")));
 }
+const routineRunsOnDiskSchema = z.object({
+  runs: z.array(z.looseObject({ id: z.string().min(1) })),
+});
 
 type TurnCompletedEvent = Extract<RuntimeEvent, { type: "turn.completed" }>;
 
@@ -451,9 +454,7 @@ describe("RoutineManager", () => {
     expect(passiveManager.selectedRun(queued.id)).toBeNull();
     expect(passiveManager.cancelSelectedQueuedRun(queued.id)).toBeNull();
 
-    const persisted = JSON.parse(readFileSync(h.options.file!, "utf8")) as {
-      runs: Array<Record<string, unknown>>;
-    };
+    const persisted = routineRunsOnDiskSchema.parse(JSON.parse(readFileSync(h.options.file!, "utf8")));
     persisted.runs.push({ ...persisted.runs[0]! });
     writeFileSync(h.options.file!, JSON.stringify(persisted));
     const duplicateManager = new RoutineManager(h.options);
