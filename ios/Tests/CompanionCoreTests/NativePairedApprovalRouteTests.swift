@@ -231,6 +231,95 @@ struct NativePairedApprovalRouteTests {
         }
     }
 
+    enum WindowLinkChange: CaseIterable, Sendable {
+        case disable, removeBridge, repairBridge
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: WindowLinkChange.allCases)
+    func queuedWindowFramesLoseTheirAudienceWhenTheLinkEnds(_ change: WindowLinkChange) async throws {
+        let relay = try await ApprovalGateFixture.make()
+        defer { relay.cleanUp() }
+        try await Self.withFixture(answer: .allow, relay: relay.relay) { fixture in
+            try await fixture.client.registerLiveActivityToken(String(repeating: "a7", count: 32), kind: .pushToStart)
+            _ = try await fixture.client.macApprovalLink(.enableMac(
+                bridgeOrigin: ApprovalGateFixture.bridge, tokenKind: .pushToStart
+            ))
+            let deviceID = fixture.pairing.device.id
+            let otherPhone = try await fixture.pairAnotherPhone()
+            let auth = ["Authorization": "Bearer \(fixture.pairing.token)"]
+            let live = await fixture.server.subscribeSSEFrames(deviceId: deviceID)
+            var liveReader = live.stream.makeAsyncIterator()
+            let hello = try #require(await liveReader.next())
+            let helloLine = Self.render(hello, deviceID: deviceID).dropFirst("data: ".count)
+            let cursor = try #require(
+                (try JSONSerialization.jsonObject(with: Data(helloLine.utf8)) as? [String: Any])?["cursor"] as? String
+            )
+
+            let window = try await fixture.openWindowApproval()
+            defer { window.result.cancel() }
+            let row = try await Self.waitForValue { try await fixture.pendingCard() }
+            let requestID = try #require(row.card?.requestId)
+            let id = try #require(UUID(uuidString: requestID))
+            let page = CompanionHTTPRequest(method: "GET", path: "/api/events",
+                                           headers: auth.merging(["Last-Event-ID": cursor]) { _, value in value })
+            let eventID = try await Self.waitForValue {
+                let replay = await fixture.server.handleRequest(page)
+                return replay.bodyString.components(separatedBy: "\n\n")
+                    .first(where: { $0.contains(row.id) })?.split(separator: "\n").first.map(String.init)
+            }
+            #expect(eventID.hasPrefix("id: "))
+            let eventSeq = try #require(eventID.split(separator: ":").last.flatMap { Int($0) })
+            // Both the live stream and this replay are buffered before the authorization change.
+            let replay = await fixture.server.subscribeSSEFrames(deviceId: deviceID, sinceSeq: hello.seq)
+
+            switch change {
+            case .disable:
+                _ = try await fixture.client.macApprovalLink(.disable)
+            case .removeBridge:
+                try await relay.store.remove(id: relay.host.id, controllerID: nil, leasedHostIDs: [])
+            case .repairBridge:
+                var replacement = relay.host
+                replacement.origin = try HostOrigin("https://replacement.example.com")
+                replacement.credentialID = UUID().uuidString
+                try await relay.store.replaceRemoteOrigin(of: relay.host, with: replacement, placement: PlacementSettings())
+            }
+
+            let expected = "\(eventID)\ndata: {\"kind\":\"noop\",\"seq\":\(eventSeq)}\n\n"
+            var replayReader = replay.stream.makeAsyncIterator()
+            let liveFrame = try #require(await Self.frame(sequence: eventSeq, from: &liveReader))
+            let replayFrame = try #require(await Self.frame(sequence: eventSeq, from: &replayReader))
+            for frame in [liveFrame, replayFrame] {
+                #expect(Self.render(frame, deviceID: deviceID) == expected)
+                #expect(Self.render(frame, deviceID: otherPhone.device.id) == expected)
+            }
+            let state = await fixture.server.handleRequest(CompanionHTTPRequest(
+                method: "GET", path: "/api/companion/mac-approval-link", headers: auth
+            ))
+            #expect(state.statusCode == (change == .disable ? 200 : 409))
+            #expect(try await fixture.pendingCard() == nil)
+            #expect(try await fixture.respond(id: requestID, answer: .allow).status == 409)
+
+            #expect(await window.questions.answer(questionID: id, choice: "Allow Once"))
+            #expect(await window.result.value)
+        }
+    }
+
+    private static func render(_ frame: NativeCompanionServer.SSEFrame, deviceID: String) -> String {
+        var result = ""
+        frame.deliver(to: deviceID) { result = $0 }
+        return result
+    }
+
+    private static func frame(
+        sequence: Int, from frames: inout AsyncStream<NativeCompanionServer.SSEFrame>.Iterator
+    ) async -> NativeCompanionServer.SSEFrame? {
+        while let frame = await frames.next() {
+            if frame.seq == sequence { return frame }
+            if frame.seq > sequence { return nil }
+        }
+        return nil
+    }
+
     private actor APNsCapture {
         struct Push: Sendable {
             let token: String?
@@ -274,6 +363,8 @@ struct NativePairedApprovalRouteTests {
 
     private struct Fixture: Sendable {
         let server: NativeCompanionServer
+        let broker: NativeCompanionChat
+        let foreground: NativeForegroundChatActivity
         let provider: Provider
         let session: URLSession
         let connection: Connection
@@ -303,6 +394,28 @@ struct NativePairedApprovalRouteTests {
                 idempotencyKey: "approval-fixture-request", retryOnTransportFailure: false
             )
             return try await NativePairedApprovalRouteTests.waitForValue { try await pendingCard() }
+        }
+
+        func openWindowApproval() async throws -> (questions: NativeMacPresetQuestions, result: Task<Bool, Never>) {
+            let destination = NativeCompanionChat.Destination.bot(
+                id: NativePairedApprovalRouteTests.botID, threadId: NativePairedApprovalRouteTests.threadID
+            )
+            let generation = UUID()
+            foreground.begin(destination, generation: generation, stop: { true })
+            let questions = NativeMacPresetQuestions()
+            try #require(await questions.bind(generation: generation))
+            let turn = try #require(await broker.openWindowInteraction(
+                destination, generation: generation, authorization: NativeApprovalAuthorization(), questions: questions
+            ))
+            let result = Task {
+                guard let response = await turn.requestForDelivery(
+                    tool: "Window Fixture Tool", description: "Review a fixture update in the Mac window"
+                ) else { return false }
+                let delivered = response.canDeliver
+                response.recordDelivery(delivered)
+                return delivered && response.value == .allowOnce
+            }
+            return (questions, result)
         }
 
         func waitUntilClosed(_ requestID: String) async throws {
@@ -415,7 +528,8 @@ struct NativePairedApprovalRouteTests {
         try await database.upsertThread(ThreadRecord(id: otherThreadID, title: "Other", botId: botID))
 
         let provider = Provider(database: database, answer: answer)
-        let broker = NativeCompanionChat(database: database, stop: { _, _ in
+        let foreground = NativeForegroundChatActivity()
+        let broker = NativeCompanionChat(database: database, foreground: foreground, stop: { _, _ in
             await provider.stop()
         }, send: { _, threadID, text, messageID in
             try await provider.start(threadID: threadID, text: text, messageID: messageID)
@@ -453,7 +567,10 @@ struct NativePairedApprovalRouteTests {
             let pairing = try await CompanionClient.pair(
                 connection: connection, credential: code, deviceName: "Fixture Phone", session: session
             )
-            try await run(Fixture(server: server, provider: provider, session: session, connection: connection, pairing: pairing))
+            try await run(Fixture(
+                server: server, broker: broker, foreground: foreground, provider: provider,
+                session: session, connection: connection, pairing: pairing
+            ))
         } catch {
             await provider.stop()
             await server.stopListening()

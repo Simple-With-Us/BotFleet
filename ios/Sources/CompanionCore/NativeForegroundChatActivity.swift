@@ -25,6 +25,19 @@ final class NativeForegroundChatActivity: @unchecked Sendable {
     private let lock = NSLock()
     private var turns: [Data: Turn] = [:]
     private var observers: [UUID: AsyncStream<Event>.Continuation] = [:]
+    private weak var pairedApprovalBroker: NativeCompanionChat?
+
+    func bindApprovalBroker(_ broker: NativeCompanionChat) {
+        lock.withLock { pairedApprovalBroker = broker }
+    }
+
+    func approvalBroker(for destination: Destination, generation: UUID) -> NativeCompanionChat? {
+        lock.withLock {
+            guard let turn = turns[Data(destination.threadId.utf8)], turn.destination == destination,
+                  turn.generation == generation else { return nil }
+            return pairedApprovalBroker
+        }
+    }
 
     func begin(_ destination: Destination, generation: UUID, stop: @escaping @Sendable () async -> Bool) {
         let recipients = lock.withLock {
@@ -71,4 +84,56 @@ final class NativeForegroundChatActivity: @unchecked Sendable {
     private func removeObserver(_ id: UUID) {
         _ = lock.withLock { observers.removeValue(forKey: id) }
     }
+}
+
+/// A durable device link and active listener jointly authorize remote work.
+/// A turn snapshots these gates so new links cannot adopt an earlier request.
+final class NativeWindowApprovalAccess: @unchecked Sendable {
+    struct Audience: Sendable {
+        fileprivate let gates: [Data: NativeApprovalAuthorization]
+
+        var isEmpty: Bool { !gates.values.contains(where: \.isAuthorized) }
+
+        func permits(_ gate: NativeApprovalAuthorization?) -> Bool {
+            guard let gate, gate.isAuthorized else { return false }
+            return gates.values.contains { $0 === gate }
+        }
+
+        func permits(deviceID: String) -> Bool {
+            gates[Data(deviceID.utf8)]?.isAuthorized == true
+        }
+
+        func deliver(to deviceID: String, _ send: () -> Void) -> Bool {
+            gates[Data(deviceID.utf8)]?.whileAuthorized(send) ?? false
+        }
+    }
+
+    private let lock = NSLock()
+    private var gates: [Data: NativeApprovalAuthorization] = [:]
+
+    func setLinkedDevices(_ ids: [String]) {
+        let keys = Set(ids.map { Data($0.utf8) })
+        lock.withLock {
+            for key in Array(gates.keys) where !keys.contains(key) || gates[key]?.isAuthorized == false {
+                gates.removeValue(forKey: key)?.invalidate()
+            }
+            for key in keys where gates[key] == nil { gates[key] = NativeApprovalAuthorization() }
+        }
+    }
+
+    func authorization(for deviceID: String) -> NativeApprovalAuthorization? {
+        lock.withLock { gates[Data(deviceID.utf8)] }
+    }
+
+    func install(_ authorization: NativeApprovalAuthorization?, for deviceID: String) {
+        lock.withLock {
+            let key = Data(deviceID.utf8)
+            if gates[key] !== authorization {
+                gates.removeValue(forKey: key)?.invalidate()
+                gates[key] = authorization
+            }
+        }
+    }
+
+    func audience() -> Audience { lock.withLock { Audience(gates: gates) } }
 }

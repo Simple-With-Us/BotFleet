@@ -260,7 +260,7 @@ public struct NativeDesktopChat: Sendable {
         }
     }
 
-    fileprivate func makeCompanionChat() -> NativeCompanionChat {
+    func makeCompanionChat() -> NativeCompanionChat {
         #if os(macOS)
         let rooms: NativeCompanionChat.RoomTurns? = .init(
             send: { roomId, threadId, text, messageId in
@@ -275,7 +275,7 @@ public struct NativeDesktopChat: Sendable {
         #else
         let rooms: NativeCompanionChat.RoomTurns? = nil
         #endif
-        return NativeCompanionChat(database: database, roomTurns: rooms, foreground: runtime.foregroundChat, stop: { threadId, messageId in
+        let broker = NativeCompanionChat(database: database, roomTurns: rooms, foreground: runtime.foregroundChat, stop: { threadId, messageId in
             await runtime.runtime.engineCoordinator.cancelTurn(threadId: threadId, userMessageId: messageId)
         }, send: { botId, threadId, text, messageId in
             _ = await registration()
@@ -287,6 +287,8 @@ public struct NativeDesktopChat: Sendable {
             )
             return windowFrames(from: events, threadId: threadId)
         })
+        runtime.foregroundChat.bindApprovalBroker(broker)
+        return broker
     }
 
     #if os(macOS)
