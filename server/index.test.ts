@@ -4589,6 +4589,39 @@ describe("harness HTTP API", () => {
     expect(missing.status).toBe(404);
   });
 
+  it("hosts exact scoped edit with one durable acceptance and refuses a superseded leaf", async () => {
+    const created = await api("POST", "/api/bots");
+    const bot = created.body.bot;
+    expect(bot.supportsScopedConversationActions).toBe(true);
+    const path = `/api/bots/${bot.id}`;
+    const rosterBot = async () => (await api("GET", path)).body.bot;
+    try {
+      expect((await api("PATCH", path, { modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } })).status).toBe(200);
+      expect((await api("POST", `${path}/messages`, { text: "Original scoped prompt" })).status).toBe(202);
+      expect((await api("POST", `${path}/interrupt`)).status).toBe(200);
+      await expect.poll(async () => Boolean((await rosterBot())?.busy)).toBe(false);
+      const current = (await api("GET", "/api/bots")).body.bots.find((item: { id: string }) => item.id === bot.id);
+      const source = current.messages.find((item: { role: string; text?: string }) => item.role === "user" && item.text === "Original scoped prompt");
+      const edit = `${path}/messages/${source.id}/edit`;
+      const scope = {
+        threadId: bot.threadId, expectedActiveLeafId: current.activeLeafId, requestId: crypto.randomUUID(),
+        action: "edit", anchorMessageId: source.id, text: "Edited scoped prompt",
+      };
+      const mixed = await api("POST", edit, { scope, text: "Unscoped fallback" });
+      expect(mixed.status).toBe(400);
+      const accepted = await api("POST", edit, { scope });
+      expect(accepted).toMatchObject({ status: 202, body: { ok: true, threadId: bot.threadId, messageId: expect.any(String) } });
+      expect(accepted.body.activeLeafId).toBe(accepted.body.messageId);
+      expect(await api("POST", edit, { scope })).toEqual(accepted);
+      expect((await api("POST", edit, { scope: { ...scope, requestId: crypto.randomUUID() } })).status).toBe(409);
+      const rows = (await api("GET", `/api/threads/${bot.threadId}/messages`)).body.messages;
+      expect(rows.filter((item: { role: string; text?: string }) => item.role === "user" && item.text === scope.text)).toHaveLength(1);
+    } finally {
+      await api("POST", `${path}/interrupt`);
+      await api("DELETE", path);
+    }
+  }, 20_000);
+
   it("refuses a box token the provider rejects, at the point of pasting", async () => {
     // the stub answers 401 for anything but the good token
     const bad = await api("PUT", "/api/config", { box: { token: "box_wrong" } });
