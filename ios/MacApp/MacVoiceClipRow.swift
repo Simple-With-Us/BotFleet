@@ -94,9 +94,143 @@ struct MacRecordingDetailsView: View {
     }
 }
 
-/// Replay the original audio associated with a saved user message.
+private struct RecordingEditorSelection: Identifiable {
+    let id = UUID()
+    let edit: MacRecordingEdit
+    let visit: UUID
+}
+
 struct MacSavedRecordingRow: View {
     let reference: MacSavedRecording
+    let edit: MacRecordingEdit?
+    @EnvironmentObject private var session: MacSession
+    @State private var selection: RecordingEditorSelection?
+
+    var body: some View {
+        HStack(spacing: 16) {
+            MacRecordingPlayback(reference: reference, suspended: selection != nil)
+            if let edit {
+                Button("Edit Transcript and Note…") {
+                    selection = RecordingEditorSelection(edit: edit, visit: session.composerNavigationRevision)
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .help("Add a correction or a note while keeping the original recording")
+            }
+        }
+        .sheet(item: $selection) { selected in
+            MacRecordingEditor(selection: selected)
+        }
+        .onChange(of: session.composerNavigationRevision) { _, _ in selection = nil }
+        .onChange(of: reference) { _, _ in selection = nil }
+    }
+}
+
+private struct MacRecordingEditor: View {
+    let selection: RecordingEditorSelection
+    @EnvironmentObject private var session: MacSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var correction: String
+    @State private var comment: String
+    @State private var saving = false
+    @State private var saveFailure: String?
+
+    init(selection: RecordingEditorSelection) {
+        self.selection = selection
+        _correction = State(initialValue: selection.edit.correction)
+        _comment = State(initialValue: selection.edit.comment)
+    }
+
+    var body: some View {
+        let edit = selection.edit
+        let current = session.canEditRecording(edit, visit: selection.visit)
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Edit Transcript and Note").font(.title2.weight(.semibold))
+            HStack {
+                Text("Original Transcript").font(.headline)
+                Spacer()
+                MacRecordingPlayback(reference: edit.reference, suspended: false)
+            }
+            ScrollView {
+                Text(verbatim: edit.transcript.isEmpty ? "No speech recognized" : edit.transcript)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .frame(height: 76)
+            Text("Corrections and notes leave the original audio, transcript and chat unchanged.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            field("Correction", text: $correction)
+            field("Note", text: $comment)
+            if !current && !saving {
+                Text("This recording changed or is no longer editable.\u{00A0} Copy any draft you want to keep before closing.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let saveFailure {
+                Text(verbatim: saveFailure).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if saving { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(saving)
+                Button("Save") {
+                    guard !saving else { return }
+                    saving = true
+                    saveFailure = nil
+                    Task { await save() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(saving || !current || !edit.canSave(correction: correction, comment: comment))
+            }
+        }
+        .padding(22)
+        .frame(minWidth: 450, idealWidth: 520, maxWidth: 720)
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func field(_ label: String, text: Binding<String>) -> some View {
+        let units = text.wrappedValue.utf16.count
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(verbatim: label).font(.headline)
+                Spacer()
+                if units > 12_000 {
+                    Text("Over the 12,000-character limit").font(.caption).foregroundStyle(.red)
+                }
+            }
+            TextEditor(text: text)
+                .font(.body)
+                .frame(minHeight: 65, idealHeight: 90, maxHeight: 165)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(.quaternary))
+                .accessibilityLabel(Text(verbatim: label))
+                .disabled(saving)
+        }
+    }
+
+    @MainActor private func save() async {
+        defer { saving = false }
+        do {
+            try await session.saveRecordingEdit(
+                selection.edit, visit: selection.visit, correction: correction, comment: comment
+            )
+            dismiss()
+        } catch let error as APIError where error.isConflict || error.isNotFound {
+            saveFailure = "The saved recording or its notes changed.\u{00A0} Copy any draft you want to keep and reopen the recording."
+        } catch let error as APIError where error.statusCode == 400 {
+            saveFailure = "The host could not accept this edit.\u{00A0} Check that it supports recording corrections."
+        } catch {
+            saveFailure = "Couldn’t confirm the update.\u{00A0} Check the saved note before trying again."
+        }
+    }
+}
+
+/// Replay the original audio associated with a saved user message.
+private struct MacRecordingPlayback: View {
+    let reference: MacSavedRecording
+    let suspended: Bool
     @EnvironmentObject private var session: MacSession
     @StateObject private var player = MacClipPlayer()
     @State private var request: UUID?
@@ -140,6 +274,7 @@ struct MacSavedRecordingRow: View {
             player.setSpeed(speed)
         }
         .onChange(of: reference) { _, _ in reset() }
+        .onChange(of: suspended) { _, paused in if paused { reset() } }
         .onChange(of: session.composerTarget) { _, _ in reset() }
         .onChange(of: session.status.isConnected) { _, _ in reset() }
         .onDisappear(perform: reset)
