@@ -22,7 +22,6 @@ import { VPS_DEFAULT_CPUS, VPS_DEFAULT_MEMORY_GIB } from "./config.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
 import { disableFakeVault, enableFakeVault, fakeVaultAvailable, startFakeInfisicalVault, vaultEnv, type FakeInfisicalVault } from "./testing/fake-infisical-vault.ts";
 import { DOOMED_FAILURE_THRESHOLD } from "./doomed-dispatch.ts";
-import type { RoutineRun } from "./routines.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(SERVER_DIR, "..");
@@ -3784,13 +3783,23 @@ describe("harness HTTP API", () => {
     const botIds: string[] = [];
     const routineIds: string[] = [];
     const runIds: string[] = [];
-    const getRun = async (id: string): Promise<RoutineRun | undefined> => {
+    const listedRun = z.looseObject({
+      id: z.string().min(1),
+      botId: z.string().min(1),
+      routineId: z.string().min(1),
+      createdAt: z.number().finite(),
+      scheduledFor: z.number().finite(),
+      runOn: z.enum(["bot", "cloud"]),
+      threadId: z.string().min(1).optional(),
+      startedAt: z.number().finite().optional(),
+      status: z.enum(["queued", "running", "waiting", "completed", "failed", "cancelled", "missed"]),
+    });
+    const getRun = async (id: string) => {
       const listed = await api("GET", "/api/routines");
       expect(listed.status).toBe(200);
-      // SAFETY: this harness endpoint returns the public routine run rows.
-      return (listed.body.runs as RoutineRun[]).find((run) => run.id === id);
+      return z.array(listedRun).parse(listed.body.runs).find((run) => run.id === id);
     };
-    const selectRun = (run: RoutineRun) => {
+    const selectRun = (run: z.infer<typeof listedRun>) => {
       const { id, botId, routineId, createdAt, scheduledFor, runOn, status, threadId, startedAt } = run;
       return { id, botId, routineId, createdAt, scheduledFor, runOn, status, threadId, startedAt };
     };
@@ -3837,7 +3846,7 @@ describe("harness HTTP API", () => {
         // The fake CLI writes the dump after it receives the routine's prompt.
         await expect.poll(() => {
           if (!existsSync(fakeClaudeDump)) return false;
-          const dump = JSON.parse(readFileSync(fakeClaudeDump, "utf8"));
+          const dump = z.object({ prompt: z.json() }).parse(JSON.parse(readFileSync(fakeClaudeDump, "utf8")));
           return JSON.stringify(dump.prompt).includes(prompt);
         }, { timeout: winSettleMs(5_000) }).toBe(true);
         fixtures.push({ botId, routineId, runId });
