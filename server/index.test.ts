@@ -4871,11 +4871,28 @@ describe("harness HTTP API", () => {
       expect(await getBot()).toMatchObject({ activeLeafId, busy: false });
       expect(existsSync(fakeClaudeDump)).toBe(false);
 
-      const activeReply = { text: "Reply to the shared beginning", replyToId: ancestor.id };
+      expect(bot.supportsScopedReplies).toBe(true);
+      const activeReply = {
+        text: "Reply to the shared beginning", replyToId: ancestor.id,
+        threadId: bot.threadId, expectedReplyLeafId: activeLeafId, idempotencyKey: crypto.randomUUID(),
+      };
+      for (const invalid of [
+        { replyToId: null }, { expectedReplyLeafId: "" }, { busyDelivery: "steer" },
+        { idempotencyKey: undefined }, { threadId: undefined },
+      ]) {
+        expect((await api("POST", messages, { ...activeReply, ...invalid })).status).toBe(400);
+      }
+      expect((await api("POST", messages, {
+        ...activeReply, expectedReplyLeafId: posted.id, idempotencyKey: crypto.randomUUID(),
+      })).status).toBe(409);
+      expect(await transcript()).toEqual(before);
       expect((await api("POST", messages, activeReply)).status).toBe(202);
       await expect.poll(() => existsSync(fakeClaudeDump), { timeout: winSettleMs(5_000) }).toBe(true);
       await stopTurn();
       expect(await acceptedMessage(activeReply.text)).toMatchObject({ replyToId: ancestor.id });
+      const confirmed = await transcript();
+      expect((await api("POST", messages, activeReply)).body).toMatchObject({ ok: true, replayed: true });
+      expect(await transcript()).toEqual(confirmed);
 
       const task = await api("POST", `${path}/tasks`, { title: "Keep the branched task in history" });
       expect(task.status).toBe(201);
