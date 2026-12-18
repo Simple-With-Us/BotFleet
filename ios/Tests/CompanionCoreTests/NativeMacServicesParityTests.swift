@@ -508,7 +508,12 @@ struct NativeMacServicesParityTests {
             try await context.resolveTurn(botId: "bot-a", threadId: "thread-bot-a", prompt: "Fixture")
         }
         await credentials.waitUntilEntered()
-        try await context.changeModel(for: changedID, to: "second") {}
+        await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+            try await context.changeModel(for: changedID, engineID: "other", to: "wrong") {
+                Issue.record("A mismatched driver must not reach persistence")
+            }
+        }
+        try await context.changeModel(for: changedID, engineID: "spy", to: "second") {}
         await credentials.resume(with: .available(environment: [:]))
         switch try await pending.value {
         case .ready(let input):

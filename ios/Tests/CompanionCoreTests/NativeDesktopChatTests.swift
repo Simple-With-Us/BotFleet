@@ -987,8 +987,9 @@ struct NativeDesktopChatTests {
         try await fixture.register("bot-a", thread: "thread-a")
         let chat = fixture.chat(registered: ["bot-a"])
         _ = try await chat.start()
-        #expect(await chat.canEditModel(botId: "bot-a"))
-        #expect(await chat.canEditModel(botId: "bot-b") == false)
+        #expect(await chat.canEditModel(botId: "bot-a", instanceID: "claude"))
+        #expect(await chat.canEditModel(botId: "bot-b", instanceID: "claude") == false)
+        #expect(await chat.canEditModel(botId: "bot-a", instanceID: "codex") == false)
         let selection = ModelSelection(instanceId: "claude", model: "next-model")
         _ = try await chat.updateProfile(botId: "bot-a", patch: .init(name: "Saved", modelSelection: selection))
         for invalid in [
@@ -1273,7 +1274,7 @@ private struct ChatFixtureCredentials: NativeServiceCredentialSource {
 }
 
 private actor ChatFixtureEngine: EngineDriver {
-    static let id = "chat-host-fixture"
+    static let id = EngineMatrixID.claude.rawValue
     nonisolated let engineId = ChatFixtureEngine.id
     private(set) var inputs: [TurnInput] = []
     private(set) var cancelledThreads: [String] = []

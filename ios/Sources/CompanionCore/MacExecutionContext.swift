@@ -96,9 +96,10 @@ public actor MacExecutionContext: NativeExecutionContextSource {
     /// Existing turns finish with their original input.  Future turns use the
     /// new model only after the store accepts the entire patch.
     func changeModel(
-        for botId: String, to model: String, persist: @Sendable () async throws -> Void
+        for botId: String, engineID: String, to model: String, persist: @Sendable () async throws -> Void
     ) async throws {
-        guard !stopped, let previous = profiles[botId], previous.id.utf8.elementsEqual(botId.utf8) else {
+        guard !stopped, let previous = profiles[botId], previous.id.utf8.elementsEqual(botId.utf8),
+              previous.engineId.utf8.elementsEqual(engineID.utf8) else {
             throw NativeDesktopBotManagementError.invalidModelSelection
         }
         guard modelEdits.insert(botId).inserted else { throw NativeDesktopBotManagementError.botBusy }
