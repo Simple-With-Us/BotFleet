@@ -5833,10 +5833,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let target = RoomEditTarget(connection: generation, roomID: room.id)
         pendingRoomEdits.insert(target)
         defer { pendingRoomEdits.remove(target) }
+        let token = state.hydrationToken
         _ = try await client.editHostedRoom(current, change: change)
         try requireBotConnection(generation)
-        guard harnessClient != nil, let index = state.rooms.firstIndex(where: { $0.id == room.id }),
-              change.applyConfirmed(to: &state.rooms[index], original: room) else { throw stale }
+        guard harnessClient != nil,
+              state.confirmRoomEdit(change, original: room, ifUnchangedSince: token) else { throw stale }
     }
 
     func changeHostedResponder(_ responder: GroupResponder, in room: Room, on generation: UUID) async {

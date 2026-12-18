@@ -96,6 +96,26 @@ public struct CompanionState: Sendable {
         HydrationToken(stateID: hydrationStateID, revision: hydrationRevision)
     }
 
+    /// A delayed acknowledgement must not overwrite ordered Room events,
+    /// even if the latest event restored the value from before the request.
+    @discardableResult
+    public mutating func confirmRoomEdit(
+        _ change: HostedRoomChange, original: Room, ifUnchangedSince token: HydrationToken
+    ) -> Bool {
+        guard let index = rooms.firstIndex(where: { $0.id.utf8.elementsEqual(original.id.utf8) }) else { return false }
+        if change.isConfirmed(by: rooms[index], original: original) { return true }
+        guard change.isCurrent(in: rooms[index], original: original) else { return false }
+        // Once the stream has advanced, its ordered Room event owns the update.
+        if hydrationToken == token {
+            switch change {
+            case .rename(let name): rooms[index].name = name
+            case .responder(let choice): rooms[index].defaultResponder = choice
+            }
+            hydrationRevision &+= 1
+        }
+        return true
+    }
+
     // MARK: - Reading
 
     /// Named `transcript`, not `messages`: sharing a base name with the

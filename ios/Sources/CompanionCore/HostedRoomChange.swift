@@ -51,18 +51,6 @@ public enum HostedRoomChange: Sendable {
         }
     }
 
-    /// Apply just the acknowledged field to the latest copy from the event
-    /// stream.  The server may already have broadcast this change or a later one.
-    public func applyConfirmed(to room: inout Room, original: Room) -> Bool {
-        if isConfirmed(by: room, original: original) { return true }
-        guard isCurrent(in: room, original: original) else { return false }
-        switch self {
-        case .rename(let name): room.name = name
-        case .responder(let choice): room.defaultResponder = choice
-        }
-        return true
-    }
-
     struct Payload: Encodable {
         let threadId: String
         let createdAt: Double

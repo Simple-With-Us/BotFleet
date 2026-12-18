@@ -236,25 +236,41 @@ final class TaskSafetyClientTests: XCTestCase {
 
     func testHostedRoomAcknowledgementKeepsNewerStateAndRejectsChangedMembers() {
         let room = hostedRoomFixture()
-        var live = room
-        live.unread = true
-        live.pinnedMessageId = "new-pin"
-        live.working = true
+        var state = CompanionState()
+        state.rooms = [room]
+        state.rooms[0].unread = true
+        state.rooms[0].pinnedMessageId = "new-pin"
+        state.rooms[0].working = true
+        let token = state.hydrationToken
         let change = HostedRoomChange.responder(.init(kind: "member", botId: "bot-b"))
-        XCTAssertTrue(change.applyConfirmed(to: &live, original: room))
-        XCTAssertTrue(change.applyConfirmed(to: &live, original: room))
-        XCTAssertEqual(live.pinnedMessageId, "new-pin")
-        XCTAssertTrue(live.unread && live.isWorking)
-        live.defaultResponder = .init(kind: "everyone")
-        XCTAssertFalse(change.applyConfirmed(to: &live, original: room))
-        XCTAssertEqual(live.defaultResponder.kind, "everyone")
-        live.defaultResponder = room.defaultResponder
-        live.memberIds.reverse()
-        XCTAssertFalse(change.applyConfirmed(to: &live, original: room))
-        XCTAssertEqual(live.defaultResponder, room.defaultResponder)
-        live.name = "Later"
-        XCTAssertFalse(HostedRoomChange.rename("Earlier").applyConfirmed(to: &live, original: room))
-        XCTAssertEqual(live.name, "Later")
+        XCTAssertTrue(state.confirmRoomEdit(change, original: room, ifUnchangedSince: token))
+        XCTAssertTrue(state.confirmRoomEdit(change, original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].pinnedMessageId, "new-pin")
+        XCTAssertTrue(state.rooms[0].unread && state.rooms[0].isWorking)
+        state.rooms[0].defaultResponder = .init(kind: "everyone")
+        XCTAssertFalse(state.confirmRoomEdit(change, original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].defaultResponder.kind, "everyone")
+        state.rooms[0].defaultResponder = room.defaultResponder
+        state.rooms[0].memberIds.reverse()
+        XCTAssertFalse(state.confirmRoomEdit(change, original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].defaultResponder, room.defaultResponder)
+        state.rooms[0].name = "Later"
+        XCTAssertFalse(state.confirmRoomEdit(.rename("Earlier"), original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].name, "Later")
+    }
+
+    func testDelayedRoomAcknowledgementDoesNotUndoASecondEditorsReversal() {
+        let room = hostedRoomFixture()
+        var state = CompanionState()
+        state.rooms = [room]
+        let token = state.hydrationToken
+        var changed = room
+        changed.defaultResponder = .init(kind: "everyone")
+        state.apply(.room(changed))
+        state.apply(.room(room))
+        let edit = HostedRoomChange.responder(changed.defaultResponder)
+        state.confirmRoomEdit(edit, original: room, ifUnchangedSince: token)
+        XCTAssertEqual(state.rooms[0].defaultResponder, room.defaultResponder)
     }
 
     func testHostedRoomEditRefusesAnOlderHostOrInvalidIDBeforeSending() async throws {
