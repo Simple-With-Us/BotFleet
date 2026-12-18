@@ -1805,7 +1805,7 @@ async function relayMacApproval({ req, res, state, sender, now, persist }) {
     respondJson(res, 503, { error: 'Mac approval delivery is unavailable' });
     return;
   }
-  const key = sha256Hex(`${event.macDeviceId}\n${event.requestId}`);
+  const key = sha256Hex(`${event.macDeviceId}\n${grantHash}\n${event.requestId}`);
   const { botId, threadId, messageId, name, color, line, options, isPermission } = event;
   const eventHash = sha256Hex(JSON.stringify({ botId, threadId, messageId, name, color, line, options, isPermission }));
   const activeReceipts = state.macApprovalReceipts.filter((entry) => entry.expiresAtMs >= receivedAtMs);
