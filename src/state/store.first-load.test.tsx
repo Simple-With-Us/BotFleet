@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { Response as TransportResponse } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FIRST_LOAD_TIMEOUT_MS, INITIAL_PAGE, StoreProvider, useStore, type Bot, type Message } from "./store";
+import { api, FIRST_LOAD_TIMEOUT_MS, INITIAL_PAGE, StoreProvider, useStore, type Bot, type Message } from "./store";
 
 const botsRoute = `/api/bots?messages=${INITIAL_PAGE}`;
 const retainedRoute = `/api/threads/retained/messages?limit=${INITIAL_PAGE}`;
@@ -15,11 +16,27 @@ const bot: Bot = {
 
 const message = (id: string): Message => ({ id, at: 1, role: "bot", kind: "text", text: id });
 const snapshot = (name = bot.name) => Response.json({ bots: [{ ...bot, name }], groups: [], computerControl: {} });
+type FetchResult = Pick<Response, "bodyUsed" | "json" | "ok" | "status" | "statusText"> & {
+  body: Pick<ReadableStream, "locked"> | null;
+};
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((fulfil) => { resolve = fulfil; });
   return { promise, resolve };
+}
+
+function brokenResponse(error: TypeError): FetchResult {
+  const partial = new TextEncoder().encode('{"messages":[');
+  // Use native Fetch body errors rather than Happy DOM's EncodingError wrapper.
+  return new TransportResponse(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(partial);
+    },
+    pull(controller) {
+      controller.error(error);
+    },
+  }));
 }
 
 class TestEventSource {
@@ -36,8 +53,8 @@ describe("renderer first-load deadlines", () => {
   let root: Root | undefined;
   let stream: TestEventSource;
   let store: ReturnType<typeof useStore>;
-  const routes = new Map<string, () => Promise<Response>>();
-  const requests = vi.fn<(path: string, init?: RequestInit) => Promise<Response>>();
+  const routes = new Map<string, () => Promise<FetchResult>>();
+  const requests = vi.fn<(path: string, init?: RequestInit) => Promise<FetchResult>>();
 
   beforeEach(async () => {
     vi.useFakeTimers();
@@ -70,6 +87,96 @@ describe("renderer first-load deadlines", () => {
   const advance = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
   const openRetained = () => act(async () => store.dispatch({ type: "viewThread", botId: bot.id, threadId: "retained" }));
   const calls = (path: string) => requests.mock.calls.filter(([url]) => url === path);
+
+  it("retries rejected hydration fetches within the same first-load budget", async () => {
+    const response = vi.fn<() => Promise<Response>>()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(snapshot("Recovered"));
+    routes.set(botsRoute, response);
+    await hello();
+    expect(store.state.hydration.status).toBe("loading");
+    await advance(199);
+    expect(response).toHaveBeenCalledOnce();
+    await advance(1);
+    expect(calls(botsRoute)).toHaveLength(2);
+    expect(calls(botsRoute)[0]?.[1]?.signal).toBe(calls(botsRoute)[1]?.[1]?.signal);
+    expect(store.state.hydration.status).toBe("ready");
+    expect(store.state.bots[0]?.name).toBe("Recovered");
+  });
+
+  it("retries an interrupted retained transcript body before attempting to apply it", async () => {
+    await hello();
+    const response = vi.fn<() => Promise<FetchResult>>()
+      .mockResolvedValueOnce(brokenResponse(new TypeError("Connection closed while reading body")))
+      .mockResolvedValueOnce(Response.json({ messages: [message("recovered")] }));
+    routes.set(retainedRoute, response);
+    await openRetained();
+    expect(response).toHaveBeenCalledOnce();
+    expect(store.state.loadingThread.retained).toBe(true);
+    expect(store.state.threadTranscripts.retained).toBeUndefined();
+    await advance(200);
+    expect(response).toHaveBeenCalledTimes(2);
+    expect(store.state.threadTranscriptErrors.retained).toBeUndefined();
+    expect(store.state.threadTranscripts.retained).toEqual([message("recovered")]);
+  });
+
+  it("drops the old transient retry when a gap supersedes its hydration", async () => {
+    const older = vi.fn<() => Promise<Response>>().mockRejectedValue(new TypeError("Failed to fetch"));
+    routes.set(botsRoute, older);
+    await hello();
+    expect(older).toHaveBeenCalledOnce();
+    await advance(100);
+
+    routes.set(botsRoute, async () => snapshot("Current"));
+    await hello();
+    expect(calls(botsRoute)[0]?.[1]?.signal?.aborted).toBe(true);
+    await advance(200);
+    expect(calls(botsRoute)).toHaveLength(2);
+    expect(store.state.hydration.status).toBe("ready");
+    expect(store.state.bots[0]?.name).toBe("Current");
+  });
+
+  it("preserves the malformed JSON fallback without a transport retry", async () => {
+    routes.set(retainedRoute, async () => new Response('{"messages":['));
+    const result = expect(api(retainedRoute)).resolves.toEqual({});
+    await advance(200);
+    await result;
+    expect(calls(retainedRoute)).toHaveLength(1);
+  });
+
+  it("does not retry a rejected fetch caused by invalid request options", async () => {
+    const error = new TypeError("GET cannot carry a body");
+    routes.set(retainedRoute, vi.fn<() => Promise<Response>>().mockRejectedValue(error));
+    const result = expect(api(retainedRoute, { body: "invalid" })).rejects.toBe(error);
+    await advance(200);
+    await result;
+    expect(calls(retainedRoute)).toHaveLength(1);
+  });
+
+  it("only retries a transient GET once and surfaces the last transport error", async () => {
+    const last = new TypeError("Second failure");
+    const response = vi.fn<() => Promise<Response>>()
+      .mockRejectedValueOnce(new TypeError("First failure"))
+      .mockRejectedValueOnce(last);
+    routes.set(retainedRoute, response);
+    const result = expect(api(retainedRoute)).rejects.toBe(last);
+    await advance(400);
+    await result;
+    expect(response).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["headers", "body"] as const)("does not retry a write with interrupted %s", async (phase) => {
+    const error = new TypeError("Connection lost");
+    const routesWrite = vi.fn<() => Promise<FetchResult>>();
+    if (phase === "headers") routesWrite.mockRejectedValueOnce(error);
+    else routesWrite.mockResolvedValueOnce(brokenResponse(error));
+    routes.set(retainedRoute, routesWrite);
+    const result = expect(api(retainedRoute, { method: "POST", body: "{}" })).rejects.toBe(error);
+    await advance(200);
+    await result;
+    expect(calls(retainedRoute)).toHaveLength(1);
+    expect(calls(retainedRoute)[0]?.[1]?.method).toBe("POST");
+  });
 
   it("times out stalled hydration headers, then retries without applying the late snapshot", async () => {
     const old = deferred<Response>();

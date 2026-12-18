@@ -2946,10 +2946,23 @@ export async function fetchConnectedAppsInventory(): Promise<ConnectedAppsInvent
   }
 }
 
+function validFetchRequest(path: string, init: RequestInit): boolean {
+  try {
+    // Fetch rejects invalid URLs and request options with TypeError too.
+    // Validate only after a rejection, without issuing another request.
+    const url = new URL(path, globalThis.document?.baseURI ?? globalThis.location?.href);
+    void new Request(url, init);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function api(path: string, init?: RequestInit): Promise<any> {
   const method = (init?.method ?? "GET").toUpperCase();
   const retryable = method === "GET" || method === "HEAD";
   const signal = init?.signal;
+  const options = { headers: { "content-type": "application/json" }, ...init };
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < (retryable ? 2 : 1); attempt++) {
     signal?.throwIfAborted();
@@ -2965,12 +2978,32 @@ export async function api(path: string, init?: RequestInit): Promise<any> {
       });
       signal?.throwIfAborted();
     }
-    const res = await fetch(path, {
-      headers: { "content-type": "application/json" },
-      ...init,
-    });
+    const canRetry = retryable && attempt === 0;
+    let res: Response;
+    try {
+      res = await fetch(path, options);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!canRetry || !(error instanceof TypeError) || !validFetchRequest(path, options)) throw error;
+      continue;
+    }
+
     signal?.throwIfAborted();
-    const body = await res.json().catch(() => ({}));
+    const stream = res.body;
+    const readable = !!stream && !stream.locked && !res.bodyUsed;
+    let body;
+    try {
+      body = await res.json();
+    } catch (error) {
+      signal?.throwIfAborted();
+      // Fetch reports a broken response body as a TypeError.
+      // Keep the HTTP status authoritative when the server sent an error.
+      if (res.ok && readable && error instanceof TypeError) {
+        if (canRetry) continue;
+        throw error;
+      }
+      body = {};
+    }
     signal?.throwIfAborted();
     if (res.ok) return body;
     lastError = new ApiError(body.error ?? `${res.status} ${res.statusText}`, body, res.status);
