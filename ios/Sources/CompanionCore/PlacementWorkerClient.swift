@@ -167,6 +167,9 @@ public actor PlacementWorkerClient: CustomReflectable {
     // A registration replaces its predecessor even within the same epoch.
     // Keep these two exchanges single-flight across URLSession suspension.
     private var exchangingRegistration = false
+    // A missing receipt after a failed exchange is different from an accepted
+    // registration with a legacy controller that omits the order field.
+    private var registrationUnconfirmed = false
     private var heartbeatOrder: HeartbeatOrder?
     private let origin: HostOrigin
     private let credentialId: String
@@ -239,6 +242,7 @@ public actor PlacementWorkerClient: CustomReflectable {
         exchangingRegistration = true
         defer { exchangingRegistration = false }
         // A lost response can still have replaced the registration at the controller.
+        registrationUnconfirmed = true
         heartbeatOrder = nil
         let fields = RegisterFields(capabilities: capabilities, sample: WorkerCapacitySample(value: sample))
         let reply: Reply<RegisterReply> = try await call(.register, fields)
@@ -247,12 +251,15 @@ public actor PlacementWorkerClient: CustomReflectable {
             guard UUID(uuidString: id)?.uuidString.lowercased() == id else { throw Failure.invalidResponse }
             heartbeatOrder = HeartbeatOrder(registrationId: id, sequence: 0)
         }
+        registrationUnconfirmed = false
         return reply.fence
     }
 
     public func heartbeat(leases: [String], admission: Admission, sample: HostCapacitySample) async throws -> [String] {
         try validate(sample)
-        guard !exchangingRegistration, leases.allSatisfy({ !$0.isEmpty }) else { throw Failure.invalidRequest }
+        guard !exchangingRegistration, !registrationUnconfirmed, leases.allSatisfy({ !$0.isEmpty }) else {
+            throw Failure.invalidRequest
+        }
         exchangingRegistration = true
         defer { exchangingRegistration = false }
         if var order = heartbeatOrder {
