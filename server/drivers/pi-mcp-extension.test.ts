@@ -168,6 +168,32 @@ describe("Pi MCP tool names and output bounds", () => {
 });
 
 describe("StdioMcp", () => {
+  it.each([0, 23])("reports exit code %i to a pending initialize", async (code) => {
+    const client = createClient(`
+      process.stdin.once("data", () => process.exit(${code}));
+    `);
+    await expect(client.init()).rejects.toThrow(`MCP server exited (code ${code})`);
+  });
+
+  it.skipIf(process.platform === "win32")("reports the termination signal to a pending tool call", async () => {
+    const client = createClient(`
+      import { createInterface } from "node:readline";
+      const lines = createInterface({ input: process.stdin });
+      lines.on("line", (line) => {
+        const message = JSON.parse(line);
+        if (message.method === "initialize") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0", id: message.id, result: { capabilities: { tools: {} } },
+          }) + "\\n");
+        } else if (message.method === "tools/call") {
+          process.kill(process.pid, "SIGTERM");
+        }
+      });
+    `);
+    await client.init();
+    await expect(client.callTool("stop", {})).rejects.toThrow("MCP server exited (signal SIGTERM)");
+  });
+
   it("initializes, paginates tools/list, preserves images and truncates text", async () => {
     const client = createClient(`
       let buffer = "";

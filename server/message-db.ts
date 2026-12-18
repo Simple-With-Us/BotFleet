@@ -30,6 +30,12 @@ export type ActiveLeafBatchRow = z.infer<typeof ActiveLeafBatchRow>;
 
 const DB_FILE = () => join(DATA_DIR, "messages.db");
 
+// Use the same whitespace as String.trim() in both the lookup and index.
+const WRITTEN_USER_TEXT =
+  "role = 'user' AND kind = 'text' AND trim(text, " +
+  "char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, " +
+  "8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)) <> ''";
+
 let handle: DatabaseSync | null = null;
 let handlePath: string | null = null;
 
@@ -76,6 +82,8 @@ function open(): DatabaseSync {
       PRIMARY KEY (thread_id, id)
     );
     CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);
+    CREATE INDEX IF NOT EXISTS messages_written_user_text ON messages(thread_id, at DESC)
+      WHERE ${WRITTEN_USER_TEXT};
     CREATE TABLE IF NOT EXISTS thread_state (
       thread_id TEXT PRIMARY KEY,
       active_leaf_id TEXT
@@ -403,6 +411,22 @@ export function firstUserText(threadId: string, legacyFile: string): string | nu
   } catch {
     return null;
   }
+}
+
+/** Latest written user text among the supplied threads, with ties left in
+ * the caller's order. Each candidate reads at most one indexed timestamp. */
+export function mostRecentlyWrittenThread(threadIds: readonly string[]): string | null {
+  if (!threadIds.length) return null;
+  const latest = db().prepare(
+    `SELECT at FROM messages WHERE thread_id = ? AND ${WRITTEN_USER_TEXT} ORDER BY at DESC LIMIT 1`,
+  );
+  let best: { threadId: string; at: number } | null = null;
+  for (const threadId of threadIds) {
+    // SAFETY: the query selects one INTEGER NOT NULL timestamp, or no row.
+    const row = latest.get(threadId) as { at: number } | undefined;
+    if (row && (!best || row.at > best.at)) best = { threadId, at: row.at };
+  }
+  return best?.threadId ?? null;
 }
 
 export interface ThreadTailRows extends ThreadRows {

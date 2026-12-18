@@ -12,6 +12,7 @@ import {
   firstUserText,
   hasThreadRows,
   insertMessage,
+  mostRecentlyWrittenThread,
   pruneDeadThreads,
   readMessageById,
   readThread,
@@ -201,6 +202,19 @@ describe("message-db", () => {
     writeFileSync(legacy("fu-legacy"), JSON.stringify([msg("a", "from file", { role: "bot" }), msg("b", "file ask")]));
     expect(firstUserText("fu-legacy", legacy("fu-legacy"))).toBe("file ask");
     expect(firstUserText("fu-empty", legacy("fu-empty"))).toBeNull();
+  });
+
+  it("ranks only the requested threads by written text time, with stable ties", () => {
+    insertMessage("first", msg("recent", "newest text", { at: 20 }));
+    insertMessage("first", msg("older", "imported afterward", { at: 3 }));
+    insertMessage("second", msg("other", "same time", { at: 20 }));
+    insertMessage("second", msg("whitespace", "\t\u3000\n", { at: 30 }));
+    insertMessage("second", msg("option", "option row", { at: 31, kind: "options" }));
+    insertMessage("unrelated", msg("unrelated", "newer outside the supplied set", { at: 40 }));
+
+    expect(mostRecentlyWrittenThread(["first", "second"])).toBe("first");
+    expect(mostRecentlyWrittenThread(["second", "first"])).toBe("second");
+    expect(mostRecentlyWrittenThread(["empty"])).toBeNull();
   });
 
   it("settling interrupted helpers at boot does not hydrate or cache a large thread", () => {

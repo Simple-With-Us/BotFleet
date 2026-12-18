@@ -22,7 +22,7 @@ import { pickBotName } from "./names.ts";
 import { redactSecretsInText } from "./redact.ts";
 import { botAvatarProfile, type BotAvatarCrop, type BotAvatarRecolorable } from "../shared/bot-avatar.ts";
 import { isSnoozeExpired, SNOOZE_UNTIL_ACTIVITY } from "../shared/thread-snooze.ts";
-import { applyArchive } from "../shared/thread-archive.ts";
+import { applyArchive, isThreadArchived } from "../shared/thread-archive.ts";
 import { withoutNestedFallbacks } from "../shared/model-limits.ts";
 import type { BotVoices } from "../shared/bot-voice.ts";
 import type { SignInRequestCardData } from "../shared/sign-in-request.ts";
@@ -1803,7 +1803,7 @@ export class Store {
       into.automationKeyAliases = aliases.size > 0 ? [...aliases] : undefined;
     }
 
-    return this.deleteTask(botId, fromThreadId);
+    return this.deleteTask(botId, fromThreadId, "task-order");
   }
 
   /** Fold one of a room's conversations into another.  Direct-message
@@ -3510,16 +3510,30 @@ export class Store {
     this.emit({ type: "bot", botId });
   }
 
-  /** Delete a task and its transcript. A bot always keeps one. */
-  deleteTask(botId: string, threadId: string): BotRecord | null {
+  /** Delete a task and its transcript while keeping at least one task.
+   * Merges keep their established fallback order. */
+  deleteTask(
+    botId: string,
+    threadId: string,
+    fallback: "recently-written" | "task-order" = "recently-written",
+  ): BotRecord | null {
     const bot = this.bot(botId);
     if (!bot || !bot.tasks || bot.tasks.length < 2) return null;
     if (!bot.tasks.some((t) => t.threadId === threadId)) return null;
-    bot.tasks = bot.tasks.filter((t) => t.threadId !== threadId);
+
+    const remaining = bot.tasks.filter((t) => t.threadId !== threadId);
+    if (!remaining.length) return null;
+    let next = bot.threadId === threadId ? remaining[0] : undefined;
+    if (next && fallback === "recently-written") {
+      const visible = remaining.filter((task) => !isThreadArchived(task.archivedAt));
+      const recent = mdb.mostRecentlyWrittenThread(visible.map((task) => task.threadId));
+      next = visible.find((task) => task.threadId === recent) ?? visible[0] ?? next;
+    }
+    bot.tasks = remaining;
     this.deleteThreadRecord(threadId);
-    if (bot.threadId === threadId) {
-      bot.threadId = bot.tasks[0]!.threadId;
-      bot.resumeCursors = { ...bot.tasks[0]!.resumeCursors };
+    if (next) {
+      bot.threadId = next.threadId;
+      bot.resumeCursors = { ...next.resumeCursors };
     }
     this.saveBots();
     this.emit({ type: "bot", botId });
