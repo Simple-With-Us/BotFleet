@@ -177,49 +177,44 @@ describe("historySummaryGate", () => {
     expect(gate.caption).toContain(`Cap is ${MAX_HISTORY_TURNS}`);
   });
 
-  it("is hidden on an engine that keeps its own history when nothing is saved", () => {
+  it("is visible and editable on an engine that keeps its own history (unified context engine)", () => {
     const gate = historySummaryGate([TOOL_LOOP], {
       modelSelection: selection("minimax"),
       maxHistoryTurns: null,
       historySummaryModel: undefined,
     });
-    expect(gate).toMatchObject({ visible: false, editable: false, note: null });
+    expect(gate).toMatchObject({ visible: true, editable: true, note: null });
   });
 
-  it("STAYS VISIBLE but read-only when a saved cap outlives the engine that honored it", () => {
+  it("stays visible and editable when a saved cap is set on any engine", () => {
     const gate = historySummaryGate([TOOL_LOOP], {
       modelSelection: selection("minimax"),
       maxHistoryTurns: 25,
       historySummaryModel: undefined,
     });
     expect(gate.visible).toBe(true);
-    expect(gate.editable).toBe(false);
-    expect(gate.note).toContain("MiniMax keeps its own history");
-    // Rendered copy:  every sentence gap is U+00A0 plus a space, which HTML
-    // does not collapse the way it collapses two typed spaces.
-    expect(gate.note).toContain("apply to it.\u00A0 They apply again");
-    expect(gate.note).toContain("its prompt.\u00A0 Clear them");
+    expect(gate.editable).toBe(true);
     expect(gate.caption).toContain("per prompt.\u00A0 Empty keeps them all.\u00A0 Cap is");
   });
 
-  it("stays visible for a saved model-summary toggle alone", () => {
+  it("stays visible and editable for a saved model-summary toggle alone", () => {
     const gate = historySummaryGate([CLI], {
       modelSelection: selection("claude"),
       maxHistoryTurns: null,
       historySummaryModel: true,
     });
     expect(gate.visible).toBe(true);
-    expect(gate.editable).toBe(false);
+    expect(gate.editable).toBe(true);
   });
 
-  it("treats a saved cap of 0 as a value to preserve, not as unset", () => {
+  it("treats a saved cap of 0 as a value to preserve and keeps it editable", () => {
     const gate = historySummaryGate([CLI], {
       modelSelection: selection("claude"),
       maxHistoryTurns: 0,
       historySummaryModel: undefined,
     });
     expect(gate.visible).toBe(true);
-    expect(gate.editable).toBe(false);
+    expect(gate.editable).toBe(true);
   });
 
   it("names the engine actually running when a fallback moved off the configured one", () => {

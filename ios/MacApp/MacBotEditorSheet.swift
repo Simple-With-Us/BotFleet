@@ -13,6 +13,9 @@ struct MacBotEditorSheet: View {
     /// The model this bot runs on, with the fallbacks it falls over to.
     @State private var primaryModel: ModelSelection
     @State private var modelFallbacks: [ModelSelection]
+    @State private var contextPolicy: String
+    @State private var contextBudgetKind: String
+    @State private var contextBudgetValueText: String
     @State private var autoApprove: Bool
     @State private var autoReview: AutoReviewMode
     @State private var approvePeerComms: Bool
@@ -37,6 +40,9 @@ struct MacBotEditorSheet: View {
         let saved = target.bot?.modelSelection
         _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
         _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
+        _contextPolicy = State(initialValue: target.bot?.contextPolicy ?? "hybrid")
+        _contextBudgetKind = State(initialValue: target.bot?.contextBudgetKind ?? "exchanges")
+        _contextBudgetValueText = State(initialValue: String(target.bot?.contextBudgetValue ?? 8))
         _autoApprove = State(initialValue: target.bot?.autoApprove ?? false)
         _autoReview = State(initialValue: AutoReviewMode(stored: target.bot?.autoReview))
         _approvePeerComms = State(initialValue: target.bot?.approvePeerComms ?? false)
@@ -97,6 +103,17 @@ struct MacBotEditorSheet: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                        }
+                    }
+                    Section("Model") {
+                        if let active = target.bot?.activeModelSelection,
+                           active != target.bot?.modelSelection {
+                            // The harness may have moved the bot onto
+                            // another model, and the person should see which
+                            // one is running rather than only the one saved.
+                            Label("Running \(active.model) now", systemImage: "bolt.horizontal.circle")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     if target.isNative {
@@ -181,6 +198,47 @@ struct MacBotEditorSheet: View {
                                 Button("Skills…", systemImage: "books.vertical") {
                                     isShowingSkills = true
                                 }
+                            }
+                        }
+                    }
+                    Section("Context & Compaction") {
+                        Picker("Method", selection: $contextPolicy) {
+                            Text("Hybrid (Recommended)").tag("hybrid")
+                            Text("Summarize").tag("summarize")
+                            Text("Cutoff").tag("cutoff")
+                        }
+                        Picker("Budget", selection: $contextBudgetKind) {
+                            Text("Complete Exchanges").tag("exchanges")
+                            Text("Off").tag("off")
+                        }
+                        if contextBudgetKind == "exchanges" {
+                            TextField("Kept Exchanges", text: $contextBudgetValueText)
+                        }
+                    }
+                    Section("Execution & Safety") {
+                        Toggle("Auto Approve", isOn: $autoApprove)
+                        Picker("Auto Review", selection: $autoReview) {
+                            ForEach(AutoReviewMode.allCases, id: \.self) { mode in
+                                Text(mode.rawValue.capitalized).tag(mode)
+                            }
+                        }
+                        Toggle("Approve Peer Comms", isOn: $approvePeerComms)
+                        Toggle("Bypass Permissions", isOn: $bypassPermissions)
+                    }
+                    Section("Computers & Workspace") {
+                        Toggle("This Mac (local)", isOn: computerBinding("local"))
+                        Toggle("Cloud Computer (cloud)", isOn: computerBinding("cloud"))
+                        Toggle("Local VM (vm)", isOn: computerBinding("vm"))
+                        TextField("Working Directory", text: $cwd, prompt: Text("/path/to/workspace"))
+                    }
+                    Section("Voice & Skills") {
+                        Toggle("Speak Replies", isOn: $speakReplies)
+                        if let bot = target.bot {
+                            Text("Composio: \(bot.composio == true ? "Enabled" : "Manage in Settings › Resources")")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            Button("Skills…", systemImage: "books.vertical") {
+                                isShowingSkills = true
                             }
                         }
                     }
@@ -297,6 +355,10 @@ struct MacBotEditorSheet: View {
                             ? MacModelSettings.nativeSelection(primaryModel.model, from: bot.modelSelection)
                             : nil)
                         : modelSelection
+                    let basePolicy = bot.contextPolicy ?? "hybrid"
+                    let baseBudgetKind = bot.contextBudgetKind ?? "exchanges"
+                    let baseBudgetVal = bot.contextBudgetValue ?? 8
+                    let parsedBudgetVal = Int(contextBudgetValueText.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { (0...500).contains($0) ? $0 : nil }
                     let cropChanged = avatarCrop != (bot.avatarCrop ?? .mascot)
                     let baseComputers = Set(bot.computers ?? [])
                     let baseCwd = bot.cwd ?? ""
@@ -310,6 +372,9 @@ struct MacBotEditorSheet: View {
                         avatarCrop: cropChanged ? avatarCrop : nil,
                         speakReplies: target.isNative || speakReplies == (bot.speakReplies ?? false) ? nil : speakReplies,
                         modelSelection: model == bot.modelSelection ? nil : model,
+                        contextPolicy: contextPolicy == basePolicy ? nil : contextPolicy,
+                        contextBudgetKind: contextBudgetKind == baseBudgetKind ? nil : contextBudgetKind,
+                        contextBudgetValue: (parsedBudgetVal != nil && parsedBudgetVal != baseBudgetVal) ? parsedBudgetVal : nil,
                         autoApprove: target.isNative || autoApprove == (bot.autoApprove ?? false) ? nil : autoApprove,
                         autoReview: target.isNative || autoReview == baseAutoReview ? nil : autoReview,
                         approvePeerComms: target.isNative || approvePeerComms == (bot.approvePeerComms ?? false) ? nil : approvePeerComms,
@@ -320,7 +385,9 @@ struct MacBotEditorSheet: View {
                     if patch.name != nil || patch.title != nil || patch.description != nil
                         || patch.notifications != nil || patch.avatarCrop != nil
                         || patch.speakReplies != nil
-                        || patch.modelSelection != nil || patch.autoApprove != nil
+                        || patch.modelSelection != nil || patch.contextPolicy != nil
+                        || patch.contextBudgetKind != nil || patch.contextBudgetValue != nil
+                        || patch.autoApprove != nil
                         || patch.autoReview != nil || patch.approvePeerComms != nil
                         || patch.bypassPermissions != nil || patch.computers != nil
                         || patch.cwd != nil {

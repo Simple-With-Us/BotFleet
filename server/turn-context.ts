@@ -4,6 +4,8 @@
 // user switched the bot's model mid-thread). They coincide today but are
 // distinct markers on purpose: rewound also invalidates OTHER instances'
 // cursors, fresh does not.
+import type { ContextPolicy } from "../shared/bot-profile.ts";
+
 export interface TurnContextInput {
   /** the user's new message */
   text: string;
@@ -15,6 +17,12 @@ export interface TurnContextInput {
   fresh: boolean;
   /** transcript-replay drivers get history via SendTurnInput.transcript instead */
   replaysNatively: boolean;
+  /** Optional exchange limit (complete prompt/reply exchanges kept verbatim). */
+  keepExchanges?: number;
+  /** Compaction policy: hybrid (default), summarize, or cutoff. */
+  contextPolicy?: ContextPolicy;
+  /** Pre-computed or rolling summary note for older omitted history. */
+  summaryNote?: string;
 }
 
 /** Does this engine need the thread replayed to it? True when a DIFFERENT
@@ -57,19 +65,63 @@ export const ROOM_REPLY_PREFIX = "(Reply to the conversation above as ";
 const MAX_REPLAY_BYTES = 128 * 1024;
 export const OMITTED_HISTORY = "[Earlier conversation omitted for length]";
 
+/** Slice the newest `keepExchanges` complete prompt/reply exchanges from
+ *  a transcript without splitting a user prompt from its assistant reply. */
+export function sliceTailExchanges(
+  transcript: Array<{ role: "user" | "assistant"; text: string }>,
+  keepExchanges: number,
+) {
+  if (keepExchanges <= 0) return { kept: [], dropped: transcript };
+  let exchanges = 0;
+  let splitIndex = 0;
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    if (transcript[i].role === "user") {
+      exchanges += 1;
+      if (exchanges >= keepExchanges) {
+        splitIndex = i;
+        break;
+      }
+    }
+  }
+  if (exchanges < keepExchanges) {
+    return { kept: transcript, dropped: [] };
+  }
+  return {
+    kept: transcript.slice(splitIndex),
+    dropped: transcript.slice(0, splitIndex),
+  };
+}
+
 /** Chat-completions drivers resend this history on every request and tool round.
  * Keep its newest complete turns within a byte budget; one oversized newest
  * turn is clipped so a single paste cannot defeat the limit. */
 export function boundNativeTranscript(
   transcript: Array<{ role: "user" | "assistant"; text: string }>,
+  options?: {
+    keepExchanges?: number;
+    policy?: ContextPolicy;
+    summaryNote?: string;
+  },
 ): Array<{ role: "user" | "assistant"; text: string }> {
+  let working = transcript;
+  let droppedByExchange = false;
+  if (options?.keepExchanges !== undefined) {
+    const sliced = sliceTailExchanges(transcript, options.keepExchanges);
+    working = sliced.kept;
+    droppedByExchange = sliced.dropped.length > 0;
+  }
+
+  const noticeText =
+    options?.policy !== "cutoff" && options?.summaryNote
+      ? options.summaryNote
+      : OMITTED_HISTORY;
   // Leave space for the notice and message framing in the provider payload.
-  const contentBudget = MAX_REPLAY_BYTES - Buffer.byteLength(OMITTED_HISTORY, "utf8") - 64;
+  const contentBudget = MAX_REPLAY_BYTES - Buffer.byteLength(noticeText, "utf8") - 64;
   const kept: typeof transcript = [];
   let bytes = 0;
-  let omitted = false;
-  for (let i = transcript.length - 1; i >= 0; i--) {
-    const entry = transcript[i];
+  let omitted = droppedByExchange;
+  for (let i = working.length - 1; i >= 0; i--) {
+    const entry = working[i];
     const entryBytes = Buffer.byteLength(entry.text, "utf8");
     if (bytes + entryBytes > contentBudget) {
       omitted = true;
@@ -81,8 +133,8 @@ export function boundNativeTranscript(
     kept.unshift(entry);
     bytes += entryBytes;
   }
-  if (!omitted) return transcript;
-  kept.unshift({ role: "user", text: OMITTED_HISTORY });
+  if (!omitted) return working;
+  kept.unshift({ role: "user", text: noticeText });
   return kept;
 }
 
@@ -133,16 +185,23 @@ export function buildTurnContext(input: TurnContextInput): {
   /** false when the native session must not be resumed */
   resume: boolean;
 } {
-  const { text, transcript, rewound, fresh, replaysNatively } = input;
+  const { text, transcript, rewound, fresh, replaysNatively, keepExchanges, contextPolicy, summaryNote } = input;
   const resume = !rewound && !fresh;
   const replay = !resume && !replaysNatively && transcript.length > 0;
   if (!replay) return { turnText: text, resume };
 
+  let working = transcript;
+  let truncated = false;
+  if (keepExchanges !== undefined) {
+    const sliced = sliceTailExchanges(transcript, keepExchanges);
+    working = sliced.kept;
+    truncated = sliced.dropped.length > 0;
+  }
+
   const lines: string[] = [];
   let bytes = 0;
-  let truncated = false;
-  for (let i = transcript.length - 1; i >= 0; i--) {
-    const entry = `${transcript[i].role === "user" ? "User" : "Assistant"}: ${transcript[i].text}`;
+  for (let i = working.length - 1; i >= 0; i--) {
+    const entry = `${working[i].role === "user" ? "User" : "Assistant"}: ${working[i].text}`;
     const entryBytes = Buffer.byteLength(entry, "utf8");
     if (bytes + entryBytes > MAX_REPLAY_BYTES) {
       truncated = true;
@@ -160,10 +219,11 @@ export function buildTurnContext(input: TurnContextInput): {
   }
 
   const preamble = rewound ? REWOUND_PREAMBLE : FRESH_PREAMBLE;
+  const noticeLine = contextPolicy !== "cutoff" && summaryNote ? summaryNote : OMITTED_HISTORY;
   return {
     turnText: [
       preamble,
-      ...(truncated ? [OMITTED_HISTORY, ""] : [""]),
+      ...(truncated ? [noticeLine, ""] : [""]),
       ...lines,
       "",
       TURN_REPLY_CUE,

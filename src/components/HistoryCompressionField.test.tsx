@@ -55,7 +55,7 @@ const render = (
 describe("History Compression, drawn", () => {
   it("builds its caption from the real cap, not a typed-out number", () => {
     const html = render([ACP], "grok", null);
-    expect(html).toContain("History Compression");
+    expect(html).toContain("Context &amp; Compaction");
     expect(html).toContain("Empty keeps them all");
     expect(html).toContain(`Cap is ${MAX_HISTORY_TURNS}`);
   });
@@ -69,12 +69,12 @@ describe("History Compression, drawn", () => {
     expect(html).not.toContain("checked");
   });
 
-  it("draws saved values on an engine that ignores them, read-only, with the reason", () => {
+  it("draws saved values as editable on any engine (unified context engine)", () => {
     const html = render([MINIMAX], "minimax", 25, true);
     expect(html).toContain('value="25"');
-    expect(html).toContain("disabled");
+    expect(html).not.toContain("disabled");
     expect(html).toContain("checked");
-    expect(html).toContain("MiniMax keeps its own history");
+    expect(html).toContain("Complete prompt/reply exchanges kept verbatim");
   });
 
   it("draws an empty field rather than a bogus value when unset", () => {
