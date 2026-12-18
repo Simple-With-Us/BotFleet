@@ -112,19 +112,25 @@ public struct ConversationAttachment: Hashable, Sendable {
                 let matches = rows.filter { $0.id.utf8.elementsEqual(messageID.utf8) }
                 return matches.count == 1 ? matches.first : nil
             }
-            guard let leaf, !leaf.isEmpty else { return nil }
+            let row = Self.activeRows(rows, leaf: leaf, through: messageID)[messageID]
+            return row?.id.utf8.elementsEqual(messageID.utf8) == true ? row : nil
+        }
+
+        static func activeRows(_ rows: [Message], leaf: String?, through stop: String? = nil) -> [String: Message] {
+            guard let leaf, !leaf.isEmpty else { return [:] }
             var index: [String: Message] = [:]
             for row in rows {
-                guard index.updateValue(row, forKey: row.id) == nil else { return nil }
+                guard index.updateValue(row, forKey: row.id) == nil else { return [:] }
             }
             var next: String? = leaf
-            var visited = Set<String>()
-            while let id = next, visited.insert(id).inserted {
-                guard let row = index[id], row.id.utf8.elementsEqual(id.utf8) else { return nil }
-                if row.id.utf8.elementsEqual(messageID.utf8) { return row }
+            var result: [String: Message] = [:]
+            while let id = next, result[id] == nil,
+                  let row = index[id], row.id.utf8.elementsEqual(id.utf8) {
+                result[id] = row
+                if let stop, id.utf8.elementsEqual(stop.utf8) { break }
                 next = row.parentId
             }
-            return nil
+            return result
         }
     }
 

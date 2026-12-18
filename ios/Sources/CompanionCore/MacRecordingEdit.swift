@@ -1,5 +1,73 @@
 import Foundation
 
+/// One index for the selected transcript, shared by playback and editing.
+/// Rebuild it on reducer changes, never on a keystroke in the editor.
+public struct MacRecordingTranscript: Sendable {
+    public let target: MacComposerTarget
+    private let recordings: [String: Message]
+    private let editable: Bool
+
+    public init?(target: MacComposerTarget, state: CompanionState) {
+        let thread = target.threadId
+        guard MacSavedRecording.isRouteID(thread) else { return nil }
+        let tasks: [BotTask]
+        let primary: Bool
+        let leaf: String?
+        switch target.destination {
+        case .bot(let id):
+            let bots = state.bots.filter { $0.id.utf8.elementsEqual(id.utf8) }
+            guard MacSavedRecording.isRouteID(id), bots.count == 1, let bot = bots.first,
+                  bot.hidden != true else { return nil }
+            tasks = (bot.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(thread.utf8) }
+            primary = bot.threadId.utf8.elementsEqual(thread.utf8)
+            guard primary || tasks.count == 1 else { return nil }
+            leaf = bot.activeLeafId
+        case .room(let id):
+            let rooms = state.rooms.filter { $0.id.utf8.elementsEqual(id.utf8) }
+            guard MacSavedRecording.isRouteID(id), rooms.count == 1, let room = rooms.first else { return nil }
+            tasks = (room.tasks ?? []).filter { $0.threadId.utf8.elementsEqual(thread.utf8) }
+            guard room.threadId.utf8.elementsEqual(thread.utf8) || tasks.count == 1 else { return nil }
+            primary = false
+            leaf = nil
+        }
+        guard tasks.count <= 1 else { return nil }
+        self.target = target
+        let rows = state.transcript(forThread: thread)
+        var canWrite = tasks.first?.archivedAt == nil && target.address.host != .nativeThisMac
+        if primary && state.conversationBranchesSupported {
+            recordings = ConversationAttachment.TranscriptScope.activeRows(rows, leaf: leaf)
+                .filter { $0.value.recording != nil }
+        } else {
+            // Retained conversations and Rooms have no authoritative leaf in
+            // the client model.  Only a single connected path is unambiguous.
+            // Keep playback available when the visible history contains a fork.
+            if state.conversationBranchesSupported {
+                for (previous, row) in zip(rows, rows.dropFirst()) {
+                    if row.parentId?.utf8.elementsEqual(previous.id.utf8) != true {
+                        canWrite = false
+                        break
+                    }
+                }
+            }
+            var seen = Set<String>()
+            var index: [String: Message] = [:]
+            for row in rows {
+                guard seen.insert(row.id).inserted else { return nil }
+                if row.recording != nil { index[row.id] = row }
+            }
+            recordings = index
+        }
+        editable = canWrite
+    }
+
+    public func message(for reference: MacSavedRecording, editing: Bool) -> Message? {
+        guard target == reference.target, !editing || editable,
+              let row = recordings[reference.messageID],
+              row.id.utf8.elementsEqual(reference.messageID.utf8) else { return nil }
+        return row
+    }
+}
+
 /// An annotation captured from an existing recording on a connected harness.
 public struct MacRecordingEdit: Sendable {
     public let reference: MacSavedRecording
