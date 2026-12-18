@@ -646,16 +646,17 @@ private struct MacRoomMenuActions: View {
     var body: some View {
         let current = BotOrganize.normalizedSection(room.section)
         let route = session.archiveRoute
-        if session.hasNativeRooms {
+        if session.hasNativeRooms || (session.harnessClient != nil && HostedRoomChange.isAvailable(in: room)) {
             Button("Rename Room…", systemImage: "pencil") {
                 edit = MacRoomEdit(room: room, field: .name, route: route)
             }
-            if !room.isBotToBot {
-                Button("Edit Members…", systemImage: "person.2") {
-                    edit = MacRoomEdit(room: room, field: .members, route: route)
-                }
-                .disabled(!session.canEditRoomMembers(room))
+            .disabled(!session.canRenameRoom(room))
+        }
+        if session.hasNativeRooms && !room.isBotToBot {
+            Button("Edit Members…", systemImage: "person.2") {
+                edit = MacRoomEdit(room: room, field: .members, route: route)
             }
+            .disabled(!session.canEditRoomMembers(room))
         }
         Menu {
             Button("No Section") {
@@ -680,6 +681,64 @@ private struct MacRoomMenuActions: View {
     }
 }
 
+private struct HostedRoomResponderMenu: View {
+    @EnvironmentObject private var session: MacSession
+    let room: Room
+    let compact: Bool
+
+    var body: some View {
+        let route = session.archiveRoute
+        let leads = session.hostedRoomLeads(room)
+        let current = title(for: room.defaultResponder, leads: leads)
+        Menu {
+            option("Everyone Responds", choice: GroupResponder(kind: "everyone"), route: route)
+            option("Only When Mentioned", choice: GroupResponder(kind: "mentions"), route: route)
+            if !leads.isEmpty {
+                Section("Lead Bot") {
+                    ForEach(leads) { bot in
+                        option(bot.name, choice: GroupResponder(kind: "member", botId: bot.id), route: route)
+                    }
+                }
+            }
+        } label: {
+            if compact {
+                Image(systemName: "person.wave.2")
+            } else {
+                Label(current, systemImage: "person.wave.2").lineLimit(1)
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!session.canEditHostedRoom(room))
+        .accessibilityLabel("Default Responder")
+        .accessibilityValue(current)
+        .help(room.isWorking ? "Wait for the Room to finish before changing the responder." : "Default Responder — \(current)")
+    }
+
+    private func title(for responder: GroupResponder, leads: [Bot]) -> String {
+        switch responder.kind {
+        case "mentions": return "Only When Mentioned"
+        case "everyone": return "Everyone Responds"
+        default:
+            if let id = responder.botId, let lead = leads.first(where: { $0.id.utf8.elementsEqual(id.utf8) }) {
+                return "Lead — \(lead.name)"
+            }
+            return "Choose a Responder"
+        }
+    }
+
+    private func option(_ title: String, choice: GroupResponder, route: UUID) -> some View {
+        let selected = room.defaultResponder == choice
+        return Button {
+            Task { await session.changeHostedResponder(choice, in: room, on: route) }
+        } label: {
+            if selected { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
+        }
+        .disabled(selected)
+    }
+}
+
 private struct MacRoomEditSheet: View {
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
@@ -694,10 +753,14 @@ private struct MacRoomEditSheet: View {
         _text = State(initialValue: edit.field == .name ? edit.room.name : "")
     }
 
-    private var value: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var value: String {
+        if edit.field == .name && !session.hasNativeRooms { return HostedRoomChange.trimmedName(text) }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private var limit: Int { edit.field == .name ? 100 : BotOrganize.sectionMaxLength }
     private var canSave: Bool {
-        guard !saving, session.archiveRoute == edit.route, session.hasNativeRooms,
+        guard !saving, session.archiveRoute == edit.route,
+              edit.field == .name ? session.canRenameRoom(edit.room) : session.hasNativeRooms,
               !value.isEmpty, !value.utf8.contains(0), value.utf16.count <= limit else { return false }
         switch edit.field {
         case .name: return value != edit.room.name
@@ -1947,6 +2010,9 @@ struct MacDetailChatView: View {
             }
             if let bot = session.activeBot {
                 headerModelMenu(for: bot)
+            } else if let room = session.activeRoom, session.harnessClient != nil,
+                      HostedRoomChange.isAvailable(in: room) {
+                HostedRoomResponderMenu(room: room, compact: !statusAsWord)
             }
             if showsStarted, let started = threadFacts.startedText {
                 Text("Started \(started)")

@@ -705,7 +705,7 @@ export const ACTIVITY_BUSY: ReadonlySet<BotActivity> = new Set(["working", "wait
 export type StoreChange =
   | { type: "message"; threadId: string; message: Message }
   | { type: "messages"; threadId: string; messages: Message[] }
-  | { type: "message.patch"; threadId: string; message: Message }
+  | { type: "message.patch"; threadId: string; message: Message; roomRequestChanged?: boolean }
   | { type: "thread"; threadId: string; activeLeafId: string }
   | { type: "thread.deleted"; threadId: string }
   | { type: "bot"; botId: string }
@@ -2110,6 +2110,12 @@ export class Store {
     return this.thread(threadId).messages;
   }
 
+  hasPendingRoomRequest(threadId: string): boolean {
+    const warm = this.threads.peek(threadId);
+    if (warm) return warm.messages.some(mdb.isPendingRoomRequest);
+    return mdb.hasPendingRoomRequest(threadId, messagesFile(threadId));
+  }
+
   /** Lightweight thread summary (`lastMessage`, `messageCount`, `startedAt`)
    * without hydrating or caching cold transcripts in `ThreadCache`. */
   threadSummary(threadId: string): mdb.ThreadSummary {
@@ -2560,11 +2566,15 @@ export class Store {
   patchMessage(threadId: string, messageId: string, patch: Partial<Message>): Message | null {
     const t = this.thread(threadId);
     const idx = t.messages.findIndex((m) => m.id === messageId);
-    if (idx === -1) return null;
-    t.messages[idx] = { ...t.messages[idx], ...patch, card: patch.card ?? t.messages[idx].card };
-    mdb.updateMessage(threadId, t.messages[idx]);
-    this.emit({ type: "message.patch", threadId, message: t.messages[idx] });
-    return t.messages[idx];
+    const previous = t.messages[idx];
+    if (!previous) return null;
+    const message = { ...previous, ...patch, card: patch.card ?? previous.card };
+    t.messages[idx] = message;
+    mdb.updateMessage(threadId, message);
+    const change: StoreChange = { type: "message.patch", threadId, message };
+    if (message.kind !== "options" && mdb.isPendingRoomRequest(previous)) change.roomRequestChanged = true;
+    this.emit(change);
+    return message;
   }
 
   bot(id: string) {
