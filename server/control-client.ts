@@ -19,18 +19,31 @@
 // The state is cached briefly so a computer_batch of two dozen actions
 // doesn't turn into two dozen loopback round trips.
 
+import { z } from "zod";
 import { cancelProviderBody, fetchProvider, readProviderJson } from "./drivers/provider-http.ts";
 
 // Control responses contain flags, a short reason or a request ID.
 const CONTROL_REPLY_MAX_BYTES = 64 * 1024;
 
-async function readControlReply(response: Response) {
+const controlFlags = { held: z.boolean(), helpOpen: z.boolean() };
+const controlStateReply = z.union([
+  z.strictObject(controlFlags),
+  z.strictObject({ ...controlFlags, held: z.literal(true), reason: z.literal("person") }),
+  z.strictObject({ ...controlFlags, held: z.literal(true), blockedReason: z.string().trim().min(1) }),
+]);
+const controlHelpReply = z.strictObject({
+  ...controlFlags,
+  helpOpen: z.literal(true),
+  requestId: z.string().regex(/\S/),
+});
+
+async function readControlReply<T>(response: Response, schema: z.ZodType<T>): Promise<T | null> {
   if (!response.ok) {
     cancelProviderBody(response);
     return null;
   }
-  const value = await readProviderJson(response, CONTROL_REPLY_MAX_BYTES);
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  const parsed = schema.safeParse(await readProviderJson(response, CONTROL_REPLY_MAX_BYTES));
+  return parsed.success ? parsed.data : null;
 }
 
 /** The longest the harness holds one check open while the computer is busy
@@ -141,18 +154,7 @@ export function createControlClient(options?: {
   async function read(wait: boolean): Promise<ControlState> {
     try {
       const res = await fetchProvider(readUrl(wait), { headers, signal: AbortSignal.timeout(timeoutMs) }, fetchImpl);
-      const body = await readControlReply(res);
-      if (!body) return UNCONFIRMED;
-      const held = body?.held === true ? true : body?.held === false ? false : null;
-      const helpOpen = body?.helpOpen === true ? true : body?.helpOpen === false ? false : null;
-      if (held === null || helpOpen === null) return UNCONFIRMED;
-      const state: ControlState = { held, helpOpen };
-      if (body.reason === "person") state.reason = "person";
-      if (Object.prototype.toString.call(body.blockedReason) === "[object String]") {
-        const blockedReason = String(body.blockedReason).trim();
-        if (blockedReason) state.blockedReason = blockedReason;
-      }
-      return state;
+      return (await readControlReply(res, controlStateReply)) ?? UNCONFIRMED;
     } catch {
       return UNCONFIRMED;
     }
@@ -177,8 +179,7 @@ export function createControlClient(options?: {
           body: JSON.stringify({ reason }),
           signal: AbortSignal.timeout(2_000),
         }, fetchImpl);
-        const body = await readControlReply(res);
-        return typeof body?.requestId === "string" && body.requestId ? body.requestId : null;
+        return (await readControlReply(res, controlHelpReply))?.requestId ?? null;
       } catch {
         return null;
       }
