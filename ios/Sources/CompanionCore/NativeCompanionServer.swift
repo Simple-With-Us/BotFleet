@@ -1612,7 +1612,7 @@ public actor NativeCompanionServer {
                     if limit > 0 {
                         let snapshot = await windowScopedApprovalMessages(for: device.id)
                         Self.projectApprovals(snapshot.messages, into: &fleet)
-                        if !snapshot.messages.isEmpty { windowAuthorization = snapshot.authorization }
+                        windowAuthorization = snapshot.authorization
                     }
                 } else {
                     for index in fleet.groups.indices { fleet.groups[index].supportsScopedMessagePins = nil }
@@ -3137,11 +3137,16 @@ public actor NativeCompanionServer {
     }
 
     private func windowScopedApprovalMessages(
-        for deviceID: String
+        for deviceID: String, threadKey: Data? = nil
     ) async -> (messages: [Data: [Message]], authorization: NativeApprovalAuthorization?) {
         if let nativeChat, let gate = await currentWindowAuthorization(for: deviceID) {
             let snapshot = await nativeChat.approvalSnapshot(windowAuthorization: gate)
-            if gate.isAuthorized { return (snapshot.messages, gate) }
+            if gate.isAuthorized {
+                // Ordinary approvals survive link revocation, including when
+                // another thread in the same snapshot contains a window card.
+                let needsGrant = threadKey.map(snapshot.windowThreadIDs.contains) ?? !snapshot.windowThreadIDs.isEmpty
+                return (snapshot.messages, needsGrant ? gate : nil)
+            }
         }
         return (await approvalMessages(), nil)
     }
@@ -3153,7 +3158,7 @@ public actor NativeCompanionServer {
         if let latest = latestApprovalSnapshot, latest.revision > snapshot.revision {
             return latest.messages
         }
-        latestApprovalSnapshot = snapshot
+        latestApprovalSnapshot = (snapshot.messages, snapshot.revision)
         return snapshot.messages
     }
 
@@ -3268,13 +3273,13 @@ public actor NativeCompanionServer {
                 var messages = page.messages.compactMap(NativeDesktopFleetSource.message(from:))
                 var windowAuthorization: NativeApprovalAuthorization?
                 if limit > 0, before == nil, around == nil || focusOnCard {
-                    let snapshot = await windowScopedApprovalMessages(for: device.id)
+                    let snapshot = await windowScopedApprovalMessages(for: device.id, threadKey: threadKey)
                     let cards = snapshot.messages[threadKey] ?? []
                     if let around, !cards.contains(where: { $0.id.utf8.elementsEqual(around.utf8) }) {
                         return .error(404, "no such message")
                     }
                     messages = Self.includingApprovals(messages, cards)
-                    if !cards.isEmpty { windowAuthorization = snapshot.authorization }
+                    windowAuthorization = snapshot.authorization
                 }
                 guard authenticatedDevice(request)?.id == device.id else { return .error(401, "Pair this device again.") }
                 return .json(200, ThreadPage(messages: messages, hasMore: page.hasMore))
