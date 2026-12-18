@@ -4827,7 +4827,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard target.isNative, connectionGeneration == target.generation,
               let nativeChat, let bot = target.bot,
               MacModelSettings.canEditNativeModel(instanceID: bot.modelSelection.instanceId) else { return false }
-        let editable = await nativeChat.canEditModel(botId: bot.id)
+        let editable = await nativeChat.canEditModel(botId: bot.id, instanceID: bot.modelSelection.instanceId)
         return editable && connectionGeneration == target.generation && status.isConnected
     }
 
