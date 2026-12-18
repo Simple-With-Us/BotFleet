@@ -6,6 +6,25 @@ extension NativeMacModelBackup {
             && threadID.utf8.elementsEqual(input.threadId.utf8)
             && input.modelId?.utf8.elementsEqual(primaryModel.utf8) == true
             && input.resumeSessionId == nil
+            && input.configOptions.isEmpty
+    }
+
+    // Require a provider limit. A spawn, permission or transport error can
+    // also mention a rate or quota without rejecting this particular turn.
+    static func canAdvance(code: String, message: String) -> Bool {
+        let code = code.lowercased()
+        switch code {
+        case "quota", "quota_exceeded", "insufficient_quota", "usage_limit_exceeded",
+             "rate_limited", "overloaded", "resource_exhausted":
+            return true
+        default:
+            guard code == "codex_error" || code.range(of: #"^rpc_-?[0-9]+$"#, options: .regularExpression) != nil
+            else { return false }
+            let reason = message.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            return ["you've hit your usage limit", "you’ve hit your usage limit", "usage limit exceeded",
+                    "usage_limit_exceeded", "quota_exceeded", "insufficient_quota",
+                    "too many requests", "rate limit exceeded"].contains { reason.hasPrefix($0) }
+        }
     }
 
     /// The backup stays on the registered driver. A new provider thread

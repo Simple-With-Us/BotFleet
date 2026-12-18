@@ -734,6 +734,9 @@ struct NativeDesktopChatTests {
             [.textDelta("Partial answer"), MacBackupFixtureEngine.quotaError],
             [.toolCall(id: "tool-1", name: "write_file", argumentsJSON: "{}"), MacBackupFixtureEngine.quotaError],
             [.error(code: "invalid_request", message: "Invalid request")],
+            [.error(code: "spawn_error", message: "Disk quota exceeded")],
+            [.error(code: "auth_required", message: "Unauthorized request, check usage limits")],
+            [.error(code: "codex_error", message: "A concurrent write failed")],
             [.completed(stopReason: "cancelled", inputTokens: nil, outputTokens: nil)]
         ]
         for primaryEvents in scenarios {
@@ -759,6 +762,9 @@ struct NativeDesktopChatTests {
         defer { fixture.cleanup() }
         let choice = try await prepareMacBackup(in: fixture, driver: MacBackupFixtureEngine(turns: []))
         let input = TurnInput(threadId: "thread-a", botId: "bot-a", prompt: "One prompt", modelId: "gpt-6-sol")
+        #expect(NativeMacModelBackup.canAdvance(code: "codex_error", message: "You've hit your usage limit."))
+        #expect(!choice.matches(TurnInput(threadId: "thread-a", botId: "bot-a", prompt: "One prompt",
+                                         modelId: "gpt-6-sol", configOptions: ["effort": "low"])))
         let trusted = input.choosingMacBackup(choice).requiringConfirmedModel()
         #expect(trusted.macBackup == choice)
         #expect(trusted.requiresConfirmedModel)
