@@ -121,6 +121,38 @@ struct NativeCompanionChatInteractionTests {
         }
     }
 
+    @Test func deferredStreamCanRegisterAWindowApprovalAndPreventRetry() async throws {
+        let broker = NativeInteractiveApprovalBroker(timeout: .seconds(2))
+        let window = try #require(await broker.openTurn(
+            threadID: threadID, botID: botID, generation: UUID(), authorization: nil, isWindow: true
+        ))
+        let observation = await broker.observation()
+        let respond = Task {
+            var events = observation.events.makeAsyncIterator()
+            guard case .opened(let request) = await events.next() else { return false }
+            return await broker.respond(
+                threadID: request.threadID, requestID: request.id, generation: request.generation, decision: .deny
+            )
+        }
+        defer { respond.cancel() }
+
+        let dispatcher = TurnDispatcherActor(maxRetriesPerEngine: 1, retryDelaySeconds: 0)
+        let driver = DeferredWindowApprovalDriver()
+        let input = TurnInput(threadId: threadID, botId: botID, prompt: "Approval during stream consumption")
+        let stream = try await window.withProviderContext {
+            try await dispatcher.dispatchTurn(input: input, fallbackChain: [driver], origin: .macWindow)
+        }
+        var events: [TurnEvent] = []
+        for await event in stream { events.append(event) }
+        await broker.closeTurn(window)
+        respond.cancel()
+
+        #expect(await respond.value)
+        #expect(await driver.decision == .deny)
+        #expect(await driver.sends == 1)
+        #expect(events == [.error(code: "stall_timeout", message: "Fixture failure after approval")])
+    }
+
     @Test func persistedReplayBelongsToTheOriginalPairing() async throws {
         let (original, driver, database) = try await fixture()
         let destination = NativeCompanionChat.Destination(botId: botID, threadId: threadID)
@@ -374,6 +406,30 @@ private actor WindowWatchdogDriver: EngineDriver {
         stalledEvents?.finish()
         stalledEvents = nil
     }
+}
+
+private actor DeferredWindowApprovalDriver: EngineDriver {
+    nonisolated let engineId = "deferred-window-approval"
+    private(set) var sends = 0
+    private(set) var decision: NativeInteractiveApprovalBroker.Decision?
+    private var emitted = false
+
+    func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        sends += 1
+        emitted = false
+        let turn = try #require(NativeInteractiveApprovalBroker.providerTurn)
+        return AsyncStream(unfolding: { await self.requestApproval(turn) })
+    }
+
+    private func requestApproval(_ turn: NativeInteractiveApprovalBroker.Turn) async -> TurnEvent? {
+        guard !emitted else { return nil }
+        emitted = true
+        decision = await turn.request(tool: "Fixture Tool", description: "Fixture request")
+        // The broker card is visible even if the driver never reports a permission event.
+        return .error(code: "stall_timeout", message: "Fixture failure after approval")
+    }
+
+    func cancelTurn(threadId: String) async {}
 }
 
 private actor PairedInteractionDriver {

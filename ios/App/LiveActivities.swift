@@ -290,7 +290,7 @@ final class LiveActivityCoordinator {
             let kind = liveActivityKind(update.kind)
             if since[key]?.kind != kind { since[key] = (kind, Date()) }
             let line: String
-            if let pending, pending.card.isPermission, pending.messageID == "native-approval-\(pending.requestID)" {
+            if let pending, pending.card.isPermission {
                 line = NativeApprovalActivity.permissionPreview(pending.card.subtitle)
             } else {
                 line = update.line.isEmpty ? (pending?.card.title ?? "") : update.line

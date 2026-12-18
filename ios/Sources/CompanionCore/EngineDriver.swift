@@ -1155,57 +1155,58 @@ public actor TurnDispatcherActor {
                     ? NativeWindowApprovalAttempt() : nil
 
                 do {
-                    let driverStream = try await NativeWindowApprovalAttempt.$current.withValue(windowApprovalAttempt) {
-                        try await NativeCodexPresetScope.$current.withValue(presetScope) {
+                    // A driver can defer producing events until the stream is consumed.
+                    let outcome = try await NativeWindowApprovalAttempt.$current.withValue(windowApprovalAttempt) {
+                        let driverStream = try await NativeCodexPresetScope.$current.withValue(presetScope) {
                             if let authorization = origin.queueAuthorization {
                                 try Task.checkCancellation()
                                 try authorization.whileOpen {}
                             }
                             return try await driver.sendTurn(input: engineInput)
                         }
-                    }
-                    let outcome = await consumeWithStallWatchdog(
-                        driverStream: driverStream,
-                        driver: driver,
-                        threadId: input.threadId
-                    ) { event in
-                        guard await self.dispatchIsCurrent(threadId: input.threadId, generation: generation) else { return }
-                        if event.producesVisibleOutput {
-                            sawVisibleOutput = true
-                        }
-                        if case .textDelta(let delta) = event {
-                            accumulatedText += delta
-                            activityPrefix = String((activityPrefix + delta).prefix(512))
-                            if NativeEngineLimitClassifier.isHealthyPrefix(activityPrefix) {
+                        return await consumeWithStallWatchdog(
+                            driverStream: driverStream,
+                            driver: driver,
+                            threadId: input.threadId
+                        ) { event in
+                            guard await self.dispatchIsCurrent(threadId: input.threadId, generation: generation) else { return }
+                            if event.producesVisibleOutput {
+                                sawVisibleOutput = true
+                            }
+                            if case .textDelta(let delta) = event {
+                                accumulatedText += delta
+                                activityPrefix = String((activityPrefix + delta).prefix(512))
+                                if NativeEngineLimitClassifier.isHealthyPrefix(activityPrefix) {
+                                    await self.recovery.markHealthy(route: route)
+                                }
+                            }
+                            if case .toolCall(let id, let name, _) = event {
+                                pendingWorkTools.remove(id)
+                                if pendingWorkTools.count < 1_024, NativeEngineLimitClassifier.isWorkTool(name) {
+                                    pendingWorkTools.insert(id)
+                                }
+                            }
+                            if case .toolResult(let id, _, let isError) = event,
+                               pendingWorkTools.remove(id) != nil, !isError {
                                 await self.recovery.markHealthy(route: route)
                             }
-                        }
-                        if case .toolCall(let id, let name, _) = event {
-                            pendingWorkTools.remove(id)
-                            if pendingWorkTools.count < 1_024, NativeEngineLimitClassifier.isWorkTool(name) {
-                                pendingWorkTools.insert(id)
-                            }
-                        }
-                        if case .toolResult(let id, _, let isError) = event,
-                           pendingWorkTools.remove(id) != nil, !isError {
-                            await self.recovery.markHealthy(route: route)
-                        }
-                        if case .error(let code, let message) = event {
-                            terminalError = (code, message)
-                            return
-                        }
-                        if case .completed(let stopReason, _, _) = event {
-                            // Error-plus-completed is one failed attempt, not a successful reply.
-                            if terminalError != nil { return }
-                            if let code = NativeEngineLimitClassifier.completionFailureCode(stopReason) {
-                                terminalError = (code, code == "cancelled" ? "Engine turn was cancelled" : "Engine ended without a successful completion")
+                            if case .error(let code, let message) = event {
+                                terminalError = (code, message)
                                 return
                             }
-                            didComplete = true
-                        }
-                        buffer.enqueue(event)
-                        while let next = buffer.dequeue() {
-                            continuation.yield(next)
+                            if case .completed(let stopReason, _, _) = event {
+                                // Error-plus-completed is one failed attempt, not a successful reply.
+                                if terminalError != nil { return }
+                                if let code = NativeEngineLimitClassifier.completionFailureCode(stopReason) {
+                                    terminalError = (code, code == "cancelled" ? "Engine turn was cancelled" : "Engine ended without a successful completion")
+                                    return
+                                }
+                                didComplete = true
+                            }
+                            buffer.enqueue(event)
+                            while let next = buffer.dequeue() {
+                                continuation.yield(next)
+                            }
                         }
                     }
 
