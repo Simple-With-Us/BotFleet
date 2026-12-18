@@ -68,6 +68,16 @@ struct MacComposerCommandsTests {
         #expect(first != check(visit))
     }
 
+    @Test func historyFailureDistinguishesOwnershipFromRetryableReads() {
+        let missing = NativeDesktopChatError.threadNotOwned(threadId: "other")
+        let archived = NativeDesktopChatError.threadArchived(threadId: "old")
+        #expect(MacNewConversationCommand.historyFailure(missing) == .unavailable)
+        #expect(MacNewConversationCommand.historyFailure(archived) == .unavailable)
+        #expect(MacNewConversationCommand.historyFailure(CancellationError()) == .readFailed)
+        #expect(MacNewConversationCommand.historyFailure(URLError(.cannotOpenFile)) == .readFailed)
+        #expect(!MacNewConversationCommand.readFailed.canSubmit)
+    }
+
     @Test func repeatedReturnCannotEditTheReservedCommand() {
         let send = ComposerReturnKey.sendsMessage
         #expect(send.action(shiftHeld: false, canSend: true, newConversation: true) == .submit)
