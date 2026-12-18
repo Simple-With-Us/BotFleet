@@ -3,6 +3,9 @@ import XCTest
 @testable import CompanionCore
 
 final class HostedMessageReplyTests: XCTestCase {
+    private let receiptID = "9a7ce8c4-6220-4731-9c2a-138a9cf68344"
+    private let replyText = "Continue from here"
+
     func testReplyCapturesSelectedMessageAndCurrentLeaf() throws {
         let (bot, state, source, leaf) = try fixture()
 
@@ -24,6 +27,97 @@ final class HostedMessageReplyTests: XCTestCase {
         changed.bots = [changedBot]
 
         XCTAssertFalse(reply.isCurrent(bot: changedBot, state: changed))
+    }
+
+    func testPersistedReplyConfirmsDeliveryAfterTheBotMovesToANewerLeaf() throws {
+        let (originalBot, originalState, source, leaf) = try fixture()
+        var bot = originalBot
+        var state = originalState
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        let accepted = receipt(for: reply, text: replyText)
+        var next = Message(id: "new-leaf", role: .bot, kind: .text, at: 4)
+        next.text = "Continuing"
+        next.parentId = accepted.id
+        bot.activeLeafId = next.id
+        bot.busy = true
+        state.bots = [bot]
+        state.messages[bot.threadId] = [source, leaf, accepted, next]
+
+        XCTAssertFalse(reply.isCurrent(bot: bot, state: state))
+        XCTAssertTrue(reply.wasAccepted(bot: bot, state: state, requestID: receiptID, text: replyText))
+        state.messages[bot.threadId] = [source, leaf, next]
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: state, requestID: receiptID, text: replyText))
+    }
+
+    func testReceiptRequiresExactTextNonceQuotedMessageAndParent() throws {
+        let (bot, state, source, leaf) = try fixture()
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        let text = "Caf\u{E9}"
+        let accepted = receipt(for: reply, text: text)
+        var changed = state
+        changed.messages[bot.threadId] = [source, leaf, accepted]
+
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: changed, requestID: receiptID, text: "Cafe\u{301}"))
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: changed, requestID: receiptID.uppercased(), text: text))
+
+        var wrongSource = accepted
+        wrongSource.replyToId = leaf.id
+        changed.messages[bot.threadId] = [source, leaf, wrongSource]
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: changed, requestID: receiptID, text: text))
+
+        var wrongParent = accepted
+        wrongParent.parentId = source.id
+        changed.messages[bot.threadId] = [source, leaf, wrongParent]
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: changed, requestID: receiptID, text: text))
+
+        var editedSource = source
+        editedSource.text = "Changed after the reply was selected"
+        changed.messages[bot.threadId] = [editedSource, leaf, accepted]
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: changed, requestID: receiptID, text: text))
+    }
+
+    func testReceiptRequiresTheOriginalBotThreadAndHostState() throws {
+        let (bot, originalState, source, leaf) = try fixture()
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: originalState))
+        let accepted = receipt(for: reply, text: replyText)
+        let (otherBot, _, _, _) = try fixture(botID: "bot-two", threadID: "thread-two")
+        var originalHost = originalState
+        originalHost.bots.append(otherBot)
+        originalHost.messages[otherBot.threadId] = [source, leaf, accepted]
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: originalHost, requestID: receiptID, text: replyText))
+
+        originalHost.messages[bot.threadId] = [source, leaf, accepted]
+        XCTAssertFalse(reply.wasAccepted(bot: otherBot, state: originalHost, requestID: receiptID, text: replyText))
+
+        var cache = CompanionHostStateCache()
+        var otherHost = cache.activate(pairingID: "server", parking: originalHost, for: "mac")
+        otherHost.bots = originalState.bots
+        otherHost.messages = originalState.messages
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: otherHost, requestID: receiptID, text: replyText))
+
+        let restored = cache.activate(pairingID: "mac", parking: otherHost, for: "server")
+        XCTAssertTrue(reply.wasAccepted(bot: bot, state: restored, requestID: receiptID, text: replyText))
+    }
+
+    func testDuplicateNonceAndQueueRowsDoNotConfirmDelivery() throws {
+        let (bot, originalState, source, leaf) = try fixture()
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: originalState))
+        let accepted = receipt(for: reply, text: replyText)
+        var state = originalState
+        var duplicate = Message(id: "different-message", role: .user, kind: .text, at: 4)
+        duplicate.clientNonce = receiptID
+        state.messages[bot.threadId] = [source, leaf, accepted, duplicate]
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: state, requestID: receiptID, text: replyText))
+
+        var queued = accepted
+        queued.queued = true
+        state.messages[bot.threadId] = [source, leaf, queued]
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: state, requestID: receiptID, text: replyText))
+
+        state.messages[bot.threadId] = [source, leaf]
+        state.rememberPendingSend(threadId: bot.threadId, id: accepted.id, text: replyText, queued: false,
+                                  clientNonce: receiptID)
+        XCTAssertFalse(reply.wasAccepted(bot: bot, state: state, requestID: receiptID, text: replyText))
     }
 
     func testDuplicateMessageIDsOnTheActiveBranchAreAmbiguous() throws {
@@ -168,6 +262,15 @@ final class HostedMessageReplyTests: XCTestCase {
         state.bots = [bot]
         state.messages[threadID] = [source, leaf]
         return (bot, state, source, leaf)
+    }
+
+    private func receipt(for reply: HostedMessageReply, text: String) -> Message {
+        var message = Message(id: "accepted-message", role: .user, kind: .text, at: 3)
+        message.clientNonce = receiptID
+        message.parentId = reply.leafID
+        message.replyToId = reply.sourceID
+        message.text = text
+        return message
     }
 
     private func buildClient() -> (CompanionClient, URLSession) {
