@@ -53,6 +53,40 @@ public struct HostedMessageReply: Identifiable, Hashable, Sendable {
         return index.target(for: source) == self
     }
 
+    /// A persisted reply can confirm a lost receipt after the active leaf advances.
+    /// The caller must first verify that the original host still owns this state.
+    public func wasAccepted(bot: Bot, state: CompanionState, requestID: String, text: String) -> Bool {
+        guard UUID(uuidString: requestID) != nil, state.conversationBranchesSupported,
+              bot.id.utf8.elementsEqual(botID.utf8), bot.threadId.utf8.elementsEqual(threadID.utf8),
+              let thread = state.messages.index(forKey: threadID),
+              state.messages[thread].key.utf8.elementsEqual(threadID.utf8) else { return false }
+        let owners = state.bots.filter { $0.id == botID || $0.threadId == threadID }
+        guard owners.count == 1, let owner = owners.first,
+              owner.id.utf8.elementsEqual(botID.utf8), owner.threadId.utf8.elementsEqual(threadID.utf8)
+        else { return false }
+
+        let rows = state.messages[thread].value
+        let sources = rows.filter { $0.id.utf8.elementsEqual(sourceID.utf8) }
+        guard sources.count == 1, let source = sources.first,
+              source.at == timestamp, source.role == role, source.kind == .text,
+              source.queued != true, source.queueId != source.id,
+              source.text?.utf8.elementsEqual(sourceBytes) == true else { return false }
+
+        let receipts = rows.filter { $0.clientNonce?.utf8.elementsEqual(requestID.utf8) == true }
+        guard receipts.count == 1, let receipt = receipts.first,
+              ScopedConversationActions.isID(receipt.id), receipt.id != sourceID, receipt.id != leafID,
+              rows.lazy.filter({ $0.id.utf8.elementsEqual(receipt.id.utf8) }).prefix(2).count == 1,
+              receipt.at.isFinite, receipt.role == .user, receipt.kind == .text,
+              receipt.parentId?.utf8.elementsEqual(leafID.utf8) == true,
+              receipt.replyToId?.utf8.elementsEqual(sourceID.utf8) == true,
+              receipt.text?.utf8.elementsEqual(text.utf8) == true,
+              receipt.queued != true, receipt.queueId == nil, receipt.steered != true,
+              receipt.command == nil, receipt.card == nil, receipt.tool == nil,
+              receipt.automationSource == nil, !ScopedConversationActions.hasAttachmentPayload(receipt)
+        else { return false }
+        return true
+    }
+
     /// Build once per transcript. Only a selected row needs a display excerpt.
     public struct Index: Sendable {
         private let botID: String
