@@ -326,6 +326,7 @@ private actor CodexRpcCoordinator {
     private var pendingQuestion: PendingQuestion?
     private var offeredPresetDuringTurn = false
     private var pendingResume: (requestID: Int, threadID: String)?
+    private var resumedThread = false
     private static let unconfirmedMessage = "The provider did not confirm the requested conversation."
     private var turnStartRequestId: Int?
     private var turnStartAcknowledged = false
@@ -506,6 +507,7 @@ private actor CodexRpcCoordinator {
                     return
                 }
                 pendingResume = nil
+                resumedThread = true
                 cont.resume(returning: result)
                 return
             }
@@ -543,7 +545,7 @@ private actor CodexRpcCoordinator {
     private func handleServerRequest(msg: [String: Any], method: String) async {
         guard !settled else { return }
         // An unconfirmed conversation has no authority to ask for a decision.
-        if pendingResume != nil {
+        if pendingResume != nil || (resumedThread && turnStartRequestId == nil) {
             rejectUnconfirmedResume()
             return
         }
@@ -889,8 +891,8 @@ private actor CodexRpcCoordinator {
 
     private func handleNotification(msg: [String: Any], method: String) {
         guard !settled else { return }
-        // Earlier-turn notifications cannot complete a turn awaiting its resume receipt.
-        if pendingResume != nil {
+        // A previous turn can still send notifications during the resume handshake.
+        if pendingResume != nil || (resumedThread && turnStartRequestId == nil) {
             if method == "error" { rejectUnconfirmedResume() }
             return
         }
@@ -913,7 +915,8 @@ private actor CodexRpcCoordinator {
             invalidateQuestion()
             return
         }
-        let validateTurn = offeredPresetDuringTurn || (approvalTurn != nil && providerTurnId != nil)
+        if resumedThread && method == "turn/completed" && !turnStartAcknowledged { return }
+        let validateTurn = offeredPresetDuringTurn || ((resumedThread || approvalTurn != nil) && providerTurnId != nil)
         if validateTurn, method == "turn/completed" {
             // A missing identifier is not a mismatch: an older app-server omits
             // threadId, and the turn id exists only when turn/start reported

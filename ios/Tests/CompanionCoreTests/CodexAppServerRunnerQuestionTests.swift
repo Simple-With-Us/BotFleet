@@ -410,6 +410,49 @@ struct CodexAppServerRunnerQuestionTests {
         await expectUnconfirmedResume(events, engine: engine, backup: backup)
     }
 
+    @Test func aSilentResumeCannotSendThePromptToABackup() async throws {
+        let fixture = CodexPresetFixture()
+        let backup = PresetBackupFixture()
+        var stdin = fixture.stdin.makeAsyncIterator()
+        let (engine, events) = try await dispatch(
+            fixture, mailbox: NativeMacPresetQuestions(), backup: backup, resume: true, stallTimeout: 1
+        )
+        defer { fixture.finish() }
+        _ = try await fixture.readThreadRequest(in: &stdin, experimental: true, resume: true)
+        // The provider stays connected but never confirms the thread.
+        await expectUnconfirmedResume(events, engine: engine, backup: backup)
+        let unexpectedRequest = await stdin.next()
+        #expect(unexpectedRequest == nil)
+    }
+
+    @Test func aCompletionFromBeforeTheResumedTurnCannotFinishIt() async throws {
+        let fixture = CodexPresetFixture()
+        var stdin = fixture.stdin.makeAsyncIterator()
+        let (_, events) = try await dispatch(
+            fixture, mailbox: NativeMacPresetQuestions(), resume: true, stallTimeout: 5
+        )
+        defer { fixture.finish() }
+        try await fixture.acknowledgeThread(
+            in: &stdin, experimental: true, resume: true, returnedThreadID: CodexPresetFixture.providerThread
+        )
+        fixture.complete(turnID: "previous-turn")
+        let start = try await fixture.read(from: &stdin)
+        #expect(start["method"] as? String == "turn/start")
+        fixture.complete(turnID: "previous-turn")
+        try fixture.acknowledgeTurn(start)
+        fixture.complete(turnID: "previous-turn")
+        fixture.delta("actual answer")
+        fixture.complete()
+        var received: [TurnEvent] = []
+        for await event in events { received.append(event) }
+        #expect(received.contains(.textDelta("actual answer")))
+        #expect(received.filter(\.isTerminal).count == 1)
+        guard case .completed = received.last else {
+            Issue.record("The resumed turn must reach its own completion")
+            return
+        }
+    }
+
     enum ResumeReplyBeforeEOF: CaseIterable, Sendable {
         case differentID
         case missingID
@@ -697,7 +740,8 @@ struct CodexAppServerRunnerQuestionTests {
 
     private func dispatch(
         _ fixture: CodexPresetFixture, mailbox: NativeMacPresetQuestions,
-        route: String = "mac", backup: PresetBackupFixture? = nil, resume: Bool = false
+        route: String = "mac", backup: PresetBackupFixture? = nil, resume: Bool = false,
+        stallTimeout: Double = 900
     ) async throws -> (EngineCoordinatorActor, AsyncStream<TurnEvent>) {
         let runner = CodexAppServerRunner(launcher: fixture)
         var drivers: [any EngineDriver] = [runner]
@@ -708,7 +752,7 @@ struct CodexAppServerRunnerQuestionTests {
         let engine = EngineCoordinatorActor(
             drivers: drivers,
             botFallbackChains: [input.botId: drivers.map(\.engineId)],
-            dispatcher: TurnDispatcherActor(retryDelaySeconds: 0)
+            dispatcher: TurnDispatcherActor(stallTimeoutSeconds: stallTimeout, retryDelaySeconds: 0)
         )
         let scope = NativeCodexPresetScope(
             questions: mailbox,
