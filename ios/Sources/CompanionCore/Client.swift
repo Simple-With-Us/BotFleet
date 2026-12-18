@@ -1693,7 +1693,10 @@ public struct CompanionClient: Sendable {
         mime: String,
         filename: String
     ) async throws -> (path: String, mime: String, bytes: Int) {
-        let normalized = ChatAttachments.normalizeMIME(mime)
+        // The text MIME already selects the inert .txt store on both routes.
+        // Do not forward the original filename or any part of the local path.
+        let source = ChatAttachments.isSourceFile(named: filename)
+        let normalized = source ? "text/plain" : ChatAttachments.normalizeMIME(mime)
         guard ChatAttachments.isAllowedMIME(normalized) else {
             throw APIError.transport("\(filename) is not a type this chat can send.")
         }
@@ -1709,7 +1712,20 @@ public struct CompanionClient: Sendable {
         request.setValue(normalized, forHTTPHeaderField: "Content-Type")
         request.httpBody = data
         if data.count > 2 * 1_024 * 1_024 { request.timeoutInterval = 60 }
-        let saved = try await send(request, as: AttachmentResponse.self)
+        if source {
+            let (body, response) = try await perform(request, followsRedirects: false)
+            try Self.check(response, body)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 201,
+                  let requested = request.url?.absoluteString,
+                  http.url?.absoluteString.utf8.elementsEqual(requested.utf8) == true,
+                  let receipt = try? JSONDecoder().decode(AttachmentResponse.self, from: body),
+                  receipt.bytes == data.count, receipt.mime == "text/plain",
+                  DocumentFeedbackAttachment.acceptsSourceUpload(path: receipt.path) else {
+                throw APIError.transport("The computer could not confirm the uploaded text file.")
+            }
+            return (receipt.path, receipt.mime, receipt.bytes)
+        }
+        let saved = try await send(request, as: AttachmentResponse.self, followsRedirects: false)
         guard !saved.path.isEmpty, !saved.path.contains("\0") else {
             throw APIError.transport("The uploaded file could not be used.")
         }

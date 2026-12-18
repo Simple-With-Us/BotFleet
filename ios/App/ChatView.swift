@@ -2551,8 +2551,7 @@ struct ChatView: View {
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
                 let data = try Data(contentsOf: url)
-                let mime = ChatAttachments.sniffImageMIME(data)
-                    ?? ChatAttachments.mime(forExtension: url.pathExtension)
+                let mime = ChatAttachments.selectedFileMIME(name: url.lastPathComponent, data: data)
                 enqueue(name: url.lastPathComponent, mime: mime, data: data)
             } catch {
                 session.actionError = "Could not read \(url.lastPathComponent)."
