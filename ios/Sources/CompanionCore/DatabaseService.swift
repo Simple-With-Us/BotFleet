@@ -3718,6 +3718,34 @@ public actor DatabaseService {
         }
     }
 
+    #if os(macOS)
+    private func localMemoryFiles(for bot: Bot) throws -> NativeBotMemoryFiles {
+        guard databasePath.hasPrefix("/"),
+              let current = try loadBot(id: bot.id), current.id.utf8.elementsEqual(bot.id.utf8),
+              current.threadId?.utf8.elementsEqual(bot.threadId.utf8) == true,
+              let saved = try? JSONDecoder().decode(Bot.self, from: Data(current.rawJSON.utf8)),
+              saved.id.utf8.elementsEqual(bot.id.utf8), saved.threadId.utf8.elementsEqual(bot.threadId.utf8),
+              saved.createdAt == bot.createdAt, saved.hidden != true, saved.off != true else {
+            throw NativeBotMemoryError.changed
+        }
+        try requireWritableDesktopThread(botId: bot.id, threadId: bot.threadId)
+        return NativeBotMemoryFiles(dataDirectory: URL(fileURLWithPath: databasePath).deletingLastPathComponent(),
+                                    botID: bot.id, threadID: bot.threadId)
+    }
+
+    public func readBotMemory(for bot: Bot) throws -> NativeBotMemorySnapshot {
+        try localMemoryFiles(for: bot).read()
+    }
+
+    public func saveBotMemory(for bot: Bot, original: NativeBotMemorySnapshot, text: String) throws -> NativeBotMemorySnapshot {
+        try localMemoryFiles(for: bot).save(original: original, text: text)
+    }
+
+    public func readBotMemoryTopic(for bot: Bot, snapshot: NativeBotMemorySnapshot, topic: NativeBotMemoryTopic) throws -> String {
+        try localMemoryFiles(for: bot).readTopic(snapshot: snapshot, topic: topic)
+    }
+    #endif
+
     /// Resolve the exact native thread and read the bot's stored archive
     /// stamp before accepting an attachment or dispatching a turn.
     func requireWritableDesktopThread(botId: String, threadId: String) throws {
