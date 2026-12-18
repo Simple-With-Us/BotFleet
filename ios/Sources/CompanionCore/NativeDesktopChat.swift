@@ -488,6 +488,34 @@ public struct NativeDesktopChat: Sendable {
         return windowFrames(from: events, threadId: threadId, includeInitialTranscript: true)
     }
 
+    public func hasStoredNativeMacReply(_ request: NativeMacReplyRequest) async throws -> Bool {
+        try await database.hasStoredNativeMacReply(request)
+    }
+
+    /// Keep a reply in the foreground Mac conversation throughout admission,
+    /// including the preset and paired approval lifetime for this generation.
+    public func sendFromMacWindow(
+        reply request: NativeMacReplyRequest, presetQuestions: NativeMacPresetQuestions
+    ) async throws -> AsyncStream<Frame> {
+        let threadId = request.reply.threadID
+        let scope = NativeCodexPresetScope(questions: presetQuestions, threadId: threadId, botId: request.reply.botID)
+        let events: AsyncStream<TurnEvent>
+        do {
+            events = try await NativeCodexPresetScope.$current.withValue(scope) {
+                try await service.sendFromMacWindow(reply: request, foreground: runtime.foregroundChat)
+            }
+        } catch EngineDriverError.protocolError(code: "duplicate_user_message_id", message: _) {
+            // A second caller may reach the insert after the first one finished.
+            // Acknowledge only the same durable receipt and never run it again.
+            guard try await hasStoredNativeMacReply(request) else {
+                throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
+            }
+            await presetQuestions.close()
+            return AsyncStream { $0.finish() }
+        }
+        return windowFrames(from: events, threadId: threadId, includeInitialTranscript: true)
+    }
+
     /// Creates a room on the Mac's shared native runtime.
     public func createRoom(_ request: MacNewRoomForm.Submission) async throws -> Room {
         try await runtime.desktopRoomService.createRoom(request)

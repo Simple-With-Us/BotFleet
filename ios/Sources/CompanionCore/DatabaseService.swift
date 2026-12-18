@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -1977,11 +1978,133 @@ public actor DatabaseService {
         }
     }
 
-    enum CompanionPromptClaim: Sendable {
+    enum CompanionPromptClaim: Equatable, Sendable {
         case stored
         case duplicate
         case invalidMessageId
         case conversationUnavailable
+    }
+
+    /// Validate the quote and append the raw user message in the same write transaction.
+    /// A retry can recognize its receipt after the conversation has advanced.
+    func claimNativeMacReply(
+        _ request: NativeMacReplyRequest, model: String?, authorization: NativeMacQueueAuthorization
+    ) throws -> CompanionPromptClaim {
+        let metadata = try NativeMacReplyReceipt(request)
+        try Task.checkCancellation()
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            if let prior = try loadMessage(id: request.messageID) {
+                try execute(sql: "COMMIT;")
+                return metadata.matches(prior, request: request) ? .duplicate : .invalidMessageId
+            }
+            let reply = request.reply
+            guard let leafAt = try writableNativeMacReplyLeaf(reply),
+                  let source = try loadMessage(id: reply.sourceID),
+                  source.threadId.utf8.elementsEqual(reply.threadID.utf8),
+                  (StoredTranscriptMessage(source).metadata["queued"] as? Bool) != true,
+                  let visible = NativeDesktopFleetSource.message(from: source),
+                  reply.matchesSource(visible) else {
+                try execute(sql: "COMMIT;")
+                return .conversationUnavailable
+            }
+            let record = MessageRecord(
+                id: request.messageID, threadId: reply.threadID, role: "user", content: request.text,
+                createdAt: max(Date().timeIntervalSince1970, leafAt.nextUp), model: model,
+                metadataJSON: String(decoding: try JSONEncoder().encode(metadata), as: UTF8.self)
+            )
+            return try authorization.whileOpen {
+                try Task.checkCancellation()
+                let inserted = try writeMessage(record, insertOnly: true)
+                try execute(sql: "COMMIT;")
+                return inserted ? .stored : .invalidMessageId
+            }
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    func hasStoredNativeMacReply(_ request: NativeMacReplyRequest) throws -> Bool {
+        guard let prior = try loadMessage(id: request.messageID) else { return false }
+        return try NativeMacReplyReceipt(request).matches(prior, request: request)
+    }
+
+    private struct NativeMacReplyReceipt: Codable {
+        let replyToId: String
+        let clientNonce: String
+        let nativeMacReplyReceipt: Data
+
+        init(_ request: NativeMacReplyRequest) throws {
+            let reply = request.reply
+            replyToId = reply.sourceID
+            clientNonce = request.requestID
+            // Encode byte arrays so canonically equivalent Unicode spellings remain distinct.
+            let fields = [
+                Data(reply.botID.utf8), Data(reply.threadID.utf8), Data(reply.sourceID.utf8), Data(reply.leafID.utf8),
+                Data(reply.role.rawValue.utf8), Data(String(reply.timestamp.bitPattern).utf8), reply.sourceBytes,
+                Data(request.requestID.utf8), Data(request.text.utf8)
+            ]
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            nativeMacReplyReceipt = Data(SHA256.hash(data: try encoder.encode(fields)))
+        }
+
+        func matches(_ record: MessageRecord, request: NativeMacReplyRequest) -> Bool {
+            guard record.id.utf8.elementsEqual(request.messageID.utf8),
+                  record.threadId.utf8.elementsEqual(request.reply.threadID.utf8),
+                  record.role == "user", record.kind == "text", record.activeLeafId == nil,
+                  record.content.utf8.elementsEqual(request.text.utf8),
+                  let json = record.metadataJSON,
+                  let stored = try? JSONDecoder().decode(Self.self, from: Data(json.utf8)) else { return false }
+            return stored.replyToId.utf8.elementsEqual(replyToId.utf8)
+                && stored.clientNonce.utf8.elementsEqual(clientNonce.utf8)
+                && stored.nativeMacReplyReceipt == nativeMacReplyReceipt
+        }
+    }
+
+    private func writableNativeMacReplyLeaf(_ reply: NativeMessageReply) throws -> Double? {
+        guard let record = try loadBot(id: reply.botID),
+              let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+              bot.id.utf8.elementsEqual(reply.botID.utf8), bot.threadId.utf8.elementsEqual(reply.threadID.utf8),
+              NativeDesktopFleetSource.ownsBotMessagePinScope(bot, record: record, thread: try loadThread(id: reply.threadID)),
+              !bot.isOff, bot.busy != true, bot.inflightThreadId == nil,
+              bot.activeLeafId == nil, bot.supportsScopedReplies != true,
+              try !hasUnfinishedNativeMacSends(botId: reply.botID),
+              try !hasBlockingDesktopThreadWait(botId: reply.botID) else { return nil }
+        do {
+            try requireWritableDesktopThread(botId: reply.botID, threadId: reply.threadID)
+        } catch is NativeDesktopChatError {
+            return nil
+        }
+
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        // Use the transcript's chronology and the partial branch index. Only
+        // the latest row and the selected quote need to come back from SQLite.
+        let sql = """
+        SELECT id, created_at FROM messages
+        WHERE thread_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM messages WHERE thread_id = ?1 AND \(Self.nativeBotBranchEvidence)
+        )
+        ORDER BY created_at DESC, id DESC LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (reply.threadID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW:
+            guard let bytes = sqlite3_column_text(stmt, 0) else { return nil }
+            let id = UnsafeBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+            let at = sqlite3_column_double(stmt, 1)
+            return id.elementsEqual(reply.leafID.utf8) && (at * 1000).isFinite ? at : nil
+        case SQLITE_DONE:
+            return nil
+        default:
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
     }
 
     /// Recheck the paired conversation and claim the prompt in one transaction.
@@ -1990,7 +2113,8 @@ public actor DatabaseService {
         _ message: MessageRecord, botId: String, roomId: String?,
         nativeMacQueueAuthorization: NativeMacQueueAuthorization? = nil
     ) throws -> CompanionPromptClaim {
-        guard !message.id.isEmpty, !message.id.utf8.contains(0) else { return .invalidMessageId }
+        guard !message.id.isEmpty, !message.id.utf8.contains(0),
+              !message.id.hasPrefix(NativeMacReplyRequest.messageIDPrefix) else { return .invalidMessageId }
         let fromNativeMacQueue = nativeMacQueueAuthorization != nil
         if !fromNativeMacQueue, message.id.hasPrefix(NativeMacQueuedSend.messageIDPrefix) { return .invalidMessageId }
         guard !message.threadId.isEmpty, !message.threadId.utf8.contains(0),
