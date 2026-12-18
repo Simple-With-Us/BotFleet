@@ -67,6 +67,14 @@ actor NativeDesktopRoomService {
         return room
     }
 
+    func isAvailableMember(_ bot: Bot) async -> Bool {
+        guard !stopped, bot.hidden != true, !bot.isOff,
+              !MacThreadArchive.isArchived(threadId: bot.threadId, of: bot),
+              await engineSwitch.owner(for: bot.id) == .nativeSwift,
+              let profile = await executionContext.registeredProfile(forBotId: bot.id) else { return false }
+        return profile.id.utf8.elementsEqual(bot.id.utf8) && profile.threadId.utf8.elementsEqual(bot.threadId.utf8)
+    }
+
     func changeMembers(_ room: Room, members: [Bot]) async throws {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
         guard !room.isWorking, rounds[room.id] == nil, preparing.insert(room.id).inserted else {
@@ -77,12 +85,7 @@ actor NativeDesktopRoomService {
               current.hasSameNativeAudience(as: room) else { throw NativeRoomOrganizationError.membershipChanged }
         for bot in members {
             try Task.checkCancellation()
-            guard await engineSwitch.owner(for: bot.id) == .nativeSwift,
-                  let profile = await executionContext.registeredProfile(forBotId: bot.id),
-                  profile.id.utf8.elementsEqual(bot.id.utf8),
-                  profile.threadId.utf8.elementsEqual(bot.threadId.utf8) else {
-                throw NativeRoomOrganizationError.unavailableMember
-            }
+            guard await isAvailableMember(bot) else { throw NativeRoomOrganizationError.unavailableMember }
             if let folder = current.cwd, !folder.isEmpty {
                 _ = try await executionContext.validateRoomFolder(folder, forBotId: bot.id)
             }

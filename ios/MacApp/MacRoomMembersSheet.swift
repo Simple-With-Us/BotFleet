@@ -23,7 +23,7 @@ struct MacRoomMembersSheet: View {
 
     private var candidates: [Bot] {
         let eligible = session.roomMemberCandidates
-        return (originalBots ?? eligible).filter { bot in
+        return (originalBots ?? []).filter { bot in
             eligible.contains {
                 $0.id.utf8.elementsEqual(bot.id.utf8) && $0.threadId.utf8.elementsEqual(bot.threadId.utf8)
                     && $0.createdAt == bot.createdAt
@@ -40,7 +40,7 @@ struct MacRoomMembersSheet: View {
         return Self.uniqueIDs(room.memberIds + selectedIDs).filter { !eligible.contains(Data($0.utf8)) }
     }
     private var canEdit: Bool {
-        !saving && session.archiveRoute == route && session.canEditRoomMembers(room)
+        originalBots != nil && !saving && session.archiveRoute == route && session.canEditRoomMembers(room)
     }
     private var canSave: Bool {
         canEdit && !selectedIDs.isEmpty && selectedKeys.isSubset(of: candidateIDs) &&
@@ -60,11 +60,11 @@ struct MacRoomMembersSheet: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-            if !saving && !canEdit {
+            if originalBots != nil && !saving && !canEdit {
                 Text("This Room is busy or has changed.\u{00A0} Open Edit Members again when it’s idle.")
                     .foregroundStyle(.secondary)
             }
-            if !missingMembers.isEmpty {
+            if originalBots != nil && !missingMembers.isEmpty {
                 Label {
                     Text("Remove unavailable bots before saving.\u{00A0} If the lead bot is unavailable, restore it first.")
                 } icon: {
@@ -88,7 +88,10 @@ struct MacRoomMembersSheet: View {
             Divider()
             Text("Eligible Bots")
                 .font(.subheadline.weight(.semibold))
-            if candidates.isEmpty {
+            if originalBots == nil {
+                ProgressView("Checking Available Bots…")
+                    .controlSize(.small)
+            } else if candidates.isEmpty {
                 Text("No eligible bots are available.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -136,7 +139,11 @@ struct MacRoomMembersSheet: View {
         .padding(24)
         .frame(width: 460)
         .interactiveDismissDisabled(saving)
-        .onAppear { if originalBots == nil { originalBots = session.roomMemberCandidates } }
+        .task(id: route) {
+            guard originalBots == nil else { return }
+            let bots = await session.availableRoomMembers(on: route)
+            if !Task.isCancelled && route == session.archiveRoute { originalBots = bots }
+        }
         .onChange(of: session.archiveRoute) { _, currentRoute in
             if currentRoute != route && !saving { dismiss() }
         }
