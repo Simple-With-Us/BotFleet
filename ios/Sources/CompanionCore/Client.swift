@@ -2102,6 +2102,42 @@ public struct CompanionClient: Sendable {
         ]), as: MessageResponse.self).message
     }
 
+    public func reviewRecording(_ edit: MacRecordingEdit, correction: String, comment: String) async throws -> RecordingReview {
+        struct Payload: Encodable {
+            let expectedAt: Double
+            let expectedPath: String
+            let expectedReview: RecordingReview?
+            let correction: String
+            let comment: String
+        }
+        struct Body: Encodable {
+            let recordingEdit: Payload
+        }
+        guard edit.canSave(correction: correction, comment: comment) else {
+            throw APIError.transport("Change the correction or comment and keep each within 12,000 characters.")
+        }
+        let reference = edit.reference
+        let path = "/api/threads/\(reference.target.threadId)/messages/\(reference.messageID)/recording-review"
+        let body = Body(recordingEdit: Payload(expectedAt: edit.expectedAt, expectedPath: reference.recording.path,
+                                               expectedReview: edit.expectedReview, correction: correction, comment: comment))
+        var request = try makeRequest("PATCH", path, encodedBody: body)
+        guard let url = request.url, try HostOrigin(edit.origin.absoluteString).contains(url) else {
+            throw SavedHostError.differentOrigin
+        }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        try Task.checkCancellation()
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Task.checkCancellation()
+        try Self.check(response, data)
+        guard let http = response as? HTTPURLResponse, http.url == url, http.statusCode == 200,
+              let reply = try? JSONDecoder().decode(MessageResponse.self, from: data).message,
+              edit.matchesRecording(reply), let review = reply.recordingReview, edit.accepts(review),
+              review.correction?.utf8.elementsEqual(correction.utf8) == true,
+              review.comment?.utf8.elementsEqual(comment.utf8) == true
+        else { throw APIError.transport("The computer didn’t confirm the recording annotation.") }
+        return review
+    }
+
     public func cancelQueued(botId: String, queueId: String) async throws {
         struct CancellationReceipt: Decodable {
             let ok: Bool

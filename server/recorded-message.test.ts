@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { incomingRecording, recordingReview } from "./recorded-message.ts";
+import { incomingRecording, recordingReview, sameRecordingReview, scopedRecordingEditSchema } from "./recorded-message.ts";
 
 describe("incomingRecording", () => {
   it("accepts a saved WAV attachment with the on-device transcript", () => {
@@ -31,6 +31,50 @@ describe("incomingRecording", () => {
     expect(incomingRecording({ ...valid, mime: "audio/mpeg" })).toBeNull();
     expect(incomingRecording({ ...valid, engine: "cloud" })).toBeNull();
     expect(incomingRecording({ ...valid, transcript: 1 })).toBeNull();
+  });
+});
+
+describe("scoped recording review", () => {
+  const edit = {
+    expectedAt: 123,
+    expectedPath: "/api/attachments/one.wav",
+    correction: "Corrected transcript",
+    comment: "Review note",
+  };
+
+  it("keeps exact bounded text and is safely rejected by the old flat parser", () => {
+    const text = "🧪".repeat(6_000);
+    const body = { recordingEdit: { ...edit, correction: text, comment: " note " } };
+    expect(scopedRecordingEditSchema.parse(body)).toEqual(body);
+    expect(recordingReview(undefined, body)).toBeNull();
+  });
+
+  it.each([
+    { recordingEdit: edit, correction: "A mixed legacy edit" },
+    { recordingEdit: { ...edit, expectedAt: "123" } },
+    { recordingEdit: { ...edit, expectedAt: Infinity } },
+    { recordingEdit: { ...edit, expectedPath: "/api/attachments/../one.wav" } },
+    { recordingEdit: { ...edit, expectedPath: "/api/attachments/one.wav\n" } },
+    { recordingEdit: { ...edit, expectedPath: `/api/attachments/${"x".repeat(257)}.wav` } },
+    { recordingEdit: { ...edit, expectedReview: null } },
+    { recordingEdit: { ...edit, expectedReview: { correction: "No timestamp" } } },
+    { recordingEdit: { ...edit, expectedReview: { updatedAt: 123, extraneous: true } } },
+    { recordingEdit: { ...edit, expectedReview: { updatedAt: 123, comment: "x".repeat(12_001) } } },
+    { recordingEdit: { ...edit, correction: "🧪".repeat(6_001) } },
+    { recordingEdit: { ...edit, comment: "x".repeat(12_001) } },
+    { recordingEdit: { ...edit, comment: undefined } },
+  ])("rejects malformed or mixed scoped edits", (payload) => {
+    expect(scopedRecordingEditSchema.safeParse(payload).success).toBe(false);
+  });
+
+  it("compares timestamp, text spelling and missing fields exactly", () => {
+    const existing = { correction: "caf\u00e9", updatedAt: 123 };
+    expect(sameRecordingReview(undefined, undefined)).toBe(true);
+    expect(sameRecordingReview(existing, undefined)).toBe(false);
+    expect(sameRecordingReview(existing, { ...existing })).toBe(true);
+    expect(sameRecordingReview(existing, { ...existing, correction: "cafe\u0301" })).toBe(false);
+    expect(sameRecordingReview(existing, { ...existing, comment: "" })).toBe(false);
+    expect(sameRecordingReview(existing, { ...existing, updatedAt: 124 })).toBe(false);
   });
 });
 

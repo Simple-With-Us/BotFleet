@@ -2,6 +2,8 @@
 // recognizer's original transcript.  Corrections are annotations on that
 // pair; they never rewrite the audio or the original text.
 
+import { z } from "zod";
+
 const WAV_ATTACHMENT = /^\/api\/attachments\/[\w-]+\.wav$/;
 const REVIEW_TEXT_MAX = 12_000;
 const RECORDING_ENGINE = "apple-on-device" as const;
@@ -18,6 +20,28 @@ export type RecordingReview = {
   comment?: string;
   updatedAt: number;
 };
+
+const scopedReviewText = z.string().refine((value) => value.length <= REVIEW_TEXT_MAX);
+const timestamp = z.number().nonnegative().max(Number.MAX_SAFE_INTEGER);
+export const scopedRecordingEditSchema = z.strictObject({
+  recordingEdit: z.strictObject({
+    expectedAt: timestamp,
+    expectedPath: z.string().max(256).regex(WAV_ATTACHMENT),
+    expectedReview: z.strictObject({
+      correction: scopedReviewText.optional(),
+      comment: scopedReviewText.optional(),
+      updatedAt: timestamp,
+    }).optional(),
+    correction: scopedReviewText,
+    comment: scopedReviewText,
+  }),
+});
+
+export function sameRecordingReview(current: RecordingReview | undefined, expected: RecordingReview | undefined): boolean {
+  if (!current || !expected) return current === expected;
+  return current.updatedAt === expected.updatedAt
+    && current.correction === expected.correction && current.comment === expected.comment;
+}
 
 function reviewText(value: unknown): string | undefined | null {
   if (value === undefined) return undefined;
