@@ -1816,7 +1816,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return client != nil && bot.busy != true
     }
 
-    private func localNewConversationState(_ submission: MacComposerSubmission) -> MacNewConversationCommand? {
+    private func localNewConversationState(
+        _ submission: MacComposerSubmission, checkingSource: Bool = false
+    ) -> MacNewConversationCommand? {
         let target = submission.target
         guard MacNewConversationCommand.matches(submission.text, for: target),
               case .bot(let botID) = target.destination else { return nil }
@@ -1826,15 +1828,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             && activeBot?.hidden != true && activeBot?.isOff == false
         return MacNewConversationCommand.evaluate(
             submission, isAvailable: available,
-            isBusy: isCreatingThread || isSending || isNativeComposerBusy(for: target), hasMessages: nil
+            isBusy: (!checkingSource && isCreatingThread) || isSending || isNativeComposerBusy(for: target),
+            hasMessages: nil
         )
     }
 
+    /// A disconnected, archived or off bot needs a local state change first.
+    /// The runtime and storage checks can be retried on a writable selection.
     var newConversationCheck: MacNewConversationCommand.Check? {
         guard let target = composerTarget,
               MacNewConversationCommand.matches(composerDraft(for: target).text, for: target),
               let submission = composerSubmission(for: target),
-              localNewConversationState(submission) == .checking else { return nil }
+              localNewConversationState(submission, checkingSource: true) == .checking else { return nil }
         return .init(submission: submission, navigation: composerNavigationRevision, visibleHistory: !activeMessages.isEmpty)
     }
 
@@ -1852,6 +1857,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             result = hasHistory ? .ready : .empty
         }
         guard !Task.isCancelled, readID == newConversationReadID, check == newConversationCheck else { return }
+        newConversationError = nil
         checkedNewConversation = (check, result)
     }
 

@@ -305,6 +305,10 @@ private actor NativeCoordinatorEventWaitQueue: NativeEventWaitQueue {
             guard !isShutdown else { return .held(reason: "Native wait dispatcher shut down after acceptance") }
             do {
                 try await engineSwitch.beginTurn(botId: wait.botId, callerRuntime: .nativeSwift, turnId: wait.id)
+            } catch BotEngineSwitchError.transitionInProgress {
+                return .held(reason: "Native work is still changing for this bot")
+            } catch is CancellationError {
+                return .held(reason: "Native wait dispatcher stopped after acceptance")
             } catch {
                 return .held(reason: "Native runtime does not own this bot")
             }

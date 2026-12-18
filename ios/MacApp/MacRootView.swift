@@ -2836,7 +2836,7 @@ struct MacComposerBar: View {
                         }
                         Text(newConversationCommand.hint).foregroundStyle(.secondary)
                     }
-                    if newConversationCommand != .checking,
+                    if newConversationCommand != .checking, newConversationCommand != .busy,
                        newConversationCommand == .unavailable || newConversationCommand == .empty || session.newConversationError != nil,
                        let check = session.newConversationCheck {
                         Button("Check Again") {
