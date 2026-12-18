@@ -2,8 +2,8 @@
 import CryptoKit
 import Foundation
 
-/// Artwork from a verified remote approval. Only its bounded card identity is
-/// used to look up app-written files in the widget. No credentials or URLs.
+/// Artwork from a verified remote approval.
+/// The widget uses the bounded card identity to look up app-written files.
 struct PushedActivityAvatarKey: Sendable {
     static let lifetime: TimeInterval = 60
     let since: Date
