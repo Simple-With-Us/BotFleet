@@ -388,6 +388,14 @@ public struct TurnErrorVerdict: Equatable, Sendable {
 /// Matches `server/drivers/retry.ts` semantics: transient transport/rate-limit errors may retry
 /// before output is produced, while model/quota/provider errors advance the fallback chain.
 public enum TurnRetryClassifier {
+    static func classify(
+        code: String, message: String, sawVisibleOutput: Bool, awaitingResume: Bool
+    ) -> TurnErrorVerdict {
+        let verdict = classify(code: code, message: message, sawVisibleOutput: sawVisibleOutput)
+        guard awaitingResume else { return verdict }
+        return TurnErrorVerdict(reason: verdict.reason, isTransient: verdict.isTransient, isFailoverEligible: false)
+    }
+
     public static func classify(code: String, message: String, sawVisibleOutput: Bool) -> TurnErrorVerdict {
         // Once visible output or a tool call has been emitted, automatic retry or failover
         // is forbidden because re-running the prompt would duplicate text or side-effects.
@@ -399,7 +407,7 @@ public enum TurnRetryClassifier {
         let lowerMsg = message.lowercased()
 
         // A provider that failed to confirm the conversation cannot authorize a different recipient.
-        if lowerCode == "codex_resume_unconfirmed" {
+        if lowerCode == "codex_resume_unconfirmed" || lowerCode == "resume_failed" {
             return TurnErrorVerdict(reason: lowerCode, isTransient: false, isFailoverEligible: false)
         }
 
@@ -1375,13 +1383,9 @@ public actor TurnDispatcherActor {
 
                 if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
 
-                if unconfirmedResume != nil, terminalError?.code != "cancelled" {
-                    await endUnanswered(
-                        threadId: input.threadId, code: "codex_resume_unconfirmed",
-                        message: "The provider did not confirm the requested conversation.",
-                        continuation: continuation
-                    )
-                    return .failed
+                if unconfirmedResume != nil && terminalError == nil {
+                    terminalError = ("codex_resume_unconfirmed", "The provider did not confirm the requested conversation.")
+                    didComplete = false
                 }
 
                 if let err = terminalError, !didComplete {
@@ -1405,10 +1409,14 @@ public actor TurnDispatcherActor {
                     let verdict = TurnRetryClassifier.classify(
                         code: err.code,
                         message: err.message,
-                        sawVisibleOutput: sawVisibleOutput
+                        sawVisibleOutput: sawVisibleOutput,
+                        awaitingResume: unconfirmedResume != nil
                     )
 
-                    if input.macBackup == nil && !origin.isQueuedMac && limit == nil && verdict.isTransient && attempt < maxRetriesPerEngine {
+                    // A watchdog timeout can race a successful write before the session event is read.
+                    // Preserve transient classification but never replay that ambiguous attempt.
+                    if unconfirmedResume == nil && input.macBackup == nil && !origin.isQueuedMac &&
+                        limit == nil && verdict.isTransient && attempt < maxRetriesPerEngine {
                         attempt += 1
                         if retryDelaySeconds > 0 {
                             try? await Task.sleep(nanoseconds: UInt64(retryDelaySeconds * 1_000_000_000))
