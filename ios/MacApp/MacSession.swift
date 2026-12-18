@@ -393,7 +393,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             bootSession: { try startupPolicyStore.readBootSession() }
         )
         let hostStore = HostStore(fileURL: policyStore.dataDir.appendingPathComponent("hosts.json"))
-        self.servers = ServersCoordinator(store: hostStore)
+        self.servers = ServersCoordinator(store: hostStore, hostContacts: HostContactHistory(defaults: .standard))
         self.resources = ResourcesCoordinator(store: hostStore)
         self.resources.observeHosts(from: self.servers)
         self.permissionMonitor = permissionMonitor
@@ -2967,7 +2967,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let client = CompanionClient(connection: connection, token: nil, gateCredential: credential)
         self.client = client
         await runConnectionLoop(client: client, endpoint: route.endpointLabel(thisMacLabel: record.origin.url.absoluteString),
-                                generation: generation, route: route)
+                                generation: generation, route: route, authenticatedHost: record)
     }
 
     /// Called once when the desktop app is deliberately launched.
@@ -3303,7 +3303,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// `route` is the host being shown; `MacWindowConnectionPlan` says what
     /// that changes (BF-2721).
     private func runConnectionLoop(
-        client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac
+        client: CompanionClient, endpoint: String, generation: UUID, route: MacWindowRoute = .thisMac,
+        authenticatedHost: HostRecord? = nil
     ) async {
         defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         let plan = MacWindowConnectionPlan(route: route)
@@ -3318,6 +3319,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     fetchFleet: { try await client.fleet() },
                     hydrate: { [weak self] fleet in
                         guard let self, self.connectionGeneration == generation, !Task.isCancelled else { return }
+                        if let authenticatedHost { self.servers.recordHostContact(authenticatedHost) }
                         self.state.hydrate(fleet)
                         if self.selection == nil, let first = fleet.bots.first {
                             self.selection = .bot(first.id)
@@ -3354,6 +3356,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 let stream = try client.events(since: state.cursor, screens: plan.wantsScreenFrames)
                 for try await frame in stream {
                     if Task.isCancelled || connectionGeneration != generation { break }
+                    if let authenticatedHost { servers.recordHostContact(authenticatedHost, minimumInterval: 30) }
                     self.state.apply(frame)
                     if case let .messagePatch(threadId, message) = frame.frame,
                        let card = message.card, !card.isPending, let requestId = card.requestId {
