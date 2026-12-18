@@ -320,8 +320,9 @@ export function createBridgeApnsSender({
       return { ok: false, status, reason };
     }
 
-    const tokenRejected = status === 410 || (status === 400 && DEAD_TOKEN_REASONS.has(reason));
-    if (tokenRejected || reason === 'Unregistered') {
+    const tokenRejected = status === 410 || reason === 'Unregistered'
+      || (status === 400 && DEAD_TOKEN_REASONS.has(reason));
+    if (tokenRejected) {
       stats.failureKind = 'bad_token';
       stats.lastErrorCode = null;
       try {

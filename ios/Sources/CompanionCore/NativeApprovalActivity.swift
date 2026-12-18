@@ -9,7 +9,7 @@ enum NativeApprovalActivity {
         "green", "blue", "red", "orange", "purple", "cyan", "pink", "yellow", "teal", "coral", "white", "black", "gray"
     ]
     private static let companionCredentialPattern =
-        #"(?i)(?:(?:bf_tok_|omb_pair_)[A-Za-z0-9_-]+|omb_[A-Za-z0-9_-]{32,})"#
+        #"(?i)(?:(?:bf_tok_|bf_brd_|bf_gate_|omb_pair_)[A-Za-z0-9_-]+|omb_[A-Za-z0-9_-]{32,})"#
 
     static func payload(
         bot: Bot, threadID: String, message: Message, deviceID: String, now: Date

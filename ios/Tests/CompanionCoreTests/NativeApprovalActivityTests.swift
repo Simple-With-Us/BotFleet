@@ -58,11 +58,13 @@ struct NativeApprovalActivityTests {
         let providerFixture = "sk" + "_live_" + String(repeating: "0", count: 18)
         let companionFixture = "bf" + "_tok_" + String(repeating: "a", count: 43)
         let inviteFixture = "omb" + "_pair_" + String(repeating: "b", count: 43)
+        let bridgeFixture = "bf" + "_brd_" + String(repeating: "c", count: 32)
+        let gateFixture = "BF" + "_GATE_" + String(repeating: "d", count: 32)
         var bot = try Self.bot()
         bot.name = "Fixture \(providerFixture)"
         bot.color = companionFixture
         var row = Self.card()
-        row.card?.subtitle = "Review \(companionFixture) and \(inviteFixture). "
+        row.card?.subtitle = "Review \(bridgeFixture) \(gateFixture) \(companionFixture) and \(inviteFixture). "
             + String(repeating: "x", count: 338) + " \(providerFixture). " + String(repeating: "💠", count: 20)
         let payload = try #require(Self.payload(bot: bot, message: row))
         let aps = try Self.decode(payload)
@@ -75,6 +77,8 @@ struct NativeApprovalActivityTests {
         #expect(!serialized.contains(providerFixture))
         #expect(!serialized.contains(companionFixture))
         #expect(!serialized.contains(inviteFixture))
+        #expect(!serialized.contains(bridgeFixture))
+        #expect(!serialized.contains(gateFixture))
         #expect(!aps.contentState.line.contains("sk" + "_live_"))
     }
 
