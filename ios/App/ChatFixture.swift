@@ -306,6 +306,13 @@ enum ChatFixture {
         modelSelection: [String: String]? = nil
     ) -> Frame? {
         var body: [String: Any] = ["id": id, "role": role, "kind": kind, "at": at]
+        // The hosted pin capture also exercises the real reply-details button.
+        if id == "fixture-pinned-reply" {
+            body["replyTiming"] = [
+                "elapsedMS": 2_060, "firstTextMS": 750, "attempts": 2,
+                "reportedInputTokens": 76, "reportedOutputTokens": 12,
+            ]
+        }
         if let parent { body["parentId"] = parent }
         if let text { body["text"] = text }
         if let tool { body["tool"] = tool }
