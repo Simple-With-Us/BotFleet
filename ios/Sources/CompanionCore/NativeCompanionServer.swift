@@ -114,6 +114,7 @@ public struct CompanionHTTPResponse: Sendable, Equatable {
     public let statusCode: Int
     public let headers: [String: String]
     public let body: Data
+    fileprivate var windowAuthorization: NativeApprovalAuthorization?
 
     public init(
         statusCode: Int,
@@ -123,6 +124,16 @@ public struct CompanionHTTPResponse: Sendable, Equatable {
         self.statusCode = statusCode
         self.headers = headers
         self.body = body
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.statusCode == rhs.statusCode && lhs.headers == rhs.headers && lhs.body == rhs.body
+    }
+
+    fileprivate func requiringWindowAuthorization(_ authorization: NativeApprovalAuthorization?) -> Self {
+        var response = self
+        response.windowAuthorization = authorization
+        return response
     }
 
     public var bodyString: String {
@@ -1595,10 +1606,13 @@ public actor NativeCompanionServer {
                 }
                 var fleet = try await NativeDesktopFleetSource(database: database)
                     .snapshot(messageLimit: min(limit, 200)).fleet
+                var windowAuthorization: NativeApprovalAuthorization?
                 if let nativeChat {
                     Self.projectPairedBusy(await nativeChat.activeDestinations(), into: &fleet)
                     if limit > 0 {
-                        Self.projectApprovals(await approvalMessages(windowDeviceID: device.id), into: &fleet)
+                        let snapshot = await windowScopedApprovalMessages(for: device.id)
+                        Self.projectApprovals(snapshot.messages, into: &fleet)
+                        if !snapshot.messages.isEmpty { windowAuthorization = snapshot.authorization }
                     }
                 } else {
                     for index in fleet.groups.indices { fleet.groups[index].supportsScopedMessagePins = nil }
@@ -1611,7 +1625,7 @@ public actor NativeCompanionServer {
                     bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true,
                     supportsDirectConversationSend: pairedWrites, nativeChatTextOnly: pairedWrites,
                     supportsNativeBotProfile: pairedWrites
-                ))
+                )).requiringWindowAuthorization(windowAuthorization)
             } catch {
                 return .error(500, "failed_to_load_fleet")
             }
@@ -2243,7 +2257,7 @@ public actor NativeCompanionServer {
                     let body = NativeApprovalActivity.relayBody(
                         bot: bot, threadID: threadID, message: message, device: device, now: clock()
                     ) else { continue }
-                await send(body)
+                _ = send(body, device.id, windowAudience)
             }
         }
         guard windowAudience == nil else { return }
@@ -3122,13 +3136,19 @@ public actor NativeCompanionServer {
         return .json(200, Receipt(ok: true, outcome: outcome))
     }
 
-    private func approvalMessages(windowDeviceID: String? = nil, includeAnyWindow: Bool = false) async -> [Data: [Message]] {
+    private func windowScopedApprovalMessages(
+        for deviceID: String
+    ) async -> (messages: [Data: [Message]], authorization: NativeApprovalAuthorization?) {
+        if let nativeChat, let gate = await currentWindowAuthorization(for: deviceID) {
+            let snapshot = await nativeChat.approvalSnapshot(windowAuthorization: gate)
+            if gate.isAuthorized { return (snapshot.messages, gate) }
+        }
+        return (await approvalMessages(), nil)
+    }
+
+    private func approvalMessages(includeAnyWindow: Bool = false) async -> [Data: [Message]] {
         guard let nativeChat else { return [:] }
         if includeAnyWindow { return await nativeChat.approvalSnapshot(includeAnyWindow: true).messages }
-        if let windowDeviceID, let gate = await currentWindowAuthorization(for: windowDeviceID) {
-            let snapshot = await nativeChat.approvalSnapshot(windowAuthorization: gate)
-            if gate.isAuthorized { return snapshot.messages }
-        }
         let snapshot = await nativeChat.approvalSnapshot()
         if let latest = latestApprovalSnapshot, latest.revision > snapshot.revision {
             return latest.messages
@@ -3231,7 +3251,7 @@ public actor NativeCompanionServer {
         let threadKey = Data(threadId.utf8)
         var focusOnCard = false
         if let around, around.hasPrefix("native-approval-") {
-            focusOnCard = await approvalMessages(windowDeviceID: device.id)[threadKey]?.contains {
+            focusOnCard = await windowScopedApprovalMessages(for: device.id).messages[threadKey]?.contains {
                 $0.id.utf8.elementsEqual(around.utf8)
             } == true
         }
@@ -3246,15 +3266,19 @@ public actor NativeCompanionServer {
                 return .error(404, "no such message")
             case .page(let page):
                 var messages = page.messages.compactMap(NativeDesktopFleetSource.message(from:))
+                var windowAuthorization: NativeApprovalAuthorization?
                 if limit > 0, before == nil, around == nil || focusOnCard {
-                    let cards = await approvalMessages(windowDeviceID: device.id)[threadKey] ?? []
+                    let snapshot = await windowScopedApprovalMessages(for: device.id)
+                    let cards = snapshot.messages[threadKey] ?? []
                     if let around, !cards.contains(where: { $0.id.utf8.elementsEqual(around.utf8) }) {
                         return .error(404, "no such message")
                     }
                     messages = Self.includingApprovals(messages, cards)
+                    if !cards.isEmpty { windowAuthorization = snapshot.authorization }
                 }
                 guard authenticatedDevice(request)?.id == device.id else { return .error(401, "Pair this device again.") }
                 return .json(200, ThreadPage(messages: messages, hasMore: page.hasMore))
+                    .requiringWindowAuthorization(windowAuthorization)
             }
         } catch {
             return .error(500, "failed_to_load_thread")
@@ -3699,10 +3723,20 @@ public actor NativeCompanionServer {
                 response = .error(401, "pair this device from Phone settings in BotFleet on your computer")
             }
         }
-        let wireData = Self.serializeHTTPResponse(response)
-        connection.send(content: wireData, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
+        Self.deliverHTTPResponse(response) { wireData in
+            connection.send(content: wireData, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+
+    /// Carry the exact grant through response preparation and schedule only
+    /// while that grant remains authorized. The transport completion runs outside the gate.
+    static func deliverHTTPResponse(_ response: CompanionHTTPResponse, _ send: (Data) -> Void) {
+        let bytes = serializeHTTPResponse(response)
+        guard let authorization = response.windowAuthorization else { send(bytes); return }
+        if authorization.whileAuthorized({ send(bytes) }) { return }
+        send(serializeHTTPResponse(.error(409, "Approval access changed.\u{00A0} Refresh and try again.")))
     }
 
     /// Streams authorized frames onto an accepted socket and
