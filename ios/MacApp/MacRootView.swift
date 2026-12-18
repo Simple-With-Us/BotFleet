@@ -2431,7 +2431,7 @@ struct MacMessageBubbleView: View {
                         .padding(.horizontal, 13)
                 }
                 if let reference = MacSavedRecording(message: message, target: target) {
-                    MacSavedRecordingRow(reference: reference)
+                    MacSavedRecordingRow(reference: reference, edit: MacRecordingEdit(message: message, target: target))
                         .padding(.horizontal, isUser ? 11 : 13)
                 }
                 if let details = MacRecordingDetails(message: message) {

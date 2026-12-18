@@ -4318,11 +4318,51 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return data
     }
 
+    private func recordingRow(_ reference: MacSavedRecording, editing: Bool) -> Message? {
+        let target = reference.target
+        guard composerTarget == target, status.isConnected,
+              let route = documentFeedbackRoute(for: target) else { return nil }
+        if editing {
+            guard transcriptHarness(for: target) != nil else { return nil }
+            switch route.destination {
+            case .activeBot, .retainedBot:
+                guard let bot = activeBot, !MacThreadArchive.isArchived(threadId: target.threadId, of: bot) else { return nil }
+            case .room:
+                guard activeRoom?.tasks?.contains(where: {
+                    $0.threadId.utf8.elementsEqual(target.threadId.utf8) && $0.archivedAt != nil
+                }) != true else { return nil }
+            }
+        }
+        let scope: ConversationAttachment.TranscriptScope
+        switch route.destination {
+        case .activeBot: scope = .primary(activeLeafID: route.activeLeafID)
+        case .retainedBot, .room: scope = .roomOrRetained
+        }
+        return scope.currentMessage(reference.messageID, threadID: target.threadId, in: state)
+    }
+
+    func canEditRecording(_ edit: MacRecordingEdit, visit: UUID) -> Bool {
+        guard composerNavigationRevision == visit,
+              let row = recordingRow(edit.reference, editing: true) else { return false }
+        return edit.matches(target: composerTarget, message: row)
+    }
+
+    func saveRecordingEdit(_ edit: MacRecordingEdit, visit: UUID, correction: String, comment: String) async throws {
+        let target = edit.reference.target
+        let changed = APIError.transport("The recording changed.\u{00A0} Reopen it to see the latest notes.")
+        guard !Task.isCancelled, canEditRecording(edit, visit: visit),
+              let client = transcriptHarness(for: target) else { throw changed }
+        let token = state.hydrationToken
+        let review = try await client.reviewRecording(edit, correction: correction, comment: comment)
+        guard !Task.isCancelled, composerNavigationRevision == visit,
+              recordingRow(edit.reference, editing: true) != nil,
+              state.confirmRecordingEdit(edit, review: review, ifUnchangedSince: token) else { throw changed }
+    }
+
     func savedRecordingData(for reference: MacSavedRecording) async -> Data? {
         let target = reference.target
         func current() -> Bool {
-            let row = state.messages[target.threadId]?.first { $0.id == reference.messageID }
-            return !Task.isCancelled && status.isConnected && reference.matches(target: composerTarget, message: row)
+            !Task.isCancelled && reference.matches(target: composerTarget, message: recordingRow(reference, editing: false))
         }
         guard current() else { return nil }
         let data: Data?
