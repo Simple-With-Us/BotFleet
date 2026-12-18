@@ -2002,6 +2002,7 @@ public actor DatabaseService {
             guard let leafAt = try writableNativeMacReplyLeaf(reply),
                   let source = try loadMessage(id: reply.sourceID),
                   source.threadId.utf8.elementsEqual(reply.threadID.utf8),
+                  ["user", "assistant", "bot"].contains(source.role),
                   (StoredTranscriptMessage(source).metadata["queued"] as? Bool) != true,
                   let visible = NativeDesktopFleetSource.message(from: source),
                   reply.matchesSource(visible) else {

@@ -1207,8 +1207,12 @@ public actor TurnDispatcherActor {
                     // A driver can defer producing events until the stream is consumed.
                     let outcome = try await NativeWindowApprovalAttempt.$current.withValue(windowApprovalAttempt) {
                         let driverStream = try await NativeCodexPresetScope.$current.withValue(presetScope) {
-                            if let authorization = origin.admissionAuthorization {
-                                try Task.checkCancellation()
+                            // Committing a Mac reply transfers ownership from the
+                            // draft sheet to the foreground turn. Sheet dismissal
+                            // must never revoke an accepted prompt. Explicit Stop
+                            // cancels this dispatch task and its exact generation.
+                            try Task.checkCancellation()
+                            if let authorization = origin.queueAuthorization {
                                 try authorization.whileOpen {}
                             }
                             return try await driver.sendTurn(input: engineInput)

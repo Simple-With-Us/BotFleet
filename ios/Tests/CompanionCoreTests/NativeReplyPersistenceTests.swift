@@ -16,12 +16,12 @@ struct NativeReplyPersistenceTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let path = directory.appendingPathComponent("messages.sqlite").path
         let database = try await makeStore(path: path)
-        let body = " A cafe\u{301} reply\nWith another line "
+        let body = "A cafe\u{301} reply\nWith another line"
         let request = try await makeRequest(database, text: body)
 
         #expect(request.messageID == "mac-reply-\(requestID)")
         #expect(try await database.hasStoredNativeMacReply(request) == false)
-        #require(try await claim(request, on: database) == .stored)
+        try #require(try await claim(request, on: database) == .stored)
 
         let reopened = try DatabaseService(path: path)
         let record = try #require(try await reopened.loadMessage(id: request.messageID))
@@ -51,7 +51,8 @@ struct NativeReplyPersistenceTests {
     }
 
     enum ConversationChange: CaseIterable, Sendable {
-        case laterMessage, changedQuote, queuedQuote, differentOwner, archived, hidden, off, busy, queuedSend, importedParent, importedLeaf
+        case laterMessage, changedQuote, queuedQuote, unknownQuoteRole, differentOwner
+        case archived, hidden, off, busy, queuedSend, importedParent, importedLeaf
     }
 
     @Test("A stale or unavailable conversation leaves no reply or receipt", arguments: ConversationChange.allCases)
@@ -69,6 +70,8 @@ struct NativeReplyPersistenceTests {
                 id: sourceID, threadId: threadID, role: "assistant", content: "Cafe\u{301}", createdAt: 10,
                 metadataJSON: #"{"queued":true}"#
             ))
+        case .unknownQuoteRole:
+            try await database.insertMessage(.init(id: sourceID, threadId: threadID, role: "unknown", content: "Cafe\u{301}", createdAt: 10))
         case .differentOwner:
             try await saveBot(on: database, id: "other-bot", thread: "other-thread")
             try await database.upsertThread(.init(id: threadID, title: "Ava", botId: "other-bot", createdAt: 1, updatedAt: 20))

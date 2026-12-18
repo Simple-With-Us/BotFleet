@@ -1,6 +1,6 @@
 import Foundation
 
-/// A plain-text quote in a native main conversation. The last persisted row
+/// A plain-text quote in a native main conversation.  The last persisted row
 /// anchors the quote to the transcript the person saw when they opened it.
 public struct NativeMessageReply: Identifiable, Hashable, Sendable {
     public let botID: String
@@ -74,7 +74,7 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
         return true
     }
 
-    /// Native replies carry a reference in the chronological row. Imported
+    /// Native replies carry a reference in the chronological row.  Imported
     /// reply links and ancestry do not supply a native branch capability.
     static func isChronological(_ row: Message) -> Bool {
         guard row.parentId == nil else { return false }
@@ -85,7 +85,7 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
         return row.id.utf8.elementsEqual((NativeMacReplyRequest.messageIDPrefix + nonce).utf8)
     }
 
-    /// Build once per transcript from stored rows. Optimistic sends live in the
+    /// Build once per transcript from stored rows.  Optimistic sends live in the
     /// state's queue, and window-only notices and approval cards have no DB row.
     public struct Index: Sendable {
         fileprivate let botID: String
