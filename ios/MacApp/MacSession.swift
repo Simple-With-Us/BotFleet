@@ -4444,6 +4444,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 throw APIError.status(code: 409, message: nil)
             }
             if accepted { return }
+            if reply.isWaitingForIdle(in: state) || shouldQueueNativeComposer(for: target) {
+                throw APIError.status(code: 429, message: nil)
+            }
             guard isCurrentNativeReply(reply, in: target) else {
                 throw APIError.status(code: 409, message: nil)
             }
@@ -4464,6 +4467,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             await observeNativeTurn(
                 frames, in: target, chat: currentChat, presetQuestions: questions, keepAcceptedTurnOnCancellation: true
             )
+        } catch NativeDesktopChatError.turnAlreadyActive, NativeDesktopChatError.runtimeSwitchInProgress {
+            throw APIError.status(code: 429, message: nil)
         } catch is NativeDesktopChatError {
             throw APIError.status(code: 409, message: nil)
         }
