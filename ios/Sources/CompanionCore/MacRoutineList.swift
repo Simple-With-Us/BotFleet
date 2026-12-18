@@ -108,7 +108,7 @@ public struct MacRoutineList: Sendable {
         return request
     }
 
-    public mutating func finish(_ request: Request, current: Target?, result: Result, runs: [RoutineRun] = []) {
+    public mutating func finish(_ request: Request, current: Target?, result: Result, runs: [RoutineRun]? = nil) {
         guard pending == request else { return }
         guard request.target == current else {
             self = Self()
@@ -120,6 +120,7 @@ public struct MacRoutineList: Sendable {
             rows = .saved(saved)
         case (.harness, .loaded(.scheduled(let scheduled))):
             rows = .scheduled(Self.sorted(scheduled))
+            guard let runs else { return }
             self.runs = runs.sorted {
                 let first = $0.scheduledFor.isFinite ? $0.scheduledFor : -.infinity
                 let second = $1.scheduledFor.isFinite ? $1.scheduledFor : -.infinity
@@ -156,18 +157,23 @@ public struct MacRoutineList: Sendable {
 
     /// Apply only the acknowledgment timestamp from the receipt, after checking the row again.
     public mutating func recordAcknowledgement(_ receipt: RoutineRun, for run: RoutineRun, on target: Target) -> Bool {
-        guard let seenAt = receipt.seenAt, seenAt.isFinite, seenAt > 0,
+        guard let seenAt = receipt.confirmedSeenAt(for: run),
               let index = acknowledgementIndex(of: run, on: target) else { return false }
-        var expected = run
-        expected.seenAt = seenAt
-        guard Self.sameSnapshot(expected, receipt) else { return false }
         runs[index].seenAt = seenAt
         return true
     }
 
     private func acknowledgementIndex(of run: RoutineRun, on target: Target) -> Int? {
+        guard run.needsAcknowledgement, BotOrganize.isMessageId(run.id) else { return nil }
+        return currentIndex(of: run, on: target)
+    }
+
+    public func isCurrent(_ run: RoutineRun, on target: Target) -> Bool {
+        currentIndex(of: run, on: target) != nil
+    }
+
+    private func currentIndex(of run: RoutineRun, on target: Target) -> Int? {
         guard target.source == .harness, self.target == target, failure == nil, !isLoading,
-              run.needsAcknowledgement, BotOrganize.isMessageId(run.id),
               let index = runIndices[run.id], runs.indices.contains(index),
               Self.sameSnapshot(runs[index], run) else { return nil }
         return index
@@ -175,8 +181,8 @@ public struct MacRoutineList: Sendable {
 
     private static func sameSnapshot(_ lhs: RoutineRun, _ rhs: RoutineRun) -> Bool {
         guard lhs == rhs else { return false }
-        // Swift String equality folds canonically equivalent spellings.  The receipt
-        // must describe the exact wire values of the row that was selected.
+        // Compare the selected row to the current list using exact wire spelling.
+        // Swift String equality folds canonically equivalent spellings.
         func strings(_ run: RoutineRun) -> [String?] {
             [run.id, run.routineId, run.routineName, run.prompt, run.botId, run.runOn,
              run.status, run.triggerSource, run.threadId, run.output, run.error]

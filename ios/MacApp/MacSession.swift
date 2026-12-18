@@ -6677,6 +6677,18 @@ extension MacSession {
         return showFleetSearchConversation(conversation)
     }
 
+    func canOpenRoutineRunConversation(_ run: RoutineRun, on target: MacRoutineList.Target) -> Bool {
+        routineRunConversation(run, on: target) != nil
+    }
+
+    @discardableResult
+    func openRoutineRunConversation(_ run: RoutineRun, on target: MacRoutineList.Target) -> Bool {
+        guard let conversation = routineRunConversation(run, on: target),
+              showFleetSearchConversation(conversation) else { return false }
+        isPresentingRoutines = false
+        return true
+    }
+
     func canOpenFleetSearchMatch(_ match: FleetSearchMatch, target: FleetSearchTarget) -> Bool {
         guard fleetSearchTarget == target, fleetSearchConversation(for: match.hit, target: target) == match.target else {
             return false
@@ -6723,6 +6735,17 @@ extension MacSession {
         default: return nil
         }
         return fleetSearchConversation(owner, threadID: hit.threadId, target: target)
+    }
+
+    private func routineRunConversation(
+        _ run: RoutineRun, on target: MacRoutineList.Target
+    ) -> ComposerTarget? {
+        guard target.source == .harness, routineListTarget == target,
+              routineList.isCurrent(run, on: target),
+              let searchTarget = fleetSearchTarget,
+              searchTarget.generation == target.generation,
+              let threadID = run.threadId else { return nil }
+        return fleetSearchConversation(.bot(run.botId), threadID: threadID, target: searchTarget)
     }
 
     private func fleetSearchConversation(

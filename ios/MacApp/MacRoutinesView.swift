@@ -171,8 +171,14 @@ struct MacRoutinesView: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(list.runs.indices, id: \.self) { index in
-                        let run = list.runs[index]
+                    let recentRuns = list.runs.prefix(50)
+                    if list.runs.count > recentRuns.count {
+                        Text("Showing the 50 most recent runs.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(recentRuns.indices, id: \.self) { index in
+                        let run = recentRuns[index]
                         if index > 0 { Divider() }
                         runRow(run, list: list, on: target)
                             .id(run.id)
@@ -212,6 +218,19 @@ struct MacRoutinesView: View {
             Text(verbatim: "\(bot) · \(date.formatted(date: .abbreviated, time: .shortened)) · \(trigger) · \(location)")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+            if run.status == "waiting" {
+                Text("This task is waiting for your answer.")
+                    .foregroundStyle(.orange)
+            }
+            if session.canOpenRoutineRunConversation(run, on: target) {
+                Button("Open Conversation", systemImage: "arrow.up.right.square") {
+                    guard session.openRoutineRunConversation(run, on: target) else {
+                        failure = "That conversation is no longer available."
+                        return
+                    }
+                }
+                .buttonStyle(.borderless)
+            }
             if let error = run.error, !error.isEmpty {
                 Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled)
             }
