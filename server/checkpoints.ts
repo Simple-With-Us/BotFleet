@@ -25,7 +25,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { lstat, mkdtemp, open, rm } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve, sep } from "node:path";
 
@@ -290,17 +290,18 @@ async function ensureShadow(cwd: string, env: NodeJS.ProcessEnv, shadow: string)
 /** Stream a NUL-delimited Git inventory without decoding or buffering the
  * full listing.
  * File names can include newlines and non-UTF-8 bytes. */
-async function* gitPaths(args: string[], cwd: string, env: NodeJS.ProcessEnv): AsyncGenerator<Buffer> {
+async function* gitPaths(args: string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): AsyncGenerator<Buffer> {
   const git = spawn("git", args, {
     cwd,
     env,
     windowsHide: true,
     timeout: 120_000,
     killSignal: "SIGKILL",
+    signal,
     stdio: ["ignore", "pipe", "ignore"],
   });
   const closed = new Promise<number | null>((resolveClose) => {
-    git.once("error", () => resolveClose(null));
+    git.once("error", () => {});
     git.once("close", resolveClose);
   });
   const stdout: AsyncIterable<Buffer> = git.stdout;
@@ -322,24 +323,65 @@ async function* gitPaths(args: string[], cwd: string, env: NodeJS.ProcessEnv): A
   }
 }
 
-/** Write literal excludes to a NUL-delimited pathspec file instead of
- * expanding the inventory into Git's command line. */
-async function checkpointPathspec(path: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
-  const file = await open(path, "wx", 0o600);
+/** Generate literal excludes without decoding or expanding any path names. */
+async function* checkpointPathspec(cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): AsyncGenerator<Buffer> {
   const root = Buffer.from(cwd + sep);
   const exclude = Buffer.from(":(top,literal,exclude)");
-  try {
-    await file.writeFile(".\0");
-    for await (const name of gitPaths(["ls-files", "--others", "--exclude-standard", "-z"], cwd, env)) {
-      const info = await lstat(Buffer.concat([root, name])).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (info?.isFile() && info.size > MAX_UNTRACKED_FILE_BYTES) {
-        await file.writeFile(Buffer.concat([exclude, name, Buffer.from("\0")]));
-      }
+  const nul = Buffer.from("\0");
+  yield Buffer.from(".\0");
+  for await (const name of gitPaths(["ls-files", "--others", "--exclude-standard", "-z"], cwd, env, signal)) {
+    const info = await lstat(Buffer.concat([root, name])).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (info?.isFile() && info.size > MAX_UNTRACKED_FILE_BYTES) {
+      yield Buffer.concat([exclude, name, nul]);
     }
+  }
+}
+
+async function stageCheckpoint(cwd: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const git = spawn("git", ["add", "-A", "--no-ignore-errors", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+    cwd,
+    env,
+    windowsHide: true,
+    timeout: 120_000,
+    killSignal: "SIGKILL",
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  const closed = new Promise<number | null>((resolveClose) => {
+    // Close follows spawn errors as well as an ordinary process exit.
+    git.once("error", () => {});
+    git.once("close", resolveClose);
+  });
+  // The write callback handles errors during each write. Also consume a
+  // stream error from a child that closes its input between writes.
+  git.stdin.on("error", () => {});
+  const inventory = new AbortController();
+  let inputComplete = false;
+  const writePathspec = async () => {
+    for await (const chunk of checkpointPathspec(cwd, env, inventory.signal)) {
+      inventory.signal.throwIfAborted();
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        git.stdin.write(chunk, (error) => {
+          if (error) rejectWrite(error);
+          else resolveWrite();
+        });
+      });
+    }
+    inventory.signal.throwIfAborted();
+    inputComplete = true;
+    git.stdin.end();
+    return closed;
+  };
+  try {
+    const code = await Promise.race([writePathspec(), closed]);
+    return inputComplete && code === 0;
   } finally {
-    await file.close();
+    // Git reads the full pathspec through EOF before updating its index.
+    // Kill the child after an inventory or pipe failure without sending EOF.
+    inventory.abort();
+    if (git.exitCode === null && git.signalCode === null) git.kill("SIGKILL");
+    await closed;
   }
 }
 
@@ -383,24 +425,12 @@ async function commitIndex(cwd: string, env: NodeJS.ProcessEnv, label: string): 
   }
 }
 
-/** Unexpected add failures can still leave a useful partial snapshot.
- * Restore requires a complete safety point, apart from intentional skips
- * whose paths are protected by Git's checkout checks. */
-async function commitAll(cwd: string, env: NodeJS.ProcessEnv, shadow: string, label: string): Promise<boolean> {
-  const scratch = await mkdtemp(join(shadow, "stage-"));
-  const pathspec = join(scratch, "pathspec");
-  let complete = true;
-  try {
-    await checkpointPathspec(pathspec, cwd, env);
-    const args = ["add", "-A", "--ignore-errors", `--pathspec-from-file=${pathspec}`, "--pathspec-file-nul"];
-    await runGit(args, cwd, env).catch(() => {
-      complete = false;
-    });
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+/** A checkpoint is committed only after Git successfully stages the entire
+ * pathspec. Intentional skips are protected by Git's checkout checks. */
+async function commitAll(cwd: string, env: NodeJS.ProcessEnv, label: string): Promise<boolean> {
+  if (!(await stageCheckpoint(cwd, env))) return false;
   await commitIndex(cwd, env, label);
-  return complete;
+  return true;
 }
 
 /** Snapshot the folder. Returns the checkpoint hash, or null when the
@@ -416,7 +446,7 @@ export async function snapshot(botId: string, cwd: string, label: string): Promi
     return await serialize(shadow, async () => {
       const env = gitEnv(shadow, worktree);
       await ensureShadow(worktree, env, shadow);
-      await commitAll(worktree, env, shadow, label);
+      if (!(await commitAll(worktree, env, label))) return null;
       return (await runGit(["rev-parse", "HEAD"], worktree, env)).trim();
     });
   } catch (e) {
@@ -486,7 +516,7 @@ export async function restore(botId: string, cwd: string, hash: string): Promise
       const base = (await runGit(["rev-list", "--max-parents=0", "HEAD"], worktree, env)).trim();
       if (base === hash) return { ok: false, error: "that is the empty base marker, not a checkpoint" };
       // safety point: whatever is about to be overwritten becomes restorable
-      if (!(await commitAll(worktree, env, shadow, "before restore"))) {
+      if (!(await commitAll(worktree, env, "before restore"))) {
         return {
           ok: false,
           error: "restore stopped because some current files could not be added to the safety checkpoint",
