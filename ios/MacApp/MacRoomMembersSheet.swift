@@ -194,11 +194,18 @@ struct MacRoomMembersSheet: View {
 
     private func save() {
         let bots = candidates
-        guard canEdit, changed, validation(bots) == nil else { return }
+        guard canEdit, changed else { return }
+        if let warning = validation(bots) {
+            failure = warning
+            return
+        }
         // Keep the existing speaking order and append additions in roster order.
         let order = Self.uniqueIDs(room.memberIds + bots.map(\.id)).filter { selected.contains(Data($0.utf8)) }
         let members = order.compactMap { id in bots.first { $0.id.utf8.elementsEqual(id.utf8) } }
-        guard members.count == selected.count else { return }
+        guard members.count == selected.count else {
+            failure = "The available bots changed.\u{00A0} Check your selection and try again."
+            return
+        }
         let policy = responder
         let brief = bulletin
         saving = true

@@ -541,7 +541,7 @@ public struct NativeDesktopChat: Sendable {
 
     public func changeRoomMembers(
         _ room: Room, members: [Bot], responder: GroupResponder, bulletin: String
-    ) async throws {
+    ) async throws -> Room {
         try await runtime.desktopRoomService.changeMembers(
             room, members: members, responder: responder, bulletin: bulletin
         )

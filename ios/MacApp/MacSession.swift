@@ -5720,8 +5720,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     ) async throws {
         try requireBotConnection(generation)
         guard canEditRoomMembers(room), let nativeChat else { throw MacBotActionError.roomUnavailable }
-        try await nativeChat.changeRoomMembers(room, members: members, responder: responder, bulletin: bulletin)
+        let committed = try await nativeChat.changeRoomMembers(
+            room, members: members, responder: responder, bulletin: bulletin
+        )
         guard connectionGeneration == generation else { return }
+        // The observer can arrive after dismissal or already have applied a later edit.
+        if let index = state.rooms.firstIndex(where: { $0.hasSameNativeAudience(as: room) }) {
+            var updated = state.rooms[index]
+            updated.memberIds = committed.memberIds
+            updated.defaultResponder = committed.defaultResponder
+            updated.bulletin = committed.bulletin
+            state.rooms[index] = updated
+        }
         fleetActionErrorMessage = nil
         fleetActionNotice = "Updated Room settings for \(room.name)."
     }

@@ -89,9 +89,10 @@ actor NativeDesktopRoomService {
         return profile.id.utf8.elementsEqual(bot.id.utf8) && profile.threadId.utf8.elementsEqual(bot.threadId.utf8)
     }
 
+    @discardableResult
     func changeMembers(
         _ room: Room, members: [Bot], responder: GroupResponder? = nil, bulletin: String? = nil
-    ) async throws {
+    ) async throws -> Room {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
         guard !room.isWorking, rounds[room.id] == nil, preparing.insert(room.id).inserted else {
             throw NativeRoomOrganizationError.busy
@@ -107,7 +108,7 @@ actor NativeDesktopRoomService {
             }
         }
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
-        try await database.changeNativeRoomMembers(room, members: members, responder: responder, bulletin: bulletin)
+        return try await database.changeNativeRoomMembers(room, members: members, responder: responder, bulletin: bulletin)
     }
 
     func send(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
