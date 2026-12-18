@@ -49,6 +49,14 @@ describe("parseBotDirectory", () => {
     expect(bots.map((bot) => bot.slug)).toEqual(["release-scribe"]);
   });
 
+  it("retains entries without optional metadata and limits the valid integration names", () => {
+    const required = { slug: "first", name: "One", prompt: "Set up", detailUrl: "https://botdirectory.ai/first" };
+    const integrations = [false, null, {}, " ".repeat(3), "x".repeat(81), " Chat ", ...Array(25).fill("Code")];
+    const bots = parseBotDirectory({ version: 1, bots: [required, entry({ integrations, category: 42 })] });
+    expect(bots[0]).toEqual({ ...required, category: "", integrations: [] });
+    expect(bots[1]).toMatchObject({ category: "", integrations: ["Chat", ...Array(19).fill("Code")] });
+  });
+
   it("rejects a response that is not the directory", () => {
     expect(() => parseBotDirectory({ version: 2, bots: [] })).toThrow("not supported");
     expect(() => parseBotDirectory([])).toThrow("not supported");
@@ -72,7 +80,7 @@ describe("fetchBotDirectory", () => {
 
   it.each([
     [503, "HTTP 503"],
-    [200, "too large"],
+    [200, "The bot directory response is too large"],
   ] as const)("releases a rejected HTTP %i stream before reading it", async (status, error) => {
     const cancel = vi.fn();
     const pull = vi.fn(() => { throw new Error("body should be discarded"); });
@@ -84,6 +92,21 @@ describe("fetchBotDirectory", () => {
     expect(pull).not.toHaveBeenCalled();
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(body.locked).toBe(false);
+  });
+
+  it("checks the envelope while isolating invalid entries and ignoring vendor additions", async () => {
+    const fetchValue = (value: unknown) => fetchBotDirectory(async () => Response.json(value));
+    for (const body of [null, [], { version: "1", bots: [] }, { version: 1, bots: {} }]) {
+      await expect(fetchValue(body)).rejects.toThrow("The bot directory response is not supported");
+    }
+    const items = [null, entry({ name: 7 }), entry({ future: true }), ...Array(197).fill(null), entry({ slug: "late" })];
+    await expect(fetchValue({ version: 1, bots: items, generatedAt: 123 })).resolves.toEqual([entry()]);
+  });
+
+  it("leaves unrelated read failures intact", async () => {
+    const failure = new Error("Provider response is too large");
+    const broken = new ReadableStream<Uint8Array>({ start(controller) { controller.error(failure); } });
+    await expect(fetchBotDirectory(async () => new Response(broken))).rejects.toBe(failure);
   });
 
   it("fetches, validates, and passes errors through", async () => {
@@ -112,7 +135,7 @@ describe("fetchBotDirectory", () => {
       },
     });
     const big = vi.fn(async () => new Response(endless));
-    await expect(fetchBotDirectory(big as unknown as typeof fetch)).rejects.toThrow("too large");
+    await expect(fetchBotDirectory(big as unknown as typeof fetch)).rejects.toThrow(/^The bot directory response is too large$/);
     expect(cancelled).toBe(true);
     // barely past the 1 MB cap — nowhere near what an unbounded read would take
     expect(sent).toBeLessThan(2_000_000);
@@ -120,7 +143,7 @@ describe("fetchBotDirectory", () => {
     const announced = vi.fn(async () =>
       new Response("{}", { headers: { "content-length": String(50_000_000) } }),
     );
-    await expect(fetchBotDirectory(announced as unknown as typeof fetch)).rejects.toThrow("too large");
+    await expect(fetchBotDirectory(announced as unknown as typeof fetch)).rejects.toThrow(/^The bot directory response is too large$/);
   });
 });
 
