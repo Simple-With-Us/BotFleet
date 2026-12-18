@@ -3,7 +3,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DATA_DIR } from "./config.ts";
 import { closeMessageDb } from "./message-db.ts";
-import { activeBranchBody, conversationEditBody, runScopedConversationAction } from "./scoped-conversation-actions.ts";
+import { activeBranchBody, conversationEditBody, conversationReplyTarget, runScopedConversationAction } from "./scoped-conversation-actions.ts";
 import { drainSteeredMessages, dropSteeredMessages, queueSteeredMessage } from "./steer-queue.ts";
 import { Store, type Message } from "./store.ts";
 
@@ -37,6 +37,32 @@ describe("Scoped hosted conversation actions", () => {
   afterEach(() => {
     closeMessageDb();
     vi.useRealTimers();
+  });
+
+  it("quotes only settled text on a unique complete path and only ancestors of an edited prompt", () => {
+    const f = fixture();
+    const root = f.addUser("Root");
+    const reply = f.addReply("Answer");
+    const followup = f.addUser("Explain", { replyToId: reply.id });
+    const sibling = { ...reply, id: "sibling", text: "Other version" };
+    const rows = [root, reply, followup, sibling];
+    expect(conversationReplyTarget(rows, followup.id, reply.id)).toBe(reply);
+    expect(conversationReplyTarget(rows, followup.id, root.id, followup.id)).toBe(root);
+    for (const [target, before] of [
+      [sibling.id, undefined], [followup.id, followup.id], [reply.id, root.id], [reply.id, sibling.id],
+    ] as const) {
+      expect(conversationReplyTarget(rows, followup.id, target, before)).toBeUndefined();
+    }
+    for (const unavailable of [
+      { ...reply, text: "  " }, { ...reply, queued: true }, { ...reply, queueId: reply.id },
+      { ...reply, kind: "activity" as const }, { ...reply, parentId: "missing" },
+      { ...reply, parentId: followup.id },
+    ]) {
+      expect(conversationReplyTarget([root, unavailable, followup], followup.id, reply.id)).toBeUndefined();
+    }
+    expect(conversationReplyTarget([...rows, { ...reply }], followup.id, reply.id)).toBeUndefined();
+    expect(conversationReplyTarget(rows, null, root.id)).toBeUndefined();
+    expect(conversationReplyTarget(rows, "missing", reply.id)).toBeUndefined();
   });
 
   it("forks the exact prompt, keeps the quote and pinned task, and replays its receipt after reopening", async () => {

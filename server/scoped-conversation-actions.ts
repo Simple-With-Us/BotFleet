@@ -45,7 +45,7 @@ interface ParkedConversationSends {
   hasUpdateCarrier(): boolean;
 }
 
-function scopedConversationHasPendingSends(
+export function scopedConversationHasPendingSends(
   bot: Pick<BotRecord, "id" | "threadId">,
   parked?: ParkedConversationSends,
 ): boolean {
@@ -83,6 +83,21 @@ function activePath(messages: ReadonlyMap<string, Message>, leafId: string): Mes
 
 function settled(row: Message): boolean {
   return (row.queued === undefined || row.queued === false) && row.queueId !== row.id;
+}
+
+/** Validate the entire lineage before expanding a stored message into a prompt.
+ * During an edit the new fork inherits only the ancestors of the source. */
+export function conversationReplyTarget(
+  rows: readonly Message[], leafId: string | null, targetId: string, beforeMessageId?: string,
+): Message | undefined {
+  if (!leafId || !targetId.trim()) return undefined;
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  if (byId.size !== rows.length) return undefined;
+  const path = activePath(byId, leafId);
+  if (!path) return undefined;
+  const limit = beforeMessageId === undefined ? path.length : path.findIndex((row) => row.id === beforeMessageId);
+  const target = path.find((row, index) => index < limit && row.id === targetId);
+  return target?.kind === "text" && settled(target) && target.text?.trim() ? target : undefined;
 }
 
 function isStarter(row: Message): boolean {

@@ -118,7 +118,10 @@ import {
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
 import { messageAttachmentRequest, serveMessageAttachment } from "./message-attachments.ts";
-import { activeBranchBody, conversationEditBody, runScopedConversationAction } from "./scoped-conversation-actions.ts";
+import {
+  activeBranchBody, conversationEditBody, conversationReplyTarget, runScopedConversationAction,
+  scopedConversationHasPendingSends,
+} from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
@@ -11506,11 +11509,11 @@ function roomSetupPending(group: GroupRecord): boolean {
   );
 }
 
-function resolveReplyTarget(threadId: string, value: unknown): Message | undefined {
+function resolveReplyTarget(threadId: string, value: unknown, beforeMessageId?: string): Message | undefined {
   if (value === undefined || value === null || value === "") return undefined;
   if (typeof value !== "string") throw Object.assign(new Error("replyToId must be a message id"), { status: 400 });
-  const target = store.messagesFor(threadId).find((message) => message.id === value);
-  if (!target || target.kind !== "text" || !target.text?.trim()) {
+  const target = conversationReplyTarget(store.messagesFor(threadId), store.activeLeaf(threadId), value, beforeMessageId);
+  if (!target) {
     throw Object.assign(new Error("the message being replied to is no longer available"), { status: 404 });
   }
   return target;
@@ -16349,8 +16352,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
 
-      const replyTo = resolveReplyTarget(group.threadId, body.replyToId);
       const reply = await replyOnce(scopedIdempotencyKey, async () => {
+        const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
         startGroupTurn(group.id, text, {
           replyTo,
           recording,
@@ -17767,12 +17770,6 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
 
-      const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
-      // The comments ride with the message: the quotes as data, the notes as
-      // the person's own words.  A message with none reads exactly as it
-      // always did.
-      const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
-      const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
       // Text that arrived over iMessage or Linq came from somewhere the
       // harness did not choose: a stranger's phone, not the owner's
       // keyboard.  Running it as an ATTENDED turn let Auto mode and
@@ -17783,6 +17780,11 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const relaySourced = fromImessage || fromLinq;
       const clientNonce = relaySourced ? undefined : nonce.data;
       const deliver = async (): Promise<RouteReply> => {
+        // Resolving inside replyOnce preserves the receipt of a send that
+        // already succeeded before the user switched conversation versions.
+        const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
+        const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
+        const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
         // A recorded turn waits for idle because steering and queueing
         // cannot retain its audio attachment.
         if (recording && bot.busy) return { status: 409, body: { error: "wait for the current turn before sending a recording" } };
@@ -17983,15 +17985,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         console.warn(`[inbound-message] DROPPING duplicate self-echo for bot ${bot.name} (${bot.id})`);
         return json(res, 200, { ok: true, ignored: "self_echo" });
       }
-      const replyTo = resolveReplyTarget(targetThreadId, body.replyToId);
-      // The comments ride with the message: the quotes as data, the notes as
-      // the person's own words.  A message with none reads exactly as it
-      // always did.
-      const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
-      const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
       const relaySourced = fromImessage || fromLinq;
       const clientNonce = relaySourced ? undefined : nonce.data;
       const deliver = async (): Promise<RouteReply> => {
+        // Resolving inside replyOnce preserves the receipt of a send that
+        // already succeeded before the user switched conversation versions.
+        const replyTo = resolveReplyTarget(targetThreadId, body.replyToId);
+        const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
+        const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
         if (recording && bot.busy) return { status: 409, body: { error: "wait for the current turn before sending a recording" } };
         const holdForUpdate = !bot.busy && !recording && updateDrain.active;
         if (bot.busy || holdForUpdate) {
@@ -18098,10 +18099,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           error: `provider instance "${bot.modelSelection.instanceId}" is unavailable — pick another model in settings`,
         });
       }
+      if (scopedConversationHasPendingSends(bot, scopedConversationActions.parkedSends())) {
+        return json(res, 409, { error: "Wait for queued messages before editing." });
+      }
+      // A stale quote must fail before branchMessage advances the saved leaf.
+      const replyTo = resolveReplyTarget(bot.threadId, source.replyToId, source.id);
       const message = store.branchMessage(bot.threadId, messageId, text);
       if (!message) return json(res, 404, { error: "no such message" });
       store.patchBot(bot.id, { rewound: true });
-      const replyTo = message.replyToId ? resolveReplyTarget(bot.threadId, message.replyToId) : undefined;
       await startTurn(bot.id, text, {
         userMessage: message,
         replyTo,
@@ -18124,6 +18129,9 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
       if (bot.busy) return json(res, 409, { error: "the bot is working — stop it before switching versions" });
+      if (scopedConversationHasPendingSends(bot, scopedConversationActions.parkedSends())) {
+        return json(res, 409, { error: "Wait for queued messages before switching versions." });
+      }
       const leaf = store.setActiveLeaf(bot.threadId, body.messageId);
       if (!leaf) return json(res, 404, { error: "no such message" });
       // provider sessions still hold the other branch — next turn replays
