@@ -148,8 +148,8 @@ public enum NativeDesktopBotManagementError: LocalizedError, Equatable, Sendable
         case .unsupportedProfileFields: return "This Mac can edit the bot’s name, title, description, notifications, model, and built-in avatar."
         case .invalidName: return "Enter a bot name of up to 100 characters."
         case .profileTooLong: return "Keep the title within 200 characters and the description within 4,000 characters."
-        case .invalidModelSelection: return "Choose an engine and a model for this bot."
-        case .botBusy: return "Wait for the bot’s active turn to finish before deleting it."
+        case .invalidModelSelection: return "Choose a model for the bot’s current engine."
+        case .botBusy: return "The bot is busy.\u{00A0} Try again when it finishes."
         }
     }
 }
@@ -328,8 +328,17 @@ public struct NativeDesktopChat: Sendable {
         try await service.setReaction(request)
     }
 
-    /// Display-only edits leave engine registration and stored transcripts alone.
+    public func canEditModel(botId: String, instanceID: String) async -> Bool {
+        guard MacModelSettings.canEditNativeModel(instanceID: instanceID),
+              let engine = MacBotProfileDerivation.matrixEngine(forInstanceId: instanceID) else { return false }
+        _ = await registration()
+        guard let profile = await runtime.macExecutionContext.registeredProfile(forBotId: botId) else { return false }
+        return profile.id.utf8.elementsEqual(botId.utf8) && profile.engineId.utf8.elementsEqual(engine.rawValue.utf8)
+    }
+
+    /// Model edits wait for startup registration before updating the active profile.
     public func updateProfile(botId: String, patch: BotProfilePatch) async throws -> Bot {
+        if patch.modelSelection != nil { _ = await registration() }
         try await service.updateProfile(botId: botId, patch: patch)
         guard var bot = try await source.snapshot().fleet.bots.first(where: { $0.id == botId }) else {
             throw DatabaseError.notFound

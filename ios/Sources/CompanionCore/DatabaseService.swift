@@ -878,7 +878,7 @@ public actor DatabaseService {
     /// this as an UPDATE preserves unknown harness settings and cannot recreate
     /// a bot that a concurrent delete has removed.
     private func writeDesktopBotProfile(id: String, patch: BotProfilePatch, paired: Bool) throws {
-        let encoded = try JSONEncoder().encode(patch)
+        var encoded = try JSONEncoder().encode(patch)
         let fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
         var editable: Set<String> = ["name", "title", "description", "notifications", "avatarCrop"]
         if !paired { editable.insert("modelSelection") }
@@ -893,15 +893,23 @@ public actor DatabaseService {
         guard (patch.title?.utf16.count ?? 0) <= 200, (patch.description?.utf16.count ?? 0) <= 4_000 else {
             throw NativeDesktopBotManagementError.profileTooLong
         }
-        // The model the bot runs on is part of what the window may edit, and
-        // the native runtime reads it from the same record, so a bot may
-        // only be given a selection that names an engine and a model.
+        // Changing drivers also changes how credentials are resolved.  The
+        // window can change only the model on the engine already registered.
         if let selection = patch.modelSelection {
-            let instanceId = selection.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
-            let model = selection.model.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !instanceId.isEmpty, !model.isEmpty else {
+            guard let record = try loadBot(id: id),
+                  let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                  bot.id.utf8.elementsEqual(id.utf8),
+                  selection.instanceId.utf8.elementsEqual(bot.modelSelection.instanceId.utf8),
+                  MacModelSettings.nativeSelection(selection.model, from: bot.modelSelection) == selection else {
                 throw NativeDesktopBotManagementError.invalidModelSelection
             }
+            // JSON Merge Patch replaces whole arrays.  Do not round-trip the
+            // stored fallbacks, which may contain fields from a newer server.
+            var changes = fields
+            var model: [String: Any] = ["model": selection.model]
+            if selection.latest == nil { model["latest"] = NSNull() }
+            changes["modelSelection"] = model
+            encoded = try JSONSerialization.data(withJSONObject: changes)
         }
         let changed = try executeBotMutation("""
             UPDATE bots SET
