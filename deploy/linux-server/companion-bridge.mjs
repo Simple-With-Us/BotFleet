@@ -284,6 +284,9 @@ export const BRIDGE_ALLOWED_ROUTES = [
   { method: 'DELETE', path: '/api/companion/devices/:id', local: true, requiresDevice: false, description: 'revoke one device' },
   { method: 'POST', path: '/api/companion/push-token', local: true, requiresDevice: true, description: 'register device APNs alert token' },
   { method: 'POST', path: '/api/companion/live-activity-token', local: true, requiresDevice: true, description: 'register device Live Activity push-to-start token' },
+  { method: 'GET', path: '/api/companion/mac-approval-link', local: true, requiresDevice: true, description: 'read this device’s Mac approval relay link' },
+  { method: 'POST', path: '/api/companion/mac-approval-link', local: true, requiresDevice: true, description: 'change this device’s Mac approval relay link' },
+  { method: 'POST', path: '/api/companion/mac-approval', local: true, requiresDevice: false, description: 'deliver a grant-bound Mac approval through APNs' },
   { method: 'GET', path: '/api/companion/push-health', local: true, requiresDevice: true, description: 'APNs sender health without key material' },
   // The first thing the iOS app does on a route is probe this, before it has
   // a device credential, so it is forwarded without one.  It is still behind

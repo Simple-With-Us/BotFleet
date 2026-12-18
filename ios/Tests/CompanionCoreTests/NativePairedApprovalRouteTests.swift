@@ -190,6 +190,47 @@ struct NativePairedApprovalRouteTests {
         }
     }
 
+    @Test(arguments: [Answer.allow, .answer])
+    func linkedMacDeliversTheExactPendingCardWithoutALocalSigner(_ answer: Answer) async throws {
+        let relay = try await ApprovalGateFixture.make()
+        defer { relay.cleanUp() }
+        try await Self.withFixture(answer: answer, relay: relay.relay) { fixture in
+            let token = String(repeating: "a7", count: 32)
+            try await fixture.client.registerLiveActivityToken(token, kind: .pushToStart)
+            _ = try await fixture.client.macApprovalLink(.enableMac(
+                bridgeOrigin: ApprovalGateFixture.bridge, tokenKind: .pushToStart
+            ))
+            let row = try await fixture.openPendingCard()
+            let wire = try await Self.waitForValue { await relay.capture.events.first }
+            let body = try #require(try JSONSerialization.jsonObject(with: wire) as? [String: Any])
+            #expect(Set(body.keys) == Set([
+                "macDeviceId", "grant", "issuedAtMs", "botId", "threadId", "requestId", "messageId",
+                "name", "color", "line", "options", "isPermission"
+            ]))
+            #expect(body["macDeviceId"] as? String == fixture.pairing.device.id)
+            #expect(body["botId"] as? String == Self.botID)
+            #expect(body["threadId"] as? String == Self.threadID)
+            #expect(body["messageId"] as? String == row.id)
+            #expect(body["requestId"] as? String == row.card?.requestId)
+            #expect(body["options"] as? [String] == row.card?.options)
+            #expect(body["isPermission"] as? Bool == (answer != .answer))
+            #expect(!String(decoding: wire, as: UTF8.self).contains(token))
+            #expect(!String(decoding: wire, as: UTF8.self).contains(fixture.pairing.token))
+            let grant = try #require(body["grant"] as? String)
+            let status = await fixture.server.handleRequest(CompanionHTTPRequest(
+                method: "GET", path: "/api/companion/mac-approval-link",
+                headers: ["Authorization": "Bearer \(fixture.pairing.token)"]
+            ))
+            #expect(status.bodyString.contains(CompanionDeviceRegistry.tokenHash(for: grant)))
+            #expect(!status.bodyString.contains(grant))
+            #expect(!status.bodyString.contains("deviceProof"))
+            let requestID = try #require(row.card?.requestId)
+            try await fixture.client.interrupt(botId: Self.botID, threadId: Self.threadID)
+            try await fixture.waitUntilClosed(requestID)
+            #expect(await relay.capture.events.count == 1)
+        }
+    }
+
     private actor APNsCapture {
         struct Push: Sendable {
             let token: String?
@@ -358,12 +399,13 @@ struct NativePairedApprovalRouteTests {
     }
 
     private static func withFixture(
-        answer: Answer, pushCapture: APNsCapture? = nil, run: (Fixture) async throws -> Void
+        answer: Answer, pushCapture: APNsCapture? = nil, relay: NativeMacApprovalRelay? = nil,
+        run: (Fixture) async throws -> Void
     ) async throws {
         let database = try DatabaseService(path: ":memory:")
         let rawBot = #"""
         {"id":"approval-fixture-bot","threadId":"approval-fixture-main","name":"Fixture Bot","title":"Assistant",
-        "description":"","notifications":\#(pushCapture != nil),"color":"blue","unread":false,
+        "description":"","notifications":\#(pushCapture != nil || relay != nil),"color":"blue","unread":false,
         "modelSelection":{"instanceId":"claude","model":"sonnet"},"createdAt":1}
         """#
         try await database.upsertBot(StoredBotRecord(
@@ -379,7 +421,10 @@ struct NativePairedApprovalRouteTests {
             try await provider.start(threadID: threadID, text: text, messageID: messageID)
         })
         let server: NativeCompanionServer
-        if let pushCapture {
+        if let relay {
+            server = NativeCompanionServer(database: database, pairingCode: code, approvalRelay: relay)
+            try #require(await server.bindPairedChat(broker, for: database))
+        } else if let pushCapture {
             let apns = NativeAPNsProvider(
                 signingMaterial: P256.Signing.PrivateKey(),
                 keyId: "FIXTUREKEY",

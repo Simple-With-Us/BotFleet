@@ -71,6 +71,9 @@ import {
   bridgeParseOrigins,
   bridgeRouteDecision,
   bridgeScrubWireJson,
+  buildBridgeAlertEnvelope,
+  buildBridgeLiveActivityContent,
+  buildBridgeLiveActivityPayload,
   createBridgeSseScrubber,
   OMB_PAIR_TOKEN,
   openBridgePairingWindow,
@@ -89,6 +92,7 @@ import {
   startBridgeHarnessEventSubscriber,
 } from './companion-bridge-apns-sender.mjs';
 import { loadBridgeState, saveBridgeState } from './companion-bridge-state.mjs';
+import { redactSecretsInText } from '../../shared/redact.ts';
 
 /** The loopback address the listener binds.  Never a routable address. */
 export const BRIDGE_HOST = '127.0.0.1';
@@ -106,6 +110,51 @@ export const BRIDGE_WINDOW_MAX_ATTEMPTS = 5;
 
 /** The most devices one bridge holds. */
 export const BRIDGE_MAX_DEVICES = 32;
+
+const MAC_APPROVAL_FRESH_MS = 60_000;
+const MAC_APPROVAL_RECEIPT_MS = 60 * 60_000;
+const MAC_APPROVAL_RECEIPT_LIMIT = 4_096;
+const MAC_APPROVAL_BODY_LIMIT = 8_192;
+const APNS_PAYLOAD_LIMIT = 4_096;
+const APNS_COLORS = new Set([
+  'green', 'blue', 'red', 'orange', 'purple', 'cyan', 'pink', 'yellow', 'teal', 'coral', 'white', 'black', 'gray',
+]);
+const APNS_TEXT_CONTROLS = /[\p{Cc}\p{Cs}\u2028\u2029]/u;
+const COMPANION_CREDENTIAL = /(?:bf_tok_|bf_brd_|bf_gate_|omb_pair_)[A-Za-z0-9_-]+|omb_[A-Za-z0-9_-]{32,}/i;
+const safeApprovalText = (limit) => z.string().min(1).refine((value) =>
+  Buffer.byteLength(value) <= limit && value.trim().length > 0 && !APNS_TEXT_CONTROLS.test(value)
+  && !COMPANION_CREDENTIAL.test(value) && redactSecretsInText(value) === value);
+const ApprovalID = safeApprovalText(256).refine((value) => /^[A-Za-z0-9_-]+$/.test(value));
+const ApprovalDigest = z.string().length(64).regex(/^[a-f0-9]{64}$/);
+const ApprovalEventTime = z.number().int().nonnegative();
+const ApprovalLink = z.strictObject({ macDeviceId: ApprovalID, grantHash: ApprovalDigest });
+const ApprovalLinkRequest = z.discriminatedUnion('enabled', [
+  z.strictObject({ enabled: z.literal(false) }),
+  ApprovalLink.extend({ enabled: z.literal(true), deviceProof: ApprovalDigest }),
+]);
+const MacApprovalEvent = z.strictObject({
+  macDeviceId: ApprovalID,
+  grant: ApprovalDigest,
+  issuedAtMs: ApprovalEventTime,
+  botId: ApprovalID,
+  threadId: ApprovalID,
+  requestId: z.string().length(36).regex(/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/),
+  messageId: ApprovalID,
+  name: safeApprovalText(96),
+  color: z.string().refine((color) => APNS_COLORS.has(color) || /^#[0-9a-f]{6}$/i.test(color) && color.length === 7),
+  line: safeApprovalText(384),
+  options: z.array(safeApprovalText(512)).min(1).max(8),
+  isPermission: z.boolean(),
+}).refine((event) =>
+  event.messageId === `native-approval-${event.requestId}`
+  && new Set(event.options.map((option) => option.normalize('NFC'))).size === event.options.length
+  && (!event.isPermission || (event.options.length === 2 && event.options[0] === 'Allow Once' && event.options[1] === 'Deny'))
+  && ![event.macDeviceId, event.botId, event.threadId, event.name, event.line, ...event.options]
+    .some((value) => value.toLowerCase().includes(event.grant)));
+const ApprovalReceipts = z.array(z.strictObject({
+  key: ApprovalDigest, eventHash: ApprovalDigest, expiresAtMs: ApprovalEventTime, delivered: z.boolean(),
+})).max(MAC_APPROVAL_RECEIPT_LIMIT)
+  .refine((entries) => new Set(entries.map(({ key }) => key)).size === entries.length).default([]);
 
 /** The header the phone presents its device credential in. */
 const DEVICE_AUTHORIZATION_HEADER = 'authorization';
@@ -484,6 +533,8 @@ export class BridgeDeviceRegistry {
       };
       if (pushToken) record.pushToken = pushToken;
       if (liveActivityToken) record.liveActivityToken = liveActivityToken;
+      const approvalLink = ApprovalLink.safeParse(entry.macApprovalLink).data;
+      if (validRevoked === null && approvalLink) record.macApprovalLink = approvalLink;
       this.devices.push(record);
     }
   }
@@ -582,7 +633,37 @@ export class BridgeDeviceRegistry {
     if (row.revokedAtMs === null) row.revokedAtMs = Number(atMs ?? 0);
     delete row.pushToken;
     delete row.liveActivityToken;
+    delete row.macApprovalLink;
     return true;
+  }
+
+  macApprovalLink(deviceId) {
+    const row = this.active().find((entry) => entry.id === deviceId);
+    return row?.macApprovalLink ?? null;
+  }
+
+  setMacApprovalLink(deviceId, link) {
+    const row = this.active().find((entry) => entry.id === deviceId);
+    if (!row) return false;
+    if (link) row.macApprovalLink = link;
+    else delete row.macApprovalLink;
+    return true;
+  }
+
+  verifyMacApprovalProof(deviceId, grantHash, deviceProof) {
+    const row = this.active().find((entry) => entry.id === deviceId);
+    if (!row) return false;
+    const tokens = [row.pushToken, row.liveActivityToken].filter(Boolean);
+    return tokens.some((token) => sameApprovalDigest(
+      sha256Hex(`bf-relay-device-v1\n${grantHash}\n${token}`), deviceProof,
+    ));
+  }
+
+  macApprovalRecipients(macDeviceId, grantHash) {
+    return this.active().filter((row) => {
+      const link = row.macApprovalLink;
+      return link?.macDeviceId === macDeviceId && sameApprovalDigest(link.grantHash, grantHash);
+    });
   }
 
   /**
@@ -706,12 +787,23 @@ export class BridgeState {
       ? state.registry
       : new BridgeDeviceRegistry(state);
     this.window = state.window && isObject(state.window) ? state.window : null;
+    // A corrupt ledger cannot establish that an event has never been tried.
+    this.macApprovalReceipts = ApprovalReceipts.safeParse(state.macApprovalReceipts).data ?? null;
   }
 
   /** The whole state, for persistence. */
   toState() {
-    return { devices: this.registry.toState().devices, window: this.window ?? null };
+    const state = { devices: this.registry.toState().devices, window: this.window ?? null };
+    if (this.macApprovalReceipts === null || this.macApprovalReceipts.length > 0) {
+      return { ...state, macApprovalReceipts: this.macApprovalReceipts };
+    }
+    return state;
   }
+}
+
+function sameApprovalDigest(left, right) {
+  // Both arguments are either schema-checked 32-byte digests or SHA-256 output.
+  return crypto.timingSafeEqual(Buffer.from(left, 'hex'), Buffer.from(right, 'hex'));
 }
 
 /**
@@ -1202,6 +1294,12 @@ async function handleRequest({
     respondJson(res, decision.status, { error: decision.reason });
     return;
   }
+  // The phone listener shares this router. A Tailscale owner login (which
+  // a phone has) cannot authorize a Mac-origin event, even with a relay grant.
+  if (decision.route.path === '/api/companion/mac-approval' && !bridgeTokenMatches(req.headers, tokenSha256)) {
+    respondJson(res, 403, { error: 'desktop gate credential required' });
+    return;
+  }
 
   // The device credential is read per route, from the matched row.  Every
   // proxied route needs it, and so does a local route that extends a
@@ -1311,6 +1409,53 @@ async function handleLocalRoute({
   const unsaved = () => {
     respondJson(res, 503, { error: 'the durable state could not be saved, so the change is not confirmed' });
   };
+
+  if (path === '/api/companion/mac-approval-link') {
+    res.setHeader('cache-control', 'no-store');
+    if (method === 'GET') {
+      const link = state.registry.macApprovalLink(deviceId);
+      respondJson(res, 200, link ? { enabled: true, ...link } : { enabled: false });
+      return;
+    }
+    const body = await readJsonBody(req, MAC_APPROVAL_BODY_LIMIT);
+    const update = body.ok ? ApprovalLinkRequest.safeParse(body.value).data : undefined;
+    if (!update) {
+      respondJson(res, 400, { error: 'the Mac approval link request does not match the contract' });
+      return;
+    }
+    let link = null;
+    if (update.enabled) {
+      const { macDeviceId, grantHash, deviceProof } = update;
+      if (!state.registry.verifyMacApprovalProof(deviceId, grantHash, deviceProof)) {
+        respondJson(res, 403, { error: 'the phone’s push registration does not match this link' });
+        return;
+      }
+      if (state.registry.macApprovalRecipients(macDeviceId, grantHash).some((row) => row.id !== deviceId)) {
+        respondJson(res, 409, { error: 'the Mac approval link is already in use' });
+        return;
+      }
+      link = { macDeviceId, grantHash };
+    }
+    // The device or link may have changed while its request body was read.
+    const beforeUpdate = state.registry.macApprovalLink(deviceId);
+    if (!state.registry.setMacApprovalLink(deviceId, link)) {
+      respondJson(res, 401, { error: 'device not paired' });
+      return;
+    }
+    if (!persist(state)) {
+      // Like device revocation, disable in memory even if storage failed.
+      if (link) state.registry.setMacApprovalLink(deviceId, beforeUpdate);
+      unsaved();
+      return;
+    }
+    respondJson(res, 200, link ? { enabled: true, ...link } : { enabled: false });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/companion/mac-approval') {
+    await relayMacApproval({ req, res, state, sender, now, persist });
+    return;
+  }
 
   if (method === 'POST' && path === '/api/companion/push-token') {
     const body = await readJsonBody(req);
@@ -1609,6 +1754,123 @@ async function handleLocalRoute({
   }
 
   respondJson(res, 404, { error: 'no bridge route' });
+}
+
+function macApprovalPayload(event, isLiveActivity, nowMs) {
+  const { macDeviceId, botId, threadId, requestId, messageId, name, color, line, options, isPermission } = event;
+  const kind = isPermission ? 'approval' : 'question';
+  const headline = `${name} Needs You`;
+  if (!isLiveActivity) {
+    const payload = buildBridgeAlertEnvelope({ title: headline, body: line, botId, threadId, requestId, kind });
+    // A reply to a preset question must come from the choices in its chat.
+    if (!isPermission) payload.aps.category = 'BOTFLEET_UPDATE';
+    return { ...payload, approvalPairingId: macDeviceId, messageId };
+  }
+  const content = buildBridgeLiveActivityContent({
+    botId, threadId, requestId, botName: name, color, body: line, kind,
+    options, isPermission, since: Math.min(event.issuedAtMs, nowMs),
+  }, nowMs);
+  return buildBridgeLiveActivityPayload({
+    event: 'start', attributes: { ...content.attributes, approvalPairingId: macDeviceId },
+    state: { ...content.state, headline, messageId }, alert: { title: headline, body: line },
+    timestamp: Math.floor(nowMs / 1000),
+  });
+}
+
+async function relayMacApproval({ req, res, state, sender, now, persist }) {
+  res.setHeader('cache-control', 'no-store');
+  const body = await readJsonBody(req, MAC_APPROVAL_BODY_LIMIT);
+  const event = body.ok ? MacApprovalEvent.safeParse(body.value).data : undefined;
+  if (!event) {
+    respondJson(res, 400, { error: 'the Mac approval event does not match the contract' });
+    return;
+  }
+  const receivedAtMs = now();
+  if (Math.abs(receivedAtMs - event.issuedAtMs) > MAC_APPROVAL_FRESH_MS) {
+    respondJson(res, 400, { error: 'the Mac approval event has expired' });
+    return;
+  }
+  const grantHash = sha256Hex(event.grant);
+  const recipients = state.registry.macApprovalRecipients(event.macDeviceId, grantHash);
+  if (recipients.length !== 1) {
+    respondJson(res, 403, { error: 'no unique active Mac approval link' });
+    return;
+  }
+  const [recipient] = recipients;
+  const deviceId = recipient.id;
+  const link = recipient.macApprovalLink;
+  const isLiveActivity = Boolean(recipient.liveActivityToken);
+  const token = recipient.liveActivityToken ?? recipient.pushToken;
+  if (!state.macApprovalReceipts) {
+    respondJson(res, 503, { error: 'Mac approval delivery is unavailable' });
+    return;
+  }
+  const key = sha256Hex(`${event.macDeviceId}\n${event.requestId}`);
+  const { botId, threadId, messageId, name, color, line, options, isPermission } = event;
+  const eventHash = sha256Hex(JSON.stringify({ botId, threadId, messageId, name, color, line, options, isPermission }));
+  const activeReceipts = state.macApprovalReceipts.filter((entry) => entry.expiresAtMs >= receivedAtMs);
+  const previous = activeReceipts.find((entry) => entry.key === key);
+  if (previous) {
+    const confirmed = previous.delivered && previous.eventHash === eventHash;
+    respondJson(res, confirmed ? 200 : 409, confirmed
+      ? { ok: true } : { error: 'an earlier attempt did not confirm delivery' });
+    return;
+  }
+  if (!token || !sender.configured) {
+    respondJson(res, 503, { error: 'Mac approval delivery is unavailable' });
+    return;
+  }
+  if (activeReceipts.length >= MAC_APPROVAL_RECEIPT_LIMIT) {
+    respondJson(res, 503, { error: 'the Mac approval receipt limit is reached' });
+    return;
+  }
+  const payload = macApprovalPayload(event, isLiveActivity, receivedAtMs);
+  if (Buffer.byteLength(JSON.stringify(payload)) > APNS_PAYLOAD_LIMIT) {
+    respondJson(res, 400, { error: 'the Mac approval payload is too large' });
+    return;
+  }
+  // Persist the attempt before APNs sees it. A restart during an uncertain
+  // delivery cannot replay the request, or turn the reservation into success.
+  const receipt = { key, eventHash, expiresAtMs: receivedAtMs + MAC_APPROVAL_RECEIPT_MS, delivered: false };
+  state.macApprovalReceipts = [...activeReceipts, receipt];
+  if (!persist(state)) {
+    state.macApprovalReceipts = activeReceipts;
+    respondJson(res, 503, { error: 'the Mac approval attempt could not be saved' });
+    return;
+  }
+  const isCurrent = () => {
+    const matches = state.registry.macApprovalRecipients(event.macDeviceId, grantHash);
+    return Math.abs(now() - event.issuedAtMs) <= MAC_APPROVAL_FRESH_MS
+      && matches.length === 1 && matches[0].id === deviceId
+      && matches[0].macApprovalLink === link
+      && Boolean(matches[0].liveActivityToken) === isLiveActivity
+      && (matches[0].liveActivityToken ?? matches[0].pushToken) === token;
+  };
+  const onInvalidToken = (id, rejectedToken) => {
+    if (id !== deviceId || rejectedToken !== token) return;
+    const cleared = isLiveActivity ? state.registry.clearLiveActivityToken(id, token)
+      : state.registry.clearPushToken(id, token);
+    if (cleared) persist(state);
+  };
+  let delivered = false;
+  try {
+    const result = await sender.sendMacApproval({ deviceId, token, payload, isCurrent, onInvalidToken,
+      pushType: isLiveActivity ? 'liveactivity' : 'alert' });
+    delivered = result.ok === true;
+  } catch {
+    // A transport failure can be ambiguous. Keep the durable reservation.
+  }
+  if (!delivered) {
+    respondJson(res, 502, { error: 'Mac approval delivery was not confirmed' });
+    return;
+  }
+  receipt.delivered = true;
+  if (!persist(state)) {
+    receipt.delivered = false;
+    respondJson(res, 503, { error: 'the Mac approval delivery receipt could not be saved' });
+    return;
+  }
+  respondJson(res, 200, { ok: true });
 }
 
 /**

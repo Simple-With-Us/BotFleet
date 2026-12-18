@@ -24,7 +24,7 @@
  *
  * The companion bridge gets one more hop.  When Infisical names the bridge's
  * advertised origin (`BOTFLEET_COMPANION_BRIDGE_ORIGIN`), the gate also
- * answers five paths under `/api/companion/bridge/` by passing them to the
+ * answers selected paths under `/api/companion/bridge/` by passing them to the
  * bridge on loopback: its advertisement, opening and closing a pairing
  * window, and listing and revoking devices.  That is how the desktop app, whose gate
  * credential is bound to this one origin, sets a phone up with the server.
@@ -410,7 +410,7 @@ export function downstreamHeaders(headers) {
 /**
  * The bridge path one gate path stands for.  `undefined` when the path is not
  * under the bridge prefix, `null` when it is under the prefix and is not one
- * of the five the gate answers.  The bridge has other owner-only routes; a
+ * the gate answers.  The bridge has other owner-only routes; a
  * request for them through this prefix is refused here and never reaches it.
  *
  * @param {string|undefined} method
@@ -425,6 +425,7 @@ export function bridgeAdminTarget(method, path) {
   if (verb === 'GET' && rest === 'endpoints') return '/api/companion/endpoints';
   if (verb === 'POST' && rest === 'pairing/open') return '/api/companion/pairing/open';
   if (verb === 'POST' && rest === 'pairing/close') return '/api/companion/pairing/close';
+  if (verb === 'POST' && rest === 'mac-approval') return '/api/companion/mac-approval';
   if (verb === 'GET' && rest === 'devices') return '/api/companion/devices';
   if (verb === 'DELETE' && rest.startsWith('devices/') && BRIDGE_DEVICE_ID.test(rest.slice('devices/'.length))) {
     return `/api/companion/${rest}`;
@@ -682,6 +683,10 @@ export function createOwnerGate({
         return;
       }
       if (target !== undefined) {
+        if (target === '/api/companion/mac-approval' && !tokenMatches(req.headers, tokenDigest)) {
+          respondJson(res, 403, { error: 'desktop gate credential required' });
+          return;
+        }
         proxyToBridge(req, res, target, bridgedPort, upstreamAgent, logger);
         return;
       }

@@ -55,6 +55,7 @@ import {
 } from './companion-bridge-apns.mjs';
 import { createBridgeApnsSender } from './companion-bridge-apns-sender.mjs';
 import { loadBridgeState, saveBridgeState } from './companion-bridge-state.mjs';
+import { createOwnerGate, gateConfigFromSecrets } from './owner-gate.mjs';
 
 /** A header value the test asserts on, assembled so the relay's secret scan
  * reads this file clean. */
@@ -1332,6 +1333,274 @@ test('push-token, live-activity-token, and push-health routes enforce auth, vali
   } finally {
     await bridge.close();
   }
+});
+
+const MAC_RELAY_NOW = 1_767_225_600_000;
+const MAC_RELAY_LINK = '/api/companion/mac-approval-link';
+const MAC_RELAY_DELIVERY = '/api/companion/mac-approval';
+const macRelayEvent = (overrides = {}) => ({
+  macDeviceId: 'mac-pairing', grant: 'a'.repeat(64), issuedAtMs: MAC_RELAY_NOW,
+  botId: 'fixture-bot', threadId: 'fixture-thread', requestId: '12345678-4321-4321-8321-000000000001',
+  messageId: 'native-approval-12345678-4321-4321-8321-000000000001', name: 'Fixture Bot', color: '#0044aa',
+  line: 'Read the fixture?', options: ['Allow Once', 'Deny'], isPermission: true, ...overrides,
+});
+
+function relayPost(bridge, path, body, device, overrides = {}) {
+  const headers = ownerHeaders({ 'content-type': 'application/json' });
+  if (device) headers.authorization = `Bearer ${device.credential}`;
+  return call(bridge.port, { method: 'POST', path, headers, body: JSON.stringify(body), ...overrides });
+}
+
+function relayLinkProof(token, { macDeviceId, grant } = macRelayEvent()) {
+  const grantHash = sha256Hex(grant);
+  return { enabled: true, macDeviceId, grantHash,
+    deviceProof: sha256Hex(`bf-relay-device-v1\n${grantHash}\n${token.toLowerCase()}`) };
+}
+
+function fixtureRelaySender(sendImpl) {
+  const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const p8 = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  return createBridgeApnsSender({ sendImpl, now: () => MAC_RELAY_NOW,
+    material: { available: true, keyId: 'FIXTUREKEY', teamId: 'FIXTURETEAM', p8 } });
+}
+
+test('Mac approval relay link is durable, grant-bound and visible only to the same paired phone', async (t) => {
+  let savesWork = true;
+  const bridge = await startBridge({ bridgeOptions: { now: () => MAC_RELAY_NOW, persist: () => savesWork } });
+  t.after(() => bridge.close());
+  const phone = await bridge.pair('first-phone');
+  const other = await bridge.pair('second-phone');
+  const firstToken = 'Bb'.repeat(32);
+  const otherToken = 'Cc'.repeat(32);
+  const proposed = relayLinkProof(firstToken);
+  const expected = { enabled: true, macDeviceId: proposed.macDeviceId, grantHash: proposed.grantHash };
+  const get = (device) => call(bridge.port, {
+    path: MAC_RELAY_LINK,
+    headers: ownerHeaders(device ? { authorization: `Bearer ${device.credential}` } : {}),
+  });
+
+  assert.equal((await get()).status, 401);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, proposed)).status, 401);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, proposed, phone, { headers: {} })).status, 403);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, proposed, phone)).status, 403);
+  assert.equal((await relayPost(bridge, '/api/companion/push-token', { token: firstToken }, phone)).status, 200);
+  assert.equal((await relayPost(bridge, '/api/companion/live-activity-token', { token: otherToken }, other)).status, 200);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, proposed, other)).status, 403);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, { ...proposed, deviceProof: undefined }, phone)).status, 400);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, { ...proposed, phoneId: other.deviceId }, phone)).status, 400);
+
+  savesWork = false;
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, proposed, phone)).status, 503);
+  assert.deepEqual((await get(phone)).json, { enabled: false });
+  savesWork = true;
+  const enabled = await relayPost(bridge, MAC_RELAY_LINK, proposed, phone);
+  assert.equal(enabled.status, 200);
+  assert.match(enabled.headers.get('content-type'), /application\/json/);
+  assert.deepEqual(enabled.json, expected);
+  assert.deepEqual((await get(phone)).json, expected);
+  assert.deepEqual((await get(other)).json, { enabled: false });
+  const stored = JSON.stringify(bridge.state.toState());
+  assert.equal(stored.includes(proposed.deviceProof), false);
+  assert.equal(stored.includes(macRelayEvent().grant), false);
+  assert.deepEqual(new BridgeState(JSON.parse(stored)).registry.macApprovalLink(phone.deviceId), {
+    macDeviceId: proposed.macDeviceId, grantHash: proposed.grantHash,
+  });
+  assert.deepEqual((await relayPost(bridge, MAC_RELAY_LINK, { enabled: false }, phone)).json, { enabled: false });
+  assert.deepEqual((await get(phone)).json, { enabled: false });
+  assert.equal((await relayPost(bridge, MAC_RELAY_DELIVERY, macRelayEvent())).status, 403);
+});
+
+test('Mac approval relay sends to one Linux token while preserving the original Mac card identity', async (t) => {
+  const pushes = [];
+  const sender = fixtureRelaySender(async (request) => {
+    pushes.push(request);
+    return { status: 200 };
+  });
+  const bridge = await startBridge({ bridgeOptions: { apnsSender: sender, now: () => MAC_RELAY_NOW } });
+  t.after(() => bridge.close());
+  const phone = await bridge.pair('linux-phone');
+  const other = await bridge.pair('unrelated-phone');
+  const liveToken = 'bc'.repeat(32);
+  const alertToken = 'de'.repeat(32);
+  assert.equal((await relayPost(bridge, '/api/companion/live-activity-token', { token: liveToken }, phone)).status, 200);
+  assert.equal((await relayPost(bridge, '/api/companion/push-token', { token: alertToken }, phone)).status, 200);
+  assert.equal((await relayPost(bridge, '/api/companion/live-activity-token', { token: 'ef'.repeat(32) }, other)).status, 200);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, relayLinkProof(liveToken), phone)).status, 200);
+  const rotatedLiveToken = 'ab'.repeat(32);
+  assert.equal((await relayPost(bridge, '/api/companion/live-activity-token', { token: rotatedLiveToken }, phone)).status, 200);
+  const event = macRelayEvent();
+  for (const invalid of [
+    { ...event, target: other.deviceId },
+    { ...event, issuedAtMs: MAC_RELAY_NOW - 60_001 },
+    { ...event, issuedAtMs: MAC_RELAY_NOW + 60_001 },
+    { ...event, options: ['Always allow', 'Deny'] },
+    { ...event, messageId: `native-approval-${crypto.randomUUID()}` },
+    { ...event, line: `Grant ${event.grant}` },
+    { ...event, isPermission: false, options: ['é', 'e\u0301'] },
+  ]) assert.equal((await relayPost(bridge, MAC_RELAY_DELIVERY, invalid)).status, 400);
+  assert.equal((await relayPost(bridge, MAC_RELAY_DELIVERY, event, phone, { headers: {} })).status, 403);
+  assert.equal((await relayPost(bridge, MAC_RELAY_DELIVERY, { ...event, grant: 'b'.repeat(64) })).status, 403);
+  assert.equal(pushes.length, 0);
+
+  assert.deepEqual((await relayPost(bridge, MAC_RELAY_DELIVERY, event)).json, { ok: true });
+  assert.equal(pushes.length, 1);
+  const activity = JSON.parse(pushes[0].body).aps;
+  assert.equal(pushes[0].path, `/3/device/${rotatedLiveToken}`);
+  assert.equal(pushes[0].headers['apns-push-type'], 'liveactivity');
+  assert.equal(pushes[0].headers['apns-expiration'], '0');
+  assert.equal(activity.attributes.approvalPairingId, event.macDeviceId);
+  assert.equal(activity.attributes.threadId, event.threadId);
+  assert.equal(activity['content-state'].requestId, event.requestId);
+  assert.equal(activity['content-state'].messageId, event.messageId);
+  assert.equal(activity['content-state'].since, MAC_RELAY_NOW / 1000 - 978_307_200);
+  assert.equal(pushes[0].body.includes(event.grant), false);
+
+  bridge.state.registry.clearLiveActivityToken(phone.deviceId);
+  const freshRequestId = crypto.randomUUID();
+  const question = { ...event, requestId: freshRequestId, messageId: `native-approval-${freshRequestId}`,
+    isPermission: false, options: ['First choice', 'Second choice'] };
+  assert.deepEqual((await relayPost(bridge, MAC_RELAY_DELIVERY, question)).json, { ok: true });
+  assert.equal(pushes.length, 2);
+  const alert = JSON.parse(pushes[1].body);
+  assert.equal(pushes[1].path, `/3/device/${alertToken}`);
+  assert.equal(pushes[1].headers['apns-push-type'], 'alert');
+  assert.equal(alert.aps.category, 'BOTFLEET_UPDATE');
+  assert.equal(alert.approvalPairingId, event.macDeviceId);
+  assert.equal(alert.kind, 'question');
+  assert.equal(alert.messageId, question.messageId);
+
+  const fallbackId = crypto.randomUUID();
+  const fallback = { ...event, requestId: fallbackId, messageId: `native-approval-${fallbackId}` };
+  assert.deepEqual((await relayPost(bridge, MAC_RELAY_DELIVERY, fallback)).json, { ok: true });
+  const approvalAlert = JSON.parse(pushes[2].body);
+  assert.equal(approvalAlert.aps.category, 'BOTFLEET_APPROVAL');
+  assert.equal(approvalAlert.approvalPairingId, event.macDeviceId);
+  assert.equal(approvalAlert.messageId, fallback.messageId);
+});
+
+test('Mac approval attempts suppress in-flight, confirmed and uncertain duplicates across restart', async (t) => {
+  let finish;
+  let started;
+  let savesWork = true;
+  let attempts = 0;
+  const sent = new Promise((resolve) => { started = resolve; });
+  const sender = fixtureRelaySender(async () => {
+    attempts += 1;
+    if (attempts !== 1) return { status: 200 };
+    started();
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'mac-approval-receipt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'bridge.json');
+  const persist = (current) => {
+    if (!savesWork) return false;
+    saveBridgeState(path, current.toState());
+    return true;
+  };
+  const bridgeOptions = { apnsSender: sender, now: () => MAC_RELAY_NOW, persist };
+  const bridge = await startBridge({ bridgeOptions });
+  t.after(() => bridge.close());
+  const phone = await bridge.pair('receipt-phone');
+  const token = 'fa'.repeat(32);
+  assert.equal((await relayPost(bridge, '/api/companion/push-token', { token }, phone)).status, 200);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, relayLinkProof(token), phone)).status, 200);
+  const event = macRelayEvent();
+  savesWork = false;
+  assert.equal((await relayPost(bridge, MAC_RELAY_DELIVERY, event)).status, 503);
+  assert.equal(attempts, 0);
+  savesWork = true;
+  const first = relayPost(bridge, MAC_RELAY_DELIVERY, event);
+  await sent;
+  const duplicate = await relayPost(bridge, MAC_RELAY_DELIVERY, event);
+  finish({ status: 0 });
+  assert.equal(duplicate.status, 409);
+  assert.equal((await first).status, 502);
+
+  const restarted = await startBridge({ bridgeOptions, state: new BridgeState(loadBridgeState(path).state) });
+  t.after(() => restarted.close());
+  assert.equal((await relayPost(restarted, MAC_RELAY_DELIVERY, event)).status, 409);
+  assert.equal(attempts, 1);
+  const nextId = crypto.randomUUID();
+  const next = { ...event, requestId: nextId, messageId: `native-approval-${nextId}` };
+  assert.deepEqual((await relayPost(restarted, MAC_RELAY_DELIVERY, next)).json, { ok: true });
+  const again = await startBridge({ bridgeOptions, state: new BridgeState(loadBridgeState(path).state) });
+  t.after(() => again.close());
+  assert.deepEqual((await relayPost(again, MAC_RELAY_DELIVERY, next)).json, { ok: true });
+  assert.equal((await relayPost(again, MAC_RELAY_DELIVERY, { ...next, threadId: 'different-thread' })).status, 409);
+  assert.equal(attempts, 2);
+  assert.equal((await call(again.port, { method: 'DELETE', path: `/api/companion/devices/${phone.deviceId}` })).status, 200);
+  assert.equal((await relayPost(again, MAC_RELAY_DELIVERY, next)).status, 403);
+  assert.equal(attempts, 2);
+});
+
+test('Mac approval relay refuses duplicate registry links and a provider retry after opt-out', async (t) => {
+  let bridge;
+  let phone;
+  let sends = 0;
+  let disabled;
+  const sender = fixtureRelaySender(async () => {
+    sends += 1;
+    disabled = await relayPost(bridge, MAC_RELAY_LINK, { enabled: false }, phone);
+    return { status: 403, reason: 'ExpiredProviderToken' };
+  });
+  bridge = await startBridge({ bridgeOptions: { apnsSender: sender, now: () => MAC_RELAY_NOW } });
+  t.after(() => bridge.close());
+  phone = await bridge.pair('first-phone');
+  const other = await bridge.pair('second-phone');
+  const token = 'ab'.repeat(32);
+  const proof = relayLinkProof(token);
+  assert.equal((await relayPost(bridge, '/api/companion/push-token', { token }, phone)).status, 200);
+  assert.equal((await relayPost(bridge, '/api/companion/live-activity-token', { token }, other)).status, 200);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, proof, phone)).status, 200);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, proof, other)).status, 409);
+  // Simulate older or externally edited state with the same grant on two rows.
+  assert.equal(bridge.state.registry.setMacApprovalLink(other.deviceId, { macDeviceId: proof.macDeviceId, grantHash: proof.grantHash }), true);
+  assert.equal((await relayPost(bridge, MAC_RELAY_DELIVERY, macRelayEvent())).status, 403);
+  assert.equal(sends, 0);
+  bridge.state.registry.setMacApprovalLink(other.deviceId, null);
+  assert.equal((await relayPost(bridge, MAC_RELAY_DELIVERY, macRelayEvent())).status, 502);
+  assert.deepEqual(disabled.json, { enabled: false });
+  assert.equal(sends, 1);
+});
+
+test('Mac approval uses the enrolled desktop credential through both the owner gate and the bridge', async (t) => {
+  let pushes = 0;
+  const sender = fixtureRelaySender(async () => {
+    pushes += 1;
+    return { status: 200 };
+  });
+  const config = {
+    BOTFLEET_OWNER_LOGINS: 'owner@example.com', BOTFLEET_SERVER_GATE_TOKEN: OWNER_TOKEN,
+    BOTFLEET_COMPANION_BRIDGE_ORIGIN: 'https://bridge.example.ts.net:8800',
+  };
+  const bridge = await startBridge({ bridgeOptions: { ...bridgeConfigFromSecrets(config),
+    apnsSender: sender, now: () => MAC_RELAY_NOW } });
+  t.after(() => bridge.close());
+  const gate = createOwnerGate({ ...gateConfigFromSecrets(config), bridgePort: bridge.port, log: () => {} });
+  await new Promise((resolve) => gate.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => gate.close(resolve)));
+  const gateAddress = { port: gate.address().port };
+  const adminPath = '/api/companion/bridge/mac-approval';
+  const phone = await bridge.pair('owner-phone');
+  const phoneHeaders = { 'tailscale-user-login': 'owner@example.com', authorization: `Bearer ${phone.credential}`,
+    'content-type': 'application/json' };
+  const token = 'ab'.repeat(32);
+  assert.equal((await relayPost(bridge, '/api/companion/push-token', { token }, null, { headers: phoneHeaders })).status, 200);
+  assert.equal((await relayPost(bridge, MAC_RELAY_LINK, relayLinkProof(token), null, { headers: phoneHeaders })).status, 200);
+  const event = macRelayEvent();
+  const blockedDirect = await relayPost(bridge, MAC_RELAY_DELIVERY, event, null, { headers: phoneHeaders });
+  assert.equal(blockedDirect.status, 403);
+  assert.equal(blockedDirect.json.error, 'desktop gate credential required');
+  const blockedGate = await relayPost(gateAddress, adminPath, event, null, { headers: phoneHeaders });
+  assert.equal(blockedGate.status, 403);
+  assert.equal(blockedGate.json.error, 'desktop gate credential required');
+  assert.equal(pushes, 0);
+
+  const delivered = await relayPost(gateAddress, adminPath, event);
+  assert.equal(delivered.status, 200);
+  assert.deepEqual(delivered.json, { ok: true });
+  assert.equal(pushes, 1);
 });
 
 test('revoking a device terminates its active SSE stream immediately', async () => {

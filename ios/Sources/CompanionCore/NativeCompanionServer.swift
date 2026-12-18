@@ -743,6 +743,8 @@ public actor NativeCompanionServer {
     private var config: CompanionServerConfig
     private var bots: [CompanionBotRecord]
     private var apnsProvider: NativeAPNsProvider?
+    private let approvalRelay: NativeMacApprovalRelay?
+    private var linkingApprovals: [String: UUID] = [:]
     private let apnsTransport: APNsTransport
     private var interruptedThreadIds: Set<String> = []
     private let streamId: String = String(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(12))
@@ -852,6 +854,7 @@ public actor NativeCompanionServer {
         bots: [CompanionBotRecord] = [],
         apnsProvider: NativeAPNsProvider? = nil,
         apnsTransport: APNsTransport? = nil,
+        approvalRelay: NativeMacApprovalRelay? = nil,
         nativeRuntime: NativeRuntimeServices? = nil,
         pairedChatHost: NativeMacRuntimeHost.Opened? = nil,
         endpointAdvertisement: CompanionEndpointAdvertisement = CompanionEndpointAdvertisement(),
@@ -883,6 +886,7 @@ public actor NativeCompanionServer {
         self.config = config
         self.bots = bots
         self.apnsProvider = apnsProvider
+        self.approvalRelay = approvalRelay
         self.apnsTransport = apnsTransport ?? { request in
             let (data, response) = try await URLSession.shared.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -1207,6 +1211,7 @@ public actor NativeCompanionServer {
         }
         let revoked = profileAuthorizations[id]?.revoke(ifPersisted: revokeApprovalAccess) ?? revokeApprovalAccess()
         guard revoked else { return false }
+        linkingApprovals[id] = nil
         profileAuthorizations.removeValue(forKey: id)
         approvalAuthorizations.removeValue(forKey: id)
         if let nativeChat { Task { await nativeChat.closeInteractions(deviceID: id) } }
@@ -1577,6 +1582,9 @@ public actor NativeCompanionServer {
 
         case ("PUT", "/api/config"):
             return handlePutConfig(request)
+
+        case ("GET", "/api/companion/mac-approval-link"), ("POST", "/api/companion/mac-approval-link"):
+            return await approvalLink(request, device: device, generation: generation)
 
         case ("POST", "/api/companion/push-token"):
             return handleRegisterPushToken(request, deviceId: device.id, isLiveActivity: false)
@@ -2108,11 +2116,27 @@ public actor NativeCompanionServer {
         let seq = broadcastEncodableSSE {
             SSENotifyFramePayload(kind: "notify", seq: $0, notification: notification)
         }
+        if let relay = approvalRelay {
+            for device in deviceRegistry.devices {
+                guard let link = device.approvalRelay,
+                      !sseContinuationById.values.contains(where: { $0.deviceId == device.id }),
+                      let send = await relay.prepare(link) else { continue }
+                guard await interactionIsPending(message, threadID: threadID, generation: generation) else { return }
+                guard deviceRegistry.devices.contains(where: {
+                    $0.id == device.id && $0.tokenHash == device.tokenHash && $0.approvalRelay == link
+                }), !sseContinuationById.values.contains(where: { $0.deviceId == device.id }),
+                    let body = NativeApprovalActivity.relayBody(
+                        bot: bot, threadID: threadID, message: message, device: device, now: clock()
+                    ) else { continue }
+                await send(body)
+            }
+        }
         guard let provider = apnsProvider, !(await provider.isKeyRejected) else { return }
         let starts = Dictionary(deviceRegistry.liveActivityTokens().map { ($0.deviceId, $0.token) }, uniquingKeysWith: { first, _ in first })
         let alerts = Dictionary(deviceRegistry.pushTokens().map { ($0.deviceId, $0.token) }, uniquingKeysWith: { first, _ in first })
         for id in Set(starts.keys).union(alerts.keys) {
-            guard !sseContinuationById.values.contains(where: { $0.deviceId == id }) else { continue }
+            guard !deviceRegistry.devices.contains(where: { $0.id == id && $0.approvalRelay != nil }),
+                  !sseContinuationById.values.contains(where: { $0.deviceId == id }) else { continue }
             let now = clock()
             let activity = starts[id].flatMap { _ in
                 NativeApprovalActivity.payload(bot: bot, threadID: threadID, message: message, deviceID: id, now: now)
@@ -2133,6 +2157,7 @@ public actor NativeCompanionServer {
                 guard await interactionIsPending(message, threadID: threadID, generation: generation) else { return }
                 let recipients = live ? deviceRegistry.liveActivityTokens() : deviceRegistry.pushTokens()
                 guard recipients.contains(where: { $0.deviceId == id && $0.token == token }),
+                      !deviceRegistry.devices.contains(where: { $0.id == id && $0.approvalRelay != nil }),
                       !sseContinuationById.values.contains(where: { $0.deviceId == id }) else { continue }
                 let (status, data) = try await apnsTransport(request)
                 if (200...299).contains(status) {
@@ -2153,6 +2178,60 @@ public actor NativeCompanionServer {
                 await provider.recordSendFailure(reason: "Approval delivery failed", at: clock())
             }
         }
+    }
+
+    private func approvalLink(
+        _ request: CompanionHTTPRequest, device: CompanionDeviceRecord, generation: UInt64?
+    ) async -> CompanionHTTPResponse {
+        let disabled = CompanionHTTPResponse.json(200, ["enabled": false])
+        let stale = CompanionHTTPResponse.error(409, "Check the current pairing and try again.")
+        guard generation == nil || generation == activeListenerGeneration, !Task.isCancelled else { return stale }
+        guard request.queryItems.isEmpty else { return .error(400, "Unexpected link parameters.") }
+        if request.method == "GET" {
+            guard let link = device.approvalRelay else { return disabled }
+            guard let approvalRelay, await approvalRelay.saved(link) != nil,
+                  generation == nil || generation == activeListenerGeneration,
+                  let current = authenticatedDevice(request), current.id == device.id,
+                  current.approvalRelay == link else { return stale }
+            return link.receipt(for: current)
+        }
+
+        struct Change: Decodable {
+            let enabled: Bool
+            let bridgeOrigin, tokenKind: String?
+        }
+        guard let data = request.body, data.count <= 1024,
+              let change = try? JSONDecoder().decode(Change.self, from: data),
+              let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(fields.keys) == (change.enabled ? ["enabled", "bridgeOrigin", "tokenKind"] : ["enabled"])
+        else { return .error(400, "Invalid approval link.") }
+
+        func save(_ link: NativeMacApprovalRelay.Link?) -> Bool {
+            let before = deviceRegistry
+            guard deviceRegistry.setApprovalRelay(id: device.id, link: link) else { return false }
+            do { try persistDevices(); return true }
+            catch { deviceRegistry = before; return false }
+        }
+        let failed = CompanionHTTPResponse.error(500, "Could not save the approval link.")
+        guard change.enabled else {
+            linkingApprovals[device.id] = nil
+            return device.approvalRelay == nil || save(nil) ? disabled : failed
+        }
+        guard let origin = change.bridgeOrigin, MacApprovalLink.canonicalBridgeOrigin(origin) == origin,
+              let kind = change.tokenKind.flatMap(MacApprovalLink.TokenKind.init(rawValue:))
+        else { return .error(400, "Choose a paired HTTPS server.") }
+        guard let approvalRelay, let token = kind == .pushToStart ? device.liveActivityToken : device.pushToken,
+              linkingApprovals[device.id] == nil else { return stale }
+        let attempt = UUID()
+        linkingApprovals[device.id] = attempt
+        defer { if linkingApprovals[device.id] == attempt { linkingApprovals[device.id] = nil } }
+        guard let link = await approvalRelay.resolve(origin), !Task.isCancelled,
+              linkingApprovals[device.id] == attempt,
+              generation == nil || generation == activeListenerGeneration,
+              let current = authenticatedDevice(request), current.id == device.id,
+              (kind == .pushToStart ? current.liveActivityToken : current.pushToken) == token else { return stale }
+        guard save(link) else { return failed }
+        return link.receipt(for: current, token: token)
     }
 
     private func interactionIsPending(_ message: Message, threadID: String, generation: UInt64) async -> Bool {
@@ -3310,6 +3389,7 @@ public actor NativeCompanionServer {
 
     private func retireListenerProfileAccess() {
         activeListenerGeneration = nil
+        linkingApprovals.removeAll()
         for authorization in profileAuthorizations.values { authorization.invalidate() }
         profileAuthorizations.removeAll()
     }

@@ -942,7 +942,7 @@ test("integration: a websocket upgrade carries the gate token too", async (t) =>
 // the companion bridge hop
 // ---------------------------------------------------------------------------
 
-test("bridgeAdminTarget names the five routes and refuses the rest of the prefix", () => {
+test("bridgeAdminTarget names the allowed routes and refuses the rest of the prefix", () => {
   assert.equal(
     bridgeAdminTarget("GET", "/api/companion/bridge/endpoints"),
     "/api/companion/endpoints",
@@ -961,8 +961,11 @@ test("bridgeAdminTarget names the five routes and refuses the rest of the prefix
     "/api/companion/devices/phone-1",
   );
 
-  // Under the prefix, but not one of the four: the bridge's other owner-only
-  // routes never see a request that came through the gate.
+  assert.equal(bridgeAdminTarget("POST", "/api/companion/bridge/mac-approval"), "/api/companion/mac-approval");
+  assert.equal(bridgeAdminTarget("GET", "/api/companion/bridge/mac-approval"), null);
+  assert.equal(bridgeAdminTarget("POST", "/api/companion/bridge/mac-approval-link"), null);
+
+  // The bridge's other local routes never see a request through this prefix.
   assert.equal(bridgeAdminTarget("POST", "/api/companion/bridge/pairing/redeem"), null);
   assert.equal(bridgeAdminTarget("POST", "/api/companion/bridge/endpoints"), null);
   assert.equal(bridgeAdminTarget("DELETE", "/api/companion/bridge/devices"), null);
@@ -1124,6 +1127,21 @@ test("integration: with a bridge configured, the gate answers the bridge prefix 
   });
   assert.equal(seen.requests[5], "POST /api/companion/pairing/close");
 
+  const approvalBody = '{"requestId":"fixture-only"}';
+  const approval = await gateRequest({
+    port: gatePort, method: "POST", path: "/api/companion/bridge/mac-approval",
+    headers: {
+      "x-botfleet-gate-token": DESKTOP_TOKEN,
+      "content-type": "application/json",
+      authorization: "Bearer phone-only-fixture",
+    },
+    body: approvalBody,
+  });
+  assert.equal(approval.status, 201);
+  assert.equal(seen.requests[6], "POST /api/companion/mac-approval");
+  assert.equal(seen.bodies[6], approvalBody);
+  assert.equal(seen.headers[6].authorization, undefined);
+
   // The bridge's other routes are refused at the gate.
   const refused = await gateRequest({ port: gatePort, method: "POST", path: "/api/companion/bridge/pairing/redeem", headers: tokenHeaders });
   assert.equal(refused.status, 404);
@@ -1132,13 +1150,18 @@ test("integration: with a bridge configured, the gate answers the bridge prefix 
   // A caller with no owner credential is refused before either listener.
   const anonymous = await gateRequest({ port: gatePort, path: "/api/companion/bridge/endpoints" });
   assert.equal(anonymous.status, 403);
-  assert.equal(seen.requests.length, 6);
+  const phoneOnly = await gateRequest({
+    port: gatePort, method: "POST", path: "/api/companion/bridge/mac-approval",
+    headers: { authorization: "Bearer phone-only-fixture" }, body: approvalBody,
+  });
+  assert.equal(phoneOnly.status, 403);
+  assert.equal(seen.requests.length, 7);
 
   // Everything outside the prefix still goes to the harness.
   await gateRequest({ port: gatePort, path: "/api/companion/endpoints", headers: tokenHeaders });
   await gateRequest({ port: gatePort, path: "/api/bots", headers: tokenHeaders });
   assert.deepEqual(harness.requests, ["/api/companion/endpoints", "/api/bots"]);
-  assert.equal(seen.requests.length, 6);
+  assert.equal(seen.requests.length, 7);
 });
 
 test("integration: without a bridge configured the prefix goes to the harness as before", async (t) => {

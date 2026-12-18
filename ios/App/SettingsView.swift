@@ -948,6 +948,11 @@ struct ConnectionSecurityView: View {
                     }
                 }
 
+                if session.macApprovalLinkScope != nil {
+                    macApprovalLinkSection
+                        .task(id: session.macApprovalLinkScope) { await session.refreshMacApprovalLink() }
+                }
+
                 Section("Troubleshooting") {
                     Text(troubleshootingText)
                         .font(.subheadline)
@@ -1031,6 +1036,48 @@ struct ConnectionSecurityView: View {
                 onComplete: { showingDirectServerPairing = false }
             )
             .environmentObject(session)
+        }
+    }
+
+    private var macApprovalLinkSection: some View {
+        Section {
+            if session.macApprovalLinkBusy {
+                ProgressView("Waiting for both computers")
+            } else {
+                LabeledContent("Status", value: macApprovalLinkStatusText)
+                if session.macApprovalLinkStatus != .enabled, session.canEnableMacApprovalLink {
+                    Button(session.macApprovalLinkStatus == .incomplete ? "Retry Setup" : "Turn On") {
+                        Task { await session.setMacApprovalLink(enabled: true) }
+                    }
+                }
+                if session.macApprovalLinkStatus != .disabled {
+                    Button("Turn Off", role: .destructive) {
+                        Task { await session.setMacApprovalLink(enabled: false) }
+                    }
+                }
+                if session.macApprovalLinkStatus == .incomplete || session.macApprovalLinkStatus == .unavailable {
+                    Button("Check Again") { Task { await session.refreshMacApprovalLink() } }
+                }
+                if let error = session.macApprovalLinkError {
+                    Text(error).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Mac Approval Relay")
+        } footer: {
+            Text(session.canEnableMacApprovalLink
+                 ? "Use your paired server to deliver this Mac’s approvals to this iPhone while BotFleet is closed."
+                 : "Setup requires a saved HTTPS address for the paired server.")
+        }
+    }
+
+    private var macApprovalLinkStatusText: String {
+        switch session.macApprovalLinkStatus {
+        case .unavailable: return "Couldn’t Check Either Host"
+        case .incomplete: return "Setup Incomplete"
+        case .unchecked: return "Not Yet Checked"
+        case .disabled: return "Off"
+        case .enabled: return "On"
         }
     }
 
