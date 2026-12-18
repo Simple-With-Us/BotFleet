@@ -1383,6 +1383,7 @@ struct MacQueuedSendRow: View {
 struct MacDetailChatView: View {
     @EnvironmentObject private var session: MacSession
     @State private var findTarget: MacSession.ComposerTarget?
+    @State private var versionsSheet: MacConversationVersionsSheet.Request?
     @State private var findRequest: UUID?
     @State private var documentTarget: MacSession.DocumentFeedbackTarget?
     @State private var previousFocus: MacConversationInput?
@@ -1502,6 +1503,12 @@ struct MacDetailChatView: View {
             }
         }
         .focusedSceneValue(\.findConversation, session.canFindConversation ? requestFind : nil)
+        .sheet(item: $versionsSheet) { request in
+            MacConversationVersionsSheet(request: request)
+        }
+        .onChange(of: session.nativeVersionsTarget) { _, target in
+            if target != versionsSheet?.target { versionsSheet = nil }
+        }
         .onChange(of: session.composerTarget) { _, _ in
             documentTarget = nil
             closeFind(restoreFocus: false)
@@ -1707,6 +1714,14 @@ struct MacDetailChatView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            }
+            if let target = session.nativeVersionsTarget {
+                Button("Conversation Versions", systemImage: "arrow.triangle.branch") {
+                    versionsSheet = .init(target: target)
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .help("Browse versions saved when this conversation was imported")
             }
             Button("Find In Conversation", systemImage: "magnifyingglass", action: requestFind)
                 .labelStyle(.iconOnly)
