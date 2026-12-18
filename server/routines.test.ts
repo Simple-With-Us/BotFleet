@@ -380,6 +380,31 @@ describe("RoutineManager", () => {
     expect(new RoutineManager(h.options).runStatus(run.id)).toBe("cancelled");
   });
 
+  it("logs a rejected background tick after selected cancellation without exposing its message", async () => {
+    const h = harness();
+    const routine = h.manager.create({
+      name: "Rejected background tick",
+      prompt: "Check the fixture",
+      botId: "maus-1",
+      schedule: { type: "daily", time: "09:00", weekdays: [1] },
+    });
+    h.setNow(routine.nextRunAt!);
+    await h.manager.tick();
+    const run = h.manager.listRuns()[0]!;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const sensitive = "fixture".repeat(4);
+    vi.spyOn(h.manager, "tick").mockRejectedValue(new Error(`Authorization: Bearer ${sensitive}`));
+
+    const receipt = h.manager.cancelSelectedActiveRun(run.id, run.botId, run.threadId!);
+    expect(receipt).toMatchObject({ id: run.id, status: "cancelled" });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(warning).toHaveBeenCalledOnce();
+    expect(warning.mock.calls[0]?.[0]).toContain("routines: background tick failed:");
+    expect(warning.mock.calls[0]?.[0]).not.toContain(sensitive);
+  });
+
   it("rejects selection of coalesced parents and children", async () => {
     const h = harness();
     h.setAdmitting(false);
