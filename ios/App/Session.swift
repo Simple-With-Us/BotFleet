@@ -6219,9 +6219,12 @@ final class Session: ObservableObject {
     struct ConversationActionControls {
         let target: ConversationActionTarget
         let branch: ScopedConversationActions.Branch?
-        let isIdle: Bool
         let isOff: Bool
     }
+
+    static let staleConversationAction = APIError.transport(
+        "The conversation changed.\u{00A0} Open the message again to make this change."
+    )
 
     enum ConversationAction: Equatable {
         case edit(messageID: String, originalText: String, text: String)
@@ -6244,14 +6247,14 @@ final class Session: ObservableObject {
     }
 
     func conversationActionControls(in transcript: TranscriptTarget) -> ConversationActionControls? {
-        guard let bot = conversationActionBot(in: transcript) else { return nil }
+        // The host marks turn activity before dispatching the provider.
+        // Gate before projecting the branch so no token rebuilds its controls.
+        guard let bot = conversationActionBot(in: transcript),
+              state.isConversationActionIdle(for: bot) else { return nil }
         let target = ConversationActionTarget(
             transcript: transcript, leafID: bot.activeLeafId, scoped: bot.supportsScopedConversationActions == true
         )
-        return ConversationActionControls(
-            target: target, branch: scopedConversationBranch(for: target),
-            isIdle: bot.busy != true && state.pendingQueued[transcript.threadID]?.isEmpty != false, isOff: bot.isOff
-        )
+        return ConversationActionControls(target: target, branch: scopedConversationBranch(for: target), isOff: bot.isOff)
     }
 
     func isCurrentConversationActionTarget(_ target: ConversationActionTarget) -> Bool {
@@ -6280,12 +6283,12 @@ final class Session: ObservableObject {
     }
 
     func runConversationAction(_ action: ConversationAction, in target: ConversationActionTarget, requestID: UUID) async throws {
-        let unavailable = APIError.transport("The conversation changed.\u{00A0} Open the message again to make this change.")
+        let unavailable = Self.staleConversationAction
         let transcript = target.transcript
         let threadID = transcript.threadID
         guard let bot = conversationActionBot(in: transcript), bot.activeLeafId == target.leafID,
               (bot.supportsScopedConversationActions == true) == target.scoped, let client else { throw unavailable }
-        guard bot.busy != true, state.pendingQueued[threadID]?.isEmpty != false
+        guard state.isConversationActionIdle(for: bot)
         else { throw APIError.transport("Wait for the current turn to finish.") }
         let visible = state.confirmedVisibleTranscript(forThread: threadID, activeLeafId: target.leafID) ?? []
         let branch = scopedConversationBranch(for: target)
