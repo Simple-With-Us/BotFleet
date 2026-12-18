@@ -54,6 +54,18 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
             && Self.isPlainQuote(message) && message.text?.utf8.elementsEqual(sourceBytes) == true
     }
 
+    /// A busy indication never grants permission to send. A retry must
+    /// recheck the selected message and the database tip after the bot settles.
+    public func isWaitingForIdle(in state: CompanionState) -> Bool {
+        guard let bot = state.bot(botID), bot.id.utf8.elementsEqual(botID.utf8),
+              bot.threadId.utf8.elementsEqual(threadID.utf8), !bot.isOff, bot.hidden != true,
+              bot.activeLeafId == nil, !state.conversationBranchesSupported,
+              bot.tasks?.contains(where: { $0.threadId == threadID && $0.archivedAt != nil }) != true
+        else { return false }
+        return !state.isConversationActionIdle(for: bot) || bot.inflightThreadId != nil
+            || state.streaming[threadID]?.isEmpty == false || state.reasoning[threadID]?.isEmpty == false
+    }
+
     public func isCurrent(bot: Bot, state: CompanionState) -> Bool {
         let index = Index(bot: bot, state: state)
         guard index.botID == botID, index.threadID == threadID, index.leafID == leafID,
