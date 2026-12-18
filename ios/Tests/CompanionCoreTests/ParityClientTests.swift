@@ -13,6 +13,9 @@ private final class ParityRequestStub: URLProtocol {
         let query: [URLQueryItem]
         let body: Data?
         let authorization: String?
+        let contentType: String?
+        let cacheControl: String?
+        let cachePolicy: URLRequest.CachePolicy
     }
 
     static let lock = NSLock()
@@ -30,7 +33,10 @@ private final class ParityRequestStub: URLProtocol {
             path: request.url?.path ?? "",
             query: request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? [],
             body: Self.readBody(from: request),
-            authorization: request.value(forHTTPHeaderField: "Authorization")
+            authorization: request.value(forHTTPHeaderField: "Authorization"),
+            contentType: request.value(forHTTPHeaderField: "Content-Type"),
+            cacheControl: request.value(forHTTPHeaderField: "Cache-Control"),
+            cachePolicy: request.cachePolicy
         ))
         let statusCode = Self.statusCode
         let responseBody = Self.responseBody
@@ -234,6 +240,123 @@ final class ParityClientTests: XCTestCase {
     {"run":{"id":"run_1","routineId":"r1","routineName":"Nightly","botId":"b1","runOn":"bot",
       "scheduledFor":10,"status":"cancelled","manual":false,"createdAt":9,"seenAt":12}}
     """
+
+    private let hostedRunJSON = """
+    {"id":"run_1","routineId":"r1","routineName":"Nightly","botId":"b1","runOn":"bot",
+      "scheduledFor":10,"status":"failed","manual":false,"createdAt":9}
+    """
+
+    private func unseenHostedRun() throws -> RoutineRun {
+        try JSONDecoder().decode(RoutineRun.self, from: Data(hostedRunJSON.utf8))
+    }
+
+    private func hostedRunReceipt(_ run: RoutineRun) throws -> String {
+        String(decoding: try JSONEncoder().encode(["run": run]), as: UTF8.self)
+    }
+
+    func testHostedRoutinesReadsTheUncachedList() async throws {
+        ParityRequestStub.reset(responseBody: #"{"routines":[],"runs":[\#(hostedRunJSON)]}"#)
+        let result = try await client.hostedRoutines()
+        XCTAssertTrue(result.routines.isEmpty)
+        XCTAssertEqual(result.runs.map(\.id), ["run_1"])
+        let call = try onlyCapture()
+        XCTAssertEqual(call.method, "GET")
+        XCTAssertEqual(call.path, "/api/routines")
+        XCTAssertTrue(call.query.isEmpty)
+        XCTAssertNil(call.body)
+        XCTAssertEqual(call.cachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertEqual(call.cacheControl, "no-cache, no-store")
+    }
+
+    func testHostedRoutinesRejectsPartialListsAndUnexpectedSuccessStatuses() async {
+        for (status, body) in [
+            (200, #"{"routines":[]}"#),
+            (200, #"{"routines":[],"runs":[{"id":"incomplete"}]}"#),
+            (202, #"{"routines":[],"runs":[]}"#),
+        ] {
+            ParityRequestStub.reset(statusCode: status, responseBody: body)
+            do {
+                _ = try await client.hostedRoutines()
+                XCTFail("Expected the routine history to be rejected")
+            } catch let error as APIError {
+                guard case .transport = error else { return XCTFail("Unexpected error \(error)") }
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+        }
+    }
+
+    func testHostedRunAcknowledgementPostsOnlyTheCapturedRun() async throws {
+        let observed = try unseenHostedRun()
+        var acknowledged = observed
+        acknowledged.seenAt = 12
+        ParityRequestStub.reset(responseBody: try hostedRunReceipt(acknowledged))
+
+        let result = try await client.acknowledgeHostedRoutineRun(observed)
+
+        XCTAssertEqual(result, acknowledged)
+        let call = try onlyCapture()
+        XCTAssertEqual(call.method, "POST")
+        XCTAssertEqual(call.path, "/api/routine-runs/run_1/seen")
+        XCTAssertTrue(call.query.isEmpty)
+        XCTAssertEqual(call.contentType, "application/json")
+        XCTAssertTrue(try jsonObject(call.body).isEmpty)
+    }
+
+    func testHostedRunAcknowledgementRejectsInvalidOrIneligibleRunsWithoutSending() async throws {
+        let observed = try unseenHostedRun()
+        var invalid = observed
+        invalid.id = "run_1/seen"
+        var waiting = observed
+        waiting.status = "waiting"
+        var seen = observed
+        seen.seenAt = 12
+        for run in [invalid, waiting, seen] {
+            do {
+                _ = try await client.acknowledgeHostedRoutineRun(run)
+                XCTFail("An ineligible run must not be sent")
+            } catch is APIError {
+                XCTAssertTrue(ParityRequestStub.captured().isEmpty)
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+        }
+    }
+
+    func testHostedRunAcknowledgementRejectsDifferentRunsAndUnconfirmedSeenTimes() async throws {
+        var observed = try unseenHostedRun()
+        observed.botId = "bot-e\u{301}"
+        observed.routineId = "routine-e\u{301}"
+        var acknowledged = observed
+        acknowledged.seenAt = 12
+        var wrongID = acknowledged
+        wrongID.id = "run_2"
+        var wrongBot = acknowledged
+        wrongBot.botId = "bot-\u{e9}"
+        var wrongRoutine = acknowledged
+        wrongRoutine.routineId = "routine-\u{e9}"
+        var wrongDate = acknowledged
+        wrongDate.createdAt = 19
+        var wrongStatus = acknowledged
+        wrongStatus.status = "missed"
+        var zeroSeen = acknowledged
+        zeroSeen.seenAt = 0
+        for (status, run) in [
+            (200, wrongID), (200, wrongBot), (200, wrongRoutine), (200, wrongDate),
+            (200, wrongStatus), (200, observed), (200, zeroSeen), (202, acknowledged),
+        ] {
+            ParityRequestStub.reset(statusCode: status, responseBody: try hostedRunReceipt(run))
+            do {
+                _ = try await client.acknowledgeHostedRoutineRun(observed)
+                XCTFail("Expected an invalid acknowledgement to be rejected")
+            } catch let error as APIError {
+                guard case .transport = error else { return XCTFail("Unexpected error \(error)") }
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+            XCTAssertEqual(ParityRequestStub.captured().count, 1)
+        }
+    }
 
     func testCancellingARunPostsToItsCancelRoute() async throws {
         ParityRequestStub.reset(responseBody: runJSON)

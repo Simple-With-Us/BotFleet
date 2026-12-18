@@ -1506,6 +1506,20 @@ public struct CompanionClient: Sendable {
         return (response.routines, response.runs)
     }
 
+    /// Fetch current routine history directly from the selected host.
+    public func hostedRoutines() async throws -> (routines: [Routine], runs: [RoutineRun]) {
+        var request = try makeRequest("GET", "/api/routines")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let result = try? JSONDecoder().decode(RoutinesResponse.self, from: data) else {
+            throw APIError.transport("The computer sent an unreadable routine history.")
+        }
+        return (result.routines, result.runs)
+    }
+
     // MARK: - Doing
 
     /// A blank or omitted name lets the harness choose the bot's default name.
@@ -1834,6 +1848,28 @@ public struct CompanionClient: Sendable {
     /// counting toward the unseen-failure badge.
     public func markRoutineRunSeen(id: String) async throws -> RoutineRun {
         try await send(try makeRequest("POST", "/api/routine-runs/\(id)/seen"), as: RoutineRunResponse.self).run
+    }
+
+    /// Mark the displayed failed or missed run seen and verify the host's receipt.
+    public func acknowledgeHostedRoutineRun(_ run: RoutineRun) async throws -> RoutineRun {
+        guard BotOrganize.isMessageId(run.id) else { throw APIError.badURL }
+        guard run.needsAcknowledgement else {
+            throw APIError.transport("This routine run doesn’t need acknowledgement.")
+        }
+        let request = try makeRequest("POST", "/api/routine-runs/\(run.id)/seen", body: [:])
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let updated = (try? JSONDecoder().decode(RoutineRunResponse.self, from: data))?.run,
+              updated.id.utf8.elementsEqual(run.id.utf8),
+              updated.botId.utf8.elementsEqual(run.botId.utf8),
+              updated.routineId.utf8.elementsEqual(run.routineId.utf8),
+              updated.createdAt == run.createdAt,
+              updated.status == run.status,
+              let seenAt = updated.seenAt, seenAt.isFinite, seenAt > 0 else {
+            throw APIError.transport("The computer couldn’t confirm that you saw this routine run.")
+        }
+        return updated
     }
 
     /// Acknowledge every unseen failure at once.  Returns the runs it marked.
