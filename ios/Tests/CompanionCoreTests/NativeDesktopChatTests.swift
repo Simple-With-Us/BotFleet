@@ -1091,6 +1091,7 @@ struct NativeDesktopChatTests {
             name: "Fixture Room", roster: ["bot-b", "bot-a"], members: ["bot-a", "bot-b"],
             responderKind: "everyone", leadBotId: "", cwd: "", bulletin: ""
         ))
+        #expect(room.supportsScopedMessagePins == true)
         state.apply(.room(room))
 
         let round = try await chat.send(roomId: room.id, threadId: room.threadId, text: "hello room")
@@ -1107,8 +1108,12 @@ struct NativeDesktopChatTests {
 
         let reopened = try DatabaseService(path: fixture.base.appendingPathComponent("native.sqlite").path)
         let source = NativeDesktopFleetSource(database: reopened)
+        try await chat.changeRoomOrganization(room, change: .rename("Renamed Room"))
+        try await chat.changeRoomOrganization(room, change: .section("Launch"))
         let snapshot = try await source.snapshot().fleet
         #expect(snapshot.groups.first?.id == room.id)
+        #expect(snapshot.groups.first?.name == "Renamed Room")
+        #expect(snapshot.groups.first?.section == "Launch")
         #expect(snapshot.groups.first?.messages == transcript)
         #expect(snapshot.bots.allSatisfy { $0.messages?.isEmpty ?? true })
     }

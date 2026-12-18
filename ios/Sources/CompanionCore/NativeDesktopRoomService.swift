@@ -58,7 +58,7 @@ actor NativeDesktopRoomService {
         let now = Date().timeIntervalSince1970 * 1_000
         let room = Room(id: "room-\(UUID().uuidString.lowercased())", threadId: threadId,
                         name: name, memberIds: members, defaultResponder: policy, bulletin: bulletin,
-                        unread: false, createdAt: now, cwd: cwd)
+                        unread: false, createdAt: now, cwd: cwd, supportsScopedMessagePins: true)
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
         try await database.insertNativeRoom(room)
         return room

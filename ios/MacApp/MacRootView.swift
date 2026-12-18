@@ -193,6 +193,7 @@ struct MacStatusPillView: View {
 
 struct MacSidebarView: View {
     @EnvironmentObject private var session: MacSession
+    @State private var roomEdit: MacRoomEdit?
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
     #endif
@@ -261,7 +262,9 @@ struct MacSidebarView: View {
                             }
                             .tag(SidebarSelection.room(room.id))
                             .contextMenu {
-                                MacRoomMenuActions(room: room)
+                                if session.canOrganizeRoom(room) {
+                                    MacRoomMenuActions(room: room, edit: $roomEdit)
+                                }
                             }
                         }
                     } header: {
@@ -323,6 +326,9 @@ struct MacSidebarView: View {
                     .padding(.bottom, 8)
                     .accessibilityLabel("Fleet action finished: \(fleetNotice)")
             }
+        }
+        .sheet(item: $roomEdit) { edit in
+            MacRoomEditSheet(edit: edit)
         }
         .task(id: session.status.isConnected) {
             guard session.status.isConnected else { return }
@@ -490,38 +496,117 @@ struct MacThreadMenuActions: View {
     }
 }
 
-/// A room's section, and nothing else:  a room cannot be pinned or archived.
-struct MacRoomMenuActions: View {
+private struct MacRoomEdit: Identifiable {
+    enum Field { case name, section }
+    let id = UUID()
+    let room: Room
+    let field: Field
+    let route: UUID
+}
+
+private struct MacRoomMenuActions: View {
     @EnvironmentObject private var session: MacSession
     let room: Room
+    @Binding var edit: MacRoomEdit?
 
     var body: some View {
         let current = BotOrganize.normalizedSection(room.section)
+        let route = session.archiveRoute
+        if session.hasNativeRooms {
+            Button("Rename Room…", systemImage: "pencil") {
+                edit = MacRoomEdit(room: room, field: .name, route: route)
+            }
+        }
         Menu {
             Button("No Section") {
-                Task {
-                    await session.organizeRoom(
-                        room,
-                        section: nil,
-                        notice: "Took \(room.name) out of its section."
-                    )
-                }
+                Task { await session.moveRoom(room, section: nil, on: route) }
             }
             .disabled(current == nil)
             ForEach(session.sidebarSectionNames, id: \.self) { name in
                 Button(name) {
-                    Task {
-                        await session.organizeRoom(
-                            room,
-                            section: name,
-                            notice: "Moved \(room.name) to \(name)."
-                        )
-                    }
+                    Task { await session.moveRoom(room, section: name, on: route) }
                 }
                 .disabled(current == name)
             }
+            if session.hasNativeRooms {
+                Divider()
+                Button("New Section…", systemImage: "folder.badge.plus") {
+                    edit = MacRoomEdit(room: room, field: .section, route: route)
+                }
+            }
         } label: {
             Label("Move To Section", systemImage: "folder")
+        }
+    }
+}
+
+private struct MacRoomEditSheet: View {
+    @EnvironmentObject private var session: MacSession
+    @Environment(\.dismiss) private var dismiss
+    let edit: MacRoomEdit
+    @State private var text: String
+    @State private var saving = false
+    @State private var failure: String?
+    @FocusState private var focused: Bool
+
+    init(edit: MacRoomEdit) {
+        self.edit = edit
+        _text = State(initialValue: edit.field == .name ? edit.room.name : "")
+    }
+
+    private var value: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var limit: Int { edit.field == .name ? 100 : BotOrganize.sectionMaxLength }
+    private var canSave: Bool {
+        guard !saving, session.archiveRoute == edit.route, session.hasNativeRooms,
+              !value.isEmpty, !value.utf8.contains(0), value.utf16.count <= limit else { return false }
+        switch edit.field {
+        case .name: return value != edit.room.name
+        case .section: return value != BotOrganize.normalizedSection(edit.room.section)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(edit.field == .name ? "Rename Room" : "Move to New Section")
+                .font(.headline)
+            Text(edit.room.name).foregroundStyle(.secondary).lineLimit(2)
+            TextField(edit.field == .name ? "Room Name" : "Section Name", text: $text)
+                .focused($focused)
+                .disabled(saving)
+            if value.utf16.count > limit {
+                Text("Use a shorter name.").foregroundStyle(.red)
+            } else if let failure {
+                Text(failure).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(saving)
+                Button(edit.field == .name ? "Rename" : "Move") {
+                    let change: NativeRoomOrganizationChange = edit.field == .name ? .rename(value) : .section(value)
+                    saving = true
+                    failure = nil
+                    Task {
+                        defer { saving = false }
+                        do {
+                            try await session.organizeRoom(edit.room, change: change, on: edit.route)
+                            dismiss()
+                        } catch {
+                            failure = error.localizedDescription
+                        }
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSave)
+            }
+        }
+        .padding(24)
+        .frame(width: 380)
+        .interactiveDismissDisabled(saving)
+        .onAppear { focused = true }
+        .onChange(of: session.archiveRoute) { _, route in
+            if route != edit.route { dismiss() }
         }
     }
 }

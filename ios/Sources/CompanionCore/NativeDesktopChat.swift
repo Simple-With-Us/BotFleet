@@ -486,6 +486,12 @@ public struct NativeDesktopChat: Sendable {
         try await database.requireWritableDesktopThread(botId: botId, threadId: threadId)
     }
 
+    /// A window edits only the displayed Room.  All connected windows and
+    /// paired clients receive the authoritative settings after commit.
+    public func changeRoomOrganization(_ room: Room, change: NativeRoomOrganizationChange) async throws {
+        try await database.changeNativeRoomOrganization(room, change: change)
+    }
+
     public func setRoomMessagePin(roomId: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?) async throws {
         try await database.setNativeRoomMessagePin(
             roomId: roomId, threadId: threadId, pinnedMessageId: pinnedMessageId, expectedPinnedMessageId: expectedPinnedMessageId
