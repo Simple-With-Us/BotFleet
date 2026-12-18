@@ -1,5 +1,6 @@
 import CompanionCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MacBotSkillsSheet: View {
     let target: MacBotEditorTarget
@@ -11,6 +12,8 @@ struct MacBotSkillsSheet: View {
     @State private var expandedSkill: String?
     @State private var isWorking = false
     @State private var failure: String?
+    @State private var pickingFolder = false
+    @State private var importedName: String?
 
     var body: some View {
         let unavailable = session.botSkillsUnavailableReason(for: target)
@@ -33,6 +36,17 @@ struct MacBotSkillsSheet: View {
                     .foregroundStyle(.secondary)
             } else {
                 if let response {
+                    if session.canImportSkillFolder(for: target) {
+                        Button("Import Skill Folder…", systemImage: "folder.badge.plus") {
+                            pickingFolder = true
+                        }
+                        .disabled(isWorking || pickingFolder)
+                        if let importedName {
+                            Text("\(importedName) was imported and is off.\u{00A0} Open SKILL.md and review any warnings before enabling it.")
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     skillList(response)
                 } else if failure == nil {
                     ProgressView("Loading Skills…")
@@ -52,6 +66,14 @@ struct MacBotSkillsSheet: View {
         }
         .padding(20)
         .frame(width: 530)
+        .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let folder):
+                Task { await importFolder(folder) }
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled { failure = error.localizedDescription }
+            }
+        }
         .task {
             if session.botSkillsUnavailableReason(for: target) == nil { await load() }
         }
@@ -71,7 +93,9 @@ struct MacBotSkillsSheet: View {
                 .foregroundStyle(.orange)
         }
         if response.skills.isEmpty {
-            Text(SkillsDisplay.emptyCopy)
+            Text(session.canImportSkillFolder(for: target)
+                 ? "Choose the folder containing SKILL.md.\u{00A0} Only Markdown files are imported."
+                 : "This bot has no imported skills on its host.")
                 .foregroundStyle(.secondary)
         } else {
             ScrollView {
@@ -132,6 +156,24 @@ struct MacBotSkillsSheet: View {
         .padding(.vertical, 8)
     }
 
+    private func importFolder(_ folder: URL) async {
+        await perform {
+            guard session.canImportSkillFolder(for: target), response != nil else {
+                throw MacBotActionError.connectionChanged
+            }
+            let scoped = folder.startAccessingSecurityScopedResource()
+            defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+            // Even a lost acknowledgement may have installed a new skill.
+            // Never enable it based on text read before this attempt.
+            skillTexts.removeAll()
+            expandedSkill = nil
+            let imported = try await session.importSkillFolder(folder, for: target)
+            response?.skills.removeAll { $0.name == imported.name }
+            response?.skills.insert(imported, at: 0)
+            importedName = imported.name
+        }
+    }
+
     private func load() async {
         await perform {
             do {
@@ -181,6 +223,7 @@ struct MacBotSkillsSheet: View {
         guard !isWorking else { return }
         isWorking = true
         failure = nil
+        importedName = nil
         defer { isWorking = false }
         do {
             try await operation()

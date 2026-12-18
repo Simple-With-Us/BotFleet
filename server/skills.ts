@@ -21,7 +21,7 @@
 // CLI's own file tools — or its native .claude/skills discovery — read
 // them on demand.
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { NATIVE_SKILL_DIRS } from "../shared/skill-usage.ts";
@@ -274,7 +274,8 @@ export function installSkill(
   source: string,
   files: Array<{ path: string; content: string }>,
 ): SkillListing | { error: string } {
-  const skillMd = files.find((file) => file.path === "SKILL.md" || file.path.endsWith("/SKILL.md"));
+  const entryIndex = files.findIndex((file) => file.path === "SKILL.md" || file.path.endsWith("/SKILL.md"));
+  const skillMd = files[entryIndex];
   if (!skillMd) return { error: "no SKILL.md found at that location" };
   if (Buffer.byteLength(skillMd.content, "utf8") > SKILL_FILE_MAX_BYTES) {
     return { error: `SKILL.md is larger than ${SKILL_FILE_MAX_BYTES / 1024}KB` };
@@ -284,33 +285,53 @@ export function installSkill(
 
   // markdown-only v1: everything else is recorded as skipped, not written
   const prefix = skillMd.path.slice(0, skillMd.path.length - "SKILL.md".length);
-  const siblings = files.filter((file) => file !== skillMd && file.path.startsWith(prefix));
-  const markdown = siblings.filter(
-    (file) => file.path.toLowerCase().endsWith(".md") && Buffer.byteLength(file.content, "utf8") <= SKILL_FILE_MAX_BYTES,
-  );
-  const skippedFiles = siblings.filter((file) => !markdown.includes(file)).map((file) => file.path.slice(prefix.length));
+  const markdown: Array<{ name: string; content: string }> = [];
+  const skippedFiles: string[] = [];
+  const targets = new Set(["skill.md"]);
+  const deviceName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]) *\./i;
+  for (const [index, file] of files.entries()) {
+    if (index === entryIndex || !file.path.startsWith(prefix)) continue;
+    const name = file.path.slice(prefix.length);
+    const folded = name.toLowerCase();
+    // Only portable, single-level Markdown targets may be scanned and written.
+    if (!folded.endsWith(".md") || !/^[\w][\w .-]{0,199}\.md$/i.test(name) || deviceName.test(name) ||
+        Buffer.byteLength(file.content, "utf8") > SKILL_FILE_MAX_BYTES) {
+      skippedFiles.push(name);
+      continue;
+    }
+    if (targets.has(folded)) return { error: `ambiguous markdown names for ${name}` };
+    targets.add(folded);
+    markdown.push({ name, content: file.content });
+  }
+
+  const root = skillsDir(botId);
+  const existingRoot = lstatSync(root, { throwIfNoEntry: false });
+  if (existingRoot && !existingRoot.isDirectory()) return { error: "the skills folder is unavailable" };
+  const manifestFile = lstatSync(manifestPath(botId), { throwIfNoEntry: false });
+  if (manifestFile && (!manifestFile.isFile() || manifestFile.nlink !== 1)) {
+    return { error: "the skills manifest is unavailable" };
+  }
+  const { manifest, status } = readSkillManifest(botId);
+  if (status === "corrupt") return { error: "the skills manifest needs repair before importing" };
+  if (manifest[parsed.name]) return { error: `a skill named "${parsed.name}" is already imported — remove it first` };
 
   const warnings = [
     ...scanSkillText(skillMd.content),
-    ...markdown.flatMap((file) => scanSkillText(file.content).map((w) => `${file.path.slice(prefix.length)}: ${w}`)),
+    ...markdown.flatMap((file) => scanSkillText(file.content).map((w) => `${file.name}: ${w}`)),
   ];
-
-  const manifest = readManifest(botId);
-  if (manifest[parsed.name]) return { error: `a skill named "${parsed.name}" is already imported — remove it first` };
-
-  const dir = join(skillsDir(botId), parsed.name);
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(dir, "SKILL.md"), skillMd.content, { mode: 0o600 });
-  for (const file of markdown) {
-    const relative = file.path.slice(prefix.length);
-    // same gate as the skill name: single-level markdown files only in v1
-    if (!/^[\w][\w .-]{0,199}\.md$/i.test(relative)) {
-      skippedFiles.push(relative);
-      continue;
+  const dir = join(root, parsed.name);
+  // A missing manifest entry does not prove a folder is safe to replace.
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+      return { error: "that skill folder already exists" };
     }
-    writeFileSync(join(dir, relative), file.content, { mode: 0o600 });
+    throw error;
   }
+  writeFileSync(join(dir, "SKILL.md"), skillMd.content, { mode: 0o600, flag: "wx" });
+  for (const file of markdown) writeFileSync(join(dir, file.name), file.content, { mode: 0o600, flag: "wx" });
 
   const entry: SkillManifestEntry = {
     description: parsed.description,
