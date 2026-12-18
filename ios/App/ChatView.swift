@@ -2433,6 +2433,7 @@ struct MessageRow: View {
     @State private var showingRecordingReview = false
     @State private var recordingCorrection = ""
     @State private var recordingComment = ""
+    @State private var replyMarkdownDocument: ReplyMarkdownDocument?
 
     private static let reactionChoices = ["👍", "❤️", "😂", "🎉", "👀"]
 
@@ -2733,6 +2734,9 @@ struct MessageRow: View {
                     UIPasteboard.general.string = text
                 }
             }
+            if ReplyMarkdownDocument.canSave(message) {
+                Button("Save as Markdown", systemImage: "square.and.arrow.down", action: saveReplyMarkdown)
+            }
             // Pins, reactions and retries all write against the thread on
             // screen, which a viewed thread is not allowed to be. Copying
             // and the timestamp stay, because they write nothing.
@@ -2771,6 +2775,13 @@ struct MessageRow: View {
                 }
             }
         }
+        .accessibilityActions {
+            if ReplyMarkdownDocument.canSave(message) {
+                Button("Save as Markdown", action: saveReplyMarkdown)
+            }
+        }
+        .replyMarkdownExporter(document: $replyMarkdownDocument)
+        .onChange(of: session.chatRouteGeneration) { _, _ in replyMarkdownDocument = nil }
         .sheet(isPresented: $showingRecordingReview) {
             NavigationStack {
                 Form {
@@ -2816,6 +2827,11 @@ struct MessageRow: View {
         } message: {
             Text("This creates a new version and continues from there.")
         }
+    }
+
+    private func saveReplyMarkdown() {
+        guard replyMarkdownDocument == nil else { return }
+        replyMarkdownDocument = ReplyMarkdownDocument(message: message)
     }
 
     @ViewBuilder
