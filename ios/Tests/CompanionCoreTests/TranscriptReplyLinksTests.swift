@@ -53,7 +53,9 @@ final class TranscriptReplyLinksTests: XCTestCase {
         tool.kind = .activity
         var command = source
         command.command = MessageCommand(id: "compact", name: "compact", source: "fixture", role: "user")
-        for unavailable in [queued, optimistic, tool, command] {
+        var card = source
+        card.card = OptionCard(title: "Action", subtitle: "", options: ["Choose"])
+        for unavailable in [queued, optimistic, tool, command, card] {
             XCTAssertNil(TranscriptReplyLinks(visible: [unavailable, reply], chronological: false).link(for: reply))
         }
 
@@ -172,6 +174,10 @@ final class TranscriptReplyLinksTests: XCTestCase {
         for hidden in [fixtureValue, "private.pdf", "pasted-text", "hidden payload", "example.test", "<b>", "\u{202E}"] {
             XCTAssertFalse(excerpt.contains(hidden), excerpt)
         }
+        let styledKey = row(source.id, text: "**API_TOKEN**=\(fixtureValue)")
+        let styled = try XCTUnwrap(TranscriptReplyLinks(visible: [styledKey, reply], chronological: false).link(for: reply)?.excerpt)
+        XCTAssertTrue(styled.contains("redacted"))
+        XCTAssertFalse(styled.contains(fixtureValue))
 
         let family = "👩‍👩‍👧‍👦"
         let unicodeSource = row(source.id, text: String(repeating: family, count: 120))
@@ -187,6 +193,9 @@ final class TranscriptReplyLinksTests: XCTestCase {
         let attachment = row("source", text: #"<attached-file path="/fixture/private.pdf" />"#)
         XCTAssertEqual(TranscriptReplyLinks(visible: [attachment, reply], chronological: false).link(for: reply)?.excerpt,
                        "Attachment")
+        var audio = row("source", text: "")
+        audio.recording = IncomingRecording(path: "/fixture/private.wav", transcript: "Undisplayed recording transcript")
+        XCTAssertEqual(TranscriptReplyLinks(visible: [audio, reply], chronological: false).link(for: reply)?.excerpt, "Recording")
         let large = row("source", text: String(repeating: "x", count: 40_000))
         XCTAssertEqual(TranscriptReplyLinks(visible: [large, reply], chronological: false).link(for: reply)?.excerpt,
                        "Long Message")

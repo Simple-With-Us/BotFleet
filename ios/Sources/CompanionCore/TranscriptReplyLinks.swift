@@ -186,21 +186,24 @@ public struct TranscriptReplyLinks: Sendable {
         // A complete, bounded body keeps truncation from exposing the prefix of a credential or attachment tag.
         guard text.utf8.prefix(bodyLimit + 1).count <= bodyLimit else { return recording ? "Recording" : "Long Message" }
         let redacted = Redact.redactSecretsInText(text)
-        let attachments = ChatAttachments.split(redacted)
-        var plain = removingTail(of: attachments.display, from: opaqueMarkup)
+        let attachments = redacted.contains("<attached-") ? ChatAttachments.split(redacted) : nil
+        var plain = removingTail(of: attachments?.display ?? redacted, from: opaqueMarkup)
         plain = htmlTags.stringByReplacingMatches(in: plain, range: fullRange(of: plain), withTemplate: " ")
         plain = removingTail(of: plain, from: openTag)
         plain = markdownLinks.stringByReplacingMatches(in: plain, range: fullRange(of: plain), withTemplate: "$1")
         plain = markdownPrefixes.stringByReplacingMatches(in: plain, range: fullRange(of: plain), withTemplate: "")
-        let cleaned = plain.unicodeScalars.split { scalar in
+        let flattened = plain.unicodeScalars.split { scalar in
             CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar.properties.generalCategory == .control
                 || (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
         }.map(String.init).joined(separator: " ")
-        guard !cleaned.isEmpty else {
+        guard !flattened.isEmpty else {
             if recording { return "Recording" }
-            return attachments.files.isEmpty && attachments.images.isEmpty ? nil : "Attachment"
+            if let attachments, !attachments.files.isEmpty || !attachments.images.isEmpty { return "Attachment" }
+            return nil
         }
 
+        // Removing formatting can expose an assignment that the initial pass could not recognize.
+        let cleaned = Redact.redactSecretsInText(flattened)
         let prefix = cleaned.prefix(excerptLimit)
         if prefix.endIndex == cleaned.endIndex && prefix.utf8.count <= excerptLimit * 4 { return String(prefix) }
         var excerpt = ""
