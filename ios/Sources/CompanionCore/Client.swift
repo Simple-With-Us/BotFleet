@@ -2929,6 +2929,37 @@ public struct CompanionClient: Sendable {
 
     // MARK: - Skills
 
+    #if os(macOS)
+    /// A paired connection must never be given a path on this computer,
+    /// even if a saved route points back to loopback.
+    public var canImportLocalSkillFolder: Bool {
+        guard token == nil, gateCredential == nil, connection.pairedHostKind == nil,
+              connection.bridge == nil, let base = connection.baseURL, base.scheme == "http",
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+              let address = base.host, hostOrigin?.contains(base) != false else { return false }
+        let host = Connection.urlHost(address)
+        return (host == "127.0.0.1" || host == "[::1]") && host == connection.host
+    }
+
+    public func importLocalSkillFolder(botId: String, folder: URL) async throws -> SkillListing {
+        guard canImportLocalSkillFolder, botId.utf8.count <= 128, BotOrganize.isMessageId(botId) else {
+            throw APIError.transport("Select a bot on this Mac’s local harness.")
+        }
+        let path = try LocalSkillFolderReceipt.folderPath(folder)
+        var request = try makeRequest("POST", "/api/bots/\(botId)/skills", body: ["folder": path])
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        try Task.checkCancellation()
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 201, http.url == request.url,
+              let receipt = try? JSONDecoder().decode(LocalSkillFolderReceipt.self, from: data),
+              let installed = receipt.verified(for: path) else {
+            throw APIError.transport("Couldn’t confirm the import.\u{00A0} Refresh the skill list before trying again.")
+        }
+        return installed
+    }
+    #endif
+
     /// A bot's imported skills.
     public func botSkills(botId: String) async throws -> SkillsResponse {
         try await send(try makeRequest("GET", "/api/bots/\(botId)/skills"), as: SkillsResponse.self)
