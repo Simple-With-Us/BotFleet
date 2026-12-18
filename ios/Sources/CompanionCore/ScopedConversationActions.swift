@@ -117,7 +117,7 @@ public enum ScopedConversationActions {
     }
 
     private static func isPlainStarter(_ row: Message) -> Bool {
-        guard row.role == .user, row.kind == .text, row.steered != true, row.command == nil,
+        guard row.role == .user, row.kind == .text, row.queueId == nil, row.steered != true, row.command == nil,
               row.automationSource == nil, row.comm == nil, row.from == nil, row.card == nil, row.tool == nil,
               !hasAttachmentPayload(row), let text = row.text,
               WebhookMessageView.parse(text) == nil, ImessageMessageView.parse(text) == nil else { return false }

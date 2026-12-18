@@ -94,6 +94,24 @@ final class ScopedConversationActionsTests: XCTestCase {
         XCTAssertNotNil(blocked.edit(earlier.id))
     }
 
+    func testDrainedBatchDoesNotOfferEditingOrRerunningItsLastRow() throws {
+        var first = user("first", "Review this\n<attached-file path=\"/fixture/example.pdf\" />")
+        first.queueId = "queue-first"
+        var last = user("last", "Then consider this", parent: first.id)
+        last.queueId = "queue-last"
+        let answer = reply("answer", parent: last.id)
+        let error = failure("error", parent: last.id)
+        let completed = try XCTUnwrap(ScopedConversationActions.Branch(
+            visible: [first, last, answer], expectedLeafID: answer.id
+        ))
+        let failed = try XCTUnwrap(ScopedConversationActions.Branch(
+            visible: [first, last, error], expectedLeafID: error.id
+        ))
+        XCTAssertNil(completed.edit(last.id))
+        XCTAssertNil(completed.regenerate)
+        XCTAssertNil(failed.retry)
+    }
+
     func testAttachmentsAndStructuredFileFeedbackAreNeverEditableOrRetried() throws {
         let feedback = try JSONDecoder().decode(Message.self, from: Data("""
         {
