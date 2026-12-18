@@ -690,8 +690,13 @@ struct ChatView: View {
         _ action: Session.ConversationAction, in target: Session.ConversationActionTarget, editID: UUID?
     ) {
         guard isChatVisible, conversationOperationID == nil else { return }
-        guard session.transcriptTarget(for: current, threadID: displayedThreadId) == target.transcript else {
-            if editID != nil { conversationEditError = "The conversation changed.\u{00A0} You can still copy your edit." }
+        guard session.transcriptTarget(for: current, threadID: displayedThreadId) == target.transcript,
+              session.isCurrentConversationActionTarget(target) else {
+            if editID != nil {
+                conversationEditError = "The conversation changed.\u{00A0} You can still copy your edit."
+            } else {
+                session.recordActionError(Session.staleConversationAction)
+            }
             return
         }
         let attempt: ConversationAttempt
@@ -2624,17 +2629,13 @@ struct MessageRow: View {
         return session.state.pendingQueued[tid]?.first(where: { $0.queueId == message.id })?.delivery
     }
 
-    private var versions: [Message] {
-        session.state.versions(of: message, inThread: tid)
-    }
-
     private var canEditConversationMessage: Bool {
         guard let actions = conversationActions else { return false }
         return actions.target.scoped ? actions.branch?.edit(message.id) != nil : Session.offersLegacyConversationEdit(message)
     }
 
     private func canShowVersion(_ destination: Message, actions: Session.ConversationActionControls) -> Bool {
-        actions.isIdle && (!actions.target.scoped || actions.branch?.canSwitchVersion(from: message.id, to: destination) == true)
+        !actions.target.scoped || actions.branch?.canSwitchVersion(from: message.id, to: destination) == true
     }
 
     /// This message is the chat's pinned one.
@@ -2864,34 +2865,41 @@ struct MessageRow: View {
                 }
             }
 
-            if !readOnly, let actions = conversationActions, !actions.target.scoped || actions.branch != nil,
-               versions.count > 1, let index = versions.firstIndex(where: { $0.id == message.id }) {
-                let previous = index > 0 ? versions[index - 1] : nil
-                let next = index + 1 < versions.count ? versions[index + 1] : nil
-                HStack(spacing: 8) {
-                    Button {
-                        guard let previous, canShowVersion(previous, actions: actions) else { return }
-                        onConversationAction?(.version(sourceID: message.id, destinationID: previous.id), actions.target)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .accessibilityHidden(true)
-                    }
-                    .disabled(previous.map { !canShowVersion($0, actions: actions) } ?? true)
-                    .accessibilityLabel("Previous Version")
-                    Text("\(index + 1) of \(versions.count)")
-                    Button {
-                        guard let next, canShowVersion(next, actions: actions) else { return }
-                        onConversationAction?(.version(sourceID: message.id, destinationID: next.id), actions.target)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .accessibilityHidden(true)
-                    }
-                    .disabled(next.map { !canShowVersion($0, actions: actions) } ?? true)
-                    .accessibilityLabel("Next Version")
-                }
-                .font(.scaled(12, weight: .medium, relativeTo: .caption))
-                .foregroundStyle(Color.secondary)
+            if !readOnly, let actions = conversationActions, !actions.target.scoped || actions.branch != nil {
+                versionControls(actions)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func versionControls(_ actions: Session.ConversationActionControls) -> some View {
+        let versions = session.state.versions(of: message, inThread: tid)
+        if versions.count > 1, let index = versions.firstIndex(where: { $0.id == message.id }) {
+            let previous = index > 0 ? versions[index - 1] : nil
+            let next = index + 1 < versions.count ? versions[index + 1] : nil
+            HStack(spacing: 8) {
+                Button {
+                    guard let previous, canShowVersion(previous, actions: actions) else { return }
+                    onConversationAction?(.version(sourceID: message.id, destinationID: previous.id), actions.target)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .accessibilityHidden(true)
+                }
+                .disabled(previous.map { !canShowVersion($0, actions: actions) } ?? true)
+                .accessibilityLabel("Previous Version")
+                Text("\(index + 1) of \(versions.count)")
+                Button {
+                    guard let next, canShowVersion(next, actions: actions) else { return }
+                    onConversationAction?(.version(sourceID: message.id, destinationID: next.id), actions.target)
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .accessibilityHidden(true)
+                }
+                .disabled(next.map { !canShowVersion($0, actions: actions) } ?? true)
+                .accessibilityLabel("Next Version")
+            }
+            .font(.scaled(12, weight: .medium, relativeTo: .caption))
+            .foregroundStyle(Color.secondary)
         }
     }
 
@@ -2992,14 +3000,14 @@ struct MessageRow: View {
                     Button("Edit and Retry", systemImage: "pencil") {
                         onEditConversationMessage?(actions.target, message)
                     }
-                    .disabled(!actions.isIdle || actions.isOff)
+                    .disabled(actions.isOff)
                 }
                 if let actions = conversationActions, let regenerate = actions.branch?.regenerate,
                    regenerate.anchorID == message.id {
                     Button("Regenerate", systemImage: "arrow.clockwise") {
                         onConversationAction?(.rerun(regenerate), actions.target)
                     }
-                    .disabled(!actions.isIdle || actions.isOff)
+                    .disabled(actions.isOff)
                 }
             }
 
@@ -3127,7 +3135,7 @@ struct MessageRow: View {
                 }
                 .font(.scaled(12, weight: .medium, relativeTo: .caption))
                 .buttonStyle(.bordered)
-                .disabled(!actions.isIdle || actions.isOff)
+                .disabled(actions.isOff)
             }
         case .screen:
             ScreenShot(threadId: tid, message: message)

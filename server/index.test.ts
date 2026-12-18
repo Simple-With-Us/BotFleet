@@ -4666,6 +4666,12 @@ describe("harness HTTP API", () => {
       const mixed = await api("POST", edit, { scope, text: "Unscoped fallback" });
       expect(mixed.status).toBe(400);
       expect((await api("POST", edit, { scope, typo: true })).status).toBe(400);
+      for (const body of [{ text: 123 }, { text: "Legacy", typo: true }]) {
+        expect((await api("POST", edit, body)).status).toBe(400);
+      }
+      for (const body of [{ messageId: 123 }, { messageId: source.id, typo: true }]) {
+        expect((await api("POST", `${path}/active-branch`, body)).status).toBe(400);
+      }
       const change = {
         threadId: bot.threadId, expectedActiveLeafId: current.activeLeafId,
         requestId: crypto.randomUUID(), messageId: source.id,

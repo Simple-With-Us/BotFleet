@@ -585,7 +585,7 @@ export interface ConversationActionKey {
   fingerprint: string;
 }
 
-const ConversationActionReceipt = z.object({ fingerprint: z.string(), leafId: z.string() });
+const ConversationActionReceipt = z.strictObject({ fingerprint: z.string(), leafId: z.string() });
 
 export function readConversationActionReceipt(threadId: string, requestId: string) {
   const row = db().prepare(`

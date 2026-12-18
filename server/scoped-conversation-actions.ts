@@ -24,11 +24,10 @@ const editScope = z.strictObject({
 });
 const switchScope = z.strictObject({ scope: z.strictObject({ ...key, messageId: id }) });
 
-// Route by presence before validation so a malformed scoped request can never
-// fall through to a legacy edit or switch that lacks the active-leaf guard.
-export function hasConversationScope(body: unknown): boolean {
-  return typeof body === "object" && body !== null && Object.hasOwn(body, "scope");
-}
+// Both alternatives are strict, so a malformed scoped request cannot fall
+// through to a legacy edit or switch that lacks the active-leaf guard.
+export const conversationEditBody = z.union([editScope, z.strictObject({ text: z.string().trim().min(1) })]);
+export const activeBranchBody = z.union([switchScope, z.strictObject({ messageId: z.string().min(1) })]);
 
 type BranchScope = z.infer<typeof editScope>["scope"];
 type Refusal = { status: number; body: { error: string; code?: string } };
@@ -208,19 +207,30 @@ export async function runScopedConversationAction(
     : path.slice(0, path.indexOf(source)).find((row) => row.id === source.replyToId && row.kind === "text" && settled(row));
   if (source.replyToId && !replyTo) return failure(409, "The original quoted message is unavailable on this branch.");
   let leafId: string | undefined;
-  await deps.start({
-    botId, threadId, text, source, replyTo,
-    commit: () => {
-      if (leafId || store.bot(botId)?.threadId !== threadId || store.activeLeaf(threadId) !== expectedActiveLeafId) {
-        throw Object.assign(new Error(changed), { status: 409 });
-      }
-      markRewound();
-      const message = store.branchMessage(threadId, source.id, text, token);
-      if (!message) throw Object.assign(new Error("That message is unavailable."), { status: 409 });
-      leafId = message.id;
-      return message;
-    },
-  });
+  try {
+    await deps.start({
+      botId, threadId, text, source, replyTo,
+      commit: () => {
+        if (leafId || store.bot(botId)?.threadId !== threadId || store.activeLeaf(threadId) !== expectedActiveLeafId) {
+          throw Object.assign(new Error(changed), { status: 409 });
+        }
+        markRewound();
+        const message = store.branchMessage(threadId, source.id, text, token);
+        if (!message) throw Object.assign(new Error("That message is unavailable."), { status: 409 });
+        leafId = message.id;
+        return message;
+      },
+    });
+  } catch (error) {
+    // Once the fork is durable the same request ID replays that acceptance.
+    // A provider failure after this point must never invite a second fork.
+    if (leafId) return accepted(threadId, leafId, false);
+    const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
+    if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status < 600) {
+      return failure(status, status === 409 ? changed : "The bot could not start this turn.");
+    }
+    return failure(500, "The bot could not start this turn.");
+  }
   if (!leafId) return failure(500, "The conversation action could not be saved.");
   return accepted(threadId, leafId, false);
 }

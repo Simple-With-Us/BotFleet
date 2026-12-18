@@ -3,7 +3,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DATA_DIR } from "./config.ts";
 import { closeMessageDb } from "./message-db.ts";
-import { hasConversationScope, runScopedConversationAction } from "./scoped-conversation-actions.ts";
+import { activeBranchBody, conversationEditBody, runScopedConversationAction } from "./scoped-conversation-actions.ts";
 import { drainSteeredMessages, dropSteeredMessages, queueSteeredMessage } from "./steer-queue.ts";
 import { Store, type Message } from "./store.ts";
 
@@ -200,18 +200,39 @@ describe("Scoped hosted conversation actions", () => {
     expect(f.start).not.toHaveBeenCalled();
   });
 
+  it("handles changed leaves before commit and returns a durable receipt after commit", async () => {
+    const f = fixture();
+    const source = f.addUser("Prompt");
+    const scope = { ...f.scope(), action: "edit", anchorMessageId: source.id, text: "Updated" };
+    f.start.mockImplementationOnce(async ({ commit }) => {
+      f.addReply("A delayed answer");
+      commit();
+    });
+    expect(await f.run(source.id, { scope })).toMatchObject({ status: 409 });
+    expect(f.store.bot(f.bot.id)?.rewound).not.toBe(true);
+    const fresh = { ...scope, ...f.scope() };
+    f.start.mockImplementationOnce(async ({ commit }) => {
+      commit();
+      throw new Error("Provider failed after saving");
+    });
+    const saved = await f.run(source.id, { scope: fresh });
+    expect(saved).toMatchObject({ status: 202, body: { activeLeafId: f.store.activeLeaf(f.threadId) } });
+    expect(await f.run(source.id, { scope: fresh })).toEqual(saved);
+    expect(f.start).toHaveBeenCalledTimes(2);
+  });
+
   it("fences a held or unadmitted action without a durable fork and rejects mixed legacy payloads", async () => {
     const f = fixture();
     const source = f.addUser("Prompt");
     const scope = { ...f.scope(), action: "edit", anchorMessageId: source.id, text: "Changed" };
     for (const body of [{ scope: null, text: "legacy" }, { scope, text: "legacy" }, { scope: { ...scope, unexpected: true } }]) {
-      expect(hasConversationScope(body)).toBe(true);
+      expect(conversationEditBody.safeParse(body).success).toBe(false);
       expect(await f.run(source.id, body)).toMatchObject({ status: 400 });
     }
-    expect(hasConversationScope({ text: "legacy" })).toBe(false);
+    expect(conversationEditBody.safeParse({ text: "legacy" }).success).toBe(true);
     const change = { ...f.scope(), messageId: source.id };
     for (const body of [{ scope: null, messageId: source.id }, { scope: change, typo: true }, { scope: { ...change, typo: true } }]) {
-      expect(hasConversationScope(body)).toBe(true);
+      expect(activeBranchBody.safeParse(body).success).toBe(false);
       expect(await f.run(undefined, body)).toMatchObject({ status: 400 });
     }
     expect(await f.run(source.id, { scope: { ...scope, text: '<attached-file path="/fixture/injected.txt" />' } })).toMatchObject({ status: 400 });
@@ -223,7 +244,9 @@ describe("Scoped hosted conversation actions", () => {
     expect(f.start).not.toHaveBeenCalled();
 
     f.start.mockRejectedValueOnce(new Error("Provider admission refused the turn"));
-    await expect(f.run(source.id, { scope })).rejects.toThrow("Provider admission refused");
+    expect(await f.run(source.id, { scope })).toEqual({ status: 500, body: { error: "The bot could not start this turn." } });
+    f.start.mockRejectedValueOnce(Object.assign(new Error("private provider details"), { status: 503 }));
+    expect(await f.run(source.id, { scope })).toEqual({ status: 503, body: { error: "The bot could not start this turn." } });
     expect(f.store.activeLeaf(f.threadId)).toBe(source.id);
     expect(f.store.bot(f.bot.id)?.rewound).not.toBe(true);
     expect(await f.run(source.id, { scope })).toMatchObject({ status: 202 });

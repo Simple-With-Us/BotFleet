@@ -118,7 +118,7 @@ import {
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
 import { messageAttachmentRequest, serveMessageAttachment } from "./message-attachments.ts";
-import { hasConversationScope, runScopedConversationAction } from "./scoped-conversation-actions.ts";
+import { activeBranchBody, conversationEditBody, runScopedConversationAction } from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
@@ -7626,9 +7626,12 @@ async function startTurn(
   else if (opts?.automationSource === "job") markUnattended(bot.id, "job");
   // a person typing into this bot ends the unattended window immediately
   else if (opts?.automationSource === undefined && !opts?.commsDepth && !opts?.cardContinuation) {
-    clearUnattended(bot.id);
-    // and refills this thread's job wakes (server/jobs/wake.ts)
-    jobWakes.ownerMessage(threadId);
+    // A scoped edit becomes an owner message only after admission and the
+    // active-leaf comparison both succeed.
+    if (!opts?.commitConversationFork) {
+      clearUnattended(bot.id);
+      jobWakes.ownerMessage(threadId);
+    }
   }
   // A scheduled or manual routine run is nobody's continuation: a job wake's
   // mark has nothing left to protect once that wake has ended, and must not
@@ -7829,7 +7832,12 @@ async function startTurn(
   // Auto-delivered instructions are stored as role=system so iOS/desktop
   // never paint a blue user bubble.  The model still receives them as the
   // turn prompt via transcriptPromptRole.
-  let userMessage = opts?.userMessage ?? opts?.commitConversationFork?.();
+  let userMessage = opts?.userMessage;
+  if (!userMessage && opts?.commitConversationFork) {
+    userMessage = opts.commitConversationFork();
+    clearUnattended(bot.id);
+    jobWakes.ownerMessage(threadId);
+  }
   if (!userMessage && opts?.command) {
     // What the person ran, drawn as a chip rather than a bubble and kept out of
     // the conversation the model is shown.
@@ -18036,15 +18044,16 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     m = path.match(/^\/api\/bots\/([\w-]+)\/messages\/([\w-]+)\/edit$/);
     if (m && method === "POST") {
       const messageId = m[2];
-      const body = await readBody(req);
-      if (hasConversationScope(body)) {
+      const parsed = conversationEditBody.safeParse(await readBody(req));
+      if (!parsed.success) return json(res, 400, { error: "Invalid edit request." });
+      const body = parsed.data;
+      if ("scope" in body) {
         const reply = await runScopedConversationAction(scopedConversationActions, m[1], messageId, body);
         return json(res, reply.status, reply.body);
       }
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
-      const text = String(body.text ?? "").trim();
-      if (!text) return json(res, 400, { error: "text required" });
+      const text = body.text;
       // An edit forks the transcript before it dispatches, so refuse an Off bot
       // first rather than leave a branch behind a turn that cannot start.
       if (botIsOff(bot)) return json(res, 409, { error: BOT_OFF_REFUSAL, code: BOT_OFF_CODE });
@@ -18081,15 +18090,17 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // switch which fork of the conversation is visible (no new turn)
     m = path.match(/^\/api\/bots\/([\w-]+)\/active-branch$/);
     if (m && method === "POST") {
-      const body = await readBody(req);
-      if (hasConversationScope(body)) {
+      const parsed = activeBranchBody.safeParse(await readBody(req));
+      if (!parsed.success) return json(res, 400, { error: "Invalid branch selection." });
+      const body = parsed.data;
+      if ("scope" in body) {
         const reply = await runScopedConversationAction(scopedConversationActions, m[1], undefined, body);
         return json(res, reply.status, reply.body);
       }
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
       if (bot.busy) return json(res, 409, { error: "the bot is working — stop it before switching versions" });
-      const leaf = store.setActiveLeaf(bot.threadId, String(body.messageId ?? ""));
+      const leaf = store.setActiveLeaf(bot.threadId, body.messageId);
       if (!leaf) return json(res, 404, { error: "no such message" });
       // provider sessions still hold the other branch — next turn replays
       store.patchBot(bot.id, { rewound: true });
