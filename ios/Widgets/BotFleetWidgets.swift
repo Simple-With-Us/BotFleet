@@ -203,9 +203,19 @@ private struct AnswerButtons: View {
            let requestId = context.state.requestId, !requestId.isEmpty, !context.state.options.isEmpty {
             let options = backgroundChoices(context.state.options, isPermission: context.state.isPermission)
             if let pairingId = context.attributes.approvalPairingId, !pairingId.isEmpty, !options.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    choices(options, requestId: requestId, pairingId: pairingId)
-                    openForDetails
+                if context.state.isPermission,
+                   context.state.line.isEmpty || context.state.line.hasSuffix("…") || context.state.line.utf8.count > 384 {
+                    HStack(spacing: 8) {
+                        openForDetails
+                        if options.contains("Deny") {
+                            choices(["Deny"], requestId: requestId, pairingId: pairingId)
+                        }
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        choices(options, requestId: requestId, pairingId: pairingId)
+                        openForDetails
+                    }
                 }
             } else {
                 openForDetails

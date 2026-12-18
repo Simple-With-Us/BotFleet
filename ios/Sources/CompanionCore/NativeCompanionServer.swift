@@ -114,6 +114,7 @@ public struct CompanionHTTPResponse: Sendable, Equatable {
     public let statusCode: Int
     public let headers: [String: String]
     public let body: Data
+    fileprivate var windowAuthorization: NativeApprovalAuthorization?
 
     public init(
         statusCode: Int,
@@ -123,6 +124,16 @@ public struct CompanionHTTPResponse: Sendable, Equatable {
         self.statusCode = statusCode
         self.headers = headers
         self.body = body
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.statusCode == rhs.statusCode && lhs.headers == rhs.headers && lhs.body == rhs.body
+    }
+
+    fileprivate func requiringWindowAuthorization(_ authorization: NativeApprovalAuthorization?) -> Self {
+        var response = self
+        response.windowAuthorization = authorization
+        return response
     }
 
     public var bodyString: String {
@@ -744,18 +755,38 @@ public actor NativeCompanionServer {
     private var bots: [CompanionBotRecord]
     private var apnsProvider: NativeAPNsProvider?
     private let approvalRelay: NativeMacApprovalRelay?
+    private let windowApprovalAccess = NativeWindowApprovalAccess()
     private var linkingApprovals: [String: UUID] = [:]
     private let apnsTransport: APNsTransport
     private var interruptedThreadIds: Set<String> = []
     private let streamId: String = String(UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(12))
     private var lastEventSeq: Int = 0
-    private var sseReplayBuffer: [(seq: Int, frame: String)] = []
-    /// One live SSE subscription.  `deviceId` is the paired device whose
-    /// credential opened the stream (`nil` for an in-process `subscribeSSE()`
-    /// caller), so revoking a device can finish exactly its streams.
+    private var sseReplayBuffer: [SSEFrame] = []
+
+    struct SSEFrame: Sendable {
+        let seq: Int
+        fileprivate let value: String
+        fileprivate var window: (audience: NativeWindowApprovalAccess.Audience, noop: String)?
+
+        /// Schedule the write while the captured audience still permits it.
+        func deliver(to deviceID: String?, _ write: (String) -> Void) {
+            guard let window else { write(value); return }
+            if let deviceID, window.audience.deliver(to: deviceID, { write(value) }) { return }
+            write(window.noop)
+        }
+
+        fileprivate func rendered(to deviceID: String?) -> String {
+            var rendered = ""
+            deliver(to: deviceID) { rendered = $0 }
+            return rendered
+        }
+    }
+
+    /// The device identity lets revocation finish just that pairing's streams.
     private struct SSESubscriber {
         let deviceId: String?
-        let continuation: AsyncStream<String>.Continuation
+        let yield: (SSEFrame) -> Void
+        let finish: () -> Void
     }
     private var sseContinuationById: [UUID: SSESubscriber] = [:]
 
@@ -915,6 +946,7 @@ public actor NativeCompanionServer {
         // A competing attach could have won while observer registration suspended.
         if let nativeChat { return nativeChat === broker }
         nativeChat = broker
+        await broker.setWindowApprovalAccess(windowApprovalAccess)
         nativeChatObserver = Task { [weak self] in
             for await event in events {
                 guard !Task.isCancelled else { return }
@@ -924,7 +956,10 @@ public actor NativeCompanionServer {
         return true
     }
 
-    deinit { nativeChatObserver?.cancel() }
+    deinit {
+        windowApprovalAccess.setLinkedDevices([])
+        nativeChatObserver?.cancel()
+    }
 
     // MARK: - Security Helpers
 
@@ -1206,11 +1241,15 @@ public actor NativeCompanionServer {
         }
         // Hold both gates across the single persisted revocation. A failed
         // write leaves the registry and both outstanding authorizations valid.
+        func revokeWindowAccess() -> Bool {
+            windowApprovalAccess.authorization(for: id)?.revoke(ifPersisted: persistRevocation) ?? persistRevocation()
+        }
         func revokeApprovalAccess() -> Bool {
-            approvalAuthorizations[id]?.revoke(ifPersisted: persistRevocation) ?? persistRevocation()
+            approvalAuthorizations[id]?.revoke(ifPersisted: revokeWindowAccess) ?? revokeWindowAccess()
         }
         let revoked = profileAuthorizations[id]?.revoke(ifPersisted: revokeApprovalAccess) ?? revokeApprovalAccess()
         guard revoked else { return false }
+        windowApprovalAccess.install(nil, for: id)
         linkingApprovals[id] = nil
         profileAuthorizations.removeValue(forKey: id)
         approvalAuthorizations.removeValue(forKey: id)
@@ -1227,7 +1266,7 @@ public actor NativeCompanionServer {
         let doomed = sseContinuationById.filter { $0.value.deviceId == deviceId }
         for (id, subscriber) in doomed {
             sseContinuationById.removeValue(forKey: id)
-            subscriber.continuation.finish()
+            subscriber.finish()
         }
     }
 
@@ -1365,7 +1404,7 @@ public actor NativeCompanionServer {
         return .valid(seq)
     }
 
-    private func makeSSEHandshake(sinceSeq: Int?) -> (helloFrame: String, replayedFrames: [String]) {
+    private func makeSSEHandshake(sinceSeq: Int?) -> (helloFrame: SSEFrame, replayedFrames: [SSEFrame]) {
         let resumed = sinceSeq != nil &&
             sinceSeq! <= lastEventSeq &&
             (sseReplayBuffer.isEmpty ? sinceSeq! == lastEventSeq : sseReplayBuffer[0].seq <= sinceSeq! + 1)
@@ -1379,12 +1418,10 @@ public actor NativeCompanionServer {
         let jsonData = (try? encoder.encode(hello)) ??
             Data("{\"cursor\":\"\(streamId):\(lastEventSeq)\",\"kind\":\"hello\",\"resumed\":false}".utf8)
         let jsonText = String(data: jsonData, encoding: .utf8) ?? "{}"
-        let helloFrame = "data: \(jsonText)\n\n"
-        var replayedFrames: [String] = []
+        let helloFrame = SSEFrame(seq: lastEventSeq, value: "data: \(jsonText)\n\n")
+        var replayedFrames: [SSEFrame] = []
         if resumed, let sinceSeq {
-            replayedFrames = sseReplayBuffer
-                .filter { $0.seq > sinceSeq }
-                .map(\.frame)
+            replayedFrames = sseReplayBuffer.filter { $0.seq > sinceSeq }
         }
         return (helloFrame, replayedFrames)
     }
@@ -1404,16 +1441,29 @@ public actor NativeCompanionServer {
     /// caller that owns the transport can retire the subscription itself
     /// instead of waiting for the stream to terminate.
     func subscribeSSEWithIdentifier(deviceId: String? = nil, sinceSeq: Int? = nil) -> (stream: AsyncStream<String>, id: UUID) {
+        subscribeToSSE(deviceId: deviceId, sinceSeq: sinceSeq) { $0.rendered(to: nil) }
+    }
+
+    func subscribeSSEFrames(deviceId: String, sinceSeq: Int? = nil) -> (stream: AsyncStream<SSEFrame>, id: UUID) {
+        subscribeToSSE(deviceId: deviceId, sinceSeq: sinceSeq) { $0 }
+    }
+
+    private func subscribeToSSE<Element: Sendable>(
+        deviceId: String?, sinceSeq: Int?, transform: @escaping @Sendable (SSEFrame) -> Element
+    ) -> (stream: AsyncStream<Element>, id: UUID) {
         let id = UUID()
         let handshake = makeSSEHandshake(sinceSeq: sinceSeq)
         let streamCapacity = handshake.replayedFrames.isEmpty
             ? Self.sseBufferCapacity
             : Self.sseBufferCapacity + handshake.replayedFrames.count + 1
-        let stream = AsyncStream<String>(bufferingPolicy: .bufferingNewest(streamCapacity)) { continuation in
-            sseContinuationById[id] = SSESubscriber(deviceId: deviceId, continuation: continuation)
-            continuation.yield(handshake.helloFrame)
+        let stream = AsyncStream<Element>(bufferingPolicy: .bufferingNewest(streamCapacity)) { continuation in
+            func yield(_ frame: SSEFrame) { continuation.yield(transform(frame)) }
+            sseContinuationById[id] = SSESubscriber(
+                deviceId: deviceId, yield: yield, finish: { continuation.finish() }
+            )
+            yield(handshake.helloFrame)
             for replayed in handshake.replayedFrames {
-                continuation.yield(replayed)
+                yield(replayed)
             }
             continuation.onTermination = { [weak self] _ in
                 Task {
@@ -1429,7 +1479,9 @@ public actor NativeCompanionServer {
     }
 
     @discardableResult
-    private func broadcastEncodableSSE<T: Encodable>(_ buildPayload: (Int) -> T) -> Int {
+    private func broadcastEncodableSSE<T: Encodable>(
+        audience: NativeWindowApprovalAccess.Audience? = nil, _ buildPayload: (Int) -> T
+    ) -> Int {
         lastEventSeq += 1
         let seq = lastEventSeq
         let encoder = JSONEncoder()
@@ -1437,13 +1489,16 @@ public actor NativeCompanionServer {
         let payload = buildPayload(seq)
         let data = (try? encoder.encode(payload)) ?? Data("{}".utf8)
         let jsonText = String(data: data, encoding: .utf8) ?? "{}"
-        let frame = "id: \(streamId):\(seq)\ndata: \(jsonText)\n\n"
-        sseReplayBuffer.append((seq: seq, frame: frame))
+        let window = audience.map {
+            (audience: $0, noop: "id: \(streamId):\(seq)\ndata: {\"kind\":\"noop\",\"seq\":\(seq)}\n\n")
+        }
+        let frame = SSEFrame(seq: seq, value: "id: \(streamId):\(seq)\ndata: \(jsonText)\n\n", window: window)
+        sseReplayBuffer.append(frame)
         if sseReplayBuffer.count > Self.sseReplayBufferCapacity {
             sseReplayBuffer.removeFirst(sseReplayBuffer.count - Self.sseReplayBufferCapacity)
         }
         for subscriber in sseContinuationById.values {
-            subscriber.continuation.yield(frame)
+            subscriber.yield(frame)
         }
         return seq
     }
@@ -1551,10 +1606,13 @@ public actor NativeCompanionServer {
                 }
                 var fleet = try await NativeDesktopFleetSource(database: database)
                     .snapshot(messageLimit: min(limit, 200)).fleet
+                var windowAuthorization: NativeApprovalAuthorization?
                 if let nativeChat {
                     Self.projectPairedBusy(await nativeChat.activeDestinations(), into: &fleet)
                     if limit > 0 {
-                        Self.projectApprovals(await approvalMessages(), into: &fleet)
+                        let snapshot = await windowScopedApprovalMessages(for: device.id)
+                        Self.projectApprovals(snapshot.messages, into: &fleet)
+                        windowAuthorization = snapshot.authorization
                     }
                 } else {
                     for index in fleet.groups.indices { fleet.groups[index].supportsScopedMessagePins = nil }
@@ -1567,7 +1625,7 @@ public actor NativeCompanionServer {
                     bots: fleet.bots, groups: fleet.groups, usesChronologicalTranscript: true,
                     supportsDirectConversationSend: pairedWrites, nativeChatTextOnly: pairedWrites,
                     supportsNativeBotProfile: pairedWrites
-                ))
+                )).requiringWindowAuthorization(windowAuthorization)
             } catch {
                 return .error(500, "failed_to_load_fleet")
             }
@@ -1618,8 +1676,11 @@ public actor NativeCompanionServer {
             case .invalid(let errorResponse):
                 return errorResponse
             case .valid(let sinceSeq):
+                _ = await currentWindowAuthorization(for: device.id)
+                guard authenticatedDevice(request)?.id == device.id else { return .error(401, "Pair this device again.") }
                 let handshake = makeSSEHandshake(sinceSeq: sinceSeq)
-                let frames = ([handshake.helloFrame] + handshake.replayedFrames).joined()
+                let frames = ([handshake.helloFrame] + handshake.replayedFrames)
+                    .map { $0.rendered(to: device.id) }.joined()
                 var headers = Self.privateResponseHeaders
                 headers["Content-Type"] = "text/event-stream"
                 headers["Cache-Control"] = "private, no-cache, no-store"
@@ -2156,21 +2217,23 @@ public actor NativeCompanionServer {
 
     // Never dispatch an engine's raw permission event. This runs only after
     // the paired broker has opened an answerable, explicitly scoped card.
-    private func notifyInteraction(_ message: Message, threadID: String, generation: UInt64) async {
+    private func notifyInteraction(
+        _ message: Message, threadID: String, generation: UInt64, windowAudience: NativeWindowApprovalAccess.Audience? = nil
+    ) async {
         guard let card = message.card, let requestID = card.requestId,
               let stored = try? await database.loadThread(id: threadID),
               stored.id.utf8.elementsEqual(threadID.utf8), let botID = stored.botId,
               let fleet = try? await NativeDesktopFleetSource(database: database).snapshot(messageLimit: 0).fleet,
               let bot = fleet.bots.first(where: { $0.id.utf8.elementsEqual(botID.utf8) }),
               bot.notifications, !bot.isOff,
-              await interactionIsPending(message, threadID: threadID, generation: generation) else { return }
+              await interactionIsPending(message, threadID: threadID, generation: generation, windowAudience: windowAudience) else { return }
         let notification = NotificationFrame(
             kind: card.isPermission ? "approval" : "question",
             botId: bot.id, botName: "BotFleet", threadId: threadID, title: "BotFleet Needs You",
             body: card.isPermission ? "Review a pending approval." : "Choose an answer in BotFleet.",
             requestId: requestID
         )
-        let seq = broadcastEncodableSSE {
+        let seq = broadcastEncodableSSE(audience: windowAudience) {
             SSENotifyFramePayload(kind: "notify", seq: $0, notification: notification)
         }
         if let relay = approvalRelay {
@@ -2179,6 +2242,7 @@ public actor NativeCompanionServer {
             var unavailable = Set<[String]>()
             for device in deviceRegistry.devices {
                 guard let link = device.approvalRelay,
+                      windowAudience?.permits(deviceID: device.id) != false,
                       !sseContinuationById.values.contains(where: { $0.deviceId == device.id }) else { continue }
                 let route = [link.recordID, link.hostID, link.gateOrigin, link.bridgeOrigin]
                 guard !unavailable.contains(route) else { continue }
@@ -2186,16 +2250,17 @@ public actor NativeCompanionServer {
                     unavailable.insert(route)
                     continue
                 }
-                guard await interactionIsPending(message, threadID: threadID, generation: generation) else { return }
-                guard deviceRegistry.devices.contains(where: {
+                guard await interactionIsPending(message, threadID: threadID, generation: generation, windowAudience: windowAudience) else { return }
+                guard windowAudience?.permits(deviceID: device.id) != false, deviceRegistry.devices.contains(where: {
                     $0.id == device.id && $0.tokenHash == device.tokenHash && $0.approvalRelay == link
                 }), !sseContinuationById.values.contains(where: { $0.deviceId == device.id }),
                     let body = NativeApprovalActivity.relayBody(
                         bot: bot, threadID: threadID, message: message, device: device, now: clock()
                     ) else { continue }
-                await send(body)
+                _ = send(body, device.id, windowAudience)
             }
         }
+        guard windowAudience == nil else { return }
         guard let provider = apnsProvider, !(await provider.isKeyRejected) else { return }
         let starts = Dictionary(deviceRegistry.liveActivityTokens().map { ($0.deviceId, $0.token) }, uniquingKeysWith: { first, _ in first })
         let alerts = Dictionary(deviceRegistry.pushTokens().map { ($0.deviceId, $0.token) }, uniquingKeysWith: { first, _ in first })
@@ -2275,11 +2340,18 @@ public actor NativeCompanionServer {
             return .error(400, "approval_link_field_too_long")
         }
 
-        func save(_ link: NativeMacApprovalRelay.Link?) -> Bool {
-            let before = deviceRegistry
-            guard deviceRegistry.setApprovalRelay(id: device.id, link: link) else { return false }
-            do { try persistDevices(); return true }
-            catch { deviceRegistry = before; return false }
+        func save(_ link: NativeMacApprovalRelay.Link?, authorization: NativeApprovalAuthorization? = nil) -> Bool {
+            func persistLink() -> Bool {
+                let before = deviceRegistry
+                guard deviceRegistry.setApprovalRelay(id: device.id, link: link) else { return false }
+                do { try persistDevices(); return true }
+                catch { deviceRegistry = before; return false }
+            }
+            let saved = windowApprovalAccess.authorization(for: device.id)?.revoke(ifPersisted: persistLink) ?? persistLink()
+            if saved {
+                windowApprovalAccess.install(activeListenerGeneration == nil ? nil : authorization, for: device.id)
+            }
+            return saved
         }
         let failed = CompanionHTTPResponse.error(500, "Could not save the approval link.")
         guard change.enabled else {
@@ -2294,19 +2366,54 @@ public actor NativeCompanionServer {
         let attempt = UUID()
         linkingApprovals[device.id] = attempt
         defer { if linkingApprovals[device.id] == attempt { linkingApprovals[device.id] = nil } }
-        guard let link = await approvalRelay.resolve(origin), !Task.isCancelled,
+        let authorization = NativeApprovalAuthorization()
+        guard let link = await approvalRelay.resolve(origin),
+              await approvalRelay.saved(link, observing: authorization) != nil,
+              authorization.isAuthorized, !Task.isCancelled,
               linkingApprovals[device.id] == attempt,
               generation == nil || generation == activeListenerGeneration,
               let current = authenticatedDevice(request), current.id == device.id,
               (kind == .pushToStart ? current.liveActivityToken : current.pushToken) == token else { return stale }
-        guard save(link) else { return failed }
+        guard save(link, authorization: authorization) else { return failed }
+        guard authorization.isAuthorized else { return stale }
         return link.receipt(for: current, token: token)
     }
 
-    private func interactionIsPending(_ message: Message, threadID: String, generation: UInt64) async -> Bool {
-        let current = await approvalMessages()[Data(threadID.utf8)] ?? []
+    private func interactionIsPending(
+        _ message: Message, threadID: String, generation: UInt64, windowAudience: NativeWindowApprovalAccess.Audience? = nil
+    ) async -> Bool {
+        let current = await approvalMessages(includeAnyWindow: windowAudience != nil)[Data(threadID.utf8)] ?? []
         return approvalDeliveryGeneration == generation && !Task.isCancelled
+            && windowAudience?.isEmpty != true
             && current.contains { $0.id.utf8.elementsEqual(message.id.utf8) && $0.card == message.card && $0.card?.isPending == true }
+    }
+
+    private func restoreWindowApprovalAccess(generation: UInt64) async {
+        guard let approvalRelay else { return }
+        for device in deviceRegistry.devices {
+            guard activeListenerGeneration == generation, !Task.isCancelled else { return }
+            guard let link = device.approvalRelay else { continue }
+            let authorization = NativeApprovalAuthorization()
+            guard await approvalRelay.saved(link, observing: authorization) != nil,
+                  activeListenerGeneration == generation, !Task.isCancelled, authorization.isAuthorized,
+                  windowApprovalAccess.authorization(for: device.id) == nil,
+                  deviceRegistry.devices.contains(where: {
+                      $0.id == device.id && $0.tokenHash == device.tokenHash && $0.approvalRelay == link
+                  }) else { continue }
+            windowApprovalAccess.install(authorization, for: device.id)
+        }
+    }
+
+    /// Also validate at access boundaries when another process changed the store.
+    private func currentWindowAuthorization(for deviceID: String) async -> NativeApprovalAuthorization? {
+        guard let authorization = windowApprovalAccess.authorization(for: deviceID), authorization.isAuthorized,
+              let approvalRelay,
+              let link = deviceRegistry.devices.first(where: { $0.id == deviceID })?.approvalRelay else { return nil }
+        guard await approvalRelay.saved(link) != nil else {
+            authorization.invalidate()
+            return nil
+        }
+        return authorization.isAuthorized && !Task.isCancelled ? authorization : nil
     }
 
     /// Broadcasts a `notify` SSE frame to active streams and dispatches APNs
@@ -2814,28 +2921,9 @@ public actor NativeCompanionServer {
             room.working = await nativeChat.activeDestinations().contains(.room(id: room.id, threadId: room.threadId))
             broadcastNativeChatPayload(room, kind: "group", key: "group")
         case .interaction(let frame):
-            // Only the turn broker may mint interactive cards. Preserve the
-            // plain-text-only projection of all raw provider frames below.
-            switch frame {
-            case .message(let threadID, let message), .messagePatch(let threadID, let message):
-                guard message.kind == .options, let card = message.card, let requestID = card.requestId,
-                      message.id.utf8.elementsEqual("native-approval-\(requestID)".utf8) else { return }
-                if card.isPending {
-                    let current = await approvalMessages()[Data(threadID.utf8)] ?? []
-                    guard current.contains(where: { $0.id.utf8.elementsEqual(message.id.utf8) && $0.card == card })
-                    else { return }
-                }
-                let kind = card.isPending ? "message" : "message.patch"
-                broadcastNativeChatPayload(message, kind: kind, key: "message", threadID: threadID)
-                if card.isPending {
-                    let generation = approvalDeliveryGeneration
-                    Task { [weak self] in
-                        await self?.notifyInteraction(message, threadID: threadID, generation: generation)
-                    }
-                }
-            default:
-                break
-            }
+            await broadcastInteraction(frame)
+        case .windowInteraction(let frame, let audience):
+            await broadcastInteraction(frame, windowAudience: audience)
         case .foregroundTerminal(let destination, let ending):
             // A replacement already captured by either owner has its own lifecycle.
             guard let nativeChat, await !nativeChat.activeDestinations().contains(destination) else { return }
@@ -2884,6 +2972,30 @@ public actor NativeCompanionServer {
         }
     }
 
+    private func broadcastInteraction(
+        _ frame: Frame, windowAudience: NativeWindowApprovalAccess.Audience? = nil
+    ) async {
+        // Only the broker may mint interactive cards from provider requests.
+        switch frame {
+        case .message(let threadID, let message), .messagePatch(let threadID, let message):
+            guard message.kind == .options, let card = message.card, let requestID = card.requestId,
+                  message.id.utf8.elementsEqual("native-approval-\(requestID)".utf8) else { return }
+            let generation = approvalDeliveryGeneration
+            if card.isPending {
+                guard await interactionIsPending(message, threadID: threadID, generation: generation, windowAudience: windowAudience) else { return }
+            }
+            let kind = card.isPending ? "message" : "message.patch"
+            broadcastNativeChatPayload(message, kind: kind, key: "message", threadID: threadID, audience: windowAudience)
+            if card.isPending {
+                Task { [weak self] in
+                    await self?.notifyInteraction(message, threadID: threadID, generation: generation, windowAudience: windowAudience)
+                }
+            }
+        default:
+            break
+        }
+    }
+
     private func broadcastPairedChatMessage(_ message: Message, kind: String, threadID: String) {
         guard message.kind == .text else { return }
         // Only the fields of a plain chat line cross the paired stream.
@@ -2924,9 +3036,10 @@ public actor NativeCompanionServer {
     }
 
     private func broadcastNativeChatPayload<T: Encodable>(
-        _ payload: T, kind: String, key: String, threadID: String? = nil
+        _ payload: T, kind: String, key: String, threadID: String? = nil,
+        audience: NativeWindowApprovalAccess.Audience? = nil
     ) {
-        broadcastEncodableSSE {
+        broadcastEncodableSSE(audience: audience) {
             NativeChatFramePayload(kind: kind, seq: $0, threadId: threadID, key: key, payload: payload)
         }
     }
@@ -2989,6 +3102,7 @@ public actor NativeCompanionServer {
             return .error(400, "A request ID and a response are required.")
         }
         let gate = actionAuthorization(for: device.id)
+        let windowGate = await currentWindowAuthorization(for: device.id)
         let accepted: Bool
         let outcome: String
         switch behavior {
@@ -2997,7 +3111,7 @@ public actor NativeCompanionServer {
                 return .error(400, "An approval takes only its request ID and decision.")
             }
             accepted = await nativeChat.respondToApproval(
-                threadId: threadID, requestId: id, allow: behavior == "allow", authorization: gate
+                threadId: threadID, requestId: id, allow: behavior == "allow", authorization: gate, windowAuthorization: windowGate
             )
             outcome = behavior == "allow" ? "allowed-once" : "rejected"
         case "answer":
@@ -3005,7 +3119,7 @@ public actor NativeCompanionServer {
                   (1...NativeInteractiveApprovalBroker.Question.maximumChoiceBytes).contains(choice.utf8.count)
             else { return .error(400, "Choose one of the offered answers.") }
             accepted = await nativeChat.respondToQuestion(
-                threadId: threadID, requestId: id, answer: choice, authorization: gate
+                threadId: threadID, requestId: id, answer: choice, authorization: gate, windowAuthorization: windowGate
             )
             outcome = "answered"
         default:
@@ -3022,13 +3136,29 @@ public actor NativeCompanionServer {
         return .json(200, Receipt(ok: true, outcome: outcome))
     }
 
-    private func approvalMessages() async -> [Data: [Message]] {
+    private func windowScopedApprovalMessages(
+        for deviceID: String, threadKey: Data? = nil
+    ) async -> (messages: [Data: [Message]], authorization: NativeApprovalAuthorization?) {
+        if let nativeChat, let gate = await currentWindowAuthorization(for: deviceID) {
+            let snapshot = await nativeChat.approvalSnapshot(windowAuthorization: gate)
+            if gate.isAuthorized {
+                // Ordinary approvals survive link revocation, including when
+                // another thread in the same snapshot contains a window card.
+                let needsGrant = threadKey.map(snapshot.windowThreadIDs.contains) ?? !snapshot.windowThreadIDs.isEmpty
+                return (snapshot.messages, needsGrant ? gate : nil)
+            }
+        }
+        return (await approvalMessages(), nil)
+    }
+
+    private func approvalMessages(includeAnyWindow: Bool = false) async -> [Data: [Message]] {
         guard let nativeChat else { return [:] }
+        if includeAnyWindow { return await nativeChat.approvalSnapshot(includeAnyWindow: true).messages }
         let snapshot = await nativeChat.approvalSnapshot()
         if let latest = latestApprovalSnapshot, latest.revision > snapshot.revision {
             return latest.messages
         }
-        latestApprovalSnapshot = snapshot
+        latestApprovalSnapshot = (snapshot.messages, snapshot.revision)
         return snapshot.messages
     }
 
@@ -3107,6 +3237,7 @@ public actor NativeCompanionServer {
     private func handleThreadMessagePage(
         threadId: String, request: CompanionHTTPRequest
     ) async -> CompanionHTTPResponse {
+        guard let device = authenticatedDevice(request) else { return .error(401, "Pair this device again.") }
         let rawLimit = request.queryItems["limit"] ?? "50"
         guard rawLimit.utf8.count <= 3, rawLimit.utf8.allSatisfy({ (48...57).contains($0) }),
               let limit = Int(rawLimit), limit <= 200 else {
@@ -3125,7 +3256,7 @@ public actor NativeCompanionServer {
         let threadKey = Data(threadId.utf8)
         var focusOnCard = false
         if let around, around.hasPrefix("native-approval-") {
-            focusOnCard = await approvalMessages()[threadKey]?.contains {
+            focusOnCard = await windowScopedApprovalMessages(for: device.id).messages[threadKey]?.contains {
                 $0.id.utf8.elementsEqual(around.utf8)
             } == true
         }
@@ -3140,15 +3271,19 @@ public actor NativeCompanionServer {
                 return .error(404, "no such message")
             case .page(let page):
                 var messages = page.messages.compactMap(NativeDesktopFleetSource.message(from:))
+                var windowAuthorization: NativeApprovalAuthorization?
                 if limit > 0, before == nil, around == nil || focusOnCard {
-                    let cards = await approvalMessages()[threadKey] ?? []
+                    let snapshot = await windowScopedApprovalMessages(for: device.id, threadKey: threadKey)
+                    let cards = snapshot.messages[threadKey] ?? []
                     if let around, !cards.contains(where: { $0.id.utf8.elementsEqual(around.utf8) }) {
                         return .error(404, "no such message")
                     }
                     messages = Self.includingApprovals(messages, cards)
+                    windowAuthorization = snapshot.authorization
                 }
-                guard authenticatedDevice(request) != nil else { return .error(401, "Pair this device again.") }
+                guard authenticatedDevice(request)?.id == device.id else { return .error(401, "Pair this device again.") }
                 return .json(200, ThreadPage(messages: messages, hasMore: page.hasMore))
+                    .requiringWindowAuthorization(windowAuthorization)
             }
         } catch {
             return .error(500, "failed_to_load_thread")
@@ -3441,6 +3576,7 @@ public actor NativeCompanionServer {
                 }
                 listener.start(queue: listenerQueue)
             }
+            await restoreWindowApprovalAccess(generation: generation)
             guard generation == listenerGeneration, self.listener === listener else {
                 if let failure = settlement.failure { throw failure }
                 throw CancellationError()
@@ -3477,6 +3613,7 @@ public actor NativeCompanionServer {
 
     private func retireListenerProfileAccess() {
         activeListenerGeneration = nil
+        windowApprovalAccess.setLinkedDevices([])
         linkingApprovals.removeAll()
         for authorization in profileAuthorizations.values { authorization.invalidate() }
         profileAuthorizations.removeAll()
@@ -3580,7 +3717,7 @@ public actor NativeCompanionServer {
             return
         }
         if httpReq.method == "GET" && httpReq.path == "/api/events" {
-            streamEvents(over: connection, request: httpReq)
+            streamEvents(over: connection, request: httpReq, listenerGeneration: generation)
             return
         }
         var response = await handleRequest(httpReq, acceptedByListener: generation)
@@ -3591,16 +3728,26 @@ public actor NativeCompanionServer {
                 response = .error(401, "pair this device from Phone settings in BotFleet on your computer")
             }
         }
-        let wireData = Self.serializeHTTPResponse(response)
-        connection.send(content: wireData, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
+        Self.deliverHTTPResponse(response) { wireData in
+            connection.send(content: wireData, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
     }
 
-    /// Streams `subscribeSSEWithIdentifier()` frames onto an accepted socket and
+    /// Carry the exact grant through response preparation and schedule only
+    /// while that grant remains authorized. The transport completion runs outside the gate.
+    static func deliverHTTPResponse(_ response: CompanionHTTPResponse, _ send: (Data) -> Void) {
+        let bytes = serializeHTTPResponse(response)
+        guard let authorization = response.windowAuthorization else { send(bytes); return }
+        if authorization.whileAuthorized({ send(bytes) }) { return }
+        send(serializeHTTPResponse(.error(409, "Approval access changed.\u{00A0} Refresh and try again.")))
+    }
+
+    /// Streams authorized frames onto an accepted socket and
     /// keeps the connection open, so `hello`, replays, `message`, `notify`, and
     /// `thread.interrupted` frames reach network clients.
-    private func streamEvents(over connection: NWConnection, request: CompanionHTTPRequest) {
+    private func streamEvents(over connection: NWConnection, request: CompanionHTTPRequest, listenerGeneration: UInt64) {
         let deviceId: String
         let sinceSeq: Int?
         switch authorizeEventsStream(request) {
@@ -3622,21 +3769,32 @@ public actor NativeCompanionServer {
             "Vary: Authorization\r\n" +
             "Connection: keep-alive\r\n\r\n"
         connection.send(content: Data(head.utf8), completion: .contentProcessed { _ in })
-        let subscription = subscribeSSEWithIdentifier(deviceId: deviceId, sinceSeq: sinceSeq)
+        let subscription = subscribeSSEFrames(deviceId: deviceId, sinceSeq: sinceSeq)
         Task.detached { [weak self] in
             for await frame in subscription.stream {
-                // A write that fails means the peer is gone.  The loop ends
-                // there, so the task and its subscriber do not outlive the
-                // connection.
-                let failed = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                    connection.send(content: Data(frame.utf8), completion: .contentProcessed { error in
-                        continuation.resume(returning: error != nil)
-                    })
-                }
-                if failed { break }
+                guard let self, await self.sendSSEFrame(
+                    frame, on: connection, subscriberID: subscription.id, deviceID: deviceId,
+                    listenerGeneration: listenerGeneration
+                ) else { break }
             }
             await self?.removeSSESubscriber(id: subscription.id)
             connection.cancel()
+        }
+    }
+
+    private func sendSSEFrame(
+        _ frame: SSEFrame, on connection: NWConnection, subscriberID: UUID, deviceID: String, listenerGeneration: UInt64
+    ) async -> Bool {
+        if frame.window?.audience.permits(deviceID: deviceID) == true {
+            _ = await currentWindowAuthorization(for: deviceID)
+        }
+        guard activeListenerGeneration == listenerGeneration, sseContinuationById[subscriberID] != nil else { return false }
+        return await withCheckedContinuation { continuation in
+            frame.deliver(to: deviceID) { body in
+                connection.send(content: Data(body.utf8), completion: .contentProcessed { error in
+                    continuation.resume(returning: error == nil)
+                })
+            }
         }
     }
 

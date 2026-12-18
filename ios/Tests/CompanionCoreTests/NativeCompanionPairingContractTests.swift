@@ -1334,12 +1334,29 @@ struct NativeCompanionPairingContractTests {
         let pinned = try #require(await broker.stopTarget(for: destination))
         #expect(pinned == .foreground(foregroundGeneration))
 
+        // A foreground reservation now fences new paired admissions until
+        // its approval scope retires. The pinned target must stay intact.
+        do {
+            _ = try await broker.submit(destination, text: "Fixture", requestID: "busy", deviceID: "fixture-device")
+            Issue.record("A paired admission replaced the foreground owner")
+        } catch NativeCompanionChat.Failure.busy {}
+        #expect(await broker.stopTarget(for: destination) == pinned)
+        foreground.finish(destination, generation: foregroundGeneration, ending: .completed)
+
+        // Exercise the opposite race too. A new foreground registration
+        // can arrive after the paired turn reserves its destination.
         let receipt = try await broker.submit(destination, text: "Fixture", requestID: "overlap", deviceID: "fixture-device")
+        let overlapping = UUID()
+        foreground.begin(destination, generation: overlapping) {
+            Issue.record("An ambiguous Stop reached the new foreground owner")
+            return true
+        }
         #expect(await broker.stopTarget(for: destination) == nil)
         #expect(await !broker.interrupt(destination, target: pinned))
+        #expect(await !broker.interrupt(destination, target: .foreground(overlapping)))
         #expect(await driver.stopped.isEmpty)
 
-        foreground.finish(destination, generation: foregroundGeneration, ending: .completed)
+        foreground.finish(destination, generation: overlapping, ending: .completed)
         #expect(await !broker.interrupt(destination, target: pinned))
         let replacement = try #require(await broker.stopTarget(for: destination))
         #expect(await broker.interrupt(destination, target: replacement))

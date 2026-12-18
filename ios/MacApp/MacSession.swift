@@ -344,6 +344,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let task: Task<Void, Never>
         let isRoom: Bool
         let questions: NativeMacPresetQuestions?
+
+        func cancel() {
+            questions?.invalidateWindowApprovals()
+            task.cancel()
+        }
     }
 
     @Published private var nativeTurns: [String: NativeTurn] = [:]
@@ -3112,7 +3117,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         nativeStore = nil
         clearNativeSendQueue()
         isNativeConnection = false
-        for turn in nativeTurns.values { turn.task.cancel() }
+        for turn in nativeTurns.values { turn.cancel() }
         nativeTurns.removeAll()
         nativePresetCards.removeAll()
         // These reads belonged to the previous connection.  Keep loaded
@@ -3803,9 +3808,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// A room stays gated until its round finishes provider teardown.
     private func stopNativeTurn(threadId: String) {
         guard let turn = nativeTurns[threadId], !turn.task.isCancelled else { return }
+        turn.cancel()
         if !turn.isRoom { nativeTurns[threadId] = nil }
         nativePresetCards[threadId] = nil
-        turn.task.cancel()
         state.clearStream(threadId)
         syncSystemSurfaces()
     }
