@@ -6893,7 +6893,14 @@ extension MacSession {
 
     var historyTarget: ComposerTarget? { historySelection?.target }
 
-    func canRevisitConversation(_ target: ComposerTarget) -> Bool {
+    func historyDestinations(in history: MacConversationHistory, from current: ComposerTarget) -> Set<ComposerTarget> {
+        guard historyTarget == current else { return [] }
+        return history.eligibleDestinations(
+            from: current, bots: state.bots, rooms: state.rooms, validThreadID: { Self.isTranscriptRouteID($0) }
+        )
+    }
+
+    private func canRevisitConversation(_ target: ComposerTarget) -> Bool {
         guard let source = fleetSearchTarget, source.generation == target.generation,
               source.host == target.address.host else { return false }
         if case .room(let id) = target.destination {

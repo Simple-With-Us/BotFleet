@@ -196,6 +196,99 @@ struct MacConversationHistoryTests {
         #expect(history.destination(.back, from: third, allowing: { _ in true }) == second)
     }
 
+    @Test func oneRosterRefreshSuppliesBothDirectionsForTheCurrentGeneration() throws {
+        let earlier = target("earlier")
+        let current = target("current")
+        let later = target("later", destination: .room("room"))
+        var history = MacConversationHistory()
+        for entry in [earlier, current, later] { history.visit(entry) }
+        let moved = history.move(.back, from: later, allowing: { _ in true })
+        #expect(moved == current)
+
+        let bots = [try bot("bot", primary: "current", tasks: ["current", "earlier"])]
+        let rooms = [room("room", primary: "later", tasks: ["later"])]
+        let eligible = history.eligibleDestinations(from: current, bots: bots, rooms: rooms, validThreadID: ConversationImage.isRouteID)
+        #expect(history.destination(.back, from: current, allowing: eligible.contains) == earlier)
+        #expect(history.destination(.forward, from: current, allowing: eligible.contains) == later)
+        #expect(eligible.contains(current))
+
+        let reconnected = target("current", generation: UUID())
+        let stale = history.eligibleDestinations(from: reconnected, bots: bots, rooms: rooms, validThreadID: ConversationImage.isRouteID)
+        #expect(stale.isEmpty)
+    }
+
+    @Test func inaccessibleOrAmbiguousRosterEntriesAreExcluded() throws {
+        let current = target("current")
+        let blocked = [
+            target("hidden-thread", destination: .bot("hidden")),
+            target("duplicate-bot-thread", destination: .bot("duplicate-bot")),
+            target("duplicate-room-thread", destination: .room("duplicate-room")),
+            target("shared-thread", destination: .bot("colliding-bot")),
+            target("shared-thread", destination: .room("colliding-room")),
+            target("duplicate-task"),
+            target("duplicate-primary", destination: .bot("duplicate-primary")),
+            target("room-task", destination: .room("secondary-room")),
+            target("secondary-collision"),
+            target("hidden-collision"),
+        ]
+        var history = MacConversationHistory()
+        for entry in blocked + [current] { history.visit(entry) }
+        let bots = try [
+            bot("bot", primary: "current", tasks: ["duplicate-task", "duplicate-task", "secondary-collision", "hidden-collision"]),
+            bot("hidden", primary: "hidden-thread", tasks: ["hidden-collision"], hidden: true),
+            bot("duplicate-bot", primary: "duplicate-bot-thread"),
+            bot("duplicate-bot", primary: "unvisited-bot-thread"),
+            bot("colliding-bot", primary: "shared-thread"),
+            bot("duplicate-primary", primary: "duplicate-primary", tasks: ["duplicate-primary", "duplicate-primary"]),
+        ]
+        let rooms = [
+            room("duplicate-room", primary: "duplicate-room-thread"),
+            room("duplicate-room", primary: "unvisited-room-thread"),
+            room("colliding-room", primary: "shared-thread"),
+            room("secondary-room", primary: "unvisited-primary", tasks: ["room-task", "secondary-collision"]),
+        ]
+        let eligible = history.eligibleDestinations(from: current, bots: bots, rooms: rooms, validThreadID: ConversationImage.isRouteID)
+        #expect(eligible == Set([current]))
+        #expect(history.destination(.back, from: current, allowing: eligible.contains) == nil)
+    }
+
+    @Test func eligibilityRequiresAnAcceptedThreadIDAndExactThreadBytes() throws {
+        let composed = "Café"
+        let decomposed = "Cafe\u{301}"
+        let earlier = target(composed)
+        let invalid = target("invalid/path")
+        let current = target("current")
+        var history = MacConversationHistory()
+        for entry in [earlier, invalid, current] { history.visit(entry) }
+
+        let wrongBytes = [try bot("bot", primary: "current", tasks: [decomposed])]
+        let exactBytes = [try bot("bot", primary: "current", tasks: [composed])]
+        let mismatched = history.eligibleDestinations(from: current, bots: wrongBytes, rooms: [], validThreadID: { _ in true })
+        #expect(mismatched == Set([current]))
+        #expect(history.destination(.back, from: current, allowing: mismatched.contains) == nil)
+        let matched = history.eligibleDestinations(from: current, bots: exactBytes, rooms: [], validThreadID: { _ in true })
+        #expect(history.destination(.back, from: current, allowing: matched.contains) == earlier)
+
+        let reported = [try bot("bot", primary: "current", tasks: ["invalid/path"])]
+        let accepted = history.eligibleDestinations(from: current, bots: reported, rooms: [], validThreadID: ConversationImage.isRouteID)
+        #expect(accepted == Set([current]))
+    }
+
+    private func bot(_ id: String, primary: String, tasks: [String] = [], hidden: Bool = false) throws -> Bot {
+        let json = #"{"id":"bot","threadId":"thread","name":"Bot","title":"","description":"","notifications":false,"color":"","unread":false,"modelSelection":{"instanceId":"native","model":"test"},"createdAt":0}"#
+        var bot = try JSONDecoder().decode(Bot.self, from: Data(json.utf8))
+        bot.id = id
+        bot.threadId = primary
+        bot.hidden = hidden
+        bot.tasks = tasks.map { BotTask(threadId: $0, title: $0, createdAt: 0) }
+        return bot
+    }
+
+    private func room(_ id: String, primary: String, tasks: [String] = []) -> Room {
+        Room(id: id, threadId: primary, name: "Team", memberIds: [], defaultResponder: .init(kind: "mentions"),
+             bulletin: "", unread: false, createdAt: 0, tasks: tasks.map { BotTask(threadId: $0, title: $0, createdAt: 0) })
+    }
+
     private func target(
         _ threadID: String, destination: MacComposerDestination = .bot("bot"),
         host: MacComposerHost = .nativeThisMac, generation: UUID? = nil
