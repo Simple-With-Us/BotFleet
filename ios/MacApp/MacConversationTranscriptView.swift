@@ -107,6 +107,7 @@ struct MacConversationTranscriptView: View {
             // The sibling versions of the whole transcript, indexed once for
             // this render rather than rescanned for every row.
             let versionGroups = MacVersionGroups(transcript: projection.supportsVersions ? projection.all : [])
+            let replyLinks = session.state.replyLinks(forThread: threadId, visible: messages)
             let oldest = messages.first?.id
             let newest = BottomFollow.newestSettledId(in: messages)
             GeometryReader { available in
@@ -126,8 +127,11 @@ struct MacConversationTranscriptView: View {
                                         item,
                                         messageIndices: messageIndices,
                                         projection: projection,
-                                        versionGroups: versionGroups
-                                    )
+                                        versionGroups: versionGroups,
+                                        replyLinks: replyLinks
+                                    ) { replyID, link in
+                                        openOriginalMessage(for: replyID, link: link, in: items, proxy: proxy)
+                                    }
                                 }
                                 .id(TranscriptAnchor.message(item.id))
                             }
@@ -265,6 +269,24 @@ struct MacConversationTranscriptView: View {
         return true
     }
 
+    private func openOriginalMessage(
+        for replyID: String, link: TranscriptReplyLinks.Link, in items: [TranscriptItem], proxy: ScrollViewProxy
+    ) {
+        guard session.composerTarget == target else { return }
+        let visible = session.state.macConversationProjection(for: threadId).visible
+        let replyLinks = session.state.replyLinks(forThread: threadId, visible: visible)
+        guard let currentReply = visible.first(where: { $0.id.utf8.elementsEqual(replyID.utf8) }),
+              let currentLink = replyLinks.link(for: currentReply),
+              currentLink.sourceID.utf8.elementsEqual(link.sourceID.utf8),
+              currentLink.excerpt.utf8.elementsEqual(link.excerpt.utf8) else { return }
+
+        cancelPendingFollow()
+        scrollTracking.historyRestore = nil
+        messageToRestore = nil
+        scrollTracking.follow.leaveBottom(newestSettledId: BottomFollow.newestSettledId(in: visible))
+        restoreScroll(to: currentLink.sourceID, in: items, proxy: proxy)
+    }
+
     private func openPinContext(_ pin: MacMessagePinAnchor) {
         guard messagePin == pin, loadingPin == nil else { return }
         loadingPin = Task { @MainActor in
@@ -380,7 +402,9 @@ struct MacConversationTranscriptView: View {
         _ item: TranscriptItem,
         messageIndices: [String: Int],
         projection: MacConversationProjection,
-        versionGroups: MacVersionGroups
+        versionGroups: MacVersionGroups,
+        replyLinks: TranscriptReplyLinks,
+        openOriginal: @escaping (String, TranscriptReplyLinks.Link) -> Void
     ) -> some View {
         switch item {
         case .run(_, let messages):
@@ -414,7 +438,7 @@ struct MacConversationTranscriptView: View {
             let context = session.conversationContext(
                 for: message, threadId: threadId, projection: projection, versionGroups: versionGroups
             )
-            MacMessageBubbleView(
+            let bubble = MacMessageBubbleView(
                 message: message,
                 target: target,
                 senderName: message.from?.name ?? session.activeTitle,
@@ -441,7 +465,38 @@ struct MacConversationTranscriptView: View {
                     Task { await session.performConversationAction(action, context: context, target: target) }
                 }
             )
+            let isUser = message.role == .user
+            VStack(alignment: isUser ? .trailing : .leading, spacing: 5) {
+                if let link = replyLinks.link(for: message) {
+                    replyPreview(link) { openOriginal(message.id, link) }
+                        .padding(.leading, isUser ? 36 : 35)
+                        .padding(.trailing, isUser ? 0 : 36)
+                }
+                bubble
+            }
         }
+    }
+
+    private func replyPreview(_ link: TranscriptReplyLinks.Link, open: @escaping () -> Void) -> some View {
+        Button(action: open) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Image(systemName: "arrowshape.turn.up.left")
+                    .accessibilityHidden(true)
+                Text(verbatim: link.excerpt)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open Original Message")
+        .accessibilityValue(Text(verbatim: link.excerpt))
+        .help("Open Original Message")
     }
 
     private func openImage(_ id: ConversationImage.ID) {
