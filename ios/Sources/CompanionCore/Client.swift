@@ -1556,10 +1556,10 @@ public struct CompanionClient: Sendable {
         ).group
     }
 
-    public func editHostedRoom(_ room: Room, change: HostedRoomChange) async throws -> Room {
+    public func editHostedRoom(_ room: Room, change: HostedRoomChange, bots: [Bot] = []) async throws -> Room {
         struct Edit: Encodable { let roomEdit: HostedRoomChange.Payload }
         struct Response: Decodable { let group: Room }
-        let edit = Edit(roomEdit: try change.payload(for: room))
+        let edit = Edit(roomEdit: try change.payload(for: room, bots: bots))
         let result = try await send(
             try makeRequest("PATCH", "/api/groups/\(room.id)", encodedBody: edit),
             as: Response.self, followsRedirects: false

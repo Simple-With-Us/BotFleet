@@ -5901,8 +5901,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func hostedRoomLeads(_ room: Room) -> [Bot] {
-        let members = Set(room.memberIds.map { Data($0.utf8) })
-        return state.bots.filter { $0.hidden != true && !$0.isOff && members.contains(Data($0.id.utf8)) }
+        HostedRoomChange.availableResponders(in: room, bots: state.bots)
     }
 
     private func editHostedRoom(_ room: Room, change: HostedRoomChange, on generation: UUID) async throws {
@@ -5910,18 +5909,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let stale = APIError.transport("This Room changed.\u{00A0} Open its controls again.")
         guard let client = harnessClient, let current = state.rooms.first(where: { $0.id == room.id }),
               canEditHostedRoom(current), change.isCurrent(in: current, original: room) else { throw stale }
-        if case .responder(let choice) = change {
-            guard activeRoom?.id == room.id else { throw stale }
-            if let lead = choice.botId,
-               !hostedRoomLeads(current).contains(where: { $0.id.utf8.elementsEqual(lead.utf8) }) {
-                throw stale
-            }
-        }
+        if case .responder = change, activeRoom?.id != room.id { throw stale }
         let target = RoomEditTarget(connection: generation, roomID: room.id)
         pendingRoomEdits.insert(target)
         defer { pendingRoomEdits.remove(target) }
         let token = state.hydrationToken
-        _ = try await client.editHostedRoom(current, change: change)
+        _ = try await client.editHostedRoom(current, change: change, bots: state.bots)
         try requireBotConnection(generation)
         guard harnessClient != nil,
               state.confirmRoomEdit(change, original: room, ifUnchangedSince: token) else { throw stale }
