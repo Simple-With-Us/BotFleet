@@ -478,6 +478,33 @@ struct NativeMacServicesParityTests {
 
     // MARK: - MacExecutionContext & NativeMacCompanionRuntime (BF-2689)
 
+    @Test(arguments: ["bot-a", "bot-b"])
+    func modelEditInvalidatesOnlyItsOwnSuspendedTurn(changedID: String) async throws {
+        struct Workspace: NativeEventWaitWorkspaceSource {
+            func workspaceRoot(forRegisteredBotId botId: String) async throws -> URL? {
+                FileManager.default.temporaryDirectory
+            }
+        }
+        let credentials = SuspendingCredentialSource()
+        let context = MacExecutionContext(workspaceSource: Workspace(), credentials: credentials)
+        for bot in ["bot-a", "bot-b"] {
+            try await context.register(.init(id: bot, threadId: "thread-" + bot, engineId: "spy", modelId: "first"))
+        }
+        let pending = Task {
+            try await context.resolveTurn(botId: "bot-a", threadId: "thread-bot-a", prompt: "Fixture")
+        }
+        await credentials.waitUntilEntered()
+        try await context.changeModel(for: changedID, to: "second") {}
+        await credentials.resume(with: .available(environment: [:]))
+        switch try await pending.value {
+        case .ready(let input):
+            #expect(changedID == "bot-b")
+            #expect(input.modelId == "first")
+        case .held:
+            #expect(changedID == "bot-a")
+        }
+    }
+
     @Test("MacExecutionContext fails closed without profile/credentials and dispatches registered turns end-to-end")
     func macExecutionContextAndRuntimeDispatch() async throws {
         let base = FileManager.default.temporaryDirectory

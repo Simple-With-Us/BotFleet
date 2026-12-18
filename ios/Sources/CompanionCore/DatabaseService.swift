@@ -878,7 +878,7 @@ public actor DatabaseService {
     /// this as an UPDATE preserves unknown harness settings and cannot recreate
     /// a bot that a concurrent delete has removed.
     private func writeDesktopBotProfile(id: String, patch: BotProfilePatch, paired: Bool) throws {
-        let encoded = try JSONEncoder().encode(patch)
+        var encoded = try JSONEncoder().encode(patch)
         let fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
         var editable: Set<String> = ["name", "title", "description", "notifications", "avatarCrop"]
         if !paired { editable.insert("modelSelection") }
@@ -903,15 +903,18 @@ public actor DatabaseService {
                   MacModelSettings.nativeSelection(selection.model, from: bot.modelSelection) == selection else {
                 throw NativeDesktopBotManagementError.invalidModelSelection
             }
+            // JSON Merge Patch replaces whole arrays.  Do not round-trip the
+            // stored fallbacks, which may contain fields from a newer server.
+            var changes = fields
+            var model: [String: Any] = ["model": selection.model]
+            if selection.latest == nil { model["latest"] = NSNull() }
+            changes["modelSelection"] = model
+            encoded = try JSONSerialization.data(withJSONObject: changes)
         }
         let changed = try executeBotMutation("""
             UPDATE bots SET
                 name = COALESCE(json_extract(?2, '$.name'), name),
-                raw_json = json_patch(
-                    CASE WHEN json_type(?2, '$.modelSelection') = 'object'
-                         THEN json_remove(raw_json, '$.modelSelection.latest')
-                         ELSE raw_json END, ?2
-                )
+                raw_json = json_patch(raw_json, ?2)
             WHERE id = ?1 AND json_extract(raw_json, '$.id') = id;
             """, id: id, patch: String(decoding: encoded, as: UTF8.self))
         guard changed == 1 else { throw DatabaseError.notFound }
