@@ -30,6 +30,7 @@ import { BOT_OFF_SKIPPED } from "../shared/bot-power.ts";
 import { canonicalTimeZone, nextZonedOccurrence } from "../shared/time-zone.ts";
 import { normalizeRunOn, type RoutineRunOn } from "../shared/run-on.ts";
 import { sanitizeToolPolicy, type ToolPolicy } from "./tool-policy.ts";
+import { redactSecretsInText } from "./redact.ts";
 import {
   isRoutineMonitorSlug,
   legacyRoutineMonitorSlug,
@@ -1151,7 +1152,7 @@ export class RoutineManager {
       if (request) this.rememberRoutineRequest(request, run.id, this.now());
     });
     this.emitRun(run);
-    if (!off) queueMicrotask(() => void this.tick());
+    if (!off) this.queueTick();
     return { ...run };
   }
 
@@ -1276,7 +1277,7 @@ export class RoutineManager {
     this.runs.push(run);
     this.save();
     this.emitRun(run);
-    queueMicrotask(() => void this.tick());
+    this.queueTick();
     return { ...run };
   }
 
@@ -1344,7 +1345,7 @@ export class RoutineManager {
     this.runs.push(run);
     this.save();
     this.emitRun(run);
-    queueMicrotask(() => void this.tick());
+    this.queueTick();
     return { ...run };
   }
 
@@ -1414,7 +1415,7 @@ export class RoutineManager {
     });
     this.emitRun(run);
     if (checkInId) this.sendCheckInClose(run, checkInId, false);
-    queueMicrotask(() => void this.tick());
+    this.queueTick();
     return structuredClone(run);
   }
 
@@ -1432,7 +1433,7 @@ export class RoutineManager {
     if (!run || !["queued", "running", "waiting"].includes(run.status)) return null;
     this.markRunCancelled(run);
     if (run.threadId) await this.options.interruptTurn?.(run.botId, run.threadId, normalizeRunOn(run.runOn)).catch(() => {});
-    queueMicrotask(() => void this.tick());
+    this.queueTick();
     return { ...run };
   }
 
@@ -1443,8 +1444,19 @@ export class RoutineManager {
     if (!run || run.coalescedInto || run.botId !== botId || run.threadId !== threadId ||
         (run.status !== "running" && run.status !== "waiting")) return false;
     this.markRunCancelled(run);
-    queueMicrotask(() => void this.tick());
+    this.queueTick();
     return true;
+  }
+
+  private queueTick(): void {
+    queueMicrotask(() => this.runTickInBackground());
+  }
+
+  private runTickInBackground(): void {
+    void this.tick().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : "unknown failure";
+      console.warn(`routines: background tick failed: ${redactSecretsInText(message).replace(/[\r\n]/g, " ").slice(0, 400)}`);
+    });
   }
 
   private setRunCancelled(run: RoutineRun): void {
@@ -1513,8 +1525,8 @@ export class RoutineManager {
   start() {
     if (this.passive) return;
     if (this.timer) return;
-    void this.tick();
-    this.timer = setInterval(() => void this.tick(), 10_000);
+    this.runTickInBackground();
+    this.timer = setInterval(() => this.runTickInBackground(), 10_000);
     this.timer.unref?.();
   }
 
@@ -1543,7 +1555,7 @@ export class RoutineManager {
     this.gapWake = setTimeout(() => {
       this.gapWake = null;
       this.gapWakeAt = 0;
-      void this.tick();
+      this.runTickInBackground();
     }, delay);
     this.gapWake.unref?.();
   }
@@ -2030,7 +2042,7 @@ export class RoutineManager {
             error: run.error,
           });
         }
-        queueMicrotask(() => void this.tick());
+        this.queueTick();
         return { ...run };
       } else {
         run.status = "completed";
@@ -2056,7 +2068,7 @@ export class RoutineManager {
     }
     this.save();
     this.emitRun(run);
-    if (event.type === "turn.completed") queueMicrotask(() => void this.tick());
+    if (event.type === "turn.completed") this.queueTick();
     return { ...run };
   }
 
@@ -2068,7 +2080,7 @@ export class RoutineManager {
     if (!run) return;
     this.failRun(run, message, code);
     this.deliverEphemeralFailure(run, message);
-    queueMicrotask(() => void this.tick());
+    this.queueTick();
   }
 
   private deliverEphemeralFailure(run: RoutineRun, message: string) {
@@ -2129,7 +2141,7 @@ export class RoutineManager {
       }
       expired.push({ ...run });
     }
-    if (expired.length > 0) queueMicrotask(() => void this.tick());
+    if (expired.length > 0) this.queueTick();
     return expired;
   }
 
