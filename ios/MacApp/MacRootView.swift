@@ -1988,6 +1988,9 @@ struct MacMessageBubbleView: View {
                                     copyToPasteboard(text)
                                 }
                                 .help("Copy the message text")
+                                if ReplyMarkdownDocument.canSave(message) {
+                                    Button("Save as Markdown", systemImage: "square.and.arrow.down", action: saveReplyMarkdown)
+                                }
                             case .copyCodeBlock(let code, _):
                                 Button("Copy Code Block") {
                                     copyToPasteboard(code)
@@ -1999,9 +2002,6 @@ struct MacMessageBubbleView: View {
                                 }
                                 .help("Add the message as a quote in your draft")
                             }
-                        }
-                        if ReplyMarkdownDocument.canSave(message) {
-                            Button("Save as Markdown", systemImage: "square.and.arrow.down", action: saveReplyMarkdown)
                         }
                         if let actionContext {
                             MacConversationActionMenu.items(
