@@ -320,7 +320,8 @@ export function createBridgeApnsSender({
       return { ok: false, status, reason };
     }
 
-    if (status === 410 || (status === 400 && reason && DEAD_TOKEN_REASONS.has(reason)) || reason === 'Unregistered') {
+    const tokenRejected = status === 410 || (status === 400 && DEAD_TOKEN_REASONS.has(reason));
+    if (tokenRejected || reason === 'Unregistered') {
       stats.failureKind = 'bad_token';
       stats.lastErrorCode = null;
       try {
@@ -328,7 +329,7 @@ export function createBridgeApnsSender({
       } catch {
         log('[companion-bridge] failed to forget rejected device push token');
       }
-      return { ok: false, status, reason };
+      return { ok: false, status, reason, tokenRejected };
     }
 
     stats.failureKind = 'rejected';

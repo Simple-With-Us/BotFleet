@@ -1838,24 +1838,40 @@ async function relayMacApproval({ req, res, state, sender, now, persist }) {
     respondJson(res, 503, { error: 'the Mac approval attempt could not be saved' });
     return;
   }
-  const isCurrent = () => {
+  const currentRecipient = () => {
+    if (Math.abs(now() - event.issuedAtMs) > MAC_APPROVAL_FRESH_MS) return null;
     const matches = state.registry.macApprovalRecipients(event.macDeviceId, grantHash);
-    return Math.abs(now() - event.issuedAtMs) <= MAC_APPROVAL_FRESH_MS
-      && matches.length === 1 && matches[0].id === deviceId
-      && matches[0].macApprovalLink === link
-      && Boolean(matches[0].liveActivityToken) === isLiveActivity
-      && (matches[0].liveActivityToken ?? matches[0].pushToken) === token;
+    const [current] = matches;
+    return matches.length === 1 && current.id === deviceId && current.macApprovalLink === link ? current : null;
   };
-  const onInvalidToken = (id, rejectedToken) => {
-    if (id !== deviceId || rejectedToken !== token) return;
-    const cleared = isLiveActivity ? state.registry.clearLiveActivityToken(id, token)
-      : state.registry.clearPushToken(id, token);
-    if (cleared) persist(state);
-  };
+  const send = (targetToken, asLiveActivity, pushPayload) => sender.sendMacApproval({
+    deviceId, token: targetToken, payload: pushPayload, pushType: asLiveActivity ? 'liveactivity' : 'alert',
+    isCurrent: () => {
+      const current = currentRecipient();
+      return current !== null && Boolean(current.liveActivityToken) === asLiveActivity
+        && (current.liveActivityToken ?? current.pushToken) === targetToken;
+    },
+    onInvalidToken: (id, rejectedToken) => {
+      if (id !== deviceId || rejectedToken !== targetToken) return;
+      const cleared = asLiveActivity ? state.registry.clearLiveActivityToken(id, targetToken)
+        : state.registry.clearPushToken(id, targetToken);
+      if (cleared) persist(state);
+    },
+  });
   let delivered = false;
   try {
-    const result = await sender.sendMacApproval({ deviceId, token, payload, isCurrent, onInvalidToken,
-      pushType: isLiveActivity ? 'liveactivity' : 'alert' });
+    let result = await send(token, isLiveActivity, payload);
+    if (isLiveActivity && result.tokenRejected === true) {
+      // APNs definitely rejected the start token. Send an alert within the same
+      // reservation, provided the same link still has no usable start token.
+      const current = currentRecipient();
+      if (current?.pushToken && !current.liveActivityToken) {
+        const alert = macApprovalPayload(event, false, receivedAtMs);
+        if (Buffer.byteLength(JSON.stringify(alert)) <= APNS_PAYLOAD_LIMIT) {
+          result = await send(current.pushToken, false, alert);
+        }
+      }
+    }
     delivered = result.ok === true;
   } catch {
     // A transport failure can be ambiguous. Keep the durable reservation.
