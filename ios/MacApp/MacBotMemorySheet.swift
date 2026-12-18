@@ -337,6 +337,9 @@ struct MacBotMemorySheet: View {
             guard !Task.isCancelled else { return }
             adopt(loaded)
             previousDraft = nil
+        } catch NativeBotMemoryError.tooManyTopics {
+            guard !Task.isCancelled else { return }
+            failure = "The memory folder has more than 1,024 topics."
         } catch NativeBotMemoryError.tooLarge {
             guard !Task.isCancelled else { return }
             failure = "MEMORY.md is larger than 256 KiB and can’t be opened here."
@@ -395,6 +398,9 @@ struct MacBotMemorySheet: View {
             snapshot = try original.refreshingTopics(from: updated)
             let selected = topicRequest?.topic.id
             select(updated.topics.first { $0.id == selected })
+        } catch NativeBotMemoryError.tooManyTopics {
+            guard !Task.isCancelled else { return }
+            failure = "The memory folder has more than 1,024 topics."
         } catch NativeBotMemoryError.tooLarge {
             guard !Task.isCancelled else { return }
             failure = "MEMORY.md is larger than 256 KiB and can’t be opened here."

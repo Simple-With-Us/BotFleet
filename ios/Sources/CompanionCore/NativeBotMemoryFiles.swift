@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 public enum NativeBotMemoryError: Error, Sendable {
-    case unavailable, changed, tooLarge
+    case unavailable, changed, tooLarge, tooManyTopics
 }
 
 fileprivate struct MemoryNode: Hashable, Sendable {
@@ -148,7 +148,7 @@ struct NativeBotMemoryFiles {
             let previous = try readFile(main, in: directory)
             guard previous?.version == original.version,
                   (previous?.text ?? "").utf8.elementsEqual(original.text.utf8),
-                  try currentWorkspace() == identity,
+                  try (missing != nil || currentWorkspace() == identity),
                   try version(fd) == listed(temporary, in: directory) else { throw Failure.changed }
             try Task.checkCancellation()
             try beforeCommit?()
@@ -247,25 +247,49 @@ struct NativeBotMemoryFiles {
         defer { close(parent) }
         var parentInfo = stat()
         guard fstat(parent, &parentInfo) == 0 else { throw Failure.unavailable }
+        let name: String
         if let missing {
             if let expected = missing.parent, expected != MemoryNode(parentInfo) { throw Failure.changed }
-            // Never adopt a bot folder another writer created after our empty read.
-            guard mkdirat(parent, botID, 0o700) == 0 else {
-                throw errno == EEXIST ? Failure.changed : Failure.unavailable
+            // Publish the folder and first note together.  A failed first write
+            // leaves the original absent snapshot valid for another Save.
+            name = ".memory-workspace-\(UUID().uuidString)"
+            guard mkdirat(parent, name, 0o700) == 0 else { throw Failure.unavailable }
+        } else {
+            guard try !isMissing(botID, in: parent) else {
+                throw MissingMemoryWorkspace(root: rootID, parent: MemoryNode(parentInfo))
             }
-        } else if try isMissing(botID, in: parent) {
-            throw MissingMemoryWorkspace(root: rootID, parent: MemoryNode(parentInfo))
+            name = botID
         }
-        let directory = try childDirectory(botID, in: parent)
+        let directory = try childDirectory(name, in: parent)
         defer { close(directory) }
         var info = stat()
         guard fstat(directory, &info) == 0 else {
             throw Failure.unavailable
         }
+        var discardStage = missing != nil
+        defer {
+            var stage = stat()
+            if discardStage, fstatat(parent, name, &stage, AT_SYMLINK_NOFOLLOW) == 0,
+               MemoryNode(stage) == MemoryNode(info) {
+                unlinkat(directory, main, 0)
+                unlinkat(parent, name, AT_REMOVEDIR)
+            }
+        }
         let result = try action(directory, MemoryNode(info))
         var end = stat()
-        guard fstatat(parent, botID, &end, AT_SYMLINK_NOFOLLOW) == 0,
+        guard fstatat(parent, name, &end, AT_SYMLINK_NOFOLLOW) == 0,
               MemoryNode(end) == MemoryNode(info) else { throw Failure.changed }
+        if missing != nil {
+            try Task.checkCancellation()
+            var liveRoot = stat(), liveParent = stat()
+            guard lstat(dataDirectory.path, &liveRoot) == 0, MemoryNode(liveRoot) == rootID,
+                  fstatat(root, "workspaces", &liveParent, AT_SYMLINK_NOFOLLOW) == 0,
+                  MemoryNode(liveParent) == MemoryNode(parentInfo),
+                  renameatx_np(parent, name, parent, botID, UInt32(RENAME_EXCL)) == 0 else {
+                throw Failure.changed
+            }
+            discardStage = false
+        }
         return result
     }
 
@@ -342,7 +366,7 @@ struct NativeBotMemoryFiles {
             var info = stat()
             guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
                   info.st_size <= Self.byteLimit else { continue }
-            guard topics.count < 1024 else { throw Failure.tooLarge }
+            guard topics.count < 1024 else { throw Failure.tooManyTopics }
             topics.append(NativeBotMemoryTopic(name: name, version: try MemoryVersion(info)))
         }
         return topics.sorted { $0.name < $1.name }

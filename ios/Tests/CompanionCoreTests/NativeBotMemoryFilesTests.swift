@@ -50,6 +50,32 @@ final class NativeBotMemoryFilesTests: XCTestCase {
         }
     }
 
+    func testFailedFirstSaveCanRetryWithTheSameSnapshot() throws {
+        try withFixture(createWorkspace: false) { root, workspace in
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            let empty = try files.read()
+            XCTAssertThrowsError(try files.save(original: empty, text: "Draft") { throw CancellationError() })
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: workspace.deletingLastPathComponent().path).isEmpty)
+            let saved = try files.save(original: empty, text: "Retry")
+            XCTAssertEqual(saved.text, "Retry")
+            XCTAssertEqual(try files.read().text, saved.text)
+        }
+    }
+
+    func testTopicLimitIsDistinctFromMemoryLength() throws {
+        try withFixture { root, workspace in
+            let folder = workspace.appendingPathComponent("memory")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            for number in 0...1024 {
+                try Data().write(to: folder.appendingPathComponent("topic-\(number).md"))
+            }
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            XCTAssertThrowsError(try files.read()) {
+                guard case NativeBotMemoryError.tooManyTopics = $0 else { return XCTFail("Expected the topic limit") }
+            }
+        }
+    }
+
     func testAnEmptyReadCannotAdoptAnotherWritersWorkspace() throws {
         try withFixture(createWorkspace: false) { root, workspace in
             let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
