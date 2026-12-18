@@ -138,27 +138,56 @@ public protocol DirectLLMStreamTransportProtocol: Sendable {
     ) -> AsyncThrowingStream<String, Error>
 }
 
+private struct DirectHTTPTask: DirectLLMStreamTaskHandle {
+    let task: URLSessionTask
+    func cancel() { task.cancel() }
+}
+
 private final class URLSessionTaskCancellationBox: DirectLLMStreamTaskHandle, @unchecked Sendable {
     private let lock = NSLock()
     private var task: Task<Void, Never>?
-    private var isCancelled = false
+    private var transport: (any DirectLLMStreamTaskHandle)?
+    private enum State { case running, finished, cancelled }
+    private var state: State = .running
 
     func bind(_ task: Task<Void, Never>) {
         lock.lock()
-        let shouldCancel = isCancelled
-        self.task = task
+        let shouldCancel = state == .cancelled
+        if state == .running { self.task = task }
         lock.unlock()
         if shouldCancel {
             task.cancel()
         }
     }
 
-    func cancel() {
+    func bindTransport(_ handle: any DirectLLMStreamTaskHandle) {
         lock.lock()
-        isCancelled = true
-        let currentTask = task
+        let shouldCancel = state == .cancelled
+        if state == .running { transport = handle }
         lock.unlock()
-        currentTask?.cancel()
+        if shouldCancel { handle.cancel() }
+    }
+
+    func cancel() { terminate(cancel: true) }
+
+    func terminate(cancel: Bool) {
+        lock.lock()
+        guard state == .running else {
+            lock.unlock()
+            return
+        }
+        state = cancel ? .cancelled : .finished
+        let currentTask = task
+        let currentTransport = transport
+        task = nil
+        transport = nil
+        lock.unlock()
+        // The stream consumer can stop before the driver reaches its next
+        // suspension. Release the HTTP request directly in that case.
+        if cancel {
+            currentTransport?.cancel()
+            currentTask?.cancel()
+        }
     }
 }
 
@@ -191,6 +220,9 @@ public struct URLSessionDirectLLMStreamTransport: DirectLLMStreamTransportProtoc
             let readerTask = Task {
                 do {
                     let (bytes, response) = try await session.bytes(for: request)
+                    // Task cancellation must also wake an idle response between chunks.
+                    box.bindTransport(DirectHTTPTask(task: bytes.task))
+                    try Task.checkCancellation()
                     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         throw DirectLLMStreamError.httpStatus(code: http.statusCode)
                     }
@@ -217,6 +249,7 @@ public struct URLSessionDirectLLMStreamTransport: DirectLLMStreamTransportProtoc
                         }
                         continuation.yield(String(decoding: lineBuffer, as: UTF8.self))
                     }
+                    box.terminate(cancel: false)
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish(throwing: DirectLLMStreamError.cancelled)
@@ -333,23 +366,40 @@ public final class DirectLLMStreamingClient: Sendable {
         }
     }
 
-    /// Streams parsed LLM deltas for `spec`, cancelling the underlying network task
-    /// immediately if the caller cancels the returned `AsyncThrowingStream`.
+    /// Cancelling the consumer or releasing the stream stops the request.
+    /// Use withTurnStream for an early exit while a copy of the sequence can remain alive.
     public func streamTurn(_ spec: DirectLLMStreamRequest) -> AsyncThrowingStream<DirectLLMStreamDelta, Error> {
-        let handleBox = URLSessionTaskCancellationBox()
+        streamTurn(spec, handleBox: URLSessionTaskCancellationBox())
+    }
 
-        return AsyncThrowingStream { continuation in
+    /// The request belongs to this operation, even if it retains the sequence after returning.
+    public func withTurnStream<Result: Sendable>(
+        _ spec: DirectLLMStreamRequest,
+        operation: @Sendable (AsyncThrowingStream<DirectLLMStreamDelta, Error>) async throws -> Result
+    ) async rethrows -> Result {
+        let handleBox = URLSessionTaskCancellationBox()
+        defer { handleBox.cancel() }
+        return try await withTaskCancellationHandler {
+            try await operation(streamTurn(spec, handleBox: handleBox))
+        } onCancel: {
+            handleBox.cancel()
+        }
+    }
+
+    private func streamTurn(
+        _ spec: DirectLLMStreamRequest, handleBox: URLSessionTaskCancellationBox
+    ) -> AsyncThrowingStream<DirectLLMStreamDelta, Error> {
+        AsyncThrowingStream { continuation in
             let driverTask = Task {
                 do {
+                    try Task.checkCancellation()
                     let request = try await buildAuthenticatedRequest(for: spec)
                     if Task.isCancelled {
                         throw DirectLLMStreamError.cancelled
                     }
 
                     let lineStream = transport.openLineStream(for: request) { taskHandle in
-                        if Task.isCancelled {
-                            taskHandle.cancel()
-                        }
+                        handleBox.bindTransport(taskHandle)
                     }
 
                     var sseParser = SSEParser()
@@ -385,8 +435,12 @@ public final class DirectLLMStreamingClient: Sendable {
             }
 
             handleBox.bind(driverTask)
-            continuation.onTermination = { _ in
-                handleBox.cancel()
+            continuation.onTermination = { termination in
+                switch termination {
+                case .cancelled: handleBox.cancel()
+                case .finished: handleBox.terminate(cancel: false)
+                @unknown default: handleBox.cancel()
+                }
             }
         }
     }
