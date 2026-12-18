@@ -39,6 +39,7 @@ public final class ServersCoordinator: ObservableObject {
     public typealias Handshake = @Sendable (HostRecord, HostGateCredential?) async throws -> VerifiedServer
     @Published public private(set) var hosts: [HostRecord] = [.thisMac]
     @Published public private(set) var statuses: [String: String] = [:]
+    @Published private var hostContacts: HostContactHistory
     @Published public private(set) var testing: Set<String> = []
     @Published public private(set) var isBusy = false
     @Published public private(set) var isLoaded = false
@@ -63,9 +64,11 @@ public final class ServersCoordinator: ObservableObject {
 
     public init(store: any ServersHostStore, tokens: any HostTokenStore = KeychainHostTokenStore(),
                 handshake: @escaping Handshake = { try await ServerHandshake().test(host: $0, credential: $1) },
-                placementClient: PlacementModeClient = PlacementModeClient()) {
+                placementClient: PlacementModeClient = PlacementModeClient(),
+                hostContacts: HostContactHistory = HostContactHistory()) {
         self.store = store; self.credentials = ServersCredentials(tokens); self.handshake = handshake
         self.placementClient = placementClient
+        self.hostContacts = hostContacts
     }
 
     public func load() async {
@@ -77,6 +80,9 @@ public final class ServersCoordinator: ObservableObject {
             let loadedHosts = try await loading.value
             let loadedSettings = try await store.settings()
             guard !isLoaded else { return }
+            hostContacts = hostContacts.retaining(
+                Set(loadedHosts.filter { !$0.isLocal && $0.hostId != nil }.map(\.credentialAccount))
+            )
             hosts = loadedHosts; placement = loadedSettings; isLoaded = true; errorMessage = nil
         } catch { errorMessage = SavedHostError.unreadableStore.localizedDescription }
         self.loading = nil; isBusy = false
@@ -162,6 +168,7 @@ public final class ServersCoordinator: ObservableObject {
             replacement.credentialID = UUID().uuidString
             let credential = try HostGateCredential(origin: origin, token: token)
             let verified = try await handshake(replacement, credential)
+            let reachedAt = Date()
             try Task.checkCancellation()
             guard verified.hostId == pinned else { throw SavedHostError.differentHost }
             guard addressEditingReason(host) == nil else { throw SavedHostError.activeServerAddress }
@@ -183,6 +190,8 @@ public final class ServersCoordinator: ObservableObject {
             #endif
             invalidate(host.id)
             replace(replacement)
+            hostContacts = hostContacts.forgetting(host.credentialAccount)
+            recordAuthenticatedResponse(replacement, at: reachedAt)
             controllerEpochs[verified.controllerId] = max(controllerEpochs[verified.controllerId] ?? 0, verified.epoch)
             statuses[host.id] = ServerTestPresentation.reached(verified, name: host.name)
             do {
@@ -303,6 +312,23 @@ public final class ServersCoordinator: ObservableObject {
         }
     }
 
+    public func lastReached(_ host: HostRecord) -> Date? {
+        guard host.hostId != nil, isCurrentRemoteConnection(host) else { return nil }
+        return hostContacts.lastReached(host.credentialAccount)
+    }
+
+    public func recordHostContact(_ host: HostRecord, minimumInterval: TimeInterval = 0) {
+        guard host.hostId != nil, isCurrentRemoteConnection(host) else { return }
+        recordAuthenticatedResponse(host, at: Date(), minimumInterval: minimumInterval)
+    }
+
+    private func recordAuthenticatedResponse(_ host: HostRecord, at date: Date, minimumInterval: TimeInterval = 0) {
+        if let updated = hostContacts.recordingResponse(from: host.credentialAccount, at: date,
+                                                        minimumInterval: minimumInterval) {
+            hostContacts = updated
+        }
+    }
+
     /// Resolves an open or retry action against the latest verified record.
     public func remoteChatConnection(id: String) -> HostRecord? {
         guard connectedRecordID != id,
@@ -387,6 +413,7 @@ public final class ServersCoordinator: ObservableObject {
             guard settings.saved.serverID != host.id, settings.applied.serverID != host.id else { throw SavedHostError.hostInUse }
             guard try await store.hosts().contains(host) else { throw SavedHostError.invalidRecord }
             try await credentials.remove(host)
+            hostContacts = hostContacts.forgetting(host.credentialAccount)
             do { try await store.remove(id: host.id, controllerID: controllerID, leasedHostIDs: leasedHostIDs) }
             catch {
                 errorMessage = "The token was deleted, but the saved server remains.\u{00A0} Try Remove again."
@@ -436,6 +463,7 @@ public final class ServersCoordinator: ObservableObject {
                 statuses[host.id] = "Enter a server token to test this server."; return
             }
             let verified = try await handshake(host, credential)
+            let reachedAt = Date()
             guard current(host, generation) else { return }
             controllerEpochs[verified.controllerId] = max(controllerEpochs[verified.controllerId] ?? 0, verified.epoch)
             guard !isBusy else {
@@ -464,6 +492,9 @@ public final class ServersCoordinator: ObservableObject {
                 throw error
             }
             replace(pinned)
+            if credential != nil, !Task.isCancelled, generations[host.id] == generation {
+                recordAuthenticatedResponse(pinned, at: reachedAt)
+            }
             statuses[host.id] = ServerTestPresentation.reached(verified, name: host.name)
             errorMessage = nil
         } catch {

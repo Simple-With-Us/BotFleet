@@ -65,6 +65,17 @@ struct MacServersSettings: View {
                             }
                             Text(coordinator.statuses[host.id] ?? (host.isLocal ? "Used by this app" : "Not tested in this session"))
                                 .font(.callout).textSelection(.enabled)
+                            if !host.isLocal {
+                                Group {
+                                    if let date = coordinator.lastReached(host) {
+                                        Text("Last Reached \(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())")
+                                    } else {
+                                        Text("No Contact Time Recorded")
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
                             HStack {
                                 if host.isLocal {
                                     Button("Edit Address…") { editor = .local(host) }
