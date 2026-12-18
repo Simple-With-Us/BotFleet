@@ -27,6 +27,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var draft = ""
+    @State private var draftVoiceOwner = UUID()
     @State private var isChatVisible = false
     @State private var pendingAttachments: [PendingChatAttachment] = []
     @State private var showingTasks = false
@@ -451,6 +452,7 @@ struct ChatView: View {
         }
         .onChange(of: displayedThreadId) { _, _ in
             transcriptShareTask?.cancel()
+            session.stopDraftVoice(owner: draftVoiceOwner)
         }
         .onChange(of: session.transcriptExportRoute) { _, _ in
             transcriptShareTask?.cancel()
@@ -458,6 +460,7 @@ struct ChatView: View {
         .onDisappear {
             recordingCapabilityTask?.cancel()
             transcriptShareTask?.cancel()
+            session.stopDraftVoice(owner: draftVoiceOwner)
             isChatVisible = false
             dictation.stop()
             if NotificationCoordinator.shared.viewingThreadId == displayedThreadId {
@@ -466,6 +469,7 @@ struct ChatView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
+                session.stopDraftVoice(owner: draftVoiceOwner)
                 recordingCapabilityTask?.cancel()
                 dictation.stop()
                 // ChatView stays mounted while backgrounded, so onDisappear
@@ -479,23 +483,36 @@ struct ChatView: View {
             }
         }
         .onChange(of: session.chatRouteGeneration) { _, _ in
+            session.stopDraftVoice(owner: draftVoiceOwner)
             recordingCapabilityTask?.cancel()
             if dictation.isStarting || dictation.isListening { dictation.stop() }
         }
         .onChange(of: showingComputer) { _, shown in
             if shown {
+                session.stopDraftVoice(owner: draftVoiceOwner)
                 recordingCapabilityTask?.cancel()
                 dictation.stop()
             }
         }
+        .onChange(of: draft) { _, _ in session.stopDraftVoice(owner: draftVoiceOwner) }
+        .onChange(of: showingVoiceCall) { _, shown in
+            if shown { session.stopDraftVoice(owner: draftVoiceOwner) }
+        }
+        .onChange(of: canShowComposerForDisplayedThread && !current.isOff) { _, visible in
+            if !visible { session.stopDraftVoice(owner: draftVoiceOwner) }
+        }
         .onChange(of: showingTasks) { _, shown in
             if shown {
+                session.stopDraftVoice(owner: draftVoiceOwner)
                 recordingCapabilityTask?.cancel()
                 dictation.stop()
             }
         }
         .onChange(of: showingProfile) { _, shown in
-            if shown { dictation.stop() }
+            if shown {
+                session.stopDraftVoice(owner: draftVoiceOwner)
+                dictation.stop()
+            }
         }
         .onChange(of: showingPlus) { wasShowing, shown in
             if shown { dictation.stop() }
@@ -1485,6 +1502,7 @@ struct ChatView: View {
             // recorded in, and refusing this send must not destroy it.
             return nil
         }
+        session.stopDraftVoice(owner: draftVoiceOwner)
         let routeGeneration = session.chatRouteGeneration
         let targetThread = viewedThreadId
         let targetChat = current
@@ -1696,6 +1714,21 @@ struct ChatView: View {
     /// A round + and a glass pill with dictation and send inside it.
     private var composer: some View {
         VStack(spacing: 6) {
+            if draft.unicodeScalars.contains(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }),
+               !dictation.isListening, !dictation.isStarting, !sending {
+                Button {
+                    guard isChatVisible, scenePhase == .active else { return }
+                    session.readDraftAloud(draft, owner: draftVoiceOwner)
+                } label: {
+                    let reading = session.speakingDraftOwner == draftVoiceOwner
+                    Label(reading ? "Stop Reading Draft" : "Read Draft Aloud",
+                          systemImage: reading ? "stop.fill" : "speaker.wave.2")
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .font(.scaled(12, weight: .medium, relativeTo: .caption))
+                .foregroundStyle(Color.accentColor)
+            }
             if dictation.recordedWAV != nil {
                 HStack(spacing: 8) {
                     Label("Recording saved with this message", systemImage: "waveform")
@@ -1963,6 +1996,7 @@ struct ChatView: View {
                       !Task.isCancelled, session.chatRouteGeneration == generation,
                       displayedThreadId == threadId, draft == capturedDraft,
                       scenePhase == .active, !sending else { return }
+                session.stopDraftVoice(owner: draftVoiceOwner)
                 composerFocused = false
                 dictation.toggle(capturing: capturedDraft)
             }
@@ -2654,15 +2688,7 @@ struct MessageRow: View {
 
             if message.role == .bot, message.kind == .text,
                Self.offersVoice(from: senderBot, hasAudio: message.audio?.isEmpty == false, config: session.config) {
-                Button {
-                    session.playVoice(message, threadId: tid)
-                } label: {
-                    Label(session.speakingMessageId == message.id ? "Stop Voice" : (message.audio?.isEmpty == false ? "Replay Voice" : "Read Aloud"),
-                          systemImage: session.speakingMessageId == message.id ? "stop.fill" : "speaker.wave.2")
-                }
-                .font(.scaled(12, weight: .medium, relativeTo: .caption))
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
+                replyVoiceControls
             }
 
             // Reactions are writes against the thread on screen, which a
@@ -2710,6 +2736,51 @@ struct MessageRow: View {
                 .font(.scaled(12, weight: .medium, relativeTo: .caption))
                 .foregroundStyle(Color.secondary)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var replyVoiceControls: some View {
+        let reading = session.isReadingReply(message.id, threadID: tid)
+        if reading {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { replyVoiceButtons(reading: true) }
+                VStack(alignment: .leading, spacing: 6) { replyVoiceButtons(reading: true) }
+            }
+        } else {
+            replyVoiceButtons(reading: false)
+        }
+    }
+
+    @ViewBuilder
+    private func replyVoiceButtons(reading: Bool) -> some View {
+        let paused = reading && session.voiceReplyPaused
+        let label = reading
+            ? (paused ? "Resume Voice" : "Pause Voice")
+            : (message.audio?.isEmpty == false ? "Replay Voice" : "Read Aloud")
+        let icon = reading ? (paused ? "play.fill" : "pause.fill") : "speaker.wave.2"
+        Button {
+            if reading {
+                session.toggleReplyPause(message.id, threadID: tid)
+            } else {
+                session.playVoice(message, threadId: tid)
+            }
+        } label: {
+            Label(label, systemImage: icon).frame(minHeight: 32)
+        }
+        .font(.scaled(12, weight: .medium, relativeTo: .caption))
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+
+        if reading {
+            Button {
+                session.stopReplyVoice(message.id, threadID: tid)
+            } label: {
+                Label("Stop Voice", systemImage: "stop.fill").frame(minHeight: 32)
+            }
+            .font(.scaled(12, weight: .medium, relativeTo: .caption))
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
         }
     }
 

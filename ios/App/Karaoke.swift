@@ -140,6 +140,7 @@ final class MessageKaraoke {
     private var frame = KaraokeFrame.none
     private var ticker: KaraokeTicker?
     private var disposed = false
+    private var playbackPaused = false
     /// DEBUG fixture only: a pinned clock for screenshots.
     var debugClock: (() -> Double)?
 
@@ -250,10 +251,20 @@ final class MessageKaraoke {
     }
 
     private func startTicking() {
-        guard ticker == nil, !disposed else { return }
+        guard ticker == nil, !disposed, !playbackPaused else { return }
         ticker = KaraokeTicker { [weak self] in
             guard let self else { return false }
             return self.tick()
+        }
+    }
+
+    func setPlaybackPaused(_ paused: Bool) {
+        playbackPaused = paused
+        if paused {
+            ticker?.invalidate()
+            ticker = nil
+        } else if mode == .clips, clipClock.isAttached {
+            startTicking()
         }
     }
 

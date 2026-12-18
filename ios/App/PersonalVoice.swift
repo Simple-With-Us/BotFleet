@@ -92,6 +92,7 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
     private var interrupted = false
     private var pausedAt: Date?
     private var interruptionWaiter: CheckedContinuation<Bool, Never>?
+    private var playbackPause: VoicePlaybackPause?
     /// How long a turn waits for an interruption to end before giving up.
     private static let interruptionLimit: TimeInterval = 300
     /// Attempts per utterance, counting the first.
@@ -185,6 +186,10 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
         _ = try await speak(segments: SpeechProjection.segments(fromReply: text), voiceId: voiceId)
     }
 
+    func speakDraft(segments: [SpeechSegment]) async throws {
+        _ = try await speak(segments: segments, voiceId: "", systemVoiceOnly: true)
+    }
+
     /// Speak projected utterances with the Personal Voice `voiceId`.
     ///
     /// A Personal Voice belongs to the device that made it.  When this
@@ -194,27 +199,34 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
     func speak(
         segments: [SpeechSegment],
         voiceId: String,
+        playbackPause: VoicePlaybackPause? = nil,
+        systemVoiceOnly: Bool = false,
         onProgress: (@MainActor (WordProgress) -> Void)? = nil
     ) async throws -> SpeakReport {
+        try Task.checkCancellation()
         // stop() invalidates any in-flight invocation, including one parked
         // in the retry backoff where no continuation is installed.
         stop()
         let generation = turnGuard.beginInvocation()
+        self.playbackPause = playbackPause
         self.onProgress = onProgress
         var report = SpeakReport()
 
-        if authorizationStatus == .notDetermined {
+        if !systemVoiceOnly, authorizationStatus == .notDetermined {
             _ = await requestAuthorization()
         }
         // A second speak() can pass this await (AgentProfileView preview
         // never calls Session.stopVoice()) and must not share this turn.
+        try await playbackPause?.waitUntilPlaying()
+        try Task.checkCancellation()
         guard turnGuard.ownsInvocation(generation) else { return report }
 
-        let resolved = resolveVoice(for: voiceId)
+        let systemVoice = AVSpeechSynthesisVoice(language: AVSpeechSynthesisVoice.currentLanguageCode())
+        let resolved = systemVoiceOnly ? systemVoice : resolveVoice(for: voiceId)
         report.usedFallbackVoice = resolved == nil
         guard let targetVoice = resolved
-            ?? personalVoices.first
-            ?? AVSpeechSynthesisVoice(language: AVSpeechSynthesisVoice.currentLanguageCode())
+            ?? (systemVoiceOnly ? nil : personalVoices.first)
+            ?? systemVoice
         else { throw SpeakError.noVoice }
 
         // Keep each piece's index in `segments` for progress reports.
@@ -235,6 +247,7 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
                 isSpeaking = false
                 stopWatchdog()
                 self.onProgress = nil
+                self.playbackPause = nil
                 activeSegment = -1
             }
         }
@@ -250,10 +263,15 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
                 if interrupted {
                     // The synthesizer gave the utterance up to the
                     // interruption.  Resume where it stopped once it ends.
-                    guard await waitForInterruptionEnd(),
+                    guard await waitForInterruptionEnd(generation: generation),
                           isSpeaking, turnGuard.ownsInvocation(generation)
                     else { break segmentLoop }
+                    continue
                 }
+                try await playbackPause?.waitUntilPlaying()
+                try Task.checkCancellation()
+                guard isSpeaking, turnGuard.ownsInvocation(generation) else { break segmentLoop }
+                if interrupted || playbackPause?.isHeld == true { continue }
                 attempts += 1
                 let utterance = AVSpeechUtterance(string: text)
                 utterance.voice = targetVoice
@@ -268,7 +286,7 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
                 guard isSpeaking, turnGuard.ownsInvocation(generation) else { break segmentLoop }
 
                 let length = (text as NSString).length
-                if outcome == .stalled {
+                if outcome == .stalled, !systemVoiceOnly {
                     VoiceTelemetry.watchdogTripped(
                         characters: length,
                         attempt: attempts,
@@ -286,7 +304,7 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
                     // past it rather than ending the read; the skip is
                     // reported, not silent.
                     report.skippedSegments += 1
-                    VoiceTelemetry.synthesizerGaveUp(characters: length, attempts: attempts)
+                    if !systemVoiceOnly { VoiceTelemetry.synthesizerGaveUp(characters: length, attempts: attempts) }
                     break
                 }
                 // The remainder is a suffix of `text`, so its start in the
@@ -322,6 +340,8 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
     /// Stop ongoing speech playback immediately.
     func stop() {
         turnGuard.supersedeInvocation()
+        playbackPause?.stop()
+        playbackPause = nil
         onProgress = nil
         activeSegment = -1
         if synthesizer.isSpeaking || synthesizer.isPaused {
@@ -340,6 +360,19 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
         let waiter = interruptionWaiter
         interruptionWaiter = nil
         waiter?.resume(returning: false)
+    }
+
+    func updateUserPause(_ pause: VoicePlaybackPause) {
+        guard playbackPause === pause, isSpeaking, !interrupted else { return }
+        if pause.isHeld {
+            if pausedAt == nil { pausedAt = Date() }
+            if synthesizer.isSpeaking, !synthesizer.isPaused {
+                synthesizer.pauseSpeaking(at: .immediate)
+            }
+        } else {
+            resumeClock()
+            if synthesizer.isPaused { synthesizer.continueSpeaking() }
+        }
     }
 
     // MARK: - Watchdog
@@ -361,7 +394,7 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
     }
 
     private func checkForStall() {
-        guard chunkContinuation != nil, !interrupted, pausedAt == nil else { return }
+        guard chunkContinuation != nil, !interrupted, playbackPause?.isHeld != true, pausedAt == nil else { return }
         let deadline = SpeechWatchdog.deadline(
             startedAt: utteranceStartedAt,
             lastProgressAt: lastProgressAt,
@@ -392,7 +425,7 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
         case .began:
             guard isSpeaking else { return }
             interrupted = true
-            pausedAt = Date()
+            if pausedAt == nil { pausedAt = Date() }
             if synthesizer.isSpeaking { synthesizer.pauseSpeaking(at: .word) }
         case .ended:
             // Only an interruption this read saw begin.  A stale end must
@@ -403,16 +436,19 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
             // Cleared even when the read already stopped (Session's own
             // observer can stop it first): only resuming needs a live read.
             interrupted = false
-            resumeClock()
             guard isSpeaking else { return }
-            guard options.contains(.shouldResume) else {
+            let listenerPaused = playbackPause?.isPausedByListener == true
+            guard options.contains(.shouldResume) || listenerPaused else {
                 // Another app kept the audio.  End the read cleanly rather
                 // than leave it paused with nothing to resume it.
                 stop()
                 return
             }
-            try? AVAudioSession.sharedInstance().setActive(true)
-            if synthesizer.isPaused { synthesizer.continueSpeaking() }
+            if !listenerPaused {
+                resumeClock()
+                try? AVAudioSession.sharedInstance().setActive(true)
+                if synthesizer.isPaused { synthesizer.continueSpeaking() }
+            }
             let waiter = interruptionWaiter
             interruptionWaiter = nil
             waiter?.resume(returning: true)
@@ -442,11 +478,11 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
     /// Waits for the current interruption to end.  False when it ends
     /// without permission to resume, the turn is stopped, or it outlasts
     /// `interruptionLimit`.
-    private func waitForInterruptionEnd() async -> Bool {
+    private func waitForInterruptionEnd(generation: UInt64) async -> Bool {
         guard interrupted else { return true }
         let limit = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(Self.interruptionLimit * 1_000_000_000))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.turnGuard.ownsInvocation(generation) else { return }
             let waiter = self.interruptionWaiter
             self.interruptionWaiter = nil
             waiter?.resume(returning: false)
@@ -455,7 +491,7 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
         let resumed = await withCheckedContinuation { continuation in
             interruptionWaiter = continuation
         }
-        if !resumed && isSpeaking { stop() }
+        if !resumed, isSpeaking, turnGuard.ownsInvocation(generation) { stop() }
         return resumed
     }
 
@@ -465,6 +501,10 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
         let at = CACurrentMediaTime()
         Task { @MainActor [weak self] in
             guard let self, self.turnGuard.isActive(utterance: utterance) else { return }
+            if let pause = self.playbackPause, pause.isHeld {
+                self.updateUserPause(pause)
+                return
+            }
             self.lastProgressAt = Date()
             self.reportProgress(location: 0, at: at)
         }
@@ -483,7 +523,9 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
             self.nextRangeLocation = characterRange.location
             self.sawWordProgress = true
             self.lastProgressAt = Date()
-            self.reportProgress(location: characterRange.location, at: at)
+            if !self.interrupted, self.playbackPause?.isHeld != true {
+                self.reportProgress(location: characterRange.location, at: at)
+            }
         }
     }
 
@@ -495,14 +537,23 @@ final class PersonalVoiceService: NSObject, ObservableObject, AVSpeechSynthesize
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            guard let self, self.turnGuard.isActive(utterance: utterance), self.pausedAt == nil else { return }
-            self.pausedAt = Date()
+            guard let self, self.turnGuard.isActive(utterance: utterance) else { return }
+            // Resume may have arrived before AVFoundation completed a pause.
+            if let pause = self.playbackPause, !pause.isHeld, !self.interrupted {
+                self.updateUserPause(pause)
+            } else if self.pausedAt == nil {
+                self.pausedAt = Date()
+            }
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
-            guard let self, self.turnGuard.isActive(utterance: utterance) else { return }
+            guard let self, self.turnGuard.isActive(utterance: utterance), !self.interrupted else { return }
+            if let pause = self.playbackPause, pause.isHeld {
+                self.updateUserPause(pause)
+                return
+            }
             self.resumeClock()
         }
     }
