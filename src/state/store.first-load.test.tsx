@@ -26,7 +26,7 @@ class TestEventSource {
   onmessage: ((event: MessageEvent) => void) | null = null;
   close = vi.fn();
 
-  send(frame: object) {
+  send(frame: { kind: "hello"; resumed: boolean }) {
     this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(frame) }));
   }
 }
@@ -45,7 +45,8 @@ describe("renderer first-load deadlines", () => {
     requests.mockReset();
     requests.mockImplementation(async (path) => routes.get(path)?.() ?? (path === botsRoute ? snapshot() : Response.json({})));
     vi.stubGlobal("fetch", requests);
-    vi.stubGlobal("EventSource", class extends TestEventSource { constructor() { super(); stream = this; } });
+    stream = new TestEventSource();
+    vi.stubGlobal("EventSource", function EventSource() { return stream; });
     Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
     container = document.body.appendChild(document.createElement("div"));
     const mounted = createRoot(container);
