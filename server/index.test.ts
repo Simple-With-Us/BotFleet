@@ -4589,6 +4589,7 @@ describe("harness HTTP API", () => {
       const first = await ask("First question");
       expect((await api("POST", `${scopedRoute(first.id)}&expectedQuestionId=${first.id}`, answer)).status).toBe(400);
       expect((await api("POST", `${route}?expectedQuestionId=`, answer)).status).toBe(400);
+      expect((await api("POST", scopedRoute("  "), answer)).status).toBe(400);
       for (const message of [undefined, 7, "   ", { text: "Blue" }, "x".repeat(4_097)]) {
         expect((await api("POST", scopedRoute(first.id), { ...answer, message })).status).toBe(400);
       }
