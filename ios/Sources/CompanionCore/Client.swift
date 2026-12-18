@@ -1542,6 +1542,20 @@ public struct CompanionClient: Sendable {
         ).group
     }
 
+    public func editHostedRoom(_ room: Room, change: HostedRoomChange, bots: [Bot] = []) async throws -> Room {
+        struct Edit: Encodable { let roomEdit: HostedRoomChange.Payload }
+        struct Response: Decodable { let group: Room }
+        let edit = Edit(roomEdit: try change.payload(for: room, bots: bots))
+        let result = try await send(
+            try makeRequest("PATCH", "/api/groups/\(room.id)", encodedBody: edit),
+            as: Response.self, followsRedirects: false
+        )
+        guard change.isConfirmed(by: result.group, original: room) else {
+            throw APIError.transport("The server didn’t confirm the Room change.")
+        }
+        return result.group
+    }
+
     public func setRoomMessagePin(id: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?) async throws {
         guard BotOrganize.isMessageId(id) else { throw APIError.badURL }
         try await setScopedMessagePin(path: "/api/groups/\(id)/message-pin", threadId: threadId,

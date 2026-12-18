@@ -5826,6 +5826,61 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         fleetActionNotice = "Updated Room settings for \(room.name)."
     }
 
+    private struct RoomEditTarget: Hashable {
+        let connection: UUID
+        let roomID: String
+    }
+    @Published private var pendingRoomEdits: Set<RoomEditTarget> = []
+
+    func canEditHostedRoom(_ room: Room) -> Bool {
+        harnessClient != nil && HostedRoomChange.canEdit(in: room) &&
+            !pendingRoomEdits.contains(RoomEditTarget(connection: connectionGeneration, roomID: room.id))
+    }
+
+    func canRenameRoom(_ room: Room) -> Bool {
+        guard let current = state.rooms.first(where: { $0.id.utf8.elementsEqual(room.id.utf8) }) else { return false }
+        if hasNativeRooms {
+            // Imported Rooms are read-only even when they have valid route IDs.
+            return canOrganizeRoom(room) && canOrganizeRoom(current) &&
+                !room.isBotToBot && !current.isBotToBot &&
+                ConversationImage.isRouteID(current.id) && ConversationImage.isRouteID(current.threadId) &&
+                current.threadId.utf8.elementsEqual(room.threadId.utf8) &&
+                current.name.utf8.elementsEqual(room.name.utf8)
+        }
+        return canEditHostedRoom(current) && HostedRoomChange.rename(room.name).isCurrent(in: current, original: room)
+    }
+
+    func hostedRoomLeads(_ room: Room) -> [Bot] {
+        HostedRoomChange.availableResponders(in: room, bots: state.bots)
+    }
+
+    private func editHostedRoom(_ room: Room, change: HostedRoomChange, on generation: UUID) async throws {
+        try requireBotConnection(generation)
+        let stale = APIError.transport("This Room changed.\u{00A0} Open its controls again.")
+        guard let client = harnessClient, let current = state.rooms.first(where: { $0.id == room.id }),
+              canEditHostedRoom(current), change.isCurrent(in: current, original: room) else { throw stale }
+        if case .responder = change, activeRoom?.id != room.id { throw stale }
+        let target = RoomEditTarget(connection: generation, roomID: room.id)
+        pendingRoomEdits.insert(target)
+        defer { pendingRoomEdits.remove(target) }
+        let token = state.hydrationToken
+        _ = try await client.editHostedRoom(current, change: change, bots: state.bots)
+        try requireBotConnection(generation)
+        guard harnessClient != nil,
+              state.confirmRoomEdit(change, original: room, ifUnchangedSince: token) else { throw stale }
+    }
+
+    func changeHostedResponder(_ responder: GroupResponder, in room: Room, on generation: UUID) async {
+        do {
+            try await editHostedRoom(room, change: .responder(responder), on: generation)
+            fleetActionErrorMessage = nil
+            fleetActionNotice = "Updated the default responder for \(room.name)."
+        } catch {
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
+            fleetActionErrorMessage = "Couldn’t change the responder for \(room.name).\u{00A0} \(error.localizedDescription)"
+        }
+    }
+
     /// The window captures the route when the menu opens, before the editing task runs.
     func organizeRoom(
         _ room: Room, change: NativeRoomOrganizationChange, on generation: UUID
@@ -5845,6 +5900,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         if isNativeConnection, let nativeChat {
             // Apply the commit through the ordered Room settings stream only.
             try await nativeChat.changeRoomOrganization(room, change: change)
+        } else if case .rename(let name) = change {
+            try await editHostedRoom(room, change: .rename(name), on: generation)
         } else if let client, case .section(let section) = change {
             guard current.section == room.section else { throw MacBotActionError.roomUnavailable }
             let patch = RoomPatch(section: section.map { BotProfilePatch.SectionString.set($0) } ?? .clear)

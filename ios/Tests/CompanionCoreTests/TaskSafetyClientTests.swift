@@ -198,6 +198,260 @@ final class TaskSafetyClientTests: XCTestCase {
         }
     }
 
+    func testHostedRoomRenameSendsTheDisplayedIdentityAndExpectedName() async throws {
+        let room = hostedRoomFixture()
+        var renamed = room
+        renamed.name = "Planning"
+        try stubHostedRoomReply(renamed)
+
+        let reply = try await client.editHostedRoom(room, change: .rename("Planning"))
+
+        try assertHostedRoomEdit([
+            "threadId": "room-thread",
+            "createdAt": 1_000,
+            "expectedName": "Room",
+            "name": "Planning",
+        ])
+        XCTAssertEqual(reply, renamed)
+    }
+
+    func testHostedRoomResponderSendsTheDisplayedRosterAndExpectedResponder() async throws {
+        let room = hostedRoomFixture()
+        let lead = GroupResponder(kind: "member", botId: "bot-b")
+        var updated = room
+        updated.defaultResponder = lead
+        try stubHostedRoomReply(updated)
+
+        let reply = try await client.editHostedRoom(room, change: .responder(lead), bots: [hostedRoomBotFixture()])
+
+        try assertHostedRoomEdit([
+            "threadId": "room-thread",
+            "createdAt": 1_000,
+            "expectedMemberIds": ["bot-b", "bot-a"],
+            "expectedDefaultResponder": ["kind": "mentions"],
+            "defaultResponder": ["kind": "member", "botId": "bot-b"],
+        ])
+        XCTAssertEqual(reply, updated)
+    }
+
+    func testHostedRoomResponderRejectsUnavailableMembersBeforeSending() async throws {
+        let room = hostedRoomFixture()
+        let active = try hostedRoomBotFixture()
+        let change = HostedRoomChange.responder(.init(kind: "member", botId: active.id))
+        var hidden = active
+        hidden.hidden = true
+        var off = active
+        off.off = true
+        var outsider = active
+        outsider.id = "bot-outside"
+        let outside = HostedRoomChange.responder(.init(kind: "member", botId: outsider.id))
+
+        let cases: [(HostedRoomChange, [Bot])] = [
+            (change, []), (change, [hidden]), (change, [off]),
+            (change, [hidden, active]), (change, [active, hidden]),
+            (change, [active, off]), (change, [active, active]),
+            (outside, [outsider]),
+        ]
+        for (requested, bots) in cases {
+            do {
+                _ = try await client.editHostedRoom(room, change: requested, bots: bots)
+                XCTFail("An unavailable member cannot be selected as the responder")
+            } catch is APIError {
+                XCTAssertTrue(TaskSafetyRequestStub.captured().isEmpty)
+            }
+        }
+    }
+
+    func testHostedRoomAcknowledgementKeepsNewerStateAndRejectsChangedMembers() {
+        let room = hostedRoomFixture()
+        var state = CompanionState()
+        state.rooms = [room]
+        state.rooms[0].unread = true
+        state.rooms[0].pinnedMessageId = "new-pin"
+        state.rooms[0].working = true
+        let token = state.hydrationToken
+        let change = HostedRoomChange.responder(.init(kind: "member", botId: "bot-b"))
+        XCTAssertTrue(state.confirmRoomEdit(change, original: room, ifUnchangedSince: token))
+        XCTAssertTrue(state.confirmRoomEdit(change, original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].pinnedMessageId, "new-pin")
+        XCTAssertTrue(state.rooms[0].unread && state.rooms[0].isWorking)
+        state.rooms[0].defaultResponder = .init(kind: "everyone")
+        XCTAssertFalse(state.confirmRoomEdit(change, original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].defaultResponder.kind, "everyone")
+        state.rooms[0].defaultResponder = room.defaultResponder
+        state.rooms[0].memberIds.reverse()
+        XCTAssertFalse(state.confirmRoomEdit(change, original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].defaultResponder, room.defaultResponder)
+        state.rooms[0].name = "Later"
+        XCTAssertFalse(state.confirmRoomEdit(.rename("Earlier"), original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].name, "Later")
+    }
+
+    func testRoomAcknowledgementSurvivesUnrelatedMessagesAndPinEvents() {
+        let room = hostedRoomFixture()
+        var state = CompanionState()
+        state.rooms = [room]
+        let token = state.hydrationToken
+        let message = Message(id: "elsewhere", role: .user, kind: .text, at: 2_000)
+        state.apply(.message(threadId: "another-thread", message: message))
+        var pinned = room
+        pinned.pinnedMessageId = "new-pin"
+        state.apply(.room(pinned))
+        XCTAssertNotEqual(state.hydrationToken, token)
+        XCTAssertTrue(state.confirmRoomEdit(.rename("Planning"), original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].name, "Planning")
+        XCTAssertEqual(state.rooms[0].pinnedMessageId, "new-pin")
+        XCTAssertEqual(state.transcript(forThread: "another-thread").last?.id, "elsewhere")
+    }
+
+    func testDelayedRoomAcknowledgementDoesNotApplyToRecreatedRoom() {
+        let room = hostedRoomFixture()
+        var state = CompanionState()
+        state.rooms = [room]
+        let token = state.hydrationToken
+        state.apply(.roomDeleted(groupId: room.id))
+        state.apply(.room(room))
+        XCTAssertFalse(state.confirmRoomEdit(.rename("Planning"), original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].name, room.name)
+    }
+
+    func testDelayedRoomAcknowledgementDoesNotUndoASecondEditorsReversal() {
+        let room = hostedRoomFixture()
+        var state = CompanionState()
+        state.rooms = [room]
+        let token = state.hydrationToken
+        var changed = room
+        changed.defaultResponder = .init(kind: "everyone")
+        state.apply(.room(changed))
+        state.apply(.room(room))
+        let edit = HostedRoomChange.responder(changed.defaultResponder)
+        XCTAssertFalse(state.confirmRoomEdit(edit, original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].defaultResponder, room.defaultResponder)
+    }
+
+    func testDelayedRoomAcknowledgementSucceedsWhenTheStreamAlreadyConfirmedTheChange() {
+        let room = hostedRoomFixture()
+        var state = CompanionState()
+        state.rooms = [room]
+        let token = state.hydrationToken
+        var updated = room
+        updated.name = "Planning"
+        updated.pinnedMessageId = "new-pin"
+        state.apply(.room(updated))
+        let updatedToken = state.hydrationToken
+        XCTAssertNotEqual(updatedToken, token)
+
+        XCTAssertTrue(state.confirmRoomEdit(.rename("Planning"), original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.hydrationToken, updatedToken)
+        XCTAssertEqual(state.rooms[0].pinnedMessageId, "new-pin")
+
+        var replacement = CompanionState()
+        replacement.rooms = [updated]
+        XCTAssertFalse(replacement.confirmRoomEdit(.rename("Planning"), original: room, ifUnchangedSince: token))
+    }
+
+    func testHostedRoomNameUsesTheSameBoundaryAsTheServer() throws {
+        let room = hostedRoomFixture()
+        XCTAssertEqual(HostedRoomChange.trimmedName(" \u{FEFF}Planning\u{2009}\u{FEFF}"), "Planning")
+        XCTAssertEqual(HostedRoomChange.trimmedName("\u{0085}Planning"), "\u{0085}Planning")
+        XCTAssertEqual(HostedRoomChange.trimmedName("In\u{FEFF}side"), "In\u{FEFF}side")
+        for raw in ["\u{FEFF}Planning", "Planning\u{FEFF}", "\u{FEFF}"] {
+            XCTAssertThrowsError(try HostedRoomChange.rename(raw).payload(for: room))
+        }
+        XCTAssertNoThrow(try HostedRoomChange.rename("In\u{FEFF}side").payload(for: room))
+    }
+
+    func testHostedRoomRenameChecksTheLegacyNameAsUTF16() throws {
+        let change = HostedRoomChange.rename("Planning")
+        var room = hostedRoomFixture()
+        room.name = String(repeating: "😀", count: 8_192)
+        XCTAssertEqual(try change.payload(for: room).expectedName, room.name)
+        room.name += "x"
+        XCTAssertThrowsError(try change.payload(for: room))
+        room.name = "legacy\0name"
+        XCTAssertThrowsError(try change.payload(for: room))
+    }
+
+    func testHostedRoomEditRefusesAnOlderHostOrInvalidIDBeforeSending() async throws {
+        let room = hostedRoomFixture()
+        var missingCapability = room
+        missingCapability.supportsScopedRoomEdits = nil
+        var disabledCapability = room
+        disabledCapability.supportsScopedRoomEdits = false
+        var invalidID = room
+        invalidID.id = "invalid room"
+
+        var directMessage = room
+        directMessage.dm = true
+        var working = room
+        working.working = true
+        var waiting = room
+        waiting.roomEditsBlocked = true
+        var tooLong = room
+        tooLong.threadId = String(repeating: "t", count: 129)
+        for unavailableRoom in [missingCapability, disabledCapability, invalidID, directMessage, working, waiting, tooLong] {
+            do {
+                _ = try await client.editHostedRoom(unavailableRoom, change: .rename("Planning"))
+                XCTFail("Expected the room edit to be refused before sending")
+            } catch is APIError {
+                XCTAssertTrue(TaskSafetyRequestStub.captured().isEmpty)
+            }
+        }
+    }
+
+    func testHostedRoomEditReturnsAConflictWithoutTryingAnUnguardedWrite() async throws {
+        TaskSafetyRequestStub.reset(statusCode: 409, responseBody: Data(#"{"error":"room changed"}"#.utf8))
+
+        do {
+            _ = try await client.editHostedRoom(hostedRoomFixture(), change: .rename("Planning"))
+            XCTFail("Expected the room edit to return the host's conflict")
+        } catch APIError.status(code: 409, message: let message) {
+            XCTAssertEqual(message, "room changed")
+        }
+        try assertHostedRoomEdit([
+            "threadId": "room-thread",
+            "createdAt": 1_000,
+            "expectedName": "Room",
+            "name": "Planning",
+        ])
+    }
+
+    func testHostedRoomEditRefusesAReplyForDifferentRoomIdentity() async throws {
+        let room = hostedRoomFixture()
+        var wrongID = room
+        wrongID.id = "room-2"
+        var wrongThread = room
+        wrongThread.threadId = "other-thread"
+        var wrongCreation = room
+        wrongCreation.createdAt += 1
+
+        for var changedRoom in [wrongID, wrongThread, wrongCreation] {
+            changedRoom.name = "Planning"
+            try stubHostedRoomReply(changedRoom)
+            do {
+                _ = try await client.editHostedRoom(room, change: .rename("Planning"))
+                XCTFail("Expected the room edit to reject a different room")
+            } catch is APIError {
+                XCTAssertEqual(TaskSafetyRequestStub.captured().count, 1)
+            }
+        }
+    }
+
+    func testHostedRoomEditRefusesAReplyWithoutTheRequestedChange() async throws {
+        let room = hostedRoomFixture()
+        let changes: [HostedRoomChange] = [.rename("Planning"), .responder(.init(kind: "everyone"))]
+
+        for change in changes {
+            try stubHostedRoomReply(room)
+            do {
+                _ = try await client.editHostedRoom(room, change: change)
+                XCTFail("Expected the room edit to require the requested field in the reply")
+            } catch is APIError {
+                XCTAssertEqual(TaskSafetyRequestStub.captured().count, 1)
+            }
+        }
+    }
+
     func testNativeBotMessagePinWritesUseTheScopedRouteAndCompareThePreviousPin() async throws {
         try await client.setBotMessagePin(id: "bot-1", threadId: "main-1",
                                           pinnedMessageId: "message-1", expectedPinnedMessageId: nil)
@@ -470,6 +724,38 @@ final class TaskSafetyClientTests: XCTestCase {
     private func json(_ body: Data?) throws -> [String: String] {
         let data = try XCTUnwrap(body)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+    }
+
+    private func hostedRoomFixture() -> Room {
+        var room = Room(id: "room-1", threadId: "room-thread", name: "Room", memberIds: ["bot-b", "bot-a"],
+                        defaultResponder: .init(kind: "mentions"), bulletin: "", unread: false, createdAt: 1_000)
+        room.supportsScopedRoomEdits = true
+        return room
+    }
+
+    private func hostedRoomBotFixture() throws -> Bot {
+        let json = """
+        {"id":"bot-b","threadId":"bot-thread","name":"Fixture","title":"","description":"",
+         "notifications":false,"color":"","unread":false,"modelSelection":{"instanceId":"codex","model":"fixture"},
+         "createdAt":1000}
+        """
+        return try JSONDecoder().decode(Bot.self, from: Data(json.utf8))
+    }
+
+    private func stubHostedRoomReply(_ room: Room) throws {
+        struct Reply: Encodable { let group: Room }
+        TaskSafetyRequestStub.reset(responseBody: try JSONEncoder().encode(Reply(group: room)))
+    }
+
+    private func assertHostedRoomEdit(
+        _ fields: [String: Any], file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let request = try XCTUnwrap(TaskSafetyRequestStub.captured().only, file: file, line: line)
+        XCTAssertEqual(request.method, "PATCH", file: file, line: line)
+        XCTAssertEqual(request.path, "/api/groups/room-1", file: file, line: line)
+        let body = try XCTUnwrap(request.body, file: file, line: line)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? NSDictionary, file: file, line: line)
+        XCTAssertEqual(object, ["roomEdit": fields] as NSDictionary, file: file, line: line)
     }
 
     private struct GuardedStopThread: Decodable {
