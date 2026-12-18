@@ -109,9 +109,11 @@ struct MacSavedRecordingRow: View {
     var body: some View {
         HStack(spacing: 16) {
             MacRecordingPlayback(reference: reference, suspended: selection != nil)
-            if let edit {
+            if let edit, session.canEditRecording(edit, visit: session.composerNavigationRevision) {
                 Button("Edit Transcript and Note…") {
-                    selection = RecordingEditorSelection(edit: edit, visit: session.composerNavigationRevision)
+                    let visit = session.composerNavigationRevision
+                    guard session.canEditRecording(edit, visit: visit) else { return }
+                    selection = RecordingEditorSelection(edit: edit, visit: visit)
                 }
                 .buttonStyle(.plain)
                 .font(.caption)
@@ -127,6 +129,8 @@ struct MacSavedRecordingRow: View {
 }
 
 private struct MacRecordingEditor: View {
+    private static let changedMessage = "The saved recording or its notes changed.\u{00A0} Copy any draft you want to keep, then reopen the recording and check the saved notes."
+
     let selection: RecordingEditorSelection
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
@@ -164,7 +168,7 @@ private struct MacRecordingEditor: View {
             field("Correction", text: $correction)
             field("Note", text: $comment)
             if !current && !saving {
-                Text("This recording changed or is no longer editable.\u{00A0} Copy any draft you want to keep before closing.")
+                Text(Self.changedMessage)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let saveFailure {
@@ -217,8 +221,10 @@ private struct MacRecordingEditor: View {
                 selection.edit, visit: selection.visit, correction: correction, comment: comment
             )
             dismiss()
+        } catch is MacRecordingEditChanged {
+            saveFailure = Self.changedMessage
         } catch let error as APIError where error.isConflict || error.isNotFound {
-            saveFailure = "The saved recording or its notes changed.\u{00A0} Copy any draft you want to keep and reopen the recording."
+            saveFailure = Self.changedMessage
         } catch let error as APIError where error.statusCode == 400 {
             saveFailure = "The host could not accept this edit.\u{00A0} Check that it supports recording corrections."
         } catch {
