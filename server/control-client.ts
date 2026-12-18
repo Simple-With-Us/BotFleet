@@ -19,6 +19,20 @@
 // The state is cached briefly so a computer_batch of two dozen actions
 // doesn't turn into two dozen loopback round trips.
 
+import { cancelProviderBody, fetchProvider, readProviderJson } from "./drivers/provider-http.ts";
+
+// Control responses contain flags, a short reason or a request ID.
+const CONTROL_REPLY_MAX_BYTES = 64 * 1024;
+
+async function readControlReply(response: Response) {
+  if (!response.ok) {
+    cancelProviderBody(response);
+    return null;
+  }
+  const value = await readProviderJson(response, CONTROL_REPLY_MAX_BYTES);
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
 /** The longest the harness holds one check open while the computer is busy
  * — a person driving, another thread named as contended — before it
  * answers.  One computer call waits this long, so a busy desktop costs the
@@ -126,9 +140,9 @@ export function createControlClient(options?: {
 
   async function read(wait: boolean): Promise<ControlState> {
     try {
-      const res = await fetchImpl(readUrl(wait), { headers, signal: AbortSignal.timeout(timeoutMs) });
-      if (!res.ok) return UNCONFIRMED;
-      const body: any = await res.json().catch(() => null);
+      const res = await fetchProvider(readUrl(wait), { headers, signal: AbortSignal.timeout(timeoutMs) }, fetchImpl);
+      const body = await readControlReply(res);
+      if (!body) return UNCONFIRMED;
       const held = body?.held === true ? true : body?.held === false ? false : null;
       const helpOpen = body?.helpOpen === true ? true : body?.helpOpen === false ? false : null;
       if (held === null || helpOpen === null) return UNCONFIRMED;
@@ -157,14 +171,13 @@ export function createControlClient(options?: {
     async requestHelp(reason: string): Promise<string | null> {
       if (!configured) return null;
       try {
-        const res = await fetchImpl(url, {
+        const res = await fetchProvider(url, {
           method: "POST",
           headers,
           body: JSON.stringify({ reason }),
           signal: AbortSignal.timeout(2_000),
-        });
-        if (!res.ok) return null;
-        const body: any = await res.json().catch(() => null);
+        }, fetchImpl);
+        const body = await readControlReply(res);
         return typeof body?.requestId === "string" && body.requestId ? body.requestId : null;
       } catch {
         return null;
@@ -173,12 +186,13 @@ export function createControlClient(options?: {
     async expireHelp(requestId: string): Promise<void> {
       if (!configured || !requestId) return;
       try {
-        await fetchImpl(url, {
+        const res = await fetchProvider(url, {
           method: "DELETE",
           headers,
           body: JSON.stringify({ requestId }),
           signal: AbortSignal.timeout(2_000),
-        });
+        }, fetchImpl);
+        cancelProviderBody(res);
       } catch {
         // Best effort: the harness also clears the in-memory request on
         // release/restart, and an unavailable harness cannot show the card.
