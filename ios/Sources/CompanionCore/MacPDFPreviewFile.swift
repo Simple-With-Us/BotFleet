@@ -12,8 +12,8 @@ public final class MacPDFPreviewFile: Sendable {
     private let name: String
     private let parentFD: Int32
     private let directoryFD: Int32
-    private let device: dev_t
-    private let inode: ino_t
+    // Keep the created inode alive even if its directory entry is removed.
+    private let fileFD: Int32
     private let length: off_t
 
     @MainActor
@@ -53,26 +53,28 @@ public final class MacPDFPreviewFile: Sendable {
         }
         let directoryFD = name.withCString { openat(parentFD, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
         guard directoryFD >= 0 else {
-            _ = name.withCString { unlinkat(parentFD, $0, AT_REMOVEDIR) }
             _ = close(parentFD)
             throw ConversationAttachmentError.unavailable
         }
+        let fileFD = basename.withCString {
+            openat(directoryFD, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        }
+        guard fileFD >= 0 else {
+            Self.cleanup(parentFD: parentFD, directoryFD: directoryFD, name: name, fileFD: nil)
+            throw ConversationAttachmentError.unavailable
+        }
         do {
-            let fd = basename.withCString {
-                openat(directoryFD, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-            }
-            guard fd >= 0 else { throw ConversationAttachmentError.unavailable }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            defer { try? handle.close() }
+            let handle = FileHandle(fileDescriptor: fileFD, closeOnDealloc: false)
             try handle.write(contentsOf: bytes)
             try Task.checkCancellation()
-            var fileStat = stat()
-            guard fstat(fd, &fileStat) == 0, fileStat.st_size == off_t(bytes.count) else {
+            guard let file = Self.matchingFile(fileFD, in: directoryFD), file.st_size == off_t(bytes.count) else {
                 throw ConversationAttachmentError.unavailable
             }
-            return MacPDFPreviewFile(root: root, name: name, parentFD: parentFD, directoryFD: directoryFD, file: fileStat)
+            return MacPDFPreviewFile(
+                root: root, name: name, parentFD: parentFD, directoryFD: directoryFD, fileFD: fileFD, length: file.st_size
+            )
         } catch {
-            Self.cleanup(parentFD: parentFD, directoryFD: directoryFD, name: name)
+            Self.cleanup(parentFD: parentFD, directoryFD: directoryFD, name: name, fileFD: fileFD)
             throw error
         }
     }
@@ -84,14 +86,13 @@ public final class MacPDFPreviewFile: Sendable {
             && (header[8] == 10 || header[8] == 13)
     }
 
-    private init(root: URL, name: String, parentFD: Int32, directoryFD: Int32, file: stat) {
+    private init(root: URL, name: String, parentFD: Int32, directoryFD: Int32, fileFD: Int32, length: off_t) {
         self.root = root
         self.name = name
         self.parentFD = parentFD
         self.directoryFD = directoryFD
-        self.device = file.st_dev
-        self.inode = file.st_ino
-        self.length = file.st_size
+        self.fileFD = fileFD
+        self.length = length
     }
 
     /// Recheck that the URL still resolves to this lease's own directory and PDF.
@@ -100,18 +101,26 @@ public final class MacPDFPreviewFile: Sendable {
         defer { _ = close(namedParent) }
         var originalParent = stat()
         var currentParent = stat()
-        var file = stat()
         guard fstat(parentFD, &originalParent) == 0, fstat(namedParent, &currentParent) == 0,
               originalParent.st_dev == currentParent.st_dev, originalParent.st_ino == currentParent.st_ino,
               Self.ownsDirectory(named: name, parentFD: namedParent, directoryFD: directoryFD),
-              Self.basename.withCString({ fstatat(directoryFD, $0, &file, AT_SYMLINK_NOFOLLOW) }) == 0,
-              file.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), file.st_mode & 0o077 == 0,
-              file.st_uid == geteuid(), file.st_nlink == 1, file.st_dev == device, file.st_ino == inode,
+              let file = Self.matchingFile(fileFD, in: directoryFD),
+              file.st_mode & 0o077 == 0, file.st_nlink == 1,
               file.st_size == length else { return nil }
         return root.appendingPathComponent(name, isDirectory: true).appendingPathComponent(Self.basename)
     }
 
-    deinit { Self.cleanup(parentFD: parentFD, directoryFD: directoryFD, name: name) }
+    deinit { Self.cleanup(parentFD: parentFD, directoryFD: directoryFD, name: name, fileFD: fileFD) }
+
+    private static func matchingFile(_ fileFD: Int32, in directoryFD: Int32) -> stat? {
+        var opened = stat()
+        var listed = stat()
+        guard fstat(fileFD, &opened) == 0,
+              basename.withCString({ fstatat(directoryFD, $0, &listed, AT_SYMLINK_NOFOLLOW) }) == 0,
+              listed.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), listed.st_uid == geteuid(),
+              opened.st_dev == listed.st_dev, opened.st_ino == listed.st_ino else { return nil }
+        return listed
+    }
 
     private static func ownsDirectory(named name: String, parentFD: Int32, directoryFD: Int32) -> Bool {
         var opened = stat()
@@ -122,8 +131,13 @@ public final class MacPDFPreviewFile: Sendable {
             && opened.st_dev == listed.st_dev && opened.st_ino == listed.st_ino && listed.st_uid == geteuid()
     }
 
-    private static func cleanup(parentFD: Int32, directoryFD: Int32, name: String) {
-        _ = basename.withCString { unlinkat(directoryFD, $0, 0) }
+    private static func cleanup(parentFD: Int32, directoryFD: Int32, name: String, fileFD: Int32?) {
+        if let fileFD {
+            if matchingFile(fileFD, in: directoryFD) != nil {
+                _ = basename.withCString { unlinkat(directoryFD, $0, 0) }
+            }
+            _ = close(fileFD)
+        }
         if ownsDirectory(named: name, parentFD: parentFD, directoryFD: directoryFD) {
             _ = name.withCString { unlinkat(parentFD, $0, AT_REMOVEDIR) }
         }
