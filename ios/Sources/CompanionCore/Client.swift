@@ -2190,8 +2190,8 @@ public struct CompanionClient: Sendable {
         var body: [String: Any] = ["requestId": target.requestID, "behavior": answer.behavior]
         if let message = answer.message { body["message"] = message }
         let client = approvalClient(dialing: connection)
-        // A delayed answer cannot settle a different question with a reused
-        // provider request ID. Never put the answer text into the URL.
+        // The hosted respond route checks the displayed card before dispatch.
+        // Older hosts may ignore this anchor. Keep answer text out of the URL.
         var anchor: String?
         if case .answer = answer, let messageID = target.messageID {
             anchor = Self.computerQuery([URLQueryItem(name: "expectedQuestionId", value: messageID)])
