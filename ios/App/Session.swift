@@ -3002,13 +3002,6 @@ final class Session: ObservableObject {
     /// harness that never answers is reclaimed either way.
     private static let liveActivityActionTimeoutNanoseconds: UInt64 = 20_000_000_000
 
-    /// Signals "this attempt could not even be made" (no client within the
-    /// timeout, or the answer itself failed) to `BackgroundRefreshCoordinator`,
-    /// which maps any thrown error to `.failed` — distinct from a clean
-    /// `false` return, which means "answered nothing on purpose because the
-    /// request was ambiguous."
-    private struct ApprovalActionFailed: Error {}
-
     /// What answering a notification action actually accomplished.  The
     /// banner is gone the instant the user taps an action, so this is the
     /// only way a follow-up notification knows what to say.
@@ -3016,20 +3009,6 @@ final class Session: ObservableObject {
         case delivered
         case needsAppOpened
         case failed
-    }
-
-    /// Every pending approval the session knows about, flattened to the
-    /// three fields the resolver needs.  A method on `Session`, which is
-    /// `@MainActor`, so it reads `state` on the actor that owns it.
-    private func pendingApprovalRecords() -> [PendingApproval] {
-        state.pendingApprovals.compactMap { entry in
-            guard let card = entry.message.card, let requestId = card.requestId else { return nil }
-            return PendingApproval(
-                threadId: entry.threadId,
-                requestId: requestId,
-                isPermission: card.isPermission
-            )
-        }
     }
 
     /// Resolve a fallback alert with the same exact, bounded route as a
@@ -3076,46 +3055,12 @@ final class Session: ObservableObject {
     /// body through unchanged.
     @discardableResult
     func replyToPendingRequest(target: NotificationTarget, message: String) async -> ApprovalActionOutcome {
-        if client == nil { connect() }
-
-        let threadId = target.threadId
-        let attempt: @MainActor @Sendable () async throws -> Bool = {
-            while self.client == nil {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                self.connect()
-            }
-            guard let client = self.client else { throw ApprovalActionFailed() }
-
-            var candidates = self.pendingApprovalRecords()
-            if candidates.first(where: { $0.threadId == threadId }) == nil {
-                _ = try? await self.hydrateSnapshot(using: client)
-                candidates = self.pendingApprovalRecords()
-            }
-
-            switch ApprovalResolver.resolve(
-                threadId: threadId, requestId: target.requestId, kind: target.kind, pending: candidates
-            ) {
-            case let .answer(requestId, isPermission):
-                // A reply is always free text; even on a permission card it
-                // is the user opting to answer in their own words.  Pass
-                // `isPermission: false` so `OptionCard.responseBehavior`
-                // chooses `behavior: "answer"` with a body.
-                let sent = await self.answer(
-                    threadId: threadId,
-                    requestId: requestId,
-                    choice: message,
-                    isPermission: false,
-                    quietly: true
-                )
-                if !sent { throw ApprovalActionFailed() }
-                return true
-            case .openApp:
-                return false
-            }
+        let bounded: BackgroundRefreshOutcome
+        if let addressed = LiveActivityApprovalTarget(question: target, reply: message) {
+            bounded = await performBackgroundApproval(addressed, timeout: Self.approvalActionTimeoutNanoseconds)
+        } else {
+            bounded = .noData
         }
-        let bounded = await BackgroundRefreshCoordinator.run(
-            timeoutNanoseconds: Self.approvalActionTimeoutNanoseconds
-        ) { try await attempt() }
 
         let outcome: ApprovalActionOutcome
         switch bounded {
@@ -3128,7 +3073,6 @@ final class Session: ObservableObject {
         case .delivered:
             break
         case .needsAppOpened:
-            await openNotification(target)
             NotificationCoordinator.shared.deliverFollowUp(
                 title: "Open BotFleet to Reply",
                 body: "Open the app to send that reply.",

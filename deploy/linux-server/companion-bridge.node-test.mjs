@@ -919,7 +919,7 @@ test("the alert payload mirrors the native shape", () => {
   assert.equal(quiet.aps.category, "BOTFLEET_UPDATE");
   assert.equal(quiet.aps["interruption-level"], "active");
   const question = buildBridgeAlertPayload({ title: "Q", body: "Pick one.", kind: "question" });
-  assert.equal(question.aps.category, "BOTFLEET_QUESTION");
+  assert.equal(question.aps.category, "BOTFLEET_UPDATE");
   assert.equal(question.aps["interruption-level"], "time-sensitive");
   assert.equal(question.aps["relevance-score"], 0.9);
   assert.ok(!("thread-id" in quiet.aps));

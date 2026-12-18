@@ -86,22 +86,84 @@ final class NotificationActionsTests: XCTestCase {
         XCTAssertTrue(open.options.contains(.foreground))
     }
 
-    // MARK: - Kind decides the category, not isBlocking
+    func testLocalCategoryRequiresAnExactActionableTarget() throws {
+        XCTAssertEqual(NotificationCategoryIdentifier.forKind("question"), NotificationCategoryIdentifier.update)
+        let question = NotificationFrame(
+            kind: "question", botId: "bot-2", botName: "Fixture", threadId: "task-3",
+            title: "Question", body: "When?", requestId: "req-7", messageId: "row-4", textReply: true
+        )
+        let questionBanner = question.localBanner(localPairingID: "saved-connection")
+        XCTAssertEqual(questionBanner.category, NotificationCategoryIdentifier.question)
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(questionBanner.userInfo, acceptsLocalPairing: true))
+        XCTAssertEqual(target.approvalPairing, .local("saved-connection"))
+        XCTAssertEqual(target.approvalMessageID, "row-4")
+        XCTAssertTrue(target.acceptsTextReply)
+        XCTAssertNil(target.approvalTarget(approve: true))
+        XCTAssertEqual(
+            NotificationTarget.actionRoute(
+                actionIdentifier: NotificationActionIdentifier.reply, userInfo: questionBanner.userInfo,
+                textInputBody: "answer", acceptsLocalPairing: true
+            ),
+            .reply(target, message: "answer")
+        )
+        XCTAssertFalse(NotificationTarget.fromRemoteUserInfo(questionBanner.userInfo)?.acceptsTextReply ?? true)
+        XCTAssertEqual(question.localBanner(localPairingID: " local:forged").category, NotificationCategoryIdentifier.update)
 
-    /// The regression this guards: `isBlocking` is true for both `approval`
-    /// and `question` (see `Frames.swift`), so picking a category from
-    /// `isBlocking` sends a question the same Approve/Deny buttons a
-    /// permission card gets — buttons that answer nothing for free text.
-    /// `kind` alone must decide.
-    func testKindDecidesTheCategoryAndAQuestionNeverGetsApproval() {
-        XCTAssertEqual(NotificationCategoryIdentifier.forKind("approval"), NotificationCategoryIdentifier.approval)
-        XCTAssertEqual(NotificationCategoryIdentifier.forKind("question"), NotificationCategoryIdentifier.question)
-        XCTAssertNotEqual(NotificationCategoryIdentifier.forKind("question"), NotificationCategoryIdentifier.approval)
-        XCTAssertEqual(NotificationCategoryIdentifier.forKind("done"), NotificationCategoryIdentifier.update)
-        XCTAssertEqual(NotificationCategoryIdentifier.forKind("routine-failed"), NotificationCategoryIdentifier.update)
-        // An unrecognised future kind must fail safe to Open-only, not to
-        // an approval category it never asked for.
-        XCTAssertEqual(NotificationCategoryIdentifier.forKind("something-new"), NotificationCategoryIdentifier.update)
+        var permission = question
+        permission.kind = "approval"
+        let permissionBanner = permission.localBanner(localPairingID: "saved-connection")
+        XCTAssertEqual(permissionBanner.category, NotificationCategoryIdentifier.approval)
+        XCTAssertNil(permissionBanner.userInfo["textReply"])
+        for kind in ["done", "routine-failed", "something-new"] {
+            var update = question
+            update.kind = kind
+            XCTAssertEqual(update.localBanner(localPairingID: "saved-connection").category, NotificationCategoryIdentifier.update)
+        }
+    }
+
+    func testOptionalNotifyMetadataDecodesWithoutBreakingSSE() throws {
+        let base: [String: Any] = [
+            "kind": "question", "botId": "bot-2", "botName": "Fixture", "threadId": "task-3",
+            "title": "Question", "body": "When?", "requestId": "req-7", "messageId": "row-4",
+            "textReply": true, "isPermission": false
+        ]
+        let valid = try decodeNotification(base)
+        XCTAssertEqual(valid.messageId, "row-4")
+        XCTAssertEqual(valid.textReply, true)
+        XCTAssertEqual(valid.localBanner(localPairingID: "saved-connection").category, NotificationCategoryIdentifier.question)
+
+        let malformedMetadata: [[String: Any]] = [
+            ["textReply": "true"], ["textReply": 1], ["textReply": NSNull()],
+            ["messageId": 4], ["messageId": "row/4"], ["requestId": 7],
+            ["localPairingId": "foreign"], ["approvalPairingId": NSNull()],
+            ["isPermission": true], ["isPermission": "false"], ["aps": ["localPairingId": "foreign"]],
+        ]
+        for malformed in malformedMetadata {
+            let frame = try decodeNotification(base.merging(malformed) { _, value in value })
+            let banner = frame.localBanner(localPairingID: "saved-connection")
+            XCTAssertEqual(banner.category, NotificationCategoryIdentifier.update, "\(malformed.keys)")
+            XCTAssertNil(banner.userInfo["localPairingId"])
+            XCTAssertNil(banner.userInfo["textReply"])
+            XCTAssertNil(banner.userInfo["messageId"])
+        }
+
+        var legacyPayload = base
+        legacyPayload.removeValue(forKey: "textReply")
+        legacyPayload.removeValue(forKey: "messageId")
+        let legacy = try decodeNotification(legacyPayload)
+        XCTAssertEqual(legacy.localBanner(localPairingID: "saved-connection").category, NotificationCategoryIdentifier.update)
+    }
+
+    private func decodeNotification(_ payload: [String: Any]) throws -> NotificationFrame {
+        let data = try JSONSerialization.data(withJSONObject: ["kind": "notify", "seq": 1, "notification": payload])
+        let frame = try JSONDecoder().decode(StreamFrame.self, from: data)
+        let notification: NotificationFrame?
+        if case let .notify(value) = frame.frame {
+            notification = value
+        } else {
+            notification = nil
+        }
+        return try XCTUnwrap(notification)
     }
 
     // MARK: - Action routing
@@ -325,19 +387,26 @@ final class NotificationActionsTests: XCTestCase {
     /// typed text is extra, because iOS keeps it off `userInfo`.
     private let questionPayload: [AnyHashable: Any] = [
         "threadId": "task-3", "botId": "bot-2", "kind": "question", "requestId": "req-7",
+        "messageId": "row-4", "approvalPairingId": "receiver-device", "textReply": true,
+        "aps": ["thread-id": "task-3", "category": "BOTFLEET_QUESTION"],
     ]
 
-    func testReplyActionRoutesToReplyCarryingTheTypedBody() {
+    func testReplyActionRoutesToReplyCarryingTheTypedBody() throws {
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(questionPayload))
+        XCTAssertEqual(target.approvalPairing, .remote("receiver-device"))
+        XCTAssertEqual(target.approvalMessageID, "row-4")
+        XCTAssertTrue(target.acceptsTextReply)
+        XCTAssertNil(target.approvalTarget(approve: true))
+        XCTAssertFalse(try XCTUnwrap(
+            NotificationTarget.fromRemoteUserInfo(questionPayload, acceptsLocalPairing: true)
+        ).acceptsTextReply)
         XCTAssertEqual(
             NotificationTarget.actionRoute(
                 actionIdentifier: NotificationActionIdentifier.reply,
                 userInfo: questionPayload,
                 textInputBody: "tomorrow at 3"
             ),
-            .reply(
-                NotificationTarget(botId: "bot-2", threadId: "task-3", requestId: "req-7", kind: "question")!,
-                message: "tomorrow at 3"
-            )
+            .reply(target, message: "tomorrow at 3")
         )
     }
 
@@ -373,20 +442,50 @@ final class NotificationActionsTests: XCTestCase {
         )
     }
 
-    /// Surrounding whitespace is trimmed so a stray newline from the
-    /// keyboard does not become part of the message.
-    func testReplyTrimsSurroundingWhitespaceBeforeSending() {
+    func testReplyPreservesTheExactNonemptyBody() throws {
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(questionPayload))
+        let body = "  pick option B  \n"
         XCTAssertEqual(
             NotificationTarget.actionRoute(
                 actionIdentifier: NotificationActionIdentifier.reply,
                 userInfo: questionPayload,
-                textInputBody: "  pick option B  \n"
+                textInputBody: body
             ),
-            .reply(
-                NotificationTarget(botId: "bot-2", threadId: "task-3", requestId: "req-7", kind: "question")!,
-                message: "pick option B"
-            )
+            .reply(target, message: body)
         )
+    }
+
+    func testQuestionReplyRequiresAnExactUnambiguousPayload() throws {
+        let malformed: [[AnyHashable: Any]] = [
+            ["textReply": false], ["textReply": "true"], ["textReply": 1], ["textReply": NSNull()],
+            ["messageId": " row-4"], ["messageId": "row/4"], ["messageId": 4],
+            ["requestId": " req-7"], ["requestId": 7], ["botId": " bot-2"],
+            ["threadId": " task-3"], ["threadId": 3], ["kind": " question"],
+            ["isPermission": true], ["isPermission": "false"],
+            ["approvalPairingId": "local:forged"], ["approvalPairingId": 7],
+            ["localPairingId": "saved-connection"], ["localPairingId": NSNull()],
+            ["aps": ["thread-id": "wrong-task"]], ["aps": ["localPairingId": "saved-connection"]],
+        ]
+        for override in malformed {
+            let info = questionPayload.merging(override) { _, value in value }
+            let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(info))
+            XCTAssertFalse(target.acceptsTextReply, "\(override.keys)")
+            XCTAssertEqual(NotificationTarget.actionRoute(
+                actionIdentifier: NotificationActionIdentifier.reply, userInfo: info, textInputBody: "answer"
+            ), .ignore)
+            XCTAssertEqual(NotificationTarget.actionRoute(
+                actionIdentifier: NotificationActionIdentifier.open, userInfo: info
+            ), .open(target))
+        }
+
+        for key in ["textReply", "messageId", "approvalPairingId", "threadId", "requestId"] {
+            var info = questionPayload
+            info.removeValue(forKey: key)
+            XCTAssertFalse(try XCTUnwrap(NotificationTarget.fromRemoteUserInfo(info)).acceptsTextReply, key)
+        }
+        XCTAssertEqual(NotificationTarget.actionRoute(
+            actionIdentifier: NotificationActionIdentifier.reply, userInfo: payload, textInputBody: "answer"
+        ), .ignore)
     }
 
     /// The reply action is registered; no other action should ever
