@@ -73,7 +73,7 @@ it("exports visible bot and Room messages without sending attachment paths in Ma
       await delay(100);
     }
 
-    const fetchExport = (threadID: string, query = "", headers?: HeadersInit) =>
+    const fetchExport = (threadID: string, query = "", headers?: Record<string, string>) =>
       fetch(`${base}/api/threads/${threadID}/export${query}`, { headers, signal: AbortSignal.timeout(5_000) });
     const denied = await fetchExport(bot.threadId, "", { origin: "https://unrelated.invalid" });
     expect(denied.status).toBe(403);
