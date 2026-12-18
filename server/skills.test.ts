@@ -122,7 +122,7 @@ describe("install → review → enable lifecycle", () => {
     expect(existsSync(join(dir, "SKILL.md"))).toBe(false);
   });
 
-  it("cleans up a failed manifest write so the same skill can be imported again", () => {
+  it("keeps a failed manifest write unlisted and permits an exact retry", () => {
     expect(installSkill(bot, "src", [{ path: "SKILL.md", content: SKILL("existing") }]))
       .toMatchObject({ name: "existing", enabled: false });
     const files = [
@@ -136,7 +136,7 @@ describe("install → review → enable lifecycle", () => {
     try {
       expect(() => installSkill(bot, "src", files)).toThrow("synthetic manifest write failure");
       expect(write).toHaveBeenCalledTimes(1);
-      expect(existsSync(dir)).toBe(false);
+      expect(readdirSync(dir).sort()).toEqual([".pending-import", "SKILL.md", "notes.md"]);
       expect(listSkills(bot).map((skill) => skill.name)).toEqual(["existing"]);
 
       expect(installSkill(bot, "src", files)).toMatchObject({ name: "retry-skill", enabled: false });
@@ -148,6 +148,27 @@ describe("install → review → enable lifecycle", () => {
     } finally {
       write.mockRestore();
     }
+  });
+
+  it("leaves all published files alone if a single pathname changes during a failed commit", () => {
+    const dir = join(skillsDir(bot), "replacement");
+    const note = join(dir, "notes.md");
+    const files = [{ path: "SKILL.md", content: SKILL("replacement") }, { path: "notes.md", content: "original" }];
+    const write = vi.spyOn(atomic, "writeFileAtomic").mockImplementationOnce(() => {
+      renameSync(note, join(dir, "original.md"));
+      writeFileSync(note, "keep my note");
+      throw new Error("manifest write failure");
+    });
+    try {
+      expect(() => installSkill(bot, "src", files)).toThrow("manifest write failure");
+    } finally {
+      write.mockRestore();
+    }
+    expect(readFileSync(note, "utf8")).toBe("keep my note");
+    expect(readFileSync(join(dir, "SKILL.md"), "utf8")).toBe(files[0]!.content);
+    expect(readFileSync(join(dir, "original.md"), "utf8")).toBe("original");
+    expect(installSkill(bot, "src", files)).toEqual({ error: expect.stringContaining("folder already exists") });
+    expect(listSkills(bot)).toEqual([]);
   });
 
   it("preserves a replacement skill directory when the manifest write fails", () => {
@@ -173,11 +194,8 @@ describe("install → review → enable lifecycle", () => {
 
   it("resumes a published folder left by an interrupted manifest commit", () => {
     const dir = join(skillsDir(bot), "interrupted");
-    const backup = join(skillsDir(bot), ".interrupted-test");
     const files = [{ path: "SKILL.md", content: SKILL("interrupted") }, { path: "details.md", content: "same" }];
     const write = vi.spyOn(atomic, "writeFileAtomic").mockImplementationOnce(() => {
-      // Preserve the exact bytes and inodes at the crash boundary.
-      renameSync(dir, backup);
       throw new Error("interrupted before manifest");
     });
     try {
@@ -185,21 +203,18 @@ describe("install → review → enable lifecycle", () => {
     } finally {
       write.mockRestore();
     }
-    renameSync(backup, dir);
     const inode = lstatSync(dir).ino;
     expect(installSkill(bot, "different-source", files)).toEqual({ error: expect.stringContaining("folder already exists") });
     expect(installSkill(bot, "src", files)).toMatchObject({ name: "interrupted", enabled: false });
     expect(lstatSync(dir).ino).toBe(inode);
-    expect(readdirSync(dir).sort()).toEqual(["SKILL.md", "details.md"]);
+    expect(readdirSync(dir).sort()).toEqual([".pending-import", "SKILL.md", "details.md"]);
     expect(listSkills(bot)).toMatchObject([{ name: "interrupted", enabled: false }]);
   });
 
   it("preserves an interrupted import if unrelated files or changes appeared", () => {
     const dir = join(skillsDir(bot), "modified");
-    const backup = join(skillsDir(bot), ".modified-test");
     const files = [{ path: "SKILL.md", content: SKILL("modified") }, { path: "details.md", content: "same" }];
     const write = vi.spyOn(atomic, "writeFileAtomic").mockImplementationOnce(() => {
-      renameSync(dir, backup);
       throw new Error("interrupted before manifest");
     });
     try {
@@ -207,7 +222,6 @@ describe("install → review → enable lifecycle", () => {
     } finally {
       write.mockRestore();
     }
-    renameSync(backup, dir);
     writeFileSync(join(dir, "details.md"), "edit");
     expect(installSkill(bot, "src", files)).toEqual({ error: expect.stringContaining("folder already exists") });
     expect(readFileSync(join(dir, "details.md"), "utf8")).toBe("edit");
@@ -256,7 +270,7 @@ describe("install → review → enable lifecycle", () => {
       skippedFiles: ["nested/ignore.md", "CON.md"],
       warnings: [expect.stringContaining("notes.MD:")],
     });
-    expect(readdirSync(join(skillsDir(bot), "portable")).sort()).toEqual(["SKILL.md", "notes.MD"]);
+    expect(readdirSync(join(skillsDir(bot), "portable")).sort()).toEqual([".pending-import", "SKILL.md", "notes.MD"]);
   });
 
   it("removes cleanly", () => {
