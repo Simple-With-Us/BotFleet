@@ -596,12 +596,17 @@ struct ChatView: View {
     }
 
     private func pinnedBanner(_ message: Message) -> some View {
-        PinnedMessageBanner(
+        let chat = current
+        let target = session.transcriptTarget(for: chat, threadID: displayedThreadId)
+        let onUnpin: (() -> Void)? = roomAllowsPin(in: chat, threadID: displayedThreadId) ? {
+            Task { await session.pinMessage(nil, replacing: message.id, in: chat, target: target) }
+        } : nil
+        return PinnedMessageBanner(
             message: message,
             chatName: current.isBot ? current.name : nil,
             tint: BotPalette.color(current.color),
             onJump: { session.focus(message.id) },
-            onUnpin: { Task { await session.pinMessage(nil, in: current) } }
+            onUnpin: onUnpin
         )
         .padding(.horizontal, 16)
     }
@@ -2739,10 +2744,12 @@ struct MessageRow: View {
             if !readOnly && pendingDelivery == nil {
                 // One pin per chat, shown above the transcript.  Pinning another
                 // message replaces it, as on the desktop.
-                if BotOrganize.canPin(message) {
+                if BotOrganize.canPin(message), roomAllowsPin(in: chat, threadID: tid) {
+                    let target = session.transcriptTarget(for: chat, threadID: tid)
+                    let previousPin = chat.pinnedMessageId
                     Button(isPinned ? "Unpin Message" : "Pin Message", systemImage: isPinned ? "pin.slash" : "pin") {
-                        let messageId: String? = isPinned ? nil : message.id
-                        Task { await session.pinMessage(messageId, in: chat) }
+                        let messageId: String? = previousPin == message.id ? nil : message.id
+                        Task { await session.pinMessage(messageId, replacing: previousPin, in: chat, target: target) }
                     }
                 }
                 Divider()
@@ -3830,6 +3837,11 @@ struct ScreenShot: View {
             if let data { image = await decodeImage(data) }
         }
     }
+}
+
+private func roomAllowsPin(in chat: Chat, threadID: String) -> Bool {
+    guard case let .room(room) = chat else { return true }
+    return room.supportsScopedMessagePins == true && room.threadId.utf8.elementsEqual(threadID.utf8)
 }
 
 /// The live reply as a transcript row, shaped like the `MessageRow` it
