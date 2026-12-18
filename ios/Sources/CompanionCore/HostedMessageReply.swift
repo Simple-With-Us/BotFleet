@@ -60,12 +60,13 @@ public struct HostedMessageReply: Identifiable, Hashable, Sendable {
             threadID = bot.threadId
             leafID = bot.activeLeafId ?? ""
             let matches = state.bots.filter { $0.id == bot.id || $0.threadId == bot.threadId }
-            guard state.supportsConversationBranches, matches.count == 1, let live = matches.first,
+            guard state.conversationBranchesSupported, matches.count == 1, let live = matches.first,
                   [botID, threadID, leafID].allSatisfy(ScopedConversationActions.isID),
                   live.id.utf8.elementsEqual(botID.utf8), live.threadId.utf8.elementsEqual(threadID.utf8),
                   live.activeLeafId?.utf8.elementsEqual(leafID.utf8) == true,
                   live.supportsScopedReplies == true, bot.supportsScopedReplies == true,
-                  live.busy != true, bot.busy != true, live.off != true, bot.off != true,
+                  state.isConversationActionIdle(for: live), bot.busy != true, !live.isOff, !bot.isOff,
+                  live.hidden != true, bot.hidden != true,
                   let thread = state.messages.index(forKey: threadID),
                   state.messages[thread].key.utf8.elementsEqual(threadID.utf8) else { return }
             var byID: [String: Message] = [:]

@@ -112,6 +112,7 @@ struct MacConversationTranscriptView: View {
                 }
         } else {
             let items = groupActivityRuns(messages)
+            let replyIndex = session.hostedReplyIndex(for: target)
             let messageIndices = Dictionary(
                 messages.enumerated().map { ($1.id, $0) },
                 uniquingKeysWith: { first, _ in first }
@@ -119,7 +120,6 @@ struct MacConversationTranscriptView: View {
             // The sibling versions of the whole transcript, indexed once for
             // this render rather than rescanned for every row.
             let versionGroups = MacVersionGroups(transcript: projection.supportsVersions ? projection.all : [])
-            let replyIndex = session.hostedReplyIndex(for: target)
             let oldest = messages.first?.id
             let newest = BottomFollow.newestSettledId(in: messages)
             GeometryReader { available in
@@ -137,10 +137,10 @@ struct MacConversationTranscriptView: View {
                                     }
                                     transcriptRow(
                                         item,
+                                        replyIndex: replyIndex,
                                         messageIndices: messageIndices,
                                         projection: projection,
-                                        versionGroups: versionGroups,
-                                        replyIndex: replyIndex
+                                        versionGroups: versionGroups
                                     )
                                 }
                                 .id(TranscriptAnchor.message(item.id))
@@ -392,10 +392,10 @@ struct MacConversationTranscriptView: View {
     @ViewBuilder
     private func transcriptRow(
         _ item: TranscriptItem,
+        replyIndex: HostedMessageReply.Index?,
         messageIndices: [String: Int],
         projection: MacConversationProjection,
-        versionGroups: MacVersionGroups,
-        replyIndex: HostedMessageReply.Index?
+        versionGroups: MacVersionGroups
     ) -> some View {
         switch item {
         case .run(_, let messages):

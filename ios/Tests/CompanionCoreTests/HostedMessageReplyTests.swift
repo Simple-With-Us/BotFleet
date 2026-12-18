@@ -192,13 +192,31 @@ private final class ReplyRequest: URLProtocol {
     }
 
     private static let lock = NSLock()
-    private static var captures: [Capture] = []
+    nonisolated(unsafe) private static var captures: [Capture] = []
 
     static func reset() { lock.withLock { captures = [] } }
     static func captured() -> [Capture] { lock.withLock { captures } }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private static func readBody(from request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1_024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count >= 0 else { return nil }
+            if count == 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    override func stopLoading() {}
 
     override func startLoading() {
         guard let url = request.url else { return }
@@ -207,7 +225,7 @@ private final class ReplyRequest: URLProtocol {
                 method: request.httpMethod,
                 path: url.path,
                 authorization: request.value(forHTTPHeaderField: "Authorization"),
-                body: request.httpBody ?? Data()
+                body: Self.readBody(from: request) ?? Data()
             ))
         }
         let response = HTTPURLResponse(
