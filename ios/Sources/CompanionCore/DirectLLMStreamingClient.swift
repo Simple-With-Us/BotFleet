@@ -191,6 +191,59 @@ private final class URLSessionTaskCancellationBox: DirectLLMStreamTaskHandle, @u
     }
 }
 
+/// A single-consumer stream that cancels its request when its iterator is released.
+public struct DirectLLMTurnStream: AsyncSequence, Sendable {
+    public typealias Element = DirectLLMStreamDelta
+
+    private let stream: AsyncThrowingStream<Element, Error>
+    private let handle: URLSessionTaskCancellationBox
+
+    fileprivate init(stream: AsyncThrowingStream<Element, Error>, handle: URLSessionTaskCancellationBox) {
+        self.stream = stream
+        self.handle = handle
+    }
+
+    public func makeAsyncIterator() -> Iterator {
+        Iterator(iterator: stream.makeAsyncIterator(), handle: handle)
+    }
+
+    public struct Iterator: AsyncIteratorProtocol {
+        public typealias Element = DirectLLMStreamDelta
+
+        private var iterator: AsyncThrowingStream<Element, Error>.Iterator
+        private let lifetime: IteratorLifetime
+
+        fileprivate init(
+            iterator: AsyncThrowingStream<Element, Error>.Iterator,
+            handle: URLSessionTaskCancellationBox
+        ) {
+            self.iterator = iterator
+            lifetime = IteratorLifetime(handle: handle)
+        }
+
+        public mutating func next() async throws -> Element? {
+            try await iterator.next()
+        }
+
+        @available(iOS 18.0, macOS 15.0, *)
+        public mutating func next(isolation actor: isolated (any Actor)?) async throws -> Element? {
+            try await iterator.next(isolation: actor)
+        }
+    }
+
+    private final class IteratorLifetime: Sendable {
+        private let handle: URLSessionTaskCancellationBox
+
+        init(handle: URLSessionTaskCancellationBox) {
+            self.handle = handle
+        }
+
+        deinit {
+            handle.cancel()
+        }
+    }
+}
+
 /// Default `URLSession` SSE line transport using `session.bytes(for:)` and manual
 /// newline framing so empty lines (`\n\n` event boundaries) are preserved.
 public struct URLSessionDirectLLMStreamTransport: DirectLLMStreamTransportProtocol {
@@ -366,10 +419,11 @@ public final class DirectLLMStreamingClient: Sendable {
         }
     }
 
-    /// Cancelling the consumer or releasing the stream stops the request.
-    /// Use withTurnStream for an early exit while a copy of the sequence can remain alive.
-    public func streamTurn(_ spec: DirectLLMStreamRequest) -> AsyncThrowingStream<DirectLLMStreamDelta, Error> {
-        streamTurn(spec, handleBox: URLSessionTaskCancellationBox())
+    /// Cancelling the consumer or exiting its loop early stops the request,
+    /// even if the sequence remains alive.
+    public func streamTurn(_ spec: DirectLLMStreamRequest) -> DirectLLMTurnStream {
+        let handleBox = URLSessionTaskCancellationBox()
+        return DirectLLMTurnStream(stream: streamTurn(spec, handleBox: handleBox), handle: handleBox)
     }
 
     /// The request belongs to this operation, even if it retains the sequence after returning.
@@ -390,6 +444,7 @@ public final class DirectLLMStreamingClient: Sendable {
         _ spec: DirectLLMStreamRequest, handleBox: URLSessionTaskCancellationBox
     ) -> AsyncThrowingStream<DirectLLMStreamDelta, Error> {
         AsyncThrowingStream { continuation in
+            continuation.onTermination = { _ in handleBox.cancel() }
             let driverTask = Task {
                 do {
                     try Task.checkCancellation()
@@ -426,22 +481,18 @@ public final class DirectLLMStreamingClient: Sendable {
                             continuation.yield(delta)
                         }
                     }
+                    handleBox.terminate(cancel: false)
                     continuation.finish()
                 } catch is CancellationError {
+                    handleBox.cancel()
                     continuation.finish(throwing: DirectLLMStreamError.cancelled)
                 } catch {
+                    handleBox.cancel()
                     continuation.finish(throwing: error)
                 }
             }
 
             handleBox.bind(driverTask)
-            continuation.onTermination = { termination in
-                switch termination {
-                case .cancelled: handleBox.cancel()
-                case .finished: handleBox.terminate(cancel: false)
-                @unknown default: handleBox.cancel()
-                }
-            }
         }
     }
 

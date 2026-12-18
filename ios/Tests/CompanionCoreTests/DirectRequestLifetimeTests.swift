@@ -6,13 +6,26 @@ import Testing
 /// The inner stream deliberately has no cancellation callback. Only the
 /// client that received the handle can stop the pending transport.
 private final class PendingLineRequest: DirectLLMStreamTransportProtocol, DirectLLMStreamTaskHandle, @unchecked Sendable {
-    enum Delivery { case immediate, delayed, complete }
+    enum Delivery { case immediate, delayed }
+    enum Ending { case pending, complete, failed }
+    enum FixtureError: Error { case lineReadFailed }
+
+    static let request = DirectLLMStreamRequest(
+        provider: .openAICompatible, model: "fixture",
+        messages: [DirectLLMChatMessage(role: "user", content: "Stream")]
+    )
+
     private let delivery: Delivery
+    private let ending: Ending
     private let lock = NSLock()
     private var callback: (@Sendable (DirectLLMStreamTaskHandle) -> Void)?
     private var count = 0
 
-    init(_ delivery: Delivery) { self.delivery = delivery }
+    init(_ delivery: Delivery = .immediate, ending: Ending = .pending) {
+        self.delivery = delivery
+        self.ending = ending
+    }
+
     var cancellations: Int { lock.withLock { count } }
     func cancel() { lock.withLock { count += 1 } }
 
@@ -36,21 +49,28 @@ private final class PendingLineRequest: DirectLLMStreamTransportProtocol, Direct
             onTaskCreated(self)
         }
         return AsyncThrowingStream { stream in
+            if ending == .failed {
+                stream.yield("data: malformed payload")
+                stream.yield("")
+            }
             stream.yield(#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#)
             stream.yield("")
-            if delivery == .complete { stream.finish() }
+            switch ending {
+            case .pending: break
+            case .complete: stream.finish()
+            case .failed: stream.finish(throwing: FixtureError.lineReadFailed)
+            }
         }
     }
 
-    func consume(stopEarly: Bool = true) async throws -> DirectLLMStreamDelta? {
+    func makeClient() -> DirectLLMStreamingClient {
         let resolver = NativeInfisicalResolver(environmentValue: { _ in "fixture" })
-        let client = DirectLLMStreamingClient(resolver: resolver, transport: self)
-        let request = DirectLLMStreamRequest(
-            provider: .openAICompatible, model: "fixture",
-            messages: [DirectLLMChatMessage(role: "user", content: "Stream")]
-        )
+        return DirectLLMStreamingClient(resolver: resolver, transport: self)
+    }
+
+    func consume(stopEarly: Bool = true) async throws -> DirectLLMStreamDelta? {
         var first: DirectLLMStreamDelta?
-        for try await delta in client.streamTurn(request) {
+        for try await delta in makeClient().streamTurn(Self.request) {
             if first == nil { first = delta }
             if stopEarly { break }
         }
@@ -141,15 +161,8 @@ struct DirectRequestLifetimeTests {
     }
 
     @Test func scopedExitStopsTheRequestEvenWhenTheStreamIsRetained() async throws {
-        let transport = PendingLineRequest(.immediate)
-        let client = DirectLLMStreamingClient(
-            resolver: NativeInfisicalResolver(environmentValue: { _ in "fixture" }), transport: transport
-        )
-        let request = DirectLLMStreamRequest(
-            provider: .openAICompatible, model: "fixture",
-            messages: [DirectLLMChatMessage(role: "user", content: "Stream")]
-        )
-        let retained = try await client.withTurnStream(request) { stream in
+        let transport = PendingLineRequest()
+        let retained = try await transport.makeClient().withTurnStream(PendingLineRequest.request) { stream in
             var iterator = stream.makeAsyncIterator()
             let first = try await iterator.next()
             #expect(first == .text("Hello"))
@@ -160,11 +173,39 @@ struct DirectRequestLifetimeTests {
         }
     }
 
-    @Test func exitingAfterFirstDeltaStopsTheRequest() async throws {
-        let request = PendingLineRequest(.immediate)
-        let first = try await request.consume()
+    @Test func breakingTheLoopStopsTheRequestEvenWhenTheStreamIsRetained() async throws {
+        let transport = PendingLineRequest()
+        let stream = transport.makeClient().streamTurn(PendingLineRequest.request)
+        var first: DirectLLMStreamDelta?
+        for try await delta in stream {
+            first = delta
+            break
+        }
         #expect(first == .text("Hello"))
-        #expect(request.cancellations == 1)
+        withExtendedLifetime(stream) {
+            #expect(transport.cancellations == 1)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func failedLineReadCancelsTheHandle(delayed: Bool) async throws {
+        let transport = PendingLineRequest(delayed ? .delayed : .immediate, ending: .failed)
+        try await transport.makeClient().withTurnStream(PendingLineRequest.request) { stream in
+            var iterator = stream.makeAsyncIterator()
+            let first = try await iterator.next()
+            #expect(first == .text("Hello"))
+            do {
+                _ = try await iterator.next()
+                Issue.record("Expected the transport's line-read error")
+            } catch {
+                #expect(error as? PendingLineRequest.FixtureError == .lineReadFailed)
+            }
+            if delayed {
+                #expect(transport.cancellations == 0)
+                try transport.deliverHandle()
+            }
+            #expect(transport.cancellations == 1)
+        }
     }
 
     @Test func lateHandleIsCancelledOnDelivery() async throws {
@@ -177,7 +218,7 @@ struct DirectRequestLifetimeTests {
     }
 
     @Test func normalEndDoesNotCancelTheRequest() async throws {
-        let request = PendingLineRequest(.complete)
+        let request = PendingLineRequest(ending: .complete)
         let first = try await request.consume(stopEarly: false)
         #expect(first == .text("Hello"))
         #expect(request.cancellations == 0)
