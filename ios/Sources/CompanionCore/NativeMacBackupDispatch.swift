@@ -15,7 +15,7 @@ extension NativeMacModelBackup {
         let code = code.lowercased()
         switch code {
         case "quota", "quota_exceeded", "insufficient_quota", "usage_limit_exceeded",
-             "rate_limited", "overloaded", "resource_exhausted":
+             "rate_limited":
             return true
         default:
             guard code == "codex_error" || code.range(of: #"^rpc_-?[0-9]+$"#, options: .regularExpression) != nil

@@ -628,6 +628,8 @@ struct NativeDesktopChatTests {
             [.toolCall(id: "tool-1", name: "write_file", argumentsJSON: "{}"), MacBackupFixtureEngine.quotaError],
             [.error(code: "invalid_request", message: "Invalid request")],
             [.error(code: "spawn_error", message: "Disk quota exceeded")],
+            [.error(code: "resource_exhausted", message: "Local file handles exhausted")],
+            [.error(code: "overloaded", message: "Local worker is overloaded")],
             [.error(code: "auth_required", message: "Unauthorized request, check usage limits")],
             [.error(code: "codex_error", message: "A concurrent write failed")],
             [.completed(stopReason: "cancelled", inputTokens: nil, outputTokens: nil)]
