@@ -43,9 +43,67 @@ final class NativeBotMemoryFilesTests: XCTestCase {
             let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
             let empty = try files.read()
             XCTAssertFalse(empty.exists)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.deletingLastPathComponent().path))
             XCTAssertTrue(try files.save(original: empty, text: "First note").exists)
             let attributes = try FileManager.default.attributesOfItem(atPath: workspace.path)
             XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o700)
+        }
+    }
+
+    func testFailedFirstSaveCanRetryWithTheSameSnapshot() throws {
+        try withFixture(createWorkspace: false) { root, workspace in
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            let empty = try files.read()
+            XCTAssertThrowsError(try files.save(original: empty, text: "Draft") { throw CancellationError() })
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: workspace.deletingLastPathComponent().path).isEmpty)
+            let saved = try files.save(original: empty, text: "Retry")
+            XCTAssertEqual(saved.text, "Retry")
+            XCTAssertEqual(try files.read().text, saved.text)
+        }
+    }
+
+    func testTopicLimitIsDistinctFromMemoryLength() throws {
+        try withFixture { root, workspace in
+            let folder = workspace.appendingPathComponent("memory")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            for number in 0...1024 {
+                try Data().write(to: folder.appendingPathComponent("topic-\(number).md"))
+            }
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            XCTAssertThrowsError(try files.read()) {
+                guard case NativeBotMemoryError.tooManyTopics = $0 else { return XCTFail("Expected the topic limit") }
+            }
+        }
+    }
+
+    func testAnEmptyReadCannotAdoptAnotherWritersWorkspace() throws {
+        try withFixture(createWorkspace: false) { root, workspace in
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            let empty = try files.read()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.path))
+            let other = NativeBotMemoryFiles(dataDirectory: root, botID: "bot-b", threadID: threadID)
+            XCTAssertThrowsError(try other.save(original: empty, text: "Wrong bot"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.deletingLastPathComponent()
+                .appendingPathComponent("bot-b").path))
+            try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try files.save(original: empty, text: "Stale edit")) {
+                guard case NativeBotMemoryError.changed = $0 else { return XCTFail("Expected a workspace conflict") }
+            }
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: workspace.path).isEmpty)
+            let current = try files.read()
+            XCTAssertTrue(try files.save(original: current, text: "Reviewed edit").exists)
+        }
+    }
+
+    func testMissingWorkspaceSaveRejectsAReplacedParent() throws {
+        try withFixture(createWorkspace: false) { root, workspace in
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            let empty = try files.read()
+            let parent = workspace.deletingLastPathComponent()
+            try FileManager.default.moveItem(at: parent, to: root.appendingPathComponent("original-parent"))
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try files.save(original: empty, text: "Different workspace"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.path))
         }
     }
 
@@ -125,7 +183,9 @@ final class NativeBotMemoryFilesTests: XCTestCase {
             XCTAssertThrowsError(try files.save(original: saved, text: maximum + "a"))
             try Data(repeating: 0x61, count: 256 * 1024 + 1)
                 .write(to: workspace.appendingPathComponent("MEMORY.md"))
-            XCTAssertThrowsError(try files.read())
+            XCTAssertThrowsError(try files.read()) {
+                guard case NativeBotMemoryError.tooLarge = $0 else { return XCTFail("Expected the size limit") }
+            }
         }
     }
 

@@ -82,7 +82,7 @@ struct MacBotMemorySheet: View {
                 .frame(height: 150)
             }
 
-            if let failure, snapshot != nil {
+            if let failure {
                 Label(failure, systemImage: "exclamationmark.circle")
                     .font(.callout)
                     .foregroundStyle(.red)
@@ -127,7 +127,7 @@ struct MacBotMemorySheet: View {
 
     private func sidebar(_ snapshot: NativeBotMemorySnapshot) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 4) {
+            LazyVStack(alignment: .leading, spacing: 4) {
                 fileRow("MEMORY.md", icon: "doc.text", selected: topicRequest == nil) { select(nil) }
                 Divider().padding(.vertical, 4)
                 Text("Topics")
@@ -246,7 +246,6 @@ struct MacBotMemorySheet: View {
                     Task { await refreshTopics() }
                 }
                 .disabled(operation != nil)
-                    .disabled(operation != nil)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case nil:
@@ -338,6 +337,12 @@ struct MacBotMemorySheet: View {
             guard !Task.isCancelled else { return }
             adopt(loaded)
             previousDraft = nil
+        } catch NativeBotMemoryError.tooManyTopics {
+            guard !Task.isCancelled else { return }
+            failure = "The memory folder has more than 1,024 topics."
+        } catch NativeBotMemoryError.tooLarge {
+            guard !Task.isCancelled else { return }
+            failure = "MEMORY.md is larger than 256 KiB and can’t be opened here."
         } catch {
             guard !Task.isCancelled else { return }
             failure = "Couldn’t load memory."
@@ -353,7 +358,11 @@ struct MacBotMemorySheet: View {
         Task { @MainActor in
             defer { operation = nil }
             do {
-                let saved = try await session.saveBotMemory(target, original: snapshot, text: text)
+                guard let saved = try await session.saveBotMemory(target, original: snapshot, text: text) else {
+                    // The save committed to the original workspace after this editor lost its scope.
+                    dismiss()
+                    return
+                }
                 previousDraft = snapshot.text
                 adopt(saved)
                 status = "Memory Saved"
@@ -380,6 +389,8 @@ struct MacBotMemorySheet: View {
     private func refreshTopics() async {
         guard let original = snapshot, operation == nil else { return }
         operation = .reload
+        failure = nil
+        status = nil
         defer { operation = nil }
         do {
             let updated = try await session.readBotMemory(target)
@@ -387,7 +398,14 @@ struct MacBotMemorySheet: View {
             snapshot = try original.refreshingTopics(from: updated)
             let selected = topicRequest?.topic.id
             select(updated.topics.first { $0.id == selected })
+        } catch NativeBotMemoryError.tooManyTopics {
+            guard !Task.isCancelled else { return }
+            failure = "The memory folder has more than 1,024 topics."
+        } catch NativeBotMemoryError.tooLarge {
+            guard !Task.isCancelled else { return }
+            failure = "MEMORY.md is larger than 256 KiB and can’t be opened here."
         } catch {
+            guard !Task.isCancelled else { return }
             failure = "Couldn’t refresh the topics."
         }
     }
