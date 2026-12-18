@@ -5205,6 +5205,37 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return editable && connectionGeneration == target.generation && status.isConnected
     }
 
+    private func currentMemoryTarget(_ target: MacBotEditorTarget) throws -> (DatabaseService, Bot) {
+        guard target.isNative, botEditor?.id == target.id, connectionGeneration == target.generation,
+              nativeChat != nil, canManageBots, let store = nativeStore, let bot = target.bot,
+              state.bots.contains(where: {
+                  $0.id.utf8.elementsEqual(bot.id.utf8) && $0.threadId.utf8.elementsEqual(bot.threadId.utf8)
+                      && $0.createdAt == bot.createdAt && $0.hidden != true && $0.off != true
+              }) else { throw NativeBotMemoryError.changed }
+        return (store, bot)
+    }
+
+    func readBotMemory(_ target: MacBotEditorTarget) async throws -> NativeBotMemorySnapshot {
+        let (store, bot) = try currentMemoryTarget(target)
+        let result = try await store.readBotMemory(for: bot)
+        guard try currentMemoryTarget(target).0 === store else { throw NativeBotMemoryError.changed }
+        return result
+    }
+
+    func saveBotMemory(_ target: MacBotEditorTarget, original: NativeBotMemorySnapshot, text: String) async throws -> NativeBotMemorySnapshot {
+        let (store, bot) = try currentMemoryTarget(target)
+        let result = try await store.saveBotMemory(for: bot, original: original, text: text)
+        guard try currentMemoryTarget(target).0 === store else { throw NativeBotMemoryError.changed }
+        return result
+    }
+
+    func readBotMemoryTopic(_ target: MacBotEditorTarget, snapshot: NativeBotMemorySnapshot, topic: NativeBotMemoryTopic) async throws -> String {
+        let (store, bot) = try currentMemoryTarget(target)
+        let result = try await store.readBotMemoryTopic(for: bot, snapshot: snapshot, topic: topic)
+        guard try currentMemoryTarget(target).0 === store else { throw NativeBotMemoryError.changed }
+        return result
+    }
+
     func confirmDeleteBot(_ bot: Bot) {
         guard canManageBots, let current = state.bots.first(where: { $0.id == bot.id }) else { return }
         botToDelete = MacBotDeletionTarget(generation: connectionGeneration, bot: current)
