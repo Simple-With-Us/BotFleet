@@ -310,6 +310,7 @@ private actor CodexRpcCoordinator {
     private var offeredPresetDuringTurn = false
     private var verifiedProviderThread = false
     private var turnStartRequestId: Int?
+    private var turnStartAcknowledged = false
     private var providerTurnId: String?
 
     private var nextId: Int = 1
@@ -352,7 +353,7 @@ private actor CodexRpcCoordinator {
         guard !settled else { throw EngineDriverError.protocolError(code: "turn_ended", message: "Codex turn ended") }
         let requestId = nextId
         nextId += 1
-        if questionScope != nil || approvalTurn != nil, method == "turn/start" { turnStartRequestId = requestId }
+        if method == "turn/start" { turnStartRequestId = requestId }
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": requestId,
@@ -467,10 +468,12 @@ private actor CodexRpcCoordinator {
                 cont.resume(throwing: EngineDriverError.protocolError(code: codeStr, message: message))
             } else {
                 let resultDict = (msg["result"] as? [String: Any]) ?? [:]
-                if method == nil, id == turnStartRequestId, CodexPresetWireID(msg["id"]) == .integer(id),
-                   let turn = resultDict["turn"] as? [String: Any],
-                   let turnId = turn["id"] as? String, !turnId.isEmpty, turnId.utf8.count <= 512 {
-                    providerTurnId = turnId
+                if method == nil, id == turnStartRequestId, CodexPresetWireID(msg["id"]) == .integer(id) {
+                    turnStartAcknowledged = true
+                    if let turn = resultDict["turn"] as? [String: Any],
+                       let turnId = turn["id"] as? String, !turnId.isEmpty, turnId.utf8.count <= 512 {
+                        providerTurnId = turnId
+                    }
                 }
                 cont.resume(returning: resultDict)
             }
@@ -886,6 +889,10 @@ private actor CodexRpcCoordinator {
             }
 
         case "thread/tokenUsage/updated":
+            // Resume can replay a previous turn's usage before the new prompt
+            // starts. Older servers omit turnId on live usage notifications.
+            guard turnStartAcknowledged, matchesProviderThread(params),
+                  params["turnId"] == nil || matchesProviderTurn(params["turnId"]) else { return }
             let tokenUsage = params["tokenUsage"] as? [String: Any]
             let usageSource = (tokenUsage?["last"] as? [String: Any]) ?? (tokenUsage?["total"] as? [String: Any])
             if let usageSource {
@@ -900,7 +907,10 @@ private actor CodexRpcCoordinator {
         case "turn/completed":
             let turnObj = (params["turn"] as? [String: Any]) ?? [:]
             let status = (turnObj["status"] as? String) ?? "completed"
-            if let usage = turnObj["usage"] as? [String: Any] {
+            if turnStartAcknowledged, params["threadId"] == nil || matchesProviderThread(params),
+               params["turnId"] == nil || matchesProviderTurn(params["turnId"]),
+               turnObj["id"] == nil || matchesProviderTurn(turnObj["id"]),
+               let usage = turnObj["usage"] as? [String: Any] {
                 if let input = (usage["inputTokens"] as? Int) ?? (usage["input_tokens"] as? Int) {
                     trackedInputTokens = input
                 }
