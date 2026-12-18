@@ -44,6 +44,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
     private let workspaceSource: any NativeEventWaitWorkspaceSource
     private let credentials: any NativeServiceCredentialSource
     private var profiles: [String: MacBotExecutionProfile] = [:]
+    private var modelEdits: Set<String> = []
     private var generation: UInt64 = 0
     private var stopped = false
 
@@ -58,6 +59,7 @@ public actor MacExecutionContext: NativeExecutionContextSource {
     /// Registers or replaces the execution profile for a bot.
     public func register(_ profile: MacBotExecutionProfile) async throws {
         guard !stopped else { throw NativeRuntimeServicesError.stopped }
+        guard !modelEdits.contains(profile.id) else { throw NativeDesktopBotManagementError.botBusy }
         guard Self.safeBotId(profile.id),
               !profile.threadId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !profile.engineId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -88,6 +90,25 @@ public actor MacExecutionContext: NativeExecutionContextSource {
     /// Returns the registered execution profile for `botId`, if present.
     public func registeredProfile(forBotId botId: String) -> MacBotExecutionProfile? {
         profiles[botId]
+    }
+
+    /// Serialize a model write with other editors sharing this runtime.
+    /// Existing turns finish with their original input.  Future turns use the
+    /// new model only after the store accepts the entire patch.
+    func changeModel(
+        for botId: String, to model: String, persist: @Sendable () async throws -> Void
+    ) async throws {
+        guard !stopped, let previous = profiles[botId], previous.id.utf8.elementsEqual(botId.utf8) else {
+            throw NativeDesktopBotManagementError.invalidModelSelection
+        }
+        guard modelEdits.insert(botId).inserted else { throw NativeDesktopBotManagementError.botBusy }
+        defer { modelEdits.remove(botId) }
+        try await persist()
+        guard !stopped, profiles[botId] == previous else { throw NativeRuntimeServicesError.stopped }
+        profiles[botId] = MacBotExecutionProfile(
+            id: previous.id, threadId: previous.threadId, engineId: previous.engineId, modelId: model
+        )
+        generation &+= 1
     }
 
     /// Terminally stops admission for this execution context.
