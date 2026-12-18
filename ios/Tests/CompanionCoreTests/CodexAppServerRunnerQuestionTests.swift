@@ -32,7 +32,9 @@ struct CodexAppServerRunnerQuestionTests {
         let choice = try #require(local.choices.first?.label)
         #expect(local.id.uuidString.lowercased() == requestID)
         #expect(await broker.approvalSnapshot().messages.isEmpty)
-        #expect(await broker.approvalSnapshot(windowAuthorization: gate).messages[Data(input.threadId.utf8)] == [remote])
+        let linked = await broker.approvalSnapshot(windowAuthorization: gate)
+        #expect(linked.messages[Data(input.threadId.utf8)] == [remote])
+        #expect(linked.windowThreadIDs == Set([Data(input.threadId.utf8)]))
         #expect(!(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
                                                answer: choice, authorization: NativeApprovalAuthorization())))
         #expect(!(await broker.respondToQuestion(threadId: "mac-task", requestId: requestID,
@@ -54,6 +56,7 @@ struct CodexAppServerRunnerQuestionTests {
             access.setLinkedDevices(["linked"])
             let replacement = try #require(access.authorization(for: "linked"))
             #expect(await broker.approvalSnapshot(windowAuthorization: replacement).messages.isEmpty)
+            #expect(await broker.approvalSnapshot(windowAuthorization: replacement).windowThreadIDs.isEmpty)
             #expect(!(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
                                                    answer: choice, authorization: nil, windowAuthorization: replacement)))
             #expect(await mailbox.answer(questionID: local.id, choice: choice))
@@ -66,6 +69,9 @@ struct CodexAppServerRunnerQuestionTests {
         #expect(answers(response)["opaque.provider.id"]?["answers"] == [choice])
         let settled = try #require(await windowCard(from: &pairedEvents, patch: true))
         #expect(settled.id == remote.id && settled.card?.answered == choice)
+        if path == "phone" {
+            #expect(await broker.approvalSnapshot(windowAuthorization: gate).windowThreadIDs.contains(Data(input.threadId.utf8)))
+        }
         #expect(!(await mailbox.answer(questionID: local.id, choice: choice)))
         #expect(!(await broker.respondToQuestion(threadId: input.threadId, requestId: requestID,
                                                answer: choice, authorization: nil, windowAuthorization: gate)))

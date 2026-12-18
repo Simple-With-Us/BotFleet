@@ -304,23 +304,23 @@ actor NativeCompanionChat {
 
     func approvalSnapshot(
         windowAuthorization: NativeApprovalAuthorization? = nil, includeAnyWindow: Bool = false
-    ) async -> (messages: [Data: [Message]], revision: UInt64) {
+    ) async -> (messages: [Data: [Message]], revision: UInt64, windowThreadIDs: Set<Data>) {
         let pending = await pendingInteractions()
         var messages: [Data: [Message]] = [:]
-        func visible(_ card: InteractionCard) -> Bool {
-            guard let audience = card.windowAudience else { return true }
-            return includeAnyWindow ? !audience.isEmpty : audience.permits(windowAuthorization)
-        }
-        pruneSettledInteractions()
-        for settled in settledInteractions where visible(settled.card) {
-            messages[settled.card.threadID, default: []].append(settled.card.message)
-        }
-        for request in pending where canProject(request) {
-            let card = rememberInteraction(request)
-            guard visible(card) else { continue }
+        var windowThreadIDs: Set<Data> = []
+        func appendIfVisible(_ card: InteractionCard) {
+            if let audience = card.windowAudience {
+                guard includeAnyWindow ? !audience.isEmpty : audience.permits(windowAuthorization) else { return }
+                windowThreadIDs.insert(card.threadID)
+            }
             messages[card.threadID, default: []].append(card.message)
         }
-        return (messages, approvalRevision)
+        pruneSettledInteractions()
+        for settled in settledInteractions { appendIfVisible(settled.card) }
+        for request in pending where canProject(request) {
+            appendIfVisible(rememberInteraction(request))
+        }
+        return (messages, approvalRevision, windowThreadIDs)
     }
 
     func setWindowApprovalAccess(_ access: NativeWindowApprovalAccess) { windowAccess = access }
