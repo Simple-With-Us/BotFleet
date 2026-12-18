@@ -1997,7 +1997,13 @@ public struct NotificationTarget: Equatable, Sendable {
         if kind == "approval", rawMessageID != nil, remoteStamp != nil || localStamp != nil {
             guard pairing != nil, validMessageID != nil else { return nil }
         }
-        let acceptsTextReply = exactQuestion && pairing != nil && boolean(userInfo["textReply"]) == true
+        let matchesDelivery: Bool
+        switch pairing {
+        case .local: matchesDelivery = acceptsLocalPairing
+        case .remote: matchesDelivery = !acceptsLocalPairing
+        case nil: matchesDelivery = false
+        }
+        let acceptsTextReply = exactQuestion && matchesDelivery && boolean(userInfo["textReply"]) == true
         return NotificationTarget(
             botId: botId,
             threadId: threadId,

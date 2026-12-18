@@ -397,6 +397,9 @@ final class NotificationActionsTests: XCTestCase {
         XCTAssertEqual(target.approvalMessageID, "row-4")
         XCTAssertTrue(target.acceptsTextReply)
         XCTAssertNil(target.approvalTarget(approve: true))
+        XCTAssertFalse(try XCTUnwrap(
+            NotificationTarget.fromRemoteUserInfo(questionPayload, acceptsLocalPairing: true)
+        ).acceptsTextReply)
         XCTAssertEqual(
             NotificationTarget.actionRoute(
                 actionIdentifier: NotificationActionIdentifier.reply,
