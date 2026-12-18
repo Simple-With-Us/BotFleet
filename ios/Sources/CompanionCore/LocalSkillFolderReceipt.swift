@@ -50,4 +50,20 @@ struct LocalSkillFolderReceipt: Decodable {
         return path
     }
 }
+
+extension CompanionClient {
+    public func importLocalSkillFolder(botId: String, folder: URL) async throws -> SkillListing {
+        guard canImportLocalSkillFolder, botId.utf8.count <= 128, BotOrganize.isMessageId(botId) else {
+            throw APIError.transport("Select a bot on this Mac’s local harness.")
+        }
+        let path = try LocalSkillFolderReceipt.folderPath(folder)
+        let body = try JSONEncoder().encode(["folder": path])
+        let data = try await computerRoute("POST", "/api/bots/\(botId)/skills", body: body, expectedDirectStatus: 201)
+        guard let receipt = try? JSONDecoder().decode(LocalSkillFolderReceipt.self, from: data),
+              let installed = receipt.verified(for: path) else {
+            throw APIError.transport("Couldn’t confirm the import.\u{00A0} Refresh the skill list before trying again.")
+        }
+        return installed
+    }
+}
 #endif

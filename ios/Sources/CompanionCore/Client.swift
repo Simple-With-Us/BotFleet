@@ -643,7 +643,8 @@ public struct CompanionClient: Sendable {
         _ path: String,
         body: Data? = nil,
         query: [URLQueryItem] = [],
-        timeout: TimeInterval = 20
+        timeout: TimeInterval = 20,
+        expectedDirectStatus: Int? = nil
     ) async throws -> Data {
         var request = try makeRequest(method, path, percentEncodedQuery: Self.computerQuery(query))
         request.timeoutInterval = timeout
@@ -651,8 +652,18 @@ public struct CompanionClient: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
-        let (data, response) = try await perform(request)
+        if expectedDirectStatus != nil {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            try Task.checkCancellation()
+        }
+        let (data, response) = try await perform(request, followsRedirects: expectedDirectStatus == nil)
         try Self.check(response, data)
+        if let expectedDirectStatus {
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == expectedDirectStatus, http.url == request.url else {
+                throw APIError.transport("The computer couldn’t confirm the requested action.")
+            }
+        }
         return data
     }
 
@@ -2936,24 +2947,6 @@ public struct CompanionClient: Sendable {
               let address = base.host, hostOrigin?.contains(base) != false else { return false }
         let host = Connection.urlHost(address)
         return (host == "127.0.0.1" || host == "[::1]") && host == connection.host
-    }
-
-    public func importLocalSkillFolder(botId: String, folder: URL) async throws -> SkillListing {
-        guard canImportLocalSkillFolder, botId.utf8.count <= 128, BotOrganize.isMessageId(botId) else {
-            throw APIError.transport("Select a bot on this Mac’s local harness.")
-        }
-        let path = try LocalSkillFolderReceipt.folderPath(folder)
-        var request = try makeRequest("POST", "/api/bots/\(botId)/skills", body: ["folder": path])
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        try Task.checkCancellation()
-        let (data, response) = try await perform(request, followsRedirects: false)
-        try Self.check(response, data)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 201, http.url == request.url,
-              let receipt = try? JSONDecoder().decode(LocalSkillFolderReceipt.self, from: data),
-              let installed = receipt.verified(for: path) else {
-            throw APIError.transport("Couldn’t confirm the import.\u{00A0} Refresh the skill list before trying again.")
-        }
-        return installed
     }
     #endif
 
