@@ -5042,10 +5042,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         fleetActionErrorMessage = nil
     }
 
-    func saveBotSettings(_ patch: BotProfilePatch, target: MacBotEditorTarget) async throws {
+    func saveBotSettings(
+        _ patch: BotProfilePatch,
+        target: MacBotEditorTarget,
+        backupEdit: NativeCodexBackupEdit? = nil
+    ) async throws {
         try requireBotConnection(target.generation)
-        guard target.isNative == (nativeChat != nil) else { throw MacBotActionError.connectionChanged }
-        guard let bot = target.bot, state.bots.contains(where: {
+        guard target.isNative == (nativeChat != nil),
+              target.isNative || backupEdit == nil else { throw MacBotActionError.connectionChanged }
+        guard let bot = target.bot, let current = state.bots.first(where: {
             $0.id.utf8.elementsEqual(bot.id.utf8) && $0.threadId.utf8.elementsEqual(bot.threadId.utf8)
         }) else {
             throw MacBotActionError.botUnavailable
@@ -5053,7 +5058,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
         let updated: Bot
         if let nativeChat {
-            updated = try await nativeChat.updateProfile(botId: bot.id, patch: patch)
+            if patch.modelSelection != nil, current.modelSelection != bot.modelSelection {
+                throw MacBotActionError.modelSettingsChanged
+            }
+            updated = try await nativeChat.updateProfile(botId: bot.id, patch: patch, backupEdit: backupEdit)
         } else if let client {
             updated = try await client.updateProfile(botId: bot.id, patch: patch)
         } else {

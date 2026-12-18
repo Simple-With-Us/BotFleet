@@ -10,9 +10,9 @@ struct MacBotEditorSheet: View {
     @State private var description: String
     @State private var notifications: Bool
     @State private var avatarCrop: AvatarCrop
-    /// The model this bot runs on, with the fallbacks it falls over to.
     @State private var primaryModel: ModelSelection
     @State private var modelFallbacks: [ModelSelection]
+    @State private var nativeBackupModels: [BackupModelDraft]
     @State private var autoApprove: Bool
     @State private var autoReview: AutoReviewMode
     @State private var approvePeerComms: Bool
@@ -27,6 +27,11 @@ struct MacBotEditorSheet: View {
 
     let target: MacBotEditorTarget
 
+    private struct BackupModelDraft: Identifiable {
+        let id = UUID()
+        var model: String
+    }
+
     init(target: MacBotEditorTarget) {
         self.target = target
         _name = State(initialValue: target.bot?.name ?? "")
@@ -37,6 +42,8 @@ struct MacBotEditorSheet: View {
         let saved = target.bot?.modelSelection
         _primaryModel = State(initialValue: saved ?? ModelSelection(instanceId: "", model: ""))
         _modelFallbacks = State(initialValue: saved?.fallbacks ?? [])
+        let backups = target.isNative ? (saved?.fallbacks ?? []) : []
+        _nativeBackupModels = State(initialValue: backups.map { BackupModelDraft(model: $0.model) })
         _autoApprove = State(initialValue: target.bot?.autoApprove ?? false)
         _autoReview = State(initialValue: AutoReviewMode(stored: target.bot?.autoReview))
         _approvePeerComms = State(initialValue: target.bot?.approvePeerComms ?? false)
@@ -108,7 +115,14 @@ struct MacBotEditorSheet: View {
                             } else {
                                 LabeledContent("Saved Model", value: primaryModel.model)
                             }
-                            Text("Connect to a server to manage fallbacks, permissions, computers, voice and skills.")
+                            Text("Connect to a server to manage permissions, computers, voice and skills.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if canEditNativeBackups {
+                            nativeBackupSection
+                        } else if !(target.bot?.modelSelection.fallbacks ?? []).isEmpty {
+                            Text("This bot’s saved model fallbacks are read-only on this Mac.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -190,7 +204,7 @@ struct MacBotEditorSheet: View {
             .disabled(isSaving)
             .frame(height: target.bot == nil ? 82 : 460)
 
-            if let message = failure ?? validationMessage {
+            if let message = target.isNative ? validationMessage ?? failure : failure ?? validationMessage {
                 Label(message, systemImage: "exclamationmark.circle")
                     .font(.callout)
                     .foregroundStyle(.red)
@@ -231,6 +245,46 @@ struct MacBotEditorSheet: View {
         }
     }
 
+    private var canEditNativeBackups: Bool {
+        guard target.isNative, canEditNativeModel, let bot = target.bot else { return false }
+        return NativeCodexBackupEdit.canEdit(bot)
+    }
+
+    private var nativeBackupSection: some View {
+        Section("Backup Models") {
+            Text("Choose a backup explicitly when sending an individual message.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach($nativeBackupModels) { $backup in
+                let backupID = backup.id
+                HStack {
+                    TextField("Backup Model ID", text: $backup.model)
+                    Button(role: .destructive) {
+                        nativeBackupModels.removeAll { $0.id == backupID }
+                    } label: {
+                        Label("Remove Backup Model", systemImage: "minus.circle")
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Remove Backup Model")
+                }
+            }
+            if nativeBackupModels.count < MacModelSettings.maximumFallbacks {
+                Button("Add Backup Model", systemImage: "plus.circle") {
+                    nativeBackupModels.append(BackupModelDraft(model: ""))
+                }
+            }
+        }
+    }
+
+    private var nativeBackupModelIDs: [String] {
+        nativeBackupModels.map(\.model)
+    }
+
+    private var nativeBackupsChanged: Bool {
+        target.isNative && nativeBackupModelIDs != (target.bot?.modelSelection.fallbacks ?? []).map(\.model)
+    }
+
     private var trimmedName: String {
         name.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -259,9 +313,15 @@ struct MacBotEditorSheet: View {
             return "Description must be 4,000 characters or fewer."
         }
         if target.isNative {
-            if let stored = target.bot?.modelSelection, primaryModel.model != stored.model,
-               MacModelSettings.nativeSelection(primaryModel.model, from: stored) == nil {
+            guard let bot = target.bot else { return nil }
+            let primaryChanged = primaryModel.model != bot.modelSelection.model
+            if primaryChanged, MacModelSettings.nativeSelection(primaryModel.model, from: bot.modelSelection) == nil {
                 return "Enter a model ID of up to 256 bytes without spaces or a leading dash."
+            }
+            if nativeBackupsChanged || (canEditNativeBackups && primaryChanged && !nativeBackupModels.isEmpty) {
+                return NativeCodexBackupEdit.validationMessage(
+                    bot: bot, primaryModel: primaryModel.model, models: nativeBackupModelIDs
+                )
             }
             return nil
         }
@@ -287,16 +347,33 @@ struct MacBotEditorSheet: View {
     private func save() {
         guard !isSaving, !trimmedName.isEmpty, validationMessage == nil else { return }
         failure = nil
+        let backupEdit: NativeCodexBackupEdit?
+        if nativeBackupsChanged, let bot = target.bot {
+            guard canEditNativeBackups, let edit = NativeCodexBackupEdit(
+                bot: bot, primaryModel: primaryModel.model, models: nativeBackupModelIDs
+            ) else {
+                failure = "Open Bot Settings again to edit this bot’s backup models."
+                return
+            }
+            backupEdit = edit
+        } else {
+            backupEdit = nil
+        }
         isSaving = true
         Task { @MainActor in
             defer { isSaving = false }
             do {
                 if let bot = target.bot {
-                    let model = target.isNative
-                        ? (canEditNativeModel && primaryModel.model != bot.modelSelection.model
+                    let model: ModelSelection?
+                    if let backupEdit {
+                        model = backupEdit.selection
+                    } else if target.isNative {
+                        model = canEditNativeModel && primaryModel.model != bot.modelSelection.model
                             ? MacModelSettings.nativeSelection(primaryModel.model, from: bot.modelSelection)
-                            : nil)
-                        : modelSelection
+                            : nil
+                    } else {
+                        model = modelSelection
+                    }
                     let cropChanged = avatarCrop != (bot.avatarCrop ?? .mascot)
                     let baseComputers = Set(bot.computers ?? [])
                     let baseCwd = bot.cwd ?? ""
@@ -309,7 +386,7 @@ struct MacBotEditorSheet: View {
                         notifications: notifications == bot.notifications ? nil : notifications,
                         avatarCrop: cropChanged ? avatarCrop : nil,
                         speakReplies: target.isNative || speakReplies == (bot.speakReplies ?? false) ? nil : speakReplies,
-                        modelSelection: model == bot.modelSelection ? nil : model,
+                        modelSelection: backupEdit == nil && model == bot.modelSelection ? nil : model,
                         autoApprove: target.isNative || autoApprove == (bot.autoApprove ?? false) ? nil : autoApprove,
                         autoReview: target.isNative || autoReview == baseAutoReview ? nil : autoReview,
                         approvePeerComms: target.isNative || approvePeerComms == (bot.approvePeerComms ?? false) ? nil : approvePeerComms,
@@ -324,7 +401,7 @@ struct MacBotEditorSheet: View {
                         || patch.autoReview != nil || patch.approvePeerComms != nil
                         || patch.bypassPermissions != nil || patch.computers != nil
                         || patch.cwd != nil {
-                        try await session.saveBotSettings(patch, target: target)
+                        try await session.saveBotSettings(patch, target: target, backupEdit: backupEdit)
                     }
                 } else {
                     try await session.createBot(name: trimmedName, target: target)
@@ -351,10 +428,12 @@ struct MacBotDeletionTarget {
 
 enum MacBotActionError: LocalizedError {
     case connectionChanged, botUnavailable, roomUnavailable, creationInProgress, skillsUnavailable
+    case modelSettingsChanged
 
     var errorDescription: String? {
         switch self {
         case .connectionChanged: return "The connection changed.\u{00A0} Open the bot controls again."
+        case .modelSettingsChanged: return "This bot’s model settings changed.\u{00A0} Open Bot Settings again."
         case .botUnavailable: return "This bot is no longer on the selected fleet."
         case .roomUnavailable: return "This room is no longer on the selected fleet."
         case .creationInProgress: return "A bot is already being created."
