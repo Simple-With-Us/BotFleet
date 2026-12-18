@@ -40,6 +40,7 @@
 // disk that will not take a write costs a row its expanded view, never a turn.
 import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 
 import { BoundedAppendQueue, type AppendQueueStats } from "./harness/append-queue.ts";
 import { redactSecretsInText } from "./redact.ts";
@@ -65,15 +66,22 @@ export const ITEM_ID_MAX_LENGTH = 256;
 const MAX_QUEUED_BYTES = 4 * 1024 * 1024;
 
 /** One line of `item-io/<threadId>.ndjson`. */
-interface StoredRecord {
-  v: 1;
-  at: string;
-  itemId: string;
-  turnId?: string;
-  input?: BoundedText;
-  output?: BoundedText;
-  text?: BoundedText;
-}
+const StoredFieldSchema = z.object({
+  text: z.string().min(1).max(ITEM_IO_FIELD_LIMIT),
+  truncated: z.boolean(),
+  length: z.number().int().nonnegative(),
+}).strict();
+
+const StoredRecordSchema = z.object({
+  v: z.literal(1),
+  at: z.string().min(1),
+  itemId: z.string().min(1).max(ITEM_ID_MAX_LENGTH),
+  turnId: z.string().min(1).optional(),
+  input: StoredFieldSchema.optional(),
+  output: StoredFieldSchema.optional(),
+  text: StoredFieldSchema.optional(),
+}).strict().refine((value) => Boolean(value.input || value.output || value.text));
+type StoredRecord = z.infer<typeof StoredRecordSchema>;
 
 export interface ItemIoWrite {
   itemId: string;
@@ -110,15 +118,8 @@ function storedField(field: BoundedText | undefined): BoundedText | undefined {
 
 /** The same field on its way OUT: the stored text through the wire redaction
  * once more, so the answer is never less covered than the wire would be. */
-function servedField(field: unknown): BoundedText | undefined {
-  if (!field || typeof field !== "object") return undefined;
-  const { text, truncated, length } = field as Partial<BoundedText>;
-  if (typeof text !== "string") return undefined;
-  return {
-    text: redactSecretsInText(text),
-    truncated: truncated === true,
-    length: typeof length === "number" && Number.isFinite(length) ? length : text.length,
-  };
+function servedField(field: BoundedText | undefined): BoundedText | undefined {
+  return field && { ...field, text: redactSecretsInText(field.text) };
 }
 
 export class ItemIoStore {
@@ -229,7 +230,7 @@ export class ItemIoStore {
     // a step that just finished may still be in the queue
     await this.writes.flush();
     const needle = `"itemId":${JSON.stringify(itemId)}`;
-    const found: { at?: string; turnId?: string; input?: unknown; output?: unknown; text?: unknown } = {};
+    const found: Partial<StoredRecord> = {};
     // Without a requested turn, the newest matching row chooses the scope.
     // A legacy row without a turn may only supply other legacy rows.
     let selectedTurn: string | null | undefined = turnId;
@@ -245,19 +246,21 @@ export class ItemIoStore {
       for (let i = lines.length - 1; i >= 0; i -= 1) {
         const line = lines[i];
         if (!line || !line.includes(needle)) continue;
-        let record: Partial<StoredRecord>;
+        let parsed: unknown;
         try {
-          record = JSON.parse(line) as Partial<StoredRecord>;
+          parsed = JSON.parse(line);
         } catch {
           // a line cut by a trim or a crash; the rest of the file is still good
           continue;
         }
+        const result = StoredRecordSchema.safeParse(parsed);
+        if (!result.success) continue;
+        const record = result.data;
         if (record.itemId !== itemId) continue;
-        if (record.turnId !== undefined && (typeof record.turnId !== "string" || !record.turnId)) continue;
         const recordedTurn = record.turnId ?? null;
         if (selectedTurn === undefined) selectedTurn = recordedTurn;
         if (recordedTurn !== selectedTurn) continue;
-        found.at ??= typeof record.at === "string" ? record.at : undefined;
+        found.at ??= record.at;
         found.turnId ??= record.turnId;
         found.input ??= record.input;
         found.output ??= record.output;
