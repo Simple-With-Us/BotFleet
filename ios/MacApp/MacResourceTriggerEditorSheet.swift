@@ -153,7 +153,7 @@ struct MacResourceTriggerEditorSheet: View {
             defer { isSaving = false }
             do {
                 try await session.saveResourceTrigger(model.input(), target: target)
-                await session.loadResourceTriggers()
+                await session.refreshResourceTriggers(after: target)
                 dismiss()
             } catch {
                 failure = error.localizedDescription

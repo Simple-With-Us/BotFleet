@@ -3297,6 +3297,30 @@ public actor DatabaseService {
         }
     }
 
+    public func loadSavedWebhookSummaries() throws -> [MacSavedWebhookSummary] {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = "SELECT id, name, bot_id, enabled FROM webhooks ORDER BY created_at ASC, id ASC;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var rows: [MacSavedWebhookSummary] = []
+        var step = sqlite3_step(stmt)
+        while step == SQLITE_ROW {
+            rows.append(MacSavedWebhookSummary(
+                id: String(cString: sqlite3_column_text(stmt, 0)),
+                name: String(cString: sqlite3_column_text(stmt, 1)),
+                botId: String(cString: sqlite3_column_text(stmt, 2)),
+                savedEnabled: sqlite3_column_int(stmt, 3) != 0
+            ))
+            step = sqlite3_step(stmt)
+        }
+        guard step == SQLITE_DONE else { throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db))) }
+        return rows
+    }
+
     public func loadWebhooks() throws -> [StoredWebhookRecord] {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         let sql = "SELECT id, endpoint_id, name, bot_id, enabled, created_at, updated_at, raw_json FROM webhooks ORDER BY created_at ASC, id ASC;"
