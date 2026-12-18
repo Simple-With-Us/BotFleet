@@ -1,5 +1,6 @@
 import { track } from "@/lib/analytics";
 import { cn } from "@/lib/cn";
+import { isCompositionKey } from "@/lib/composition-key";
 import { teamImportPreview, type PendingTeamImport } from "@/lib/team-import";
 import type { Routine } from "@/lib/routines";
 import { api, useStore, type Bot, type Group } from "@/state/store";
@@ -188,7 +189,7 @@ export function TeamLibraryPanel({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !importing) {
+      if (event.key === "Escape" && !importing && !isCompositionKey(event)) {
         event.preventDefault();
         event.stopPropagation();
         if (pending) setPending(null);

@@ -7,6 +7,7 @@ import { ChatFindBar } from "./ChatFindBar";
 import { PluginsManagerView } from "./PluginsManagerView";
 import { PluginsPanel } from "./PluginsPanel";
 import { RenameTitle } from "./RenameTitle";
+import { TeamLibraryPanel } from "./TeamLibraryPanel";
 import { initialState, StoreContext, type Bot } from "@/state/store";
 
 const bot: Bot = {
@@ -105,6 +106,21 @@ describe("input method candidate keys", () => {
       expect(save).not.toHaveBeenCalled();
       expect(key(input, "Enter", "normal")).toBe(true);
       expect(save).toHaveBeenCalledExactlyOnceWith("東京");
+    });
+
+    it(`leaves the Team Library search open during composition (${mode})`, async () => {
+      const close = vi.fn();
+      vi.stubGlobal("fetch", vi.fn(async () => Response.json({ teams: [] })));
+      await act(async () => root.render(
+        <StoreContext.Provider value={store}>
+          <TeamLibraryPanel onClose={close} onImported={vi.fn()} returnFocusRef={{ current: null }} />
+        </StoreContext.Provider>,
+      ));
+      const input = document.querySelector('input[aria-label="Search Teams"]')!;
+      expect(key(input, "Escape", mode)).toBe(false);
+      expect(close).not.toHaveBeenCalled();
+      expect(key(input, "Escape", "normal")).toBe(true);
+      expect(close).toHaveBeenCalledOnce();
     });
 
     it(`leaves Connected Apps open during composition (${mode})`, async () => {
