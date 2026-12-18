@@ -58,8 +58,108 @@ private final class PendingLineRequest: DirectLLMStreamTransportProtocol, Direct
     }
 }
 
+private final class PendingSSEURLProtocol: URLProtocol, @unchecked Sendable {
+    static func stoppedNotification(for host: String) -> Notification.Name {
+        Notification.Name("PendingSSEURLProtocol.stopped.\(host)")
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host?.hasSuffix(".direct-stream-lifetime.invalid") == true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let response = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/event-stream"]
+        ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        let frame = #"data: {"choices":[{"delta":{"content":"Hello"}}]}"# + "\n\n"
+        client?.urlProtocol(self, didLoad: Data(frame.utf8))
+        // Leave the response open so only cancellation stops loading.
+    }
+
+    override func stopLoading() {
+        guard let host = request.url?.host else { return }
+        NotificationCenter.default.post(name: Self.stoppedNotification(for: host), object: nil)
+    }
+}
+
 @Suite("Direct model request lifetime", .timeLimit(.minutes(1)))
 struct DirectRequestLifetimeTests {
+    private enum URLSessionFixtureError: Error { case timedOutWaitingForDeltaAndStop }
+
+    @Test func exitingAfterFirstDeltaStopsURLSessionLoading() async throws {
+        let host = "\(UUID().uuidString.lowercased()).direct-stream-lifetime.invalid"
+        let (stops, stopped) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let center = NotificationCenter.default
+        let observer = center.addObserver(
+            forName: PendingSSEURLProtocol.stoppedNotification(for: host), object: nil, queue: nil
+        ) { _ in
+            stopped.yield(())
+        }
+        defer { center.removeObserver(observer) }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PendingSSEURLProtocol.self]
+        configuration.timeoutIntervalForResource = 60
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let client = DirectLLMStreamingClient(
+            resolver: NativeInfisicalResolver(environmentValue: { _ in "fixture" }),
+            transport: URLSessionDirectLLMStreamTransport(session: session), operatorAllowedHosts: [host]
+        )
+        let request = DirectLLMStreamRequest(
+            provider: .openAICompatible, model: "fixture",
+            messages: [DirectLLMChatMessage(role: "user", content: "Stream")], baseURL: "https://\(host)"
+        )
+        let first = try await withThrowingTaskGroup(of: DirectLLMStreamDelta?.self) { group in
+            group.addTask {
+                var first: DirectLLMStreamDelta?
+                for try await delta in client.streamTurn(request) {
+                    first = delta
+                    break
+                }
+                guard let first else { return nil }
+                var stopIterator = stops.makeAsyncIterator()
+                guard await stopIterator.next() != nil else { return nil }
+                return first
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(5))
+                throw URLSessionFixtureError.timedOutWaitingForDeltaAndStop
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? nil
+        }
+        #expect(first == .text("Hello"))
+    }
+
+    @Test func scopedExitStopsTheRequestEvenWhenTheStreamIsRetained() async throws {
+        let transport = PendingLineRequest(.immediate)
+        let client = DirectLLMStreamingClient(
+            resolver: NativeInfisicalResolver(environmentValue: { _ in "fixture" }), transport: transport
+        )
+        let request = DirectLLMStreamRequest(
+            provider: .openAICompatible, model: "fixture",
+            messages: [DirectLLMChatMessage(role: "user", content: "Stream")]
+        )
+        let retained = try await client.withTurnStream(request) { stream in
+            var iterator = stream.makeAsyncIterator()
+            let first = try await iterator.next()
+            #expect(first == .text("Hello"))
+            return stream
+        }
+        withExtendedLifetime(retained) {
+            #expect(transport.cancellations == 1)
+        }
+    }
+
     @Test func exitingAfterFirstDeltaStopsTheRequest() async throws {
         let request = PendingLineRequest(.immediate)
         let first = try await request.consume()
