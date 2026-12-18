@@ -24,7 +24,8 @@ struct NativeConversationVersionsTests {
         #expect(lines.map(\.id) == [bytes("root"), bytes("step"), bytes("saved")])
         #expect(lines.map(\.text) == ["root", "Earlier reply", "saved"])
         #expect(lines.map(\.role) == [.user, .bot, .bot])
-        let nested = try #require(history.versions.first { $0.id == bytes("nested") })
+        let nestedPath = history.versions.first { $0.id == bytes("nested") }
+        let nested = try #require(nestedPath)
         #expect(history.messages(for: nested).map(\.id) == [bytes("root"), bytes("step"), bytes("alternate"), bytes("nested")])
 
         let reopened = try await NativeConversationVersions.load(database: database, for: target())
@@ -84,7 +85,8 @@ struct NativeConversationVersionsTests {
             row("alternate", text: "<attached-file broken>", metadata: #"{"parentId":"root"}"#),
         ])
         let history = try await NativeConversationVersions.load(database: database, for: target())
-        let saved = try #require(history.versions.first(where: \.isSaved))
+        let selected = history.versions.first { $0.isSaved }
+        let saved = try #require(selected)
         let text = history.messages(for: saved).map(\.text)
         #expect(text.first?.contains("redacted") == true)
         #expect(text.first?.contains("[file attachment]") == true)
