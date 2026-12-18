@@ -211,21 +211,23 @@ if set(checks) != expected or any(value is not True for value in checks.values()
 COMPOSER_REPORT
 }
 
-# The marker comes from the displayed chat banner in a simulator-only preview.
+# Both views must identify the exact source and reply in this launch.
 capture_pinned_reply() {
-  local container marker image attempt
+  local container marker excerpt image attempt
   require_sim_booted_readonly
   xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
   container="$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)"
   marker="$container/Documents/pinned-banner.ready"
+  excerpt="$container/Documents/reply-excerpt.ready"
   image="$ROOT/artifacts/ios-pinned-reply.png"
-  rm -f "$marker" "$image"
+  rm -f "$marker" "$excerpt" "$image"
   xcrun simctl launch "$UDID" "$BUNDLE_ID" -store-preview -open-first -chat-fixture -chat-fixture-settled -chat-fixture-pin
   for (( attempt = 0; attempt < 30; attempt++ )); do
-    [[ -s "$marker" ]] && break
+    [[ -s "$marker" && -s "$excerpt" ]] && break
     sleep 1
   done
   grep -Fxq "fixture-pinned-reply" "$marker"
+  grep -Fxq "fixture-checklist-request" "$excerpt"
   sleep 1
   require_sim_booted_readonly
   xcrun simctl io "$UDID" screenshot "$image"
