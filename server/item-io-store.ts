@@ -230,6 +230,9 @@ export class ItemIoStore {
     await this.writes.flush();
     const needle = `"itemId":${JSON.stringify(itemId)}`;
     const found: { at?: string; turnId?: string; input?: unknown; output?: unknown; text?: unknown } = {};
+    // Without a requested turn, the newest matching row chooses the scope.
+    // A legacy row without a turn may only supply other legacy rows.
+    let selectedTurn: string | null | undefined = turnId;
     const live = this.fileFor(threadId);
     for (const file of [live, rotatedPath(live)]) {
       let raw: string;
@@ -250,7 +253,10 @@ export class ItemIoStore {
           continue;
         }
         if (record.itemId !== itemId) continue;
-        if (turnId && record.turnId && record.turnId !== turnId) continue;
+        if (record.turnId !== undefined && (typeof record.turnId !== "string" || !record.turnId)) continue;
+        const recordedTurn = record.turnId ?? null;
+        if (selectedTurn === undefined) selectedTurn = recordedTurn;
+        if (recordedTurn !== selectedTurn) continue;
         found.at ??= typeof record.at === "string" ? record.at : undefined;
         found.turnId ??= record.turnId;
         found.input ??= record.input;

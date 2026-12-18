@@ -11215,6 +11215,29 @@ describe("a step's full input and output, and injected context, over HTTP", () =
       // an id shared across turns narrows by turn; a different turn finds nothing
       expect((await api("GET", `/api/threads/${bot.threadId}/items/tu-1/io`)).status).toBe(200);
       expect((await api("GET", `/api/threads/${bot.threadId}/items/tu-1/io?turnId=some-other-turn`)).status).toBe(404);
+
+      // Explicit turn scope returns only the exact turn record, even when a
+      // legacy record for the same item sits immediately before it.
+      const storePath = join(home, ".botfleet", "item-io", `${bot.threadId}.ndjson`);
+      writeFileSync(storePath, [
+        JSON.stringify({ v: 1, at: "2026-01-01T00:00:00.000Z", itemId: "scope-fixture", input: { text: "legacy input", truncated: false, length: 12 } }),
+        JSON.stringify({ v: 1, at: "2026-01-02T00:00:00.000Z", itemId: "scope-fixture", turnId: "turn-scoped", output: { text: "scoped output", truncated: false, length: 13 } }),
+        "",
+      ].join("\n"), { flag: "a" });
+      const scoped = await api("GET", `/api/threads/${bot.threadId}/items/scope-fixture/io?scope=turn&turnId=turn-scoped`);
+      expect(scoped.status).toBe(200);
+      expect(scoped.body).toMatchObject({
+        itemId: "scope-fixture",
+        turnId: "turn-scoped",
+        at: "2026-01-02T00:00:00.000Z",
+        output: { text: "scoped output" },
+        threadId: bot.threadId,
+        scopedToTurn: true,
+      });
+      expect(scoped.body).not.toHaveProperty("input");
+      for (const query of ["scope=turn", "scope=turn&turnId=one&turnId=two", "scope=other&turnId=one"]) {
+        expect((await api("GET", `/api/threads/${bot.threadId}/items/scope-fixture/io?${query}`)).status).toBe(400);
+      }
     } finally {
       await api("DELETE", `/api/bots/${bot.id}`);
       await api("PATCH", "/api/instances/toolIo", { enabled: false });
