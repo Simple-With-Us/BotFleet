@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DATA_DIR } from "./config.ts";
 import {
@@ -248,6 +248,34 @@ describe("message-db", () => {
     expect(hasThreadRows("flat-room")).toBe(false);
     insertMessage("flat-room", msg("db-text", "SQLite owns the thread"));
     expect(store.hasPendingRoomRequest("flat-room")).toBe(false);
+  });
+
+  it("checks legacy card fields and invalidates the probe when a transcript is replaced", () => {
+    const file = legacy("changed-room");
+    const store = new Store(selection);
+    const card = { requestId: "ask", options: ["Continue"] };
+    const pending = { id: "request", kind: "options", card };
+    writeFileSync(file, JSON.stringify([
+      { ...pending, card: { ...card, requestId: ["ask"] } },
+      { ...pending, card: { ...card, dismissed: 0 } },
+      { ...pending, card: { ...card, answered: false } },
+    ]));
+    expect(store.hasPendingRoomRequest("changed-room")).toBe(false);
+    const contents = JSON.stringify([pending]);
+    writeFileSync(file, contents);
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      expect(store.hasPendingRoomRequest("changed-room")).toBe(true);
+      expect(store.hasPendingRoomRequest("changed-room")).toBe(true);
+      expect(parse.mock.calls.filter(([text]) => text === contents)).toHaveLength(1);
+    } finally {
+      parse.mockRestore();
+    }
+    writeFileSync(file, JSON.stringify([{ ...pending, card: { ...card, answered: "Continue" } }]));
+    expect(store.hasPendingRoomRequest("changed-room")).toBe(false);
+    rmSync(file);
+    expect(store.hasPendingRoomRequest("changed-room")).toBe(false);
+    expect(hasThreadRows("changed-room")).toBe(false);
   });
 
   it("ranks only the requested threads by written text time, with stable ties", () => {
