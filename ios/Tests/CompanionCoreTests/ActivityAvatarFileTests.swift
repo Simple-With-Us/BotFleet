@@ -113,10 +113,42 @@ final class ActivityAvatarFileTests: XCTestCase {
         }
     }
 
+    func testSubstitutionBeforeProtectionLeavesBothTheTargetAndTheUnlinkedAvatarUntouched() throws {
+        try withCache { cache in
+            let name = avatarName()
+            let original = cache.directory.appendingPathComponent(name)
+            let moved = cache.container.appendingPathComponent("moved")
+            let target = cache.container.appendingPathComponent("outside")
+            let sentinel = Data("private fixture".utf8)
+            try sentinel.write(to: target)
+            let previous = try manager.attributesOfItem(atPath: target.path)
+            let saved = cache.writeVerified(Data("avatar".utf8), to: name) {
+                do {
+                    try manager.moveItem(at: original, to: moved)
+                    try manager.createSymbolicLink(at: original, withDestinationURL: target)
+                } catch { XCTFail("Could not substitute the cache entry: \(error)") }
+            }
+            XCTAssertFalse(saved)
+            XCTAssertTrue(try Data(contentsOf: moved).isEmpty)
+            XCTAssertEqual(try Data(contentsOf: target), sentinel)
+            XCTAssertNoThrow(try manager.destinationOfSymbolicLink(atPath: original.path))
+            let after = try manager.attributesOfItem(atPath: target.path)
+            XCTAssertEqual(previous[.posixPermissions] as? NSNumber, after[.posixPermissions] as? NSNumber)
+            #if os(iOS) && !targetEnvironment(simulator)
+            XCTAssertEqual(previous[.protectionKey] as? FileProtectionType, after[.protectionKey] as? FileProtectionType)
+            #endif
+        }
+    }
+
     func testVerifiedWriteCreatesOnlyNewVerifiedEntries() throws {
         try withCache { cache in
             let marker = cache.directory.appendingPathComponent(ActivityAvatarFile.markerName)
             XCTAssertTrue(cache.writeVerified(bytes, to: ActivityAvatarFile.markerName))
+            #if os(iOS) && !targetEnvironment(simulator)
+            let markerPath = cache.directory.appendingPathComponent(ActivityAvatarFile.markerName).path
+            let attributes = try manager.attributesOfItem(atPath: markerPath)
+            XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
+            #endif
             XCTAssertEqual(cache.read(ActivityAvatarFile.markerName, limit: 256), bytes)
             XCTAssertEqual(try Data(contentsOf: marker), bytes)
             // An existing entry is never replaced through a listed path.
@@ -140,6 +172,60 @@ final class ActivityAvatarFileTests: XCTestCase {
             XCTAssertNoThrow(try manager.destinationOfSymbolicLink(atPath: linked.path))
         }
     }
+
+    #if canImport(CryptoKit)
+    func testPushedApprovalCacheCannotReadAnotherCardAndExpires() throws {
+        try withCache { selected in
+            let pending = PushedActivityAvatarFile(container: selected.container)
+            let now = Date(timeIntervalSinceReferenceDate: 700_000_000)
+            func key(pairing: String? = "mac-device", bot: String = "bot", thread: String = "thread",
+                     request: String? = "request", message: String? = "message", permission: Bool = true,
+                     since: Date? = nil) -> PushedActivityAvatarKey? {
+                PushedActivityAvatarKey(pairingID: pairing, botID: bot, threadID: thread, requestID: request,
+                                       messageID: message, isPermission: permission, since: since ?? now)
+            }
+            let original = try XCTUnwrap(key())
+            let reference = try XCTUnwrap(pending.store(bytes, for: original, savedPairingID: "saved-mac", now: now))
+            XCTAssertEqual(pending.read(reference, for: original, limit: 64, now: now), bytes)
+            for other in [key(pairing: "linux-device"), key(bot: "other"), key(thread: "other"),
+                          key(request: "other"), key(message: "other"), key(permission: false),
+                          key(since: now.addingTimeInterval(1))] {
+                XCTAssertNil(pending.read(reference, for: try XCTUnwrap(other), limit: 64, now: now))
+            }
+            XCTAssertNil(key(pairing: "local:saved-mac"))
+            XCTAssertNil(key(request: nil))
+            XCTAssertNil(key(message: nil))
+            XCTAssertNil(pending.read(reference, for: original, limit: 64, now: now.addingTimeInterval(-6)))
+            let expiry = now.addingTimeInterval(PushedActivityAvatarKey.lifetime)
+            XCTAssertNil(pending.read(reference, for: original, limit: 64, now: expiry))
+            XCTAssertNil(pending.store(bytes, for: original, savedPairingID: "saved-mac", now: expiry))
+        }
+    }
+
+    func testRevokingOrReplacingMacArtworkLeavesTheSelectedCacheIntact() throws {
+        try withCache { selected in
+            let selectedImage = avatarName()
+            XCTAssertTrue(selected.writeVerified(bytes, to: ActivityAvatarFile.markerName))
+            XCTAssertTrue(selected.writeVerified(bytes, to: selectedImage))
+            let pending = PushedActivityAvatarFile(container: selected.container)
+            let now = Date()
+            let key = try XCTUnwrap(PushedActivityAvatarKey(pairingID: "device", botID: "bot", threadID: "thread",
+                                                          requestID: "request", messageID: "message", isPermission: true, since: now))
+            let first = try XCTUnwrap(pending.store(bytes, for: key, savedPairingID: "original-mac", now: now))
+            pending.keepOnly(savedPairingID: "original-mac")
+            XCTAssertEqual(pending.read(first, for: key, limit: 64, now: now), bytes)
+            pending.keepOnly(savedPairingID: "new-mac")
+            XCTAssertNil(pending.read(first, for: key, limit: 64, now: now))
+            let second = try XCTUnwrap(pending.store(bytes, for: key, savedPairingID: "new-mac", now: now))
+            XCTAssertNotEqual(first.generation, second.generation)
+            XCTAssertNil(pending.read(first, for: key, limit: 64, now: now))
+            pending.revoke()
+            XCTAssertNil(pending.read(second, for: key, limit: 64, now: now))
+            XCTAssertEqual(selected.read(ActivityAvatarFile.markerName, limit: 256), bytes)
+            XCTAssertEqual(selected.read(selectedImage, limit: 64), bytes)
+        }
+    }
+    #endif
 
     private func withCache(_ run: (ActivityAvatarFile) throws -> Void) throws {
         let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

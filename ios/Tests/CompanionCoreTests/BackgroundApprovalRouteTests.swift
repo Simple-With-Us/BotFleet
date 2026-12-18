@@ -16,6 +16,7 @@ private final class ApprovalRouteProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let payload: String
+        var status = 200
         switch (url.host, url.path) {
         case ("asleep.example", "/api/health"):
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
@@ -31,12 +32,16 @@ private final class ApprovalRouteProtocol: URLProtocol, @unchecked Sendable {
         case ("server.example", "/api/companion/endpoints"):
             XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
             payload = #"{"approvalPairingId":"server-device"}"#
+        case ("revoked.example", "/api/companion/endpoints"):
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
+            status = 401
+            payload = #"{"error":"Pair this device again."}"#
         default:
             XCTFail("Outside the authorized pairing or unexpected route")
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(payload.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -98,6 +103,33 @@ final class BackgroundApprovalRouteTests: XCTestCase {
             }
         }
         XCTAssertEqual(client.connection.activeEndpoint, routes[0])
+    }
+
+    func testArtworkDiscoveryDistinguishesRevocationFromAnUnmatchedStamp() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ApprovalRouteProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let target = try XCTUnwrap(LiveActivityApprovalTarget(
+            pairingID: "this-device", botID: "bot", threadID: "thread", requestID: "request",
+            choice: "Deny", isPermission: true, messageID: "message"
+        ))
+        func client(_ hostname: String) throws -> CompanionClient {
+            let endpoint = try XCTUnwrap(CompanionEndpoint(url: "https://\(hostname)", kind: .hosted, priority: 0))
+            let connection = Connection(id: "original", name: "Mac", host: endpoint.host, port: 443,
+                                        activeEndpoint: endpoint, endpoints: [endpoint], allowedRouteKinds: [.hosted])
+            return CompanionClient(connection: connection, token: "fixture", session: session)
+        }
+        let valid = try await client("online.example").routeForPushedApprovalArtwork(target)
+        XCTAssertEqual(valid?.connection.id, "original")
+        let mismatch = try await client("server.example").routeForPushedApprovalArtwork(target)
+        XCTAssertNil(mismatch)
+        do {
+            _ = try await client("revoked.example").routeForPushedApprovalArtwork(target)
+            XCTFail("The paired host rejected these credentials")
+        } catch let error as APIError {
+            XCTAssertTrue(error.isUnauthorized)
+        }
     }
 
     #if canImport(Network)
@@ -166,6 +198,54 @@ final class BackgroundApprovalRouteTests: XCTestCase {
         let foreground = try await client.fleet(messages: 0)
         XCTAssertTrue(foreground.bots.isEmpty)
         XCTAssertEqual(fixture.requests.last?.path, "/redirect-target/api/bots")
+    }
+
+    func testPushedApprovalAvatarIsReadOnlyAndNeverFollowsRedirects() async throws {
+        let path = "/api/attachments/chosen.png"
+        let fixture = try ApprovalLoopbackServer(redirecting: [path])
+        defer { fixture.stop() }
+        let client = try await loopbackClient(fixture)
+        let target = try XCTUnwrap(LiveActivityApprovalTarget(
+            pairingID: "this-device", botID: "bot", threadID: "thread", requestID: "request",
+            choice: "Deny", isPermission: true, messageID: "message"
+        ))
+        let candidate = try await client.routeForPushedApprovalArtwork(target)
+        let route = try XCTUnwrap(candidate)
+        await expectRedirectRefused { _ = try await route.approvalAvatar(path: path) }
+        XCTAssertEqual(fixture.requests, [
+            .init(method: "GET", path: "/api/companion/endpoints", authenticated: true),
+            .init(method: "GET", path: path, authenticated: true),
+        ])
+    }
+
+    func testPushedApprovalAvatarAcceptsBoundedBytesAndRefusesMissingOrOversizeAssets() async throws {
+        let fixture = try ApprovalLoopbackServer()
+        defer { fixture.stop() }
+        let client = try await loopbackClient(fixture)
+        let target = try XCTUnwrap(LiveActivityApprovalTarget(
+            pairingID: "this-device", botID: "bot", threadID: "thread", requestID: "request",
+            choice: "Deny", isPermission: true, messageID: "message"
+        ))
+        let candidate = try await client.routeForPushedApprovalArtwork(target)
+        let route = try XCTUnwrap(candidate)
+        let served = try await route.approvalAvatar(path: "/api/attachments/chosen.png")
+        XCTAssertEqual(served, Data("fixture-image".utf8))
+        do {
+            _ = try await route.approvalAvatar(path: "/api/attachments/missing.png")
+            XCTFail("Missing art should leave the fallback in place")
+        } catch APIError.status(code: 404, message: _) {}
+        do {
+            _ = try await route.approvalAvatar(path: "/api/attachments/huge.png")
+            XCTFail("An oversized avatar should be rejected before collecting any bytes")
+        } catch APIError.badURL {}
+        do {
+            _ = try await route.approvalAvatar(path: "/api/attachments/../outside.png")
+            XCTFail("An ambiguous path should be rejected before sending a request")
+        } catch APIError.badURL {}
+        XCTAssertEqual(fixture.requests.map(\.path), [
+            "/api/companion/endpoints", "/api/attachments/chosen.png", "/api/attachments/missing.png", "/api/attachments/huge.png",
+        ])
+        XCTAssertTrue(fixture.requests.allSatisfy { $0.method == "GET" && $0.authenticated })
     }
 
     private func localTarget() throws -> LiveActivityApprovalTarget {
@@ -267,6 +347,13 @@ private final class ApprovalLoopbackServer: @unchecked Sendable {
         let response: String
         if redirecting.contains(request.path) {
             response = "HTTP/1.1 307 Temporary Redirect\r\nLocation: \(prefix)\(request.path)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else if request.path == "/api/attachments/chosen.png" {
+            let payload = "fixture-image"
+            response = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(payload.utf8.count)\r\nConnection: close\r\n\r\n\(payload)"
+        } else if request.path == "/api/attachments/missing.png" {
+            response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else if request.path == "/api/attachments/huge.png" {
+            response = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(ChatAttachments.imageMaxBytes + 1)\r\nConnection: close\r\n\r\n"
         } else {
             let route = request.path.hasPrefix(prefix) ? String(request.path.dropFirst(prefix.count)) : request.path
             let payload: String
@@ -280,7 +367,14 @@ private final class ApprovalLoopbackServer: @unchecked Sendable {
             }
             response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.utf8.count)\r\nConnection: close\r\n\r\n\(payload)"
         }
-        connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        var wire = Data(response.utf8)
+        if request.path == "/api/attachments/huge.png", !redirecting.contains(request.path) {
+            // A truncated response can fail at the transport before URLSession
+            // delivers its headers.  Offer the declared body so the client must
+            // enforce the size limit itself.
+            wire.append(Data(repeating: 0, count: ChatAttachments.imageMaxBytes + 1))
+        }
+        connection.send(content: wire, completion: .contentProcessed { _ in connection.cancel() })
     }
 }
 #endif

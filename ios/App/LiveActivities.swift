@@ -88,26 +88,46 @@ final class LiveActivityCoordinator {
                   pairingID: stamp, botID: attributes.botId, threadID: attributes.threadId,
                   requestID: request, choice: choice, isPermission: state.isPermission, messageID: state.messageId
               ), !target.isLocal else { return }
-        if lifecycle.updatesEnabled {
+        let inactiveMacKey = PushedActivityAvatarKey(
+            pairingID: stamp, botID: target.botID, threadID: target.threadID, requestID: request,
+            messageID: target.messageID, isPermission: state.isPermission, since: state.since
+        )
+        let allowsSelected = !lifecycle.updatesEnabled
+        if !allowsSelected {
             scheduleSync(approvalPairingId: session.liveActivityApprovalStamp)
-            return
+            guard (session.connection == nil || session.canPrepareInactiveMacArtwork),
+                  inactiveMacKey?.isFresh(at: Date()) == true else { return }
         }
         guard preparingArtwork.count < 4, preparingArtwork.insert(activity.id).inserted else { return }
         Task {
             defer { preparingArtwork.remove(activity.id) }
             let apply: @MainActor @Sendable () async throws -> Bool = {
-                try await session.withPushedActivityStill(for: target) { still, pairingID in
+                try await session.withPushedActivityStill(for: target, inactiveMacKey: inactiveMacKey, allowsSelected: allowsSelected) { still, pairingID, placement in
                     // A foreground sync, a decision, or an APNs update may
                     // have overtaken the download. Never restore old choices.
-                    guard !Task.isCancelled, !self.lifecycle.updatesEnabled,
+                    guard !Task.isCancelled,
                           activity.activityState == .active, activity.content.state == state,
-                          activity.approvalIdentity?.matches(target.cardIdentity) == true,
-                          let avatar = self.avatarLoader.store(still, for: target, pairingID: pairingID)
+                          activity.content.staleDate == original.staleDate,
+                          original.staleDate.map({ $0 > Date() }) != false,
+                          activity.approvalIdentity?.matches(target.cardIdentity) == true
                     else { return false }
+                    let avatar: BotActivityAvatar?
+                    var staleDate = original.staleDate
+                    switch placement {
+                    case .selected:
+                        guard !self.lifecycle.updatesEnabled else { return false }
+                        avatar = self.avatarLoader.store(still, for: target, pairingID: pairingID)
+                    case .inactiveMac:
+                        guard let inactiveMacKey else { return false }
+                        let expiry = state.since.addingTimeInterval(PushedActivityAvatarKey.lifetime)
+                        staleDate = min(staleDate ?? expiry, expiry)
+                        avatar = self.avatarLoader.storeInactiveMac(still, for: inactiveMacKey, pairingID: pairingID)
+                    }
+                    guard let avatar else { return false }
                     var refreshed = state
                     refreshed.avatar = avatar
-                    refreshed.avatarColor = still.color
-                    await activity.update(ActivityContent(state: refreshed, staleDate: original.staleDate,
+                    if placement == .selected { refreshed.avatarColor = still.color }
+                    await activity.update(ActivityContent(state: refreshed, staleDate: staleDate,
                                                           relevanceScore: original.relevanceScore))
                     return true
                 }

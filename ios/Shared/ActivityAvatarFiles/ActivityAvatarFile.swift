@@ -10,9 +10,22 @@ struct ActivityAvatarFile {
     static let directoryName = "live-activity-avatars-v1"
     static let markerName = "active.json"
 
-    let container: URL
+    enum Namespace {
+        case selected
+        case pushedMacApproval
 
-    var directory: URL { container.appendingPathComponent(Self.directoryName, isDirectory: true) }
+        var directoryName: String {
+            switch self {
+            case .selected: return ActivityAvatarFile.directoryName
+            case .pushedMacApproval: return "live-activity-mac-approval-avatars-v1"
+            }
+        }
+    }
+
+    let container: URL
+    var namespace: Namespace = .selected
+
+    var directory: URL { container.appendingPathComponent(namespace.directoryName, isDirectory: true) }
 
     func prepareDirectory() -> Bool {
         withDirectory(create: true) { _ in true } ?? false
@@ -36,10 +49,10 @@ struct ActivityAvatarFile {
     /// and after the write.  An existing entry is never replaced: callers
     /// remove the old entry through the verified cleanup first.
     @discardableResult
-    func writeVerified(_ data: Data, to name: String) -> Bool {
+    func writeVerified(_ data: Data, to name: String, beforeProtection: () -> Void = {}) -> Bool {
         guard name == Self.markerName || Self.isAvatarName(name),
               !data.isEmpty, data.count <= 65_536 else { return false }
-        return withDirectory { cache in cache.createVerified(data, as: name) } ?? false
+        return withDirectory { cache in cache.createVerified(data, as: name, beforeProtection: beforeProtection) } ?? false
     }
 
     func removeAvatar(_ name: String) {
@@ -85,11 +98,12 @@ struct ActivityAvatarFile {
     private func withDirectory<T>(create: Bool = false, _ action: (Directory) -> T?) -> T? {
         guard container.isFileURL, let root = Self.openContainer(container.path) else { return nil }
         defer { close(root) }
-        if create, mkdirat(root, Self.directoryName, mode_t(S_IRWXU)) != 0, errno != EEXIST { return nil }
-        let fd = openat(root, Self.directoryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let name = namespace.directoryName
+        if create, mkdirat(root, name, mode_t(S_IRWXU)) != 0, errno != EEXIST { return nil }
+        let fd = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
-        let cache = Directory(containerPath: container.path, root: root, fd: fd)
+        let cache = Directory(containerPath: container.path, name: name, root: root, fd: fd)
         guard cache.isCurrent() else { return nil }
         return action(cache)
     }
@@ -126,6 +140,7 @@ struct ActivityAvatarFile {
 
     private struct Directory {
         let containerPath: String
+        let name: String
         let root: Int32
         let fd: Int32
 
@@ -139,7 +154,7 @@ struct ActivityAvatarFile {
             return fstat(root, &oldRoot) == 0 && fstat(reopened, &currentRoot) == 0
                 && sameIdentity(oldRoot, currentRoot)
                 && fstat(fd, &folder) == 0 && folder.st_uid == geteuid()
-                && fstatat(root, ActivityAvatarFile.directoryName, &currentFolder, AT_SYMLINK_NOFOLLOW) == 0
+                && fstatat(root, name, &currentFolder, AT_SYMLINK_NOFOLLOW) == 0
                 && currentFolder.st_mode & S_IFMT == S_IFDIR && sameIdentity(folder, currentFolder)
         }
 
@@ -175,14 +190,22 @@ struct ActivityAvatarFile {
             return action(opened)
         }
 
-        func createVerified(_ data: Data, as name: String) -> Bool {
+        func createVerified(_ data: Data, as name: String, beforeProtection: () -> Void) -> Bool {
             let createdFD = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(S_IRUSR | S_IWUSR))
             guard createdFD >= 0 else { return false }
             let handle = FileHandle(fileDescriptor: createdFD, closeOnDealloc: true)
+            defer { try? handle.close() }
             var created = stat()
             guard fstat(createdFD, &created) == 0 else { return false }
             guard isOwnedFile(created), created.st_size == 0,
                   let listed = list(name), sameIdentity(created, listed.info) else {
+                removeCreated(name: name, identity: created)
+                return false
+            }
+            beforeProtection()
+            // Apply protection to the open file before writing any avatar
+            // bytes. A new entry at the same path must never be modified.
+            guard protectCreatedFile(createdFD), hasCurrentIdentity(listed, opened: createdFD) else {
                 removeCreated(name: name, identity: created)
                 return false
             }
@@ -199,25 +222,20 @@ struct ActivityAvatarFile {
                 removeCreated(name: name, identity: created)
                 return false
             }
-            #if os(iOS) || os(tvOS) || os(watchOS)
-            // Match the data-protection class the previous path-based write
-            // requested, then confirm the entry is still the verified file.
-            do {
-                try FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                    ofItemAtPath: containerPath + "/" + ActivityAvatarFile.directoryName + "/" + name
-                )
-            } catch {
-                removeCreated(name: name, identity: created)
-                return false
-            }
-            guard let protected = list(name), sameIdentity(protected.info, finished) else {
-                removeCreated(name: name, identity: created)
-                return false
-            }
-            #endif
-            try? handle.close()
             return true
+        }
+
+        private func protectCreatedFile(_ fd: Int32) -> Bool {
+            #if (os(iOS) || os(tvOS) || os(watchOS)) && !targetEnvironment(simulator)
+            // Darwin protection class C is protected until first user
+            // authentication. The simulator has no device keybag.
+            let untilFirstAuthentication: Int32 = 3
+            if fcntl(fd, F_GETPROTECTIONCLASS) == untilFirstAuthentication { return true }
+            return fcntl(fd, F_SETPROTECTIONCLASS, untilFirstAuthentication) == 0
+                && fcntl(fd, F_GETPROTECTIONCLASS) == untilFirstAuthentication
+            #else
+            return true
+            #endif
         }
 
         private func removeCreated(name: String, identity: stat) {
