@@ -172,6 +172,72 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(percent(.nan), "not reported")
     }
 
+    func testAllowanceShowsTheComplementOfTheRoundedRemainingPercentage() {
+        func allowance(_ value: Double?) -> String {
+            QuotaDisplay.allowanceText(QuotaWindow(id: "i", provider: "anthropic", label: "5-hour", remainingPercent: value))
+        }
+        XCTAssertEqual(allowance(62.4), "38% used · 62% remaining")
+        XCTAssertEqual(allowance(62.5), "37% used · 63% remaining")
+        XCTAssertEqual(allowance(0), "100% used · 0% remaining")
+        XCTAssertEqual(allowance(100), "0% used · 100% remaining")
+        XCTAssertEqual(allowance(nil), "not reported")
+        XCTAssertEqual(allowance(-1), "not reported")
+        XCTAssertEqual(allowance(101), "not reported")
+        XCTAssertEqual(allowance(.nan), "not reported")
+    }
+
+    func testAllowanceLabelsUseExplicitAntigravityPoolAndPeriod() throws {
+        let json = #"{"provider":"google-antigravity","label":"5-hour","modelType":"geminiModels","window":"5h"}"#
+        var window = try JSONDecoder().decode(QuotaWindow.self, from: Data(json.utf8))
+        XCTAssertEqual(window.modelType, "geminiModels")
+        XCTAssertEqual(window.window, "5h")
+        XCTAssertEqual(try JSONDecoder().decode(QuotaWindow.self, from: JSONEncoder().encode(window)), window)
+        XCTAssertEqual(QuotaDisplay.allowanceLabel(window), "Gemini Models · 5-Hour")
+
+        window.modelType = "thirdPartyModels"
+        window.window = "1w"
+        window.label = "Weekly"
+        XCTAssertEqual(QuotaDisplay.allowanceLabel(window), "Third-Party Models · Weekly")
+        window.label = "Third-Party Models (weekly)"
+        XCTAssertEqual(QuotaDisplay.allowanceLabel(window), "Third-Party Models (weekly)")
+
+        window.label = "5-hour"
+        XCTAssertEqual(QuotaDisplay.allowanceLabel(window), "5-hour", "A conflicting period label stays intact")
+        window.label = "Weekly"
+        window.window = nil
+        XCTAssertEqual(QuotaDisplay.allowanceLabel(window), "Weekly", "A pool needs an explicit period")
+        window.window = "weekly"
+        window.modelType = "sonnet"
+        XCTAssertEqual(QuotaDisplay.allowanceLabel(window), "Weekly", "A model family is not evidence of a shared pool")
+        window.modelType = "third-party"
+        window.provider = "anthropic"
+        XCTAssertEqual(QuotaDisplay.allowanceLabel(window), "Weekly")
+
+        let malformed = #"{"provider":"google-antigravity","label":"Weekly","modelType":true,"window":"  "}"#
+        let legacy = try JSONDecoder().decode(QuotaWindow.self, from: Data(malformed.utf8))
+        XCTAssertNil(legacy.modelType)
+        XCTAssertNil(legacy.window)
+        XCTAssertEqual(QuotaDisplay.allowanceLabel(legacy), "Weekly")
+    }
+
+    func testAbsoluteResetDateUsesTheViewersLocalDateAndClock() throws {
+        let chicago = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let tokyo = try XCTUnwrap(TimeZone(identifier: "Asia/Tokyo"))
+        func reset(_ iso: String?, in timeZone: TimeZone) -> String? {
+            QuotaDisplay.resetDateText(QuotaWindow(id: "i", provider: "anthropic", label: "5-hour", resetAt: iso), timeZone: timeZone)
+        }
+        let fixture = "2026-10-09T20:00:00.000Z"
+        XCTAssertEqual(reset(fixture, in: chicago), "Oct 9, 2026, 3:00 PM")
+        XCTAssertEqual(reset(fixture, in: tokyo), "Oct 10, 2026, 5:00 AM")
+        XCTAssertEqual(reset("2026-10-09T15:00:00-05:00", in: tokyo), "Oct 10, 2026, 5:00 AM")
+        XCTAssertEqual(reset("2026-09-09T07:04:37Z", in: chicago), "Sep 9, 2026, 2:04 AM")
+        XCTAssertNil(reset(nil, in: chicago))
+        XCTAssertNil(reset("not a date", in: chicago))
+        XCTAssertNil(reset("2026-10-09", in: chicago))
+        XCTAssertNil(reset("2026-10-09T20:00:00", in: chicago))
+        XCTAssertNil(reset("2026-02-30T00:00:00.000Z", in: chicago))
+    }
+
     func testResetCountdownsMatchFormatResetCountdown() {
         let now = 1_000_000_000_000.0
         func left(_ ms: Double) -> String { OwnerClock.countdown(untilMs: now + ms, nowMs: now) }

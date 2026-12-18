@@ -18,6 +18,15 @@ import SwiftUI
 
 struct UsageView: View {
     @EnvironmentObject private var session: Session
+
+    var body: some View {
+        // A failed refresh may keep data only from the same paired connection.
+        HostUsageView().id(session.chatRouteGeneration)
+    }
+}
+
+private struct HostUsageView: View {
+    @EnvironmentObject private var session: Session
     @State private var quotas: QuotasSnapshot?
     @State private var speech: SpeechUsage?
     /// The first read has finished, whether or not it worked.
@@ -67,6 +76,7 @@ struct UsageView: View {
         async let fetchedSpeech = session.loadSpeechUsage()
         let newQuotas = await fetchedQuotas
         let newSpeech = await fetchedSpeech
+        guard !Task.isCancelled else { return }
         // A failed refresh keeps what was on screen: a computer that sleeps for
         // a minute should not blank the quotas.
         if let newQuotas { quotas = newQuotas }
@@ -216,21 +226,8 @@ struct UsageView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(group.title)
                     .font(.subheadline.weight(.semibold))
-                ForEach(group.windows) { window in
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(window.label)
-                            .lineLimit(2)
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text(QuotaDisplay.percentText(window))
-                                .monospacedDigit()
-                                .foregroundStyle(window.isExhausted == true ? Color.orange : Color.primary)
-                            Text(QuotaDisplay.resetText(window, nowMs: nowMs))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .font(.footnote)
+                ForEach(group.windows.indices, id: \.self) { index in
+                    PlanAllowanceRow(window: group.windows[index], nowMs: nowMs)
                 }
             }
             .padding(.vertical, 2)

@@ -123,6 +123,10 @@ public struct QuotaWindow: Codable, Hashable, Identifiable, Sendable {
     public var sourceApp: String?
     public var via: String?
     public var label: String
+    /// Provider-reported model family or allowance pool, if present.
+    public var modelType: String?
+    /// Provider-reported period identifier, such as `5h` or `weekly`.
+    public var window: String?
     public var remainingPercent: Double?
     /// ISO-8601.
     public var resetAt: String?
@@ -132,7 +136,8 @@ public struct QuotaWindow: Codable, Hashable, Identifiable, Sendable {
     public var isExhausted: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case id, provider, providerKey, providerLabel, sourceApp, via, label, remainingPercent, resetAt, skip, planName, planMetadata, isExhausted
+        case id, provider, providerKey, providerLabel, sourceApp, via, label, modelType, window
+        case remainingPercent, resetAt, skip, planName, planMetadata, isExhausted
     }
 
     public init(
@@ -148,7 +153,9 @@ public struct QuotaWindow: Codable, Hashable, Identifiable, Sendable {
         skip: Bool = false,
         planName: String? = nil,
         planMetadata: QuotaPlanMetadata? = nil,
-        isExhausted: Bool? = nil
+        isExhausted: Bool? = nil,
+        modelType: String? = nil,
+        window: String? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -157,6 +164,8 @@ public struct QuotaWindow: Codable, Hashable, Identifiable, Sendable {
         self.sourceApp = sourceApp
         self.via = via
         self.label = label
+        self.modelType = Self.nonemptyField(modelType)
+        self.window = Self.nonemptyField(window)
         self.remainingPercent = remainingPercent
         self.resetAt = resetAt
         self.skip = skip
@@ -176,12 +185,19 @@ public struct QuotaWindow: Codable, Hashable, Identifiable, Sendable {
         providerLabel = try? container.decodeIfPresent(String.self, forKey: .providerLabel)
         sourceApp = try? container.decodeIfPresent(String.self, forKey: .sourceApp)
         via = try? container.decodeIfPresent(String.self, forKey: .via)
+        modelType = Self.nonemptyField(try? container.decodeIfPresent(String.self, forKey: .modelType))
+        window = Self.nonemptyField(try? container.decodeIfPresent(String.self, forKey: .window))
         remainingPercent = try? container.decodeIfPresent(Double.self, forKey: .remainingPercent)
         resetAt = try? container.decodeIfPresent(String.self, forKey: .resetAt)
         skip = (try? container.decodeIfPresent(Bool.self, forKey: .skip)) ?? false
         planName = try? container.decodeIfPresent(String.self, forKey: .planName)
         planMetadata = try? container.decodeIfPresent(QuotaPlanMetadata.self, forKey: .planMetadata)
         isExhausted = try? container.decodeIfPresent(Bool.self, forKey: .isExhausted)
+    }
+
+    private static func nonemptyField(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 
@@ -539,13 +555,45 @@ public enum QuotaDisplay {
         }
     }
 
+    /// Qualify a bare Antigravity period when the wire names its shared pool.
+    /// A producer's existing descriptive or conflicting label stays intact.
+    public static func allowanceLabel(_ window: QuotaWindow) -> String {
+        guard canonicalProvider(window) == "google-antigravity",
+              let period = antigravityPeriodLabel(window.window),
+              window.label.isEmpty || antigravityPeriodLabel(window.label) == period else { return window.label }
+        let pool: String
+        switch normalizedKey(window.modelType).replacingOccurrences(of: "-", with: "") {
+        case "gemini", "geminimodels": pool = "Gemini Models"
+        case "thirdparty", "thirdpartymodels": pool = "Third-Party Models"
+        default: return window.label
+        }
+        return "\(pool) · \(period)"
+    }
+
+    private static func antigravityPeriodLabel(_ value: String?) -> String? {
+        switch normalizedKey(value).replacingOccurrences(of: "-", with: "") {
+        case "5h", "5hr", "5hour", "5hours", "300m": "5-Hour"
+        case "weekly", "week", "1w", "7d", "168h", "10080m": "Weekly"
+        default: nil
+        }
+    }
+
     /// "62% remaining", or "not reported" when the percentage is missing or
     /// outside 0...100.
     public static func percentText(_ window: QuotaWindow) -> String {
-        guard let percent = window.remainingPercent, percent.isFinite, percent >= 0, percent <= 100 else {
-            return "not reported"
-        }
-        return "\(Int(percent.rounded()))% remaining"
+        guard let remaining = roundedRemaining(window) else { return "not reported" }
+        return "\(remaining)% remaining"
+    }
+
+    /// Round the reported allowance once so the displayed figures add to 100%.
+    public static func allowanceText(_ window: QuotaWindow) -> String {
+        guard let remaining = roundedRemaining(window) else { return "not reported" }
+        return "\(100 - remaining)% used · \(remaining)% remaining"
+    }
+
+    private static func roundedRemaining(_ window: QuotaWindow) -> Int? {
+        guard let percent = window.remainingPercent, percent.isFinite, (0...100).contains(percent) else { return nil }
+        return Int(percent.rounded())
     }
 
     /// "resets in 2h 5m", or "reset unknown".
@@ -553,6 +601,24 @@ public enum QuotaDisplay {
         guard let iso = window.resetAt, let resetMs = OwnerClock.milliseconds(iso: iso) else { return "reset unknown" }
         let countdown = OwnerClock.countdown(untilMs: resetMs, nowMs: nowMs)
         return countdown == "resetting now" ? countdown : "resets in \(countdown)"
+    }
+
+    /// The absolute reset date in the viewer's time zone, when the provider supplied one.
+    public static func resetDateText(_ window: QuotaWindow, timeZone: TimeZone = .autoupdatingCurrent) -> String? {
+        guard let resetAt = window.resetAt,
+              resetAt.range(
+                  of: #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})\z"#,
+                  options: .regularExpression
+              ) != nil else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.isLenient = false
+        formatter.dateFormat = resetAt.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+        guard let date = formatter.date(from: resetAt) else { return nil }
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "MMM d, yyyy, h:mm a"
+        return formatter.string(from: date)
     }
 
     /// The cooldown line: "Resets in 2h 5m", "Refreshing now", or "Rolling
