@@ -3,7 +3,7 @@ import CompanionCore
 import SwiftUI
 
 struct MacFleetSearchView: View {
-    let target: MacSession.FleetSearchTarget
+    let presentation: MacSession.FleetSearchPresentation
 
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
@@ -39,6 +39,8 @@ struct MacFleetSearchView: View {
         case unavailable
         case failed
     }
+
+    private var target: MacSession.FleetSearchTarget { presentation.target }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -90,6 +92,7 @@ struct MacFleetSearchView: View {
             }
         }
         .frame(minWidth: 560, idealWidth: 640, minHeight: 410, idealHeight: 500)
+        .focusedSceneValue(\.closeQuickSwitcher, presentation.isQuickSwitcher ? dismissQuickSwitcher : nil)
         .onChange(of: session.fleetSearchTarget) { _, current in
             if current != target { dismiss() }
         }
@@ -97,6 +100,11 @@ struct MacFleetSearchView: View {
         .task(id: request?.id) {
             if let request { await loadContext(request) }
         }
+    }
+
+    private func dismissQuickSwitcher() {
+        guard session.fleetSearchPresentation?.id == presentation.id else { return }
+        dismiss()
     }
 
     private var header: some View {
@@ -356,28 +364,34 @@ struct MacFleetSearchView: View {
 }
 
 struct MacFleetSearchCommand: View {
+    @FocusedValue(\.openQuickSwitcher) private var openQuickSwitcher
+    @FocusedValue(\.closeQuickSwitcher) private var closeQuickSwitcher
     @FocusedValue(\.searchFleet) private var searchFleet
 
     var body: some View {
         Group {
-            Button("Quick Switcher…", action: openSearch)
-                .keyboardShortcut("k", modifiers: [.command])
-                .disabled(searchFleet == nil)
-                .help("Switch to a Bot or Room, or Find a Message")
-            Button("Search Fleet…", action: openSearch)
+            Button(closeQuickSwitcher == nil ? "Quick Switcher…" : "Close Quick Switcher") {
+                perform(closeQuickSwitcher ?? openQuickSwitcher)
+            }
+            .keyboardShortcut("k", modifiers: [.command])
+            .disabled(closeQuickSwitcher == nil && openQuickSwitcher == nil)
+            .help("Switch to a Bot or Room, or Find a Message")
+            Button("Search Fleet…") { perform(searchFleet) }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(searchFleet == nil)
                 .help("Search Bot and Room Names and Messages Across This Fleet")
         }
     }
 
-    private func openSearch() {
+    private func perform(_ action: (() -> Void)?) {
         guard (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
-        searchFleet?()
+        action?()
     }
 }
 
 extension FocusedValues {
+    @Entry var openQuickSwitcher: (() -> Void)?
+    @Entry var closeQuickSwitcher: (() -> Void)?
     @Entry var searchFleet: (() -> Void)?
 }
 

@@ -62,6 +62,41 @@ public struct MacSidebarGroup: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct MacSidebarBotOrder: Sendable {
+    public enum Shortcut: Sendable {
+        case numbered(Int)
+        case previous
+        case next
+    }
+
+    private let bots: [Bot]
+
+    public init(groups: [MacSidebarGroup]) {
+        bots = groups.flatMap(\.bots)
+    }
+
+    public func destination(for shortcut: Shortcut, from currentBotID: String?) -> Bot? {
+        guard !bots.isEmpty else { return nil }
+        let index: Int
+        switch shortcut {
+        case .numbered(let number):
+            guard (1...9).contains(number), number <= bots.count else { return nil }
+            index = number - 1
+        case .previous, .next:
+            let current = currentBotID.flatMap { id in
+                bots.firstIndex { $0.id.utf8.elementsEqual(id.utf8) }
+            }
+            if case .previous = shortcut {
+                index = current.map { ($0 - 1 + bots.count) % bots.count } ?? (bots.count - 1)
+            } else {
+                index = current.map { ($0 + 1) % bots.count } ?? 0
+            }
+        }
+        let bot = bots[index]
+        return bots.filter { $0.id == bot.id }.count == 1 ? bot : nil
+    }
+}
+
 /// How the Mac's sidebar is arranged.
 ///
 /// The desktop app and the phone both group bots and rooms into sections, and

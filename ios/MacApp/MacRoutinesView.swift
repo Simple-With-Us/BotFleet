@@ -101,6 +101,11 @@ struct MacRoutinesView: View {
         }
         .padding(20)
         .frame(width: 560)
+        .focusedSceneValue(\.showChatsAndThreads, {
+            guard session.canReturnFromRoutineList, routineToDelete == nil,
+                  acknowledgement == nil, working.isEmpty else { return }
+            dismiss()
+        })
         .task(id: target) {
             if let target { await session.loadRoutines(for: target) }
         }
