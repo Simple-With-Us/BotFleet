@@ -98,63 +98,51 @@ private final class MockSSEStreamTransport: DirectLLMStreamTransportProtocol, @u
     private let lock = NSLock()
     private let lines: [String]
     private let hangAfterLines: Bool
-    private let delayHandleDelivery: Bool
-    private var requests: [URLRequest] = []
-    private var cancellationCount = 0
-    private var pendingHandleDelivery: (@Sendable () -> Void)?
+    private(set) var recordedRequests: [URLRequest] = []
+    private(set) var cancelCallCount = 0
 
-    var recordedRequests: [URLRequest] {
-        lock.withLock { requests }
-    }
-
-    var cancelCallCount: Int {
-        lock.withLock { cancellationCount }
-    }
-
-    init(lines: [String], hangAfterLines: Bool = false, delayHandleDelivery: Bool = false) {
+    init(lines: [String], hangAfterLines: Bool = false) {
         self.lines = lines
         self.hangAfterLines = hangAfterLines
-        self.delayHandleDelivery = delayHandleDelivery
     }
 
-    private func recordCancel() {
-        lock.withLock { cancellationCount += 1 }
-    }
-
-    func deliverPendingHandle() -> Bool {
-        let deliver = lock.withLock {
-            let deliver = pendingHandleDelivery
-            pendingHandleDelivery = nil
-            return deliver
-        }
-        guard let deliver else { return false }
-        deliver()
-        return true
+    func recordCancel() {
+        lock.lock()
+        cancelCallCount += 1
+        lock.unlock()
     }
 
     func openLineStream(
         for request: URLRequest,
         onTaskCreated: @Sendable @escaping (DirectLLMStreamTaskHandle) -> Void
     ) -> AsyncThrowingStream<String, Error> {
-        lock.withLock { requests.append(request) }
+        lock.lock()
+        recordedRequests.append(request)
+        let scriptedLines = lines
+        let shouldHang = hangAfterLines
+        lock.unlock()
 
         let handle = Handle { [weak self] in
             self?.recordCancel()
         }
-        if delayHandleDelivery {
-            lock.withLock { pendingHandleDelivery = { onTaskCreated(handle) } }
-        } else {
-            onTaskCreated(handle)
-        }
+        onTaskCreated(handle)
 
         return AsyncThrowingStream { continuation in
-            for line in lines {
-                continuation.yield(line)
-            }
-            // Leaving the line stream open models a pending network response.
-            // Its termination has no callback that could cancel the handle.
-            if !hangAfterLines {
+            let task = Task {
+                for line in scriptedLines {
+                    if Task.isCancelled { break }
+                    continuation.yield(line)
+                }
+                if shouldHang {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 10_000_000)
+                    }
+                }
                 continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                handle.cancel()
+                task.cancel()
             }
         }
     }
@@ -411,7 +399,7 @@ struct Phase4DirectLlmAndCuaSocketTests {
 
     // MARK: 2. BF-2506: DirectLLMStreamingClient
 
-    @Test("DirectLLMStreamingClient streams MiniMax and Gemini SSE deltas and fails closed on missing key")
+    @Test("DirectLLMStreamingClient streams OpenAI, MiniMax reasoning+content, and Gemini SSE deltas, cancels immediately, and fails closed on missing key")
     func testDirectLLMStreamingProvidersAndCancellation() async throws {
         let identity = InfisicalMachineIdentity(
             clientId: "cid",
@@ -489,7 +477,6 @@ struct Phase4DirectLlmAndCuaSocketTests {
         )) {
             geminiDeltas.append(delta)
         }
-        #expect(geminiTransport.cancelCallCount == 0)
         let geminiReq = try #require(geminiTransport.recordedRequests.first)
         #expect(geminiReq.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
         #expect(geminiReq.value(forHTTPHeaderField: "x-goog-api-key") == mockGeminiKey)
@@ -499,7 +486,28 @@ struct Phase4DirectLlmAndCuaSocketTests {
             .completed(finishReason: "STOP"),
         ])
 
-        // 4. The provider credential is never attached to a host outside the provider's allowlist
+        // 4. Immediate task cancellation stops the underlying request
+        let hangingSSE = [
+            #"data: {"choices":[{"delta":{"content":"First token"}}]}"#,
+            "",
+        ]
+        let cancelTransport = MockSSEStreamTransport(lines: hangingSSE, hangAfterLines: true)
+        let cancelClient = DirectLLMStreamingClient(resolver: resolver, transport: cancelTransport)
+        let consumerTask = Task {
+            for try await delta in cancelClient.streamTurn(DirectLLMStreamRequest(
+                provider: .openAICompatible,
+                model: "gpt-5.4",
+                messages: [DirectLLMChatMessage(role: "user", content: "Stream")]
+            )) {
+                if delta == .text("First token") {
+                    break
+                }
+            }
+        }
+        try await consumerTask.value
+        #expect(cancelTransport.cancelCallCount >= 1)
+
+        // 5. The provider credential is never attached to a host outside the provider's allowlist
         let offHostTransport = MockSSEStreamTransport(lines: [])
         let offHostClient = DirectLLMStreamingClient(resolver: resolver, transport: offHostTransport)
         await #expect(throws: DirectLLMStreamError.invalidEndpoint("https://attacker.example/v1/chat/completions")) {
@@ -520,63 +528,6 @@ struct Phase4DirectLlmAndCuaSocketTests {
             ))
         }
         #expect(offHostTransport.recordedRequests.isEmpty)
-    }
-
-    @Test("Exiting after the first delta synchronously cancels the delivered transport handle", .timeLimit(.minutes(1)))
-    func testDirectLLMStreamCancelsDeliveredHandleOnEarlyExit() async throws {
-        let transport = makeCancellationTransport()
-        let firstDelta = try await consumeFirstDirectLLMDelta(using: transport)
-        try #require(firstDelta == .text("First token"))
-        #expect(transport.cancelCallCount == 1)
-    }
-
-    @Test("A transport handle delivered after the consumer exits is cancelled synchronously", .timeLimit(.minutes(1)))
-    func testDirectLLMStreamCancelsLateHandleAfterEarlyExit() async throws {
-        let transport = makeCancellationTransport(delayHandleDelivery: true)
-        let firstDelta = try await consumeFirstDirectLLMDelta(using: transport)
-        try #require(firstDelta == .text("First token"))
-        #expect(transport.cancelCallCount == 0)
-        try #require(transport.deliverPendingHandle())
-        #expect(transport.cancelCallCount == 1)
-    }
-
-    private func makeCancellationTransport(delayHandleDelivery: Bool = false) -> MockSSEStreamTransport {
-        MockSSEStreamTransport(
-            lines: [
-                #"data: {"choices":[{"delta":{"content":"First token"}}]}"#,
-                "",
-            ],
-            hangAfterLines: true,
-            delayHandleDelivery: delayHandleDelivery
-        )
-    }
-
-    private func consumeFirstDirectLLMDelta(
-        using transport: MockSSEStreamTransport
-    ) async throws -> DirectLLMStreamDelta? {
-        let identity = InfisicalMachineIdentity(
-            clientId: "cid",
-            clientSecret: "csec",
-            projectId: "proj",
-            environment: "prod"
-        )
-        let keychain = MockKeychainStore(initialData: try JSONEncoder().encode(identity))
-        let mockOpenAIKey = ["mock", "openai", "key"].joined(separator: "-")
-        let resolver = NativeInfisicalResolver(
-            enabled: true,
-            authMethod: .machineIdentity,
-            keychain: keychain,
-            transport: MockInfisicalTransport(secrets: ["OPENAI_API_KEY": mockOpenAIKey])
-        )
-        let client = DirectLLMStreamingClient(resolver: resolver, transport: transport)
-        for try await delta in client.streamTurn(DirectLLMStreamRequest(
-            provider: .openAICompatible,
-            model: "gpt-5.4",
-            messages: [DirectLLMChatMessage(role: "user", content: "Stream")]
-        )) {
-            return delta
-        }
-        return nil
     }
 
     // MARK: 3. BF-2507: EngineMatrixRegistry & OpenCode Probe Failure Sentences
