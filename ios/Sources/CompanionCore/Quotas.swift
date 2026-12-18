@@ -648,8 +648,18 @@ public enum QuotaDisplay {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.isLenient = false
-        formatter.dateFormat = resetAt.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
-        return formatter.date(from: resetAt)
+        guard let dot = resetAt.firstIndex(of: ".") else {
+            formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+            return formatter.date(from: resetAt)
+        }
+        // The display and countdown share a millisecond clock.  Normalize
+        // short and high-precision fractions without rounding into a new minute.
+        let fractionStart = resetAt.index(after: dot)
+        let fraction = resetAt[fractionStart...].prefix(while: { $0.isNumber })
+        let milliseconds = (String(fraction.prefix(3)) + "000").prefix(3)
+        let normalized = String(resetAt[..<fractionStart]) + String(milliseconds) + String(resetAt[fraction.endIndex...])
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"
+        return formatter.date(from: normalized)
     }
 
     private static func formattedResetDate(_ date: Date, timeZone: TimeZone) -> String {
