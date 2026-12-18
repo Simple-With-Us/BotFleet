@@ -242,7 +242,10 @@ struct MacBotMemorySheet: View {
             VStack(spacing: 8) {
                 Label("Couldn’t Load Topic", systemImage: "exclamationmark.circle")
                     .foregroundStyle(.secondary)
-                Button("Retry") { select(topic) }
+                Button("Refresh Topics") {
+                    Task { await refreshTopics() }
+                }
+                .disabled(operation != nil)
                     .disabled(operation != nil)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -372,6 +375,21 @@ struct MacBotMemorySheet: View {
     private func select(_ topic: NativeBotMemoryTopic?) {
         topicResult = nil
         topicRequest = topic.map { TopicRequest(topic: $0) }
+    }
+
+    private func refreshTopics() async {
+        guard let original = snapshot, operation == nil else { return }
+        operation = .reload
+        defer { operation = nil }
+        do {
+            let updated = try await session.readBotMemory(target)
+            guard !Task.isCancelled else { return }
+            snapshot = try original.refreshingTopics(from: updated)
+            let selected = topicRequest?.topic.id
+            select(updated.topics.first { $0.id == selected })
+        } catch {
+            failure = "Couldn’t refresh the topics."
+        }
     }
 
     private func loadTopic(_ request: TopicRequest) async {

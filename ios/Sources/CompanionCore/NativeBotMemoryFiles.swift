@@ -48,6 +48,14 @@ public struct NativeBotMemorySnapshot: Sendable {
     fileprivate let threadID: String
     fileprivate let workspace: MemoryNode
     fileprivate let version: MemoryVersion?
+
+    /// Refresh topic metadata without rebasing an unsaved MEMORY.md draft.
+    public func refreshingTopics(from updated: Self) throws -> Self {
+        guard workspace == updated.workspace, botID.utf8.elementsEqual(updated.botID.utf8),
+              threadID.utf8.elementsEqual(updated.threadID.utf8) else { throw NativeBotMemoryError.changed }
+        return Self(text: text, topics: updated.topics, botID: botID, threadID: threadID,
+                    workspace: workspace, version: version)
+    }
 }
 
 /// A memory edit is local to the main conversation that opened the sheet.
@@ -63,7 +71,7 @@ struct NativeBotMemoryFiles {
     private let directoryFlags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
 
     func read() throws -> NativeBotMemorySnapshot {
-        try withWorkspace { directory, identity in
+        try withWorkspace(create: true) { directory, identity in
             try snapshot(directory, identity)
         }
     }
@@ -82,7 +90,10 @@ struct NativeBotMemoryFiles {
         }
     }
 
-    func save(original: NativeBotMemorySnapshot, text: String) throws -> NativeBotMemorySnapshot {
+    func save(
+        original: NativeBotMemorySnapshot, text: String,
+        beforeCommit: (() throws -> Void)? = nil
+    ) throws -> NativeBotMemorySnapshot {
         guard text.utf8.count <= Self.byteLimit else { throw Failure.tooLarge }
         return try withWorkspace { directory, identity in
             try checkScope(original, identity)
@@ -91,8 +102,9 @@ struct NativeBotMemoryFiles {
             let temporary = ".memory-\(UUID().uuidString)"
             let fd = openat(directory, temporary, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { throw Failure.unavailable }
+            var mayRemove = true
             defer {
-                unlinkat(directory, temporary, 0)
+                if mayRemove { unlinkat(directory, temporary, 0) }
                 close(fd)
             }
             try Data(text.utf8).withUnsafeBytes { bytes in
@@ -115,12 +127,35 @@ struct NativeBotMemoryFiles {
                   try currentWorkspace() == identity,
                   try version(fd) == listed(temporary, in: directory) else { throw Failure.changed }
             try Task.checkCancellation()
-            if original.exists {
-                guard renameat(directory, temporary, directory, main) == 0 else { throw Failure.unavailable }
+            try beforeCommit?()
+            if let expected = original.version {
+                // A bot or another editor can write without taking our directory lock.
+                // Keep the displaced file until its identity and exact bytes agree.
+                guard renameatx_np(directory, temporary, directory, main, UInt32(RENAME_SWAP)) == 0 else {
+                    throw Failure.changed
+                }
+                mayRemove = false
+                let displaced = try? readFile(temporary, in: directory)
+                guard displaced?.version.node == expected.node,
+                      displaced?.text.utf8.elementsEqual(original.text.utf8) == true else {
+                    // Roll back only while our replacement still owns the public name.
+                    // Under a second racing writer, preserve the displaced file too.
+                    if let published = try? readFile(main, in: directory),
+                       try version(fd) == published.version, published.text.utf8.elementsEqual(text.utf8),
+                       renameatx_np(directory, temporary, directory, main, UInt32(RENAME_SWAP)) == 0 {
+                        if let restored = try? listed(temporary, in: directory) {
+                            mayRemove = restored == (try? version(fd))
+                        }
+                    }
+                    throw Failure.changed
+                }
+                mayRemove = true
             } else {
                 // A competing creator must win even if it appeared after the check.
-                guard linkat(directory, temporary, directory, main, 0) == 0 else { throw Failure.changed }
-                guard unlinkat(directory, temporary, 0) == 0 else { throw Failure.unavailable }
+                guard renameatx_np(directory, temporary, directory, main, UInt32(RENAME_EXCL)) == 0 else {
+                    throw Failure.changed
+                }
+                mayRemove = false
             }
             guard let result = try readFile(main, in: directory),
                   result.text.utf8.elementsEqual(text.utf8), try version(fd) == result.version else {
@@ -147,21 +182,31 @@ struct NativeBotMemoryFiles {
         try withWorkspace { _, identity in identity }
     }
 
-    private func withWorkspace<T>(_ action: (Int32, MemoryNode) throws -> T) throws -> T {
+    private func childDirectory(_ name: String, in parent: Int32, create: Bool) throws -> Int32 {
+        if create, mkdirat(parent, name, 0o700) != 0, errno != EEXIST { throw Failure.unavailable }
+        let fd = openat(parent, name, directoryFlags)
+        guard fd >= 0 else { throw Failure.unavailable }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), matchesName(fd, name) else {
+            close(fd)
+            throw Failure.unavailable
+        }
+        return fd
+    }
+
+    private func withWorkspace<T>(create: Bool = false, _ action: (Int32, MemoryNode) throws -> T) throws -> T {
         guard dataDirectory.isFileURL, dataDirectory.path.hasPrefix("/"), dataDirectory.path != "/",
               !threadID.isEmpty, (1...128).contains(botID.utf8.count),
               botID.utf8.allSatisfy({ Self.word($0) || $0 == 45 }) else { throw Failure.unavailable }
         let root = Darwin.open(dataDirectory.path, directoryFlags)
         guard root >= 0 else { throw Failure.unavailable }
         defer { close(root) }
-        let parent = openat(root, "workspaces", directoryFlags)
-        guard parent >= 0 else { throw Failure.unavailable }
+        let parent = try childDirectory("workspaces", in: root, create: create)
         defer { close(parent) }
-        let directory = openat(parent, botID, directoryFlags)
-        guard directory >= 0 else { throw Failure.unavailable }
+        let directory = try childDirectory(botID, in: parent, create: create)
         defer { close(directory) }
         var info = stat()
-        guard fstat(directory, &info) == 0, info.st_uid == geteuid(), matchesName(directory, botID) else {
+        guard fstat(directory, &info) == 0 else {
             throw Failure.unavailable
         }
         let result = try action(directory, MemoryNode(info))
