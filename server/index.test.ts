@@ -3596,6 +3596,8 @@ describe("harness HTTP API", () => {
         mcpConfig: { mcpServers: { botfleet: { args: string[] } } };
       };
       socket = await connectSocket(dump.mcpConfig.mcpServers.botfleet.args[1]);
+      const delivered: { id: string; behavior: string; message: string }[] = [];
+      createInterface({ input: socket }).on("line", (line) => delivered.push(JSON.parse(line)));
       const ask = [
         { id: "text-branch", kind: "question", tool: "ask_user", input: { question: "Which branch?", choices: ["main", "next"] } },
         { id: "text-owner", kind: "question", tool: "ask_user", input: { question: "Who should own it?" } },
@@ -3626,8 +3628,12 @@ describe("harness HTTP API", () => {
       expect((await respond(ownerCard, "text-owner", "duplicate")).status).toBe(409);
       expect((await respond(branchCard, "text-branch", "custom branch")).body.outcome).toBe("answered");
       const page = await api("GET", "/api/threads/" + bot.threadId + "/messages?limit=200");
-      const permission = page.body.messages.find((m: {card?: {requestId?: string}}) => m.card?.requestId === "permission");
+      const permission = page.body.messages.find((m: { card?: { requestId?: string } }) => m.card?.requestId === "permission");
       expect(permission.card.answered).toBeUndefined();
+      await expect.poll(() => delivered).toMatchObject([
+        { id: "text-owner", behavior: "answer", message: "  preserve spaces  " },
+        { id: "text-branch", behavior: "answer", message: "custom branch" },
+      ]);
     } finally {
       stream?.close();
       socket?.destroy();
