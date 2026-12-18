@@ -64,6 +64,19 @@ final class OptionCardLayoutTests: XCTestCase {
         )
     }
 
+    func testLayoutMeasuresOnlyShortPairsAndStacksAtAccessibilitySizes() {
+        let permission = card(options: ["Allow", "Deny"], tool: "Bash")
+        XCTAssertTrue(permission.canOfferHorizontalChoices(accessibilityText: false))
+        XCTAssertFalse(permission.canOfferHorizontalChoices(accessibilityText: true))
+        XCTAssertFalse(card(options: ["Allow", "Always Allow", "Deny"], tool: "Bash")
+            .canOfferHorizontalChoices(accessibilityText: false))
+        XCTAssertFalse(card(options: ["A complete description for this option", "Other"])
+            .canOfferHorizontalChoices(accessibilityText: false))
+        XCTAssertFalse(card(options: []).canOfferHorizontalChoices(accessibilityText: false))
+        XCTAssertFalse(card(options: ["Continue"]).canOfferHorizontalChoices(accessibilityText: false))
+        XCTAssertEqual(permission.options, ["Allow", "Deny"])
+    }
+
     func testTheStaticFormAgreesWithTheInstance() {
         XCTAssertTrue(
             OptionCard.prefersStackedChoices(options: ["One", "Two", "Three"], isPermission: false)

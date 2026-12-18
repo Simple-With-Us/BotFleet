@@ -77,6 +77,12 @@ public struct OptionCard: Codable, Hashable, Sendable {
         Self.prefersStackedChoices(options: options, isPermission: isPermission)
     }
 
+    /// Only try a row for a short pair.  The view still measures both labels
+    /// before it offers that layout in a narrow chat or approval panel.
+    public func canOfferHorizontalChoices(accessibilityText: Bool) -> Bool {
+        !accessibilityText && options.count == 2 && !prefersStackedChoices
+    }
+
     /// The longest choice a two-across capsule row can show before the
     /// text is crushed past reading.
     public static let stackedChoiceLength = 18
