@@ -1848,6 +1848,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     func checkNewConversation(_ check: MacNewConversationCommand.Check?, retry: Bool = false) async {
         guard check == newConversationCheck else { return }
         guard let check, let chat = nativeChat, case .bot(let botId) = check.submission.target.destination else {
+            // The argument and the live check are both nil here on the main actor.
+            // Retire that obsolete read so a temporary loss of eligibility forces a fresh check.
             newConversationRead?.task.cancel()
             newConversationRead = nil
             if checkedNewConversation != nil { checkedNewConversation = nil }
@@ -1860,10 +1862,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             checkedNewConversation = nil
             let target = check.submission.target
             let task = Task { @MainActor [weak self] () -> MacNewConversationCommand in
-                guard let self, await self.supportsNativeCommandThreadCreation(for: target),
-                      let hasHistory = try? await chat.hasNewConversationHistory(botId: botId, threadId: target.threadId)
-                else { return .unavailable }
-                return hasHistory ? .ready : .empty
+                guard let self, await self.supportsNativeCommandThreadCreation(for: target) else {
+                    return Task.isCancelled ? .readFailed : .unavailable
+                }
+                do {
+                    let hasHistory = try await chat.hasNewConversationHistory(botId: botId, threadId: target.threadId)
+                    try Task.checkCancellation()
+                    return hasHistory ? .ready : .empty
+                } catch {
+                    return .historyFailure(error)
+                }
             }
             newConversationRead = (UUID(), check, task)
         }
