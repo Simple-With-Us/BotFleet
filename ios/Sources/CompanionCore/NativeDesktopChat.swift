@@ -500,12 +500,24 @@ public struct NativeDesktopChat: Sendable {
     }
 
     public func availableRoomMembers(_ bots: [Bot]) async -> [Bot] {
-        var eligible: [Bot] = []
-        for bot in bots {
-            if Task.isCancelled { return [] }
-            if await runtime.desktopRoomService.isAvailableMember(bot) { eligible.append(bot) }
+        // Check candidates concurrently: each check costs two cross-actor
+        // hops, so running them one at a time serializes the whole fleet.
+        // Results are reassembled in roster order.
+        let service = runtime.desktopRoomService
+        return await withTaskGroup(of: (Int, Bot?).self) { group in
+            for (index, bot) in bots.enumerated() {
+                group.addTask {
+                    let available = await service.isAvailableMember(bot)
+                    return (index, available ? bot : nil)
+                }
+            }
+            var eligible: [(Int, Bot)] = []
+            for await (index, bot) in group {
+                if Task.isCancelled { return [] }
+                if let bot { eligible.append((index, bot)) }
+            }
+            return eligible.sorted { $0.0 < $1.0 }.map(\.1)
         }
-        return eligible
     }
 
     public func changeRoomMembers(

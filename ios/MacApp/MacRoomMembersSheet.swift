@@ -106,7 +106,16 @@ struct MacRoomMembersSheet: View {
         .task(id: route) {
             guard originalBots == nil else { return }
             let bots = await session.availableRoomMembers(on: route)
-            if !Task.isCancelled && route == session.archiveRoute { originalBots = bots }
+            guard !Task.isCancelled && route == session.archiveRoute else { return }
+            // An empty result is ambiguous: it is also what a transient
+            // availability failure returns.  Latch only a real roster and
+            // leave the sheet unlatched, with the failure shown, so the
+            // load can be retried by reopening the sheet.
+            if bots.isEmpty {
+                failure = "Couldn’t load the available bots.\u{00A0} Reopen Edit Members to try again."
+            } else {
+                originalBots = bots
+            }
         }
         .onChange(of: session.archiveRoute) { _, current in
             if current != route && !saving { dismiss() }
@@ -185,7 +194,10 @@ struct MacRoomMembersSheet: View {
         // Keep the existing speaking order and append additions in roster order.
         let order = Self.uniqueIDs(room.memberIds + bots.map(\.id)).filter { selected.contains(Data($0.utf8)) }
         let members = order.compactMap { id in bots.first { $0.id.utf8.elementsEqual(id.utf8) } }
-        guard members.count == selected.count else { return }
+        guard members.count == selected.count else {
+            failure = "Remove unavailable bots before saving."
+            return
+        }
         let policy = responder
         let brief = bulletin
         saving = true

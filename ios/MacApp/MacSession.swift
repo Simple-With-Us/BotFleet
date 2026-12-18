@@ -3864,10 +3864,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         // Capture the audience at Send, before attachment or transcript I/O.
         let expectedRoom: Room?
         if case .room(let id) = target.destination {
-            guard let room = state.rooms.first(where: {
+            // A missing snapshot means no fence, not no send: the runtime
+            // re-checks the audience against the database before persisting.
+            let room = state.rooms.first(where: {
                 $0.id.utf8.elementsEqual(id.utf8) && $0.threadId.utf8.elementsEqual(threadId.utf8)
-            }) else { return false }
-            expectedRoom = room.supportsScopedMessagePins == true ? room : nil
+            })
+            expectedRoom = room?.supportsScopedMessagePins == true ? room : nil
         } else {
             expectedRoom = nil
         }
@@ -5433,6 +5435,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard canEditRoomMembers(room), let nativeChat else { throw MacBotActionError.roomUnavailable }
         try await nativeChat.changeRoomMembers(room, members: members, responder: responder, bulletin: bulletin)
         guard connectionGeneration == generation else { return }
+        // Fold the committed audience into the snapshot at once, so a send
+        // made before the room-settings observer delivers it is not fenced
+        // against the pre-edit Room.
+        var updated = room
+        updated.memberIds = members.map(\.id)
+        updated.defaultResponder = responder
+        updated.bulletin = bulletin
+        foldNativeRoomSettings(updated)
         fleetActionErrorMessage = nil
         fleetActionNotice = "Updated Room settings for \(room.name)."
     }
