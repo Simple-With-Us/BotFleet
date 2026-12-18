@@ -114,8 +114,7 @@ export function hermesAcpModelId(modelId: string | null | undefined): string | n
   // They are not inject ids and must be forwarded untouched; returning null here
   // is what limited the picker to locally injected hosts.
   const native = typeof modelId === "string" ? modelId.trim() : "";
-  // Context sizes are part of the advertised ID.  Dropping the suffix or
-  // skipping set_model would run a different selection.
+  // Keep the advertised context size so set_model selects the requested variant.
   if (native && !native.includes(INJECT_SEP) && /^[a-z0-9_-]+:[\w./:-]+(?:\[[1-9]\d*[km]?\])?$/i.test(native)) return native;
   return null;
 }
