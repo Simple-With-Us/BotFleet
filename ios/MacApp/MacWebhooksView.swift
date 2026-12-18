@@ -36,15 +36,15 @@ private struct MacSavedWebhooksView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if (session.isLoadingWebhooks && session.savedWebhooks.isEmpty)
-                || (!session.hasLoadedWebhooks && session.webhookActionErrorMessage == nil) {
+                || (!session.hasLoadedWebhooks(on: target) && session.webhookActionErrorMessage == nil) {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel("Loading Saved Webhooks")
-            } else if session.hasLoadedWebhooks && session.savedWebhooks.isEmpty {
+            } else if session.hasLoadedWebhooks(on: target) && session.savedWebhooks.isEmpty {
                 Text("No webhooks are saved on This Mac.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else if session.hasLoadedWebhooks {
+            } else if session.hasLoadedWebhooks(on: target) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(session.savedWebhooks) { webhook in
@@ -102,10 +102,15 @@ private struct MacHostedWebhooksView: View {
     /// The deliveries the harness has seen, newest first.  The harness
     /// keeps the last five hundred;  the window shows the last twenty.
     private var recentDeliveries: [MacWebhookAttempt] {
-        session.webhookAttempts
+        guard session.hasLoadedWebhooks(on: target) else { return [] }
+        return session.webhookAttempts
             .sorted { $0.receivedAt > $1.receivedAt }
             .prefix(20)
             .map { $0 }
+    }
+
+    private var ingress: MacWebhookIngress? {
+        session.hasLoadedWebhooks(on: target) ? session.webhookIngress : nil
     }
 
     var body: some View {
@@ -116,7 +121,7 @@ private struct MacHostedWebhooksView: View {
                 Spacer()
                 Text("Receiver: \(receiverText)")
                     .font(.caption)
-                    .foregroundStyle(session.webhookIngress?.available == true ? Color.green : Color.secondary)
+                    .foregroundStyle(ingress?.available == true ? Color.green : Color.secondary)
             }
 
             Text("A webhook starts a bot's work when another tool reports an event.\u{00A0} BotFleet receives the request on \(session.routineHostLabel) and runs the bot you chose.")
@@ -132,12 +137,12 @@ private struct MacHostedWebhooksView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let ingress = session.webhookIngress, ingress.available {
+            if let ingress, ingress.available {
                 Text("Receiver base: \(ingress.baseUrl)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
-            } else if let error = session.webhookIngress?.error {
+            } else if let error = ingress?.error {
                 Text("The receiver is not ready: \(error)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -145,15 +150,15 @@ private struct MacHostedWebhooksView: View {
             }
 
             if (session.isLoadingWebhooks && session.webhooks.isEmpty)
-                || (!session.hasLoadedWebhooks && session.webhookActionErrorMessage == nil) {
+                || (!session.hasLoadedWebhooks(on: target) && session.webhookActionErrorMessage == nil) {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel("Loading Webhooks")
-            } else if session.hasLoadedWebhooks && session.webhooks.isEmpty {
+            } else if session.hasLoadedWebhooks(on: target) && session.webhooks.isEmpty {
                 Text("No webhook yet.\u{00A0} A webhook starts a bot's work when another tool reports an event.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else if session.hasLoadedWebhooks {
+            } else if session.hasLoadedWebhooks(on: target) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(session.webhooks) { webhook in
@@ -292,7 +297,10 @@ private struct MacHostedWebhooksView: View {
             .help(webhook.canSendTest
                   ? "Send a test request to this webhook"
                   : "Resume this webhook before sending a test request")
-            Button("Edit…") { session.presentWebhookEditor(webhook, on: target) }
+            Button("Edit…") {
+                failure = nil
+                session.presentWebhookEditor(webhook, on: target)
+            }
                 .disabled(isWorking)
                 .help("Change what this webhook does and what it accepts")
             Button("Delete…", role: .destructive) { webhookToDelete = webhook }
@@ -339,7 +347,7 @@ private struct MacHostedWebhooksView: View {
 
     /// Whether the receiver is up, in the window's words.
     private var receiverText: String {
-        guard let ingress = session.webhookIngress else { return "Not Ready" }
+        guard let ingress else { return "Not Ready" }
         return ingress.available ? "Ready To Receive" : "Not Ready"
     }
 
