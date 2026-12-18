@@ -175,16 +175,26 @@ public actor CodexAppServerRunner: EngineDriver {
                 // 2. Resume or start thread.
                 let cwd = input.workingDirectory ?? "/tmp"
                 let codexThreadId: String
-                let verifiedProviderThread: Bool
-                if let resumeId = input.resumeSessionId, !resumeId.isEmpty {
+                if let resumeId = input.resumeSessionId {
+                    guard !resumeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw EngineDriverError.protocolError(
+                            code: "codex_resume_unconfirmed", message: "The saved conversation ID is empty."
+                        )
+                    }
                     let resumed = try await coordinator.sendRequest(
                         method: "thread/resume",
                         params: ["threadId": resumeId]
                     )
                     let threadObj = resumed["thread"] as? [String: Any]
-                    let returnedThread = threadObj?["id"] as? String
-                    codexThreadId = returnedThread ?? resumeId
-                    verifiedProviderThread = returnedThread?.utf8.elementsEqual(resumeId.utf8) == true
+                    // A missing or substituted ID cannot receive the next prompt.
+                    guard let returnedThread = threadObj?["id"] as? String,
+                          returnedThread.utf8.elementsEqual(resumeId.utf8) else {
+                        throw EngineDriverError.protocolError(
+                            code: "codex_resume_unconfirmed",
+                            message: "The provider did not confirm the requested conversation."
+                        )
+                    }
+                    codexThreadId = resumeId
                 } else {
                     var startParams: [String: Any] = [
                         "cwd": cwd,
@@ -209,10 +219,9 @@ public actor CodexAppServerRunner: EngineDriver {
                         throw EngineDriverError.protocolError(code: "missing_thread_id", message: "thread/start returned no thread id")
                     }
                     codexThreadId = id
-                    verifiedProviderThread = true
                 }
 
-                await coordinator.setCodexThreadId(codexThreadId, verified: verifiedProviderThread)
+                await coordinator.setVerifiedThreadId(codexThreadId)
                 continuation.yield(.sessionStarted(sessionId: codexThreadId))
 
                 // 3. Kick off the turn and await `turn/completed` notification.
@@ -326,7 +335,6 @@ private actor CodexRpcCoordinator {
     private var presetIDs: Set<CodexPresetWireID> = []
     private var pendingQuestion: PendingQuestion?
     private var offeredPresetDuringTurn = false
-    private var verifiedProviderThread = false
     private var turnStartRequestId: Int?
     private var turnStartAcknowledged = false
     private var providerTurnId: String?
@@ -362,9 +370,8 @@ private actor CodexRpcCoordinator {
         self.approvalTurn = approvalTurn
     }
 
-    func setCodexThreadId(_ id: String, verified: Bool) {
+    func setVerifiedThreadId(_ id: String) {
         codexThreadId = id
-        verifiedProviderThread = verified
     }
 
     func sendRequest(method: String, params: [String: Any]) async throws -> [String: Any] {
@@ -603,7 +610,7 @@ private actor CodexRpcCoordinator {
         toolName: String, description: String
     ) async {
         let offersAccept = (params["availableDecisions"] as? [Any])?.contains { $0 as? String == "accept" }
-        guard let wireId = CodexPresetWireID(rawId), verifiedProviderThread, matchesProviderThread(params),
+        guard let wireId = CodexPresetWireID(rawId), matchesProviderThread(params),
               providerTurnId != nil,
               params["turnId"] == nil || matchesProviderTurn(params["turnId"]),
               params["availableDecisions"] == nil || offersAccept == true else {
@@ -641,7 +648,7 @@ private actor CodexRpcCoordinator {
             ])
             return
         }
-        guard pairedQuestion == nil, pendingQuestion == nil, verifiedProviderThread, matchesProviderThread(params),
+        guard pairedQuestion == nil, pendingQuestion == nil, matchesProviderThread(params),
               matchesProviderTurn(params["turnId"]), let request = CodexPresetInput(wireId: wireId, params: params) else {
             await rejectQuestion(wireId)
             return
@@ -719,7 +726,7 @@ private actor CodexRpcCoordinator {
             return
         }
         presetIDs.insert(wireId)
-        guard pendingQuestion == nil, pairedQuestion == nil, verifiedProviderThread, matchesProviderThread(params),
+        guard pendingQuestion == nil, pairedQuestion == nil, matchesProviderThread(params),
               matchesProviderTurn(params["turnId"]),
               let request = CodexPresetInput(wireId: wireId, params: params)
         else {

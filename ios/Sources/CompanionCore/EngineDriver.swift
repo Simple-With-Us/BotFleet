@@ -398,6 +398,11 @@ public enum TurnRetryClassifier {
         let lowerCode = code.lowercased()
         let lowerMsg = message.lowercased()
 
+        // A provider that failed to confirm the conversation cannot authorize a different recipient.
+        if lowerCode == "codex_resume_unconfirmed" {
+            return TurnErrorVerdict(reason: lowerCode, isTransient: false, isFailoverEligible: false)
+        }
+
         if lowerCode == "cancelled" || lowerCode == "interrupted" {
             return TurnErrorVerdict(reason: "cancelled", isTransient: false, isFailoverEligible: false)
         }
