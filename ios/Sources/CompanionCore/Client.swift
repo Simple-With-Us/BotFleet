@@ -643,7 +643,8 @@ public struct CompanionClient: Sendable {
         _ path: String,
         body: Data? = nil,
         query: [URLQueryItem] = [],
-        timeout: TimeInterval = 20
+        timeout: TimeInterval = 20,
+        expectedDirectStatus: Int? = nil
     ) async throws -> Data {
         var request = try makeRequest(method, path, percentEncodedQuery: Self.computerQuery(query))
         request.timeoutInterval = timeout
@@ -651,8 +652,18 @@ public struct CompanionClient: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
-        let (data, response) = try await perform(request)
+        if expectedDirectStatus != nil {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            try Task.checkCancellation()
+        }
+        let (data, response) = try await perform(request, followsRedirects: expectedDirectStatus == nil)
         try Self.check(response, data)
+        if let expectedDirectStatus {
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == expectedDirectStatus, http.url == request.url else {
+                throw APIError.transport("The computer couldn’t confirm the requested action.")
+            }
+        }
         return data
     }
 
