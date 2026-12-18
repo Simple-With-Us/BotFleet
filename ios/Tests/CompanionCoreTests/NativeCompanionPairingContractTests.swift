@@ -615,6 +615,33 @@ struct NativeCompanionPairingContractTests {
         )
         state.apply(try profileFrame(await frames.next()))
         #expect(state.bot("bot-a")?.pinnedMessageId == "reply")
+
+        // A Mac edit must reach a paired phone, and its read receipt can
+        // clear only the matching main conversation through the same stream.
+        let current = try #require(state.bot("bot-a"))
+        _ = try await db.changeNativeBotOrganization(current, patch: .markUnread)
+        state.apply(try profileFrame(await frames.next()))
+        #expect(state.bot("bot-a")?.unread == true)
+        let readPath = "/api/bots/bot-a/read"
+        let readBody = #"{"threadId":"thread-a"}"#
+        func readRequest(_ body: String) -> CompanionHTTPRequest {
+            .init(method: "POST", path: readPath, headers: headers, jsonString: body)
+        }
+        #expect(await server.handleRequest(.init(method: "POST", path: readPath, jsonString: readBody)).statusCode == 401)
+        #expect(await server.handleRequest(readRequest(#"{"threadId":"other"}"#)).statusCode == 409)
+        #expect(await server.handleRequest(readRequest(#"{"threadId":"thread-a","hidden":true}"#)).statusCode == 400)
+        #expect(await server.handleRequest(readRequest("{}")).statusCode == 400)
+        let revoked = NativeBotProfileAuthorization()
+        revoked.invalidate()
+        await #expect(throws: NativeBotProfileAuthorization.Revoked.self) {
+            try await db.markPairedNativeBotRead(botId: "bot-a", threadId: "thread-a", authorization: revoked)
+        }
+        #expect(try await client.fleet(messages: 0).bots.first?.unread == true)
+        try await client.markRead(botId: "bot-a", nativeThreadId: "thread-a")
+        state.apply(try profileFrame(await frames.next()))
+        #expect(state.bot("bot-a")?.unread == false)
+        #expect(state.bot("bot-a")?.pinnedMessageId == "reply")
+        try await client.markRead(botId: "bot-a", nativeThreadId: "thread-a")
         #expect(await server.handleRequest(request(
             #"{"threadId":"thread-a","pinnedMessageId":null,"expectedPinnedMessageId":"line"}"#
         )).statusCode == 409)
@@ -625,6 +652,7 @@ struct NativeCompanionPairingContractTests {
         #expect(state.streaming["thread-a"] == "Live reply")
         #expect(await server.revokeDevice(id: paired.device.id))
         #expect(await server.handleRequest(request(pin)).statusCode == 401)
+        #expect(await server.handleRequest(readRequest(readBody)).statusCode == 401)
         let saved = try #require(try await db.loadBot(id: "bot-a"))
         #expect(try JSONDecoder().decode(Bot.self, from: Data(saved.rawJSON.utf8)).pinnedMessageId == nil)
     }

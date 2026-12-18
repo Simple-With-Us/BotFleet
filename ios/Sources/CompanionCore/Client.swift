@@ -2568,8 +2568,10 @@ public struct CompanionClient: Sendable {
         )
     }
 
-    public func markRead(botId: String) async throws {
-        try await send(try makeRequest("POST", "/api/bots/\(botId)/read"))
+    public func markRead(botId: String, nativeThreadId: String? = nil) async throws {
+        try await send(try makeRequest(
+            "POST", "/api/bots/\(botId)/read", body: nativeThreadId.map { ["threadId": $0] }
+        ))
     }
 
     public func markRead(roomId: String) async throws {

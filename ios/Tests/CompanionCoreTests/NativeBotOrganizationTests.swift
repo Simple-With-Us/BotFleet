@@ -100,7 +100,8 @@ struct NativeBotOrganizationTests {
         let chief = try await seedBot(database, settings: #", "chiefOfStaff":true, "section":"Research""#)
         let incumbent = try await seedBot(database, id: "incumbent", settings: #", "chiefOfStaff":true, "section":"  Operations  ""#)
         _ = try await seedBot(database, id: "unsectioned", settings: #", "chiefOfStaff":true"#)
-        for patch in [BotOrganizePatch.moveToSection("Operations"), .moveToSection(nil)] {
+        _ = try await seedBot(database, id: "accent", settings: #", "chiefOfStaff":true, "section":"Café""#)
+        for patch in [BotOrganizePatch.moveToSection("Operations"), .moveToSection(nil), .moveToSection("Cafe\u{301}")] {
             await #expect(throws: NativeBotOrganizationError.chiefConflict) {
                 try await database.changeNativeBotOrganization(chief, patch: patch)
             }
