@@ -2801,8 +2801,18 @@ public struct CompanionClient: Sendable {
 
     /// Every job the harness knows; the screen sorts for display.  A job the
     /// phone cannot read is left out rather than failing the list.
-    public func jobs(followsRedirects: Bool = true) async throws -> [JobSnapshot] {
-        try await send(try makeRequest("GET", "/api/jobs"), as: JobListResponse.self, followsRedirects: followsRedirects).jobs
+    public func jobs(
+        followsRedirects: Bool = true, requiringStopAcknowledgement: Bool = false
+    ) async throws -> [JobSnapshot] {
+        var request = try makeRequest("GET", "/api/jobs")
+        let allowsRedirects = followsRedirects && !requiringStopAcknowledgement
+        if !allowsRedirects { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        if requiringStopAcknowledgement { request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control") }
+        let result = try await send(request, as: JobListResponse.self, followsRedirects: allowsRedirects)
+        guard !requiringStopAcknowledgement || result.supportsConfirmedStop else {
+            throw APIError.transport("This computer doesn’t support confirmed job stops.")
+        }
+        return result.jobs
     }
 
     /// The newest bytes of one job's log (the harness's default 64 KB).
@@ -2811,6 +2821,27 @@ public struct CompanionClient: Sendable {
         try await send(
             try makeRequest("GET", "/api/jobs/\(id)/output"), as: JobOutputResponse.self, followsRedirects: followsRedirects
         )
+    }
+
+    /// Ask the host once to stop the job shown in the Mac confirmation.
+    /// The receipt acknowledges the request.  The jobs stream reports when the job ends.
+    public func requestHostedJobStop(_ job: JobSnapshot) async throws {
+        struct Receipt: Decodable {
+            let accepted: Bool
+            let job: MacJobStopIdentity
+        }
+
+        guard MacJobOutputTarget.validJobID(job.id) else { throw APIError.badURL }
+        let expected = MacJobStopIdentity(job)
+        let request = try makeRequest("POST", "/api/jobs/\(job.id)/stop", encodedBody: ["expectedJob": expected])
+        try Task.checkCancellation()
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard (response as? HTTPURLResponse)?.statusCode == 202,
+              let receipt = try? JSONDecoder().decode(Receipt.self, from: data), receipt.accepted,
+              receipt.job == expected else {
+            throw APIError.transport("The computer couldn’t confirm the request to stop this job.")
+        }
     }
 
     /// The owner's Stop: the job gets SIGTERM, then SIGKILL after five
