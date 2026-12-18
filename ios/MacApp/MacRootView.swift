@@ -2464,8 +2464,10 @@ struct MacMessageBubbleView: View {
                                 .id(file)
                                 .id(target)
                         }
-                        ConversationAttachmentSaveButton(file: file) {
-                            try await attachmentSession.downloadAttachment(file, for: target)
+                        ConversationAttachmentSaveButton(file: file, isCurrent: {
+                            attachmentSession.isCurrentConversationAttachment(file, for: target)
+                        }) { progress in
+                            try await attachmentSession.downloadAttachment(file, for: target, progress: progress)
                         }
                         .id(file)
                         .id(target)

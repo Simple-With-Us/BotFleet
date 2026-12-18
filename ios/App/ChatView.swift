@@ -3492,8 +3492,10 @@ struct TextBubble: View {
                         if let attachmentThreadID,
                            let file = ConversationAttachment(threadID: attachmentThreadID, message: message, path: path),
                            let target = attachmentSession.transcriptTarget(for: chat, threadID: attachmentThreadID) {
-                            ConversationAttachmentSaveButton(file: file) {
-                                try await attachmentSession.downloadAttachment(file, in: target)
+                            ConversationAttachmentSaveButton(file: file, isCurrent: {
+                                attachmentSession.isCurrentConversationAttachment(file, in: target)
+                            }) { progress in
+                                try await attachmentSession.downloadAttachment(file, in: target, progress: progress)
                             }
                             .id(file)
                             .id(target)

@@ -1425,7 +1425,10 @@ public struct CompanionClient: Sendable {
 
     /// Fetch only the exact transcript file. Do not follow a redirect with
     /// the device credential or accept a partial download as a complete file.
-    public func conversationAttachment(_ file: ConversationAttachment) async throws -> Data {
+    public func conversationAttachment(
+        _ file: ConversationAttachment,
+        progress: ConversationAttachmentProgressHandler? = nil
+    ) async throws -> Data {
         var request = try makeRequest("GET", file.fetchPath)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
@@ -1439,15 +1442,31 @@ public struct CompanionClient: Sendable {
               http.expectedContentLength > 0, http.expectedContentLength <= Int64(ChatAttachments.fileMaxBytes)
         else { throw ConversationAttachmentError.unavailable }
         let size = Int(http.expectedContentLength)
+        let sampleInterval = max(64 * 1024, size / 100)
+        var nextSample = sampleInterval
+        try Task.checkCancellation()
+        if let progress {
+            await progress(0, size)
+            try Task.checkCancellation()
+        }
         var data = Data()
         data.reserveCapacity(size)
         for try await byte in bytes {
             guard data.count < size else { throw ConversationAttachmentError.unavailable }
             if data.count.isMultiple(of: 16384) { try Task.checkCancellation() }
             data.append(byte)
+            // Report the declared size only after the stream ends at that size.
+            if let progress, data.count == nextSample, data.count < size {
+                try Task.checkCancellation()
+                await progress(data.count, size)
+                try Task.checkCancellation()
+                nextSample += sampleInterval
+            }
         }
         try Task.checkCancellation()
         guard data.count == size else { throw ConversationAttachmentError.unavailable }
+        await progress?(size, size)
+        try Task.checkCancellation()
         return data
     }
 
