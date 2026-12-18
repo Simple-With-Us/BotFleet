@@ -5,10 +5,98 @@ import Testing
 struct NativeReplyTimingTests {
     @Test(arguments: [false, true])
     func codexIgnoresResumeAndOtherTurnUsage(currentUsage: Bool) async {
+        let current = codexUsage(scope: #""threadId":"resumed","turnId":"new""#, input: 8, output: 2)
+        let stale = codexUsage(scope: #""threadId":"resumed","turnId":"old""#)
+        await verifyCodexUsage(
+            afterAcknowledgement: (currentUsage ? [current] : []) + [stale],
+            expectedInput: currentUsage ? 8 : nil, expectedOutput: currentUsage ? 2 : nil
+        )
+    }
+
+    @Test(arguments: [
+        #"{"turn":{"id":"new"}}"#,
+        #"{"turnId":"new"}"#,
+        #"{"turn":{"id":"new"},"turnId":"new"}"#
+    ])
+    func codexAcceptsThreadlessUsageForConfirmedTurn(acknowledgement: String) async {
+        await verifyCodexUsage(
+            acknowledgement: acknowledgement,
+            afterAcknowledgement: [codexUsage(scope: #""turnId":"new""#, input: 8, output: 2)],
+            expectedInput: 8, expectedOutput: 2
+        )
+    }
+
+    @Test
+    func codexRejectsUnscopedMalformedAndMismatchedUsage() async {
+        await verifyCodexUsage(
+            beforeAcknowledgement: [codexUsage(scope: #""turnId":"new""#)],
+            afterAcknowledgement: [
+                codexUsage(scope: ""),
+                codexUsage(scope: #""turnId":"old""#),
+                codexUsage(scope: #""threadId":"another-thread","turnId":"new""#),
+                codexUsage(scope: #""threadId":null,"turnId":"new""#),
+                codexUsage(scope: #""threadId":"","turnId":"new""#),
+                codexUsage(scope: #""threadId":"resumed","turnId":null"#),
+                codexUsage(scope: #""threadId":"resumed","turnId":42"#)
+            ]
+        )
+    }
+
+    @Test(arguments: [
+        #"{"turn":{"id":"old"},"turnId":"new"}"#,
+        #"{"turn":{"id":null},"turnId":"new"}"#,
+        #"{"turnId":" "}"#
+    ])
+    func codexRejectsUsageWhenAcknowledgementSuppliesInvalidTurnId(acknowledgement: String) async {
+        await verifyCodexUsage(
+            acknowledgement: acknowledgement,
+            afterAcknowledgement: [
+                codexUsage(scope: #""threadId":"resumed""#),
+                codexUsage(scope: #""turnId":"new""#)
+            ]
+        )
+    }
+
+    @Test
+    func codexDoesNotInferTurnIdFromUnsolicitedFrames() async {
+        await verifyCodexUsage(
+            acknowledgement: "{}",
+            afterAcknowledgement: [
+                codexUsage(scope: #""threadId":"resumed""#, input: 8, output: 2),
+                #"{"jsonrpc":"2.0","id":99,"result":{"turnId":"new"}}"#,
+                #"{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"resumed","turn":{"id":"new"}}}"#,
+                codexUsage(scope: #""turnId":"new""#),
+                codexUsage(scope: #""threadId":"resumed","turnId":"new""#)
+            ],
+            expectedInput: 8, expectedOutput: 2
+        )
+    }
+
+    @Test(arguments: [false, true])
+    func codexCompletionUsageRequiresMatchingScope(matchingTurn: Bool) async {
+        let scope = matchingTurn ? #""id":"new","# : ""
+        await verifyCodexUsage(
+            acknowledgement: #"{"turnId":"new"}"#,
+            completion: #"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{\#(scope)"status":"completed","usage":{"inputTokens":8,"outputTokens":2}}}}"#,
+            expectedInput: matchingTurn ? 8 : nil, expectedOutput: matchingTurn ? 2 : nil
+        )
+    }
+
+    private func codexUsage(scope: String, input: Int = 456, output: Int = 78) -> String {
+        let fields = scope.isEmpty ? "" : "\(scope),"
+        return #"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{\#(fields)"tokenUsage":{"last":{"inputTokens":\#(input),"outputTokens":\#(output)}}}}"#
+    }
+
+    private func verifyCodexUsage(
+        acknowledgement: String = #"{"turn":{"id":"new"}}"#,
+        beforeAcknowledgement: [String] = [],
+        afterAcknowledgement: [String] = [],
+        completion: String = #"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"resumed","turn":{"id":"new","status":"completed"}}}"#,
+        expectedInput: Int? = nil,
+        expectedOutput: Int? = nil
+    ) async {
         let input = TurnInput(threadId: "timing", botId: "fixture", prompt: "Hello", resumeSessionId: "resumed")
-        let resume = #"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"resumed","tokenUsage":{"last":{"inputTokens":123,"outputTokens":45}}}}"#
-        let stale = #"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"resumed","turnId":"old","tokenUsage":{"last":{"inputTokens":456,"outputTokens":78}}}}"#
-        let current = #"{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"resumed","turnId":"new","tokenUsage":{"last":{"inputTokens":8,"outputTokens":2}}}}"#
+        let resume = codexUsage(scope: #""threadId":"resumed""#, input: 123, output: 45)
         let fixture = EngineReplayFixture(
             id: "codex-usage-scope", family: .codex, title: "Current turn token usage", input: input,
             expectedSpawnSpec: CodexAppServerRunner.buildSpawnSpec(input: input),
@@ -19,18 +107,18 @@ struct NativeReplyTimingTests {
                     replyResultJSON: #"{"thread":{"id":"resumed"}}"#
                 ),
                 .onClientRequest(
-                    method: "turn/start", replyResultJSON: #"{"turn":{"id":"new"}}"#,
-                    notificationsAfterReply: (currentUsage ? [current] : []) + [
-                        stale,
+                    method: "turn/start", notificationsBeforeReply: beforeAcknowledgement,
+                    replyResultJSON: acknowledgement,
+                    notificationsAfterReply: afterAcknowledgement + [
                         #"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"resumed","delta":"Hello"}}"#,
-                        #"{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"resumed","turn":{"id":"new","status":"completed"}}}"#
+                        completion
                     ]
                 )
             ],
             expectedEvents: [
                 .sessionStarted(sessionId: "resumed"),
                 .textDelta("Hello"),
-                .completed(stopReason: "completed", inputTokens: currentUsage ? 8 : nil, outputTokens: currentUsage ? 2 : nil)
+                .completed(stopReason: "completed", inputTokens: expectedInput, outputTokens: expectedOutput)
             ]
         )
         let outcome = await EngineReplayCatalog.measure(fixture)

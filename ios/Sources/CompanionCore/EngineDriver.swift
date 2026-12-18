@@ -536,7 +536,7 @@ enum NativeTranscriptOwner: Sendable {
     case dispatcher, room
 }
 
-/// One monotonic interval across actual provider attempts for the same turn.
+/// One monotonic interval across opened engine streams for the same turn.
 /// Held routes are skipped before calling beginAttempt. Only the successful
 /// completion contributes token observations, which can include prior work.
 struct NativeReplyMeasurement {
@@ -547,7 +547,6 @@ struct NativeReplyMeasurement {
     mutating func beginAttempt(at now: ContinuousClock.Instant = .now) {
         if start == nil { start = now }
         attempts += 1
-        firstText = nil
     }
 
     mutating func observeText(_ delta: String, at now: ContinuousClock.Instant = .now) {
@@ -1220,8 +1219,11 @@ public actor TurnDispatcherActor {
                                 try Task.checkCancellation()
                                 try authorization.whileOpen {}
                             }
-                            measurement.beginAttempt()
-                            return try await driver.sendTurn(input: engineInput)
+                            let started = ContinuousClock.now
+                            let stream = try await driver.sendTurn(input: engineInput)
+                            // Count opened streams only. Preserve startup time for a successful open.
+                            measurement.beginAttempt(at: started)
+                            return stream
                         }
                         return await consumeWithStallWatchdog(
                             driverStream: driverStream,

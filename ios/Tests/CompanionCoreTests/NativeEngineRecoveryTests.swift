@@ -155,6 +155,36 @@ struct NativeEngineRecoveryTests {
         #expect(second.reportedOutputTokens == 2)
     }
 
+    @Test("First visible text stays bound to the accumulated reply across attempts")
+    func firstVisibleTextSurvivesAnotherAttempt() throws {
+        let start = ContinuousClock.now
+        var measurement = NativeReplyMeasurement()
+        measurement.beginAttempt(at: start)
+        measurement.observeText("first", at: start.advanced(by: .milliseconds(50)))
+        measurement.beginAttempt(at: start.advanced(by: .milliseconds(100)))
+        measurement.observeText("second", at: start.advanced(by: .milliseconds(150)))
+        let timing = try #require(measurement.completed(input: nil, output: nil, at: start.advanced(by: .milliseconds(200))))
+        #expect(timing.firstTextMS == 50)
+        #expect(timing.attempts == 2)
+    }
+
+    @Test("A driver that throws before returning a stream does not count as an opened attempt")
+    func failedLaunchDoesNotCountAsAnAttempt() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        let primary = RecoveryLaunchFailure()
+        let backup = RecoveryFixtureEngine(id: "grok", turns: [
+            [.textDelta("started"), .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil)]
+        ])
+        let dispatcher = TurnDispatcherActor(database: database, stallTimeoutSeconds: 1, retryDelaySeconds: 0)
+        let coordinator = EngineCoordinatorActor(drivers: [primary, backup],
+            botFallbackChains: ["bot": [primary.engineId, "grok"]], dispatcher: dispatcher)
+        for await _ in try await coordinator.sendTurn(input: .init(threadId: "t", botId: "bot", prompt: "act")) {}
+        let rows = try await database.loadAllMessages(forThread: "t")
+        let answer = try #require(rows.first { $0.role == "assistant" })
+        #expect(answer.content == "started")
+        #expect(NativeDesktopFleetSource.message(from: answer)?.replyTiming?.attempts == 1)
+    }
+
     @Test("A successful reply measures from the first provider call and uses only its final usage report")
     func measuredReplyWithRetry() throws {
         let start = ContinuousClock.now
@@ -306,6 +336,14 @@ private actor RecoveryControlledEngine: EngineDriver {
         }
         Issue.record("The old dispatch did not release")
     }
+}
+
+private actor RecoveryLaunchFailure: EngineDriver {
+    nonisolated let engineId = "unavailable"
+    func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        throw EngineDriverError.protocolError(code: "missing_thread_id", message: "No thread opened")
+    }
+    func cancelTurn(threadId: String) async {}
 }
 
 private actor RecoveryFixtureEngine: EngineDriver {
