@@ -541,7 +541,9 @@ final class JobsTests: XCTestCase {
     func testHostedJobStopPostsOnceAndRequires202ForTheExactJob() async throws {
         JobsRequestStub.statusCode = 202
         JobsRequestStub.responseBody = Data(#"{"accepted":true,"job":\#(jobJSON(status: "stopping"))}"#.utf8)
-        try await client().requestHostedJobStop(job(.running, started: 1000, id: jobId))
+        var observed = job(.running, started: 1000, id: jobId)
+        observed.label = "pnpm test"
+        try await client().requestHostedJobStop(observed)
         XCTAssertEqual(JobsRequestStub.requestCount, 1)
         XCTAssertEqual(JobsRequestStub.capturedRequest?.httpMethod, "POST")
         XCTAssertEqual(JobsRequestStub.capturedRequest?.url?.path, "/api/jobs/\(jobId)/stop")
@@ -549,11 +551,53 @@ final class JobsTests: XCTestCase {
         XCTAssertEqual(JobsRequestStub.capturedRequest?.value(forHTTPHeaderField: "Content-Type"), "application/json")
         let body = try XCTUnwrap(JobsRequestStub.capturedBody)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertTrue(object.isEmpty)
+        XCTAssertEqual(Set(object.keys), ["expectedJob"])
+        let expected = try XCTUnwrap(object["expectedJob"] as? [String: Any])
+        XCTAssertEqual(Set(expected.keys), ["id", "botId", "threadId", "label", "startedAt"])
+        XCTAssertEqual(expected["id"] as? String, observed.id)
+        XCTAssertEqual(expected["label"] as? String, observed.label)
+        XCTAssertEqual(expected["startedAt"] as? Double, observed.startedAt)
+    }
+
+    func testHostedStopRequiresThePlacementShownAtConfirmation() async throws {
+        var observed = job(.running, started: 1000, id: jobId)
+        observed.label = "pnpm test"
+        observed.leaseId = "lease-a"
+        observed.host = "mac"
+        observed.controllerHostId = "linux"
+        observed.epoch = 7
+        JobsRequestStub.statusCode = 202
+        let placement = #","leaseId":"lease-a","controllerHostId":"linux","host":"mac","epoch":7"#
+        let confirmed = jobJSON(status: "stopping", extra: placement)
+        JobsRequestStub.responseBody = Data(#"{"accepted":true,"job":\#(confirmed)}"#.utf8)
+        let client = client()
+        try await client.requestHostedJobStop(observed)
+        let body = try XCTUnwrap(JobsRequestStub.capturedBody)
+        let sent = try JSONDecoder().decode([String: MacJobStopIdentity].self, from: body)
+        XCTAssertEqual(sent["expectedJob"], MacJobStopIdentity(observed))
+
+        for replacement in [
+            jobJSON(status: "stopping"),
+            confirmed.replacingOccurrences(of: "lease-a", with: "lease-b"),
+            confirmed.replacingOccurrences(of: "linux", with: "other"),
+            confirmed.replacingOccurrences(of: "mac", with: "other"),
+            confirmed.replacingOccurrences(of: #""epoch":7"#, with: #""epoch":8"#),
+            confirmed.replacingOccurrences(of: "pnpm test", with: "another job"),
+        ] {
+            JobsRequestStub.responseBody = Data(#"{"accepted":true,"job":\#(replacement)}"#.utf8)
+            do {
+                try await client.requestHostedJobStop(observed)
+                XCTFail("A different placement cannot confirm the selected stop")
+            } catch let error as APIError {
+                guard case .transport = error else { return XCTFail("Unexpected error \(error)") }
+            }
+        }
+        XCTAssertEqual(JobsRequestStub.requestCount, 7)
     }
 
     func testHostedJobStopRejectsMismatchedOrIncompleteReceipts() async {
         var observed = job(.running, started: 1000, id: jobId)
+        observed.label = "pnpm test"
         observed.botId = "bot-e\u{301}"
         observed.threadId = "thread-e\u{301}"
         // Swift equality considers these spellings equivalent.  The wire uses exact identifiers.

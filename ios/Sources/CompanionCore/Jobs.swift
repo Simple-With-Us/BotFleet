@@ -249,6 +249,44 @@ public struct JobOutputResponse: Decodable, Sendable {
     }
 }
 
+/// Bind both the final stop request and its receipt to the placement that
+/// was displayed when the person confirmed.  Status can advance independently.
+struct MacJobStopIdentity: Codable, Equatable, Sendable {
+    let id: String
+    let botId: String
+    let threadId: String
+    let label: String
+    let startedAt: Double
+    let controllerHostId: String?
+    let host: String?
+    let leaseId: String?
+    let epoch: Int?
+
+    init(_ job: JobSnapshot) {
+        id = job.id
+        botId = job.botId
+        threadId = job.threadId
+        label = job.label
+        startedAt = job.startedAt
+        controllerHostId = job.controllerHostId
+        host = job.host
+        leaseId = job.leaseId
+        epoch = job.epoch
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        // Swift String equality folds canonically equivalent spellings.
+        lhs.id.utf8.elementsEqual(rhs.id.utf8)
+            && lhs.startedAt == rhs.startedAt && lhs.epoch == rhs.epoch
+            && lhs.botId.utf8.elementsEqual(rhs.botId.utf8)
+            && lhs.threadId.utf8.elementsEqual(rhs.threadId.utf8)
+            && lhs.label.utf8.elementsEqual(rhs.label.utf8)
+            && lhs.leaseId.map { Data($0.utf8) } == rhs.leaseId.map { Data($0.utf8) }
+            && lhs.controllerHostId.map { Data($0.utf8) } == rhs.controllerHostId.map { Data($0.utf8) }
+            && lhs.host.map { Data($0.utf8) } == rhs.host.map { Data($0.utf8) }
+    }
+}
+
 /// The jobs approved in one visit to a conversation.  New arrivals never
 /// enter this list, even if they start while earlier requests are in flight.
 public struct MacJobStopSelection: Identifiable, Sendable {
@@ -288,16 +326,8 @@ public struct MacJobStopSelection: Identifiable, Sendable {
     }
 
     private static func sameJob(_ expected: JobSnapshot, _ actual: JobSnapshot) -> Bool {
-        // Swift String equality folds canonically equivalent spellings.
         actual.isActive && actual.status != .stopping && actual.endedAt == nil
-            && expected.id.utf8.elementsEqual(actual.id.utf8)
-            && expected.startedAt == actual.startedAt && expected.epoch == actual.epoch
-            && expected.botId.utf8.elementsEqual(actual.botId.utf8)
-            && expected.threadId.utf8.elementsEqual(actual.threadId.utf8)
-            && expected.label.utf8.elementsEqual(actual.label.utf8)
-            && expected.leaseId.map { Data($0.utf8) } == actual.leaseId.map { Data($0.utf8) }
-            && expected.controllerHostId.map { Data($0.utf8) } == actual.controllerHostId.map { Data($0.utf8) }
-            && expected.host.map { Data($0.utf8) } == actual.host.map { Data($0.utf8) }
+            && MacJobStopIdentity(expected) == MacJobStopIdentity(actual)
     }
 
     /// Count acknowledged requests only.  The job stream reports actual exits.

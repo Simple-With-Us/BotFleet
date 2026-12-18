@@ -2866,26 +2866,19 @@ public struct CompanionClient: Sendable {
     /// The receipt acknowledges the request.  The jobs stream reports when the job ends.
     public func requestHostedJobStop(_ job: JobSnapshot) async throws {
         struct Receipt: Decodable {
-            struct Identity: Decodable {
-                let id: String
-                let botId: String
-                let threadId: String
-                let startedAt: Double
-            }
             let accepted: Bool
-            let job: Identity
+            let job: MacJobStopIdentity
         }
 
         guard MacJobOutputTarget.validJobID(job.id) else { throw APIError.badURL }
-        let request = try makeRequest("POST", "/api/jobs/\(job.id)/stop", body: [:])
+        let expected = MacJobStopIdentity(job)
+        let request = try makeRequest("POST", "/api/jobs/\(job.id)/stop", encodedBody: ["expectedJob": expected])
+        try Task.checkCancellation()
         let (data, response) = try await perform(request, followsRedirects: false)
         try Self.check(response, data)
         guard (response as? HTTPURLResponse)?.statusCode == 202,
               let receipt = try? JSONDecoder().decode(Receipt.self, from: data), receipt.accepted,
-              receipt.job.id.utf8.elementsEqual(job.id.utf8),
-              receipt.job.botId.utf8.elementsEqual(job.botId.utf8),
-              receipt.job.threadId.utf8.elementsEqual(job.threadId.utf8),
-              receipt.job.startedAt == job.startedAt else {
+              receipt.job == expected else {
             throw APIError.transport("The computer couldn’t confirm the request to stop this job.")
         }
     }
