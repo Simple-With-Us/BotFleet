@@ -73,7 +73,7 @@ actor NativeCompanionChat {
         case busy(Destination, Bool)
         case foregroundTerminal(Destination, NativeForegroundChatActivity.Ending)
         case profile(NativeBotProfile)
-        case roomMessagePin(Room)
+        case roomSettings(Room)
         case frame(Frame)
         // Only this actor can project provider permissions and questions as paired cards.
         case interaction(Frame)
@@ -155,7 +155,7 @@ actor NativeCompanionChat {
     private var windowTurns: [Data: WindowTurn] = [:]
     private var foregroundObserver: Task<Void, Never>?
     private var profileObserver: Task<Void, Never>?
-    private var roomPinObserver: Task<Void, Never>?
+    private var roomSettingsObserver: Task<Void, Never>?
     private var approvalSubscription: Task<AsyncStream<NativeInteractiveApprovalBroker.Event>, Never>?
     private var approvalObserver: Task<Void, Never>?
     private var projectedInteractions: [String: InteractionCard] = [:]
@@ -398,13 +398,13 @@ actor NativeCompanionChat {
                 }
             }
         }
-        if roomPinObserver == nil {
-            let changes = await database.nativeRoomMessagePinChanges()
-            if roomPinObserver == nil {
-                roomPinObserver = Task { [weak self] in
+        if roomSettingsObserver == nil {
+            let changes = await database.nativeRoomSettingsChanges()
+            if roomSettingsObserver == nil {
+                roomSettingsObserver = Task { [weak self] in
                     for await room in changes {
                         guard let self, !Task.isCancelled else { return }
-                        await self.publish(.roomMessagePin(room))
+                        await self.publish(.roomSettings(room))
                     }
                 }
             }
@@ -415,7 +415,7 @@ actor NativeCompanionChat {
     deinit {
         foregroundObserver?.cancel()
         profileObserver?.cancel()
-        roomPinObserver?.cancel()
+        roomSettingsObserver?.cancel()
         approvalSubscription?.cancel()
         approvalObserver?.cancel()
     }

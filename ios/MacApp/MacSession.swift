@@ -3428,7 +3428,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let host = nativeRuntimeHost
         notificationPendingOpen.begin(source: notificationSource, generation: generation)
         streamTask = Task { [weak self] in
-            guard let (queue, events, profiles, roomPins) = await self?.runNativeConnection(host: host, generation: generation)
+            guard let (queue, events, profiles, roomSettings) = await self?.runNativeConnection(host: host, generation: generation)
             else { return }
             let profileTask = Task { [weak self] in
                 for await profile in profiles {
@@ -3436,15 +3436,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     self.state.apply(nativeBotProfile: profile)
                 }
             }
-            let roomPinTask = Task { [weak self] in
-                for await room in roomPins {
+            let roomSettingsTask = Task { [weak self] in
+                for await room in roomSettings {
                     guard let self, self.observesNativeQueue(queue, generation: generation) else { return }
-                    self.foldNativeRoomPin(room)
+                    self.foldNativeRoomSettings(room)
+                    self.syncSystemSurfaces(force: true)
                 }
             }
             defer {
                 profileTask.cancel()
-                roomPinTask.cancel()
+                roomSettingsTask.cancel()
             }
             for await event in events {
                 guard let self, self.observesNativeQueue(queue, generation: generation) else { return }
@@ -3471,7 +3472,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let queue: NativeMacSendQueue
         let queueEvents: AsyncStream<NativeMacSendQueue.Event>
         let profiles: AsyncStream<NativeBotProfile>
-        let roomPins: AsyncStream<Room>
+        let roomSettings: AsyncStream<Room>
         let start: NativeDesktopChatStart
         do {
             // Opening creates the store's directory and opens SQLite, so it
@@ -3481,7 +3482,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             queue = opened.macSendQueue
             queueEvents = await queue.events()
             profiles = await store.nativeBotProfileChanges()
-            roomPins = await store.nativeRoomMessagePinChanges()
+            roomSettings = await store.nativeRoomSettingsChanges()
             chat = NativeDesktopChat(opened: opened)
             start = try await chat.start()
         } catch {
@@ -3523,14 +3524,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         reconnectAttempt = 0
         syncViewedThreadPin()
         syncSystemSurfaces(force: true)
-        return (queue, queueEvents, profiles, roomPins)
+        return (queue, queueEvents, profiles, roomSettings)
     }
 
-    private func foldNativeRoomPin(_ update: Room) {
+    private func foldNativeRoomSettings(_ update: Room) {
         guard let index = state.rooms.firstIndex(where: {
             $0.id.utf8.elementsEqual(update.id.utf8) && $0.threadId.utf8.elementsEqual(update.threadId.utf8)
                 && $0.supportsScopedMessagePins == true
         }) else { return }
+        state.rooms[index].name = update.name
+        state.rooms[index].section = update.section
         state.rooms[index].pinnedMessageId = update.pinnedMessageId
     }
 
@@ -3944,13 +3947,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             for await frame in frames {
                 guard let self, !Task.isCancelled, self.connectionGeneration == generation,
                       self.nativeTurns[threadId]?.id == turnId else { break }
-                if case .room(var update) = frame, let room = self.state.rooms.first(where: {
-                    $0.id.utf8.elementsEqual(update.id.utf8) && $0.threadId.utf8.elementsEqual(update.threadId.utf8)
-                }) {
-                    // This turn may have captured the Room before a Mac or phone pin changed.
-                    update.pinnedMessageId = room.pinnedMessageId
-                    update.supportsScopedMessagePins = room.supportsScopedMessagePins
-                    self.state.apply(.room(update))
+                if case .room(let update) = frame {
+                    // A turn only owns activity.  Its snapshot may predate an edit or a replacement.
+                    guard var room = self.state.rooms.first(where: {
+                        $0.id.utf8.elementsEqual(update.id.utf8) && $0.threadId.utf8.elementsEqual(update.threadId.utf8)
+                    }) else { continue }
+                    room.working = update.working
+                    room.busyBotId = update.busyBotId
+                    self.state.apply(.room(room))
                 } else {
                     self.state.apply(frame)
                 }
@@ -5287,26 +5291,63 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    /// Move a room to a section, or take it out of the one it is in.  A room
-    /// cannot be pinned or archived, so this is all a room offers.
-    func organizeRoom(_ room: Room, section: String?, notice: String) async {
-        let generation = connectionGeneration
-        do {
-            try requireBotConnection(generation)
-            guard state.rooms.contains(where: { $0.id == room.id }) else { throw MacBotActionError.roomUnavailable }
-            guard let client else { throw MacBotActionError.connectionChanged }
+    var hasNativeRooms: Bool { isNativeConnection && nativeChat != nil && status.isConnected }
+
+    /// The local fleet source removes the scoped pin flag from imported (read-only)
+    /// Rooms.  The database separately checks native ownership on every edit.
+    func canOrganizeRoom(_ room: Room) -> Bool {
+        guard status.isConnected else { return false }
+        if isNativeConnection { return nativeChat != nil && room.supportsScopedMessagePins == true }
+        return client != nil
+    }
+
+    /// The window captures the route when the menu opens, before the editing task runs.
+    func organizeRoom(
+        _ room: Room, change: NativeRoomOrganizationChange, on generation: UUID
+    ) async throws {
+        try requireBotConnection(generation)
+        guard canOrganizeRoom(room), let current = state.rooms.first(where: {
+            $0.id.utf8.elementsEqual(room.id.utf8) && $0.threadId.utf8.elementsEqual(room.threadId.utf8)
+        }), canOrganizeRoom(current) else { throw MacBotActionError.roomUnavailable }
+
+        let notice: String
+        switch change {
+        case .rename(let name):
+            notice = "Renamed \(room.name) to \(name)."
+        case .section(let section):
+            notice = section.map { "Moved \(current.name) to \($0)." } ?? "Took \(current.name) out of its section."
+        }
+        if isNativeConnection, let nativeChat {
+            // Apply the commit through the ordered Room settings stream only.
+            try await nativeChat.changeRoomOrganization(room, change: change)
+        } else if let client, case .section(let section) = change {
+            guard current.section == room.section else { throw MacBotActionError.roomUnavailable }
             let patch = RoomPatch(section: section.map { BotProfilePatch.SectionString.set($0) } ?? .clear)
             let updated = try await client.updateRoom(id: room.id, patch: patch)
             try requireBotConnection(generation)
-            state.apply(.room(updated))
-            fleetActionErrorMessage = nil
-            fleetActionNotice = notice
+            guard updated.id.utf8.elementsEqual(room.id.utf8),
+                  updated.threadId.utf8.elementsEqual(room.threadId.utf8),
+                  let index = state.rooms.firstIndex(where: {
+                      $0.id.utf8.elementsEqual(room.id.utf8) && $0.threadId.utf8.elementsEqual(room.threadId.utf8)
+                  }) else { throw MacBotActionError.roomUnavailable }
+            // A whole response can predate a concurrent pin or working-state event.
+            if state.rooms[index].section == room.section { state.rooms[index].section = updated.section }
+        } else {
+            throw MacBotActionError.connectionChanged
+        }
+        try requireBotConnection(generation)
+        fleetActionErrorMessage = nil
+        fleetActionNotice = notice
+    }
+
+    func moveRoom(_ room: Room, section: String?, on generation: UUID) async {
+        do {
+            try await organizeRoom(room, change: .section(section), on: generation)
         } catch {
-            guard connectionGeneration == generation else { return }
+            guard connectionGeneration == generation, !Task.isCancelled else { return }
             fleetActionErrorMessage = "Could not update \(room.name).\u{00A0} \(error.localizedDescription)"
         }
     }
-
     /// Save section order on the host shown in the window.
     func saveSidebarSectionOrder(_ order: [String]) async {
         let generation = connectionGeneration
