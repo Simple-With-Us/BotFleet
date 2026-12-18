@@ -1,21 +1,101 @@
 import SwiftUI
 import CompanionCore
 
-/// Fleet › Webhooks…:  the webhooks of the host the window shows.
-///
-/// A webhook receives another tool's events and starts a bot's work for
-/// each one.  This is the Mac window's copy of the screen the desktop app
-/// has:  the same fields, the same rules, and the same harness routes.
-///
-/// Creating a webhook, and replacing the private URL that reaches it, are
-/// not here.  Each of those answers carries a secret that exists only in
-/// that one answer, so both stay in the desktop app.  This window says
-/// that plainly, rather than showing an empty setup area.
+/// Fleet › Webhooks shows the selected connection's available surface.
 struct MacWebhooksView: View {
+    @EnvironmentObject private var session: MacSession
+
+    var body: some View {
+        if let target = session.automationPanelTarget {
+            switch target.source {
+            case .savedWebhooks:
+                MacSavedWebhooksView(target: target)
+                    .id(target.generation)
+            case .harness:
+                MacHostedWebhooksView(target: target)
+                    .id(target.generation)
+            }
+        } else {
+            MacAutomationUnavailableView(title: "Webhooks", message: "Connect to view webhooks.")
+        }
+    }
+}
+
+private struct MacSavedWebhooksView: View {
+    let target: MacAutomationPanelTarget
+    @EnvironmentObject private var session: MacSession
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Saved Webhooks")
+                .font(.headline)
+            Text("These definitions are saved on This Mac.\u{00A0} A BotFleet Server is required to receive events and manage webhooks.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if (session.isLoadingWebhooks && session.savedWebhooks.isEmpty)
+                || (!session.hasLoadedWebhooks && session.webhookActionErrorMessage == nil) {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Loading Saved Webhooks")
+            } else if session.hasLoadedWebhooks && session.savedWebhooks.isEmpty {
+                Text("No webhooks are saved on This Mac.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if session.hasLoadedWebhooks {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(session.savedWebhooks) { webhook in
+                            let bot = session.state.bots.first { $0.id.utf8.elementsEqual(webhook.botId.utf8) }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(webhook.name)
+                                    .font(.body.weight(.medium))
+                                Text(bot?.name ?? "Bot Unavailable")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(webhook.savedEnabled ? "Saved as Enabled" : "Saved as Disabled")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 280)
+            }
+
+            if let message = session.webhookActionErrorMessage {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Retry") { Task { await session.loadWebhooks(on: target) } }
+            }
+            HStack {
+                Spacer()
+                Button("Done", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .task { await session.loadWebhooks(on: target) }
+    }
+}
+
+/// Hosted management uses the existing harness API. Creating or replacing
+/// private delivery URLs still belongs to the desktop web interface.
+private struct MacHostedWebhooksView: View {
+    let target: MacAutomationPanelTarget
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
     @State private var webhookToDelete: MacWebhook?
-    @State private var workingId: String?
+    @State private var working: Set<String> = []
     @State private var notice: String?
     @State private var failure: String?
 
@@ -64,15 +144,16 @@ struct MacWebhooksView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if session.isLoadingWebhooks && session.webhooks.isEmpty {
+            if (session.isLoadingWebhooks && session.webhooks.isEmpty)
+                || (!session.hasLoadedWebhooks && session.webhookActionErrorMessage == nil) {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel("Loading Webhooks")
-            } else if session.webhooks.isEmpty {
+            } else if session.hasLoadedWebhooks && session.webhooks.isEmpty {
                 Text("No webhook yet.\u{00A0} A webhook starts a bot's work when another tool reports an event.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else {
+            } else if session.hasLoadedWebhooks {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(session.webhooks) { webhook in
@@ -109,6 +190,9 @@ struct MacWebhooksView: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if session.webhookActionErrorMessage != nil {
+                Button("Retry") { Task { await session.loadWebhooks(on: target) } }
+            }
 
             HStack {
                 Spacer()
@@ -119,9 +203,7 @@ struct MacWebhooksView: View {
         }
         .padding(20)
         .frame(width: 620)
-        //  A window that moves to another host reads that host's webhooks,
-        //  so an open sheet never keeps showing the fleet it left.
-        .task(id: session.shownHost) { await session.loadWebhooks() }
+        .task { await session.loadWebhooks(on: target) }
         .sheet(item: $session.webhookEditor) { target in
             MacWebhookEditorSheet(target: target)
         }
@@ -147,7 +229,7 @@ struct MacWebhooksView: View {
     /// it.
     private func row(for webhook: MacWebhook) -> some View {
         let bot = session.state.bot(webhook.botId)
-        let working = workingId == webhook.id
+        let isWorking = working.contains(webhook.id)
         return HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(webhook.name)
@@ -198,7 +280,7 @@ struct MacWebhooksView: View {
                 Button(webhook.enabled ? "Pause" : "Resume") {
                     Task { await toggle(webhook) }
                 }
-                .disabled(working)
+                .disabled(isWorking)
                 .help(webhook.enabled
                       ? "Stop this webhook from starting work"
                       : "Let this webhook start work again")
@@ -206,15 +288,15 @@ struct MacWebhooksView: View {
             Button("Send Test") {
                 Task { await sendTest(webhook) }
             }
-            .disabled(working || !webhook.canSendTest)
+            .disabled(isWorking || !webhook.canSendTest)
             .help(webhook.canSendTest
                   ? "Send a test request to this webhook"
                   : "Resume this webhook before sending a test request")
-            Button("Edit…") { session.presentWebhookEditor(webhook) }
-                .disabled(working)
+            Button("Edit…") { session.presentWebhookEditor(webhook, on: target) }
+                .disabled(isWorking)
                 .help("Change what this webhook does and what it accepts")
             Button("Delete…", role: .destructive) { webhookToDelete = webhook }
-                .disabled(working)
+                .disabled(isWorking)
                 .help("Remove this webhook")
         }
         .padding(10)
@@ -262,10 +344,10 @@ struct MacWebhooksView: View {
     }
 
     private func toggle(_ webhook: MacWebhook) async {
-        workingId = webhook.id
-        defer { workingId = nil }
+        guard working.insert(webhook.id).inserted else { return }
+        defer { working.remove(webhook.id) }
         do {
-            try await session.setWebhookEnabled(webhook, enabled: !webhook.enabled)
+            try await session.setWebhookEnabled(webhook, enabled: !webhook.enabled, on: target)
             notice = webhook.enabled ? "Paused \(webhook.name)." : "Resumed \(webhook.name)."
             failure = nil
         } catch {
@@ -274,10 +356,10 @@ struct MacWebhooksView: View {
     }
 
     private func sendTest(_ webhook: MacWebhook) async {
-        workingId = webhook.id
-        defer { workingId = nil }
+        guard working.insert(webhook.id).inserted else { return }
+        defer { working.remove(webhook.id) }
         do {
-            let result = try await session.testWebhook(webhook)
+            let result = try await session.testWebhook(webhook, on: target)
             notice = result.summaryText
             failure = nil
         } catch {
@@ -286,14 +368,37 @@ struct MacWebhooksView: View {
     }
 
     private func delete(_ webhook: MacWebhook) async {
-        workingId = webhook.id
-        defer { workingId = nil }
+        guard working.insert(webhook.id).inserted else { return }
+        defer { working.remove(webhook.id) }
         do {
-            try await session.deleteWebhook(webhook)
+            try await session.deleteWebhook(webhook, on: target)
             notice = "Deleted \(webhook.name)."
             failure = nil
         } catch {
             failure = error.localizedDescription
         }
+    }
+}
+
+struct MacAutomationUnavailableView: View {
+    let title: String
+    let message: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.headline)
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Done", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
     }
 }

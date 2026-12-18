@@ -10,9 +10,26 @@ import CompanionCore
 /// same rules, and the same harness routes.
 struct MacResourceTriggersView: View {
     @EnvironmentObject private var session: MacSession
+
+    var body: some View {
+        if let target = session.resourceTriggerPanelTarget {
+            MacHostedResourceTriggersView(target: target)
+                .id(target.generation)
+        } else {
+            MacAutomationUnavailableView(
+                title: "Resource Triggers",
+                message: "Connect to a BotFleet Server to manage resource triggers."
+            )
+        }
+    }
+}
+
+private struct MacHostedResourceTriggersView: View {
+    let target: MacAutomationPanelTarget
+    @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
     @State private var triggerToDelete: MacResourceTrigger?
-    @State private var workingId: String?
+    @State private var working: Set<String> = []
     @State private var notice: String?
     @State private var failure: String?
 
@@ -20,7 +37,7 @@ struct MacResourceTriggersView: View {
     /// and the fleet has a bot to start.  The desktop app disables the button
     /// in the same case rather than opening a form that cannot be saved.
     private var canStartANewTrigger: Bool {
-        session.canManageResourceTriggers && session.state.bots.contains { $0.hidden != true }
+        session.resourceTriggerPanelTarget == target && session.state.bots.contains { $0.hidden != true }
     }
 
     var body: some View {
@@ -29,7 +46,7 @@ struct MacResourceTriggersView: View {
                 Text("Resource Triggers")
                     .font(.headline)
                 Spacer()
-                Button("New Trigger…") { session.presentNewResourceTrigger() }
+                Button("New Trigger…") { session.presentNewResourceTrigger(on: target) }
                     .disabled(!canStartANewTrigger)
                     .help(canStartANewTrigger
                           ? "Make a new resource trigger for this fleet"
@@ -41,15 +58,16 @@ struct MacResourceTriggersView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if session.isLoadingResourceTriggers && session.resourceTriggers.isEmpty {
+            if (session.isLoadingResourceTriggers && session.resourceTriggers.isEmpty)
+                || (!session.hasLoadedResourceTriggers && session.resourceTriggerActionErrorMessage == nil) {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel("Loading Resource Triggers")
-            } else if session.resourceTriggers.isEmpty {
+            } else if session.hasLoadedResourceTriggers && session.resourceTriggers.isEmpty {
                 Text("No resource trigger yet.\u{00A0} A trigger starts a bot's work when \(session.routineHostLabel) gets into trouble.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else {
+            } else if session.hasLoadedResourceTriggers {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(session.resourceTriggers) { trigger in
@@ -72,6 +90,9 @@ struct MacResourceTriggersView: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if session.resourceTriggerActionErrorMessage != nil {
+                Button("Retry") { Task { await session.loadResourceTriggers(on: target) } }
+            }
 
             HStack {
                 Spacer()
@@ -82,9 +103,7 @@ struct MacResourceTriggersView: View {
         }
         .padding(20)
         .frame(width: 560)
-        //  A window that moves to another host reads that host's triggers,
-        //  so an open sheet never keeps showing the fleet it left.
-        .task(id: session.shownHost) { await session.loadResourceTriggers() }
+        .task { await session.loadResourceTriggers(on: target) }
         .sheet(item: $session.resourceTriggerEditor) { target in
             MacResourceTriggerEditorSheet(target: target)
         }
@@ -109,7 +128,7 @@ struct MacResourceTriggersView: View {
     /// One trigger:  what it watches, and what can be done to it.
     private func row(for trigger: MacResourceTrigger) -> some View {
         let bot = session.state.bot(trigger.botId)
-        let working = workingId == trigger.id
+        let isWorking = working.contains(trigger.id)
         let nowText = trigger.lastValue.map { " · Now \(MacResourceTrigger.numberText($0))" } ?? ""
         return HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
@@ -133,13 +152,13 @@ struct MacResourceTriggersView: View {
             Button(trigger.enabled ? "Pause" : "Resume") {
                 Task { await toggle(trigger) }
             }
-            .disabled(working)
+            .disabled(isWorking)
             .help(trigger.enabled ? "Stop this trigger from firing" : "Let this trigger fire again")
-            Button("Edit…") { session.presentResourceTriggerEditor(trigger) }
-                .disabled(working)
+            Button("Edit…") { session.presentResourceTriggerEditor(trigger, on: target) }
+                .disabled(isWorking)
                 .help("Change what this trigger watches and what it does")
             Button("Delete…", role: .destructive) { triggerToDelete = trigger }
-                .disabled(working)
+                .disabled(isWorking)
                 .help("Remove this trigger")
         }
         .padding(10)
@@ -154,10 +173,10 @@ struct MacResourceTriggersView: View {
     }
 
     private func toggle(_ trigger: MacResourceTrigger) async {
-        workingId = trigger.id
-        defer { workingId = nil }
+        guard working.insert(trigger.id).inserted else { return }
+        defer { working.remove(trigger.id) }
         do {
-            try await session.setResourceTriggerEnabled(trigger, enabled: !trigger.enabled)
+            try await session.setResourceTriggerEnabled(trigger, enabled: !trigger.enabled, on: target)
             notice = trigger.enabled ? "Paused \(trigger.name)." : "Resumed \(trigger.name)."
             failure = nil
         } catch {
@@ -166,10 +185,10 @@ struct MacResourceTriggersView: View {
     }
 
     private func delete(_ trigger: MacResourceTrigger) async {
-        workingId = trigger.id
-        defer { workingId = nil }
+        guard working.insert(trigger.id).inserted else { return }
+        defer { working.remove(trigger.id) }
         do {
-            try await session.deleteResourceTrigger(trigger)
+            try await session.deleteResourceTrigger(trigger, on: target)
             notice = "Deleted \(trigger.name)."
             failure = nil
         } catch {
