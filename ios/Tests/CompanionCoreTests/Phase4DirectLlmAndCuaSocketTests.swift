@@ -489,6 +489,7 @@ struct Phase4DirectLlmAndCuaSocketTests {
         )) {
             geminiDeltas.append(delta)
         }
+        #expect(geminiTransport.cancelCallCount == 0)
         let geminiReq = try #require(geminiTransport.recordedRequests.first)
         #expect(geminiReq.url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
         #expect(geminiReq.value(forHTTPHeaderField: "x-goog-api-key") == mockGeminiKey)
