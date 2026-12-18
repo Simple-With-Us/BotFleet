@@ -851,6 +851,38 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }, forThread: conversation.threadId)
     }
 
+    func isCurrentJobVisit(_ selection: MacJobStopSelection) -> Bool {
+        !Task.isCancelled && hostedJobConversation == selection.conversation
+            && composerNavigationRevision == selection.visit
+    }
+
+    private func canStopHostedJobs(_ selection: MacJobStopSelection) -> Bool {
+        let target = selection.conversation
+        guard isCurrentJobVisit(selection), let source = fleetSearchTarget else { return false }
+        return fleetSearchConversation(target.destination, threadID: target.threadId, target: source) == target
+    }
+
+    /// Reload the job identities before the first write.  Even Stop All sends
+    /// individual IDs so work that arrived after confirmation is never included.
+    func requestJobStops(_ selection: MacJobStopSelection) async -> Int {
+        let target = selection.conversation
+        guard canStopHostedJobs(selection), let client = harnessClient,
+              selection.isCurrent(conversation: target, visit: selection.visit, jobs: hostedBackgroundJobs(for: target)),
+              let fresh = try? await client.jobs(followsRedirects: false),
+              canStopHostedJobs(selection),
+              selection.isCurrent(conversation: target, visit: selection.visit, jobs: fresh),
+              selection.isCurrent(conversation: target, visit: selection.visit, jobs: hostedBackgroundJobs(for: target))
+        else { return 0 }
+
+        let accepted = await selection.submit(
+            current: { self.canStopHostedJobs(selection) },
+            stillRunning: { selection.stillMatches($0, in: self.hostedBackgroundJobs(for: target)) },
+            send: { try await client.requestHostedJobStop($0) }
+        )
+        if isCurrentJobVisit(selection) { await loadHostedJobs(for: target) }
+        return accepted
+    }
+
     func isCurrentJobOutput(_ target: MacJobOutputTarget) -> Bool {
         target.isCurrent(conversation: hostedJobConversation, jobs: hostedBackgroundJobs(for: target.conversation))
     }
