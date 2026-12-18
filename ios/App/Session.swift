@@ -3947,6 +3947,35 @@ final class Session: ObservableObject {
         )
     }
 
+    func isCurrentConversationImageOriginal(_ reference: ConversationImage, in target: TranscriptTarget) -> Bool {
+        guard !Task.isCancelled, status == .live, nativeChatTextOnly != true,
+              isCurrentTranscript(target), transcriptExportRosterAuthority == target.route.authority,
+              conversationImages(in: target).contains(reference) else { return false }
+        let scope: ConversationAttachment.TranscriptScope
+        switch target.owner {
+        case .bot(let id):
+            let bots = state.bots.filter { $0.id.utf8.elementsEqual(id.utf8) }
+            guard bots.count == 1, let bot = bots.first, bot.hidden != true,
+                  (state.viewingThreadId(forBotId: id) ?? bot.threadId).utf8.elementsEqual(target.threadID.utf8)
+            else { return false }
+            scope = bot.threadId.utf8.elementsEqual(target.threadID.utf8)
+                ? .primary(activeLeafID: bot.activeLeafId) : .roomOrRetained
+        case .room(let id):
+            let rooms = state.rooms.filter { $0.id.utf8.elementsEqual(id.utf8) }
+            guard rooms.count == 1, let room = rooms.first,
+                  room.threadId.utf8.elementsEqual(target.threadID.utf8) else { return false }
+            scope = .roomOrRetained
+        }
+        return reference.isCurrentOriginal(in: state, threadID: target.threadID, scope: scope)
+    }
+
+    func conversationImageOriginal(_ reference: ConversationImage, in target: TranscriptTarget) async -> Data? {
+        guard isCurrentConversationImageOriginal(reference, in: target), let client else { return nil }
+        let data = try? await client.originalImage(for: reference)
+        guard isCurrentConversationImageOriginal(reference, in: target) else { return nil }
+        return data
+    }
+
     func conversationImageData(_ reference: ConversationImage, in target: TranscriptTarget) async -> Data? {
         guard conversationImages(in: target).contains(reference), let client,
               let row = state.messages[target.threadID]?.first(where: { $0.id == reference.id.messageID }),
