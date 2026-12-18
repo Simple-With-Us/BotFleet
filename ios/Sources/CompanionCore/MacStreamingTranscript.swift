@@ -19,11 +19,13 @@ public struct MacRenderedMarkdownBlock: Equatable, Identifiable, Sendable {
     public let id: Int
     public let block: MarkdownBlock
     public let codePage: CodeBlockPage?
+    public let isStreamingTail: Bool
     public let estimatedHeight: Double
 
     public init(id: Int, block: MarkdownBlock, isStreamingTail: Bool = false) {
         self.id = id
         self.block = block
+        self.isStreamingTail = isStreamingTail
         switch block {
         case .code(_, let text):
             let page = CodeBlockWindow.preview(text, anchorToEnd: isStreamingTail)

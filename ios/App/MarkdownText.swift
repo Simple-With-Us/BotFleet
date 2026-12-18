@@ -189,9 +189,6 @@ private struct CodeBlockView: View {
     @State private var copied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// A Mermaid fence is a drawing described in words.  The phone has no
-    /// way to draw it, so it shows the words -- and says so, rather than
-    /// leaving a block of arrows and brackets to look like a mistake.
     private var isMermaid: Bool { language?.lowercased() == "mermaid" }
 
     var body: some View {
@@ -218,12 +215,13 @@ private struct CodeBlockView: View {
             // Horizontal scroll rather than wrapping: wrapped code is
             // harder to read than code you have to push sideways, and
             // indentation is most of what a snippet is saying.
-            codeScroll(preview.text, showCaret: tail && !preview.hasLater, fonts: fonts)
-            if isMermaid {
-                Text("Diagrams show as source on iPhone.\u{00A0} Open this chat on your Mac to see the drawing.")
-                    .font(.scaled(12, relativeTo: .caption))
-                    .foregroundStyle(Color.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if isMermaid, !tail, !preview.needsPaging {
+                NativeFlowchartPreview(code: text) {
+                    codeScroll(preview.text, showCaret: false, fonts: fonts)
+                }
+                .id(Data(text.utf8))
+            } else {
+                codeScroll(preview.text, showCaret: tail && !preview.hasLater, fonts: fonts)
             }
             if preview.needsPaging {
                 Text(preview.caption)
