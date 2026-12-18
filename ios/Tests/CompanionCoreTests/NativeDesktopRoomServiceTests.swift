@@ -199,6 +199,12 @@ struct NativeDesktopRoomServiceTests {
         var wrongThread = c
         wrongThread.threadId = "other"
         #expect(await fixture.service.isAvailableMember(wrongThread) == false)
+        var hidden = b
+        hidden.hidden = true
+        var off = c
+        off.off = true
+        let available = await fixture.service.availableMembers([hidden, c, wrongThread, unregistered, off, b])
+        #expect(available.map(\.id) == ["c", "b"])
         try await fixture.service.changeMembers(room, members: [b, c])
         let updated = try #require(try await fixture.database.loadNativeRoom(id: room.id))
         #expect(updated.memberIds == ["b", "c"])

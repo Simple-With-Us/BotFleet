@@ -4009,7 +4009,10 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         if case .room(let id) = target.destination {
             guard let room = state.rooms.first(where: {
                 $0.id.utf8.elementsEqual(id.utf8) && $0.threadId.utf8.elementsEqual(threadId.utf8)
-            }) else { return false }
+            }) else {
+                fleetActionErrorMessage = "The Room is unavailable.\u{00A0} Reopen it to check the members before sending.\u{00A0} Your draft is still here."
+                return false
+            }
             expectedRoom = room.supportsScopedMessagePins == true ? room : nil
         } else {
             expectedRoom = nil

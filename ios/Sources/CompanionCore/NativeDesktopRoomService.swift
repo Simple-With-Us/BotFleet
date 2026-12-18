@@ -67,6 +67,20 @@ actor NativeDesktopRoomService {
         return room
     }
 
+    /// Two actor snapshots supply the display list.  Save rechecks each selected bot.
+    func availableMembers(_ bots: [Bot]) async -> [Bot] {
+        guard !stopped, !Task.isCancelled else { return [] }
+        let owners = await engineSwitch.nativeBotIDs()
+        let registered = await executionContext.registeredThreadIDs()
+        guard !stopped, !Task.isCancelled else { return [] }
+        return bots.filter { bot in
+            let key = Data(bot.id.utf8)
+            return owners.contains(key) && registered[key] == Data(bot.threadId.utf8)
+                && bot.hidden != true && !bot.isOff
+                && !MacThreadArchive.isArchived(threadId: bot.threadId, of: bot)
+        }
+    }
+
     func isAvailableMember(_ bot: Bot) async -> Bool {
         guard !stopped, bot.hidden != true, !bot.isOff,
               !MacThreadArchive.isArchived(threadId: bot.threadId, of: bot),

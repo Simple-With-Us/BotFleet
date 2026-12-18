@@ -536,12 +536,7 @@ public struct NativeDesktopChat: Sendable {
     }
 
     public func availableRoomMembers(_ bots: [Bot]) async -> [Bot] {
-        var eligible: [Bot] = []
-        for bot in bots {
-            if Task.isCancelled { return [] }
-            if await runtime.desktopRoomService.isAvailableMember(bot) { eligible.append(bot) }
-        }
-        return eligible
+        await runtime.desktopRoomService.availableMembers(bots)
     }
 
     public func changeRoomMembers(

@@ -13,6 +13,8 @@ struct MacRoomMembersSheet: View {
     @State private var responder: GroupResponder
     @State private var bulletin: String
     @State private var originalBots: [Bot]?
+    @State private var loadID = UUID()
+    @State private var loadFailed = false
     @State private var saving = false
     @State private var failure: String?
 
@@ -80,7 +82,15 @@ struct MacRoomMembersSheet: View {
                 .disabled(!canEdit)
                 .padding(.trailing, 4)
             }
-            if let failure {
+            if loadFailed {
+                HStack {
+                    Text("No available bots could be loaded.").font(.callout)
+                    Button("Try Again") {
+                        loadFailed = false
+                        loadID = UUID()
+                    }
+                }
+            } else if let failure {
                 Text(failure).font(.callout).foregroundStyle(.red)
             } else if originalBots != nil && !saving {
                 if !canEdit {
@@ -103,10 +113,13 @@ struct MacRoomMembersSheet: View {
         .padding(22)
         .frame(width: 480, height: 580)
         .interactiveDismissDisabled(saving)
-        .task(id: route) {
+        .task(id: loadID) {
             guard originalBots == nil else { return }
             let bots = await session.availableRoomMembers(on: route)
-            if !Task.isCancelled && route == session.archiveRoute { originalBots = bots }
+            guard !Task.isCancelled else { return }
+            guard route == session.archiveRoute else { dismiss(); return }
+            guard !bots.isEmpty else { loadFailed = true; return }
+            originalBots = bots
         }
         .onChange(of: session.archiveRoute) { _, current in
             if current != route && !saving { dismiss() }
@@ -121,7 +134,7 @@ struct MacRoomMembersSheet: View {
         }
         Text("Members").font(.subheadline.weight(.semibold))
         if originalBots == nil {
-            ProgressView("Checking Available Bots…").controlSize(.small)
+            if !loadFailed { ProgressView("Checking Available Bots…").controlSize(.small) }
         } else {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(missing, id: \.self) { id in
