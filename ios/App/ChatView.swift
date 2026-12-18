@@ -47,6 +47,7 @@ struct ChatView: View {
     @State private var imagePreview: PhoneConversationImageGallery.Request?
     @State private var documentFeedback: Session.DocumentFeedbackTarget?
     @State private var transcriptShareTask: Task<Void, Never>?
+    @State private var hostedReply: Session.HostedReplyDestination?
     @State private var conversationEdit: ConversationEdit?
     @State private var conversationEditText = ""
     @State private var conversationEditError: String?
@@ -590,6 +591,11 @@ struct ChatView: View {
         .sheet(item: $documentFeedback) { target in
             DocumentFeedbackView(target: target)
         }
+        .sheet(item: $hostedReply) { destination in
+            HostedReplySheet(target: destination.reply) { text, requestID in
+                try await session.sendHostedReply(text, to: destination, requestID: requestID)
+            }
+        }
         .sheet(item: $conversationEdit) { edit in
             conversationEditSheet(edit)
         }
@@ -635,6 +641,11 @@ struct ChatView: View {
         let target: Session.ConversationActionTarget
         let action: Session.ConversationAction
         let requestID = UUID()
+    }
+
+    private func openHostedReply(_ destination: Session.HostedReplyDestination) {
+        guard isChatVisible, session.isCurrentHostedReply(destination) else { return }
+        hostedReply = destination
     }
 
     private func openConversationEdit(_ target: Session.ConversationActionTarget, _ message: Message) {
@@ -792,6 +803,7 @@ struct ChatView: View {
     private var transcriptColumn: some View {
         let target = session.transcriptTarget(for: current, threadID: displayedThreadId)
         let actionControls = target.flatMap(session.conversationActionControls(in:))
+        let hostedReplies = target.flatMap(session.hostedReplyControls(in:))
         let transcript = messages
         let items = groupMessageRuns(transcript)
         let live = liveRow
@@ -866,7 +878,9 @@ struct ChatView: View {
                                         openDocument: openDocument,
                                         conversationActions: actionControls,
                                         onEditConversationMessage: openConversationEdit,
-                                        onConversationAction: runConversationAction
+                                        onConversationAction: runConversationAction,
+                                        hostedReplies: hostedReplies,
+                                        onHostedReply: openHostedReply
                                     )
                                 case let .run(_, runMessages):
                                     if runMessages.allSatisfy(isFoldableActivity) {
@@ -888,7 +902,9 @@ struct ChatView: View {
                                                     openDocument: openDocument,
                                                     conversationActions: actionControls,
                                                     onEditConversationMessage: openConversationEdit,
-                                                    onConversationAction: runConversationAction
+                                                    onConversationAction: runConversationAction,
+                                                    hostedReplies: hostedReplies,
+                                                    onHostedReply: openHostedReply
                                                 )
                                             }
                                         }
@@ -2645,6 +2661,8 @@ struct MessageRow: View {
     var conversationActions: Session.ConversationActionControls? = nil
     var onEditConversationMessage: ((Session.ConversationActionTarget, Message) -> Void)? = nil
     var onConversationAction: ((Session.ConversationAction, Session.ConversationActionTarget) -> Void)? = nil
+    var hostedReplies: Session.HostedReplyControls? = nil
+    var onHostedReply: ((Session.HostedReplyDestination) -> Void)? = nil
     /// The thread every lookup and action in this row uses.
     private var tid: String { threadId ?? chat.threadId }
     @EnvironmentObject private var session: Session
@@ -3029,6 +3047,11 @@ struct MessageRow: View {
             }
             if ReplyMarkdownDocument.canSave(message) {
                 Button("Save as Markdown", systemImage: "square.and.arrow.down", action: saveReplyMarkdown)
+            }
+            if let onHostedReply, let destination = hostedReplies?.destination(for: message) {
+                Button("Reply…", systemImage: "arrowshape.turn.up.left") {
+                    onHostedReply(destination)
+                }
             }
             // Pins, reactions and retries all write against the thread on
             // screen, which a viewed thread is not allowed to be. Copying
