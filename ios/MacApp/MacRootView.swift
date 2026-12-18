@@ -7,6 +7,9 @@ import AppKit
 public struct MacRootView: View {
     @EnvironmentObject private var session: MacSession
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var history = MacConversationHistory()
+    @State private var canStepBack = false
+    @State private var canStepForward = false
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
     #endif
@@ -47,8 +50,49 @@ public struct MacRootView: View {
         return { session.presentFleetSearch() }
     }
 
-    public var body: some View {
+    private var rememberedNavigation: some View {
         navigation
+            .onChange(of: session.historySelection, initial: true) { _, selection in
+                history.update(selection)
+                refreshHistoryActions()
+            }
+            .onChange(of: session.state.bots) { _, _ in refreshHistoryActions() }
+            .onChange(of: session.state.rooms) { _, _ in refreshHistoryActions() }
+    }
+
+    // Avoid scanning roster ownership for every streamed token and composer keystroke.
+    private func refreshHistoryActions() {
+        guard let current = session.historyTarget else {
+            canStepBack = false
+            canStepForward = false
+            return
+        }
+        let eligible = session.historyDestinations(in: history, from: current)
+        canStepBack = history.destination(.back, from: current, allowing: eligible.contains) != nil
+        canStepForward = history.destination(.forward, from: current, allowing: eligible.contains) != nil
+    }
+
+    private func historyAction(_ direction: MacConversationHistory.Direction) -> (() -> Void)? {
+        guard (direction == .back ? canStepBack : canStepForward),
+              let connection = session.fleetSearchTarget, session.historyTarget != nil else { return nil }
+        return {
+            // A second key press may arrive before SwiftUI renders the first move.
+            guard session.fleetSearchTarget == connection, let current = session.historyTarget else { return }
+            let eligible = session.historyDestinations(in: history, from: current)
+            var updated = history
+            guard let next = updated.move(direction, from: current, allowing: eligible.contains),
+                  session.revisitConversation(next) else { return }
+            history = updated
+            refreshHistoryActions()
+        }
+    }
+
+    public var body: some View {
+        let back = historyAction(.back)
+        let forward = historyAction(.forward)
+        rememberedNavigation
+        .focusedSceneValue(\.previousConversation, back)
+        .focusedSceneValue(\.nextConversation, forward)
         .focusedSceneValue(\.searchFleet, searchFleetAction)
         .sheet(item: $session.fleetSearchPresentation) { target in
             MacFleetSearchView(target: target)
@@ -116,6 +160,14 @@ public struct MacRootView: View {
             session.routeSettingsDeepLink(url)
         }
         .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button("Back", systemImage: "chevron.backward") { back?() }
+                    .disabled(back == nil)
+                    .help("Go back to the previous conversation (⌘[)")
+                Button("Forward", systemImage: "chevron.forward") { forward?() }
+                    .disabled(forward == nil)
+                    .help("Go forward to the next conversation (⌘])")
+            }
             ToolbarItem(placement: .automatic) {
                 Button(
                     session.showCuaViewer ? "Hide Desktop Viewer" : "Show Desktop Viewer",

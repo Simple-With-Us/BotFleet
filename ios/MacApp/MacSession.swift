@@ -6688,6 +6688,38 @@ extension MacSession {
 
     func closeFleetSearchMatch() { fleetSearchMatch = nil }
 
+    var historySelection: MacConversationHistory.Selection? {
+        guard let source = fleetSearchTarget else { return nil }
+        return .init(host: source.host, generation: source.generation, target: composerTarget)
+    }
+
+    var historyTarget: ComposerTarget? { historySelection?.target }
+
+    func historyDestinations(in history: MacConversationHistory, from current: ComposerTarget) -> Set<ComposerTarget> {
+        guard historyTarget == current else { return [] }
+        return history.eligibleDestinations(
+            from: current, bots: state.bots, rooms: state.rooms, validThreadID: { Self.isTranscriptRouteID($0) }
+        )
+    }
+
+    private func canRevisitConversation(_ target: ComposerTarget) -> Bool {
+        guard let source = fleetSearchTarget, source.generation == target.generation,
+              source.host == target.address.host else { return false }
+        if case .room(let id) = target.destination {
+            // The Room view can select only its current main conversation.
+            guard state.rooms.contains(where: {
+                $0.id.utf8.elementsEqual(id.utf8) && $0.threadId.utf8.elementsEqual(target.threadId.utf8)
+            }) else { return false }
+        }
+        return fleetSearchConversation(target.destination, threadID: target.threadId, target: source) == target
+    }
+
+    func revisitConversation(_ target: ComposerTarget) -> Bool {
+        guard canRevisitConversation(target) else { return false }
+        closeFleetSearchMatch()
+        return showFleetSearchConversation(target)
+    }
+
     private func showFleetSearchConversation(_ target: ComposerTarget) -> Bool {
         if composerTarget == target { return true }
         // Opening a viewed conversation leaves the server task and stored draft in place.

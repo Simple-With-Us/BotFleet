@@ -274,8 +274,19 @@ enum MacConversationInput: Hashable {
 
 struct MacFindConversationCommands: Commands {
     @FocusedValue(\.findConversation) private var findConversation
+    @FocusedValue(\.previousConversation) private var previousConversation
+    @FocusedValue(\.nextConversation) private var nextConversation
 
     var body: some Commands {
+        CommandGroup(before: .toolbar) {
+            Button("Back") { previousConversation?() }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(previousConversation == nil)
+            Button("Forward") { nextConversation?() }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(nextConversation == nil)
+            Divider()
+        }
         CommandGroup(after: .textEditing) {
             Button("Find In Conversation…") { findConversation?() }
                 .keyboardShortcut("f", modifiers: [.command])
@@ -287,6 +298,8 @@ struct MacFindConversationCommands: Commands {
 
 extension FocusedValues {
     @Entry var findConversation: (() -> Void)?
+    @Entry var previousConversation: (() -> Void)?
+    @Entry var nextConversation: (() -> Void)?
 }
 
 private struct SearchRequest: Hashable {
