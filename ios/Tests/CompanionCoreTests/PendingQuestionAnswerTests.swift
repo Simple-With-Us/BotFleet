@@ -191,7 +191,8 @@ final class PendingQuestionAnswerTests: XCTestCase {
         defer { session.invalidateAndCancel() }
         let connection = Connection(name: "Question Fixture", host: "question.invalid", port: 8810)
         let client = CompanionClient(connection: connection, token: "fixture-only", session: session)
-        let message = makeQuestion()
+        var message = makeQuestion()
+        message.id = "caf\u{e9}+a&b"
         let target = try XCTUnwrap(PendingQuestionAnswer(pairingID: connection.id, threadID: "thread", message: message))
         let foreign = try XCTUnwrap(PendingQuestionAnswer(pairingID: "other-pairing", threadID: "thread", message: message))
         let currentPage = try JSONEncoder().encode(ThreadPage(messages: [message], hasMore: false))
@@ -233,6 +234,13 @@ final class PendingQuestionAnswerTests: XCTestCase {
         XCTAssertEqual(query?.first { $0.name == "around" }?.value, message.id)
         XCTAssertEqual(query?.first { $0.name == "limit" }?.value, "1")
         XCTAssertEqual(refresh.cachePolicy, .reloadIgnoringLocalCacheData)
+        for write in requests where write.httpMethod == "POST" {
+            let url = try XCTUnwrap(write.url)
+            let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            XCTAssertEqual(components.queryItems, [URLQueryItem(name: "expectedQuestionId", value: message.id)])
+            XCTAssertTrue(components.percentEncodedQuery?.contains("%2B") == true)
+            XCTAssertFalse(url.absoluteString.contains("my%20answer"))
+        }
     }
 
     private func makeQuestion() -> Message {
