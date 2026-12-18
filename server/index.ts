@@ -1444,6 +1444,14 @@ const PLUGIN_PATH_PARAMS = z.tuple([PLUGIN_SLUG]);
 const PLUGIN_ITEM_PATH_PARAMS = z.tuple([PLUGIN_SLUG, PLUGIN_SLUG]);
 
 const CLIENT_NONCE_SCHEMA = z.uuid().length(36).optional();
+const REPLY_MESSAGE_ID = z.string().max(200).regex(/^[\w-]+$/);
+const SCOPED_REPLY_BODY = z.object({
+  text: z.string().trim().min(1).max(65_536),
+  threadId: REPLY_MESSAGE_ID,
+  replyToId: REPLY_MESSAGE_ID,
+  expectedReplyLeafId: REPLY_MESSAGE_ID,
+  idempotencyKey: z.uuid(),
+}).strict();
 const CLIENT_NONCE_ERROR = "clientNonce must be a UUID";
 // Request schema for the explicit per-context send route.  Bodies are
 // untrusted input; the handler only ever sees parsed values.
@@ -3542,6 +3550,7 @@ const wireBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
     // Older hosts could accept a retained-thread send while dropping its comments.
     supportsFileComments: true,
     supportsScopedConversationActions: !placementRollbackReadOnly,
+    supportsScopedReplies: !placementRollbackReadOnly,
     avatarUrl: rest.avatarUrl ?? null,
     voices: rest.voices ?? null,
     // Which cloud computer this bot really uses, after the workspace default
@@ -17670,6 +17679,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return json(res, 400, { error: "body must be a JSON object" });
       }
+      const scopedReply = body.expectedReplyLeafId === undefined ? undefined : SCOPED_REPLY_BODY.safeParse(body);
+      if (scopedReply && !scopedReply.success) return json(res, 400, { error: "Invalid reply selection." });
       const rawText = String(body.text ?? "").trim();
       if (!rawText) return json(res, 400, { error: "text required" });
       const bot = store.bot(m[1]);
@@ -17782,6 +17793,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const deliver = async (): Promise<RouteReply> => {
         // Resolving inside replyOnce preserves the receipt of a send that
         // already succeeded before the user switched conversation versions.
+        if (scopedReply?.success && (
+          store.activeLeaf(expectedThreadId) !== scopedReply.data.expectedReplyLeafId
+          || bot.busy || providerReloadInProgress || updateDrain.active
+          || scopedConversationHasPendingSends(bot, scopedConversationActions.parkedSends())
+        )) {
+          return { status: 409, body: { error: "The conversation changed.\u00A0 Select the message again." } };
+        }
         const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
         const replyBase = promptWithReply(text, replyTo, cfg.profile?.name?.trim() || "User");
         const turnPrompt = comments.block ? `${replyBase}\n\n${comments.block}` : replyBase;
