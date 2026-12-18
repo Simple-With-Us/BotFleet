@@ -23,6 +23,83 @@ struct MacRecordingEditTests {
         return row
     }
 
+    private func task(_ id: String) throws -> BotTask {
+        let json = #"{"threadId":"\#(id)","title":"Sample","createdAt":1}"#
+        return try JSONDecoder().decode(BotTask.self, from: Data(json.utf8))
+    }
+
+    @Test func roomTaskCanPlayWithNoDocumentFeedbackRoute() throws {
+        let target = MacComposerTarget(generation: UUID(), address: .init(
+            host: .server(recordID: "host-record", hostID: "host", origin: origin),
+            destination: .room("room"), threadId: "task"
+        ))
+        var room = Room(id: "room", threadId: "main", name: "Sample", memberIds: ["bot"],
+                        defaultResponder: .init(kind: "member", botId: "bot"), bulletin: "",
+                        unread: false, createdAt: 1)
+        let row = recording()
+        let clip = try #require(MacSavedRecording(message: row, target: target))
+        var state = CompanionState()
+        state.messages["task"] = [row]
+        room.tasks = [try task("task")]
+        state.rooms = [room]
+        let current = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(current.message(for: clip, editing: false)?.id == "saved")
+        #expect(current.message(for: clip, editing: true)?.id == "saved")
+
+        room.tasks?[0].archivedAt = 2
+        state.rooms = [room]
+        let archived = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(archived.message(for: clip, editing: false)?.id == "saved")
+        #expect(archived.message(for: clip, editing: true) == nil)
+        room.tasks = []
+        state.rooms = [room]
+        #expect(MacRecordingTranscript(target: target, state: state) == nil)
+        room.tasks = [try task("task"), try task("task")]
+        state.rooms = [room]
+        #expect(MacRecordingTranscript(target: target, state: state) == nil)
+    }
+
+    @Test func editingRequiresAnActiveOrUnambiguousRecordingPath() throws {
+        let url = try #require(
+            Bundle.module.url(forResource: "bots-paged", withExtension: "json", subdirectory: "Fixtures")
+                ?? Bundle.module.url(forResource: "bots-paged", withExtension: "json")
+        )
+        var bot = try JSONDecoder().decode(Fleet.self, from: Data(contentsOf: url)).bots[0]
+        bot.id = "bot"
+        bot.hidden = false
+        bot.threadId = "conversation"
+        bot.tasks = [try task("conversation")]
+        let target = target()
+        let root = Message(id: "root", role: .user, kind: .text, at: 0)
+        var row = recording()
+        row.parentId = root.id
+        var sibling = Message(id: "sibling", role: .user, kind: .text, at: 2)
+        sibling.parentId = root.id
+        let clip = try #require(MacSavedRecording(message: row, target: target))
+        var state = CompanionState()
+        state.messages["conversation"] = [root, row, sibling]
+        bot.activeLeafId = sibling.id
+        state.bots = [bot]
+        let other = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(other.message(for: clip, editing: true) == nil)
+        #expect(other.message(for: clip, editing: false) == nil)
+        bot.activeLeafId = row.id
+        state.bots = [bot]
+        let active = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(active.message(for: clip, editing: true)?.id == row.id)
+
+        bot.threadId = "different"
+        state.bots = [bot]
+        let branched = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(branched.message(for: clip, editing: true) == nil)
+        #expect(branched.message(for: clip, editing: false)?.id == row.id)
+        state.messages["conversation"] = [root, row]
+        let retained = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(retained.message(for: clip, editing: true)?.id == row.id)
+        state.messages["conversation"] = [row, row]
+        #expect(MacRecordingTranscript(target: target, state: state) == nil)
+    }
+
     @Test func editorRequiresExactRecordedRowAndConnection() throws {
         let target = target()
         var row = recording()

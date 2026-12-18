@@ -76,10 +76,13 @@ public protocol MacSessionSourceProtocol: AnyObject {
     func stopActiveTurn() async
 }
 
+struct MacRecordingEditChanged: Error {}
+
 @MainActor
 public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var state: CompanionState = CompanionState() {
         didSet {
+            recordingTranscript = nil
             reconcileViewedThreadPick()
             reconcileComposerSelection()
             invalidateSkillReview()
@@ -4318,27 +4321,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return data
     }
 
+    private var recordingTranscript: MacRecordingTranscript?
+
     private func recordingRow(_ reference: MacSavedRecording, editing: Bool) -> Message? {
         let target = reference.target
         guard composerTarget == target, status.isConnected,
-              let route = documentFeedbackRoute(for: target) else { return nil }
-        if editing {
-            guard transcriptHarness(for: target) != nil else { return nil }
-            switch route.destination {
-            case .activeBot, .retainedBot:
-                guard let bot = activeBot, !MacThreadArchive.isArchived(threadId: target.threadId, of: bot) else { return nil }
-            case .room:
-                guard activeRoom?.tasks?.contains(where: {
-                    $0.threadId.utf8.elementsEqual(target.threadId.utf8) && $0.archivedAt != nil
-                }) != true else { return nil }
-            }
+              !editing || transcriptHarness(for: target) != nil else { return nil }
+        if recordingTranscript?.target != target {
+            recordingTranscript = MacRecordingTranscript(target: target, state: state)
         }
-        let scope: ConversationAttachment.TranscriptScope
-        switch route.destination {
-        case .activeBot: scope = .primary(activeLeafID: route.activeLeafID)
-        case .retainedBot, .room: scope = .roomOrRetained
-        }
-        return scope.currentMessage(reference.messageID, threadID: target.threadId, in: state)
+        return recordingTranscript?.message(for: reference, editing: editing)
     }
 
     func canEditRecording(_ edit: MacRecordingEdit, visit: UUID) -> Bool {
@@ -4349,7 +4341,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func saveRecordingEdit(_ edit: MacRecordingEdit, visit: UUID, correction: String, comment: String) async throws {
         let target = edit.reference.target
-        let changed = APIError.transport("The recording changed.\u{00A0} Reopen it to see the latest notes.")
+        let changed = MacRecordingEditChanged()
         guard !Task.isCancelled, canEditRecording(edit, visit: visit),
               let client = transcriptHarness(for: target) else { throw changed }
         let token = state.hydrationToken
