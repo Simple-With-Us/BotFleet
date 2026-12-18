@@ -1097,6 +1097,7 @@ export interface AppState {
  * demand at PAGE_SIZE each. */
 export const INITIAL_PAGE = 200;
 export const PAGE_SIZE = 200;
+export const FIRST_LOAD_TIMEOUT_MS = 30_000;
 
 const MAX_CONSUMED_QUEUE_IDS = 64;
 
@@ -1151,8 +1152,9 @@ export type Action =
    * thread.  The wrapper fetches the transcript on a cache miss; the
    * busy guard on switching is untouched. */
   | { type: "viewThread"; botId: string; threadId: string | null }
-  | { type: "threadTranscriptLoaded"; threadId: string; messages: Message[]; hasMore: boolean }
-  | { type: "threadTranscriptFailed"; threadId: string; error?: string }
+  | { type: "threadTranscriptLoaded"; botId: string; threadId: string; messages: Message[]; hasMore: boolean }
+  | { type: "threadTranscriptFailed"; botId: string; threadId: string; error?: string }
+  | { type: "retainedThreadLoadsCancelled" }
   | { type: "showRoutines"; routineId?: string }
   | { type: "showTeamMap" }
   | { type: "showSkillRecorder" }
@@ -1525,6 +1527,11 @@ function transcriptFromBotFrame(
   return incoming.every((message) => !currentIds.has(message.id)) ? incoming : undefined;
 }
 
+function ownsRetainedThread(state: AppState, botId: string, threadId: string): boolean {
+  const bot = state.bots.find((candidate) => candidate.id === botId);
+  return Boolean(bot && bot.threadId !== threadId && bot.tasks?.some((task) => task.threadId === threadId));
+}
+
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
     case "hydrate": {
@@ -1624,6 +1631,7 @@ export function reducer(state: AppState, action: Action): AppState {
     case "threadTranscriptLoaded": {
       const loadingThread = { ...state.loadingThread };
       delete loadingThread[action.threadId];
+      if (!ownsRetainedThread(state, action.botId, action.threadId)) return { ...state, loadingThread };
       // Frames that landed in the cache while the page was in flight are
       // newer than anything the page holds; keep them after the page.
       const existing = state.threadTranscripts[action.threadId];
@@ -1644,6 +1652,7 @@ export function reducer(state: AppState, action: Action): AppState {
       if (!state.loadingThread[action.threadId]) return state;
       const loadingThread = { ...state.loadingThread };
       delete loadingThread[action.threadId];
+      if (!ownsRetainedThread(state, action.botId, action.threadId)) return { ...state, loadingThread };
       return {
         ...state,
         loadingThread,
@@ -1653,6 +1662,8 @@ export function reducer(state: AppState, action: Action): AppState {
         },
       };
     }
+    case "retainedThreadLoadsCancelled":
+      return { ...state, loadingThread: {} };
     case "showRoutines":
       return {
         ...state,
@@ -2938,19 +2949,63 @@ export async function fetchConnectedAppsInventory(): Promise<ConnectedAppsInvent
 export async function api(path: string, init?: RequestInit): Promise<any> {
   const method = (init?.method ?? "GET").toUpperCase();
   const retryable = method === "GET" || method === "HEAD";
+  const signal = init?.signal;
   let lastError: Error | null = null;
   for (let attempt = 0; attempt < (retryable ? 2 : 1); attempt++) {
-    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 200));
+    signal?.throwIfAborted();
+    if (attempt > 0) {
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, 200);
+        signal?.addEventListener("abort", finish, { once: true });
+      });
+      signal?.throwIfAborted();
+    }
     const res = await fetch(path, {
       headers: { "content-type": "application/json" },
       ...init,
     });
+    signal?.throwIfAborted();
     const body = await res.json().catch(() => ({}));
+    signal?.throwIfAborted();
     if (res.ok) return body;
     lastError = new ApiError(body.error ?? `${res.status} ${res.statusText}`, body, res.status);
     if (res.status !== 502) break;
   }
   throw lastError ?? new Error("request failed");
+}
+
+/** Limit the whole load, including the body and any HTTP retry. */
+function beginFirstLoad(timeoutMessage: string) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(new Error(timeoutMessage)), FIRST_LOAD_TIMEOUT_MS);
+  return {
+    signal,
+    async request(path: string) {
+      signal.throwIfAborted();
+      let abort = () => {};
+      const cancelled = new Promise<never>((_, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      try {
+        // Close the commit path even if a transport does not settle on abort.
+        return await Promise.race([api(path, { signal }), cancelled]);
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    },
+    finish() { clearTimeout(timer); },
+    cancel() {
+      clearTimeout(timer);
+      controller.abort();
+    },
+  };
 }
 
 /** One row per mapped credential, as `GET /api/infisical/status` returns it
@@ -3185,7 +3240,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /** Browsed-thread transcript fetches in flight, by threadId.  The
    * reducer's loadingThread flag cannot guard this on its own: the
    * wrapper runs before the render that would publish the flag. */
-  const threadFetchInFlight = useRef(new Set<string>());
+  const threadFetchInFlight = useRef(new Map<string, { botId: string; load: ReturnType<typeof beginFirstLoad> }>());
+  const cancelRetainedThreadLoads = useCallback((resetLoading = false) => {
+    const pending = threadFetchInFlight.current;
+    if (!pending.size) return;
+    for (const { load } of pending.values()) load.cancel();
+    pending.clear();
+    if (resetLoading) rawDispatch({ type: "retainedThreadLoadsCancelled" });
+  }, []);
   const deltaFlush = useRef<number | null>(null);
   const clearStream = (threadId: string) => {
     // Drop the thread's un-flushed deltas too: the settled message that
@@ -3985,37 +4047,46 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           break;
         }
         case "viewThread": {
-          const threadId = action.threadId;
+          const { botId, threadId } = action;
           if (!threadId) break;
           const current = stateRef.current;
-          const bot = current.bots.find((candidate) => candidate.id === action.botId);
           // Only a retained, non-active thread needs its own page; the
           // active thread already lives on the bot.  Reading never
           // consults busy — that guard stays on switching alone.  The
           // ownership check mirrors the reducer: a thread the bot does
           // not list is never fetched or cached from here.
-          if (!bot || bot.threadId === threadId) break;
-          if (!(bot.tasks ?? []).some((task) => task.threadId === threadId)) break;
-          if (current.threadTranscripts[threadId] || threadFetchInFlight.current.has(threadId)) break;
-          threadFetchInFlight.current.add(threadId);
-          api(`/api/threads/${encodeURIComponent(threadId)}/messages?limit=${INITIAL_PAGE}`)
-            .then((page: { messages?: Message[]; hasMore?: boolean }) =>
+          if (!ownsRetainedThread(current, botId, threadId) || current.threadTranscripts[threadId]) break;
+          const pending = threadFetchInFlight.current.get(threadId);
+          if (pending?.botId === botId) break;
+          pending?.load.cancel();
+          const load = beginFirstLoad("Loading this conversation timed out.\u00A0 Open it again to retry.");
+          threadFetchInFlight.current.set(threadId, { botId, load });
+          const isCurrent = () => threadFetchInFlight.current.get(threadId)?.load === load;
+          load.request(`/api/threads/${encodeURIComponent(threadId)}/messages?limit=${INITIAL_PAGE}`)
+            .then((page: { messages?: Message[]; hasMore?: boolean }) => {
+              if (!isCurrent() || load.signal.aborted) return;
               rawDispatch({
                 type: "threadTranscriptLoaded",
+                botId,
                 threadId,
                 messages: page?.messages ?? [],
                 hasMore: page?.hasMore === true,
-              }),
-            )
+              });
+            })
             .catch((error) => {
+              if (!isCurrent()) return;
               rawDispatch({
                 type: "threadTranscriptFailed",
+                botId,
                 threadId,
                 error: error instanceof Error ? error.message : String(error),
               });
-              showError(error);
+              if (ownsRetainedThread(stateRef.current, botId, threadId)) showError(error);
             })
-            .finally(() => threadFetchInFlight.current.delete(threadId));
+            .finally(() => {
+              load.finish();
+              if (isCurrent()) threadFetchInFlight.current.delete(threadId);
+            });
           break;
         }
         case "loadEarlier": {
@@ -4054,17 +4125,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // ── initial load + SSE fold ──────────────────────────────────────────
   useEffect(() => {
     let alive = true;
-    const loadAll = async (botEpochAtFetch: Record<string, number>, groupEpochAtFetch: Record<string, number>) => {
+    const loadAll = async (
+      load: ReturnType<typeof beginFirstLoad>,
+      botEpochAtFetch: Record<string, number>,
+      groupEpochAtFetch: Record<string, number>,
+    ) => {
+      const isCurrent = () => alive && !load.signal.aborted;
       const requests = [
         {
           label: "bots",
-          request: api(`/api/bots?messages=${INITIAL_PAGE}`).then(({ bots, groups, computerControl }) => {
-            if (!alive) return;
+          request: load.request(`/api/bots?messages=${INITIAL_PAGE}`).then(({ bots, groups, computerControl }) => {
+            if (!isCurrent()) return;
             const overlays: Record<string, BotUpdatePatch> = {};
             for (const bot of bots ?? []) {
               const overlay = botPatchQueue.overlayFor(bot.id);
               if (Object.keys(overlay).length) overlays[bot.id] = overlay;
             }
+            cancelRetainedThreadLoads();
             rawDispatch({
               type: "hydrate",
               bots,
@@ -4078,36 +4155,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         },
         {
           label: "engines",
-          request: api("/api/instances")
-            .then(({ instances, describedAt }) => alive && rawDispatch({ type: "instances", instances, describedAt })),
+          request: load.request("/api/instances")
+            .then(({ instances, describedAt }) => isCurrent() && rawDispatch({ type: "instances", instances, describedAt })),
         },
         {
           label: "settings",
-          request: api("/api/config")
-            .then((config) => alive && rawDispatch({ type: "configStatus", config })),
+          request: load.request("/api/config")
+            .then((config) => isCurrent() && rawDispatch({ type: "configStatus", config })),
         },
         {
           label: "routines",
-          request: api("/api/routines")
-            .then(({ routines, runs }) => alive && rawDispatch({ type: "routinesHydrated", routines, runs })),
+          request: load.request("/api/routines")
+            .then(({ routines, runs }) => isCurrent() && rawDispatch({ type: "routinesHydrated", routines, runs })),
         },
         {
           label: "webhooks",
-          request: api("/api/webhooks").then(
+          request: load.request("/api/webhooks").then(
             ({ webhooks, attempts, ingress }) =>
-              alive && rawDispatch({ type: "webhooksHydrated", webhooks, attempts: attempts ?? [], ingress }),
+              isCurrent() && rawDispatch({ type: "webhooksHydrated", webhooks, attempts: attempts ?? [], ingress }),
           ),
         },
         {
           label: "resource triggers",
-          request: api("/api/resource-triggers")
-            .then(({ triggers }) => alive && rawDispatch({ type: "resourceTriggersHydrated", triggers: triggers ?? [] })),
+          request: load.request("/api/resource-triggers")
+            .then(({ triggers }) => isCurrent() && rawDispatch({ type: "resourceTriggersHydrated", triggers: triggers ?? [] })),
         },
         // Background jobs: the full set, so a reconnect that could not
         // replay the frames it missed is right again at once.
         {
           label: "jobs",
-          request: api("/api/jobs").then(({ jobs }) => alive && rawDispatch({ type: "jobsHydrated", jobs: jobs ?? [] })),
+          request: load.request("/api/jobs").then(({ jobs }) => isCurrent() && rawDispatch({ type: "jobsHydrated", jobs: jobs ?? [] })),
         },
       ];
       await runHydrationRequests(requests);
@@ -4119,50 +4196,57 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     // a late hydrate can overwrite a newer event, or an event can land between
     // an eager request and the stream opening and disappear entirely.
     let hydrated = false;
-    let hydrating = false;
+    let hydrationLoad: ReturnType<typeof beginFirstLoad> | null = null;
     let hydrationFailed = false;
     let hydrationRetryAttempts = 0;
     let hydrationRetry: ReturnType<typeof setTimeout> | null = null;
     let rehydrateRequested = false;
     const pendingFrames: any[] = [];
     let handleFrame: (frame: any) => void;
-    const hydrate = () => {
-      if (hydrating) {
-        // A second non-resumable hello means this snapshot may have started
-        // before another connection gap. Run one more after it settles.
-        rehydrateRequested = true;
+    const hydrate = (supersede = false) => {
+      if (!alive) return;
+      if (hydrationLoad) {
+        // A new connection gap invalidates the snapshot already in flight.
+        if (supersede) {
+          rehydrateRequested = true;
+          hydrationLoad.cancel();
+        }
         return;
       }
       if (hydrationRetry) {
         clearTimeout(hydrationRetry);
         hydrationRetry = null;
       }
-      hydrating = true;
+      const load = beginFirstLoad("Refreshing saved data timed out.");
+      hydrationLoad = load;
       hydrated = false;
       rawDispatch({ type: "hydrationStarted" });
       const botEpochAtFetch = { ...stateRef.current.botEpoch };
       const groupEpochAtFetch = { ...stateRef.current.groupEpoch };
-      void loadAll(botEpochAtFetch, groupEpochAtFetch)
+      void loadAll(load, botEpochAtFetch, groupEpochAtFetch)
         .then(() => {
+          if (!alive || load.signal.aborted) return;
           hydrationFailed = false;
           hydrationRetryAttempts = 0;
           rawDispatch({ type: "hydrationReady" });
         })
         .catch((error) => {
-          if (!alive) return;
+          if (!alive || rehydrateRequested) return;
           hydrationFailed = true;
           const retryDelays = [1_000, 3_000, 10_000] as const;
           const delay = retryDelays[hydrationRetryAttempts++] ?? null;
+          const reason = load.signal.aborted ? load.signal.reason : error;
           rawDispatch({
             type: "hydrationFailed",
-            message: error instanceof Error ? error.message : "Could not refresh saved data.",
+            message: reason instanceof Error ? reason.message : "Could not refresh saved data.",
             retryAt: delay === null ? null : Date.now() + delay,
           });
           if (delay !== null) hydrationRetry = setTimeout(hydrate, delay);
         })
         .finally(() => {
+          load.finish();
           if (!alive) return;
-          hydrating = false;
+          hydrationLoad = null;
           if (rehydrateRequested) {
             rehydrateRequested = false;
             hydrate();
@@ -4385,6 +4469,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       }
     };
     es.onmessage = (raw) => {
+      if (!alive) return;
       let frame: any;
       try {
         frame = JSON.parse(raw.data);
@@ -4398,6 +4483,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         if (frame.resumed !== true) {
           documentFeedback.reconnect();
           threadArchive.reset();
+          cancelRetainedThreadLoads(true);
           // The events missed while disconnected are not coming back over the
           // stream: an open Trajectory tab re-reads its thread's log.
           publishRuntimeGap();
@@ -4416,7 +4502,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           // fetch (and later pushes) are not discarded as "older".
           rawDispatch({ type: "instancesOrderReset" });
         }
-        if (shouldHydrateAfterHello(frame.resumed === true, hydrationFailed)) hydrate();
+        if (shouldHydrateAfterHello(frame.resumed === true, hydrationFailed)) hydrate(frame.resumed !== true);
         return;
       }
       if (hydrated) handleFrame(frame);
@@ -4424,13 +4510,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
     return () => {
       alive = false;
+      hydrationLoad?.cancel();
+      cancelRetainedThreadLoads();
       documentFeedback.reconnect();
       threadArchive.reset();
       clearTimeout(hydrationFallback);
       if (hydrationRetry) clearTimeout(hydrationRetry);
       es.close();
     };
-  }, [documentFeedback, threadArchive]);
+  }, [cancelRetainedThreadLoads, documentFeedback, threadArchive]);
 
   // Re-probe the engines on demand. A CLI installed while the app is running
   // is invisible until something asks again — the setup screens expose this

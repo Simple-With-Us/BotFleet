@@ -1514,6 +1514,7 @@ describe("browsing a retained thread while the bot works", () => {
     let state = reducer(open, { type: "viewThread", botId: "worker", threadId: "thread-b" });
     state = reducer(state, {
       type: "threadTranscriptLoaded",
+      botId: "worker",
       threadId: "thread-b",
       messages: [message("b1")],
       hasMore: false,
@@ -1545,6 +1546,7 @@ describe("browsing a retained thread while the bot works", () => {
     let state = reducer(open, { type: "viewThread", botId: "worker", threadId: "thread-b" });
     state = reducer(state, {
       type: "threadTranscriptLoaded",
+      botId: "worker",
       threadId: "thread-b",
       messages: [message("b2")],
       hasMore: true,
@@ -1600,8 +1602,8 @@ describe("browsing a retained thread while the bot works", () => {
   it("records a failed page so the view stops refetching, and clears it on an explicit reopen", () => {
     let state = reducer(open, { type: "viewThread", botId: "worker", threadId: "thread-b" });
     // a failure for a thread that is not loading is ignored
-    expect(reducer(state, { type: "threadTranscriptFailed", threadId: "thread-x" })).toBe(state);
-    state = reducer(state, { type: "threadTranscriptFailed", threadId: "thread-b", error: "boom" });
+    expect(reducer(state, { type: "threadTranscriptFailed", botId: "worker", threadId: "thread-x" })).toBe(state);
+    state = reducer(state, { type: "threadTranscriptFailed", botId: "worker", threadId: "thread-b", error: "boom" });
     // no cache and no loading flag, but the error stays so the view
     // effect holds instead of redispatching viewThread in a loop
     expect(state.threadTranscripts["thread-b"]).toBeUndefined();
