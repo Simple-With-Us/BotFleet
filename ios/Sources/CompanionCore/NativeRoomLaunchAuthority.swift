@@ -15,6 +15,13 @@ struct NativeRoomLaunchAuthority: Sendable {
 final class NativeRoomInvocationLifetime: Sendable {
     let promptGate = NativeRoomPromptGate()
     private let processes = OSAllocatedUnfairLock(initialState: [UUID: NativeRoomProcess]())
+    private let replyRoute = OSAllocatedUnfairLock<NativeEngineRoute?>(initialState: nil)
+
+    var completedRoute: NativeEngineRoute? { replyRoute.withLock { $0 } }
+
+    func recordCompletedRoute(_ route: NativeEngineRoute) {
+        replyRoute.withLock { $0 = route }
+    }
 
     func track(_ session: EngineProcessSession) -> EngineProcessSession {
         let id = UUID()
