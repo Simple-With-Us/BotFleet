@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { GroupDefaultResponder, GroupRecord } from "./store.ts";
 
-const id = z.string().regex(/^[\w-]+$/);
+const id = z.string().max(128).regex(/^[\w-]+$/);
 const roomIdentity = { threadId: id, createdAt: z.number().int().nonnegative() };
 const responder = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("member"), botId: id }),
@@ -9,12 +9,15 @@ const responder = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("mentions") }),
 ]);
 const nameWithoutNul = z.string().refine((value) => !value.includes("\0"));
+// Allow longer names from legacy project imports to be replaced while
+// keeping the current limit for new names.
+const MAX_EXPECTED_ROOM_NAME_LENGTH = 16_384;
 
 export const scopedRoomEditSchema = z.strictObject({
   roomEdit: z.union([
     z.strictObject({
       ...roomIdentity,
-      expectedName: nameWithoutNul,
+      expectedName: z.string().max(MAX_EXPECTED_ROOM_NAME_LENGTH).pipe(nameWithoutNul),
       name: nameWithoutNul.pipe(z.string().min(1).max(100).refine((value) => value === value.trim())),
     }),
     z.strictObject({
@@ -26,7 +29,7 @@ export const scopedRoomEditSchema = z.strictObject({
   ]),
 });
 
-type RoomEdit = z.output<typeof scopedRoomEditSchema>["roomEdit"];
+export type RoomEdit = z.infer<typeof scopedRoomEditSchema>["roomEdit"];
 type CurrentRoom = Pick<GroupRecord, "threadId" | "createdAt" | "name" | "memberIds" | "defaultResponder">;
 type RoomEditResult =
   | { ok: true; patch: { name: string } | { defaultResponder: GroupDefaultResponder } }

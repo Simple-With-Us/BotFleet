@@ -2,6 +2,7 @@
 // import, deletion, and the LIKE search used by /api/search.
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { DATA_DIR } from "./config.ts";
@@ -202,6 +203,51 @@ describe("message-db", () => {
     writeFileSync(legacy("fu-legacy"), JSON.stringify([msg("a", "from file", { role: "bot" }), msg("b", "file ask")]));
     expect(firstUserText("fu-legacy", legacy("fu-legacy"))).toBe("file ask");
     expect(firstUserText("fu-empty", legacy("fu-empty"))).toBeNull();
+  });
+
+  it("finds old pending room requests on cold threads without reading non-option payloads", () => {
+    const threadId = "cold-room";
+    const card = { title: "Approval needed", subtitle: "Review", options: ["Allow", "Deny"], requestId: "ask-1" };
+    const pending = msg("pending", "", { role: "bot", kind: "options", card });
+    insertMessage(threadId, pending);
+    insertMessage(threadId, msg("no-request", "", { kind: "options", card: { ...card, requestId: "" } }));
+    insertMessage(threadId, msg("no-card", "", { kind: "options" }));
+    for (let i = 0; i < 250; i++) insertMessage(threadId, msg(`recent-${i}`, "recent chat"));
+
+    const database = new DatabaseSync(join(DATA_DIR, "messages.db"));
+    try {
+      // Reading or parsing any ordinary payload would hit this malformed row.
+      database.prepare("UPDATE messages SET json = ? WHERE thread_id = ? AND id = ?").run("{", threadId, "recent-249");
+    } finally {
+      database.close();
+    }
+    const store = new Store(selection);
+    expect(store.threadIsCachedForTests(threadId)).toBe(false);
+    expect(store.hasPendingRoomRequest(threadId)).toBe(true);
+    updateMessage(threadId, { ...pending, card: { ...card, answered: "allow" } });
+    expect(store.hasPendingRoomRequest(threadId)).toBe(false);
+    expect(store.threadIsCachedForTests(threadId)).toBe(false);
+  });
+
+  it("reads both legacy room transcript shapes without importing or overriding SQLite", () => {
+    const card = { title: "Question", subtitle: "Review", options: ["Yes", "No"], requestId: "ask-1" };
+    const pending = msg("pending", "", { role: "bot", kind: "options", card });
+    writeFileSync(legacy("flat-room"), JSON.stringify([null, pending]));
+    writeFileSync(legacy("branched-room"), JSON.stringify({ activeLeafId: "ignored", messages: [
+      { ...pending, card: { ...card, dismissed: true } },
+      msg("ignored", "", { kind: "text", card }),
+    ] }));
+    writeFileSync(legacy("invalid-room"), JSON.stringify({ messages: "invalid" }));
+    const store = new Store(selection);
+
+    expect(store.hasPendingRoomRequest("flat-room")).toBe(true);
+    expect(store.hasPendingRoomRequest("branched-room")).toBe(false);
+    expect(store.hasPendingRoomRequest("invalid-room")).toBe(false);
+    expect(store.hasPendingRoomRequest("empty-room")).toBe(false);
+    expect(store.threadIsCachedForTests("flat-room")).toBe(false);
+    expect(hasThreadRows("flat-room")).toBe(false);
+    insertMessage("flat-room", msg("db-text", "SQLite owns the thread"));
+    expect(store.hasPendingRoomRequest("flat-room")).toBe(false);
   });
 
   it("ranks only the requested threads by written text time, with stable ties", () => {

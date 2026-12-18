@@ -3618,6 +3618,10 @@ function publicGroupMemberIds(group: GroupRecord): string[] {
     : group.memberIds.filter((id) => store.bot(id));
 }
 
+function channelTaskBlocked(group: GroupRecord): boolean {
+  return groupIsWorking(group) || store.groupTasks(group.id).some((task) => store.hasPendingRoomRequest(task.threadId));
+}
+
 function publicGroupState(group: GroupRecord) {
   const tasks = group.dm ? undefined : store.groupTasks(group.id).map(wireGroupTask);
   return {
@@ -3626,6 +3630,7 @@ function publicGroupState(group: GroupRecord) {
     supportsFileComments: true,
     supportsScopedMessagePins: true,
     supportsScopedRoomEdits: group.dm ? undefined : true,
+    roomEditsBlocked: group.dm ? undefined : channelTaskBlocked(group),
     working: groupIsWorking(group),
     workingThreadIds: [...new Set(Array.from(groupTurnOperations.get(group.id) ?? [], (operation) => operation.threadId))],
     ...(tasks ? { tasks } : {}),
@@ -3666,6 +3671,12 @@ const groupWithThread = (group: GroupRecord) => {
   };
 };
 
+// The relevant request can be in a different task or outside the visible page.
+function publishRoomRequestState(threadId: string): void {
+  const group = store.groupByThread(threadId);
+  if (group && !group.dm) broadcast({ kind: "group", group: publicGroupState(group) });
+}
+
 // The store tells us what it wrote; this is the ONE place that turns those
 // into SSE frames. No mutation path can persist without emitting — the
 // property holds by construction, not by every call site remembering to
@@ -3676,14 +3687,17 @@ store.onChange((change) => {
   switch (change.type) {
     case "message":
       broadcast({ kind: "message", threadId: change.threadId, message: change.message });
+      if (change.message.kind === "options") publishRoomRequestState(change.threadId);
       break;
     case "messages":
       // A bulk copy (a merge) writes a whole transcript at once, so it
       // arrives as one frame instead of thousands of single-message ones.
       broadcast({ kind: "messages", threadId: change.threadId, messages: change.messages });
+      if (change.messages.some((message) => message.kind === "options")) publishRoomRequestState(change.threadId);
       break;
     case "message.patch":
       broadcast({ kind: "message.patch", threadId: change.threadId, message: change.message });
+      if (change.message.kind === "options" || change.roomRequestChanged) publishRoomRequestState(change.threadId);
       break;
     case "thread":
       activeTurnOwners.fenceSettledDispatch(change.threadId);
@@ -15978,17 +15992,6 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     }
 
     // ── channel tasks: separate conversations for the same team ────────
-    const channelTaskBlocked = (group: GroupRecord) =>
-      groupIsWorking(group) ||
-      store.groupTasks(group.id).some((task) =>
-        store.messagesFor(task.threadId).some(
-          (message) =>
-            message.kind === "options" &&
-            message.card?.requestId &&
-            !message.card.answered &&
-            !message.card.dismissed,
-        ),
-      );
 
     m = path.match(/^\/api\/groups\/([\w-]+)\/tasks$/);
     if (m && method === "POST") {
@@ -16150,6 +16153,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           },
         );
         if (!checked.ok) return json(res, checked.status, { error: checked.error });
+        // This synchronous write keeps the non-DM room and its roster
+        // unchanged, so normalization preserves the validated responder.
         const group = store.patchGroup(existing.id, checked.patch);
         if (!group) return json(res, 404, { error: "no such room" });
         return json(res, 200, { group: publicGroupState(group) });

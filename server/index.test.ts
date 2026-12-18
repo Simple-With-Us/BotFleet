@@ -1774,7 +1774,7 @@ describe("harness HTTP API", () => {
     const state = (await api("GET", "/api/bots?messages=0")).body;
     for (const [id, status, supported] of [["test-dm", 400, false], ["test-stranded-room", 409, true]] as const) {
       const room = state.groups.find((group: { id: string }) => group.id === id);
-      if (supported) expect(room.supportsScopedRoomEdits).toBe(true);
+      if (supported) expect(room).toMatchObject({ supportsScopedRoomEdits: true, roomEditsBlocked: true });
       else expect(room).not.toHaveProperty("supportsScopedRoomEdits");
       const result = await api("PATCH", `/api/groups/${id}`, {
         roomEdit: { threadId: room.threadId, createdAt: room.createdAt, expectedName: room.name, name: "Blocked" },
@@ -1828,16 +1828,17 @@ describe("harness HTTP API", () => {
     const roomEdit = { threadId: room.threadId, createdAt: room.createdAt, expectedName: "Before", name: "After" };
     const stream = await openSse(`${BASE}/api/events`);
     try {
-      expect(room.supportsScopedRoomEdits).toBe(true);
+      expect(room).toMatchObject({ supportsScopedRoomEdits: true, roomEditsBlocked: false });
       expect((await api("PATCH", path, { roomEdit, bulletin: "Mixed patch" })).status).toBe(400);
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, name: "Bad\0Name" } })).status).toBe(400);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, expectedName: "x".repeat(16_385) } })).status).toBe(400);
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, createdAt: room.createdAt + 1 } })).status).toBe(409);
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, threadId: "stale-thread" } })).status).toBe(409);
       const accepted = await api("PATCH", path, { roomEdit });
       expect(accepted.status).toBe(200);
       expect(accepted.body.group).toMatchObject({ name: "After", defaultResponder: room.defaultResponder });
       const frame = await stream.until((frame) => frame.kind === "group" && frame.group.id === room.id && frame.group.name === "After");
-      expect(frame.group.supportsScopedRoomEdits).toBe(true);
+      expect(frame.group).toMatchObject({ supportsScopedRoomEdits: true, roomEditsBlocked: false });
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, name: "Late write" } })).status).toBe(409);
       const state = (await api("GET", "/api/bots?messages=0")).body;
       expect(state.groups.find((group: { id: string }) => group.id === room.id)).toMatchObject({ name: "After", bulletin: "" });
@@ -1874,6 +1875,15 @@ describe("harness HTTP API", () => {
       expect((await api("PATCH", path, { roomEdit: { ...roomEdit, defaultResponder: { kind: "everyone" } } })).status).toBe(409);
       const state = (await api("GET", "/api/bots?messages=0")).body;
       expect(state.groups.find((group: { id: string }) => group.id === room.id).defaultResponder).toEqual(roomEdit.defaultResponder);
+      let expectedDefaultResponder = changed.body.group.defaultResponder;
+      for (const kind of ["everyone", "mentions"]) {
+        const updated = await api("PATCH", path, {
+          roomEdit: { ...roomEdit, expectedDefaultResponder, defaultResponder: { kind } },
+        });
+        expect(updated.status).toBe(200);
+        expect(updated.body.group.defaultResponder).toEqual({ kind });
+        expectedDefaultResponder = updated.body.group.defaultResponder;
+      }
     } finally {
       await api("DELETE", path);
       for (const bot of [first, second]) await api("DELETE", `/api/bots/${bot.id}`);
@@ -2616,9 +2626,16 @@ describe("harness HTTP API", () => {
       await stream.until((frame) => frame.kind === "group" && frame.group?.id === created.body.group.id);
 
       // an explicit name wins over the team name, and the folder is optional
-      const named = await api("POST", "/api/teams/import?mode=project&room=Client%20XY%20-%20Ads", exported.body);
-      expect(named.body.group).toMatchObject({ name: "Client XY - Ads" });
+      const importedName = `Client XY - ${"Ads and creative ".repeat(7).trimEnd()}`;
+      const named = await api("POST", `/api/teams/import?mode=project&room=${encodeURIComponent(importedName)}`, exported.body);
+      expect(named.body.group).toMatchObject({ name: importedName });
       expect(named.body.group.cwd).toBeUndefined();
+      const { id, threadId, createdAt } = named.body.group;
+      const renamed = await api("PATCH", `/api/groups/${id}`, {
+        roomEdit: { threadId, createdAt, expectedName: importedName, name: "Client XY - Ads" },
+      });
+      expect(renamed.status).toBe(200);
+      expect(renamed.body.group.name).toBe("Client XY - Ads");
 
       for (const room of [created.body.group, named.body.group]) {
         expect((await api("DELETE", `/api/groups/${room.id}`)).status).toBe(200);
@@ -4665,16 +4682,24 @@ describe("harness HTTP API", () => {
     // busyBotId lives in memory only, so a card that outlives its turn (or the
     // process) has no speaker. The room must still be answerable: a pending
     // approval takes over the composer, so a dead end locks the room for good.
-    const answered = await api("POST", "/api/threads/test-stranded-room-thread/respond", {
-      requestId: "stranded-request",
-      behavior: "allow",
-    });
-    expect(answered.status).toBe(200);
-    expect(answered.body).toEqual({ ok: true, outcome: "unavailable" });
+    const stream = await openSse(`${BASE}/api/events`);
+    try {
+      const answered = await api("POST", "/api/threads/test-stranded-room-thread/respond", {
+        requestId: "stranded-request",
+        behavior: "allow",
+      });
+      expect(answered.status).toBe(200);
+      expect(answered.body).toEqual({ ok: true, outcome: "unavailable" });
+      const update = await stream.until((frame) => frame.kind === "group" && frame.group.id === "test-stranded-room");
+      expect(update.group.roomEditsBlocked).toBe(false);
+    } finally {
+      stream.close();
+    }
 
     const room = (await api("GET", "/api/bots")).body.groups.find(
       (group: { id: string }) => group.id === "test-stranded-room",
     );
+    expect(room.roomEditsBlocked).toBe(false);
     const card = room.messages.find((message: { id: string }) => message.id === "stranded-card").card;
     expect(card.dismissed).toBe(true);
     expect(card.answered).toBe("unavailable");
@@ -5871,7 +5896,7 @@ describe("harness HTTP API", () => {
       // and structural guards therefore cannot see a false idle window.
       const immediate = (await api("GET", "/api/bots?messages=0")).body;
       expect(immediate.groups.find((group: { id: string }) => group.id === room.id))
-        .toMatchObject({ working: true, workingThreadIds: [room.threadId] });
+        .toMatchObject({ working: true, workingThreadIds: [room.threadId], roomEditsBlocked: true });
       expect((await api("POST", `/api/groups/${room.id}/tasks`, { title: "Too soon" })).status).toBe(409);
       expect((await api("PATCH", `/api/groups/${room.id}`, { memberIds: [first.id] })).status).toBe(409);
       expect((await api("PATCH", `/api/groups/${room.id}`, {
