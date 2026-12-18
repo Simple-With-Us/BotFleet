@@ -17,6 +17,13 @@ struct MacConversationTranscriptView: View {
     @State private var loadingPin: Task<Void, Never>?
     @State private var pinContext: PinContext?
     @State private var pinLoadFailed = false
+    @State private var replyRequest: HostedReplyRequest?
+
+    private struct HostedReplyRequest: Identifiable {
+        let composer: MacSession.ComposerTarget
+        let reply: HostedMessageReply
+        var id: String { reply.id }
+    }
 
     private struct PinContext: Identifiable {
         let pin: MacMessagePinAnchor
@@ -45,6 +52,11 @@ struct MacConversationTranscriptView: View {
             }
             .sheet(item: $imagePreview) { request in
                 MacConversationImageGallery(request: request)
+            }
+            .sheet(item: $replyRequest) { request in
+                HostedReplySheet(target: request.reply) { text, requestID in
+                    try await session.sendHostedReply(text, to: request.reply, in: request.composer, requestID: requestID)
+                }
             }
             .sheet(item: $pinContext) { context in
                 if messagePin == context.pin {
@@ -100,6 +112,7 @@ struct MacConversationTranscriptView: View {
                 }
         } else {
             let items = groupActivityRuns(messages)
+            let replyIndex = session.hostedReplyIndex(for: target)
             let messageIndices = Dictionary(
                 messages.enumerated().map { ($1.id, $0) },
                 uniquingKeysWith: { first, _ in first }
@@ -124,6 +137,7 @@ struct MacConversationTranscriptView: View {
                                     }
                                     transcriptRow(
                                         item,
+                                        replyIndex: replyIndex,
                                         messageIndices: messageIndices,
                                         projection: projection,
                                         versionGroups: versionGroups
@@ -378,6 +392,7 @@ struct MacConversationTranscriptView: View {
     @ViewBuilder
     private func transcriptRow(
         _ item: TranscriptItem,
+        replyIndex: HostedMessageReply.Index?,
         messageIndices: [String: Int],
         projection: MacConversationProjection,
         versionGroups: MacVersionGroups
@@ -439,6 +454,11 @@ struct MacConversationTranscriptView: View {
                 actionContext: context,
                 onConversationAction: { action in
                     Task { await session.performConversationAction(action, context: context, target: target) }
+                },
+                hostedReply: replyIndex?.target(for: message),
+                onHostedReply: { reply in
+                    guard session.isCurrentHostedReply(reply, in: target) else { return }
+                    replyRequest = HostedReplyRequest(composer: target, reply: reply)
                 }
             )
         }
