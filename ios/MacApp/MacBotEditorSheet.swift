@@ -22,6 +22,7 @@ struct MacBotEditorSheet: View {
     @State private var cwd: String
     @State private var isSaving = false
     @State private var isShowingSkills = false
+    @State private var canEditNativeModel = false
     @State private var failure: String?
 
     let target: MacBotEditorTarget
@@ -98,73 +99,88 @@ struct MacBotEditorSheet: View {
                             }
                         }
                     }
-                    Section("Model") {
-                        if let active = target.bot?.activeModelSelection,
-                           active != target.bot?.modelSelection {
-                            // The harness may have moved the bot onto
-                            // another model, and the person should see which
-                            // one is running rather than only the one saved.
-                            Label("Running \(active.model) now", systemImage: "bolt.horizontal.circle")
-                                .font(.callout)
+                    if target.isNative {
+                        Section("Model on This Mac") {
+                            LabeledContent("Engine", value: primaryModel.instanceId)
+                            if canEditNativeModel {
+                                TextField("Model ID", text: $primaryModel.model)
+                                    .help("Use a model supported by this engine on your Mac.")
+                            } else {
+                                LabeledContent("Saved Model", value: primaryModel.model)
+                            }
+                            Text("Connect to a server to manage fallbacks, permissions, computers, voice and skills.")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        MacModelSelectionFields(
-                            selection: $primaryModel,
-                            roster: session.modelInstances
-                        )
-                        MacTokenCeilingField(
-                            title: "Limit Input Tokens",
-                            help: "The most tokens this bot may read in one turn.",
-                            tokens: $primaryModel.contextCap
-                        )
-                        MacTokenCeilingField(
-                            title: "Limit Output Tokens",
-                            help: "The most tokens this bot may write in one turn.",
-                            tokens: $primaryModel.maxOutputTokens
-                        )
-                    }
-                    ForEach(modelFallbacks.indices, id: \.self) { index in
-                        Section("Fallback \(index + 1)") {
+                    } else {
+                        Section("Model") {
+                            if let active = target.bot?.activeModelSelection,
+                               active != target.bot?.modelSelection {
+                                // The harness may have moved the bot onto
+                                // another model, and the person should see which
+                                // one is running rather than only the one saved.
+                                Label("Running \(active.model) now", systemImage: "bolt.horizontal.circle")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
                             MacModelSelectionFields(
-                                selection: $modelFallbacks[index],
+                                selection: $primaryModel,
                                 roster: session.modelInstances
                             )
-                            Button("Remove Fallback", role: .destructive) {
-                                modelFallbacks.remove(at: index)
+                            MacTokenCeilingField(
+                                title: "Limit Input Tokens",
+                                help: "The most tokens this bot may read in one turn.",
+                                tokens: $primaryModel.contextCap
+                            )
+                            MacTokenCeilingField(
+                                title: "Limit Output Tokens",
+                                help: "The most tokens this bot may write in one turn.",
+                                tokens: $primaryModel.maxOutputTokens
+                            )
+                        }
+                        ForEach(modelFallbacks.indices, id: \.self) { index in
+                            Section("Fallback \(index + 1)") {
+                                MacModelSelectionFields(
+                                    selection: $modelFallbacks[index],
+                                    roster: session.modelInstances
+                                )
+                                Button("Remove Fallback", role: .destructive) {
+                                    modelFallbacks.remove(at: index)
+                                }
                             }
                         }
-                    }
-                    if modelFallbacks.count < MacModelSettings.maximumFallbacks {
-                        Section {
-                            Button("Add Fallback", systemImage: "plus.circle") {
-                                modelFallbacks.append(defaultFallback())
+                        if modelFallbacks.count < MacModelSettings.maximumFallbacks {
+                            Section {
+                                Button("Add Fallback", systemImage: "plus.circle") {
+                                    modelFallbacks.append(defaultFallback())
+                                }
                             }
                         }
-                    }
-                    Section("Execution & Safety") {
-                        Toggle("Auto Approve", isOn: $autoApprove)
-                        Picker("Auto Review", selection: $autoReview) {
-                            ForEach(AutoReviewMode.allCases, id: \.self) { mode in
-                                Text(mode.rawValue.capitalized).tag(mode)
+                        Section("Execution & Safety") {
+                            Toggle("Auto Approve", isOn: $autoApprove)
+                            Picker("Auto Review", selection: $autoReview) {
+                                ForEach(AutoReviewMode.allCases, id: \.self) { mode in
+                                    Text(mode.rawValue.capitalized).tag(mode)
+                                }
                             }
+                            Toggle("Approve Peer Comms", isOn: $approvePeerComms)
+                            Toggle("Bypass Permissions", isOn: $bypassPermissions)
                         }
-                        Toggle("Approve Peer Comms", isOn: $approvePeerComms)
-                        Toggle("Bypass Permissions", isOn: $bypassPermissions)
-                    }
-                    Section("Computers & Workspace") {
-                        Toggle("This Mac (local)", isOn: computerBinding("local"))
-                        Toggle("Cloud Computer (cloud)", isOn: computerBinding("cloud"))
-                        Toggle("Local VM (vm)", isOn: computerBinding("vm"))
-                        TextField("Working Directory", text: $cwd, prompt: Text("/path/to/workspace"))
-                    }
-                    Section("Voice & Skills") {
-                        Toggle("Speak Replies", isOn: $speakReplies)
-                        if let bot = target.bot {
-                            Text("Composio: \(bot.composio == true ? "Enabled" : "Manage in Settings › Resources")")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            Button("Skills…", systemImage: "books.vertical") {
-                                isShowingSkills = true
+                        Section("Computers & Workspace") {
+                            Toggle("This Mac (local)", isOn: computerBinding("local"))
+                            Toggle("Cloud Computer (cloud)", isOn: computerBinding("cloud"))
+                            Toggle("Local VM (vm)", isOn: computerBinding("vm"))
+                            TextField("Working Directory", text: $cwd, prompt: Text("/path/to/workspace"))
+                        }
+                        Section("Voice & Skills") {
+                            Toggle("Speak Replies", isOn: $speakReplies)
+                            if let bot = target.bot {
+                                Text("Composio: \(bot.composio == true ? "Enabled" : "Manage in Settings › Resources")")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Button("Skills…", systemImage: "books.vertical") {
+                                    isShowingSkills = true
+                                }
                             }
                         }
                     }
@@ -206,7 +222,13 @@ struct MacBotEditorSheet: View {
             MacBotSkillsSheet(target: target)
         }
         .onAppear { nameIsFocused = true }
-        .task { await session.refreshModelWindows() }
+        .task(id: target.id) {
+            if target.isNative {
+                canEditNativeModel = await session.canEditNativeModel(target)
+            } else {
+                await session.refreshModelWindows()
+            }
+        }
     }
 
     private var trimmedName: String {
@@ -236,6 +258,13 @@ struct MacBotEditorSheet: View {
         if target.bot?.description != description, description.utf16.count > 4_000 {
             return "Description must be 4,000 characters or fewer."
         }
+        if target.isNative {
+            if let stored = target.bot?.modelSelection, primaryModel.model != stored.model,
+               MacModelSettings.nativeSelection(primaryModel.model, from: stored) == nil {
+                return "Enter a model ID of up to 256 bytes without spaces or a leading dash."
+            }
+            return nil
+        }
         if target.bot != nil, let problem = MacModelSettings.problem(
             selection: modelSelection,
             roster: session.modelInstances,
@@ -263,7 +292,11 @@ struct MacBotEditorSheet: View {
             defer { isSaving = false }
             do {
                 if let bot = target.bot {
-                    let model = modelSelection
+                    let model = target.isNative
+                        ? (canEditNativeModel && primaryModel.model != bot.modelSelection.model
+                            ? MacModelSettings.nativeSelection(primaryModel.model, from: bot.modelSelection)
+                            : nil)
+                        : modelSelection
                     let cropChanged = avatarCrop != (bot.avatarCrop ?? .mascot)
                     let baseComputers = Set(bot.computers ?? [])
                     let baseCwd = bot.cwd ?? ""
@@ -275,14 +308,14 @@ struct MacBotEditorSheet: View {
                         description: description == bot.description ? nil : description,
                         notifications: notifications == bot.notifications ? nil : notifications,
                         avatarCrop: cropChanged ? avatarCrop : nil,
-                        speakReplies: speakReplies == (bot.speakReplies ?? false) ? nil : speakReplies,
+                        speakReplies: target.isNative || speakReplies == (bot.speakReplies ?? false) ? nil : speakReplies,
                         modelSelection: model == bot.modelSelection ? nil : model,
-                        autoApprove: autoApprove == (bot.autoApprove ?? false) ? nil : autoApprove,
-                        autoReview: autoReview == baseAutoReview ? nil : autoReview,
-                        approvePeerComms: approvePeerComms == (bot.approvePeerComms ?? false) ? nil : approvePeerComms,
-                        bypassPermissions: bypassPermissions == (bot.bypassPermissions ?? false) ? nil : bypassPermissions,
-                        computers: computers == baseComputers ? nil : Array(computers).sorted(),
-                        cwd: trimmedCwd == baseCwd ? nil : (trimmedCwd.isEmpty ? .clear : .set(trimmedCwd))
+                        autoApprove: target.isNative || autoApprove == (bot.autoApprove ?? false) ? nil : autoApprove,
+                        autoReview: target.isNative || autoReview == baseAutoReview ? nil : autoReview,
+                        approvePeerComms: target.isNative || approvePeerComms == (bot.approvePeerComms ?? false) ? nil : approvePeerComms,
+                        bypassPermissions: target.isNative || bypassPermissions == (bot.bypassPermissions ?? false) ? nil : bypassPermissions,
+                        computers: target.isNative || computers == baseComputers ? nil : Array(computers).sorted(),
+                        cwd: target.isNative || trimmedCwd == baseCwd ? nil : (trimmedCwd.isEmpty ? .clear : .set(trimmedCwd))
                     )
                     if patch.name != nil || patch.title != nil || patch.description != nil
                         || patch.notifications != nil || patch.avatarCrop != nil
@@ -307,6 +340,7 @@ struct MacBotEditorSheet: View {
 struct MacBotEditorTarget: Identifiable {
     let id = UUID()
     let generation: UUID
+    let isNative: Bool
     var bot: Bot?
 }
 
