@@ -617,6 +617,79 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return state.rooms.first(where: { $0.id == id })
     }
 
+    struct RoomMessagePinTarget {
+        let composer: ComposerTarget
+        let messageID: String
+        let expectedPinnedMessageID: String?
+
+        var clearsPin: Bool { expectedPinnedMessageID == messageID }
+    }
+
+    func roomMessagePinTarget(for message: Message, in target: ComposerTarget) -> RoomMessagePinTarget? {
+        guard let room = writablePinRoom(for: target), BotOrganize.canPin(message),
+              state.macConversationProjection(for: target.threadId).visible.contains(where: {
+                  $0.id.utf8.elementsEqual(message.id.utf8) && $0.queued != true && BotOrganize.canPin($0)
+              }) else { return nil }
+        return RoomMessagePinTarget(composer: target, messageID: message.id, expectedPinnedMessageID: room.pinnedMessageId)
+    }
+
+    func roomPinAnchor(for target: ComposerTarget) -> MacRoomPinAnchor? {
+        guard let room = readablePinRoom(for: target) else { return nil }
+        return MacRoomPinAnchor(target: target, room: room)
+    }
+
+    func loadRoomPinContext(_ pin: MacRoomPinAnchor) async throws -> [Message] {
+        try Task.checkCancellation()
+        guard roomPinAnchor(for: pin.target) == pin else { throw CancellationError() }
+        let page = try await transcriptContext(around: pin.messageID, in: pin.target, limit: MacRoomPinAnchor.contextLimit)
+        try Task.checkCancellation()
+        guard roomPinAnchor(for: pin.target) == pin else { throw CancellationError() }
+        guard let messages = pin.context(in: page) else { throw ConversationFindError.missingMessage }
+        return messages
+    }
+
+    func applyRoomMessagePin(_ action: RoomMessagePinTarget) async {
+        let target = action.composer
+        guard let room = writablePinRoom(for: target), room.pinnedMessageId == action.expectedPinnedMessageID,
+              state.macConversationProjection(for: target.threadId).visible.contains(where: {
+                  $0.id.utf8.elementsEqual(action.messageID.utf8) && $0.queued != true && BotOrganize.canPin($0)
+              }) else { return }
+        let next = action.clearsPin ? nil : action.messageID
+        do {
+            if target.address.host == .nativeThisMac, let chat = nativeReactionChat {
+                try await chat.setRoomMessagePin(
+                    roomId: room.id, threadId: target.threadId, pinnedMessageId: next,
+                    expectedPinnedMessageId: action.expectedPinnedMessageID
+                )
+            } else if let client = transcriptHarness(for: target) {
+                try await client.setRoomMessagePin(
+                    id: room.id, threadId: target.threadId, pinnedMessageId: next,
+                    expectedPinnedMessageId: action.expectedPinnedMessageID
+                )
+            } else { return }
+            // Both the native store and the server publish the authoritative Room event.
+            if writablePinRoom(for: target) != nil { conversationActionErrorMessage = nil }
+        } catch {
+            if writablePinRoom(for: target) != nil { conversationActionErrorMessage = error.localizedDescription }
+        }
+    }
+
+    private func readablePinRoom(for target: ComposerTarget) -> Room? {
+        guard !Task.isCancelled, composerTarget == target,
+              status.isConnected,
+              (target.address.host == .nativeThisMac && nativeChat != nil) || transcriptHarness(for: target) != nil,
+              case let .room(id) = target.destination, let room = activeRoom,
+              room.id.utf8.elementsEqual(id.utf8), room.threadId.utf8.elementsEqual(target.threadId.utf8) else { return nil }
+        return room
+    }
+
+    private func writablePinRoom(for target: ComposerTarget) -> Room? {
+        guard let room = readablePinRoom(for: target),
+              target.address.host != .nativeThisMac || nativeReactionChat != nil,
+              room.supportsScopedMessagePins == true else { return nil }
+        return room
+    }
+
     public var activeTitle: String {
         if let bot = activeBot { return bot.name }
         if let room = activeRoom { return room.name }
@@ -869,24 +942,30 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func findMessageContext(_ hit: SearchHit, in target: ComposerTarget) async throws -> [Message] {
+        guard hit.threadId.utf8.elementsEqual(target.threadId.utf8) else { throw ConversationFindError.disconnected }
+        let page = try await transcriptContext(around: hit.messageId, in: target, limit: 25)
+        guard page.messages.contains(where: { $0.id.utf8.elementsEqual(hit.messageId.utf8) }) else {
+            throw ConversationFindError.missingMessage
+        }
+        return page.messages
+    }
+
+    private func transcriptContext(around messageID: String, in target: ComposerTarget, limit: Int) async throws -> ThreadPage {
         try Task.checkCancellation()
-        guard canFindConversation, composerTarget == target, hit.threadId.utf8.elementsEqual(target.threadId.utf8) else {
+        guard canFindConversation, composerTarget == target else {
             throw ConversationFindError.disconnected
         }
         let page: ThreadPage
         if let nativeChat {
-            page = try await nativeChat.transcript(threadId: target.threadId, around: hit.messageId, limit: 25)
+            page = try await nativeChat.transcript(threadId: target.threadId, around: messageID, limit: limit)
         } else if let client = transcriptHarness(for: target) {
-            page = try await client.messages(threadId: target.threadId, around: hit.messageId, limit: 25)
+            page = try await client.messages(threadId: target.threadId, around: messageID, limit: limit)
         } else {
             throw ConversationFindError.disconnected
         }
         try Task.checkCancellation()
         guard status.isConnected, composerTarget == target else { throw CancellationError() }
-        guard page.messages.contains(where: { $0.id.utf8.elementsEqual(hit.messageId.utf8) }) else {
-            throw ConversationFindError.missingMessage
-        }
-        return page.messages
+        return page
     }
 
     struct TranscriptCardTarget: Equatable {
@@ -3202,7 +3281,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let host = nativeRuntimeHost
         notificationPendingOpen.begin(source: notificationSource, generation: generation)
         streamTask = Task { [weak self] in
-            guard let (queue, events, profiles) = await self?.runNativeConnection(host: host, generation: generation)
+            guard let (queue, events, profiles, roomPins) = await self?.runNativeConnection(host: host, generation: generation)
             else { return }
             let profileTask = Task { [weak self] in
                 for await profile in profiles {
@@ -3210,7 +3289,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     self.state.apply(nativeBotProfile: profile)
                 }
             }
-            defer { profileTask.cancel() }
+            let roomPinTask = Task { [weak self] in
+                for await room in roomPins {
+                    guard let self, self.observesNativeQueue(queue, generation: generation) else { return }
+                    self.foldNativeRoomPin(room)
+                }
+            }
+            defer {
+                profileTask.cancel()
+                roomPinTask.cancel()
+            }
             for await event in events {
                 guard let self, self.observesNativeQueue(queue, generation: generation) else { return }
                 switch event {
@@ -3229,13 +3317,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Queued turns and saved profile changes arrive on separate streams.
     private func runNativeConnection(
         host: NativeMacRuntimeHost, generation: UUID
-    ) async -> (NativeMacSendQueue, AsyncStream<NativeMacSendQueue.Event>, AsyncStream<NativeBotProfile>)? {
+    ) async -> (NativeMacSendQueue, AsyncStream<NativeMacSendQueue.Event>, AsyncStream<NativeBotProfile>, AsyncStream<Room>)? {
         defer { if connectionGeneration == generation { notificationPendingOpen.cancel() } }
         let chat: NativeDesktopChat
         let store: DatabaseService
         let queue: NativeMacSendQueue
         let queueEvents: AsyncStream<NativeMacSendQueue.Event>
         let profiles: AsyncStream<NativeBotProfile>
+        let roomPins: AsyncStream<Room>
         let start: NativeDesktopChatStart
         do {
             // Opening creates the store's directory and opens SQLite, so it
@@ -3245,6 +3334,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             queue = opened.macSendQueue
             queueEvents = await queue.events()
             profiles = await store.nativeBotProfileChanges()
+            roomPins = await store.nativeRoomMessagePinChanges()
             chat = NativeDesktopChat(opened: opened)
             start = try await chat.start()
         } catch {
@@ -3286,7 +3376,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         reconnectAttempt = 0
         syncViewedThreadPin()
         syncSystemSurfaces(force: true)
-        return (queue, queueEvents, profiles)
+        return (queue, queueEvents, profiles, roomPins)
+    }
+
+    private func foldNativeRoomPin(_ update: Room) {
+        guard let index = state.rooms.firstIndex(where: {
+            $0.id.utf8.elementsEqual(update.id.utf8) && $0.threadId.utf8.elementsEqual(update.threadId.utf8)
+                && $0.supportsScopedMessagePins == true
+        }) else { return }
+        state.rooms[index].pinnedMessageId = update.pinnedMessageId
     }
 
     private func observesNativeQueue(_ queue: NativeMacSendQueue, generation: UUID) -> Bool {
@@ -3683,7 +3781,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             for await frame in frames {
                 guard let self, !Task.isCancelled, self.connectionGeneration == generation,
                       self.nativeTurns[threadId]?.id == turnId else { break }
-                self.state.apply(frame)
+                if case .room(var update) = frame, let room = self.state.rooms.first(where: {
+                    $0.id.utf8.elementsEqual(update.id.utf8) && $0.threadId.utf8.elementsEqual(update.threadId.utf8)
+                }) {
+                    // This turn may have captured the Room before a Mac or phone pin changed.
+                    update.pinnedMessageId = room.pinnedMessageId
+                    update.supportsScopedMessagePins = room.supportsScopedMessagePins
+                    self.state.apply(.room(update))
+                } else {
+                    self.state.apply(frame)
+                }
                 if self.activeThreadId == threadId, let streaming = self.state.streaming[threadId] {
                     self.transcriptEngine.updateStreamingText(streaming, messageId: "streaming:\(threadId)")
                 }

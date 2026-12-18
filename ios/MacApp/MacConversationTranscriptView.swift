@@ -14,10 +14,20 @@ struct MacConversationTranscriptView: View {
     @State private var imagePreview: MacConversationImageGallery.Request?
     @State private var retrying = false
     @State private var loadingVersion: String?
+    @State private var loadingRoomPin: Task<Void, Never>?
+    @State private var roomPinContext: RoomPinContext?
+    @State private var roomPinLoadFailed = false
+
+    private struct RoomPinContext: Identifiable {
+        let pin: MacRoomPinAnchor
+        let messages: [Message]
+        var id: MacRoomPinAnchor { pin }
+    }
 
     private var threadId: String { target.threadId }
     private var reasoning: String? { session.state.reasoning[threadId] }
     private var streaming: String? { session.state.streaming[threadId] }
+    private var roomPin: MacRoomPinAnchor? { session.roomPinAnchor(for: target) }
     private var canStartConversation: Bool {
         session.canSubmitMessage && session.viewedThreadSendRoute != .readOnly
             && (!session.isViewingOtherThread || session.isViewingNativeThread || session.viewedThreadSendRoute != nil)
@@ -27,6 +37,30 @@ struct MacConversationTranscriptView: View {
         transcript
             .sheet(item: $imagePreview) { request in
                 MacConversationImageGallery(request: request)
+            }
+            .sheet(item: $roomPinContext) { context in
+                if roomPin == context.pin {
+                    VStack(spacing: 0) {
+                        HStack {
+                            Spacer()
+                            Button("Back to Conversation") { roomPinContext = nil }
+                                .keyboardShortcut(.cancelAction)
+                        }
+                        .padding(10)
+                        Divider()
+                        MacConversationMatchContext(
+                            messages: context.messages, matchId: context.pin.messageID, highlightsPin: true
+                        )
+                    }
+                    .frame(minWidth: 420, idealWidth: 600, minHeight: 300, idealHeight: 420)
+                }
+            }
+            .onChange(of: roomPin) { _, _ in clearRoomPinContext() }
+            .onDisappear(perform: clearRoomPinContext)
+            .alert("Couldn’t Load Pinned Message", isPresented: $roomPinLoadFailed) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("The pinned message is unavailable in this Room’s history.")
             }
             .onChange(of: session.composerTarget) { _, _ in imagePreview = nil }
             .onChange(of: session.status.isConnected) { _, connected in
@@ -51,6 +85,9 @@ struct MacConversationTranscriptView: View {
         } else if messages.isEmpty, reasoning?.isEmpty != false, streaming?.isEmpty != false {
             emptyState
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if let roomPin { pinnedRoomBanner(roomPin, message: nil) }
+                }
         } else {
             let items = groupActivityRuns(messages)
             let messageIndices = Dictionary(
@@ -117,6 +154,16 @@ struct MacConversationTranscriptView: View {
                             }
                         }
                     }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if let roomPin {
+                            pinnedRoomBanner(roomPin, message: roomPin.message(in: messages)) { message in
+                                cancelPendingFollow()
+                                scrollTracking.historyRestore = nil
+                                scrollTracking.follow.leaveBottom(newestSettledId: newest)
+                                return restoreScroll(to: message.id, in: items, proxy: proxy)
+                            }
+                        }
+                    }
                     .coordinateSpace(name: TranscriptScrollSpace.viewport)
                     .modifier(MacTranscriptScrollAnchors { driver, settled in
                         updateScrollPhase(driver, settled: settled, newest: newest, proxy: proxy)
@@ -132,11 +179,7 @@ struct MacConversationTranscriptView: View {
                     }
                     .onChange(of: messageToRestore) { _, messageId in
                         guard let messageId else { return }
-                        if let row = transcriptRowId(containing: messageId, in: items) {
-                            // The restoring scroll establishes a new baseline, so it cannot resume following.
-                            scrollTracking.viewport = nil
-                            withoutScrollAnimation { proxy.scrollTo(TranscriptAnchor.message(row), anchor: .top) }
-                        }
+                        restoreScroll(to: messageId, in: items, proxy: proxy)
                         messageToRestore = nil
                     }
                     .onDisappear {
@@ -158,6 +201,77 @@ struct MacConversationTranscriptView: View {
                 }
             }
         }
+    }
+
+    private func pinnedRoomBanner(
+        _ pin: MacRoomPinAnchor, message: Message?, jump: ((Message) -> Bool)? = nil
+    ) -> some View {
+        let excerpt = message.map {
+            ChatAttachments.split($0.text ?? "").display.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        } ?? ""
+        let action = message.flatMap { session.roomMessagePinTarget(for: $0, in: pin.target) }
+        return HStack(spacing: 10) {
+            Button {
+                guard roomPin == pin else { return }
+                let visible = session.state.macConversationProjection(for: pin.target.threadId).visible
+                if let loaded = pin.message(in: visible), jump?(loaded) == true { return }
+                openRoomPinContext(pin)
+            } label: {
+                Label(excerpt.isEmpty ? "Pinned Message" : excerpt, systemImage: "pin.fill")
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .disabled(loadingRoomPin != nil)
+            .help("Show the pinned message")
+            .accessibilityHint("Shows this message in the Room’s conversation history")
+            if loadingRoomPin != nil {
+                ProgressView().controlSize(.small).accessibilityLabel("Loading Pinned Message")
+            }
+            Spacer(minLength: 0)
+            if let action, action.clearsPin {
+                Button {
+                    Task { await session.applyRoomMessagePin(action) }
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Unpin Message")
+                .help("Unpin Message")
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    @discardableResult
+    private func restoreScroll(to messageID: String, in items: [TranscriptItem], proxy: ScrollViewProxy) -> Bool {
+        guard let row = transcriptRowId(containing: messageID, in: items) else { return false }
+        // A restoration establishes a new scroll baseline.
+        scrollTracking.viewport = nil
+        withoutScrollAnimation { proxy.scrollTo(TranscriptAnchor.message(row), anchor: .top) }
+        return true
+    }
+
+    private func openRoomPinContext(_ pin: MacRoomPinAnchor) {
+        guard roomPin == pin, loadingRoomPin == nil else { return }
+        loadingRoomPin = Task { @MainActor in
+            defer { if !Task.isCancelled { loadingRoomPin = nil } }
+            do {
+                let messages = try await session.loadRoomPinContext(pin)
+                guard !Task.isCancelled, roomPin == pin else { return }
+                roomPinContext = RoomPinContext(pin: pin, messages: messages)
+            } catch {
+                if !Task.isCancelled, roomPin == pin { roomPinLoadFailed = true }
+            }
+        }
+    }
+
+    private func clearRoomPinContext() {
+        loadingRoomPin?.cancel()
+        loadingRoomPin = nil
+        roomPinContext = nil
+        roomPinLoadFailed = false
     }
 
     private func loadVersion(_ leaf: String) async {

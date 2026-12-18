@@ -3736,12 +3736,30 @@ final class Session: ObservableObject {
     /// Pin Message, or unpin with nil, in a bot chat or a room.
     @MainActor
     @discardableResult
-    func pinMessage(_ messageId: String?, in chat: Chat) async -> Bool {
+    func pinMessage(_ messageId: String?, replacing expectedId: String?, in chat: Chat, target: TranscriptTarget?) async -> Bool {
         switch chat {
         case let .bot(bot):
             return await organizeBot(bot, .pinMessage(messageId)) != nil
         case let .room(room):
-            return await patchRoom(room, RoomPatch(pinnedMessageId: MessagePin(messageId)))
+            guard let target, case let .room(id) = target.owner,
+                  id.utf8.elementsEqual(room.id.utf8), target.threadID.utf8.elementsEqual(room.threadId.utf8),
+                  isCurrentTranscript(target), transcriptExportRosterAuthority == target.route.authority,
+                  let currentRoom = state.rooms.first(where: { $0.id.utf8.elementsEqual(id.utf8) }),
+                  currentRoom.threadId.utf8.elementsEqual(target.threadID.utf8), currentRoom.supportsScopedMessagePins == true,
+                  currentRoom.pinnedMessageId == expectedId, let selectedId = messageId ?? expectedId,
+                  state.visibleTranscript(forThread: target.threadID).contains(where: {
+                      $0.id.utf8.elementsEqual(selectedId.utf8) && BotOrganize.canPin($0)
+                  }),
+                  let client else { return false }
+            do {
+                try await client.setRoomMessagePin(id: id, threadId: target.threadID, pinnedMessageId: messageId,
+                                                   expectedPinnedMessageId: expectedId)
+                // Room frames apply the committed pin and cannot be overwritten by a delayed response.
+                return isCurrentTranscript(target)
+            } catch {
+                if isCurrentTranscript(target) { recordActionError(error) }
+                return false
+            }
         }
     }
 

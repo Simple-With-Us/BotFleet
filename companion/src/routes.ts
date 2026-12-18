@@ -388,6 +388,7 @@ const ALLOWED: ReadonlyArray<{ method: string; path: RegExp }> = [
   // Rename, bulletin, roster, section and Pin Message (`pinnedMessageId`).
   // The harness confines any working folder a phone sets here.
   { method: "PATCH", path: /^\/api\/groups\/[\w-]+$/ },
+  { method: "PATCH", path: /^\/api\/groups\/[\w-]+\/message-pin$/ },
   // Deleting a room removes its transcripts and tasks; the bots in it stay.
   // The native app confirms first.
   { method: "DELETE", path: /^\/api\/groups\/[\w-]+$/ },
