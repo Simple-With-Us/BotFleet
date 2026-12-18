@@ -45,7 +45,23 @@ interface ParkedConversationSends {
   hasUpdateCarrier(): boolean;
 }
 
-function scopedConversationHasPendingSends(
+// A historical reply may predate the branch restriction. Resolve a quote only
+// when both rows are on this path and the source precedes the citing row.
+export function branchReplyContext(active: readonly Message[]): (message: Message) => ReadonlyMap<string, Message> {
+  const positions = new Map(active.map((row, index) => [row.id, index]));
+  const empty = new Map<string, Message>();
+  return (message) => {
+    if (!message.replyToId || positions.size !== active.length) return empty;
+    const source = positions.get(message.replyToId);
+    const current = positions.get(message.id);
+    if (source === undefined || current === undefined || !(source < current) || active[current] !== message) return empty;
+    const target = active[source];
+    if (target.kind !== "text" || !settled(target)) return empty;
+    return new Map([[target.id, target]]);
+  };
+}
+
+export function scopedConversationHasPendingSends(
   bot: Pick<BotRecord, "id" | "threadId">,
   parked?: ParkedConversationSends,
 ): boolean {
@@ -83,6 +99,29 @@ function activePath(messages: ReadonlyMap<string, Message>, leafId: string): Mes
 
 function settled(row: Message): boolean {
   return (row.queued === undefined || row.queued === false) && row.queueId !== row.id;
+}
+
+export function replayPath(rows: readonly Message[], leafId: string | null): Message[] {
+  if (!leafId) return [];
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return byId.size === rows.length ? activePath(byId, leafId) ?? [] : [];
+}
+
+export function quoteStillCurrent(rows: readonly Message[], leafId: string | null, quote: Message): boolean {
+  const current = conversationReplyTarget(rows, leafId, quote.id);
+  return !!current && current.text === quote.text && current.at === quote.at && current.role === quote.role;
+}
+
+/** Validate the entire lineage before expanding a stored message into a prompt.
+ * During an edit the new fork inherits only the ancestors of the source. */
+export function conversationReplyTarget(
+  rows: readonly Message[], leafId: string | null, targetId: string, beforeMessageId?: string,
+): Message | undefined {
+  if (!leafId || !targetId.trim()) return undefined;
+  const path = replayPath(rows, leafId);
+  const limit = beforeMessageId === undefined ? path.length : path.findIndex((row) => row.id === beforeMessageId);
+  const target = path.find((row, index) => index < limit && row.id === targetId);
+  return target?.kind === "text" && settled(target) && target.text?.trim() ? target : undefined;
 }
 
 function isStarter(row: Message): boolean {
