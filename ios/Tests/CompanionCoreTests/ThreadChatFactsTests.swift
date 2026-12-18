@@ -293,6 +293,29 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(native.last, .init(label: "Configured Engine", value: "Claude Code"))
     }
 
+    func testDestinationNeedsAnActiveRouteAndRespectsArchivedRoomTasks() {
+        var roomTask = task()
+        func sending(composer: Bool = true, route: Bool = true, live: Bool = true, off: Bool = false) -> ThreadChatFacts.SendAvailability {
+            ThreadChatFacts.sendAvailability(
+                task: roomTask, showsComposer: composer, hasRoute: route, connected: live, isOff: off
+            )
+        }
+        XCTAssertEqual(sending(), .available)
+        XCTAssertEqual(sending(route: false), .unavailable)
+        XCTAssertEqual(sending(live: false), .unavailable)
+        XCTAssertEqual(sending(off: true), .unavailable)
+        XCTAssertEqual(sending(composer: false), .readOnly)
+        roomTask.archivedAt = 123
+        XCTAssertEqual(sending(), .readOnly)
+        XCTAssertEqual(sending(route: false), .readOnly)
+        let rows = ThreadChatFacts.destinationDetails(
+            hostName: "This Mac", chatName: "Planning Room", threadID: roomTask.threadId,
+            threadTitle: roomTask.title, bot: nil, driverKinds: [:], sending: sending()
+        )
+        XCTAssertTrue(rows.contains(.init(label: "Thread", value: "Thread")))
+        XCTAssertTrue(rows.contains(.init(label: "Send To", value: "Read-Only")))
+    }
+
     func testRoomDestinationOmitsUnknownFieldsAndEndpointCredentials() {
         let details = ThreadChatFacts.destinationDetails(
             hostName: "https://user:example@fleet.invalid/route?token=example",

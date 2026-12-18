@@ -195,14 +195,10 @@ struct ChatView: View {
             : nil
         let started = ThreadChatFacts.startedDate(of: task)?.formatted(date: .abbreviated, time: .shortened)
         let hasRoute = session.transcriptTarget(for: current, threadID: displayedThreadId) != nil
-        let sending: ThreadChatFacts.SendAvailability
-        if !canShowComposerForDisplayedThread {
-            sending = .readOnly
-        } else if !hasRoute || session.status != .live || current.isOff {
-            sending = .unavailable
-        } else {
-            sending = .available
-        }
+        let sending = ThreadChatFacts.sendAvailability(
+            task: task, showsComposer: canShowComposerForDisplayedThread, hasRoute: hasRoute,
+            connected: session.status == .live, isOff: current.isOff
+        )
         return ThreadChatFacts.make(
             status: status,
             model: selection?.model,
