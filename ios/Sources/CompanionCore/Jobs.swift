@@ -283,9 +283,16 @@ public struct MacJobStopSelection: Identifiable, Sendable {
         return matches.count == 1 && Self.sameJob(expected, matches[0])
     }
 
+    public func stillMatches(_ expected: JobSnapshot, preflight: [JobSnapshot], live: [JobSnapshot]) -> Bool {
+        stillMatches(expected, in: preflight) && stillMatches(expected, in: live)
+    }
+
     private static func sameJob(_ expected: JobSnapshot, _ actual: JobSnapshot) -> Bool {
         // Swift String equality folds canonically equivalent spellings.
-        expected == actual && expected.botId.utf8.elementsEqual(actual.botId.utf8)
+        actual.isActive && actual.status != .stopping && actual.endedAt == nil
+            && expected.id.utf8.elementsEqual(actual.id.utf8)
+            && expected.startedAt == actual.startedAt && expected.epoch == actual.epoch
+            && expected.botId.utf8.elementsEqual(actual.botId.utf8)
             && expected.threadId.utf8.elementsEqual(actual.threadId.utf8)
             && expected.label.utf8.elementsEqual(actual.label.utf8)
             && expected.leaseId.map { Data($0.utf8) } == actual.leaseId.map { Data($0.utf8) }
