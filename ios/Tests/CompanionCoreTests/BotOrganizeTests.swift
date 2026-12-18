@@ -281,6 +281,24 @@ final class BotOrganizeTests: XCTestCase {
         XCTAssertEqual(BotOrganize.pinnedText(messages[0]), "First line")
     }
 
+    func testPinFramesIgnoreRetiredThreadsAndKeepTheNewerHostedLeaf() throws {
+        var original = try makeBot(id: "a")
+        original.pinnedMessageId = "prior-pin"
+        var next = original
+        next.threadId = "replacement"
+        next.activeLeafId = "new-leaf"
+        next.pinnedMessageId = "new-pin"
+        var state = CompanionState()
+        state.bots = [next]
+        state.apply(nativeBotProfile: NativeBotProfile(bot: original, includesMessagePin: true))
+        XCTAssertEqual(state.bots.first?.pinnedMessageId, "new-pin")
+        next.pinnedMessageId = nil
+        next.activeLeafId = nil
+        state.apply(.bot(next))
+        XCTAssertNil(state.bots.first?.pinnedMessageId)
+        XCTAssertEqual(state.bots.first?.activeLeafId, "new-leaf")
+    }
+
     func testPinnedSenderSaysYouOnlyForWhatThePersonTyped() throws {
         let mine = makeMessage(id: "a", role: .user, text: "hi")
         XCTAssertEqual(BotOrganize.pinnedSender(mine, chatName: "Aria"), "You")
