@@ -643,7 +643,8 @@ public struct CompanionClient: Sendable {
         _ path: String,
         body: Data? = nil,
         query: [URLQueryItem] = [],
-        timeout: TimeInterval = 20
+        timeout: TimeInterval = 20,
+        expectedDirectStatus: Int? = nil
     ) async throws -> Data {
         var request = try makeRequest(method, path, percentEncodedQuery: Self.computerQuery(query))
         request.timeoutInterval = timeout
@@ -651,8 +652,18 @@ public struct CompanionClient: Sendable {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
-        let (data, response) = try await perform(request)
+        if expectedDirectStatus != nil {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            try Task.checkCancellation()
+        }
+        let (data, response) = try await perform(request, followsRedirects: expectedDirectStatus == nil)
         try Self.check(response, data)
+        if let expectedDirectStatus {
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == expectedDirectStatus, http.url == request.url else {
+                throw APIError.transport("The computer couldn’t confirm the requested action.")
+            }
+        }
         return data
     }
 
@@ -2925,6 +2936,19 @@ public struct CompanionClient: Sendable {
     }
 
     // MARK: - Skills
+
+    #if os(macOS)
+    /// A paired connection must never be given a path on this computer,
+    /// even if a saved route points back to loopback.
+    public var canImportLocalSkillFolder: Bool {
+        guard token == nil, gateCredential == nil, connection.pairedHostKind == nil,
+              connection.bridge == nil, let base = connection.baseURL, base.scheme == "http",
+              base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
+              let address = base.host, hostOrigin?.contains(base) != false else { return false }
+        let host = Connection.urlHost(address)
+        return (host == "127.0.0.1" || host == "[::1]") && host == connection.host
+    }
+    #endif
 
     /// A bot's imported skills.
     public func botSkills(botId: String) async throws -> SkillsResponse {

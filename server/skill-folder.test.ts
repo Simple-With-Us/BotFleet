@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { basename, resolve } from "node:path";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve, sep } from "node:path";
 
-import { readSkillFolder, type SkillFolderReader } from "./skill-folder.ts";
+import { nodeSkillFolderReader, readSkillFolder, type SkillFolderReader } from "./skill-folder.ts";
 import { installSkill, listSkills } from "./skills.ts";
 
-// A folder that never touches a disk: the reader is the seam, so this suite
-// runs the same on macOS, Ubuntu and Windows and needs no chmod, no temp
-// tree, and no cleanup.  `resolve` gives a path that is absolute on all
-// three, which is what readSkillFolder checks.
+// The synthetic reader only needs a path that is absolute on each platform.
 const FOLDER = resolve("/agent-skills/sentence-gap");
 
 /** A folder that never touches a disk.  `unreadable` names files that are
@@ -17,17 +17,18 @@ function fakeReader(
   dirs: string[] = [],
   unreadable: string[] = [],
 ): SkillFolderReader {
-  const at = (path: string) => files[basename(path)] ?? "";
   return {
-    list: () => [
-      ...[...Object.keys(files), ...unreadable].map((name) => ({ name, isDirectory: false })),
-      ...dirs.map((name) => ({ name, isDirectory: true })),
-    ],
-    byteSize: (path) => Buffer.byteLength(at(path), "utf8"),
-    read: (path) => {
-      if (unreadable.includes(basename(path))) throw new Error("EACCES");
-      return at(path);
-    },
+    list: () => ({
+      entries: [
+        ...[...Object.keys(files), ...unreadable].map((name) => ({ name, isDirectory: false })),
+        ...dirs.map((name) => ({ name, isDirectory: true })),
+      ],
+      read: (name, maxBytes) => {
+        if (unreadable.includes(name)) throw new Error("EACCES");
+        const content = files[name] ?? "";
+        return Buffer.byteLength(content, "utf8") <= maxBytes ? content : null;
+      },
+    }),
   };
 }
 
@@ -85,8 +86,6 @@ describe("readSkillFolder", () => {
       list: () => {
         throw new Error("EACCES");
       },
-      byteSize: () => 0,
-      read: () => "",
     };
     expect(readSkillFolder(FOLDER, unlistable)).toEqual({ error: expect.stringContaining("could not be read") });
     expect(readSkillFolder(FOLDER, fakeReader({}, [], ["SKILL.md"]))).toEqual({
@@ -101,6 +100,127 @@ describe("readSkillFolder", () => {
     ]);
     expect(readSkillFolder(FOLDER, fakeReader(files))).toEqual({
       error: expect.stringContaining("the import cap is 30"),
+    });
+  });
+
+  it("refuses ambiguous markdown file names regardless of filesystem casing", () => {
+    const duplicates: Record<string, string>[] = [
+      { "SKILL.md": SKILL_MD, "skill.MD": "# different skill" },
+      { "SKILL.md": SKILL_MD, "notes.md": "# notes", "NOTES.MD": "# different notes" },
+    ];
+    for (const files of duplicates) {
+      expect(readSkillFolder(FOLDER, fakeReader(files))).toEqual({
+        error: expect.stringContaining("ambiguous markdown names"),
+      });
+    }
+  });
+});
+
+function withSkillFolder(run: (folder: string, root: string) => void): void {
+  const root = mkdtempSync(join(tmpdir(), "botfleet-skill-folder-"));
+  try {
+    const folder = join(root, "skill");
+    mkdirSync(folder);
+    writeFileSync(join(folder, "SKILL.md"), SKILL_MD);
+    run(folder, root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+describe("reading a local skill folder", () => {
+  it("reads only regular markdown and keeps non-markdown entries as placeholders", () => {
+    withSkillFolder((folder, root) => {
+      writeFileSync(join(folder, "guidance.MD"), "# Reference");
+      writeFileSync(join(folder, "ignore.bin"), Buffer.alloc(256 * 1024 + 1));
+      mkdirSync(join(folder, "examples.md"));
+      // This cross-platform directory link is a placeholder, even when it points outside the skill.
+      symlinkSync(root, join(folder, "subfolder"), process.platform === "win32" ? "junction" : "dir");
+      expect(readSkillFolder(folder)).toEqual({
+        source: folder,
+        files: expect.arrayContaining([
+          { path: "SKILL.md", content: SKILL_MD },
+          { path: "guidance.MD", content: "# Reference" },
+          { path: "ignore.bin", content: "" },
+          { path: "examples.md/", content: "" },
+          { path: "subfolder", content: "" },
+        ]),
+      });
+    });
+  });
+
+  it("rejects a selected directory link even with a trailing separator", () => {
+    withSkillFolder((folder, root) => {
+      const link = join(root, "link");
+      symlinkSync(folder, link, process.platform === "win32" ? "junction" : "dir");
+      expect(readSkillFolder(link + sep)).toEqual({ error: expect.stringContaining("folder could not be read") });
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("refuses linked markdown leaves", () => {
+    withSkillFolder((folder, root) => {
+      const outside = join(root, "outside.md");
+      writeFileSync(outside, "# Outside the chosen folder");
+      const linked = join(folder, "linked.md");
+      symlinkSync(outside, linked);
+      expect(readSkillFolder(folder)).toEqual({ error: "linked.md could not be read" });
+      rmSync(linked);
+      linkSync(outside, linked);
+      expect(readSkillFolder(folder)).toEqual({ error: "linked.md could not be read" });
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a markdown FIFO", () => {
+    withSkillFolder((folder) => {
+      execFileSync("mkfifo", [join(folder, "fifo.md")]);
+      expect(readSkillFolder(folder)).toEqual({ error: "fifo.md could not be read" });
+    });
+  });
+
+  it("refuses case aliases on a filesystem that can store both names", ({ skip }) => {
+    withSkillFolder((folder) => {
+      writeFileSync(join(folder, "skill.MD"), "# Another skill");
+      if (readdirSync(folder).length === 1) return skip();
+      expect(readSkillFolder(folder)).toEqual({ error: expect.stringContaining("ambiguous markdown names") });
+    });
+  });
+
+  it("accepts exactly 256 KiB and rejects a file that grows during the read", () => {
+    withSkillFolder((folder) => {
+      const file = join(folder, "SKILL.md");
+      const maxBytes = 256 * 1024;
+      writeFileSync(file, Buffer.alloc(maxBytes, "x"));
+      expect(readSkillFolder(folder)).toMatchObject({
+        files: [{ path: "SKILL.md", content: "x".repeat(maxBytes) }],
+      });
+      let requested = 0;
+      const result = readSkillFolder(folder, {
+        list: (dir) => nodeSkillFolderReader.list(dir, (fd, buffer, offset, length) => {
+          if (requested === 0) {
+            requested = length;
+            appendFileSync(file, Buffer.alloc(maxBytes));
+          }
+          return readSync(fd, buffer, offset, length, null);
+        }),
+      });
+      expect(result).toEqual({ error: "SKILL.md is larger than the 256KB import cap" });
+      expect(requested).toBe(maxBytes + 1);
+    });
+  });
+
+  it("rejects a same-size modification during the read", () => {
+    withSkillFolder((folder) => {
+      const file = join(folder, "SKILL.md");
+      const result = readSkillFolder(folder, {
+        list: (dir) => nodeSkillFolderReader.list(dir, (fd, buffer, offset, length) => {
+          if (offset === 0) {
+            writeFileSync(file, SKILL_MD.replace("Two", "One"));
+            utimesSync(file, 100, 100);
+          }
+          return readSync(fd, buffer, offset, length, null);
+        }),
+      });
+      expect(result).toEqual({ error: "SKILL.md could not be read" });
     });
   });
 });
