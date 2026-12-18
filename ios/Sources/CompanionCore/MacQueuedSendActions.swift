@@ -54,7 +54,8 @@ public struct MacQueuedSendTarget: Hashable, Sendable {
 
 /// A read-only view of the draft captured for one hosted queue receipt.
 public struct MacQueuedSendReview: Sendable {
-    private let target: MacQueuedSendTarget
+    private let conversation: MacComposerTarget
+    private let queueID: String
     private let queuedAt: Double
     private let clientNonce: Data?
     private let wireText: String
@@ -66,8 +67,15 @@ public struct MacQueuedSendReview: Sendable {
     public var attachmentDisplayNames: [String] { attachmentNames.map(ChatAttachments.attachmentBasename) }
 
     public init?(conversation: MacComposerTarget, entry: QueuedSend) {
-        guard let target = MacQueuedSendTarget(conversation: conversation, entry: entry) else { return nil }
-        self.target = target
+        let ownerID: String
+        switch conversation.destination {
+        case .bot(let id), .room(let id): ownerID = id
+        }
+        guard conversation.address.host != .nativeThisMac,
+              ConversationImage.isRouteID(ownerID), ConversationImage.isRouteID(conversation.threadId),
+              entry.queued, entry.delivery == nil, ConversationImage.isRouteID(entry.queueId) else { return nil }
+        self.conversation = conversation
+        queueID = entry.queueId
         queuedAt = entry.at
         clientNonce = entry.clientNonce.map { Data($0.utf8) }
         wireText = entry.text
@@ -77,8 +85,11 @@ public struct MacQueuedSendReview: Sendable {
     }
 
     public func isCurrent(whileShowing current: MacComposerTarget?, entries: [QueuedSend]) -> Bool {
-        guard let current, let entry = target.entry(whileShowing: current, in: entries),
-              target.conversation.address.attachmentCopyContext.utf8.elementsEqual(current.address.attachmentCopyContext.utf8),
+        guard let current, conversation == current,
+              conversation.address.attachmentCopyContext.utf8.elementsEqual(current.address.attachmentCopyContext.utf8)
+        else { return false }
+        let matches = entries.filter { $0.queueId.utf8.elementsEqual(queueID.utf8) }
+        guard matches.count == 1, let entry = matches.first, entry.queued, entry.delivery == nil,
               queuedAt == entry.at, clientNonce == entry.clientNonce.map({ Data($0.utf8) }),
               wireText.utf8.elementsEqual(entry.text.utf8),
               (rawText == nil) == (entry.rawText == nil),
