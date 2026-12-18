@@ -1038,6 +1038,17 @@ export function redactSecretsInText(text: string): string {
     spans.push({ start, end: start + body.length, replacement });
   }
 
+  // An assignment at the end of a wrapped credential can mistake the
+  // closing delimiter for an opening quote and consume unrelated options.
+  let clipped = KEY_VALUE_UNTERMINATED.exec(text);
+  function recordHeader(start: number, end: number, closingQuote?: number) {
+    spans.push({ start, end });
+    if (clipped && clipped.index >= start && clipped.index < end &&
+        closingQuote === clipped.index + clipped[0].length - clipped[4].length - 1) {
+      clipped = null;
+    }
+  }
+
   const quotedLeadIn = placeholderScanner(text);
   for (const match of text.matchAll(AUTH_HEADER_QUOTED)) {
     const [, , , , scheme, value, close] = match;
@@ -1046,7 +1057,7 @@ export function redactSecretsInText(text: string): string {
     if (body.length < minMaskable(scheme) || WHOLLY_MASKED.test(body) ||
         isPlaceholder(body, quotedLeadIn(match.index), close ? scheme : undefined)) continue;
     const end = match.index + match[0].length - close.length;
-    spans.push({ start: end - body.length, end });
+    recordHeader(end - body.length, end, close ? end : undefined);
   }
   // Search from the wrapper boundary to include other headers on this line.
   const bareLeadIn = placeholderScanner(text);
@@ -1068,7 +1079,7 @@ export function redactSecretsInText(text: string): string {
     const credential = value.slice(0, boundary).replace(/[^\S\r\n]+$/, "");
     if (credential.length < minMaskable(scheme) || WHOLLY_MASKED.test(credential) ||
         isPlaceholder(credential, bareLeadIn(match.index), scheme)) continue;
-    spans.push({ start, end: start + credential.length });
+    recordHeader(start, start + credential.length, boundary < value.length ? bare.lastIndex : undefined);
   }
 
   for (const pattern of KEY_PREFIXES) {
@@ -1090,7 +1101,6 @@ export function redactSecretsInText(text: string): string {
     const end = match.index + match[0].length - quote.length;
     spans.push({ start: end - value.length, end });
   }
-  const clipped = KEY_VALUE_UNTERMINATED.exec(text);
   if (clipped && !WHOLLY_MASKED.test(clipped[4])) {
     const end = clipped.index + clipped[0].length;
     spans.push({ start: end - clipped[4].length, end });

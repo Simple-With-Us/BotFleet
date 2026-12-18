@@ -48,6 +48,19 @@ describe("overlapping credential matches", () => {
     expect(redactSecretsInText(expected)).toBe(expected);
   });
 
+  it.each(["'", '"'])("keeps command arguments after a header ending in an assignment and %s", (quote) => {
+    const value = "username=fixture, password=";
+    const tail = " --silent https://example.test";
+    const command = (body: string) => `curl -H ${quote}Authorization: Digest ${body}${quote}${tail}`;
+    const quoted = (body: string) => `Authorization: ${quote}Digest ${body}${quote}${tail}`;
+    for (const wrap of [command, quoted]) {
+      expect(redactSecretsInText(wrap(value))).toBe(wrap(mask(value)));
+      expect(redactSecretsInText(wrap(value) + " token=" + quote + dottedValue)).toBe(
+        wrap(mask(value)) + " token=" + quote + mask(dottedValue),
+      );
+    }
+  });
+
   it("keeps all boundaries across a long command and resets quote tracking on a new line", () => {
     const value = "example".repeat(4);
     const header = (body: string) => ` -H "Authorization: Basic ${body}"`;
