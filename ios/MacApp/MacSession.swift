@@ -3605,6 +3605,22 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             || (bot.tasks ?? []).contains { $0.threadId.utf8.elementsEqual(threadId.utf8) }
     }
 
+    /// One queue scan for the whole sidebar, independent of the selected
+    /// conversation.  A failed read or host switch removes the old snapshot.
+    var nativeQueueSidebarSummaries: [Data: NativeMacQueueSidebarSummary] {
+        guard shownHost == .thisMac, status.isConnected, isNativeConnection,
+              nativeSendQueue != nil, !nativeQueueReadFailed else { return [:] }
+        let owners = state.bots.map { bot in
+            NativeMacQueueSidebarSummary.Owner(
+                botId: bot.id,
+                threadIds: [bot.threadId] + (bot.tasks ?? []).map(\.threadId)
+            )
+        }
+        return NativeMacQueueSidebarSummary.byBot(
+            owners: owners, rows: nativeQueueRows, activeTurns: Array(nativeQueuedTurns.values)
+        )
+    }
+
     func shouldQueueNativeComposer(for target: ComposerTarget) -> Bool {
         guard let botId = nativeQueueBotID(for: target), !isNativeComposerArchived else { return false }
         if activeNativeTurnThreadId != nil { return true }

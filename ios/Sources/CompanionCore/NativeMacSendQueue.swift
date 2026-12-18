@@ -42,6 +42,69 @@ public struct NativeMacQueuedSend: Identifiable, Sendable {
     }
 }
 
+/// A sidebar snapshot for one bot.  The caller passes nil when the native
+/// queue is absent or unreadable, so an old successful read cannot linger.
+public struct NativeMacQueueSidebarSummary: Equatable, Sendable {
+    private struct Identity: Hashable {
+        let bot: Data
+        let thread: Data
+    }
+
+    private struct SubmissionIdentity: Hashable {
+        let bot: Data
+        let submission: UUID
+    }
+
+    public struct Owner: Sendable {
+        public let botId: String
+        public let threadIds: [String]
+
+        public init(botId: String, threadIds: [String]) {
+            self.botId = botId
+            self.threadIds = threadIds
+        }
+    }
+
+    public private(set) var waiting = 0
+    public private(set) var active = 0
+    public private(set) var attention = 0
+
+    public static func byBot(
+        owners: [Owner], rows: [NativeMacQueuedSend]?, activeTurns: [NativeMacQueuedSend]
+    ) -> [Data: Self] {
+        guard let rows else { return [:] }
+        var ownedThreads = Set<Identity>()
+        for owner in owners {
+            let botKey = Data(owner.botId.utf8)
+            for threadId in owner.threadIds {
+                ownedThreads.insert(Identity(bot: botKey, thread: Data(threadId.utf8)))
+            }
+        }
+        var summaries: [Data: Self] = [:]
+        var activeSubmissions = Set<SubmissionIdentity>()
+        for turn in activeTurns {
+            let botKey = Data(turn.botId.utf8)
+            guard ownedThreads.contains(Identity(bot: botKey, thread: Data(turn.threadId.utf8))),
+                  activeSubmissions.insert(SubmissionIdentity(bot: botKey, submission: turn.submissionID)).inserted
+            else { continue }
+            summaries[botKey, default: Self()].active += 1
+        }
+        for row in rows {
+            let botKey = Data(row.botId.utf8)
+            guard ownedThreads.contains(Identity(bot: botKey, thread: Data(row.threadId.utf8))) else { continue }
+            let isActive = activeSubmissions.contains(SubmissionIdentity(bot: botKey, submission: row.submissionID))
+            switch row.state {
+            case .waiting: if !isActive { summaries[botKey, default: Self()].waiting += 1 }
+            case .claimed:
+                if !isActive { summaries[botKey, default: Self()].active += 1 }
+            case .blocked, .interrupted: summaries[botKey, default: Self()].attention += 1
+            case .committed, .settled, .cancelled: break
+            }
+        }
+        return summaries
+    }
+}
+
 public enum NativeMacQueueError: LocalizedError, Equatable, Sendable {
     case unavailable, invalidPrompt, invalidAttachment, full, conflict, unfinished, inUse
 
