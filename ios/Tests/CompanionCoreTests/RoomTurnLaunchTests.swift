@@ -295,7 +295,7 @@ struct RoomTurnLaunchTests {
         }
     }
 
-    @Test("Stop still drains the exact process after its Room driver releases the handle")
+    @Test("Stop still drains the exact process after its Room driver releases the handle", .timeLimit(.minutes(1)))
     func stopDrainsReleasedProcess() async throws {
         let fixture = try await RoomLaunchFixture()
         defer { fixture.cleanup() }
@@ -304,24 +304,33 @@ struct RoomTurnLaunchTests {
         let engine = ObservedRoomStopRunner(backing)
         let (service, coordinator) = try await roomService(fixture: fixture, engine: engine)
         let round = try await service.send(roomId: fixture.room.id, threadId: fixture.room.threadId, text: "Fixture")
+        var stop: Task<Void, Never>?
         do {
-            try await waitForRoomStopFixture { await backing.didRelease }
+            try await backing.handleReleased.wait("Room driver released its process handle")
             let invocation = try #require(await launcher.invocation)
-            let stop = Task {
+            stop = Task {
                 await round.cancelAndDrain()
                 await engine.recordStopReturned()
             }
-            try await waitForRoomStopFixture { await launcher.exitRequests == 1 }
+            try await engine.driverCancelReturned.wait("released driver returned from cancellation")
+            try await launcher.exitWaiting.wait("released process exit wait began")
             #expect(await engine.cancelledThreads == [invocation])
             #expect(await launcher.hardStops == 1)
             #expect(await engine.stopReturned == false)
             #expect(await coordinator.isBotActive(botId: fixture.member))
             await launcher.releaseExit()
-            await stop.value
+            try await engine.stopFinished.wait("Room Stop returned after the released process exited")
+            await stop?.value
+            #expect(await launcher.exitRequests == 1)
+            #expect(await launcher.hardStops == 1)
             #expect(await coordinator.activeTurnCount() == 0)
         } catch {
             await launcher.releaseExit()
-            await round.cancelAndDrain()
+            if let stop {
+                await stop.value
+            } else {
+                await round.cancelAndDrain()
+            }
             throw error
         }
     }
@@ -471,7 +480,7 @@ private actor ObservedRoomStopRunner: EngineDriver {
 private actor RoomDriverThatReleasesItsHandle: EngineDriver {
     nonisolated let engineId = "fixture-early-release"
     private let launcher: RegisteredRoomProcessLauncher
-    private(set) var didRelease = false
+    nonisolated let handleReleased = RoomStopCheckpoint()
     private var output: AsyncStream<TurnEvent>.Continuation?
 
     init(launcher: RegisteredRoomProcessLauncher) { self.launcher = launcher }
@@ -483,7 +492,7 @@ private actor RoomDriverThatReleasesItsHandle: EngineDriver {
         )
         let (stream, continuation) = AsyncStream<TurnEvent>.makeStream()
         output = continuation
-        didRelease = true
+        handleReleased.signal()
         return stream
     }
 
