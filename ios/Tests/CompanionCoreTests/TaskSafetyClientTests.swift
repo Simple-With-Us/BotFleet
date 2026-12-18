@@ -166,6 +166,38 @@ final class TaskSafetyClientTests: XCTestCase {
         ])
     }
 
+    func testRoomMessagePinSendsExplicitNullsAndTheDisplayedThread() async throws {
+        try await client.setRoomMessagePin(id: "room-1", threadId: "task-1",
+                                           pinnedMessageId: "message-1", expectedPinnedMessageId: nil)
+        try await client.setRoomMessagePin(id: "room-1", threadId: "task-1",
+                                           pinnedMessageId: nil, expectedPinnedMessageId: "message-1")
+
+        let requests = TaskSafetyRequestStub.captured()
+        XCTAssertEqual(requests.map(\.method), ["PATCH", "PATCH"])
+        XCTAssertEqual(requests.map(\.path), Array(repeating: "/api/groups/room-1/message-pin", count: 2))
+        let pinRaw = try XCTUnwrap(requests.first?.body)
+        let pin = try XCTUnwrap(JSONSerialization.jsonObject(with: pinRaw) as? [String: Any])
+        XCTAssertEqual(pin["threadId"] as? String, "task-1")
+        XCTAssertEqual(pin["pinnedMessageId"] as? String, "message-1")
+        XCTAssertTrue(pin["expectedPinnedMessageId"] is NSNull)
+        let clearRaw = try XCTUnwrap(requests.last?.body)
+        let clear = try XCTUnwrap(JSONSerialization.jsonObject(with: clearRaw) as? [String: Any])
+        XCTAssertEqual(clear["threadId"] as? String, "task-1")
+        XCTAssertTrue(clear["pinnedMessageId"] is NSNull)
+        XCTAssertEqual(clear["expectedPinnedMessageId"] as? String, "message-1")
+    }
+
+    func testRoomUnpinDoesNotRetryWithoutItsExpectedPinOnAnOlderHost() async throws {
+        TaskSafetyRequestStub.reset(statusCode: 404, responseBody: Data(#"{"error":"no route"}"#.utf8))
+        do {
+            try await client.setRoomMessagePin(id: "room-1", threadId: "task-1",
+                                               pinnedMessageId: nil, expectedPinnedMessageId: "message-1")
+            XCTFail("An older host did not change the pin")
+        } catch APIError.status(code: 404, message: _) {
+            XCTAssertEqual(TaskSafetyRequestStub.captured().map(\.path), ["/api/groups/room-1/message-pin"])
+        }
+    }
+
     func testRecordedSendLinksWAVAndOriginalTranscriptToTheTask() async throws {
         let recording = IncomingRecording(path: "/api/attachments/one.wav", transcript: "original")
         _ = try await client.send(
