@@ -138,9 +138,10 @@ public actor BotNativeEngineSwitchActor {
     }
 
     /// A scheduled wait can return to pending before its durable claim.
-    /// Check the insert and reserve the bot in one actor turn without suspending.
+    /// A desktop insert or restore can briefly fence the whole bot.  Recheck
+    /// ownership on the next tick once any transition has finished.
     func reserveScheduledTurn(botId: String, turnId: String) throws -> Bool {
-        guard conversationAdmissions[botId] == nil else { return false }
+        guard !transitioningBots.contains(botId) else { return false }
         try admitTurn(botId: botId, callerRuntime: .nativeSwift, turnId: turnId)
         return true
     }

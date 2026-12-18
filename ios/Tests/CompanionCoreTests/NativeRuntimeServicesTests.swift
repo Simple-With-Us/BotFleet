@@ -102,7 +102,7 @@ struct NativeRuntimeServicesTests {
         try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") {}
     }
 
-    @Test("A desktop conversation insert defers an unclaimed wait until the next tick")
+    @Test("Desktop creation and restoration defer a wait until it can be claimed")
     func desktopConversationAdmissionDefersBeforeClaim() async throws {
         let database = try DatabaseService(path: ":memory:")
         try await insertBotAndThread(database)
@@ -127,6 +127,14 @@ struct NativeRuntimeServicesTests {
             #expect(await engineSwitch.waitingForDesktopConversation(botId: "bot-a") == 0)
             #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .pending)
             #expect(try await database.loadNativeEventWaits().first?.status == .pending)
+            #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id) == false)
+            #expect(await engine.callCount == 0)
+        }
+        try await engineSwitch.updateDesktopThreadArchive(botId: "bot-a", archiving: false) { _ in
+            let scheduled = try await runtime.tick()
+            #expect(scheduled == [wait.id])
+            await runtime.waitRegistry.waitForDispatches()
+            #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .pending)
             #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id) == false)
             #expect(await engine.callCount == 0)
         }
