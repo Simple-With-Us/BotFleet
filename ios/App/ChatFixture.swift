@@ -216,8 +216,12 @@ enum ChatFixture {
             }
             if arguments.contains("-chat-fixture-pin") {
                 let id = "fixture-pinned-reply"
+                let original = "fixture-checklist-request"
+                apply(session, message(threadId, original, role: "user", kind: "text",
+                                       at: step(), parent: parent, text: "Can you update the release checklist?"))
                 apply(session, message(threadId, id, role: "bot", kind: "text",
-                                       at: step(), parent: parent, text: "The updated release checklist is ready for review."))
+                                       at: step(), parent: original, text: "The updated release checklist is ready for review.",
+                                       replyToId: original))
                 session.debugMutateState { state in
                     guard let index = state.bots.firstIndex(where: { $0.threadId == threadId }) else { return }
                     state.bots[index].pinnedMessageId = id
@@ -303,7 +307,8 @@ enum ChatFixture {
         text: String? = nil,
         tool: [String: Any]? = nil,
         card: [String: Any]? = nil,
-        modelSelection: [String: String]? = nil
+        modelSelection: [String: String]? = nil,
+        replyToId: String? = nil
     ) -> Frame? {
         var body: [String: Any] = ["id": id, "role": role, "kind": kind, "at": at]
         if let parent { body["parentId"] = parent }
@@ -311,6 +316,7 @@ enum ChatFixture {
         if let tool { body["tool"] = tool }
         if let card { body["card"] = card }
         if let modelSelection { body["modelSelection"] = modelSelection }
+        if let replyToId { body["replyToId"] = replyToId }
         return frame(["kind": "message", "threadId": threadId, "message": body])
     }
 
