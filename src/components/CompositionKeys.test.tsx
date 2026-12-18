@@ -4,6 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "./CommandPalette";
 import { ChatFindBar } from "./ChatFindBar";
+import { PluginsManagerView } from "./PluginsManagerView";
+import { PluginsPanel } from "./PluginsPanel";
 import { RenameTitle } from "./RenameTitle";
 import { initialState, StoreContext, type Bot } from "@/state/store";
 
@@ -103,6 +105,29 @@ describe("input method candidate keys", () => {
       expect(save).not.toHaveBeenCalled();
       expect(key(input, "Enter", "normal")).toBe(true);
       expect(save).toHaveBeenCalledExactlyOnceWith("東京");
+    });
+
+    it(`leaves Connected Apps open during composition (${mode})`, async () => {
+      vi.stubGlobal("fetch", vi.fn(async () => Response.json({ cards: [], services: {} })));
+      await act(async () => root.render(
+        <StoreContext.Provider value={store}><PluginsPanel /></StoreContext.Provider>,
+      ));
+      const input = host.querySelector('input[aria-label="Search Apps"]')!;
+      expect(key(input, "Escape", mode)).toBe(false);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(key(input, "Escape", "normal")).toBe(true);
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith({ type: "togglePlugins", open: false });
+    });
+
+    it(`leaves Plugins Manager open during composition (${mode})`, async () => {
+      const close = vi.fn();
+      vi.stubGlobal("fetch", vi.fn(async () => Response.json({ plugins: [] })));
+      await act(async () => root.render(<PluginsManagerView onClose={close} />));
+      const input = host.querySelector("input")!;
+      expect(key(input, "Escape", mode)).toBe(false);
+      expect(close).not.toHaveBeenCalled();
+      expect(key(input, "Escape", "normal")).toBe(true);
+      expect(close).toHaveBeenCalledOnce();
     });
   }
 });
