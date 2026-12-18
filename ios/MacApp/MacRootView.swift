@@ -1151,9 +1151,16 @@ private struct MacHostedJobSection: View {
         submitting = true
         feedback = nil
         Task {
-            let count = await session.requestJobStops(request)
+            defer { submitting = false }
+            let count: Int
+            do {
+                count = try await session.requestJobStops(request)
+            } catch {
+                guard session.isCurrentJobVisit(request) else { return }
+                feedback = error.localizedDescription
+                return
+            }
             guard session.isCurrentJobVisit(request) else { return }
-            submitting = false
             if count == request.jobs.count {
                 feedback = count == 1 ? "Stop requested." : "Stop requested for \(count) jobs."
             } else {

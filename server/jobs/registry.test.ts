@@ -130,6 +130,7 @@ it("keeps a placement rollback registry passive across recovery, timers, stop an
   expect(await passive.registry.sweep()).toBe(0);
   const id = passive.registry.list()[0]!.id;
   expect(await passive.registry.kill(id, "owner")).toMatchObject({ ok: false, error: expect.stringMatching(/read-only/) });
+  expect(await passive.registry.requestOwnerStop(id)).toMatchObject({ ok: false, job: { id }, error: expect.stringMatching(/read-only/) });
   expect(await passive.registry.killWhere(() => true, "removed", { forget: true })).toBe(0);
   passive.registry.markNoticesDelivered([id]);
   expect(await passive.registry.quiesce()).toBe(0);

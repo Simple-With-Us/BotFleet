@@ -503,10 +503,47 @@ final class JobsTests: XCTestCase {
         XCTAssertEqual(JobsRequestStub.capturedRequest?.cachePolicy, .reloadIgnoringLocalCacheData)
     }
 
+    func testHostedJobStopPreflightRequiresAdvertisedSupportOnTheUncachedJobList() async throws {
+        JobsRequestStub.responseBody = Data(#"{"supportsConfirmedStop":true,"jobs":[\#(jobJSON())]}"#.utf8)
+        let jobs = try await client().jobs(requiringStopAcknowledgement: true)
+        XCTAssertEqual(jobs.map(\.id), [jobId])
+        XCTAssertEqual(JobsRequestStub.requestCount, 1)
+        XCTAssertEqual(JobsRequestStub.capturedRequest?.httpMethod, "GET")
+        XCTAssertEqual(JobsRequestStub.capturedRequest?.url?.path, "/api/jobs")
+        XCTAssertEqual(JobsRequestStub.capturedRequest?.cachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertEqual(JobsRequestStub.capturedRequest?.value(forHTTPHeaderField: "Cache-Control"), "no-cache, no-store")
+    }
+
+    func testHostedJobStopPreflightRefusesUnsupportedHostsButOrdinaryReadsStillWork() async throws {
+        let responses = [
+            #"{"jobs":[\#(jobJSON())]}"#,
+            #"{"supportsConfirmedStop":false,"jobs":[\#(jobJSON())]}"#,
+            #"{"supportsConfirmedStop":"true","jobs":[\#(jobJSON())]}"#,
+        ]
+        let client = client()
+        for response in responses {
+            JobsRequestStub.responseBody = Data(response.utf8)
+            do {
+                _ = try await client.jobs(requiringStopAcknowledgement: true)
+                XCTFail("The host must explicitly advertise support for confirmed stops")
+            } catch let error as APIError {
+                guard case .transport = error else { return XCTFail("Unexpected error \(error)") }
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+            XCTAssertEqual(JobsRequestStub.capturedRequest?.httpMethod, "GET")
+            let ordinary = try await client.jobs()
+            XCTAssertEqual(ordinary.map(\.id), [jobId])
+        }
+        XCTAssertEqual(JobsRequestStub.requestCount, responses.count * 2)
+    }
+
     func testHostedJobStopPostsOnceAndRequires202ForTheExactJob() async throws {
         JobsRequestStub.statusCode = 202
-        JobsRequestStub.responseBody = Data(#"{"job":\#(jobJSON(status: "stopping"))}"#.utf8)
-        try await client().requestHostedJobStop(job(.running, started: 1000, id: jobId))
+        JobsRequestStub.responseBody = Data(#"{"accepted":true,"job":\#(jobJSON(status: "stopping"))}"#.utf8)
+        var observed = job(.running, started: 1000, id: jobId)
+        observed.label = "pnpm test"
+        try await client().requestHostedJobStop(observed)
         XCTAssertEqual(JobsRequestStub.requestCount, 1)
         XCTAssertEqual(JobsRequestStub.capturedRequest?.httpMethod, "POST")
         XCTAssertEqual(JobsRequestStub.capturedRequest?.url?.path, "/api/jobs/\(jobId)/stop")
@@ -514,11 +551,53 @@ final class JobsTests: XCTestCase {
         XCTAssertEqual(JobsRequestStub.capturedRequest?.value(forHTTPHeaderField: "Content-Type"), "application/json")
         let body = try XCTUnwrap(JobsRequestStub.capturedBody)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertTrue(object.isEmpty)
+        XCTAssertEqual(Set(object.keys), ["expectedJob"])
+        let expected = try XCTUnwrap(object["expectedJob"] as? [String: Any])
+        XCTAssertEqual(Set(expected.keys), ["id", "botId", "threadId", "label", "startedAt"])
+        XCTAssertEqual(expected["id"] as? String, observed.id)
+        XCTAssertEqual(expected["label"] as? String, observed.label)
+        XCTAssertEqual(expected["startedAt"] as? Double, observed.startedAt)
+    }
+
+    func testHostedStopRequiresThePlacementShownAtConfirmation() async throws {
+        var observed = job(.running, started: 1000, id: jobId)
+        observed.label = "pnpm test"
+        observed.leaseId = "lease-a"
+        observed.host = "mac"
+        observed.controllerHostId = "linux"
+        observed.epoch = 7
+        JobsRequestStub.statusCode = 202
+        let placement = #","leaseId":"lease-a","controllerHostId":"linux","host":"mac","epoch":7"#
+        let confirmed = jobJSON(status: "stopping", extra: placement)
+        JobsRequestStub.responseBody = Data(#"{"accepted":true,"job":\#(confirmed)}"#.utf8)
+        let client = client()
+        try await client.requestHostedJobStop(observed)
+        let body = try XCTUnwrap(JobsRequestStub.capturedBody)
+        let sent = try JSONDecoder().decode([String: MacJobStopIdentity].self, from: body)
+        XCTAssertEqual(sent["expectedJob"], MacJobStopIdentity(observed))
+
+        for replacement in [
+            jobJSON(status: "stopping"),
+            confirmed.replacingOccurrences(of: "lease-a", with: "lease-b"),
+            confirmed.replacingOccurrences(of: "linux", with: "other"),
+            confirmed.replacingOccurrences(of: "mac", with: "other"),
+            confirmed.replacingOccurrences(of: #""epoch":7"#, with: #""epoch":8"#),
+            confirmed.replacingOccurrences(of: "pnpm test", with: "another job"),
+        ] {
+            JobsRequestStub.responseBody = Data(#"{"accepted":true,"job":\#(replacement)}"#.utf8)
+            do {
+                try await client.requestHostedJobStop(observed)
+                XCTFail("A different placement cannot confirm the selected stop")
+            } catch let error as APIError {
+                guard case .transport = error else { return XCTFail("Unexpected error \(error)") }
+            }
+        }
+        XCTAssertEqual(JobsRequestStub.requestCount, 7)
     }
 
     func testHostedJobStopRejectsMismatchedOrIncompleteReceipts() async {
         var observed = job(.running, started: 1000, id: jobId)
+        observed.label = "pnpm test"
         observed.botId = "bot-e\u{301}"
         observed.threadId = "thread-e\u{301}"
         // Swift equality considers these spellings equivalent.  The wire uses exact identifiers.
@@ -531,10 +610,33 @@ final class JobsTests: XCTestCase {
         ]
         JobsRequestStub.statusCode = 202
         for response in responses {
-            JobsRequestStub.responseBody = Data(#"{"job":\#(response)}"#.utf8)
+            JobsRequestStub.responseBody = Data(#"{"accepted":true,"job":\#(response)}"#.utf8)
             do {
                 try await client().requestHostedJobStop(observed)
                 XCTFail("An incomplete or different job must not confirm the Stop request")
+            } catch let error as APIError {
+                guard case .transport = error else { return XCTFail("Unexpected error \(error)") }
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+        }
+        XCTAssertEqual(JobsRequestStub.requestCount, responses.count)
+    }
+
+    func testHostedJobStopRequiresExplicitAcceptanceEvenForTheExactJob() async {
+        let responses = [
+            #"{"job":\#(jobJSON(status: "stopping"))}"#,
+            #"{"accepted":false,"job":\#(jobJSON(status: "stopping"))}"#,
+            #"{"accepted":"true","job":\#(jobJSON(status: "stopping"))}"#,
+        ]
+        JobsRequestStub.statusCode = 202
+        let observed = job(.running, started: 1000, id: jobId)
+        let client = client()
+        for response in responses {
+            JobsRequestStub.responseBody = Data(response.utf8)
+            do {
+                try await client.requestHostedJobStop(observed)
+                XCTFail("HTTP 202 must include explicit confirmation of acceptance")
             } catch let error as APIError {
                 guard case .transport = error else { return XCTFail("Unexpected error \(error)") }
             } catch {
@@ -570,7 +672,7 @@ final class JobsTests: XCTestCase {
         }
 
         JobsRequestStub.statusCode = 200
-        JobsRequestStub.responseBody = Data(#"{"job":\#(jobJSON(status: "stopping"))}"#.utf8)
+        JobsRequestStub.responseBody = Data(#"{"accepted":true,"job":\#(jobJSON(status: "stopping"))}"#.utf8)
         do {
             try await client.requestHostedJobStop(observed)
             XCTFail("Only HTTP 202 can confirm a job stop")
@@ -580,6 +682,21 @@ final class JobsTests: XCTestCase {
             XCTFail("Unexpected error \(error)")
         }
         XCTAssertEqual(JobsRequestStub.requestCount, 2)
+    }
+
+    func testHostedJobStopReportsTheHosts422RefusalWithoutRetry() async {
+        JobsRequestStub.statusCode = 422
+        JobsRequestStub.responseBody = Data(#"{"error":"The job has no active placement lease to stop","accepted":false,"job":\#(jobJSON())}"#.utf8)
+        do {
+            try await client().requestHostedJobStop(job(.running, started: 1000, id: jobId))
+            XCTFail("A registry refusal must not confirm a job stop")
+        } catch let error as APIError {
+            XCTAssertEqual(error.statusCode, 422)
+            XCTAssertEqual(error.errorDescription, "The job has no active placement lease to stop")
+        } catch {
+            XCTFail("Unexpected error \(error)")
+        }
+        XCTAssertEqual(JobsRequestStub.requestCount, 1)
     }
 
     func testHostedJobStopDoesNotReplayATransportFailure() async {
