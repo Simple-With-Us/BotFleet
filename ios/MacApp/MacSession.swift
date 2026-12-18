@@ -6807,10 +6807,12 @@ extension MacSession {
 
     func closeFleetSearchMatch() { fleetSearchMatch = nil }
 
-    var historyTarget: ComposerTarget? {
-        guard fleetSearchTarget != nil else { return nil }
-        return composerTarget
+    var historySelection: MacConversationHistory.Selection? {
+        guard let source = fleetSearchTarget else { return nil }
+        return .init(host: source.host, generation: source.generation, target: composerTarget)
     }
+
+    var historyTarget: ComposerTarget? { historySelection?.target }
 
     func canRevisitConversation(_ target: ComposerTarget) -> Bool {
         guard let source = fleetSearchTarget, source.generation == target.generation,

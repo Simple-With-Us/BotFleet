@@ -12,6 +12,32 @@ public struct MacConversationHistory: Sendable {
         self.limit = max(1, limit)
     }
 
+    public struct Selection: Equatable, Sendable {
+        public let host: MacComposerHost
+        public let generation: UUID
+        public let target: MacComposerTarget?
+
+        public init(host: MacComposerHost, generation: UUID, target: MacComposerTarget?) {
+            self.host = host
+            self.generation = generation
+            self.target = target
+        }
+    }
+
+    /// Clearing the sidebar selection does not disconnect the window.
+    public mutating func update(_ selection: Selection?) {
+        guard let selection else { visit(nil); return }
+        if !entries.isEmpty {
+            let current = entries[position]
+            if current.generation != selection.generation || current.address.host != selection.host {
+                visit(nil)
+            }
+        }
+        guard let target = selection.target, target.generation == selection.generation,
+              target.address.host == selection.host else { return }
+        visit(target)
+    }
+
     /// The caller records the settled selection, after the bot and thread have both changed.
     public mutating func visit(_ target: MacComposerTarget?) {
         guard let target else {
@@ -68,11 +94,6 @@ public struct MacConversationHistory: Sendable {
     }
 
     private static func sameConnection(_ lhs: MacComposerTarget, _ rhs: MacComposerTarget) -> Bool {
-        guard lhs.generation == rhs.generation, lhs.address.host == rhs.address.host else { return false }
-        if case .server(let record, let id, _) = lhs.address.host,
-           case .server(let otherRecord, let otherID, _) = rhs.address.host {
-            return record.utf8.elementsEqual(otherRecord.utf8) && id.utf8.elementsEqual(otherID.utf8)
-        }
-        return true
+        lhs.generation == rhs.generation && lhs.address.host == rhs.address.host
     }
 }

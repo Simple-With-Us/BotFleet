@@ -129,6 +129,58 @@ struct MacConversationHistoryTests {
         #expect(originalOwner == first)
     }
 
+    @Test func emptySidebarSelectionPreservesHistoryOnlyForTheCurrentConnection() {
+        let first = target("first")
+        let second = target("second")
+        var history = MacConversationHistory()
+        history.visit(first)
+        history.visit(second)
+        history.update(.init(host: .nativeThisMac, generation: generation, target: nil))
+        history.update(.init(host: .nativeThisMac, generation: generation, target: second))
+        #expect(history.destination(.back, from: second, allowing: { _ in true }) == first)
+
+        history.update(.init(host: .nativeThisMac, generation: UUID(), target: nil))
+        history.visit(second)
+        #expect(history.destination(.back, from: second, allowing: { _ in true }) == nil)
+        history.visit(first)
+        history.update(nil)
+        history.visit(first)
+        #expect(history.destination(.back, from: first, allowing: { _ in true }) == nil)
+    }
+
+    @Test func connectionAndHistoryUseIdenticalOpaqueServerIDs() {
+        let origin = HostRecord.thisMac.origin.url
+        let host = MacComposerHost.server(recordID: "Café", hostID: "Café", origin: origin)
+        let otherRecord = MacComposerHost.server(recordID: "Cafe\u{301}", hostID: "Café", origin: origin)
+        let otherHost = MacComposerHost.server(recordID: "Café", hostID: "Cafe\u{301}", origin: origin)
+        #expect(Set([host, otherRecord, otherHost]).count == 3)
+        for different in [otherRecord, otherHost] {
+            var history = MacConversationHistory()
+            let first = target("first", host: host)
+            let second = target("second", host: host)
+            history.visit(first)
+            history.visit(second)
+            #expect(history.destination(.back, from: target("second", host: different), allowing: { _ in true }) == nil)
+            history.update(.init(host: different, generation: generation, target: nil))
+            history.visit(second)
+            #expect(history.destination(.back, from: second, allowing: { _ in true }) == nil)
+        }
+    }
+
+    @Test func repeatedStepsUseTheLiveCursorBeforeTheNextSelectionNotification() {
+        var history = MacConversationHistory()
+        let first = target("first"), second = target("second"), third = target("third")
+        history.visit(first)
+        history.visit(second)
+        history.visit(third)
+        let step = history.move(.back, from: third, allowing: { _ in true })
+        #expect(step == second)
+        let next = history.move(.back, from: second, allowing: { _ in true })
+        #expect(next == first)
+        history.update(.init(host: .nativeThisMac, generation: generation, target: first))
+        #expect(history.destination(.forward, from: first, allowing: { _ in true }) == second)
+    }
+
     @Test func staleCurrentCannotReadOrMoveTheCursor() {
         let first = target("first")
         let second = target("second")

@@ -52,8 +52,8 @@ public struct MacRootView: View {
 
     private var rememberedNavigation: some View {
         navigation
-            .onChange(of: session.historyTarget, initial: true) { _, target in
-                history.visit(target)
+            .onChange(of: session.historySelection, initial: true) { _, selection in
+                history.update(selection)
                 refreshHistoryActions()
             }
             .onChange(of: session.state.bots) { _, _ in refreshHistoryActions() }
@@ -72,14 +72,16 @@ public struct MacRootView: View {
     }
 
     private func historyAction(_ direction: MacConversationHistory.Direction) -> (() -> Void)? {
-        guard (direction == .back ? canStepBack : canStepForward), let current = session.historyTarget
-        else { return nil }
+        guard (direction == .back ? canStepBack : canStepForward),
+              let connection = session.fleetSearchTarget, session.historyTarget != nil else { return nil }
         return {
-            guard session.historyTarget == current else { return }
+            // A second key press may arrive before SwiftUI renders the first move.
+            guard session.fleetSearchTarget == connection, let current = session.historyTarget else { return }
             var updated = history
             guard let next = updated.move(direction, from: current, allowing: session.canRevisitConversation),
                   session.revisitConversation(next) else { return }
             history = updated
+            refreshHistoryActions()
         }
     }
 
