@@ -6397,7 +6397,7 @@ final class Session: ObservableObject {
     }
 
     func hostedReplyControls(in transcript: TranscriptTarget) -> HostedReplyControls? {
-        guard let bot = hostedReplyBot(in: transcript) else { return nil }
+        guard let bot = hostedReplyBot(in: transcript), canWriteHostedReply(to: bot) else { return nil }
         return HostedReplyControls(
             index: HostedMessageReply.Index(bot: bot, state: state),
             transcript: transcript,
@@ -6407,13 +6407,18 @@ final class Session: ObservableObject {
 
     func isCurrentHostedReply(_ destination: HostedReplyDestination) -> Bool {
         guard chatRouteGeneration == destination.routeGeneration,
-              let bot = hostedReplyBot(in: destination.transcript) else { return false }
+              let bot = hostedReplyBot(in: destination.transcript), canWriteHostedReply(to: bot) else { return false }
         return destination.reply.isCurrent(bot: bot, state: state)
     }
 
     func sendHostedReply(_ text: String, to destination: HostedReplyDestination, requestID: String) async throws {
         try Task.checkCancellation()
-        guard isCurrentHostedReply(destination), let client else {
+        guard chatRouteGeneration == destination.routeGeneration, let client,
+              let bot = hostedReplyBot(in: destination.transcript) else {
+            throw APIError.status(code: 409, message: nil)
+        }
+        if destination.reply.wasAccepted(bot: bot, state: state, requestID: requestID, text: text) { return }
+        guard canWriteHostedReply(to: bot), destination.reply.isCurrent(bot: bot, state: state) else {
             throw APIError.status(code: 409, message: nil)
         }
         _ = try await client.sendReply(text: text, to: destination.reply, requestID: requestID)
@@ -6425,13 +6430,16 @@ final class Session: ObservableObject {
               client?.connection.id.utf8.elementsEqual(transcript.route.authority.pairing.id.utf8) == true,
               case let .bot(botID) = transcript.owner,
               let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(botID.utf8) }),
-              bot.threadId.utf8.elementsEqual(transcript.threadID.utf8), bot.hidden != true, !bot.isOff,
-              bot.supportsScopedReplies == true, state.viewingThreadId(forBotId: botID) == nil,
-              bot.tasks?.contains(where: {
-                  $0.threadId.utf8.elementsEqual(transcript.threadID.utf8) && $0.archivedAt != nil
-              }) != true,
-              state.isConversationActionIdle(for: bot) else { return nil }
+              bot.threadId.utf8.elementsEqual(transcript.threadID.utf8),
+              state.viewingThreadId(forBotId: botID) == nil else { return nil }
         return bot
+    }
+
+    private func canWriteHostedReply(to bot: Bot) -> Bool {
+        bot.supportsScopedReplies == true && bot.hidden != true && !bot.isOff
+            && bot.tasks?.contains(where: {
+                $0.threadId.utf8.elementsEqual(bot.threadId.utf8) && $0.archivedAt != nil
+            }) != true && state.isConversationActionIdle(for: bot)
     }
 
     struct ConversationActionTarget: Hashable {
