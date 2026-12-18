@@ -30,6 +30,10 @@ export interface Notification {
    * to search, so without this it has to guess which card the banner meant
    * — and a thread with two open cards makes that guess wrong. */
   requestId?: string;
+  /** The stored question card associated with this waiting request. */
+  messageId?: string;
+  /** The exact question accepts an arbitrary text answer. */
+  textReply?: true;
   /** The tool that asked, for display and telemetry.  Nothing may depend
    * on it: an older harness sends neither field. */
   tool?: string;
@@ -92,6 +96,8 @@ export function buildNotification(
   extra?: {
     avatarUrl?: string;
     requestId?: string;
+    messageId?: string;
+    textReply?: true;
     tool?: string;
     snoozed?: boolean;
     options?: string[];
@@ -140,6 +146,14 @@ export function buildNotification(
     if (extra?.tool !== undefined) frame.tool = extra.tool;
     if (extra?.options !== undefined) frame.options = extra.options;
     if (extra?.isPermission !== undefined) frame.isPermission = extra.isPermission;
+  }
+  if (kind === "question" && frame.isPermission !== true && threadId.trim() && frame.requestId?.trim() && extra?.messageId?.trim()) {
+    frame.messageId = extra.messageId;
+    const requestId = frame.requestId;
+    if (extra.textReply === true && requestId === requestId.trim() && !requestId.includes("\0") &&
+        Buffer.byteLength(requestId) <= 512 && [bot.id, threadId, extra.messageId].every((id) => !/[^\w-]/.test(id) && id.length > 0)) {
+      frame.textReply = true;
+    }
   }
   return frame;
 }

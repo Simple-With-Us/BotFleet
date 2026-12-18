@@ -488,9 +488,7 @@ export function resetProviderTokens(): void {
 // --- Payload shape --------------------------------------------------------
 
 export const APNS_APPROVAL_CATEGORY = "BOTFLEET_APPROVAL";
-/** A question is blocking, but Approve and Deny mean nothing for it — it
- * wants an answer, not a verdict.  Its own category is what keeps those two
- * buttons off a notification that cannot use them. */
+/** An exactly bound text question offers Reply and Open. */
 export const APNS_QUESTION_CATEGORY = "BOTFLEET_QUESTION";
 export const APNS_UPDATE_CATEGORY = "BOTFLEET_UPDATE";
 
@@ -516,6 +514,8 @@ export interface ApnsAlert {
    * phone answering from a lock screen has no transcript to search, so
    * without this it has to guess which card the banner meant. */
   requestId?: string;
+  messageId?: string;
+  textReply?: true;
   /** The paired recipient's device ID, attached by the delivery lane. */
   approvalPairingId?: string;
   /** The tool that asked — display only. */
@@ -539,12 +539,16 @@ export interface ApnsDelivery {
  * to and everything else stays `active`.  The relevance score orders the
  * stack when several arrive at once: approvals on top, then the question
  * that is also waiting, then the reports. */
-export function deliveryForKind(kind: string | undefined): ApnsDelivery {
+export function deliveryForKind(kind: string | undefined, textReply = false): ApnsDelivery {
   switch (kind) {
     case "approval":
       return { category: APNS_APPROVAL_CATEGORY, interruptionLevel: "time-sensitive", relevanceScore: 1 };
     case "question":
-      return { category: APNS_QUESTION_CATEGORY, interruptionLevel: "time-sensitive", relevanceScore: 0.9 };
+      return {
+        category: textReply ? APNS_QUESTION_CATEGORY : APNS_UPDATE_CATEGORY,
+        interruptionLevel: "time-sensitive",
+        relevanceScore: 0.9,
+      };
     case "takeover":
       return { category: APNS_UPDATE_CATEGORY, interruptionLevel: "active", relevanceScore: 0.7 };
     case "routine-failed":
@@ -576,15 +580,29 @@ export interface ApnsPayload {
   kind?: string;
   requestId?: string;
   approvalPairingId?: string;
+  messageId?: string;
+  textReply?: true;
   tool?: string;
   /** The harness frame's own sequence number — see `ApnsAlert.seq`. */
   seq?: number;
 }
 
+function exactAlertId(id: string | undefined, maxBytes: number): id is string {
+  return typeof id === "string" && id.length > 0 && id === id.trim() && !id.includes("\0") && Buffer.byteLength(id) <= maxBytes;
+}
+
+function hasTextReplyTarget(alert: ApnsAlert): boolean {
+  return alert.kind === "question" && alert.textReply === true &&
+    exactAlertId(alert.requestId, 512) &&
+    [alert.threadId, alert.botId, alert.messageId].every((id) => typeof id === "string" && id.length > 0 && !/[^\w-]/.test(id));
+}
+
 /** The JSON body for one alert.  Exported so a test can read the shape
  * without standing up a fetch. */
 export function apnsPayload(alert: ApnsAlert): ApnsPayload {
-  const delivery = deliveryForKind(alert.kind);
+  const textReply = hasTextReplyTarget(alert) && exactAlertId(alert.approvalPairingId, 256) &&
+    !alert.approvalPairingId.startsWith("local:");
+  const delivery = deliveryForKind(alert.kind, textReply);
   const payload: ApnsPayload = {
     aps: {
       alert: { title: alert.title, body: alert.body },
@@ -611,8 +629,12 @@ export function apnsPayload(alert: ApnsAlert): ApnsPayload {
     // the very frame the push was built from.
     seq: alert.seq,
   };
-  if (alert.kind === "approval" && alert.requestId && alert.approvalPairingId) {
+  if (textReply || (alert.kind === "approval" && alert.requestId && alert.approvalPairingId)) {
     payload.approvalPairingId = alert.approvalPairingId;
+  }
+  if (textReply) {
+    payload.messageId = alert.messageId;
+    payload.textReply = true;
   }
   return payload;
 }
@@ -2878,7 +2900,7 @@ export function watchHarnessNotifications(options: {
     let result: ApnsSendResult;
     try {
       // The alert queued from the harness can be shared across recipient lanes.
-      const delivery = alert.kind === "approval" && alert.requestId && deviceId
+      const delivery = deviceId && ((alert.kind === "approval" && alert.requestId) || hasTextReplyTarget(alert))
         ? { ...alert, approvalPairingId: deviceId }
         : alert;
       result = await send(config, token, delivery);
@@ -3077,6 +3099,9 @@ export function watchHarnessNotifications(options: {
       threadId: frameString(notification, "threadId"),
       botId: frameString(notification, "botId"),
       requestId: frameString(notification, "requestId"),
+      messageId: frameString(notification, "messageId"),
+      textReply: notification.textReply === true && (notification.isPermission === false || !Object.hasOwn(notification, "isPermission"))
+        ? true : undefined,
       tool: frameString(notification, "tool"),
       seq,
     };

@@ -101,26 +101,10 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
             .replacingOccurrences(of: "&#160;", with: " ")
             .replacingOccurrences(of: "&#xA0;", with: " ", options: .caseInsensitive)
         content.sound = .default
-        // `kind`, never `isBlocking` — a question is blocking too, but has
-        // no verdict for Approve/Deny to send.  `isBlocking` still governs
-        // `interruptionLevel` below.
         content.threadIdentifier = notification.threadId
-        var userInfo: [AnyHashable: Any] = [
-            "threadId": notification.threadId,
-            "botId": notification.botId,
-            "kind": notification.kind,
-        ]
-        // Only approval/question frames carry these — added conditionally
-        // so an absent value never becomes an `NSNull` a reader has to
-        // filter back out.
-        if let requestId = notification.requestId { userInfo["requestId"] = requestId }
-        if let tool = notification.tool { userInfo["tool"] = tool }
-        if notification.kind == "approval" { userInfo["localPairingId"] = localPairingID }
-        content.userInfo = userInfo
-        let approvalTarget = NotificationTarget.fromRemoteUserInfo(userInfo, acceptsLocalPairing: true)?
-            .approvalTarget(approve: true)
-        content.categoryIdentifier = notification.kind == "approval" && approvalTarget == nil
-            ? NotificationCategoryIdentifier.update : NotificationCategoryIdentifier.forKind(notification.kind)
+        let banner = notification.localBanner(localPairingID: localPairingID)
+        content.userInfo = banner.userInfo
+        content.categoryIdentifier = banner.category
         if notification.isBlocking { content.interruptionLevel = .timeSensitive }
 
         // A replay after a short disconnect must reconcile a missed alert,

@@ -246,6 +246,8 @@ export type RuntimeEvent = RuntimeEventBase &
     | {
         type: "request.opened";
         requestType: "permission" | "question";
+        /** The provider can accept an arbitrary text answer to this request. */
+        textReply?: true;
         tool: string;
         summary: string;
         choices?: string[];

@@ -2144,9 +2144,17 @@ public struct CompanionClient: Sendable {
         var body: [String: Any] = ["requestId": target.requestID, "behavior": answer.behavior]
         if let message = answer.message { body["message"] = message }
         let client = approvalClient(dialing: connection)
+        // The hosted respond route checks the displayed card before dispatch.
+        // Older hosts may ignore this anchor. Keep answer text out of the URL.
+        var anchor: String?
+        if case .answer = answer, let messageID = target.messageID {
+            anchor = Self.computerQuery([URLQueryItem(name: "expectedQuestionId", value: messageID)])
+        }
         let receipt = try await client.send(
-            try client.makeRequest("POST", "/api/threads/\(target.threadID)/respond", body: body),
-            as: LiveActivityApprovalReceipt.self
+            try client.makeRequest(
+                "POST", "/api/threads/\(target.threadID)/respond", body: body, percentEncodedQuery: anchor
+            ),
+            as: LiveActivityApprovalReceipt.self, followsRedirects: false
         )
         return answer.confirmed(by: receipt)
     }

@@ -284,6 +284,43 @@ final class LiveActivityApprovalTests: XCTestCase {
         )))
     }
 
+    func testTypedNotificationAnswersOnlyTheExactPendingQuestion() throws {
+        var fleet = try fixtureFleet()
+        let bot = try XCTUnwrap(fleet.bots.first)
+        var row = pendingCard()
+        row.card?.tool = nil
+        row.card?.options = ["Blue", "Green"]
+        fleet.bots[0].activeLeafId = row.id
+        let text = "  something else  "
+        func addressed(_ anchor: String) throws -> LiveActivityApprovalTarget {
+            let notification = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo([
+                "kind": "question", "botId": bot.id, "threadId": bot.threadId, "requestId": "ask",
+                "approvalPairingId": "this-device", "messageId": anchor, "textReply": true
+            ]))
+            return try XCTUnwrap(LiveActivityApprovalTarget(question: notification, reply: text))
+        }
+        let target = try addressed(row.id)
+        XCTAssertEqual(target.answer(fleet: fleet, messages: [row]), .answer(text))
+        XCTAssertNil(try makeTarget(bot: bot, choice: text, isPermission: false, messageID: row.id)
+            .answer(fleet: fleet, messages: [row]))
+        XCTAssertNil(target.answer(fleet: fleet, messages: [pendingCard()]))
+        XCTAssertNil(target.answer(fleet: Fleet(bots: fleet.bots, groups: [], usesChronologicalTranscript: true), messages: [row]))
+        XCTAssertNil(target.answer(fleet: fleet, messages: [row, row]))
+        XCTAssertFalse(target.matchesPairing(savedConnectionID: "saved", authenticatedDeviceID: "other-device"))
+        var attempts = LiveActivityApprovalAttempts()
+        XCTAssertTrue(attempts.begin(target, pairedConnectionID: "saved"))
+        row.id = "replacement"
+        fleet.bots[0].activeLeafId = row.id
+        let next = try addressed(row.id)
+        XCTAssertNil(target.answer(fleet: fleet, messages: [row]))
+        XCTAssertFalse(attempts.begin(next, pairedConnectionID: "saved"))
+        attempts.finish(target, pairedConnectionID: "saved", confirmed: true)
+        XCTAssertFalse(attempts.begin(target, pairedConnectionID: "saved"))
+        XCTAssertTrue(attempts.begin(next, pairedConnectionID: "saved"))
+        row.card?.answered = "delivered"
+        XCTAssertNil(next.answer(fleet: fleet, messages: [row]))
+    }
+
     private func fixtureFleet() throws -> Fleet {
         let url = try XCTUnwrap(
             Bundle.module.url(forResource: "bots-paged", withExtension: "json", subdirectory: "Fixtures")
