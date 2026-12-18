@@ -27,7 +27,9 @@ const switchScope = z.strictObject({ scope: z.strictObject({ ...key, messageId: 
 // Both alternatives are strict, so a malformed scoped request cannot fall
 // through to a legacy edit or switch that lacks the active-leaf guard.
 export const conversationEditBody = z.union([editScope, z.strictObject({ text: z.string().trim().min(1) })]);
+export type ConversationEditBody = z.infer<typeof conversationEditBody>;
 export const activeBranchBody = z.union([switchScope, z.strictObject({ messageId: z.string().min(1) })]);
+export type ActiveBranchBody = z.infer<typeof activeBranchBody>;
 
 type BranchScope = z.infer<typeof editScope>["scope"];
 type Refusal = { status: number; body: { error: string; code?: string } };
