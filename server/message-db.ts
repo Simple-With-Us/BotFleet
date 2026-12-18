@@ -418,13 +418,14 @@ export function firstUserText(threadId: string, legacyFile: string): string | nu
 export function mostRecentlyWrittenThread(threadIds: readonly string[]): string | null {
   if (!threadIds.length) return null;
   const latest = db().prepare(
-    `SELECT at FROM messages WHERE thread_id = ? AND ${WRITTEN_USER_TEXT} ORDER BY at DESC LIMIT 1`,
+    `SELECT at FROM messages WHERE thread_id = ? AND ${WRITTEN_USER_TEXT}
+      AND typeof(at) = 'integer' AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT 1`,
   );
   let best: { threadId: string; at: number } | null = null;
   for (const threadId of threadIds) {
-    // SAFETY: the query selects one INTEGER NOT NULL timestamp, or no row.
-    const row = latest.get(threadId) as { at: number } | undefined;
-    if (row && (!best || row.at > best.at)) best = { threadId, at: row.at };
+    const row = latest.get(threadId, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+    if (typeof row?.at !== "number" || !Number.isSafeInteger(row.at)) continue;
+    if (!best || row.at > best.at) best = { threadId, at: row.at };
   }
   return best?.threadId ?? null;
 }

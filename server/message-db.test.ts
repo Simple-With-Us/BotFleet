@@ -207,6 +207,8 @@ describe("message-db", () => {
   it("ranks only the requested threads by written text time, with stable ties", () => {
     insertMessage("first", msg("recent", "newest text", { at: 20 }));
     insertMessage("first", msg("older", "imported afterward", { at: 3 }));
+    insertMessage("first", msg("fractional", "malformed timestamp", { at: 99.5 }));
+    insertMessage("first", msg("unsafe", "out of range", { at: Number.MAX_SAFE_INTEGER + 1 }));
     insertMessage("second", msg("other", "same time", { at: 20 }));
     insertMessage("second", msg("whitespace", "\t\u3000\n", { at: 30 }));
     insertMessage("second", msg("option", "option row", { at: 31, kind: "options" }));

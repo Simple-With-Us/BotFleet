@@ -175,6 +175,7 @@ describe("StdioMcp", () => {
     await expect(client.init()).rejects.toThrow(`MCP server exited (code ${code})`);
   });
 
+  // Windows emulates process termination and does not report a POSIX SIGTERM wait status.
   it.skipIf(process.platform === "win32")("reports the termination signal to a pending tool call", async () => {
     const client = createClient(`
       import { createInterface } from "node:readline";
