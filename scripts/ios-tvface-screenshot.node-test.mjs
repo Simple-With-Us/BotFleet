@@ -145,7 +145,7 @@ test("composer capture reuses the isolated simulator and requires exact successf
   assert.ok(SCRIPT.endsWith(sequence.join("\n") + "\n"));
 });
 
-test("the pin capture requires a new marker from the exact banner before joining its screenshot", () => {
+test("the pin capture requires fresh markers from the exact banner and quoted source", () => {
   const capture = SCRIPT.slice(SCRIPT.indexOf("capture_pinned_reply() {"), SCRIPT.indexOf("capture_chat_text_legibility() {"));
   const fixture = mkdtempSync(join(tmpdir(), "bf-pin-capture-"));
   try {
@@ -157,6 +157,7 @@ test("the pin capture requires a new marker from the exact banner before joining
       UDID=isolated
       BUNDLE_ID=app.botfleet.ios
       echo fixture-pinned-reply > Documents/pinned-banner.ready
+      echo fixture-checklist-request > Documents/reply-excerpt.ready
       require_sim_booted_readonly() { return 0; }
       sleep() { return 0; }
       xcrun() {
@@ -167,6 +168,7 @@ test("the pin capture requires a new marker from the exact banner before joining
           launch)
             test "$*" = "simctl launch isolated app.botfleet.ios -store-preview -open-first -chat-fixture -chat-fixture-settled -chat-fixture-pin"
             if [[ -n "$MARKER" ]]; then echo "$MARKER" > Documents/pinned-banner.ready; fi
+            if [[ -n "$EXCERPT" ]]; then echo "$EXCERPT" > Documents/reply-excerpt.ready; fi
             ;;
           io) test "$4" = screenshot && echo pixels > "$5" ;;
           *) return 1 ;;
@@ -174,11 +176,13 @@ test("the pin capture requires a new marker from the exact banner before joining
       }
       swift() { test "$2" = "$OUT" && test "$4" = "$OUT" && grep -Fxq pixels "$3" && echo joined; }
     `;
-    for (const marker of ["", "wrong-row", "fixture-pinned-reply"]) {
+    const source = "fixture-checklist-request";
+    const reply = "fixture-pinned-reply";
+    for (const [marker, excerpt] of [["", source], ["wrong-row", source], [reply, ""], [reply, "wrong-row"], [reply, source]]) {
       const result = spawnSync("bash", ["-c", stub + capture + "\ncapture_pinned_reply"], {
-        cwd: fixture, env: { PATH: process.env.PATH, MARKER: marker }, encoding: "utf8",
+        cwd: fixture, env: { PATH: process.env.PATH, MARKER: marker, EXCERPT: excerpt }, encoding: "utf8",
       });
-      if (marker === "fixture-pinned-reply") {
+      if (marker === reply && excerpt === source) {
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stdout.trim(), "joined");
       } else {

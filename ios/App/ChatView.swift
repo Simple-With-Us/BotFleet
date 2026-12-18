@@ -1064,39 +1064,57 @@ struct ChatView: View {
     private func originalMessageButton(
         _ message: Message, links: TranscriptReplyLinks, target: Session.TranscriptTarget?, proxy: ScrollViewProxy
     ) -> some View {
-        if let target, let link = links.link(for: message) {
-            Button {
-                guard !prepending, session.isCurrentTranscript(target),
-                      displayedThreadId.utf8.elementsEqual(target.threadID.utf8) else { return }
-                let visible = messages
-                let current = session.state.replyLinks(forThread: target.threadID, visible: visible)
-                guard let row = visible.first(where: { $0.id.utf8.elementsEqual(message.id.utf8) }),
-                      let fresh = current.link(for: row), fresh.sourceID.utf8.elementsEqual(link.sourceID.utf8),
-                      fresh.excerpt.utf8.elementsEqual(link.excerpt.utf8) else { return }
-                follow.leaveBottom(newestSettledId: BottomFollow.newestSettledId(in: visible))
-                withAnimation(reduceMotion ? nil : .default) {
-                    proxy.scrollTo(ReplySourceAnchor(link.sourceID), anchor: .center)
+        if let link = links.link(for: message) {
+            Group {
+                if let target {
+                    Button {
+                        guard !prepending, session.isCurrentTranscript(target),
+                              displayedThreadId.utf8.elementsEqual(target.threadID.utf8) else { return }
+                        let visible = messages
+                        let current = session.state.replyLinks(forThread: target.threadID, visible: visible)
+                        guard let row = visible.first(where: { $0.id.utf8.elementsEqual(message.id.utf8) }),
+                              let fresh = current.link(for: row), fresh.sourceID.utf8.elementsEqual(link.sourceID.utf8),
+                              fresh.excerpt.utf8.elementsEqual(link.excerpt.utf8) else { return }
+                        follow.leaveBottom(newestSettledId: BottomFollow.newestSettledId(in: visible))
+                        withAnimation(reduceMotion ? nil : .default) {
+                            proxy.scrollTo(ReplySourceAnchor(link.sourceID), anchor: .center)
+                        }
+                    } label: {
+                        originalMessageLabel(link)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open Original Message")
+                    .accessibilityValue(Text(verbatim: link.excerpt))
+                    .disabled(prepending)
+                } else {
+                    // Both rows are already visible during a reconnect. Only
+                    // the live route can offer navigation to the original.
+                    originalMessageLabel(link)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Replying To")
+                        .accessibilityValue(Text(verbatim: link.excerpt))
                 }
-            } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: "arrowshape.turn.up.left")
-                        .foregroundStyle(.tint)
-                    Text(verbatim: link.excerpt)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                }
-                .font(.subheadline)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open Original Message")
-            .accessibilityValue(Text(verbatim: link.excerpt))
-            .disabled(prepending)
             .frame(maxWidth: .infinity, alignment: message.role == .user ? .trailing : .leading)
+            #if DEBUG && targetEnvironment(simulator)
+            .onAppear { ChatFixture.recordReplyExcerptIfRequested(message, link: link) }
+            #endif
         }
+    }
+
+    private func originalMessageLabel(_ link: TranscriptReplyLinks.Link) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "arrowshape.turn.up.left")
+                .foregroundStyle(.tint)
+            Text(verbatim: link.excerpt)
+                .multilineTextAlignment(.leading)
+                .lineLimit(2)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+        .contentShape(Rectangle())
     }
 
     /// "Jump to Latest", while the reader is away from the bottom.

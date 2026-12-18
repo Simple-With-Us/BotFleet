@@ -31,7 +31,17 @@ import CompanionCore
 @MainActor
 enum ChatFixture {
     #if targetEnvironment(simulator)
-    // Let the screenshot job wait for the real banner instead of guessing when launch has settled.
+    // Require both visible views to identify the same reply in this launch.
+    static func recordReplyExcerptIfRequested(_ message: Message, link: TranscriptReplyLinks.Link) {
+        let arguments = ProcessInfo.processInfo.arguments
+        let flags = ["-store-preview", "-open-first", "-chat-fixture", "-chat-fixture-settled", "-chat-fixture-pin"]
+        guard flags.allSatisfy(arguments.contains), message.id == "fixture-pinned-reply",
+              message.replyToId == "fixture-checklist-request", link.sourceID == message.replyToId,
+              link.excerpt == "Can you update the release checklist?",
+              let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        try? Data(link.sourceID.utf8).write(to: directory.appendingPathComponent("reply-excerpt.ready"), options: .atomic)
+    }
+
     static func recordPinnedBannerIfRequested(_ message: Message) {
         let arguments = ProcessInfo.processInfo.arguments
         let flags = ["-store-preview", "-open-first", "-chat-fixture", "-chat-fixture-settled", "-chat-fixture-pin"]

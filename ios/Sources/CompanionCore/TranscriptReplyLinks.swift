@@ -79,12 +79,21 @@ public struct TranscriptReplyLinks: Sendable {
                       source.contains(reply.lowerBound) else { continue }
             }
 
-            let source = stored.rows[storedSource]
-            guard let excerpt = excerpts[storedSource] ?? Self.excerpt(from: source) else {
+            // A cached view can lag a refreshed row with the same ID. Never
+            // expose a quote from a different version of the visible source.
+            let source = visible.rows[visibleSource]
+            let saved = stored.rows[storedSource]
+            let excerpt: String
+            if let cached = excerpts[storedSource] {
+                excerpt = cached
+            } else if source == saved, (source.text ?? "").utf8.elementsEqual((saved.text ?? "").utf8),
+                      let text = Self.excerpt(from: source) {
+                excerpt = text
+                excerpts[storedSource] = text
+            } else {
                 unavailable.insert(storedSource)
                 continue
             }
-            excerpts[storedSource] = excerpt
             let reply = Reply(id: row.id, parentID: row.parentId, link: Link(sourceID: source.id, excerpt: excerpt))
             if reply.matches(stored.rows[storedReply]) { replies[row.id] = reply }
         }
