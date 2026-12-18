@@ -330,6 +330,7 @@ private actor CodexRpcCoordinator {
     private static let unconfirmedMessage = "The provider did not confirm the requested conversation."
     private var turnStartRequestId: Int?
     // A matched response can start the turn without providing a usable ID for token counts.
+    private var earlyCompletions: [Data: [String: Any]] = [:]
     private var turnStartResponseReceived = false
     private var turnStartAcknowledged = false
     private var providerTurnId: String?
@@ -525,6 +526,7 @@ private actor CodexRpcCoordinator {
                    CodexPresetWireID(msg["id"]) == .integer(id), let result {
                     turnStartResponseReceived = true
                     recordTurnStartAcknowledgement(result)
+                    reconcileEarlyCompletion()
                 }
                 cont.resume(returning: result ?? [:])
             }
@@ -550,7 +552,7 @@ private actor CodexRpcCoordinator {
             await sendServerReply(id: rawId, key: "error", payload: [
                 "code": -32602, "message": "The resumed turn has not started."
             ])
-            rejectUnconfirmedResume()
+            if pendingResume != nil { rejectUnconfirmedResume() }
             return
         }
         if approvalTurn != nil {
@@ -842,6 +844,44 @@ private actor CodexRpcCoordinator {
         return candidate.utf8.elementsEqual(providerTurnId.utf8)
     }
 
+    // Save only the terminal fields of a few early events.  A completion
+    // can include the full conversation, which must not be retained here.
+    private func holdEarlyCompletion(_ params: [String: Any]) {
+        guard let turn = params["turn"] as? [String: Any],
+              let id = Self.validProviderId(turn["id"]),
+              params["turnId"] == nil || (params["turnId"] as? String)?.utf8.elementsEqual(id.utf8) == true
+        else { return }
+        let key = Data(id.utf8)
+        guard earlyCompletions[key] == nil else { return }
+        guard earlyCompletions.count < 8 else {
+            settleWithError(code: "codex_error", message: "Too many pending turn completions.")
+            failPendingRequests(EngineDriverError.protocolError(code: "codex_error", message: "Too many pending turn completions."))
+            return
+        }
+        var detail: [String: Any] = ["id": id]
+        if let status = turn["status"] as? String { detail["status"] = String(decoding: status.utf8.prefix(128), as: UTF8.self) }
+        if let stop = turn["stopReason"] as? String { detail["stopReason"] = String(decoding: stop.utf8.prefix(512), as: UTF8.self) }
+        if let error = turn["error"] as? [String: Any] {
+            var reason: [String: Any] = [:]
+            if let message = error["message"] as? String { reason["message"] = String(decoding: message.utf8.prefix(2_048), as: UTF8.self) }
+            if let code = error["code"] as? Int { reason["code"] = code }
+            detail["error"] = reason
+        }
+        if let usage = turn["usage"] as? [String: Any] {
+            var counts: [String: Int] = [:]
+            counts["inputTokens"] = (usage["inputTokens"] as? Int) ?? (usage["input_tokens"] as? Int)
+            counts["outputTokens"] = (usage["outputTokens"] as? Int) ?? (usage["output_tokens"] as? Int)
+            detail["usage"] = counts
+        }
+        earlyCompletions[key] = detail
+    }
+
+    private func reconcileEarlyCompletion() {
+        defer { earlyCompletions.removeAll() }
+        guard let providerTurnId, let turn = earlyCompletions[Data(providerTurnId.utf8)] else { return }
+        handleNotification(msg: ["params": ["turn": turn]], method: "turn/completed")
+    }
+
     private func recordTurnStartAcknowledgement(_ result: [String: Any]) {
         let turn = result["turn"] as? [String: Any]
         let nestedId = turn?["id"]
@@ -916,8 +956,12 @@ private actor CodexRpcCoordinator {
             return
         }
         if resumedThread && method == "turn/completed" {
-            guard turnStartResponseReceived,
-                  params["threadId"] == nil || matchesProviderThread(params) else { return }
+            guard params["threadId"] == nil || matchesProviderThread(params) else { return }
+            if !turnStartResponseReceived {
+                holdEarlyCompletion(params)
+                return
+            }
+            if params["turnId"] != nil, !matchesProviderTurn(params["turnId"]) { return }
         }
         let validateTurn = offeredPresetDuringTurn || ((resumedThread || approvalTurn != nil) && providerTurnId != nil)
         if validateTurn, method == "turn/completed" {

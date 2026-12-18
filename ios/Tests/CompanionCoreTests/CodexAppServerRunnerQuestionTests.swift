@@ -450,6 +450,53 @@ struct CodexAppServerRunnerQuestionTests {
         #expect(!verdict.isFailoverEligible)
     }
 
+    @Test(arguments: ["", "  \n"])
+    func anExplicitInvalidResumeCannotStartAFreshConversation(savedID: String) async throws {
+        let fixture = CodexPresetFixture()
+        let runner = CodexAppServerRunner(launcher: fixture)
+        let input = CodexPresetFixture.input
+        let stream = try await runner.sendTurn(input: TurnInput(
+            threadId: input.threadId, botId: input.botId, prompt: input.prompt, resumeSessionId: savedID
+        ))
+        defer { fixture.finish() }
+        var stdin = fixture.stdin.makeAsyncIterator()
+        let initialize = try await fixture.read(from: &stdin)
+        #expect(initialize["method"] as? String == "initialize")
+        try fixture.respond(to: initialize, result: "{}")
+        #expect(try await fixture.read(from: &stdin)["method"] as? String == "initialized")
+        let unexpected = await stdin.next()
+        #expect(unexpected == nil)
+        fixture.finish()
+        var received: [TurnEvent] = []
+        for await event in stream { received.append(event) }
+        #expect(received == [.error(code: "codex_resume_unconfirmed", message: "The saved conversation ID is empty.")])
+    }
+
+    @Test func anEarlyMatchingCompletionSurvivesItsStartResponse() async throws {
+        let fixture = CodexPresetFixture()
+        var stdin = fixture.stdin.makeAsyncIterator()
+        let (engine, events) = try await dispatch(
+            fixture, mailbox: NativeMacPresetQuestions(), resume: true, stallTimeout: 5
+        )
+        defer { fixture.finish() }
+        let start = try await fixture.handshake(in: &stdin, experimental: true, finishTurn: false, resume: true)
+        fixture.complete(turnID: "previous-turn")
+        fixture.delta("early answer")
+        fixture.complete()
+        fixture.complete(turnID: CodexPresetFixture.providerTurn.decomposedStringWithCanonicalMapping)
+        try fixture.acknowledgeTurn(start)
+        fixture.endStdout()
+        var received: [TurnEvent] = []
+        for await event in events { received.append(event) }
+        #expect(received.contains(.textDelta("early answer")))
+        #expect(received.filter(\.isTerminal).count == 1)
+        #expect(await engine.activeTurnCount() == 0)
+        guard case .completed = received.last else {
+            Issue.record("The provider completed the acknowledged turn before its start response")
+            return
+        }
+    }
+
     @Test func aCompletionFromBeforeTheResumedTurnCannotFinishIt() async throws {
         let fixture = CodexPresetFixture()
         var stdin = fixture.stdin.makeAsyncIterator()
@@ -1072,7 +1119,7 @@ private struct CodexPresetFixture: EngineProcessLauncher {
         outgoing.continuation.finish()
     }
 
-    private func respond(to request: [String: Any], result: String) throws {
+    func respond(to request: [String: Any], result: String) throws {
         let id = try #require(request["id"] as? Int)
         incoming.continuation.yield(#"{"jsonrpc":"2.0","id":\#(id),"result":\#(result)}"#)
     }
