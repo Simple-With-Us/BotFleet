@@ -55,7 +55,9 @@ struct ApprovalGateFixture: Sendable {
         let host = HostRecord(name: "Fixture", origin: try HostOrigin("https://gate.example.com"), hostId: pin)
         try await store.upsert(host)
         let capture = Capture()
-        let relay = NativeMacApprovalRelay(store: store, tokens: Tokens()) { try await capture.handle($0) }
+        let relay = NativeMacApprovalRelay(store: store, tokens: Tokens(), schedule: { request in
+            Task { _ = try? await capture.handle(request) }
+        }) { try await capture.handle($0) }
         return Self(directory: directory, store: store, host: host, capture: capture, relay: relay)
     }
 
@@ -135,6 +137,22 @@ struct NativeMacApprovalRelayTests {
         #expect(await second.handleRequest(request(off)).bodyString == off)
         let third = try server(gate, seed: false)
         #expect(await third.handleRequest(request()).bodyString == off)
+    }
+
+    @Test func preparedWindowSendCannotOutliveTheOriginalPhoneLink() async throws {
+        let gate = try await ApprovalGateFixture.make()
+        defer { gate.cleanUp() }
+        let link = try #require(await gate.relay.resolve(ApprovalGateFixture.bridge))
+        let access = NativeWindowApprovalAccess()
+        access.setLinkedDevices(["original"])
+        let audience = access.audience()
+        let send = try #require(await gate.relay.prepare(link))
+        #expect(!send(Data(), "other", audience))
+        access.setLinkedDevices([])
+        access.setLinkedDevices(["original"])
+        #expect(!send(Data(), "original", audience))
+        #expect(await gate.capture.events.isEmpty)
+        #expect(send(Data(), "original", access.audience()))
     }
 
     @Test func rechecksPinAndRejectsAnAmbiguousAddress() async throws {

@@ -54,7 +54,7 @@ public struct NativeMacApprovalRelay: Sendable {
         }
     }
 
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private final class NoRedirect: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                         completionHandler: @escaping (URLRequest?) -> Void) {
@@ -63,9 +63,12 @@ public struct NativeMacApprovalRelay: Sendable {
     }
 
     typealias Transport = @Sendable (URLRequest) async throws -> Data
+    typealias Schedule = @Sendable (URLRequest) -> Void
+    typealias SendApproval = @Sendable (Data, String, NativeWindowApprovalAccess.Audience?) -> Bool
     private let store: HostStore
     private let tokens: any HostTokenStore
     private let transport: Transport
+    private let schedule: Schedule
 
     public init(store: HostStore) {
         let config = URLSessionConfiguration.ephemeral
@@ -73,9 +76,13 @@ public struct NativeMacApprovalRelay: Sendable {
         config.urlCache = nil
         config.urlCredentialStorage = nil
         config.timeoutIntervalForResource = 6
-        let session = URLSession(configuration: config)
-        self.init(store: store, tokens: KeychainHostTokenStore()) { request in
-            let (data, response) = try await session.data(for: request, delegate: NoRedirect())
+        let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        self.init(store: store, tokens: KeychainHostTokenStore(), schedule: { request in
+            // Schedule synchronously while the original phone's gate is held.
+            // The one-way POST does not retain a response body or retry.
+            session.dataTask(with: request).resume()
+        }) { request in
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, http.url == request.url,
                   (200...299).contains(http.statusCode), data.count <= 65_536
             else { throw SavedHostError.invalidResponse }
@@ -83,10 +90,11 @@ public struct NativeMacApprovalRelay: Sendable {
         }
     }
 
-    init(store: HostStore, tokens: any HostTokenStore, transport: @escaping Transport) {
+    init(store: HostStore, tokens: any HostTokenStore, schedule: @escaping Schedule, transport: @escaping Transport) {
         self.store = store
         self.tokens = tokens
         self.transport = transport
+        self.schedule = schedule
     }
 
     private func request(_ path: String, host: HostRecord, credential: HostGateCredential,
@@ -138,17 +146,21 @@ public struct NativeMacApprovalRelay: Sendable {
 
     /// Perform the network checks before the server's final local revocation,
     /// request and SSE checks.  The returned operation has no further discovery.
-    func prepare(_ link: Link) async -> (@Sendable (Data) async -> Void)? {
+    func prepare(_ link: Link) async -> SendApproval? {
         guard let host = await saved(link), let credential = try? tokens.read(for: host),
               (try? await advertised(link, host: host, credential: credential)) == true,
               await saved(link) == host, !Task.isCancelled else { return nil }
-        return { body in
+        return { body, deviceID, audience in
             guard !Task.isCancelled,
                   let delivery = try? request("api/companion/bridge/mac-approval", host: host,
-                                              credential: credential, body: body) else { return }
+                                              credential: credential, body: body) else { return false }
             // Never log a grant, card or response.  The original request remains
             // available on the Mac and via the authenticated companion.
-            _ = try? await transport(delivery)
+            if let audience {
+                return audience.deliver(to: deviceID) { schedule(delivery) }
+            }
+            schedule(delivery)
+            return true
         }
     }
 }
