@@ -2195,7 +2195,26 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return client
     }
 
-    // MARK: - Resource triggers
+    // MARK: - Resource triggers and webhooks
+
+    var automationPanelTarget: MacAutomationPanelTarget? {
+        guard status.isConnected else { return nil }
+        return MacAutomationPanelTarget(
+            route: shownHost, generation: connectionGeneration,
+            hasSelectedNativeStore: isNativeConnection && nativeStore != nil,
+            hasHarness: harnessClient != nil
+        )
+    }
+
+    var resourceTriggerPanelTarget: MacAutomationPanelTarget? {
+        guard let target = automationPanelTarget, target.canManage else { return nil }
+        return target
+    }
+
+    private struct AutomationPanelFailure {
+        let target: MacAutomationPanelTarget
+        let message: String
+    }
 
     /// The resource triggers of the host the window shows.
     ///
@@ -2204,143 +2223,149 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// harness owns the definitions and the running;  the window reads them,
     /// changes them, pauses them and removes them.
     @Published public private(set) var resourceTriggers: [MacResourceTrigger] = []
-    @Published public private(set) var isLoadingResourceTriggers = false
-    @Published public private(set) var resourceTriggerActionErrorMessage: String?
+    @Published private var resourceTriggerFailure: AutomationPanelFailure?
     /// True while the resource trigger list is open.
     @Published public var isPresentingResourceTriggers = false
     /// The resource trigger the editor sheet is editing.
     @Published var resourceTriggerEditor: MacResourceTriggerEditorTarget?
 
-    /// The host the triggers on screen belong to.  A trigger written for
-    /// one host is refused after the window moves to another, rather than
-    /// sent to a fleet that never heard of it.
-    private var resourceTriggersGeneration: UUID?
-    /// Which load owns the spinner on screen.
-    private var resourceTriggersLoadId: UUID?
+    @Published private var resourceTriggerRequests = MacAutomationPanelRequests()
 
     /// Whether the window can ask the harness about resource triggers.  The
     /// native engine has no harness routes, so the row is off there.
-    public var canManageResourceTriggers: Bool { harnessClient != nil || nativeRuntimeBox.runtime != nil }
+    public var canManageResourceTriggers: Bool { resourceTriggerPanelTarget != nil }
+    public var isLoadingResourceTriggers: Bool { resourceTriggerRequests.isReading(on: resourceTriggerPanelTarget) }
+    public var resourceTriggerActionErrorMessage: String? {
+        resourceTriggerFailure?.target == resourceTriggerPanelTarget ? resourceTriggerFailure?.message : nil
+    }
+    func hasLoadedResourceTriggers(on target: MacAutomationPanelTarget) -> Bool {
+        resourceTriggerPanelTarget == target && resourceTriggerRequests.hasLoaded(on: target)
+    }
 
     func presentResourceTriggers() {
         guard canManageResourceTriggers else { return }
         isPresentingResourceTriggers = true
     }
 
-    func presentNewResourceTrigger() {
-        guard canManageResourceTriggers else { return }
-        resourceTriggerEditor = MacResourceTriggerEditorTarget(generation: connectionGeneration, trigger: nil)
+    func presentNewResourceTrigger(on target: MacAutomationPanelTarget) {
+        guard resourceTriggerPanelTarget == target, state.bots.contains(where: { $0.hidden != true }) else { return }
+        resourceTriggerEditor = MacResourceTriggerEditorTarget(connection: target, trigger: nil)
     }
 
-    func presentResourceTriggerEditor(_ trigger: MacResourceTrigger) {
-        //  The row came out of the list, so the sheet belongs to the host
-        //  that list was read from -- not to whatever host the window shows
-        //  now.
-        guard canManageResourceTriggers, let generation = resourceTriggersGeneration else { return }
-        resourceTriggerEditor = MacResourceTriggerEditorTarget(generation: generation, trigger: trigger)
+    func presentResourceTriggerEditor(_ trigger: MacResourceTrigger, on target: MacAutomationPanelTarget) {
+        guard !Task.isCancelled, resourceTriggerPanelTarget == target else { return }
+        do {
+            let current = try requireResourceTriggerHost(target, id: trigger.id)
+            resourceTriggerFailure = nil
+            resourceTriggerEditor = MacResourceTriggerEditorTarget(connection: target, trigger: current)
+        } catch {
+            resourceTriggerFailure = AutomationPanelFailure(target: target, message: error.localizedDescription)
+        }
     }
 
     /// Reads the resource triggers of the host the window shows.
-    func loadResourceTriggers() async {
-        guard let client = harnessClient else { return }
-        let generation = connectionGeneration
-        let load = UUID()
-        resourceTriggersLoadId = load
-        isLoadingResourceTriggers = true
-        //  Only the load that still owns the spinner may clear it, so an
-        //  older answer never cuts a newer host's load short.
-        defer { if resourceTriggersLoadId == load { isLoadingResourceTriggers = false } }
+    func loadResourceTriggers(on target: MacAutomationPanelTarget) async {
+        guard !Task.isCancelled, resourceTriggerPanelTarget == target,
+              let read = resourceTriggerRequests.beginRead(on: target) else { return }
+        await readResourceTriggers(read)
+    }
+
+    private func readResourceTriggers(_ read: MacAutomationPanelRead) async {
+        defer { resourceTriggerRequests.finishRead(read) }
+        guard !Task.isCancelled, resourceTriggerRequests.canPublish(read, on: resourceTriggerPanelTarget),
+              let client = harnessClient else { return }
+        resourceTriggerFailure = nil
         do {
             let loaded = try await client.resourceTriggers()
-            //  The list belongs to the host the request went to.  A window
-            //  that moved while it was in flight must not adopt it, or its
-            //  rows would be sent to a fleet that never heard of them;  it
-            //  reads the host it shows now instead of spinning on nothing.
-            guard connectionGeneration == generation else {
-                if canManageResourceTriggers { await loadResourceTriggers() }
-                return
-            }
+            guard !Task.isCancelled, resourceTriggerRequests.didLoad(read, on: resourceTriggerPanelTarget) else { return }
             resourceTriggers = loaded
-            resourceTriggersGeneration = generation
-            resourceTriggerActionErrorMessage = nil
         } catch {
-            guard connectionGeneration == generation else {
-                if canManageResourceTriggers { await loadResourceTriggers() }
-                return
-            }
-            resourceTriggerActionErrorMessage = error.localizedDescription
+            guard !Task.isCancelled, !(error is CancellationError),
+                  resourceTriggerRequests.canPublish(read, on: resourceTriggerPanelTarget) else { return }
+            resourceTriggerFailure = AutomationPanelFailure(target: read.target, message: error.localizedDescription)
         }
     }
 
     /// Makes a resource trigger, or saves the changes to one.
     func saveResourceTrigger(_ input: MacResourceTriggerInput, target: MacResourceTriggerEditorTarget) async throws {
-        try requireResourceTriggerConnection(target.generation)
-        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
-        let saved: MacResourceTrigger
-        if let id = target.trigger?.id {
-            saved = try await client.updateResourceTrigger(id: id, input: input)
-        } else {
-            saved = try await client.createResourceTrigger(input)
+        let id = target.trigger?.id
+        try await mutateResourceTriggers(on: target.connection, rowID: id, refreshAfterSuccess: true) { client in
+            if let id { return try await client.updateResourceTrigger(id: id, input: input) }
+            return try await client.createResourceTrigger(input)
+        } apply: { saved in
+            applyResourceTrigger(saved)
         }
-        //  The answer is the sheet's host's;  a window that moved while the
-        //  save was in flight must not put it into another host's list.
-        guard connectionGeneration == target.generation else {
-            throw MacResourceTriggerActionError.connectionChanged
-        }
-        resourceTriggersGeneration = target.generation
-        applyResourceTrigger(saved)
     }
 
     /// Pauses a resource trigger, or lets it fire again.
-    func setResourceTriggerEnabled(_ trigger: MacResourceTrigger, enabled: Bool) async throws {
-        try requireResourceTriggerHost()
-        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
-        let generation = connectionGeneration
-        let saved = try await client.setResourceTriggerEnabled(id: trigger.id, enabled: enabled)
-        guard connectionGeneration == generation else {
-            throw MacResourceTriggerActionError.connectionChanged
+    func setResourceTriggerEnabled(_ trigger: MacResourceTrigger, enabled: Bool, on target: MacAutomationPanelTarget) async throws {
+        try await mutateResourceTriggers(on: target, rowID: trigger.id) { client in
+            try await client.setResourceTriggerEnabled(id: trigger.id, enabled: enabled)
+        } apply: { saved in
+            applyResourceTrigger(saved)
         }
-        applyResourceTrigger(saved)
     }
 
     /// Deletes a resource trigger.  Its past run receipts stay in the
     /// harness.
-    func deleteResourceTrigger(_ trigger: MacResourceTrigger) async throws {
-        try requireResourceTriggerHost()
-        guard let client = harnessClient else { throw MacResourceTriggerActionError.unavailable }
-        let generation = connectionGeneration
-        try await client.deleteResourceTrigger(id: trigger.id)
-        guard connectionGeneration == generation else {
-            throw MacResourceTriggerActionError.connectionChanged
+    func deleteResourceTrigger(_ trigger: MacResourceTrigger, on target: MacAutomationPanelTarget) async throws {
+        try await mutateResourceTriggers(on: target, rowID: trigger.id) { client in
+            try await client.deleteResourceTrigger(id: trigger.id)
+        } apply: { _ in
+            resourceTriggers.removeAll { $0.id.utf8.elementsEqual(trigger.id.utf8) }
         }
-        resourceTriggers.removeAll { $0.id == trigger.id }
     }
 
     /// Puts a resource trigger the harness answered with into the list on
     /// screen.
     private func applyResourceTrigger(_ trigger: MacResourceTrigger) {
-        if let index = resourceTriggers.firstIndex(where: { $0.id == trigger.id }) {
+        if let index = resourceTriggers.firstIndex(where: { $0.id.utf8.elementsEqual(trigger.id.utf8) }) {
             resourceTriggers[index] = trigger
         } else {
             resourceTriggers.append(trigger)
         }
     }
 
-    /// The editor sheet belongs to the connection it was opened on.
-    private func requireResourceTriggerConnection(_ generation: UUID) throws {
-        guard connectionGeneration == generation, status.isConnected, harnessClient != nil else {
+    private func mutateResourceTriggers<Value: Sendable>(
+        on target: MacAutomationPanelTarget, rowID: String?, refreshAfterSuccess: Bool = false,
+        request: (CompanionClient) async throws -> Value, apply: (Value) -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        guard resourceTriggerPanelTarget == target, let client = harnessClient else {
             throw MacResourceTriggerActionError.connectionChanged
         }
+        if let rowID { try requireResourceTriggerHost(target, id: rowID) }
+        guard let mutation = resourceTriggerRequests.beginMutation(on: target, rowID: rowID) else {
+            throw MacResourceTriggerActionError.busy
+        }
+        var refresh = true
+        defer {
+            if let read = resourceTriggerRequests.finishMutation(mutation, on: resourceTriggerPanelTarget, refresh: refresh) {
+                Task { [weak self] in await self?.readResourceTriggers(read) }
+            }
+        }
+        let value = try await request(client)
         try Task.checkCancellation()
+        guard resourceTriggerRequests.canApply(mutation, on: resourceTriggerPanelTarget) else {
+            throw MacResourceTriggerActionError.connectionChanged
+        }
+        let loaded = hasLoadedResourceTriggers(on: target)
+        if loaded { apply(value) }
+        refresh = refreshAfterSuccess || !loaded
     }
 
     /// The list on screen belongs to the host it was read from.
-    private func requireResourceTriggerHost() throws {
-        guard let generation = resourceTriggersGeneration, connectionGeneration == generation,
-              status.isConnected, harnessClient != nil else {
+    @discardableResult
+    private func requireResourceTriggerHost(_ target: MacAutomationPanelTarget, id: String) throws -> MacResourceTrigger {
+        try Task.checkCancellation()
+        guard resourceTriggerPanelTarget == target else {
             throw MacResourceTriggerActionError.connectionChanged
         }
-        try Task.checkCancellation()
+        guard hasLoadedResourceTriggers(on: target),
+              let current = resourceTriggers.first(where: { $0.id.utf8.elementsEqual(id.utf8) }) else {
+            throw MacResourceTriggerActionError.rowUnavailable
+        }
+        return current
     }
 
     // MARK: - Webhooks
@@ -2352,160 +2377,175 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// running;  the window reads them, changes them, pauses them, removes
     /// them and sends a test request.
     @Published public private(set) var webhooks: [MacWebhook] = []
+    @Published private(set) var savedWebhooks: [MacSavedWebhookSummary] = []
     /// The deliveries the harness has seen for those webhooks.
     @Published public private(set) var webhookAttempts: [MacWebhookAttempt] = []
     /// Whether the webhook receiver is up, and the base it answers on.
     @Published public private(set) var webhookIngress: MacWebhookIngress?
-    @Published public private(set) var isLoadingWebhooks = false
-    @Published public private(set) var webhookActionErrorMessage: String?
+    @Published private var webhookFailure: AutomationPanelFailure?
     /// True while the webhook list is open.
     @Published public var isPresentingWebhooks = false
     /// The webhook the editor sheet is editing.
     @Published var webhookEditor: MacWebhookEditorTarget?
 
-    /// The host the webhooks on screen belong to.  A webhook written for
-    /// one host is refused after the window moves to another, rather than
-    /// sent to a fleet that never heard of it.
-    private var webhooksGeneration: UUID?
-    /// Which load owns the spinner on screen.
-    private var webhooksLoadId: UUID?
+    @Published private var webhookRequests = MacAutomationPanelRequests()
 
-    /// Whether the window can ask the harness about webhooks.  The native
-    /// engine has no harness routes, so the row is off there.
-    public var canManageWebhooks: Bool { harnessClient != nil || nativeRuntimeBox.runtime != nil }
+    var canListWebhooks: Bool { automationPanelTarget != nil }
+    public var canManageWebhooks: Bool { automationPanelTarget?.canManage == true }
+    public var isLoadingWebhooks: Bool { webhookRequests.isReading(on: automationPanelTarget) }
+    public var webhookActionErrorMessage: String? {
+        webhookFailure?.target == automationPanelTarget ? webhookFailure?.message : nil
+    }
+    func hasLoadedWebhooks(on target: MacAutomationPanelTarget) -> Bool {
+        automationPanelTarget == target && webhookRequests.hasLoaded(on: target)
+    }
 
     func presentWebhooks() {
-        guard canManageWebhooks else { return }
+        guard canListWebhooks else { return }
         isPresentingWebhooks = true
     }
 
-    func presentWebhookEditor(_ webhook: MacWebhook) {
-        //  The row came out of the list, so the sheet belongs to the host
-        //  that list was read from -- not to whatever host the window shows
-        //  now.
-        guard canManageWebhooks, let generation = webhooksGeneration else { return }
-        webhookEditor = MacWebhookEditorTarget(generation: generation, webhook: webhook)
+    func presentWebhookEditor(_ webhook: MacWebhook, on target: MacAutomationPanelTarget) {
+        guard !Task.isCancelled, target.canManage, automationPanelTarget == target else { return }
+        do {
+            let current = try requireWebhookHost(target, id: webhook.id)
+            webhookFailure = nil
+            webhookEditor = MacWebhookEditorTarget(connection: target, webhook: current)
+        } catch {
+            webhookFailure = AutomationPanelFailure(target: target, message: error.localizedDescription)
+        }
     }
 
     /// Reads the webhooks of the host the window shows.
-    func loadWebhooks() async {
-        guard let client = harnessClient else { return }
-        let generation = connectionGeneration
-        let load = UUID()
-        webhooksLoadId = load
-        isLoadingWebhooks = true
-        //  Only the load that still owns the spinner may clear it, so an
-        //  older answer never cuts a newer host's load short.
-        defer { if webhooksLoadId == load { isLoadingWebhooks = false } }
+    func loadWebhooks(on target: MacAutomationPanelTarget) async {
+        guard !Task.isCancelled, automationPanelTarget == target,
+              let read = webhookRequests.beginRead(on: target) else { return }
+        await readWebhooks(read)
+    }
+
+    private func readWebhooks(_ read: MacAutomationPanelRead) async {
+        defer { webhookRequests.finishRead(read) }
+        guard !Task.isCancelled, webhookRequests.canPublish(read, on: automationPanelTarget) else { return }
+        webhookFailure = nil
         do {
-            let loaded = try await client.webhooks()
-            //  The list belongs to the host the request went to.  A window
-            //  that moved while it was in flight must not adopt it, or its
-            //  rows would be sent to a fleet that never heard of them;  it
-            //  reads the host it shows now instead of spinning on nothing.
-            guard connectionGeneration == generation else {
-                if canManageWebhooks { await loadWebhooks() }
-                return
+            switch read.target.source {
+            case .savedWebhooks:
+                guard let store = nativeStore else { throw MacWebhookActionError.connectionChanged }
+                let loaded = try await store.loadSavedWebhookSummaries()
+                guard !Task.isCancelled, webhookRequests.didLoad(read, on: automationPanelTarget) else { return }
+                savedWebhooks = loaded
+            case .harness:
+                guard let client = harnessClient else { throw MacWebhookActionError.connectionChanged }
+                let loaded = try await client.webhooks()
+                guard !Task.isCancelled, webhookRequests.didLoad(read, on: automationPanelTarget) else { return }
+                webhooks = loaded.webhooks
+                webhookAttempts = loaded.attempts
+                webhookIngress = loaded.ingress
             }
-            webhooks = loaded.webhooks
-            webhookAttempts = loaded.attempts
-            webhookIngress = loaded.ingress
-            webhooksGeneration = generation
-            webhookActionErrorMessage = nil
         } catch {
-            guard connectionGeneration == generation else {
-                if canManageWebhooks { await loadWebhooks() }
-                return
-            }
-            webhookActionErrorMessage = error.localizedDescription
+            guard !Task.isCancelled, !(error is CancellationError),
+                  webhookRequests.canPublish(read, on: automationPanelTarget) else { return }
+            webhookFailure = AutomationPanelFailure(target: read.target, message: error.localizedDescription)
         }
     }
 
     /// Saves the changes to one webhook.
     func saveWebhook(_ input: MacWebhookInput, target: MacWebhookEditorTarget) async throws {
-        try requireWebhookConnection(target.generation)
-        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
-        let saved = try await client.updateWebhook(id: target.webhook.id, input: input)
-        //  The answer is the sheet's host's;  a window that moved while the
-        //  save was in flight must not put it into another host's list.
-        guard connectionGeneration == target.generation else {
-            throw MacWebhookActionError.connectionChanged
+        let id = target.webhook.id
+        try await mutateWebhooks(on: target.connection, rowID: id) { client in
+            try await client.updateWebhook(id: id, input: input)
+        } apply: { saved in
+            applyWebhook(saved)
         }
-        webhooksGeneration = target.generation
-        applyWebhook(saved)
     }
 
     /// Pauses a webhook, or lets it run again.
-    func setWebhookEnabled(_ webhook: MacWebhook, enabled: Bool) async throws {
+    func setWebhookEnabled(_ webhook: MacWebhook, enabled: Bool, on target: MacAutomationPanelTarget) async throws {
+        let current = try requireWebhookHost(target, id: webhook.id)
         //  A webhook the harness has not seen a request from yet waits for
         //  one:  the harness captures the first authenticated request and
         //  shows what arrived before the webhook runs anything.  The
         //  desktop app refuses the same way, and says the same thing.
-        if enabled && !webhook.canBeEnabled {
+        if enabled && !current.canBeEnabled {
             throw MacWebhookActionError.waitingForARequest
         }
-        try requireWebhookHost()
-        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
-        let generation = connectionGeneration
-        let saved = try await client.setWebhookEnabled(id: webhook.id, enabled: enabled)
-        guard connectionGeneration == generation else {
-            throw MacWebhookActionError.connectionChanged
+        try await mutateWebhooks(on: target, rowID: current.id) { client in
+            try await client.setWebhookEnabled(id: current.id, enabled: enabled)
+        } apply: { saved in
+            applyWebhook(saved)
         }
-        applyWebhook(saved)
     }
 
     /// Removes a webhook.  Its delivery log goes with it.
-    func deleteWebhook(_ webhook: MacWebhook) async throws {
-        try requireWebhookHost()
-        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
-        let generation = connectionGeneration
-        try await client.deleteWebhook(id: webhook.id)
-        guard connectionGeneration == generation else {
-            throw MacWebhookActionError.connectionChanged
+    func deleteWebhook(_ webhook: MacWebhook, on target: MacAutomationPanelTarget) async throws {
+        try await mutateWebhooks(on: target, rowID: webhook.id) { client in
+            try await client.deleteWebhook(id: webhook.id)
+        } apply: { _ in
+            webhooks.removeAll { $0.id.utf8.elementsEqual(webhook.id.utf8) }
+            webhookAttempts.removeAll { $0.webhookId.utf8.elementsEqual(webhook.id.utf8) }
         }
-        webhooks.removeAll { $0.id == webhook.id }
-        webhookAttempts.removeAll { $0.webhookId == webhook.id }
     }
 
     /// Sends a test request to one webhook.
-    func testWebhook(_ webhook: MacWebhook) async throws -> MacWebhookTestResult {
-        try requireWebhookHost()
-        guard let client = harnessClient else { throw MacWebhookActionError.unavailable }
-        let generation = connectionGeneration
-        let result = try await client.testWebhook(id: webhook.id)
-        guard connectionGeneration == generation else {
-            throw MacWebhookActionError.connectionChanged
-        }
+    func testWebhook(_ webhook: MacWebhook, on target: MacAutomationPanelTarget) async throws -> MacWebhookTestResult {
         //  The harness keeps the test as a delivery, so the list is read
         //  again to show it.
-        if canManageWebhooks { await loadWebhooks() }
-        return result
+        return try await mutateWebhooks(on: target, rowID: webhook.id, refreshAfterSuccess: true, request: { client in
+            try await client.testWebhook(id: webhook.id)
+        })
     }
 
     /// Puts a webhook the harness answered with into the list on screen.
     private func applyWebhook(_ webhook: MacWebhook) {
-        if let index = webhooks.firstIndex(where: { $0.id == webhook.id }) {
+        if let index = webhooks.firstIndex(where: { $0.id.utf8.elementsEqual(webhook.id.utf8) }) {
             webhooks[index] = webhook
         } else {
             webhooks.append(webhook)
         }
     }
 
-    /// The editor sheet belongs to the connection it was opened on.
-    private func requireWebhookConnection(_ generation: UUID) throws {
-        guard connectionGeneration == generation, status.isConnected, harnessClient != nil else {
+    @discardableResult
+    private func mutateWebhooks<Value: Sendable>(
+        on target: MacAutomationPanelTarget, rowID: String, refreshAfterSuccess: Bool = false,
+        request: (CompanionClient) async throws -> Value, apply: (Value) -> Void = { _ in }
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        guard target.canManage, automationPanelTarget == target, let client = harnessClient else {
             throw MacWebhookActionError.connectionChanged
         }
+        try requireWebhookHost(target, id: rowID)
+        guard let mutation = webhookRequests.beginMutation(on: target, rowID: rowID) else {
+            throw MacWebhookActionError.busy
+        }
+        var refresh = true
+        defer {
+            if let read = webhookRequests.finishMutation(mutation, on: automationPanelTarget, refresh: refresh) {
+                Task { [weak self] in await self?.readWebhooks(read) }
+            }
+        }
+        let value = try await request(client)
         try Task.checkCancellation()
+        guard webhookRequests.canApply(mutation, on: automationPanelTarget) else {
+            throw MacWebhookActionError.connectionChanged
+        }
+        let loaded = hasLoadedWebhooks(on: target)
+        if loaded { apply(value) }
+        refresh = refreshAfterSuccess || !loaded
+        return value
     }
 
     /// The list on screen belongs to the host it was read from.
-    private func requireWebhookHost() throws {
-        guard let generation = webhooksGeneration, connectionGeneration == generation,
-              status.isConnected, harnessClient != nil else {
+    @discardableResult
+    private func requireWebhookHost(_ target: MacAutomationPanelTarget, id: String) throws -> MacWebhook {
+        try Task.checkCancellation()
+        guard target.canManage, automationPanelTarget == target else {
             throw MacWebhookActionError.connectionChanged
         }
-        try Task.checkCancellation()
+        guard hasLoadedWebhooks(on: target),
+              let current = webhooks.first(where: { $0.id.utf8.elementsEqual(id.utf8) }) else {
+            throw MacWebhookActionError.rowUnavailable
+        }
+        return current
     }
 
     // MARK: - Notifications
@@ -3085,16 +3125,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         //  that comes back on another host must not show that fleet's
         //  triggers, or offer to change them.
         resourceTriggers = []
-        resourceTriggersGeneration = nil
-        resourceTriggerActionErrorMessage = nil
+        resourceTriggerFailure = nil
+        resourceTriggerRequests = MacAutomationPanelRequests()
+        resourceTriggerEditor = nil
         //  The webhook list belongs to the host being left as well;  a
         //  window that comes back on another host must not show that
         //  fleet's webhooks, or offer to change them.
         webhooks = []
+        savedWebhooks = []
         webhookAttempts = []
         webhookIngress = nil
-        webhooksGeneration = nil
-        webhookActionErrorMessage = nil
+        webhookFailure = nil
+        webhookRequests = MacAutomationPanelRequests()
+        webhookEditor = nil
         notificationPendingOpen.cancel()
         connectedNotificationSource = nil
         loadingOlderTranscripts.removeAll()
