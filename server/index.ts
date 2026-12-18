@@ -118,6 +118,7 @@ import {
 } from "./attachments.ts";
 import { isCodeFile } from "../shared/code-file.ts";
 import { messageAttachmentRequest, serveMessageAttachment } from "./message-attachments.ts";
+import { runScopedConversationAction, scopedConversationActionRequest } from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
 import { incomingRecording, recordingReview } from "./recorded-message.ts";
@@ -3537,6 +3538,7 @@ const wireBot = (bot: NonNullable<ReturnType<typeof store.bot>>) => {
     ...rest,
     // Older hosts could accept a retained-thread send while dropping its comments.
     supportsFileComments: true,
+    supportsScopedConversationActions: !placementRollbackReadOnly,
     avatarUrl: rest.avatarUrl ?? null,
     voices: rest.voices ?? null,
     // Which cloud computer this bot really uses, after the workspace default
@@ -4035,6 +4037,29 @@ function requestBehavior(value: unknown): "allow" | "deny" | "answer" | null {
 
 /** One HTTP reply, held so an idempotent retry can answer with the first. */
 type RouteReply = { status: number; body: Record<string, unknown> };
+
+const scopedConversationActions: Parameters<typeof runScopedConversationAction>[0] = {
+  store,
+  hold(bot, switchOnly) {
+    if (placementRollbackReadOnly) return { status: 503, body: { error: PLACEMENT_ROLLBACK_REFUSAL } };
+    if (runtimeQuiescing || runtimeFencing || updateDrain.active) {
+      return { status: 503, body: { error: "BotFleet is quiescing for an update." } };
+    }
+    if (providerReloadInProgress || checkpointRestoreLeases.has(bot.id) || bot.busy) {
+      return { status: 409, body: { error: "Wait for the current work to finish before changing conversation versions." } };
+    }
+    if (!switchOnly && botIsOff(bot)) return { status: 409, body: { error: BOT_OFF_REFUSAL, code: BOT_OFF_CODE } };
+    return undefined;
+  },
+  start(input) {
+    return startTurn(input.botId, input.text, {
+      threadId: input.threadId,
+      replyTo: input.replyTo,
+      toolPolicy: input.source.toolPolicy,
+      commitConversationFork: input.commit,
+    });
+  },
+};
 /** Bot and channel sends remember their outcome per client key for ten
  * minutes: an MCP client or phone that times out and retries must not hand
  * the same instruction to a bot twice. */
@@ -7495,6 +7520,8 @@ async function startTurn(
   opts?: {
     commsDepth?: number;
     userMessage?: Message;
+    /** A scoped fork becomes durable only after normal turn admission. */
+    commitConversationFork?: () => Message;
     /** Extra transcript ids to omit (every drained queued line, not just the last). */
     excludeMessageIds?: string[];
     /** Routines run in detached tasks; pin the destination for the whole turn. */
@@ -7610,7 +7637,8 @@ async function startTurn(
   // use only the shared parser's payload, never the sender wrapper or reason.
   // Routine/webhook instructions have their own task names.
   // A command names nothing: "/compact" is not what the conversation is about.
-  const titleText = opts?.command ? undefined : firstTurnTitleText(text, opts?.automationSource, opts?.cardContinuation);
+  const titleText = opts?.command || opts?.commitConversationFork
+    ? undefined : firstTurnTitleText(text, opts?.automationSource, opts?.cardContinuation);
   if (titleText) store.titleTaskFromFirstMessage(bot.id, titleText, threadId);
 
   let fallbackPolicy = task.modelSelection ?? bot.modelSelection;
@@ -7790,7 +7818,7 @@ async function startTurn(
   // Auto-delivered instructions are stored as role=system so iOS/desktop
   // never paint a blue user bubble.  The model still receives them as the
   // turn prompt via transcriptPromptRole.
-  let userMessage = opts?.userMessage;
+  let userMessage = opts?.userMessage ?? opts?.commitConversationFork?.();
   if (!userMessage && opts?.command) {
     // What the person ran, drawn as a chip rather than a bubble and kept out of
     // the conversation the model is shown.
@@ -17980,9 +18008,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     m = path.match(/^\/api\/bots\/([\w-]+)\/messages\/([\w-]+)\/edit$/);
     if (m && method === "POST") {
       const messageId = m[2];
+      const body = await readBody(req);
+      const scoped = scopedConversationActionRequest.safeParse(body);
+      if (scoped.success) {
+        const reply = await runScopedConversationAction(scopedConversationActions, m[1], messageId, scoped.data);
+        return json(res, reply.status, reply.body);
+      }
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
-      const body = await readBody(req);
       const text = String(body.text ?? "").trim();
       if (!text) return json(res, 400, { error: "text required" });
       // An edit forks the transcript before it dispatches, so refuse an Off bot
@@ -18021,10 +18054,15 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // switch which fork of the conversation is visible (no new turn)
     m = path.match(/^\/api\/bots\/([\w-]+)\/active-branch$/);
     if (m && method === "POST") {
+      const body = await readBody(req);
+      const scoped = scopedConversationActionRequest.safeParse(body);
+      if (scoped.success) {
+        const reply = await runScopedConversationAction(scopedConversationActions, m[1], undefined, scoped.data);
+        return json(res, reply.status, reply.body);
+      }
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
       if (bot.busy) return json(res, 409, { error: "the bot is working — stop it before switching versions" });
-      const body = await readBody(req);
       const leaf = store.setActiveLeaf(bot.threadId, String(body.messageId ?? ""));
       if (!leaf) return json(res, 404, { error: "no such message" });
       // provider sessions still hold the other branch — next turn replays
