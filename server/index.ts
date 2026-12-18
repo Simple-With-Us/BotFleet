@@ -124,7 +124,7 @@ import {
 } from "./scoped-conversation-actions.ts";
 import { referencedFilePaths, type FileComment } from "../shared/file-comment.ts";
 import { fileCommentsRefusal, fileCommentsSchema, prepareFileComments } from "./file-comment.ts";
-import { incomingRecording, recordingReview, sameRecordingReview, scopedRecordingEditSchema } from "./recorded-message.ts";
+import { incomingRecording, recordingReview, recordingReviewRequestSchema, sameRecordingReview } from "./recorded-message.ts";
 import { openBotFleetDesktop } from "./desktop-open.ts";
 import { IdempotencyCache } from "./idempotency.ts";
 import { initializeHarnessOwnership, harnessOwnerProof } from "../electron/harness-ownership.mjs";
@@ -15354,12 +15354,13 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     // fork the thread, rerun the bot, or rewrite the recognizer's original.
     m = path.match(/^\/api\/threads\/([\w-]+)\/messages\/([\w-]+)\/recording-review$/);
     if (m && method === "PATCH") {
-      const body = await readBody(req);
-      if (body != null && Object.hasOwn(body, "recordingEdit")) {
+      const parsed = recordingReviewRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) return json(res, 400, { error: "invalid recording review" });
+      const body = parsed.data;
+      if ("recordingEdit" in body) {
         const [, threadId, messageId] = m;
-        const parsed = scopedRecordingEditSchema.safeParse(body);
         // URL parsing can remove raw or percent-escaped dot segments.
-        if (!parsed.success || req.url?.split("?", 1)[0] !== path || threadId.length > 128 || messageId.length > 128) {
+        if (req.url?.split("?", 1)[0] !== path || threadId.length > 128 || messageId.length > 128) {
           return json(res, 400, { error: "invalid scoped recording edit" });
         }
         const bot = store.botByThread(threadId);
@@ -15370,7 +15371,7 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
           return json(res, 409, { error: "this conversation changed or is archived" });
         }
         const message = store.messageById(threadId, messageId);
-        const edit = parsed.data.recordingEdit;
+        const edit = body.recordingEdit;
         if (message?.id !== messageId || message.role !== "user" || message.kind !== "text" ||
             message.queued || message.queueId === messageId || message.at !== edit.expectedAt ||
             message.recording?.mime !== "audio/wav" || message.recording.path !== edit.expectedPath ||

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { incomingRecording, recordingReview, sameRecordingReview, scopedRecordingEditSchema } from "./recorded-message.ts";
+import { incomingRecording, recordingReview, recordingReviewRequestSchema, sameRecordingReview, scopedRecordingEditSchema } from "./recorded-message.ts";
 
 describe("incomingRecording", () => {
   it("accepts a saved WAV attachment with the on-device transcript", () => {
@@ -46,6 +46,7 @@ describe("scoped recording review", () => {
     const text = "🧪".repeat(6_000);
     const body = { recordingEdit: { ...edit, correction: text, comment: " note " } };
     expect(scopedRecordingEditSchema.parse(body)).toEqual(body);
+    expect(recordingReviewRequestSchema.parse(body)).toEqual(body);
     expect(recordingReview(undefined, body)).toBeNull();
   });
 
@@ -65,6 +66,15 @@ describe("scoped recording review", () => {
     { recordingEdit: { ...edit, comment: undefined } },
   ])("rejects malformed or mixed scoped edits", (payload) => {
     expect(scopedRecordingEditSchema.safeParse(payload).success).toBe(false);
+    expect(recordingReviewRequestSchema.safeParse(payload).success).toBe(false);
+  });
+
+  it("keeps a legacy patch separate from malformed scoped requests", () => {
+    expect(recordingReviewRequestSchema.parse({ comment: "note", oldFlag: true })).toEqual({ comment: "note" });
+    expect(recordingReviewRequestSchema.parse({ correction: "" })).toEqual({ correction: "" });
+    for (const body of [null, [], {}, "text", { recordingEdit: null, comment: "no" }, { comment: 1 }]) {
+      expect(recordingReviewRequestSchema.safeParse(body).success).toBe(false);
+    }
   });
 
   it("compares timestamp, text spelling and missing fields exactly", () => {
