@@ -1,6 +1,14 @@
 # BotFleet Avatar Creation & Packaging Guidelines
 
-This document provides the definitive framework, rules, and filesystem structure for creating animated bot avatars (like TV-Face) for BotFleet. It is designed to be handed to an AI (like Grok, Claude, or ChatGPT) or a human designer to build a completely new avatar pack or expand an existing one.
+> **Primary path for new avatars (2026):** one-file animated WebP with an
+> embedded AVAT manifest — see `docs/AVATAR-AUTHORING.md` and the map in
+> `docs/AVATAR-FRAMEWORK.md`.  TV-Face is the worked example.
+>
+> **This document** still describes the **legacy multi-GIF / still tree**
+> (480×480) that TV-Face used before one-file packs, and the optional
+> `.botface` / zip folder shape for bulk authoring.  Prefer one-file for any
+> *new* design unless you are extending TV-Face's remaining multi-GIF states
+> (`fleet`, `routine`, `screen`, `git`, `webhook`).
 
 ## 1. The State Machine (How it works)
 

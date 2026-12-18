@@ -1,5 +1,8 @@
 # TV-Face One-File Conversion
 
+
+Product map for all avatar shapes: [`docs/AVATAR-FRAMEWORK.md`](./AVATAR-FRAMEWORK.md).
+Checklist for designing avatar #2: [`docs/AVATAR-SECOND-AVATAR-CHECKLIST.md`](./AVATAR-SECOND-AVATAR-CHECKLIST.md).
 Target:  256×256 animated WebP with an embedded manifest.  Keep the shipped glossy TV head and cyan neon visor glyphs (red glyphs on green).  The head stays still on a transparent background.  Do not redesign.
 
 ## Status
