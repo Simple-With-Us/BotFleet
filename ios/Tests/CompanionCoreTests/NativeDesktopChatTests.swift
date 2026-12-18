@@ -885,6 +885,15 @@ struct NativeDesktopChatTests {
         _ = try await chat.start()
         let switcher = await fixture.runtime.runtime.engineSwitch
         try await switcher.beginTurn(botId: "bot-a", callerRuntime: .nativeSwift, turnId: "live-archive-fixture")
+        let source = NativeDesktopFleetSource(database: fixture.database)
+        let bot = try #require(try await source.botSummary(id: "bot-a"))
+        await #expect(throws: NativeDesktopThreadArchiveError.working) {
+            try await chat.organizeBot(bot, patch: .archive)
+        }
+        try await chat.organizeBot(bot, patch: .pin(true))
+        let updated = try #require(try await source.botSummary(id: "bot-a"))
+        #expect(updated.pinned == true)
+        #expect(updated.hidden != true)
         await #expect(throws: NativeDesktopThreadArchiveError.working) {
             _ = try await chat.setThreadArchived(botId: "bot-a", threadId: "thread-a", expectedArchivedAt: nil, archived: true)
         }

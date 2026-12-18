@@ -81,13 +81,24 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
     public let includesMessagePin: Bool?
     public let pinnedMessageId: String?
 
+    /// Older profile events omit this entire snapshot.  A nil section inside
+    /// a snapshot means the bot has been moved out of its section.
+    public struct Organization: Codable, Hashable, Sendable {
+        public let pinned: Bool
+        public let hidden: Bool
+        public let unread: Bool
+        public let section: String?
+        public let supportsScopedMessagePins: Bool
+    }
+    public let organization: Organization?
+
     static func isValidBotId(_ id: String) -> Bool {
         (1...200).contains(id.utf8.count) && id.unicodeScalars.allSatisfy {
             CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_"
         }
     }
 
-    init(bot: Bot, includesMessagePin: Bool = false) {
+    init(bot: Bot, includesMessagePin: Bool = false, includesOrganization: Bool = false) {
         id = bot.id
         threadId = bot.threadId
         name = bot.name
@@ -97,6 +108,11 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
         avatarCrop = bot.avatarCrop.flatMap { $0.isNativeProfileChoice ? $0 : nil }
         self.includesMessagePin = includesMessagePin ? true : nil
         pinnedMessageId = includesMessagePin ? bot.pinnedMessageId : nil
+        organization = includesOrganization ? Organization(
+            pinned: bot.pinned == true, hidden: bot.hidden == true,
+            unread: bot.unread, section: bot.section,
+            supportsScopedMessagePins: bot.supportsScopedMessagePins == true
+        ) : nil
     }
 
     func applying(to bot: Bot) -> Bot {
@@ -108,6 +124,13 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
         result.notifications = notifications
         if let avatarCrop, avatarCrop.isNativeProfileChoice { result.avatarCrop = avatarCrop }
         if includesMessagePin == true { result.pinnedMessageId = pinnedMessageId }
+        if let organization {
+            result.pinned = organization.pinned
+            result.hidden = organization.hidden
+            result.unread = organization.unread
+            result.section = organization.section
+            result.supportsScopedMessagePins = !organization.hidden && organization.supportsScopedMessagePins ? true : nil
+        }
         return result
     }
 }
