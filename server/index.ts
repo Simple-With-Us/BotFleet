@@ -19657,9 +19657,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!itemId || itemId.length > ITEM_ID_MAX_LENGTH) return json(res, 400, { error: "item id is not valid" });
       const turnId = url.searchParams.get("turnId");
       if (turnId !== null && !/^[\w.:-]{1,200}$/.test(turnId)) return json(res, 400, { error: "turnId is not valid" });
+      const scope = url.searchParams.get("scope");
+      if (scope !== null && (scope !== "turn" || !turnId || url.searchParams.getAll("turnId").length !== 1 ||
+          url.searchParams.getAll("scope").length !== 1)) {
+        return json(res, 400, { error: "turn scope requires one turnId" });
+      }
       const io = await itemIoStore.read(threadId, itemId, turnId ?? undefined);
       if (!io) return json(res, 404, { error: "no input or output was recorded for this step" });
-      return json(res, 200, io);
+      return json(res, 200, scope === "turn" ? { ...io, threadId, scopedToTurn: true } : io);
     }
 
     // ── the fleet-wide authorization decision log ──

@@ -83,7 +83,7 @@ describe("the routes only the Mac window builds", () => {
   // The team library, the file exports and the side question remain
   // computer-only. The shared transport takes a path but the paired phone
   // builds none of these calls.
-  const macFiles = ["MacFileExports.swift", "MacResourceTriggers.swift", "MacTeamImport.swift", "MacWebhooks.swift", "SideQuestion.swift"];
+  const macFiles = ["MacConversationSteps.swift", "MacFileExports.swift", "MacResourceTriggers.swift", "MacTeamImport.swift", "MacWebhooks.swift", "SideQuestion.swift"];
 
   /** Whether a Swift source is wrapped, whole, in a macOS-only condition. */
   const compiledOnMacOnly = (source: string) =>
@@ -107,6 +107,8 @@ describe("the routes only the Mac window builds", () => {
     // A guard that matched nothing would pass forever.
     const routes = macFiles.flatMap(macOnlyRoutes);
     expect(routes).toEqual(expect.arrayContaining([
+      { method: "GET", path: "/api/threads/1/events" },
+      { method: "GET", path: "/api/threads/1/items/1/io" },
       { method: "POST", path: "/api/teams/export" },
       { method: "GET", path: "/api/transcripts/export" },
       { method: "POST", path: "/api/teams/preview" },

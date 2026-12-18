@@ -1895,6 +1895,11 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return transcriptHarness(for: target) != nil ? target : nil
     }
 
+    var conversationStepsTarget: ComposerTarget? {
+        guard let target = savableConversationTarget, activeBot?.hidden != true else { return nil }
+        return target
+    }
+
     var nativeVersionsTarget: ComposerTarget? {
         guard let target = savableConversationTarget, target.address.host == .nativeThisMac,
               case let .bot(id) = target.destination, let bot = activeBot, bot.hidden != true,
