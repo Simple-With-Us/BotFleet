@@ -8,11 +8,10 @@
 // involved — and git always skips directories named .git when walking a work
 // tree, so the user's repository internals are invisible to the snapshot.
 //
-// Restore is redo-friendly on purpose: it commits a safety point, then moves
-// the index and work tree back with `git restore --source` + `git clean -fd`
-// while HEAD stays put — so the state that was just replaced is itself a
-// checkpoint, and "undo the undo" is one more restore. Ignored/excluded files
-// (node_modules, .env, media) are never snapshotted and never removed by one.
+// Restore commits a safety point, then checks out the two-tree difference
+// while HEAD stays put, so the state that was replaced can itself be restored.
+// Untracked files outside the safety point stay put.
+// If one would be overwritten, the restore is refused.
 //
 // Failure policy: checkpointing is best-effort convenience, never load-bearing.
 // Any git failure disables the feature for that bot for the rest of the
@@ -23,11 +22,12 @@
 // override and restore shape follow Gemini CLI's gitService, the sanitized
 // GIT_* env list and the exclude categories follow Roo-Code's checkpoint
 // service, and the snapshot-before-every-turn cadence follows Cline.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, parse, resolve } from "node:path";
+import { isAbsolute, join, parse, resolve, sep } from "node:path";
 
 import { DATA_DIR } from "./config.ts";
 
@@ -40,9 +40,8 @@ export type RestoreResult = { ok: true } | { ok: false; error: string };
  * looser would let arbitrary revspecs ("HEAD~3", "main@{u}") reach git. */
 const COMMIT_HASH = /^[0-9a-f]{40}$/;
 
-// What a checkpoint deliberately does not carry. Restores must never delete
-// these either: `git clean -fd` (without -x) leaves ignored files alone, so
-// everything listed here survives a rollback untouched. Categories follow
+// What a checkpoint deliberately does not carry. Restore leaves these
+// untracked files alone and refuses to overwrite them. Categories follow
 // Roo-Code's checkpoint excludes: VCS internals, dependency trees, build
 // output, caches, logs, secrets, media, archives, databases, model weights.
 const EXCLUDES = `# BotFleet checkpoint excludes — never snapshotted, never removed by restore
@@ -131,6 +130,10 @@ Thumbs.db
 // a repo we treat as disposable only risks lock contention with snapshots.
 const GITCONFIG = "[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n[gc]\n\tauto = 0\n";
 
+// Skip new regular files over 100 MB (decimal), before Git hashes any contents.
+// Files already tracked in the shadow index retain normal Git behavior.
+const MAX_UNTRACKED_FILE_BYTES = 100_000_000;
+
 /** One failed git call disables checkpoints for that bot until restart —
  * a broken shadow repo must cost the user one log line, not a failed turn. */
 const disabledBots = new Set<string>();
@@ -151,8 +154,7 @@ function gitAvailable(): Promise<boolean> {
 
 /** Folders a checkpoint must never be taken in: missing paths, the sprawling
  * personal folders (home, Desktop, Documents, Downloads), and the filesystem
- * root — snapshotting those would trawl unbounded personal data into a repo,
- * and a restore's `git clean -fd` there would be an act of vandalism. */
+ * root — snapshotting those would trawl unbounded personal data into a repo. */
 export function refusalReason(cwd: string): string | null {
   if (!isAbsolute(cwd)) return "the working folder must be an absolute path";
   const requested = resolve(cwd);
@@ -285,30 +287,155 @@ async function ensureShadow(cwd: string, env: NodeJS.ProcessEnv, shadow: string)
   }
 }
 
-type CommitResult = { hash: string; complete: boolean };
-
-/** Stage everything and commit if anything actually changed. `complete`
- * records whether every path was indexable: ordinary snapshots may keep the
- * useful subset, but restore must not delete files its safety point missed. */
-async function commitAll(cwd: string, env: NodeJS.ProcessEnv, label: string): Promise<CommitResult> {
-  // --ignore-errors skips files git cannot index (unreadable, FIFOs) instead
-  // of aborting — but still exits 1 when it skipped an unreadable file, so
-  // the exit code is retained even though a partial snapshot remains useful.
-  // Restore treats an incomplete safety point as a hard stop before touching
-  // the work tree.
-  let complete = true;
-  await runGit(["add", "-A", "--ignore-errors", "."], cwd, env).catch(() => {
-    complete = false;
+/** Stream a NUL-delimited Git inventory without decoding or buffering the
+ * full listing.
+ * File names can include newlines and non-UTF-8 bytes. */
+async function* gitPaths(args: string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): AsyncGenerator<Buffer> {
+  const git = spawn("git", args, {
+    cwd,
+    env,
+    windowsHide: true,
+    timeout: 120_000,
+    killSignal: "SIGKILL",
+    signal,
+    stdio: ["ignore", "pipe", "ignore"],
   });
+  const closed = new Promise<number | null>((resolveClose) => {
+    git.once("error", () => {});
+    git.once("close", resolveClose);
+  });
+  const stdout: AsyncIterable<Buffer> = git.stdout;
+  let pending: Buffer = Buffer.alloc(0);
+  try {
+    for await (const chunk of stdout) {
+      const bytes = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      let start = 0;
+      for (let end = bytes.indexOf(0); end !== -1; end = bytes.indexOf(0, start)) {
+        yield bytes.subarray(start, end);
+        start = end + 1;
+      }
+      pending = bytes.subarray(start);
+    }
+    if ((await closed) !== 0 || pending.length) throw new Error(`git ${args[0]} did not return a complete path inventory`);
+  } finally {
+    if (git.exitCode === null && git.signalCode === null) git.kill("SIGKILL");
+    await closed;
+  }
+}
+
+/** Generate literal excludes without decoding or expanding any path names. */
+async function* checkpointPathspec(cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): AsyncGenerator<Buffer> {
+  const root = Buffer.from(cwd + sep);
+  const exclude = Buffer.from(":(top,literal,exclude)");
+  const nul = Buffer.from("\0");
+  yield Buffer.from(".\0");
+  for await (const name of gitPaths(["ls-files", "--others", "--exclude-standard", "-z"], cwd, env, signal)) {
+    const info = await lstat(Buffer.concat([root, name])).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (info?.isFile() && info.size > MAX_UNTRACKED_FILE_BYTES) {
+      yield Buffer.concat([exclude, name, nul]);
+    }
+  }
+}
+
+async function stageCheckpoint(cwd: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const git = spawn("git", ["add", "-A", "--no-ignore-errors", "--pathspec-from-file=-", "--pathspec-file-nul"], {
+    cwd,
+    env,
+    windowsHide: true,
+    timeout: 120_000,
+    killSignal: "SIGKILL",
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  const closed = new Promise<number | null>((resolveClose) => {
+    // Close follows spawn errors as well as an ordinary process exit.
+    git.once("error", () => {});
+    git.once("close", resolveClose);
+  });
+  // The write callback handles errors during each write. Also consume a
+  // stream error from a child that closes its input between writes.
+  git.stdin.on("error", () => {});
+  const inventory = new AbortController();
+  let inputComplete = false;
+  const writePathspec = async () => {
+    for await (const chunk of checkpointPathspec(cwd, env, inventory.signal)) {
+      inventory.signal.throwIfAborted();
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        git.stdin.write(chunk, (error) => {
+          if (error) rejectWrite(error);
+          else resolveWrite();
+        });
+      });
+    }
+    inventory.signal.throwIfAborted();
+    inputComplete = true;
+    git.stdin.end();
+    return closed;
+  };
+  try {
+    const code = await Promise.race([writePathspec(), closed]);
+    return inputComplete && code === 0;
+  } finally {
+    // Git reads the full pathspec through EOF before updating its index.
+    // Kill the child after an inventory or pipe failure without sending EOF.
+    inventory.abort();
+    if (git.exitCode === null && git.signalCode === null) git.kill("SIGKILL");
+    await closed;
+  }
+}
+
+function checkoutPathKey(path: Buffer): string {
+  // Match aliases on default macOS and Windows filesystems. Elsewhere,
+  // Latin-1 encoding gives every byte its own character for comparison.
+  return process.platform === "darwin" || process.platform === "win32"
+    ? path.toString("utf8").normalize().toUpperCase()
+    : path.toString("latin1");
+}
+
+/** Git's checkout protects ordinary untracked files, but may allow an
+ * ignored obstruction to be replaced.
+ * Check exact paths and both directions of directory/file replacement
+ * before letting Git mutate the work tree. */
+async function hasIgnoredRestoreConflict(cwd: string, env: NodeJS.ProcessEnv, hash: string): Promise<boolean> {
+  const changedPaths = new Set<string>();
+  const changedParents = new Set<string>();
+  for await (const name of gitPaths(["diff", "--name-only", "--no-renames", "-z", "HEAD", hash], cwd, env)) {
+    const path = checkoutPathKey(name);
+    changedPaths.add(path);
+    for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+      changedParents.add(path.slice(0, slash));
+    }
+  }
+  if (!changedPaths.size) return false;
+  const ignored = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
+  for await (const name of gitPaths(ignored, cwd, env)) {
+    const path = checkoutPathKey(name).replace(/\/$/, "");
+    if (changedPaths.has(path) || changedParents.has(path)) return true;
+    for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+      if (changedPaths.has(path.slice(0, slash))) return true;
+    }
+  }
+  return false;
+}
+
+async function commitIndex(cwd: string, env: NodeJS.ProcessEnv, label: string): Promise<void> {
   if (await hasStagedChanges(cwd, env)) {
     await runGit(["commit", "--no-verify", "-m", label], cwd, env);
   }
-  return { hash: (await runGit(["rev-parse", "HEAD"], cwd, env)).trim(), complete };
+}
+
+/** A checkpoint is committed only after Git successfully stages the entire
+ * pathspec. Intentional skips are protected by Git's checkout checks. */
+async function commitAll(cwd: string, env: NodeJS.ProcessEnv, label: string): Promise<boolean> {
+  if (!(await stageCheckpoint(cwd, env))) return false;
+  await commitIndex(cwd, env, label);
+  return true;
 }
 
 /** Snapshot the folder. Returns the checkpoint hash, or null when the
  * feature is off for this bot, git is missing, or the folder is refused.
- * Never throws — this is called fire-and-forget on the turn path. */
+ * Never throws into the turn path. */
 export async function snapshot(botId: string, cwd: string, label: string): Promise<string | null> {
   if (disabledBots.has(botId)) return null;
   if (!(await gitAvailable())) return null;
@@ -319,7 +446,8 @@ export async function snapshot(botId: string, cwd: string, label: string): Promi
     return await serialize(shadow, async () => {
       const env = gitEnv(shadow, worktree);
       await ensureShadow(worktree, env, shadow);
-      return (await commitAll(worktree, env, label)).hash;
+      if (!(await commitAll(worktree, env, label))) return null;
+      return (await runGit(["rev-parse", "HEAD"], worktree, env)).trim();
     });
   } catch (e) {
     disable(botId, e instanceof Error ? e.message : String(e));
@@ -388,26 +516,24 @@ export async function restore(botId: string, cwd: string, hash: string): Promise
       const base = (await runGit(["rev-list", "--max-parents=0", "HEAD"], worktree, env)).trim();
       if (base === hash) return { ok: false, error: "that is the empty base marker, not a checkpoint" };
       // safety point: whatever is about to be overwritten becomes restorable
-      const safety = await commitAll(worktree, env, "before restore");
-      if (!safety.complete) {
+      if (!(await commitAll(worktree, env, "before restore"))) {
         return {
           ok: false,
           error: "restore stopped because some current files could not be added to the safety checkpoint",
         };
       }
-      // Index AND work tree move to the source; HEAD stays put. --staged
-      // matters: with a work-tree-only restore, a file that exists in the
-      // source but not in the index (deleted in a later checkpoint, now
-      // resurrected) would be untracked the moment restore recreates it —
-      // and the clean below would delete it right back. Restoring the index
-      // too makes clean blind to everything the checkpoint owns; what clean
-      // then sweeps is exactly the strays the safety commit could not stage
-      // (unreadable files, add races) — never ignored/excluded files (no -x).
-      await runGit(["restore", "--source", hash, "--staged", "--worktree", "--", "."], worktree, env);
-      await runGit(["clean", "-fd"], worktree, env);
-      // record the post-restore state (also re-syncs the index with the
-      // deletions restore made), so the timeline shows the rollback
-      await commitAll(worktree, env, `restored ${hash.slice(0, 8)}`);
+      try {
+        if (await hasIgnoredRestoreConflict(worktree, env, hash)) {
+          return { ok: false, error: "restore stopped because ignored files would be overwritten" };
+        }
+        // The two-tree checkout changes only paths that differ from the
+        // safety commit and checks newer edits and untracked obstructions.
+        await runGit(["read-tree", "-m", "-u", "HEAD", hash], worktree, env);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { ok: false, error: `could not safely apply checkpoint: ${message}` };
+      }
+      await commitIndex(worktree, env, `restored ${hash.slice(0, 8)}`);
       return { ok: true };
     });
   } catch (e) {
