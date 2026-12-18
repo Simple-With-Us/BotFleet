@@ -275,9 +275,29 @@ posixOnly("background jobs on an HTTP-lane bot", () => {
       expect(await waitForIdle(bot.id)).toBeTruthy();
       const long = await until(async () => (await jobsOf(bot.threadId)).find((job) => job.status === "running" && job.id !== retry!.id));
       expect(long, `the second job never ran. stderr:\n${stderr}`).toBeTruthy();
+      expect((await api("GET", "/api/jobs")).body.supportsConfirmedStop).toBe(true);
       const requestsBeforeStop = chatRequests().length;
-      const stopped = await api("POST", `/api/jobs/${long!.id}/stop`);
+      const stopPath = `/api/jobs/${long!.id}/stop`;
+      const identity = {
+        id: long!.id, botId: long!.botId, threadId: long!.threadId, startedAt: long!.startedAt, label: long!.label,
+      };
+      expect(long!.host).toBeTruthy();
+      expect(long!.controllerHostId).toBeTruthy();
+      expect(long!.leaseId).toBeUndefined();
+      const expectedJob = { ...identity, host: long!.host!, controllerHostId: long!.controllerHostId! };
+      expect((await api("POST", stopPath, { expectedJob: null })).status).toBe(400);
+      expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, host: "invalid" } })).status).toBe(400);
+      expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, botId: "x".repeat(129) } })).status).toBe(400);
+      expect((await api("POST", stopPath, { expectedJob, threadId: bot.threadId })).status).toBe(400);
+      expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, status: "running" } })).status).toBe(400);
+      expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, id: retry!.id } })).status).toBe(409);
+      expect((await api("POST", stopPath, { expectedJob: { ...identity, controllerHostId: long!.controllerHostId! } })).status).toBe(409);
+      expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, leaseId: "stale-lease" } })).status).toBe(409);
+      expect((await api("POST", stopPath, { expectedJob: { ...expectedJob, epoch: 1 } })).status).toBe(409);
+      expect((await jobsOf(bot.threadId)).find((job) => job.id === long!.id)?.status).toBe("running");
+      const stopped = await api("POST", stopPath, { expectedJob });
       expect(stopped.status).toBe(202);
+      expect(stopped.body).toMatchObject({ accepted: true, job: { id: long!.id, threadId: bot.threadId, botId: bot.id, startedAt: long!.startedAt } });
       const killedFrame = await until(() =>
         frames.find((frame) => frame.jobs.some((job) => job.id === long!.id && job.status === "killed")),
       );
@@ -287,8 +307,9 @@ posixOnly("background jobs on an HTTP-lane bot", () => {
       await new Promise((r) => setTimeout(r, 6_500));
       expect(chatRequests().length).toBe(requestsBeforeStop);
       // a second Stop on an ended job is a 409, not a second kill
-      expect((await api("POST", `/api/jobs/${long!.id}/stop`)).status).toBe(409);
-      expect((await api("POST", `/api/jobs/${retry!.id}/stop`)).status).toBe(202);
+      expect((await api("POST", stopPath, { expectedJob })).status).toBe(409);
+      expect((await api("POST", stopPath)).status).toBe(409);
+      expect((await api("POST", `/api/jobs/${retry!.id}/stop`, {})).status).toBe(202);
     },
     150_000,
   );
