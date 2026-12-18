@@ -287,6 +287,34 @@ final class TaskSafetyClientTests: XCTestCase {
         XCTAssertEqual(state.rooms[0].name, "Later")
     }
 
+    func testRoomAcknowledgementSurvivesUnrelatedMessagesAndPinEvents() {
+        let room = hostedRoomFixture()
+        var state = CompanionState()
+        state.rooms = [room]
+        let token = state.hydrationToken
+        let message = Message(id: "elsewhere", role: .user, kind: .text, at: 2_000)
+        state.apply(.message(threadId: "another-thread", message: message))
+        var pinned = room
+        pinned.pinnedMessageId = "new-pin"
+        state.apply(.room(pinned))
+        XCTAssertNotEqual(state.hydrationToken, token)
+        XCTAssertTrue(state.confirmRoomEdit(.rename("Planning"), original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].name, "Planning")
+        XCTAssertEqual(state.rooms[0].pinnedMessageId, "new-pin")
+        XCTAssertEqual(state.transcript(forThread: "another-thread").last?.id, "elsewhere")
+    }
+
+    func testDelayedRoomAcknowledgementDoesNotApplyToRecreatedRoom() {
+        let room = hostedRoomFixture()
+        var state = CompanionState()
+        state.rooms = [room]
+        let token = state.hydrationToken
+        state.apply(.roomDeleted(groupId: room.id))
+        state.apply(.room(room))
+        XCTAssertFalse(state.confirmRoomEdit(.rename("Planning"), original: room, ifUnchangedSince: token))
+        XCTAssertEqual(state.rooms[0].name, room.name)
+    }
+
     func testDelayedRoomAcknowledgementDoesNotUndoASecondEditorsReversal() {
         let room = hostedRoomFixture()
         var state = CompanionState()
