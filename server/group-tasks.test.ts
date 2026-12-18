@@ -101,6 +101,42 @@ describe("channel tasks", () => {
     expect(store.deleteGroupTask(channel.id, first)).toBeNull();
   });
 
+  it("returns to the most recently written visible Room conversation with its own pins", async () => {
+    const { store } = await freshStore();
+    const { insertMessage } = await import("./message-db.ts");
+    const room = store.createGroup("Product", [store.createBot().id]);
+    const written = room.threadId;
+    store.patchGroup(room.id, { cwd: "/tmp/product" });
+    store.pinGroupCwd(room.id, written);
+    store.patchGroup(room.id, { pinnedMessageId: "plan" });
+    const newerBotReply = store.createGroupTask(room.id, "Reply")!;
+    const archived = store.createGroupTask(room.id, "Archived")!;
+    archived.archivedAt = 50;
+    const active = store.createGroupTask(room.id, "Active")!;
+    insertMessage(written, { id: "plan", role: "user", kind: "text", text: "The plan", at: 20 });
+    insertMessage(newerBotReply.threadId, { id: "other", role: "user", kind: "text", text: "Earlier", at: 10 });
+    insertMessage(newerBotReply.threadId, { id: "bot", role: "bot", kind: "text", text: "Reply", at: 40 });
+    insertMessage(archived.threadId, { id: "old", role: "user", kind: "text", text: "Archived", at: 30 });
+
+    expect(store.deleteGroupTask(room.id, active.threadId)).toMatchObject({
+      threadId: written, pinnedMessageId: "plan", pinnedCwd: "/tmp/product",
+    });
+    expect(store.deleteGroupTask(room.id, newerBotReply.threadId)).toMatchObject({
+      threadId: written, pinnedMessageId: "plan", pinnedCwd: "/tmp/product",
+    });
+    expect(archived.archivedAt).toBe(50);
+  });
+
+  it("keeps the existing Room fallback order when merging the active conversation", async () => {
+    const { store } = await freshStore();
+    const room = store.createGroup("Product", [store.createBot().id]);
+    const destination = room.threadId;
+    store.appendMessage(destination, { role: "user", kind: "text", text: "Keep the workspace" });
+    const next = store.createGroupTask(room.id, "First survivor")!;
+    const source = store.createGroupTask(room.id, "Active")!;
+    expect(store.mergeGroupTasks(room.id, source.threadId, destination)).toMatchObject({ threadId: next.threadId });
+  });
+
   it("merges extra room threads into the active conversation", async () => {
     const { store } = await freshStore();
     const bot = store.createBot();
