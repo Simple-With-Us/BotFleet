@@ -6383,6 +6383,62 @@ final class Session: ObservableObject {
         } catch { recordActionError(error) }
     }
 
+    struct HostedReplyDestination: Identifiable {
+        let reply: HostedMessageReply
+        fileprivate let transcript: TranscriptTarget
+        fileprivate let routeGeneration: Int
+        var id: String { reply.id }
+    }
+
+    struct HostedReplyControls {
+        fileprivate let index: HostedMessageReply.Index
+        fileprivate let transcript: TranscriptTarget
+        fileprivate let routeGeneration: Int
+
+        func destination(for message: Message) -> HostedReplyDestination? {
+            guard let reply = index.target(for: message) else { return nil }
+            return HostedReplyDestination(reply: reply, transcript: transcript, routeGeneration: routeGeneration)
+        }
+    }
+
+    func hostedReplyControls(in transcript: TranscriptTarget) -> HostedReplyControls? {
+        guard let bot = hostedReplyBot(in: transcript) else { return nil }
+        return HostedReplyControls(
+            index: HostedMessageReply.Index(bot: bot, state: state),
+            transcript: transcript,
+            routeGeneration: chatRouteGeneration
+        )
+    }
+
+    func isCurrentHostedReply(_ destination: HostedReplyDestination) -> Bool {
+        guard chatRouteGeneration == destination.routeGeneration,
+              let bot = hostedReplyBot(in: destination.transcript) else { return false }
+        return destination.reply.isCurrent(bot: bot, state: state)
+    }
+
+    func sendHostedReply(_ text: String, to destination: HostedReplyDestination, requestID: String) async throws {
+        try Task.checkCancellation()
+        guard isCurrentHostedReply(destination), let client else {
+            throw APIError.status(code: 409, message: nil)
+        }
+        _ = try await client.sendReply(text: text, to: destination.reply, requestID: requestID)
+    }
+
+    private func hostedReplyBot(in transcript: TranscriptTarget) -> Bot? {
+        guard status == .live, nativeChatTextOnly == false, isCurrentTranscriptRoute(transcript.route),
+              transcript.route.authority == transcriptExportRosterAuthority,
+              client?.connection.id.utf8.elementsEqual(transcript.route.authority.pairing.id.utf8) == true,
+              case let .bot(botID) = transcript.owner,
+              let bot = state.bots.first(where: { $0.id.utf8.elementsEqual(botID.utf8) }),
+              bot.threadId.utf8.elementsEqual(transcript.threadID.utf8), bot.hidden != true, !bot.isOff,
+              bot.supportsScopedReplies == true, state.viewingThreadId(forBotId: botID) == nil,
+              bot.tasks?.contains(where: {
+                  $0.threadId.utf8.elementsEqual(transcript.threadID.utf8) && $0.archivedAt != nil
+              }) != true,
+              state.isConversationActionIdle(for: bot) else { return nil }
+        return bot
+    }
+
     struct ConversationActionTarget: Hashable {
         let transcript: TranscriptTarget
         let leafID: String?

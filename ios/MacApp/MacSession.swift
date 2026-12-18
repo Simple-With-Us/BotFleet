@@ -4369,6 +4369,38 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    func hostedReplyIndex(for target: ComposerTarget) -> HostedMessageReply.Index? {
+        guard let route = hostedReplyRoute(for: target) else { return nil }
+        return HostedMessageReply.Index(bot: route.bot, state: state)
+    }
+
+    func isCurrentHostedReply(_ reply: HostedMessageReply, in target: ComposerTarget) -> Bool {
+        guard let route = hostedReplyRoute(for: target) else { return false }
+        return reply.isCurrent(bot: route.bot, state: state)
+    }
+
+    func sendHostedReply(
+        _ text: String, to reply: HostedMessageReply, in target: ComposerTarget, requestID: String
+    ) async throws {
+        try Task.checkCancellation()
+        guard let route = hostedReplyRoute(for: target), reply.isCurrent(bot: route.bot, state: state) else {
+            throw APIError.status(code: 409, message: nil)
+        }
+        isSending = true
+        defer {
+            if connectionGeneration == target.generation { isSending = false }
+        }
+        _ = try await route.client.sendReply(text: text, to: reply, requestID: requestID)
+    }
+
+    private func hostedReplyRoute(for target: ComposerTarget) -> (client: CompanionClient, bot: Bot)? {
+        guard !Task.isCancelled, canSubmitMessage, let client = transcriptHarness(for: target),
+              case let .bot(id) = target.destination, let bot = state.bot(id), bot.id.utf8.elementsEqual(id.utf8),
+              bot.supportsScopedReplies == true, bot.threadId.utf8.elementsEqual(target.threadId.utf8),
+              !MacThreadArchive.isArchived(threadId: target.threadId, of: bot) else { return nil }
+        return (client, bot)
+    }
+
     /// Records a message the host answered with a 202.
     ///
     /// A busy bot holds the message in its queue and answers 202 with the
