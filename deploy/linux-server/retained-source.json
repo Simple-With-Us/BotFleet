@@ -1719,7 +1719,7 @@
     {"path":"shared/plugin-net-allow.ts","category":"runtime","reason":"Import from server/plugin-loader.ts"},
     {"path":"shared/pronunciations.ts","category":"runtime","reason":"Import from server/index.ts"},
     {"path":"shared/quota-plan-metadata.ts","category":"runtime","reason":"Import from server/usage-quota.ts"},
-    {"path":"shared/redact.ts","category":"runtime-asset","reason":"Import from server/mcp-remote-proxy.ts"},
+    {"path":"shared/redact.ts","category":"runtime","reason":"Import from deploy/linux-server/companion-bridge-server.mjs"},
     {"path":"shared/routine-outcomes.ts","category":"runtime","reason":"Import from server/routines.ts"},
     {"path":"shared/routine-retention.ts","category":"runtime","reason":"Import from server/routines.ts"},
     {"path":"shared/run-on.ts","category":"runtime","reason":"Import from server/resource-triggers.ts"},

@@ -525,6 +525,10 @@ final class Session: ObservableObject {
     private let pushToStartRegistration = PushToStartRegistration()
     private var pushRegistrationRunning = false
     private var pushRegistrationRequested = false
+    @Published private var macApprovalLinkResult: MacApprovalLinkResult?
+    @Published private var macApprovalLinkOperation: MacApprovalLinkOperation?
+    private var macApprovalLinkTokenReceipt: (scope: MacApprovalLinkScope, tokens: MacApprovalLinkTokens)?
+    private var macApprovalLinkTokenRefresh: MacApprovalLinkScope?
 
     // MARK: - Pairing
 
@@ -1463,6 +1467,15 @@ final class Session: ObservableObject {
                         retryNotificationOnReadyRoute(route.transport)
                         Task { await self.registerDevicePushTokenIfNeeded() }
                         Task { await self.synchronizePushToStartToken() }
+                        // Learn the saved opt-in after a cold launch, even when
+                        // Settings never opens.  This only reads link state.
+                        // Token rotation reaches both hosts after they agree.
+                        if let scope = macApprovalLinkScope, scope.bridgeOrigin != nil {
+                            Task { [weak self] in
+                                guard let self, self.isCurrentMacApprovalLink(scope) else { return }
+                                await self.refreshMacApprovalLink()
+                            }
+                        }
                         // Remember what actually carried the stream for
                         // display and legacy ordering. Typed routes retain
                         // their explicit security priority next launch.
@@ -2448,6 +2461,7 @@ final class Session: ObservableObject {
         // went to the bridge. Discard it and let each pairing confirm once.
         UserDefaults.standard.removeObject(forKey: Self.legacyPostedPushTokenKey)
         await registerDevicePushTokenIfNeeded()
+        await refreshMacApprovalLinkTokensIfEnabled()
     }
 
     private var pushTokenReceipts: PushTokenRegistration {
@@ -2518,6 +2532,202 @@ final class Session: ObservableObject {
                   self.hasPushTokenPairing(client.connection.id) else { return }
             try await client.registerLiveActivityToken(hex, kind: .pushToStart)
         }
+        await refreshMacApprovalLinkTokensIfEnabled()
+    }
+
+    // MARK: - Mac Approval Relay
+
+    struct MacApprovalLinkScope: Hashable, Sendable {
+        fileprivate let mac: SendPairing
+        fileprivate let bridge: SendPairing
+        fileprivate let macEndpoints: [CompanionEndpoint]
+        fileprivate let bridgeEndpoints: [CompanionEndpoint]
+
+        fileprivate var secureBridgeEndpoint: CompanionEndpoint? {
+            bridgeEndpoints.first { MacApprovalLink.canonicalBridgeOrigin($0.url) != nil }
+        }
+
+        fileprivate var bridgeOrigin: String? {
+            secureBridgeEndpoint.flatMap { MacApprovalLink.canonicalBridgeOrigin($0.url) }
+        }
+    }
+
+    private struct MacApprovalLinkResult {
+        let scope: MacApprovalLinkScope
+        let status: MacApprovalLink.Status
+        var error: String? = nil
+    }
+
+    private struct MacApprovalLinkOperation: Equatable {
+        let id = UUID()
+        let scope: MacApprovalLinkScope
+    }
+
+    private struct MacApprovalLinkTokens: Equatable {
+        let alert: String?
+        let start: String?
+
+        var kind: MacApprovalLink.TokenKind? {
+            if start != nil { return .pushToStart }
+            return alert == nil ? nil : .alert
+        }
+    }
+
+    var macApprovalLinkScope: MacApprovalLinkScope? {
+        guard let mac = connection, mac.allowsAdditionalServerPairing,
+              let bridge = mac.bridgeConnection, bridge.isServerPairing, bridge.id != mac.id else { return nil }
+        return MacApprovalLinkScope(
+            mac: SendPairing(id: mac.id, generation: pairingGeneration, bridgeGeneration: nil),
+            bridge: SendPairing(id: bridge.id, generation: pairingGeneration, bridgeGeneration: bridgeSendGeneration),
+            macEndpoints: mac.automaticEndpoints, bridgeEndpoints: bridge.automaticEndpoints
+        )
+    }
+
+    var canEnableMacApprovalLink: Bool { macApprovalLinkScope?.bridgeOrigin != nil }
+    var macApprovalLinkBusy: Bool { macApprovalLinkOperation?.scope == macApprovalLinkScope && macApprovalLinkOperation != nil }
+    var macApprovalLinkStatus: MacApprovalLink.Status {
+        macApprovalLinkResult?.scope == macApprovalLinkScope ? macApprovalLinkResult?.status ?? .unchecked : .unchecked
+    }
+    var macApprovalLinkError: String? {
+        macApprovalLinkResult?.scope == macApprovalLinkScope ? macApprovalLinkResult?.error : nil
+    }
+
+    func refreshMacApprovalLink() async { await updateMacApprovalLink(enabled: nil) }
+    func setMacApprovalLink(enabled: Bool) async { await updateMacApprovalLink(enabled: enabled) }
+
+    private func isCurrentMacApprovalLink(_ scope: MacApprovalLinkScope) -> Bool {
+        !Task.isCancelled && macApprovalLinkScope == scope && holdsSendPairing(scope.mac) && holdsSendPairing(scope.bridge)
+    }
+
+    private func macApprovalLinkClients(_ scope: MacApprovalLinkScope) async -> (CompanionClient?, CompanionClient?) {
+        guard isCurrentMacApprovalLink(scope), let mac = connection, let bridge = mac.bridgeConnection else { return (nil, nil) }
+        let macClient = token.map { CompanionClient(connection: mac, token: $0) }
+        let bridgeClient = bridgeToken.map { CompanionClient(connection: bridge, token: $0) }
+        async let macRoute = macClient?.routeForMacApprovalLink()
+        async let bridgeRoute = bridgeClient?.routeForMacApprovalLink(at: scope.secureBridgeEndpoint)
+        let routes = await (macRoute, bridgeRoute)
+        return isCurrentMacApprovalLink(scope) ? routes : (nil, nil)
+    }
+
+    private func macApprovalLinkEndpoint(_ client: CompanionClient?, scope: MacApprovalLinkScope) -> MacApprovalLink.Endpoint? {
+        guard let client else { return nil }
+        return { [weak self] change in
+            guard await self?.isCurrentMacApprovalLink(scope) == true else { throw CancellationError() }
+            let reply = try await client.macApprovalLink(change)
+            guard await self?.isCurrentMacApprovalLink(scope) == true else { throw CancellationError() }
+            return reply
+        }
+    }
+
+    private func updateMacApprovalLink(enabled: Bool?) async {
+        guard !Task.isCancelled, let scope = macApprovalLinkScope,
+              macApprovalLinkOperation?.scope != scope else { return }
+        let operation = MacApprovalLinkOperation(scope: scope)
+        macApprovalLinkOperation = operation
+        defer { if macApprovalLinkOperation == operation { macApprovalLinkOperation = nil } }
+        macApprovalLinkResult = MacApprovalLinkResult(scope: scope, status: .unchecked)
+        while macApprovalLinkTokenRefresh == scope {
+            try? await Task.sleep(for: .milliseconds(50))
+            guard isCurrentMacApprovalLink(scope) else { return }
+        }
+
+        let (mac, bridge) = await macApprovalLinkClients(scope)
+        guard isCurrentMacApprovalLink(scope) else { return }
+        // Disabling does not depend on either endpoint probe succeeding.
+        let macDeviceID: String?
+        if enabled == false { macDeviceID = nil }
+        else { macDeviceID = try? await mac?.liveActivityApprovalPairingId(timeout: 3) }
+        guard isCurrentMacApprovalLink(scope) else { return }
+        let hosts = MacApprovalLink.Hosts(
+            mac: macApprovalLinkEndpoint(mac, scope: scope), bridge: macApprovalLinkEndpoint(bridge, scope: scope),
+            bridgeOrigin: scope.bridgeOrigin, macDeviceID: macDeviceID
+        )
+        do {
+            let status: MacApprovalLink.Status
+            switch enabled {
+            case .some(true):
+                guard let mac, let bridge, scope.bridgeOrigin != nil else { throw MacApprovalLink.Failure.unavailable }
+                status = try await MacApprovalLink.enable(hosts, registerTokens: {
+                    try await self.postMacApprovalLinkTokens(to: mac, bridge: bridge, scope: scope, during: operation)
+                }, isCurrent: { self.isCurrentMacApprovalLink(scope) })
+            case .some(false):
+                macApprovalLinkTokenReceipt = nil
+                status = try await MacApprovalLink.disable(hosts, isCurrent: { self.isCurrentMacApprovalLink(scope) })
+            case .none:
+                status = try await MacApprovalLink.read(hosts, isCurrent: { self.isCurrentMacApprovalLink(scope) })
+            }
+            guard isCurrentMacApprovalLink(scope) else { return }
+            macApprovalLinkResult = MacApprovalLinkResult(scope: scope, status: status)
+            if status == .enabled {
+                await refreshMacApprovalLinkTokensIfEnabled(during: operation)
+            }
+        } catch is CancellationError {
+            if isCurrentMacApprovalLink(scope) {
+                macApprovalLinkResult = MacApprovalLinkResult(scope: scope, status: .unchecked)
+            }
+        } catch {
+            guard isCurrentMacApprovalLink(scope) else { return }
+            let needsToken = error as? MacApprovalLink.Failure == .missingNotificationToken
+            if needsToken { registerForRemoteNotificationsIfAllowed() }
+            let status = (try? await MacApprovalLink.read(hosts, isCurrent: { self.isCurrentMacApprovalLink(scope) })) ?? .unavailable
+            guard isCurrentMacApprovalLink(scope) else { return }
+            let message = needsToken
+                ? "Allow notifications on this iPhone, then try again once its push token is ready."
+                : "Couldn’t confirm the change on both computers.\u{00A0} You can retry setup or turn it off."
+            macApprovalLinkResult = MacApprovalLinkResult(scope: scope, status: status, error: message)
+        }
+    }
+
+    private var macApprovalLinkTokens: MacApprovalLinkTokens {
+        MacApprovalLinkTokens(alert: devicePushToken, start: pushToStartRegistration.latestToken)
+    }
+
+    private func postMacApprovalLinkTokens(
+        to mac: CompanionClient, bridge: CompanionClient, scope: MacApprovalLinkScope, during operation: MacApprovalLinkOperation?
+    ) async throws -> MacApprovalLink.TokenKind {
+        // If APNs rotates during the operation, finish posting that version
+        // before posting its replacement and asking the Mac for its proof.
+        for _ in 0..<3 {
+            guard isCurrentMacApprovalLink(scope), macApprovalLinkOperation == operation else { throw CancellationError() }
+            let tokens = macApprovalLinkTokens
+            guard let kind = tokens.kind else { throw MacApprovalLink.Failure.missingNotificationToken }
+            async let macResult: Void = postMacApprovalLinkTokens(tokens, to: mac, scope: scope, during: operation)
+            async let bridgeResult: Void = postMacApprovalLinkTokens(tokens, to: bridge, scope: scope, during: operation)
+            _ = try await (macResult, bridgeResult)
+            guard isCurrentMacApprovalLink(scope), macApprovalLinkOperation == operation else { throw CancellationError() }
+            if tokens == macApprovalLinkTokens {
+                macApprovalLinkTokenReceipt = (scope, tokens)
+                return kind
+            }
+        }
+        throw MacApprovalLink.Failure.unavailable
+    }
+
+    private func postMacApprovalLinkTokens(
+        _ tokens: MacApprovalLinkTokens, to client: CompanionClient, scope: MacApprovalLinkScope,
+        during operation: MacApprovalLinkOperation?
+    ) async throws {
+        if let alert = tokens.alert {
+            guard isCurrentMacApprovalLink(scope), macApprovalLinkOperation == operation else { throw CancellationError() }
+            try await client.registerPushToken(alert)
+        }
+        if let start = tokens.start {
+            guard isCurrentMacApprovalLink(scope), macApprovalLinkOperation == operation else { throw CancellationError() }
+            try await client.registerLiveActivityToken(start, kind: .pushToStart)
+        }
+    }
+
+    private func refreshMacApprovalLinkTokensIfEnabled(during operation: MacApprovalLinkOperation? = nil) async {
+        guard let scope = macApprovalLinkScope, macApprovalLinkStatus == .enabled,
+              macApprovalLinkOperation == operation, macApprovalLinkTokenRefresh != scope,
+              macApprovalLinkTokens.kind != nil else { return }
+        if let receipt = macApprovalLinkTokenReceipt, receipt.scope == scope, receipt.tokens == macApprovalLinkTokens { return }
+        macApprovalLinkTokenRefresh = scope
+        defer { if macApprovalLinkTokenRefresh == scope { macApprovalLinkTokenRefresh = nil } }
+        let (mac, bridge) = await macApprovalLinkClients(scope)
+        guard let mac, let bridge, isCurrentMacApprovalLink(scope), macApprovalLinkOperation == operation,
+              macApprovalLinkStatus == .enabled else { return }
+        _ = try? await postMacApprovalLinkTokens(to: mac, bridge: bridge, scope: scope, during: operation)
     }
 
     private func rememberRejectedDraft(_ draft: RejectedSendDraft?, in origin: SendDestination) {
@@ -5545,7 +5755,7 @@ final class Session: ObservableObject {
     // MARK: - Notification navigation
 
     func openNotification(_ target: NotificationTarget, expectedMessageID: String? = nil) async {
-        let request = ChatOpenRequest.notification(target, expectedMessageID: expectedMessageID)
+        let request = ChatOpenRequest.notification(target, expectedMessageID: expectedMessageID ?? target.approvalMessageID)
         guard let (client, context) = beginChatOpen(request) else { return }
         await resolveChatOpen(request, using: client, context: context)
     }
@@ -5624,6 +5834,43 @@ final class Session: ObservableObject {
                 case .local(let savedID):
                     matches = client.connection.id.utf8.elementsEqual(savedID.utf8)
                 case .remote(let deviceID):
+                    if wantsExactCard, let scope = macApprovalLinkScope, let saved = connection,
+                       let server = saved.bridgeConnection, let token, let bridgeToken {
+                        let match = await CompanionClient.approvalOpenRoute(deviceID: deviceID, among: [
+                            CompanionClient(connection: saved, token: token),
+                            CompanionClient(connection: server, token: bridgeToken),
+                        ])
+                        guard isCurrent(), isCurrentMacApprovalLink(scope) else { return }
+                        guard let match else {
+                            actionError = "Couldn’t verify which paired computer sent this request."
+                            return
+                        }
+                        // Only an explicit Open can move the displayed host. Keep
+                        // the saved placement policy and never switch a bot's task.
+                        if match.connection.id != client.connection.id {
+                            guard let endpoint = match.connection.activeEndpoint,
+                                  let next = makeClient(dialing: endpoint),
+                                  next.connection.id == match.connection.id,
+                                  next.connection.baseURL == match.connection.baseURL else {
+                                actionError = "That computer is no longer available on its paired address."
+                                return
+                            }
+                            rotation = CandidateRotation(endpoints: [endpoint] + saved.syncEndpoints.filter { $0.url != endpoint.url })
+                            self.client = next
+                            restartStream()
+                            connect()
+                            let nextContext = notificationOpenContext
+                            notificationRetry = (.notification(target, expectedMessageID: expectedMessageID), nextContext)
+                            defer {
+                                if notificationRetry?.context == nextContext { notificationRetry = nil }
+                            }
+                            let link = ChatDeepLink.Request(botId: target.botId, threadId: target.threadId, pairingID: next.connection.id)
+                            await resolveLinkedTranscript(
+                                link, using: match, context: nextContext, approval: target, expectedMessageID: expectedMessageID
+                            )
+                            return
+                        }
+                    }
                     let authenticated = try await client.liveActivityApprovalPairingId()
                     matches = authenticated?.utf8.elementsEqual(deviceID.utf8) == true
                 }

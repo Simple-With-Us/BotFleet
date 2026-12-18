@@ -2115,6 +2115,29 @@ public struct CompanionClient: Sendable {
     /// the preflight and the single POST, even if its response is lost.
     public func routeForBackgroundApproval(_ target: LiveActivityApprovalTarget) async -> CompanionClient? {
         if target.isLocal, !target.matchesPairing(savedConnectionID: connection.id) { return nil }
+        return await approvalRoute(remoteDeviceID: target.isLocal ? nil : target.pairingID)
+    }
+
+    /// Resolve an explicit Open without using the selected host as proof of
+    /// ownership. Discovery is read-only and credentials stay with each pairing.
+    public static func approvalOpenRoute(deviceID: String, among clients: [CompanionClient]) async -> CompanionClient? {
+        guard !deviceID.isEmpty, !deviceID.hasPrefix("local:"), deviceID.utf8.count <= 256,
+              !deviceID.utf8.contains(0), (1...2).contains(clients.count) else { return nil }
+        return await withTaskGroup(of: CompanionClient?.self) { group in
+            for candidate in clients {
+                group.addTask { await candidate.approvalRoute(remoteDeviceID: deviceID) }
+            }
+            var match: CompanionClient?
+            for await result in group {
+                guard let result else { continue }
+                guard match == nil else { return nil }
+                match = result
+            }
+            return Task.isCancelled ? nil : match
+        }
+    }
+
+    private func approvalRoute(remoteDeviceID: String?) async -> CompanionClient? {
         let routes = connection.automaticEndpoints.compactMap { endpoint -> Connection? in
             guard let route = connection.dialingOwnRoute(endpoint), let url = route.baseURL,
                   hostOrigin?.contains(url) != false else { return nil }
@@ -2132,9 +2155,9 @@ public struct CompanionClient: Sendable {
             chosen = winner.connection
         }
         let route = approvalClient(dialing: chosen)
-        if !target.isLocal {
+        if let remoteDeviceID {
             guard let deviceID = try? await route.liveActivityApprovalPairingId(timeout: 2),
-                  target.matchesPairing(savedConnectionID: chosen.id, authenticatedDeviceID: deviceID)
+                  remoteDeviceID.utf8.elementsEqual(deviceID.utf8)
             else { return nil }
         }
         return Task.isCancelled ? nil : route
@@ -2151,6 +2174,47 @@ public struct CompanionClient: Sendable {
         var request = try makeRequest("GET", "/api/companion/endpoints")
         request.timeoutInterval = timeout
         return try await send(request, as: Identity.self).approvalPairingId
+    }
+
+    /// Resolve within this pairing without following a redirect or changing
+    /// the app's selected host. When supplied, the bridge endpoint is exact.
+    public func routeForMacApprovalLink(at endpoint: CompanionEndpoint? = nil) async -> CompanionClient? {
+        guard let token, !token.isEmpty, !Task.isCancelled else { return nil }
+        let routes = connection.automaticEndpoints.compactMap { candidate -> Connection? in
+            guard endpoint == nil || endpoint == candidate,
+                  let route = connection.dialingOwnRoute(candidate), let url = route.baseURL,
+                  hostOrigin?.contains(url) != false else { return nil }
+            return route
+        }
+        guard let first = routes.first else { return nil }
+        if routes.count == 1 { return approvalClient(dialing: first) }
+        guard let winner = await Self.firstHealthy(in: routes, session: session, timeout: 2, requiresDirectResponse: true),
+              !Task.isCancelled else { return nil }
+        return approvalClient(dialing: winner.connection)
+    }
+
+    /// Read or change this authenticated device's link at its exact origin.
+    /// Never surface response bodies in errors because an enable receipt can
+    /// contain an enrollment proof.
+    public func macApprovalLink(_ change: MacApprovalLink.Change? = nil) async throws -> MacApprovalLink.Reply {
+        guard let token, !token.isEmpty else { throw MacApprovalLink.Failure.unavailable }
+        let client = approvalClient(dialing: connection)
+        let path = "/api/companion/mac-approval-link"
+        var request: URLRequest
+        if let change {
+            request = try client.makeRequest("POST", path, encodedBody: change)
+        } else {
+            request = try client.makeRequest("GET", path)
+        }
+        request.timeoutInterval = 5
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let (data, response) = try await client.perform(request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw MacApprovalLink.Failure.unavailable }
+        guard http.mimeType == "application/json", data.count <= 4_096,
+              let reply = try? JSONDecoder().decode(MacApprovalLink.Reply.self, from: data) else {
+            throw MacApprovalLink.Failure.invalidReceipt
+        }
+        return reply
     }
 
     /// Allow every permission request waiting in a thread (the desktop's

@@ -224,6 +224,8 @@ export function createBridgeApnsSender({
     serverOwnsPairing = true,
     macOwnsPairing = false,
     onInvalidToken,
+    isCurrent,
+    expireImmediately = false,
   }) {
     if (pushSenderForDevice({ serverOwnsPairing, macOwnsPairing }) !== 'server') {
       return { ok: false, skipped: true, reason: 'not-server-owner' };
@@ -254,21 +256,19 @@ export function createBridgeApnsSender({
     let result;
     let attempt = 0;
     while (attempt < 2) {
+      if (isCurrent?.() === false) return { ok: false, skipped: true, reason: 'stale-target' };
       attempt += 1;
       const jwt = getProviderToken(attempt > 1);
+      const headers = {
+        authorization: `bearer ${jwt}`,
+        'apns-topic': topic,
+        'apns-push-type': pushType,
+        'apns-priority': String(priority),
+        'content-type': 'application/json',
+      };
+      if (expireImmediately) headers['apns-expiration'] = '0';
       try {
-        result = await sendImpl({
-          host,
-          path,
-          headers: {
-            authorization: `bearer ${jwt}`,
-            'apns-topic': topic,
-            'apns-push-type': pushType,
-            'apns-priority': String(priority),
-            'content-type': 'application/json',
-          },
-          body,
-        });
+        result = await sendImpl({ host, path, headers, body });
       } catch (error) {
         result = {
           status: 0,
@@ -320,7 +320,9 @@ export function createBridgeApnsSender({
       return { ok: false, status, reason };
     }
 
-    if (status === 410 || (status === 400 && reason && DEAD_TOKEN_REASONS.has(reason)) || reason === 'Unregistered') {
+    const tokenRejected = status === 410 || reason === 'Unregistered'
+      || (status === 400 && DEAD_TOKEN_REASONS.has(reason));
+    if (tokenRejected) {
       stats.failureKind = 'bad_token';
       stats.lastErrorCode = null;
       try {
@@ -328,7 +330,7 @@ export function createBridgeApnsSender({
       } catch {
         log('[companion-bridge] failed to forget rejected device push token');
       }
-      return { ok: false, status, reason };
+      return { ok: false, status, reason, tokenRejected };
     }
 
     stats.failureKind = 'rejected';
@@ -338,6 +340,11 @@ export function createBridgeApnsSender({
 
   return {
     configured,
+    sendMacApproval({ deviceId, token, pushType, payload, isCurrent, onInvalidToken }) {
+      const topic = pushType === 'liveactivity' ? liveActivityTopic(bundleId) : bundleId;
+      return deliverPush({ deviceId, token, pushType, topic, priority: '10', payload,
+        isCurrent, onInvalidToken, expireImmediately: true });
+    },
     sendAlert({
       deviceId,
       token,

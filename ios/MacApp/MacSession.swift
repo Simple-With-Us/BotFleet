@@ -530,6 +530,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 config: CompanionServerConfig(
                     allowRemoteDesktopLaunch: desktopLaunch.allowRemoteDesktopLaunch
                 ),
+                approvalRelay: NativeMacApprovalRelay(store: hostStore),
                 nativeRuntime: macRuntime.runtime,
                 pairedChatHost: opened,
                 onDesktopOpen: desktopLaunch.onDesktopOpen,

@@ -33,6 +33,8 @@ public struct PushTokenRegistration: Codable, Sendable {
 @MainActor
 public final class PushToStartRegistration {
     private var latest: String?
+    /// Also register with an explicitly linked relay, even while the Mac owns the stream.
+    public var latestToken: String? { latest }
     private var pending = false
     private var posting = false
 

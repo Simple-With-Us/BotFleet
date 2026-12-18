@@ -948,6 +948,11 @@ struct ConnectionSecurityView: View {
                     }
                 }
 
+                if session.macApprovalLinkScope != nil {
+                    macApprovalLinkSection
+                        .task(id: session.macApprovalLinkScope) { await session.refreshMacApprovalLink() }
+                }
+
                 Section("Troubleshooting") {
                     Text(troubleshootingText)
                         .font(.subheadline)
@@ -1008,9 +1013,13 @@ struct ConnectionSecurityView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(session.connection?.isServerPairing == true
-                 ? "This removes the connection from this iPhone.\u{00A0} The server keeps this iPhone listed until you remove it there."
-                 : "This removes the connection from this iPhone.\u{00A0} To revoke access on your Mac, open BotFleet → Settings → Phone and remove this device.")
+            if session.macApprovalLinkScope != nil && session.macApprovalLinkStatus != .disabled {
+                Text("Removing these connections only affects this iPhone.\u{00A0} Turn off Mac Approval Relay first to stop relayed notifications.")
+            } else {
+                Text(session.connection?.isServerPairing == true
+                     ? "This removes the connection from this iPhone.\u{00A0} The server keeps this iPhone listed until you remove it there."
+                     : "This removes the connection from this iPhone.\u{00A0} To revoke access on your Mac, open BotFleet → Settings → Phone and remove this device.")
+            }
         }
         .confirmationDialog(
             "Remove the server pairing?",
@@ -1022,7 +1031,9 @@ struct ConnectionSecurityView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes the server from this iPhone only, and your Mac pairing stays.\u{00A0} The server keeps this phone listed until you remove it there.")
+            Text(session.macApprovalLinkScope != nil && session.macApprovalLinkStatus != .disabled
+                 ? "Your Mac stays paired.\u{00A0} Turn off Mac Approval Relay first to stop relayed notifications.\u{00A0} The server keeps this phone listed until you remove it there."
+                 : "This removes the server from this iPhone only, and your Mac pairing stays.\u{00A0} The server keeps this phone listed until you remove it there.")
         }
         .sheet(isPresented: $showingDirectServerPairing) {
             PairingView(
@@ -1031,6 +1042,48 @@ struct ConnectionSecurityView: View {
                 onComplete: { showingDirectServerPairing = false }
             )
             .environmentObject(session)
+        }
+    }
+
+    private var macApprovalLinkSection: some View {
+        Section {
+            if session.macApprovalLinkBusy {
+                ProgressView("Waiting for both computers")
+            } else {
+                LabeledContent("Status", value: macApprovalLinkStatusText)
+                if session.macApprovalLinkStatus != .enabled, session.canEnableMacApprovalLink {
+                    Button(session.macApprovalLinkStatus == .incomplete ? "Retry Setup" : "Turn On") {
+                        Task { await session.setMacApprovalLink(enabled: true) }
+                    }
+                }
+                if session.macApprovalLinkStatus != .disabled {
+                    Button("Turn Off", role: .destructive) {
+                        Task { await session.setMacApprovalLink(enabled: false) }
+                    }
+                }
+                if session.macApprovalLinkStatus == .incomplete || session.macApprovalLinkStatus == .unavailable {
+                    Button("Check Again") { Task { await session.refreshMacApprovalLink() } }
+                }
+                if let error = session.macApprovalLinkError {
+                    Text(error).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Mac Approval Relay")
+        } footer: {
+            Text(session.canEnableMacApprovalLink
+                 ? "Use your paired server to deliver this Mac’s approvals to this iPhone while BotFleet is closed."
+                 : "Setup requires a saved HTTPS address for the paired server.")
+        }
+    }
+
+    private var macApprovalLinkStatusText: String {
+        switch session.macApprovalLinkStatus {
+        case .unavailable: return "Couldn’t Check Either Host"
+        case .incomplete: return "Setup Incomplete"
+        case .unchecked: return "Not Yet Checked"
+        case .disabled: return "Off"
+        case .enabled: return "On"
         }
     }
 
