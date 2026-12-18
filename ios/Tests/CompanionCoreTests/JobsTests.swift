@@ -225,6 +225,101 @@ final class JobsTests: XCTestCase {
         XCTAssertNil(gone.output)
     }
 
+    private func macConversation(
+        host: MacComposerHost = .thisMac(origin: URL(fileURLWithPath: "/fixture-host")),
+        generation: UUID = UUID(),
+        threadID: String = "t1"
+    ) -> MacComposerTarget {
+        MacComposerTarget(
+            generation: generation, address: MacComposerDraftAddress(host: host, destination: .bot("b1"), threadId: threadID)
+        )
+    }
+
+    func testMacJobOutputRequiresTheExactHostedConversationAndJob() throws {
+        let current = macConversation()
+        var observed = job(.running, id: jobId)
+        let target = try XCTUnwrap(MacJobOutputTarget(conversation: current, job: observed))
+        observed.status = .completed
+        XCTAssertTrue(target.isCurrent(conversation: current, jobs: [observed]))
+        XCTAssertFalse(target.isCurrent(conversation: macConversation(), jobs: [observed]))
+        XCTAssertFalse(target.isCurrent(
+            conversation: macConversation(host: .thisMac(origin: URL(fileURLWithPath: "/different-host")), generation: current.generation),
+            jobs: [observed]
+        ))
+        XCTAssertFalse(target.isCurrent(
+            conversation: macConversation(generation: current.generation, threadID: "different-thread"), jobs: [observed]
+        ))
+        XCTAssertFalse(target.isCurrent(conversation: current, jobs: []))
+        observed.botId = "other-bot"
+        XCTAssertFalse(target.isCurrent(conversation: current, jobs: [observed]))
+        XCTAssertNil(MacJobOutputTarget(conversation: current, job: observed))
+        let room = MacComposerTarget(
+            generation: current.generation,
+            address: MacComposerDraftAddress(host: current.address.host, destination: .room("r1"), threadId: "t1")
+        )
+        XCTAssertNotNil(MacJobOutputTarget(conversation: room, job: observed))
+        observed.botId = "b1"
+        XCTAssertNil(MacJobOutputTarget(conversation: macConversation(host: .nativeThisMac), job: observed))
+        observed.id = "job_0123456789/output"
+        XCTAssertNil(MacJobOutputTarget(conversation: current, job: observed))
+    }
+
+    @MainActor
+    func testMacJobOutputDropsALateResponseAndNeverFetchesForAnAlreadyStaleSelection() async throws {
+        let original = macConversation()
+        let observed = job(.running, id: jobId)
+        let target = try XCTUnwrap(MacJobOutputTarget(conversation: original, job: observed))
+        let response = try JSONDecoder().decode(
+            JobOutputResponse.self, from: Data(#"{"job":\#(jobJSON()),"output":{"text":"fixture-log"}}"#.utf8)
+        )
+        var conversation = original
+        var fetches = 0
+        do {
+            _ = try await target.read(whileCurrent: { target.isCurrent(conversation: conversation, jobs: [observed]) }) { id in
+                XCTAssertEqual(id, self.jobId)
+                fetches += 1
+                await Task.yield()
+                conversation = self.macConversation(generation: original.generation, threadID: "different-thread")
+                return response
+            }
+            XCTFail("Output from the previous conversation should not publish")
+        } catch is CancellationError {}
+        do {
+            _ = try await target.read(whileCurrent: { target.isCurrent(conversation: conversation, jobs: [observed]) }) { _ in
+                fetches += 1
+                return response
+            }
+            XCTFail("The viewer should reject a stale request")
+        } catch is CancellationError {}
+        XCTAssertEqual(fetches, 1)
+    }
+
+    @MainActor
+    func testMacJobOutputRequiresTheReplyIdentityAndPreservesTruncationOrMissingOutput() async throws {
+        let target = try XCTUnwrap(MacJobOutputTarget(conversation: macConversation(), job: job(.running, id: jobId)))
+        let decoder = JSONDecoder()
+        let wrongThread = try decoder.decode(
+            JobOutputResponse.self,
+            from: Data(#"{"job":\#(jobJSON(thread: "other-thread")),"output":{"text":"another conversation"}}"#.utf8)
+        )
+        do {
+            _ = try await target.read(whileCurrent: { true }) { _ in wrongThread }
+            XCTFail("A matching job ID alone should not authorize its output")
+        } catch let error as APIError {
+            guard case .transport = error else { return XCTFail("Unexpected job output error") }
+        }
+        let output = try decoder.decode(
+            JobOutputResponse.self,
+            from: Data(#"{"job":\#(jobJSON(status: "completed")),"output":{"text":"tail","from":15}}"#.utf8)
+        )
+        let loaded = try await target.read(whileCurrent: { true }) { _ in output }
+        XCTAssertEqual(loaded?.text, "tail")
+        XCTAssertEqual(loaded?.isTruncated, true)
+        let missing = try decoder.decode(JobOutputResponse.self, from: Data(#"{"job":\#(jobJSON()),"output":null}"#.utf8))
+        let unavailable = try await target.read(whileCurrent: { true }) { _ in missing }
+        XCTAssertNil(unavailable)
+    }
+
     // MARK: - The words (shared/jobs.ts)
 
     func testDurationsReadTheWayTheMacReadsThem() {
