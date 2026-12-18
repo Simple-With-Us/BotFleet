@@ -4,6 +4,34 @@ import Testing
 
 struct NativeReplyTimingTests {
     @Test
+    func acpWindowOccupancyIsNeverReportedAsInputTokens() async {
+        let input = TurnInput(threadId: "timing", botId: "fixture", prompt: "Hello")
+        let fixture = EngineReplayFixture(
+            id: "acp-usage-occupancy", family: .dsh, title: "Context occupancy only", input: input,
+            expectedSpawnSpec: AcpProcessRunner.buildSpawnSpec(harnessKind: .dsh, input: input),
+            steps: [
+                .onClientRequest(method: "initialize", replyResultJSON: #"{"protocolVersion":1}"#),
+                .onClientRequest(method: "session/new", replyResultJSON: #"{"sessionId":"usage-test"}"#),
+                .onClientRequest(
+                    method: "session/prompt",
+                    notificationsBeforeReply: [
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"usage-test","update":{"sessionUpdate":"usage_update","used":8192,"size":128000}}}"#,
+                        #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"usage-test","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Hello"}}}}"#
+                    ],
+                    replyResultJSON: #"{"stopReason":"end_turn","usage":{"outputTokens":3}}"#
+                )
+            ],
+            expectedEvents: [
+                .sessionStarted(sessionId: "usage-test"),
+                .textDelta("Hello"),
+                .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: 3)
+            ]
+        )
+        let outcome = await EngineReplayCatalog.measure(fixture)
+        #expect(outcome.passed, "\(outcome.failureReason ?? "Unmatched replay")")
+    }
+
+    @Test
     func nativeRowProjectsTimingIntoThePhoneTranscript() throws {
         let row = MessageRecord(
             id: "reply", threadId: "thread", role: "assistant", content: "Answer", createdAt: 42,

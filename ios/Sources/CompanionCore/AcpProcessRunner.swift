@@ -995,7 +995,6 @@ private actor AcpRpcSessionCoordinator {
     private var pairedApprovals: [NativeApprovalWireID: Task<Void, Never>] = [:]
     private var promptSent: Bool = false
     private var settled: Bool = false
-    private var lastUsageUpdateInputTokens: Int?
     private var lastUsageUpdateOutputTokens: Int?
 
     init(
@@ -1263,7 +1262,6 @@ private actor AcpRpcSessionCoordinator {
         let inputTokens = (usage?["inputTokens"] as? Int)
             ?? (usage?["input_tokens"] as? Int)
             ?? (usage?["input"] as? Int)
-            ?? lastUsageUpdateInputTokens
         let outputTokens = (usage?["outputTokens"] as? Int)
             ?? (usage?["output_tokens"] as? Int)
             ?? (usage?["output"] as? Int)
@@ -1565,9 +1563,8 @@ private actor AcpRpcSessionCoordinator {
             continuation.yield(.toolResult(id: toolCallId, output: outputText, isError: status == "failed"))
 
         case "usage_update":
-            if let used = update["used"] as? Int {
-                lastUsageUpdateInputTokens = used
-            }
+            // ACP "used" is context-window occupancy, including earlier
+            // output. Only explicit result input counts belong to the reply.
             if let output = update["output"] as? Int {
                 lastUsageUpdateOutputTokens = output
             }
