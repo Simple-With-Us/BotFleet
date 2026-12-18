@@ -3748,17 +3748,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
-    func downloadAttachment(_ file: ConversationAttachment, for target: ComposerTarget) async throws -> Data {
-        func current() -> Bool {
-            guard !Task.isCancelled, composerTarget == target, status.isConnected,
-                  target.threadId.utf8.elementsEqual(file.threadID.utf8),
-                  let route = documentFeedbackRoute(for: target) else { return false }
-            switch route.destination {
-            case .activeBot: return file.isCurrent(in: state, scope: .primary(activeLeafID: route.activeLeafID))
-            case .retainedBot, .room: return file.isCurrent(in: state, scope: .roomOrRetained)
-            }
+    func isCurrentConversationAttachment(_ file: ConversationAttachment, for target: ComposerTarget) -> Bool {
+        guard !Task.isCancelled, composerTarget == target, status.isConnected,
+              target.threadId.utf8.elementsEqual(file.threadID.utf8),
+              let route = documentFeedbackRoute(for: target) else { return false }
+        switch route.destination {
+        case .activeBot: return file.isCurrent(in: state, scope: .primary(activeLeafID: route.activeLeafID))
+        case .retainedBot, .room: return file.isCurrent(in: state, scope: .roomOrRetained)
         }
-        guard current() else { throw ConversationAttachmentError.unavailable }
+    }
+
+    func downloadAttachment(_ file: ConversationAttachment, for target: ComposerTarget) async throws -> Data {
+        guard isCurrentConversationAttachment(file, for: target) else { throw ConversationAttachmentError.unavailable }
         let data: Data
         if target.address.host == .nativeThisMac {
             guard let nativeChat, let stored = try await nativeChat.messageAttachment(
@@ -3769,7 +3770,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard let client = transcriptHarness(for: target) else { throw ConversationAttachmentError.unavailable }
             data = try await client.conversationAttachment(file)
         }
-        guard current() else { throw ConversationAttachmentError.unavailable }
+        guard isCurrentConversationAttachment(file, for: target) else { throw ConversationAttachmentError.unavailable }
         return data
     }
 
