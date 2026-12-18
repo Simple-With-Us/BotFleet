@@ -2719,6 +2719,78 @@ private struct OptionalAccessibilityLabel: ViewModifier {
     }
 }
 
+private struct PhoneRecordingReviewSheet: View {
+    let target: Session.RecordingReviewTarget
+    @EnvironmentObject private var session: Session
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: PhoneRecordingDraft
+    @State private var saving = false
+    @State private var unconfirmed = false
+
+    init(target: Session.RecordingReviewTarget) {
+        self.target = target
+        _draft = State(initialValue: target.draft)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if saving { ProgressView("Saving…") }
+                Section("Original Transcript") {
+                    Text(verbatim: draft.transcript).textSelection(.enabled)
+                }
+                Section("Correction (Keeps the Original)") {
+                    TextEditor(text: $draft.correction).frame(minHeight: 90)
+                        .accessibilityLabel("Correction")
+                }
+                Section("Note") {
+                    TextEditor(text: $draft.comment).frame(minHeight: 90)
+                        .accessibilityLabel("Note")
+                }
+                if !draft.withinLimit {
+                    Text("Keep the correction and note within 12,000 characters each.")
+                        .foregroundStyle(.red)
+                }
+                if unconfirmed {
+                    Text("The host didn’t confirm the save.\u{00A0} Your text is still here.\u{00A0} Check the recording before trying again.")
+                        .foregroundStyle(.red)
+                }
+                Section {
+                    Text("Translation is not configured yet.").foregroundStyle(.secondary)
+                }
+            }
+            .disabled(saving)
+            .navigationTitle("Recording Review")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard !saving, draft.withinLimit, draft.hasChanges else { return }
+                        saving = true
+                        unconfirmed = false
+                        // Only a deliberate tap can send a review, even if the sheet reappears.
+                        Task { @MainActor in
+                            let confirmed = await session.saveRecordingReview(
+                                target, correction: draft.correction, comment: draft.comment
+                            )
+                            if confirmed {
+                                dismiss()
+                            } else {
+                                unconfirmed = true
+                                saving = false
+                            }
+                        }
+                    }
+                    .disabled(saving || !draft.hasChanges || !draft.withinLimit)
+                }
+            }
+        }
+        .interactiveDismissDisabled(saving)
+    }
+}
+
 struct MessageRow: View {
     let chat: Chat
     let message: Message
@@ -2757,9 +2829,8 @@ struct MessageRow: View {
         default: return .standard
         }
     }
-    @State private var showingRecordingReview = false
-    @State private var recordingCorrection = ""
-    @State private var recordingComment = ""
+    @State private var recordingReviewTarget: Session.RecordingReviewTarget?
+    @State private var reviewUnavailable = false
     @State private var replyMarkdownDocument: ReplyMarkdownDocument?
 
     private static let reactionChoices = ["👍", "❤️", "😂", "🎉", "👀"]
@@ -2981,11 +3052,16 @@ struct MessageRow: View {
                     // screen, which a viewed thread is not allowed to be.
                     if !readOnly {
                         Button("Correct or add a note") {
-                            recordingCorrection = message.recordingReview?.correction ?? ""
-                            recordingComment = message.recordingReview?.comment ?? ""
-                            showingRecordingReview = true
+                            let target = session.recordingReviewTarget(for: chat, threadID: tid, message: message)
+                            reviewUnavailable = target == nil
+                            recordingReviewTarget = target
                         }
                         .font(.caption)
+                        if reviewUnavailable {
+                            Text("Reconnect and open this recording in its current conversation to edit it.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     if let translation = message.translation {
                         Text("Translation (\(translation.language)): \(translation.text)").font(fonts.transcriptCaption)
@@ -3184,37 +3260,8 @@ struct MessageRow: View {
         }
         .replyMarkdownExporter(document: $replyMarkdownDocument)
         .onChange(of: session.chatRouteGeneration) { _, _ in replyMarkdownDocument = nil }
-        .sheet(isPresented: $showingRecordingReview) {
-            NavigationStack {
-                Form {
-                    Section("Original transcript") {
-                        Text(message.recording?.transcript ?? "")
-                    }
-                    Section("Correction (keeps the original)") {
-                        TextEditor(text: $recordingCorrection).frame(minHeight: 90)
-                    }
-                    Section("Note") {
-                        TextEditor(text: $recordingComment).frame(minHeight: 90)
-                    }
-                    Section {
-                        Text("Translation is not configured yet.")
-                            .foregroundStyle(Color.secondary)
-                    }
-                }
-                .navigationTitle("Recording review")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { showingRecordingReview = false }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") {
-                            Task { await session.saveRecordingReview(message, threadId: tid,
-                                                                      correction: recordingCorrection, comment: recordingComment) }
-                            showingRecordingReview = false
-                        }
-                    }
-                }
-            }
+        .sheet(item: $recordingReviewTarget) { target in
+            PhoneRecordingReviewSheet(target: target).id(target.id)
         }
     }
 
