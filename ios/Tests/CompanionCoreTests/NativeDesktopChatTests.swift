@@ -1068,16 +1068,18 @@ struct NativeDesktopChatTests {
             bot: bot, primaryModel: "gpt-6.2-sol", models: ["gpt-6-luna"]
         ))
         let patch = BotProfilePatch(name: "With backup", modelSelection: edit.selection)
-        let chat = fixture.chat(registered: ["bot-a"])
-        _ = try await chat.start()
+        let unregistered = fixture.chat(registered: [])
         await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
-            _ = try await chat.updateProfile(botId: bot.id, patch: patch, backupEdit: edit)
+            _ = try await unregistered.updateProfile(botId: bot.id, patch: patch, backupEdit: edit)
         }
         let driver = ChatFixtureEngine(engineId: "codex")
         try await fixture.runtime.registerBot(
             MacBotExecutionProfile(id: bot.id, threadId: bot.threadId, engineId: "codex", modelId: "gpt-6-sol"),
             driver: driver
         )
+        let chat = fixture.chat(registered: ["bot-a"])
+        let started = try await chat.start()
+        #expect(started.nativeBots == [bot.id])
         let saved = try await chat.updateProfile(botId: bot.id, patch: patch, backupEdit: edit)
         #expect(saved.modelSelection == edit.selection)
         var collision = saved.modelSelection
