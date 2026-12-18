@@ -3634,6 +3634,7 @@ struct ActivityRunView: View {
 struct CardView: View {
     let chat: Chat
     let message: Message
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// A viewed thread shows the card without its answers: approving or
     /// answering would file against the thread on screen, which is not the
     /// execution target.
@@ -3674,11 +3675,13 @@ struct CardView: View {
             }
         } label: {
             Text(ApproveAll.label(count: count))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(tint)
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-                .background(Capsule().strokeBorder(tint, lineWidth: 1.5))
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(RoundedRectangle(cornerRadius: 20).strokeBorder(tint, lineWidth: 1.5))
         }
         .buttonStyle(.plain)
         .disabled(answering || approvingAll)
@@ -3696,36 +3699,29 @@ struct CardView: View {
         }
     }
 
-    @ViewBuilder
-    private func choiceButton(_ option: String, card: OptionCard, stacked: Bool) -> some View {
-        Button {
-            answer(card: card, choice: option)
-        } label: {
-            if stacked {
+    private func choiceButtons(for card: OptionCard, singleLine: Bool = false) -> some View {
+        ForEach(card.options.indices, id: \.self) { index in
+            let option = card.options[index]
+            let refusal = Self.isRefusal(option)
+            Button {
+                answer(card: card, choice: option)
+            } label: {
                 Text(card.displayChoice(for: option))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Self.isRefusal(option) ? Color.primary : .white)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .background(
-                        Capsule().fill(Self.isRefusal(option) ? Color.secondary.opacity(0.18) : tint)
-                    )
-            } else {
-                Text(card.displayChoice(for: option))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Self.isRefusal(option) ? Color.primary : .white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 40)
-                    .background(
-                        Capsule().fill(Self.isRefusal(option) ? Color.secondary.opacity(0.18) : tint)
-                    )
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(refusal ? Color.primary : BotPalette.contrastingForeground(for: chat.color))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: singleLine, vertical: true)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(refusal ? Color.secondary.opacity(0.18) : tint)
+                    }
             }
+            .buttonStyle(.plain)
+            .disabled(answering)
         }
-        .buttonStyle(.plain)
-        .disabled(answering)
     }
 
     private var trimmedAnswerText: String {
@@ -3778,17 +3774,17 @@ struct CardView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if card.isPending {
                     Label("\(chat.name) is waiting on you", systemImage: "hand.raised.fill")
-                        .font(.scaled(13, weight: .semibold, relativeTo: .footnote))
-                        .foregroundStyle(tint)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.primary)
                 }
                 Text(card.title)
-                    .font(.callout.weight(.semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if !card.subtitle.isEmpty {
                     Text(card.subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(Color.secondary)
+                        .font(card.isPending ? .body : .subheadline)
+                        .foregroundStyle(card.isPending ? Color.primary : Color.secondary)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -3802,22 +3798,15 @@ struct CardView: View {
                 // Answers file against the thread on screen, so a viewed
                 // thread shows the pending card without its buttons.
                 if card.isPending, !readOnly {
-                    if card.prefersStackedChoices {
-                        // Too many choices, or too long, to share one row:
-                        // stack them full-width so each stays readable.
-                        VStack(spacing: 8) {
-                            ForEach(card.options, id: \.self) { option in
-                                choiceButton(option, card: card, stacked: true)
+                    if !card.options.isEmpty {
+                        if card.canOfferHorizontalChoices(accessibilityText: dynamicTypeSize.isAccessibilitySize) {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 8) { choiceButtons(for: card, singleLine: true) }
+                                VStack(spacing: 8) { choiceButtons(for: card) }
                             }
+                        } else {
+                            VStack(spacing: 8) { choiceButtons(for: card) }
                         }
-                        .padding(.top, 2)
-                    } else if !card.options.isEmpty {
-                        HStack(spacing: 8) {
-                            ForEach(card.options, id: \.self) { option in
-                                choiceButton(option, card: card, stacked: false)
-                            }
-                        }
-                        .padding(.top, 2)
                     }
 
                     // Questions (no `tool`) can always be answered in your

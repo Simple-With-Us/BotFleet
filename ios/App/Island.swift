@@ -178,8 +178,7 @@ struct NeedsYouIsland: View {
 
     @ViewBuilder
     private func choices(for approval: Approval) -> some View {
-        let options = approval.card.options
-        if !dynamicTypeSize.isAccessibilitySize && options.count == 2 && !approval.card.prefersStackedChoices {
+        if approval.card.canOfferHorizontalChoices(accessibilityText: dynamicTypeSize.isAccessibilitySize) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { choiceButtons(for: approval, singleLine: true) }
                 VStack(spacing: 8) { choiceButtons(for: approval) }
