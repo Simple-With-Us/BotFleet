@@ -305,6 +305,19 @@ export interface GroupTaskRecord {
   workspaceContext?: TaskWorkspaceContext;
 }
 
+type TaskFallback = "recently-written" | "task-order";
+
+/** Deletion reopens a visible conversation. Internal merges preserve their
+ * established ordering while they fold multiple tasks into a destination. */
+function replacementTask<T extends Pick<GroupTaskRecord, "threadId" | "archivedAt">>(
+  remaining: readonly T[], fallback: TaskFallback,
+): T | undefined {
+  if (fallback === "task-order") return remaining[0];
+  const visible = remaining.filter((task) => !isThreadArchived(task.archivedAt));
+  const recent = mdb.mostRecentlyWrittenThread(visible.map((task) => task.threadId));
+  return visible.find((task) => task.threadId === recent) ?? visible[0] ?? remaining[0];
+}
+
 /** A room: a shared thread where several bots + the user talk. Plain
  * messages follow `defaultResponder`; explicit @mentions always override it.
  * The bulletin is the room's shared instructions — every member's turn gets
@@ -1835,7 +1848,7 @@ export class Store {
       ]);
     }
 
-    return this.deleteGroupTask(groupId, fromThreadId);
+    return this.deleteGroupTask(groupId, fromThreadId, "task-order");
   }
 
   /** Fold every extra bot and room conversation into the active thread.
@@ -2035,14 +2048,16 @@ export class Store {
     return { group, bot };
   }
 
-  deleteGroupTask(groupId: string, threadId: string): GroupRecord | null {
+  deleteGroupTask(groupId: string, threadId: string, fallback: TaskFallback = "recently-written"): GroupRecord | null {
     const group = this.group(groupId);
     if (!group || group.dm || !group.tasks || group.tasks.length < 2) return null;
     if (!group.tasks.some((task) => task.threadId === threadId)) return null;
-    group.tasks = group.tasks.filter((task) => task.threadId !== threadId);
+    const remaining = group.tasks.filter((task) => task.threadId !== threadId);
+    if (!remaining.length) return null;
+    const next = group.threadId === threadId ? replacementTask(remaining, fallback) : undefined;
+    group.tasks = remaining;
     this.deleteThreadRecord(threadId);
-    if (group.threadId === threadId) {
-      const next = group.tasks[0]!;
+    if (next) {
       group.threadId = next.threadId;
       group.pinnedCwd = next.pinnedCwd;
       group.pinnedMessageId = next.pinnedMessageId;
@@ -3515,7 +3530,7 @@ export class Store {
   deleteTask(
     botId: string,
     threadId: string,
-    fallback: "recently-written" | "task-order" = "recently-written",
+    fallback: TaskFallback = "recently-written",
   ): BotRecord | null {
     const bot = this.bot(botId);
     if (!bot || !bot.tasks || bot.tasks.length < 2) return null;
@@ -3523,12 +3538,7 @@ export class Store {
 
     const remaining = bot.tasks.filter((t) => t.threadId !== threadId);
     if (!remaining.length) return null;
-    let next = bot.threadId === threadId ? remaining[0] : undefined;
-    if (next && fallback === "recently-written") {
-      const visible = remaining.filter((task) => !isThreadArchived(task.archivedAt));
-      const recent = mdb.mostRecentlyWrittenThread(visible.map((task) => task.threadId));
-      next = visible.find((task) => task.threadId === recent) ?? visible[0] ?? next;
-    }
+    const next = bot.threadId === threadId ? replacementTask(remaining, fallback) : undefined;
     bot.tasks = remaining;
     this.deleteThreadRecord(threadId);
     if (next) {
