@@ -1511,9 +1511,10 @@ public struct CompanionClient: Sendable {
         var request = try makeRequest("GET", "/api/routines")
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
-        let (data, response) = try await perform(request, followsRedirects: false)
+        let (data, response) = try await perform(request, followsRedirects: hostOrigin != nil)
         try Self.check(response, data)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
+        guard (response as? HTTPURLResponse)?.statusCode == 200, let url = response.url,
+              hostOrigin?.contains(url) ?? (url == request.url),
               let result = try? JSONDecoder().decode(RoutinesResponse.self, from: data) else {
             throw APIError.transport("The computer sent an unreadable routine history.")
         }
@@ -1874,13 +1875,9 @@ public struct CompanionClient: Sendable {
         let (data, response) = try await perform(request, followsRedirects: false)
         try Self.check(response, data)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
+              response.url == request.url,
               let updated = (try? JSONDecoder().decode(RoutineRunResponse.self, from: data))?.run,
-              updated.id.utf8.elementsEqual(run.id.utf8),
-              updated.botId.utf8.elementsEqual(run.botId.utf8),
-              updated.routineId.utf8.elementsEqual(run.routineId.utf8),
-              updated.createdAt == run.createdAt,
-              updated.status == run.status,
-              let seenAt = updated.seenAt, seenAt.isFinite, seenAt > 0 else {
+              updated.confirmedSeenAt(for: run) != nil else {
             throw APIError.transport("The computer couldn’t confirm that you saw this routine run.")
         }
         return updated
