@@ -49,6 +49,85 @@ final class MacQueuedSendActionsTests: XCTestCase {
         XCTAssertNil(MacQueuedSendTarget(conversation: try conversation(), entry: unconfirmed))
     }
 
+    func testReviewKeepsFullDraftAndOnlyAttachmentDisplayNames() throws {
+        let body = String(repeating: "Review this paragraph. 📝\n", count: 250)
+            + "[A literal link](https://fixture.invalid)\nEnd of message.\n"
+        let queued = QueuedSend(
+            queueId: "queue-long", text: "wire prompt with attachment markers", rawText: body,
+            attachments: [
+                .init(name: "Report.pdf", mime: "application/pdf", data: Data([1])),
+                .init(name: "fixture/Diagram.png", mime: "image/png", data: Data([2])),
+            ]
+        )
+        let current = try conversation()
+        let review = try XCTUnwrap(MacQueuedSendReview(conversation: current, entry: queued))
+        XCTAssertTrue(review.text.utf8.elementsEqual(body.utf8))
+        XCTAssertEqual(review.attachmentDisplayNames, ["Report.pdf", "Diagram.png"])
+        XCTAssertTrue(review.isCurrent(whileShowing: current, entries: [queued]))
+        XCTAssertEqual(MacQueuedSendReview(conversation: current, entry: entry)?.text, entry.text)
+    }
+
+    func testHostedRoomReviewIsReadOnlyAndBoundToOneLiveReceipt() throws {
+        let room = try conversation(.room("room-a"))
+        let review = try XCTUnwrap(MacQueuedSendReview(conversation: room, entry: entry))
+        XCTAssertEqual(review.text, entry.text)
+        XCTAssertTrue(review.isCurrent(whileShowing: room, entries: [entry]))
+        XCTAssertNil(MacQueuedSendTarget(conversation: room, entry: entry))
+        XCTAssertFalse(review.isCurrent(whileShowing: try conversation(.bot("room-a")), entries: [entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: try conversation(.room("room-b")), entries: [entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: room, entries: [entry, entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: room, entries: []))
+        XCTAssertNil(MacQueuedSendReview(conversation: try conversation(.room("room-a"), host: .nativeThisMac), entry: entry))
+        XCTAssertNil(MacQueuedSendReview(conversation: try conversation(.room("")), entry: entry))
+    }
+
+    func testReviewRejectsMissingRetiredOrChangedDraft() throws {
+        let current = try conversation()
+        let queued = QueuedSend(
+            queueId: "queue-a", text: "wire", rawText: "Cafe\u{301}",
+            attachments: [.init(name: "Report.txt", mime: "text/plain", data: Data([1]))]
+        )
+        let review = try XCTUnwrap(MacQueuedSendReview(conversation: current, entry: queued))
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: []))
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: [queued, queued]))
+
+        var changed = queued
+        changed.queued = false
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: [changed]))
+        changed = queued
+        changed.delivery = .unconfirmed
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: [changed]))
+        changed = queued
+        changed.at += 1
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: [changed]))
+        changed = queued
+        changed.clientNonce = "replacement"
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: [changed]))
+        changed = queued
+        changed.text = "different wire prompt"
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: [changed]))
+        changed = queued
+        changed.rawText = "Café"
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: [changed]))
+        changed = queued
+        changed.attachments[0].name = "Edited.txt"
+        XCTAssertFalse(review.isCurrent(whileShowing: current, entries: [changed]))
+    }
+
+    func testReviewRejectsAnotherConversationHostOrGeneration() throws {
+        let origin = try XCTUnwrap(URL(string: "https://fixture.invalid"))
+        let hosted = MacComposerHost.server(recordID: "record", hostID: "Cafe\u{301}", origin: origin)
+        let current = try conversation(host: hosted)
+        let review = try XCTUnwrap(MacQueuedSendReview(conversation: current, entry: entry))
+        XCTAssertTrue(review.isCurrent(whileShowing: current, entries: [entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: nil, entries: [entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: try conversation(.bot("bot-b"), host: hosted), entries: [entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: try conversation(thread: "other", host: hosted), entries: [entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: try conversation(host: hosted, generation: UUID()), entries: [entry]))
+        let foreign = MacComposerHost.server(recordID: "record", hostID: "Café", origin: origin)
+        XCTAssertFalse(review.isCurrent(whileShowing: try conversation(host: foreign), entries: [entry]))
+    }
+
     func testStopIsAvailableForTheExactRunningBotOrRoomConversation() throws {
         for owner in [MacComposerDestination.bot("bot-a"), .room("room-a")] {
             let original = try conversation(owner)
