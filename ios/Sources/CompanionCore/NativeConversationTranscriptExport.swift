@@ -160,7 +160,7 @@ public enum NativeConversationTranscriptExport {
         return TranscriptExport(data: data, filename: "\(filename).\(format.fileExtension)", contentType: format.contentType)
     }
 
-    private static func readableMessage(_ message: Message) -> Message {
+    static func readableMessage(_ message: Message) -> Message {
         // Construct a fresh value so media, internal request/grant IDs, and opaque details never ride along.
         var result = Message(id: message.id, role: message.role, kind: message.kind, at: message.at)
         if let sender = message.from, let name = label(sender.name) {

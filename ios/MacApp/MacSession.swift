@@ -1874,6 +1874,22 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return transcriptHarness(for: target) != nil ? target : nil
     }
 
+    var nativeVersionsTarget: ComposerTarget? {
+        guard let target = savableConversationTarget, target.address.host == .nativeThisMac,
+              case let .bot(id) = target.destination, let bot = activeBot, bot.hidden != true,
+              bot.id.utf8.elementsEqual(id.utf8) else { return nil }
+        return target
+    }
+
+    func importedVersions(for target: ComposerTarget) async throws -> NativeConversationVersions {
+        guard !Task.isCancelled, nativeVersionsTarget == target, let nativeStore else { throw CancellationError() }
+        let history = try await NativeConversationVersions.load(database: nativeStore, for: target)
+        guard !Task.isCancelled, nativeVersionsTarget == target, self.nativeStore === nativeStore else {
+            throw CancellationError()
+        }
+        return history
+    }
+
     private func isConversationSaveCurrent(_ target: ComposerTarget) -> Bool {
         conversationSaveTarget == target && savableConversationTarget == target
             && currentLeafID(for: target).map { Data($0.utf8) } == conversationSaveLeafID.map { Data($0.utf8) }
