@@ -39,6 +39,18 @@ export const scopedRecordingEditSchema = z.strictObject({
 
 export type ScopedRecordingEdit = z.infer<typeof scopedRecordingEditSchema>;
 
+// Legacy clients may omit either field.
+// A malformed scoped edit must never fall back to a legacy patch.
+const legacyReviewSchema = z.object({
+  recordingEdit: z.never().optional(),
+  correction: scopedReviewText.optional(),
+  comment: scopedReviewText.optional(),
+}).refine((value) => value.correction !== undefined || value.comment !== undefined)
+  .transform(({ correction, comment }) => ({ correction, comment }));
+
+export const recordingReviewRequestSchema = z.union([scopedRecordingEditSchema, legacyReviewSchema]);
+export type RecordingReviewRequest = z.infer<typeof recordingReviewRequestSchema>;
+
 export function sameRecordingReview(current: RecordingReview | undefined, expected: RecordingReview | undefined): boolean {
   if (!current || !expected) return current === expected;
   return current.updatedAt === expected.updatedAt

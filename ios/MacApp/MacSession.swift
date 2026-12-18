@@ -4346,9 +4346,12 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
               let client = transcriptHarness(for: target) else { throw changed }
         let token = state.hydrationToken
         let review = try await client.reviewRecording(edit, correction: correction, comment: comment)
-        guard !Task.isCancelled, composerNavigationRevision == visit,
-              recordingRow(edit.reference, editing: true) != nil,
+        // Navigation can end the editor visit while the write is in flight.
+        // Confirm only against the original host, reducer and recording.
+        guard connectionGeneration == target.generation, composerHost == target.address.host,
+              MacRecordingTranscript(target: target, state: state)?.message(for: edit.reference, editing: true) != nil,
               state.confirmRecordingEdit(edit, review: review, ifUnchangedSince: token) else { throw changed }
+        guard !Task.isCancelled, composerNavigationRevision == visit, composerTarget == target else { throw changed }
     }
 
     func savedRecordingData(for reference: MacSavedRecording) async -> Data? {
