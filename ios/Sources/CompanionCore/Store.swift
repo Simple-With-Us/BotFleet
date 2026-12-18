@@ -21,7 +21,7 @@ public struct CompanionState: Sendable {
     public var bots: [Bot] = []
     public var rooms: [Room] = []
     // Native live messages have no branch ancestry even if imported history does.
-    private var supportsConversationBranches = true
+    private(set) var supportsConversationBranches = true
     /// Transcripts by thread, which is the key both bots and rooms share.
     public var messages: [String: [Message]] = [:]
     /// Whether there is more transcript above what we hold, per thread.
