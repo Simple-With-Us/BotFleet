@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DATA_DIR } from "./config.ts";
 import { closeMessageDb } from "./message-db.ts";
 import { runScopedConversationAction, scopedConversationActionRequest } from "./scoped-conversation-actions.ts";
+import { drainSteeredMessages, dropSteeredMessages, queueSteeredMessage } from "./steer-queue.ts";
 import { Store, type Message } from "./store.ts";
 
 type Deps = Parameters<typeof runScopedConversationAction>[0];
@@ -19,10 +20,11 @@ function fixture() {
   const addError = () => store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name: "error: fixture", ok: false } });
   const start = vi.fn<Deps["start"]>(async ({ commit }) => { commit(); });
   const hold = vi.fn<Deps["hold"]>((current) => current.busy ? { status: 409, body: { error: "busy" } } : undefined);
-  const deps = { store, start, hold };
+  const parkedSends = vi.fn<Deps["parkedSends"]>(() => undefined);
+  const deps = { store, start, hold, parkedSends };
   const run = (sourceId: string | undefined, body: Request) => runScopedConversationAction(deps, bot.id, sourceId, body);
   const scope = (expectedActiveLeafId = store.activeLeaf(threadId)) => ({ threadId, expectedActiveLeafId, requestId: randomUUID() });
-  return { store, bot, threadId, addUser, addReply, addError, start, hold, deps, run, scope };
+  return { store, bot, threadId, addUser, addReply, addError, start, hold, parkedSends, deps, run, scope };
 }
 
 describe("Scoped hosted conversation actions", () => {
@@ -83,6 +85,65 @@ describe("Scoped hosted conversation actions", () => {
     expect(await f.run(source.id, { scope })).toMatchObject({ status: 202 });
     expect(f.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: source.text, source }));
     expect(f.store.activePath(f.threadId).map((row) => row.text)).toEqual([older.text, oldReply.text, source.text]);
+  });
+
+  it.each(["retry", "regenerate"])("refuses to %s only the final row of a drained batch", async (action) => {
+    const f = fixture();
+    const attached = 'Earlier queued text\n<attached-file path="/fixture/report.pdf" />';
+    const first = queueSteeredMessage(f.bot, attached);
+    const second = queueSteeredMessage(f.bot, "Last queued text");
+    const run = vi.fn<Parameters<typeof drainSteeredMessages>[1]>();
+    drainSteeredMessages(f.store, run);
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0]?.[2]).toContain(attached);
+    expect(run.mock.calls[0]?.[2]).toContain("Last queued text");
+    const [firstRow, source] = f.store.activePath(f.threadId);
+    expect(firstRow?.queueId).toBe(first.id);
+    expect(source?.queueId).toBe(second.id);
+    expect(source?.id).not.toBe(second.id);
+    if (!source) throw new Error("Expected a drained prompt");
+    const anchor = action === "retry" ? f.addError() : f.addReply("Batch reply");
+    const scope = { ...f.scope(), action, anchorMessageId: anchor.id };
+    expect(await f.run(source.id, { scope })).toMatchObject({ status: 409 });
+    expect(await f.run(source.id, {
+      scope: { ...scope, action: "edit", anchorMessageId: source.id, text: "Edited last line" },
+    })).toMatchObject({ status: 409 });
+    expect(f.store.activeLeaf(f.threadId)).toBe(anchor.id);
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("refuses mutations while a live or parked send can still land in the conversation", async () => {
+    const f = fixture();
+    const source = f.addUser("Prompt");
+    const sibling = f.store.branchMessage(f.threadId, source.id, "Other version")!;
+    const edit = { ...f.scope(), action: "edit", anchorMessageId: sibling.id, text: "Changed" };
+    const version = { ...f.scope(), messageId: source.id };
+    const refusal = { status: 409, body: { error: expect.stringContaining("queued messages") } };
+    queueSteeredMessage(f.bot, "Pending");
+    try {
+      expect(await f.run(sibling.id, { scope: edit })).toMatchObject(refusal);
+      expect(await f.run(undefined, { scope: version })).toMatchObject(refusal);
+    } finally {
+      dropSteeredMessages(f.threadId);
+    }
+    f.parkedSends.mockReturnValueOnce({
+      journal: [{ botId: f.bot.id, threadId: f.threadId, heldAt: 1,
+        items: [{ messageId: "parked", text: "Parked", prompt: "Parked", relayed: false }] }],
+      hasUpdateCarrier: () => false,
+    });
+    expect(await f.run(sibling.id, { scope: edit })).toMatchObject(refusal);
+    f.parkedSends.mockReturnValueOnce({ journal: [], hasUpdateCarrier: () => true });
+    expect(await f.run(undefined, { scope: version })).toMatchObject(refusal);
+    expect(f.store.activeLeaf(f.threadId)).toBe(sibling.id);
+    expect(f.start).not.toHaveBeenCalled();
+
+    const retained = f.store.createTask(f.bot.id, "Other conversation", false)!;
+    queueSteeredMessage(f.bot, "Other conversation pending", { threadId: retained.threadId });
+    try {
+      expect(await f.run(sibling.id, { scope: edit })).toMatchObject({ status: 202 });
+    } finally {
+      dropSteeredMessages(retained.threadId);
+    }
   });
 
   it("refuses stale leaves and task ownership changes before dispatch", async () => {

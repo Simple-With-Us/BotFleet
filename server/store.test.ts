@@ -582,6 +582,21 @@ describe("Store", () => {
     expect(store.setActiveLeaf(bot.threadId, "nope")).toBeNull();
   });
 
+  it("picks the last inserted child for equal times at each depth", () => {
+    const store = new Store(selection);
+    const { threadId } = store.createBot({}, { seedMessages: false });
+    const root = store.appendMessage(threadId, { role: "user", kind: "text", text: "root", at: 1 });
+    const earlyChild = store.appendMessage(threadId, { role: "bot", kind: "text", text: "first", parentId: root.id, at: 2 });
+    store.appendMessage(threadId, { role: "bot", kind: "text", text: "newer leaf on first sibling", parentId: earlyChild.id, at: 99 });
+    const lastChild = store.appendMessage(threadId, { role: "bot", kind: "text", text: "second", parentId: root.id, at: 2 });
+    store.appendMessage(threadId, { role: "bot", kind: "text", text: "older timestamp", parentId: root.id, at: 1 });
+    store.appendMessage(threadId, { role: "bot", kind: "text", text: "first leaf", parentId: lastChild.id, at: 3 });
+    const lastLeaf = store.appendMessage(threadId, { role: "bot", kind: "text", text: "last leaf", parentId: lastChild.id, at: 3 });
+
+    expect(store.setActiveLeaf(threadId, root.id)).toBe(lastLeaf.id);
+    expect(store.activePath(threadId).map((row) => row.id)).toEqual([root.id, lastChild.id, lastLeaf.id]);
+  });
+
   it("persists the branch tree and active leaf across a restart", () => {
     const store = new Store(selection);
     const bot = store.createBot();

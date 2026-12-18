@@ -183,6 +183,25 @@ describe("active turn ownership", () => {
       inspectionFailed: false,
     })).toBe(false);
   });
+
+  it("fences an acknowledgment after a version switch without changing live or unrelated owners", () => {
+    const owners = new ActiveTurnOwners();
+    const selection = { instanceId: "primary", model: "primary-model" };
+    const inputs = { botId: "bot", selection, fallbackPolicy: selection };
+    const previous = owners.claim("thread", inputs);
+    const unrelated = owners.claim("other-thread", inputs);
+    owners.fenceSettledDispatch("thread");
+    expect(owners.isLatest("thread", previous.dispatchId)).toBe(true);
+
+    owners.settle("thread", selection.instanceId);
+    expect(owners.isLatest("thread", previous.dispatchId)).toBe(true);
+    owners.fenceSettledDispatch("thread");
+    expect(owners.isLatest("thread", previous.dispatchId)).toBe(false);
+    expect(owners.isLatest("other-thread", unrelated.dispatchId)).toBe(true);
+
+    const next = owners.claim("thread", inputs);
+    expect(owners.isLatest("thread", next.dispatchId)).toBe(true);
+  });
 });
 
 describe("exact turn leases", () => {

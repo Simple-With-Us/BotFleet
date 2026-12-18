@@ -2431,20 +2431,29 @@ export class Store {
    * descending to that branch's most recently active leaf. */
   setActiveLeaf(threadId: string, messageId: string, key?: mdb.ConversationActionKey): string | null {
     const t = this.thread(threadId);
-    if (!t.messages.some((m) => m.id === messageId)) return null;
+    let found = false;
+    const newestChild = new Map<string, Message>();
+    for (const row of t.messages) {
+      if (row.id === messageId) found = true;
+      if (row.parentId == null) continue;
+      const previous = newestChild.get(row.parentId);
+      // Match the old descent: a later row wins ties in insertion order.
+      if (!previous || row.at >= previous.at) newestChild.set(row.parentId, row);
+    }
+    if (!found) return null;
     let cur = messageId;
     const visited = new Set<string>();
     while (!visited.has(cur)) {
       visited.add(cur);
-      const children = t.messages.filter((m) => m.parentId === cur);
-      if (!children.length) {
+      const child = newestChild.get(cur);
+      if (!child) {
         if (key) mdb.switchConversationBranch(threadId, cur, key);
         else mdb.setActiveLeaf(threadId, cur);
         t.activeLeafId = cur;
         this.emit({ type: "thread", threadId, activeLeafId: cur });
         return cur;
       }
-      cur = children.reduce((a, b) => (b.at >= a.at ? b : a)).id;
+      cur = child.id;
     }
     return null;
   }

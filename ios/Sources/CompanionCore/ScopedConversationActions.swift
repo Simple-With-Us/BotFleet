@@ -117,7 +117,7 @@ public enum ScopedConversationActions {
     }
 
     private static func isPlainStarter(_ row: Message) -> Bool {
-        guard row.role == .user, row.kind == .text, row.steered != true, row.command == nil,
+        guard row.role == .user, row.kind == .text, row.queueId == nil, row.steered != true, row.command == nil,
               row.automationSource == nil, row.comm == nil, row.from == nil, row.card == nil, row.tool == nil,
               !hasAttachmentPayload(row), let text = row.text,
               WebhookMessageView.parse(text) == nil, ImessageMessageView.parse(text) == nil else { return false }
@@ -188,7 +188,7 @@ public struct MessageFileComment: Codable, Hashable, Sendable {
             }
         }
 
-        public let kind: String
+        public let kind: String?
         public let start: Boundary?
         public let end: Boundary?
         public let page: Int?
@@ -197,12 +197,15 @@ public struct MessageFileComment: Codable, Hashable, Sendable {
         public let length: Int?
     }
 
-    public let kind: String
-    public let path: String
-    public let name: String
-    public let anchor: Anchor
-    public let quote: String
+    // Older exported rows can carry only selectedText. Any comment,
+    // including an incomplete one, still blocks a plain-text rewrite.
+    public let kind: String?
+    public let path: String?
+    public let name: String?
+    public let anchor: Anchor?
+    public let quote: String?
+    public let selectedText: String?
     public let before: String?
     public let after: String?
-    public let note: String
+    public let note: String?
 }
