@@ -200,6 +200,41 @@ final class ConversationAttachmentTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: url.path), outside.path)
     }
 
+    func testPDFPreviewRefusesAnExtraLinkBeforeWritingAnyBytes() throws {
+        let root = try makePreviewRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let extraLink = root.appendingPathComponent("extra.pdf")
+        let attachment = try XCTUnwrap(file(row()))
+
+        XCTAssertThrowsError(try MacPDFPreviewFile.stage(attachment, bytes: fixturePDF, in: root) { url in
+            try FileManager.default.linkItem(at: url, to: extraLink)
+        }) { error in
+            XCTAssertTrue(error is ConversationAttachmentError, "Expected the file identity check to refuse the hard link, got \(error)")
+        }
+        XCTAssertEqual(try Data(contentsOf: extraLink), Data())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["extra.pdf"])
+    }
+
+    func testPDFPreviewRefusesAReplacedNameBeforeWritingAnyBytes() throws {
+        let root = try makePreviewRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("original.pdf")
+        let attachment = try XCTUnwrap(file(row()))
+        let replacement = Data("replacement".utf8)
+        var replacedURL: URL?
+
+        XCTAssertThrowsError(try MacPDFPreviewFile.stage(attachment, bytes: fixturePDF, in: root) { url in
+            try FileManager.default.moveItem(at: url, to: original)
+            try replacement.write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            replacedURL = url
+        }) { error in
+            XCTAssertTrue(error is ConversationAttachmentError, "Expected the file identity check to refuse the replacement, got \(error)")
+        }
+        XCTAssertEqual(try Data(contentsOf: original), Data())
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(replacedURL)), replacement)
+    }
+
     func testPDFPreviewCleanupPreservesAReplacementWithTheSameModeAndSize() throws {
         let root = try makePreviewRoot()
         defer { try? FileManager.default.removeItem(at: root) }

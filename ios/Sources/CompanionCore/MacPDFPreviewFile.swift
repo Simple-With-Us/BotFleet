@@ -40,7 +40,10 @@ public final class MacPDFPreviewFile: Sendable {
         return preview
     }
 
-    static func stage(_ file: ConversationAttachment, bytes: Data, in root: URL) throws -> MacPDFPreviewFile {
+    static func stage(
+        _ file: ConversationAttachment, bytes: Data, in root: URL,
+        didOpen: ((URL) throws -> Void)? = nil
+    ) throws -> MacPDFPreviewFile {
         try Task.checkCancellation()
         guard file.accepts(data: bytes, mime: "application/pdf"), hasPDFHeader(bytes),
               let parentFD = NativeMacChatAttachmentStore.openOwnedDirectory(root) else {
@@ -64,10 +67,18 @@ public final class MacPDFPreviewFile: Sendable {
             throw ConversationAttachmentError.unavailable
         }
         do {
+            if let didOpen {
+                try didOpen(root.appendingPathComponent(name, isDirectory: true).appendingPathComponent(basename))
+            }
+            try Task.checkCancellation()
             let handle = FileHandle(fileDescriptor: fileFD, closeOnDealloc: false)
+            guard Self.matchingFile(fileFD, in: directoryFD, requiresPrivateFile: true) != nil else {
+                throw ConversationAttachmentError.unavailable
+            }
             try handle.write(contentsOf: bytes)
             try Task.checkCancellation()
-            guard let file = Self.matchingFile(fileFD, in: directoryFD), file.st_size == off_t(bytes.count) else {
+            guard let file = Self.matchingFile(fileFD, in: directoryFD, requiresPrivateFile: true),
+                  file.st_size == off_t(bytes.count) else {
                 throw ConversationAttachmentError.unavailable
             }
             return MacPDFPreviewFile(
@@ -104,21 +115,24 @@ public final class MacPDFPreviewFile: Sendable {
         guard fstat(parentFD, &originalParent) == 0, fstat(namedParent, &currentParent) == 0,
               originalParent.st_dev == currentParent.st_dev, originalParent.st_ino == currentParent.st_ino,
               Self.ownsDirectory(named: name, parentFD: namedParent, directoryFD: directoryFD),
-              let file = Self.matchingFile(fileFD, in: directoryFD),
-              file.st_mode & 0o077 == 0, file.st_nlink == 1,
+              let file = Self.matchingFile(fileFD, in: directoryFD, requiresPrivateFile: true),
               file.st_size == length else { return nil }
         return root.appendingPathComponent(name, isDirectory: true).appendingPathComponent(Self.basename)
     }
 
     deinit { Self.cleanup(parentFD: parentFD, directoryFD: directoryFD, name: name, fileFD: fileFD) }
 
-    private static func matchingFile(_ fileFD: Int32, in directoryFD: Int32) -> stat? {
+    private static func matchingFile(_ fileFD: Int32, in directoryFD: Int32, requiresPrivateFile: Bool) -> stat? {
         var opened = stat()
         var listed = stat()
         guard fstat(fileFD, &opened) == 0,
               basename.withCString({ fstatat(directoryFD, $0, &listed, AT_SYMLINK_NOFOLLOW) }) == 0,
               listed.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), listed.st_uid == geteuid(),
               opened.st_dev == listed.st_dev, opened.st_ino == listed.st_ino else { return nil }
+        if requiresPrivateFile {
+            guard opened.st_nlink == 1, listed.st_nlink == 1,
+                  opened.st_mode & 0o077 == 0, listed.st_mode & 0o077 == 0 else { return nil }
+        }
         return listed
     }
 
@@ -133,7 +147,7 @@ public final class MacPDFPreviewFile: Sendable {
 
     private static func cleanup(parentFD: Int32, directoryFD: Int32, name: String, fileFD: Int32?) {
         if let fileFD {
-            if matchingFile(fileFD, in: directoryFD) != nil {
+            if matchingFile(fileFD, in: directoryFD, requiresPrivateFile: false) != nil {
                 _ = basename.withCString { unlinkat(directoryFD, $0, 0) }
             }
             _ = close(fileFD)
