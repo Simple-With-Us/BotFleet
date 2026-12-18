@@ -3617,6 +3617,17 @@ describe("harness HTTP API", () => {
         }
       }
       expect(cards.size).toBe(2);
+      const [branchCard, ownerCard] = [...cards];
+      const respond = (messageId: string, requestId: string, message: string) =>
+        api("POST", "/api/threads/" + bot.threadId + "/respond?expectedQuestionId=" + encodeURIComponent(messageId),
+          { requestId, behavior: "answer", message });
+      expect((await respond(branchCard, "text-owner", "wrong answer")).status).toBe(409);
+      expect((await respond(ownerCard, "text-owner", "  preserve spaces  ")).body.outcome).toBe("answered");
+      expect((await respond(ownerCard, "text-owner", "duplicate")).status).toBe(409);
+      expect((await respond(branchCard, "text-branch", "custom branch")).body.outcome).toBe("answered");
+      const page = await api("GET", "/api/threads/" + bot.threadId + "/messages?limit=200");
+      const permission = page.body.messages.find((m: {card?: {requestId?: string}}) => m.card?.requestId === "permission");
+      expect(permission.card.answered).toBeUndefined();
     } finally {
       stream?.close();
       socket?.destroy();
