@@ -19,6 +19,39 @@ final class ReplyMarkdownDocumentTests: XCTestCase {
         XCTAssertEqual(document.bytes, Data(try XCTUnwrap(message.text).utf8))
     }
 
+    func testReplacesStandaloneFileAndImagePathsWhilePreservingEveryOtherByte() throws {
+        let text = "  ## Cafe\u{301} 🧪\r\n\r\n"
+            + "<attached-file path=\"/private/example/attachments/first.pdf\" />  \r\n"
+            + "<attached-image path=\"C:\\private\\attachments\\screenshot.png\"/>\t\r\n"
+            + "<attached-file path=\"/api/attachments/日本語.pdf\" >\r\n\r\n"
+            + "A [link](https://example.test/guide).  \r\n\r\n"
+        let expected = "  ## Cafe\u{301} 🧪\r\n\r\n"
+            + "first.pdf  \r\nscreenshot.png\t\r\n日本語.pdf\r\n\r\n"
+            + "A [link](https://example.test/guide).  \r\n\r\n"
+        let document = try XCTUnwrap(ReplyMarkdownDocument(message: row(text: text)))
+        XCTAssertEqual(document.bytes, Data(expected.utf8))
+    }
+
+    func testKeepsLiteralMarkerExamplesInFencesIndentationProseAndComments() throws {
+        let sample = "<attached-file path=\"/fixture/attachments/example.pdf\" />"
+        let examples = "   ````markdown\r\n```\r\n\r\n\(sample)\r\n\r\n````\r\n\r\n"
+            + "~~~xml\n\(sample)\n~~~\n\n"
+            + "    \(sample)\n\n"
+            + "The literal `\(sample)` is an example.\n\n"
+            + "Ordinary prose\n\(sample)\n\n"
+            + "\(sample)\nMore prose in the same block.\n\n"
+            + "<!-- example\n\n\(sample)\n\n-->\n\n"
+            + "<pre>\n\n\(sample)\n\n</pre>\n\n"
+        let document = try XCTUnwrap(ReplyMarkdownDocument(message: row(text: examples + sample)))
+        XCTAssertEqual(document.bytes, Data((examples + "example.pdf").utf8))
+    }
+
+    func testEscapedFilenamesAreRenderedAsTextRatherThanHiddenPathsOrMarkup() throws {
+        let text = "<attached-file path=\"/private/attachments/Cafe\u{301} 👩‍💻 &amp; [draft]&#10;copy.md\" />"
+        let document = try XCTUnwrap(ReplyMarkdownDocument(message: row(text: text)))
+        XCTAssertEqual(document.bytes, Data("Cafe\u{301} 👩‍💻 \\& \\[draft\\] copy.md".utf8))
+    }
+
     func testIneligibleMessagesDoNotOfferAnExport() {
         let otherRoles: [Message.Role] = [.user, .system]
         for role in otherRoles {

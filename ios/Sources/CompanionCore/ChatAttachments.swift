@@ -270,6 +270,105 @@ public enum ChatAttachments {
         return posix.split(separator: "\\").last.map(String.init) ?? posix
     }
 
+    /// Replace standalone attachment markers without reformatting the reply.
+    /// The display splitter removes examples and trims whitespace, so the exporter keeps its own spans.
+    static func markdownWithAttachmentNames(_ text: String) -> String {
+        guard text.contains("<attached-") else { return text }
+        let source = text as NSString
+        var matches: [(NSRange, String)] = []
+        var block: [(NSRange, String)] = []
+        var acceptsMarkers = true
+        var fence: (marker: Character, count: Int)?
+        var inComment = false
+        var rawClose: String?
+        var offset = 0
+        while offset < source.length {
+            let start = offset
+            var contentEnd = 0
+            source.getLineStart(nil, end: &offset, contentsEnd: &contentEnd, for: NSRange(location: start, length: 0))
+            let line = source.substring(with: NSRange(location: start, length: contentEnd - start))
+            let leadingSpaces = line.prefix { $0 == " " }.count
+            let left = line.dropFirst(leadingSpaces)
+            let delimiter = left.first.flatMap { character in
+                character == "`" || character == "~" ? left.prefix { $0 == character } : nil
+            }
+            if let opening = fence {
+                if leadingSpaces <= 3, let delimiter, delimiter.first == opening.marker,
+                   delimiter.count >= opening.count, left.dropFirst(delimiter.count).allSatisfy({ $0 == " " || $0 == "\t" }) {
+                    fence = nil
+                }
+                continue
+            }
+            if let closing = rawClose {
+                if line.lowercased().contains(closing) { rawClose = nil }
+                continue
+            }
+            if !inComment, leadingSpaces <= 3,
+               let opening = left.lowercased().firstMatch(of: #/^<(pre|script|style|textarea)(?:[ \t>]|$)/#) {
+                let closing = "</\(opening.1)>"
+                if !line.lowercased().contains(closing) { rawClose = closing }
+                block.removeAll()
+                acceptsMarkers = false
+                continue
+            }
+            if !inComment, leadingSpaces <= 3, let delimiter, delimiter.count >= 3, let marker = delimiter.first,
+               marker != "`" || !left.dropFirst(delimiter.count).contains("`") {
+                fence = (marker, delimiter.count)
+                block.removeAll()
+                acceptsMarkers = false
+                continue
+            }
+            if inComment || (leadingSpaces <= 3 && left.hasPrefix("<!--")) {
+                if let opening = line.range(of: "<!--", options: .backwards) {
+                    inComment = !line[opening.upperBound...].contains("-->")
+                } else {
+                    inComment = !line.contains("-->")
+                }
+                block.removeAll()
+                acceptsMarkers = false
+                continue
+            }
+            if line.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                matches.append(contentsOf: block)
+                block.removeAll()
+                acceptsMarkers = true
+                continue
+            }
+            if acceptsMarkers,
+               let tag = line.wholeMatch(of: #/(<attached-(?:image|file) path="([^"<>]+)"[ \t]*\/?>)[ \t]*/#),
+               let name = markdownAttachmentName(for: unescapeAttribute(String(tag.2))) {
+                block.append((NSRange(location: start, length: tag.1.utf16.count), name))
+            } else {
+                block.removeAll()
+                acceptsMarkers = false
+            }
+        }
+        matches.append(contentsOf: block)
+        guard !matches.isEmpty else { return text }
+        let output = NSMutableString(string: text)
+        for (range, name) in matches.reversed() {
+            output.replaceCharacters(in: range, with: name)
+        }
+        return output as String
+    }
+
+    private static func markdownAttachmentName(for path: String) -> String? {
+        let name = attachmentBasename(path)
+        guard !name.isEmpty, name != ".", name != "..", !path.hasSuffix("/"), !path.hasSuffix("\\") else { return nil }
+        // Keep escaped attribute controls in one line and treat the filename as text.
+        let special = CharacterSet(charactersIn: "\\`*_{}[]<>#!|~&")
+        var escaped = ""
+        for scalar in name.unicodeScalars {
+            if scalar.value < 32 || (127...159).contains(scalar.value) || CharacterSet.newlines.contains(scalar) {
+                escaped.append(" ")
+            } else {
+                if special.contains(scalar) { escaped.append("\\") }
+                escaped.unicodeScalars.append(scalar)
+            }
+        }
+        return escaped.isEmpty ? nil : escaped
+    }
+
     /// The paired GET the phone uses to draw a transcript image.  Nil when
     /// the name would not pass the sidecar image allowlist.
     public static func fetchPath(forDiskPath path: String) -> String? {
