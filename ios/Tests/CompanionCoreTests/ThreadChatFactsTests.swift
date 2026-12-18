@@ -293,6 +293,22 @@ final class ThreadChatFactsTests: XCTestCase {
         XCTAssertEqual(native.last, .init(label: "Configured Engine", value: "Claude Code"))
     }
 
+    func testComposerRouteMustMatchExactlyOneDisplayedOwnerAndThread() {
+        let bot = MacComposerDraftAddress(host: .nativeThisMac, destination: .bot("Café"), threadId: "main")
+        let room = MacComposerDraftAddress(host: .nativeThisMac, destination: .room("Café"), threadId: "main")
+        func matches(_ address: MacComposerDraftAddress?, _ botID: String?, _ roomID: String?, _ thread: String = "main") -> Bool {
+            ThreadChatFacts.matchesConversation(address, threadID: thread, botID: botID, roomID: roomID)
+        }
+        XCTAssertTrue(matches(bot, "Café", nil))
+        XCTAssertTrue(matches(room, nil, "Café"))
+        XCTAssertFalse(matches(nil, "Café", nil))
+        XCTAssertFalse(matches(bot, "Café", "Café"))
+        XCTAssertFalse(matches(bot, "Cafe\u{301}", nil))
+        XCTAssertFalse(matches(bot, nil, "Café"))
+        XCTAssertFalse(matches(room, nil, "Café", "older"))
+        XCTAssertFalse(matches(room, nil, "Another Room"))
+    }
+
     func testDestinationNeedsAnActiveRouteAndRespectsArchivedRoomTasks() {
         var roomTask = task()
         func sending(composer: Bool = true, route: Bool = true, live: Bool = true, off: Bool = false) -> ThreadChatFacts.SendAvailability {
