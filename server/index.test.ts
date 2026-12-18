@@ -4642,7 +4642,9 @@ describe("harness HTTP API", () => {
       for (const message of [undefined, 7, "   ", { text: "Blue" }]) {
         expect((await api("POST", scopedRoute(first.id), { ...answer, message })).status).toBe(400);
       }
-      expect((await api("POST", scopedRoute(first.id), { ...answer, requestId: 7 })).status).toBe(400);
+      for (const invalid of [{ ...answer, requestId: 7 }, { ...answer, requestId: " " }, { ...answer, allow: true }, [answer]]) {
+        expect((await api("POST", scopedRoute(first.id), invalid)).status).toBe(400);
+      }
       expect((await api("POST", scopedRoute(first.id), { ...answer, behavior: "allow" })).status).toBe(400);
       expect((await api("POST", scopedRoute(first.id), { ...answer, requestId: "other-request" })).status).toBe(409);
       expect(await api("POST", scopedRoute(first.id), answer)).toEqual({
