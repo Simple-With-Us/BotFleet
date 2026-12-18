@@ -407,17 +407,52 @@ struct CodexAppServerRunnerQuestionTests {
         // Release a regressed runner waiting for a turn/start response so the assertions can run.
         if unexpectedRequest != nil { fixture.endStdout() }
         #expect(unexpectedRequest == nil)
+        await expectUnconfirmedResume(events, engine: engine, backup: backup)
+    }
 
-        var received: [TurnEvent] = []
-        for await event in events { received.append(event) }
-        #expect(!received.contains {
-            if case .sessionStarted = $0 { return true }
-            return false
-        })
-        #expect(received.contains {
-            if case .error(code: "codex_resume_unconfirmed", message: _) = $0 { return true }
-            return false
-        })
+    enum ResumeReplyBeforeEOF: CaseIterable, Sendable {
+        case differentID
+        case missingID
+        case refusal
+        case errorNotification
+        case prematureApproval
+        case noReply
+    }
+
+    @Test(arguments: ResumeReplyBeforeEOF.allCases)
+    func resumeMustBeConfirmedEvenWhenProviderExits(reply: ResumeReplyBeforeEOF) async throws {
+        let fixture = CodexPresetFixture()
+        let mailbox = NativeMacPresetQuestions()
+        let backup = PresetBackupFixture()
+        var stdin = fixture.stdin.makeAsyncIterator()
+        let (engine, events) = try await dispatch(fixture, mailbox: mailbox, backup: backup, resume: true)
+        defer { fixture.finish() }
+
+        let request = try await fixture.readThreadRequest(in: &stdin, experimental: true, resume: true)
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            Issue.record("The resume handshake did not terminate")
+            fixture.finish()
+        }
+        defer { timeout.cancel() }
+        try fixture.respondBeforeEOF(to: request, reply: reply)
+        let unexpectedRequest = await stdin.next()
+        #expect(unexpectedRequest == nil)
+        await expectUnconfirmedResume(events, engine: engine, backup: backup)
+    }
+
+    private func expectUnconfirmedResume(
+        _ events: AsyncStream<TurnEvent>, engine: EngineCoordinatorActor, backup: PresetBackupFixture
+    ) async {
+        var errorCodes: [String] = []
+        for await event in events {
+            switch event {
+            case .error(let code, _): errorCodes.append(code)
+            case .sessionStarted, .completed: Issue.record("Unconfirmed resume emitted \(event)")
+            default: break
+            }
+        }
+        #expect(errorCodes == ["codex_resume_unconfirmed"])
         #expect(await backup.sends == 0)
         #expect(await engine.activeTurnCount() == 0)
     }
@@ -850,6 +885,16 @@ private struct CodexPresetFixture: EngineProcessLauncher {
 
     func acknowledgeThread(in stdin: inout AsyncStream<String>.Iterator, experimental: Bool,
                            resume: Bool, returnedThreadID: String?) async throws {
+        let threadRequest = try await readThreadRequest(in: &stdin, experimental: experimental, resume: resume)
+        if let returnedThreadID {
+            try respond(to: threadRequest, result: #"{"thread":{"id":"\#(returnedThreadID)"}}"#)
+        } else {
+            try respond(to: threadRequest, result: #"{}"#)
+        }
+    }
+
+    func readThreadRequest(in stdin: inout AsyncStream<String>.Iterator, experimental: Bool,
+                           resume: Bool) async throws -> [String: Any] {
         let initialize = try await read(from: &stdin)
         #expect(initialize["method"] as? String == "initialize")
         let params = try #require(initialize["params"] as? [String: Any])
@@ -863,11 +908,30 @@ private struct CodexPresetFixture: EngineProcessLauncher {
             let requestedThreadID = try #require(params["threadId"] as? String)
             #expect(requestedThreadID.utf8.elementsEqual(Self.providerThread.utf8))
         }
-        if let returnedThreadID {
-            try respond(to: threadRequest, result: #"{"thread":{"id":"\#(returnedThreadID)"}}"#)
-        } else {
-            try respond(to: threadRequest, result: #"{}"#)
+        return threadRequest
+    }
+
+    func respondBeforeEOF(to request: [String: Any], reply: CodexAppServerRunnerQuestionTests.ResumeReplyBeforeEOF) throws {
+        switch reply {
+        case .differentID:
+            try respond(to: request, result: #"{"thread":{"id":"foreign-thread"}}"#)
+        case .missingID:
+            try respond(to: request, result: #"{}"#)
+        case .refusal:
+            let id = try #require(request["id"] as? Int)
+            incoming.continuation.yield(
+                #"{"jsonrpc":"2.0","id":\#(id),"error":{"code":-32600,"message":"no rollout found for thread id \#(Self.providerThread)"}}"#
+            )
+        case .errorNotification:
+            incoming.continuation.yield(#"{"jsonrpc":"2.0","method":"error","params":{"message":"resume failed"}}"#)
+            return
+        case .prematureApproval:
+            incoming.continuation.yield(#"{"jsonrpc":"2.0","method":"execCommandApproval","id":43,"params":{}}"#)
+            return
+        case .noReply:
+            break
         }
+        endStdout()
     }
 
     func acknowledgeTurn(_ request: [String: Any]) throws {

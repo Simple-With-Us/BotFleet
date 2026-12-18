@@ -2346,7 +2346,7 @@ public enum EngineReplayHarness {
                 )
             ]
             let expected: [TurnEvent] = [
-                .error(code: "resume_failed", message: "no rollout found for thread id missing-cursor-18")
+                .error(code: "codex_resume_unconfirmed", message: "The provider did not confirm the requested conversation.")
             ]
             list.append(EngineReplayFixture(
                 id: "codex-turn-18",
