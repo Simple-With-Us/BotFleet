@@ -2447,7 +2447,7 @@ export class Store {
    * source's role, automationSource, and sender. A branched delegation is
    * rerun directly, not mirrored into its former bot-to-bot channel, so it
    * must not claim a peer-thread link to an exchange that never happened. */
-  branchMessage(threadId: string, sourceId: string, text: string): Message | null {
+  branchMessage(threadId: string, sourceId: string, text: string, key?: mdb.ConversationActionKey): Message | null {
     const t = this.thread(threadId);
     const source = t.messages.find((m) => m.id === sourceId);
     // A recorded utterance keeps its original bytes and recognition result.
@@ -2469,7 +2469,7 @@ export class Store {
         !isDelegationMessage({ role: source.role, text: source.text, automationSource: source.automationSource })
         ? { ...source.comm } : undefined,
     };
-    mdb.appendMessage(threadId, full);
+    mdb.appendMessage(threadId, full, key);
     t.messages.push(full);
     this.threads.recordAppend(threadId);
     t.activeLeafId = full.id;
@@ -2479,19 +2479,33 @@ export class Store {
 
   /** Point the visible conversation at the branch containing `messageId`,
    * descending to that branch's most recently active leaf. */
-  setActiveLeaf(threadId: string, messageId: string): string | null {
+  setActiveLeaf(threadId: string, messageId: string, key?: mdb.ConversationActionKey): string | null {
     const t = this.thread(threadId);
-    if (!t.messages.some((m) => m.id === messageId)) return null;
-    let cur = messageId;
-    for (;;) {
-      const children = t.messages.filter((m) => m.parentId === cur);
-      if (!children.length) break;
-      cur = children.reduce((a, b) => (b.at >= a.at ? b : a)).id;
+    let found = false;
+    const newestChild = new Map<string, Message>();
+    for (const row of t.messages) {
+      if (row.id === messageId) found = true;
+      if (row.parentId == null) continue;
+      const previous = newestChild.get(row.parentId);
+      // Match the old descent: a later row wins ties in insertion order.
+      if (!previous || row.at >= previous.at) newestChild.set(row.parentId, row);
     }
-    t.activeLeafId = cur;
-    mdb.setActiveLeaf(threadId, cur);
-    this.emit({ type: "thread", threadId, activeLeafId: cur });
-    return cur;
+    if (!found) return null;
+    let cur = messageId;
+    const visited = new Set<string>();
+    while (!visited.has(cur)) {
+      visited.add(cur);
+      const child = newestChild.get(cur);
+      if (!child) {
+        if (key) mdb.switchConversationBranch(threadId, cur, key);
+        else mdb.setActiveLeaf(threadId, cur);
+        t.activeLeafId = cur;
+        this.emit({ type: "thread", threadId, activeLeafId: cur });
+        return cur;
+      }
+      cur = child.id;
+    }
+    return null;
   }
 
   /** A restart drops the in-memory helper tracker.  Any card still marked

@@ -620,8 +620,10 @@ struct MacBotRowView: View {
 
 struct MacThreadListView: View {
     @EnvironmentObject private var session: MacSession
+    @State private var jobOutputTarget: MacJobOutputTarget?
 
     var body: some View {
+        let jobConversation = session.hostedJobConversation
         VStack(alignment: .leading, spacing: 0) {
             if session.activeThreadId != nil {
                 HStack(spacing: 10) {
@@ -809,16 +811,25 @@ struct MacThreadListView: View {
                         }
                     }
 
-                    if let threadId = session.activeThreadId, let jobs = session.state.jobsByThread[threadId], !jobs.isEmpty {
-                        Section("Background Jobs") {
-                            ForEach(jobs) { job in
-                                HStack {
-                                    Circle()
-                                        .fill(job.status == .running ? Color.blue : Color.gray)
-                                        .frame(width: 6, height: 6)
-                                    Text(job.label)
-                                        .font(.subheadline)
-                                    Spacer()
+                    if let jobConversation {
+                        let jobs = session.hostedBackgroundJobs(for: jobConversation)
+                        if !jobs.isEmpty {
+                            Section("Background Jobs") {
+                                ForEach(jobs) { job in
+                                    HStack {
+                                        Circle()
+                                            .fill(job.status == .running ? Color.blue : Color.gray)
+                                            .frame(width: 6, height: 6)
+                                        Text(job.label)
+                                            .font(.subheadline)
+                                        Spacer()
+                                        if let target = MacJobOutputTarget(conversation: jobConversation, job: job) {
+                                            Button("View Output") { jobOutputTarget = target }
+                                                .buttonStyle(.borderless)
+                                                .font(.caption)
+                                                .fixedSize()
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -838,6 +849,98 @@ struct MacThreadListView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
+        }
+        .task(id: jobConversation) {
+            if let jobConversation { await session.loadHostedJobs(for: jobConversation) }
+        }
+        .onChange(of: jobConversation) { _, _ in jobOutputTarget = nil }
+        .sheet(item: Binding<MacJobOutputTarget?>(
+            get: {
+                guard let jobOutputTarget, session.isCurrentJobOutput(jobOutputTarget) else { return nil }
+                return jobOutputTarget
+            },
+            set: { jobOutputTarget = $0 }
+        )) { target in
+            MacJobOutputSheet(target: target)
+        }
+    }
+}
+
+private struct MacJobOutputSheet: View {
+    let target: MacJobOutputTarget
+    @EnvironmentObject private var session: MacSession
+    @Environment(\.dismiss) private var dismiss
+    @State private var requestID = UUID()
+    @State private var phase: Phase = .loading
+
+    private enum Phase {
+        case loading
+        case loaded(JobOutput?)
+        case failed(String)
+    }
+
+    var body: some View {
+        let request = requestID
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Job Output")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    phase = .loading
+                    requestID = UUID()
+                }
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            if !target.label.isEmpty {
+                Text(verbatim: target.label)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            switch phase {
+            case .loading:
+                ProgressView("Loading Output")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .loaded(let output):
+                if output?.isTruncated == true {
+                    Text("Earlier output was omitted.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ScrollView {
+                    if let text = output?.text, !text.isEmpty {
+                        Text(verbatim: text)
+                            .font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text("No output is available.")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            case .failed(let reason):
+                Text(verbatim: reason)
+                    .foregroundStyle(.red)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .accessibilityLabel("Could Not Load Job Output.\u{00A0} \(reason)")
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 480, idealWidth: 620, minHeight: 240, idealHeight: 400)
+        .task(id: request) { await load(request) }
+    }
+
+    private func load(_ request: UUID) async {
+        do {
+            let output = try await session.readJobOutput(target)
+            guard !Task.isCancelled, requestID == request, session.isCurrentJobOutput(target) else { return }
+            phase = .loaded(output)
+        } catch {
+            guard !Task.isCancelled, requestID == request, session.isCurrentJobOutput(target) else { return }
+            phase = .failed(error.localizedDescription)
         }
     }
 }

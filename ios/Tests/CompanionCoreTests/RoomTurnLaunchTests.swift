@@ -149,7 +149,8 @@ struct RoomTurnLaunchTests {
         }
     }
 
-    @Test("Stop joins an in-flight launch before a Room prompt can reach the process", arguments: RoomStopRunner.allCases)
+    @Test("Stop joins an in-flight launch before a Room prompt can reach the process", .timeLimit(.minutes(1)),
+          arguments: RoomStopRunner.allCases)
     func stopDrainsLateProcess(_ family: RoomStopRunner) async throws {
         let fixture = try await RoomLaunchFixture()
         defer { fixture.cleanup() }
@@ -158,9 +159,10 @@ struct RoomTurnLaunchTests {
         let (service, coordinator) = try await roomService(fixture: fixture, engine: engine)
         let prompt = "fixture prompt must not be sent after Stop"
         let round = try await service.send(roomId: fixture.room.id, threadId: fixture.room.threadId, text: prompt)
+        var stop: Task<Void, Never>?
 
         do {
-            try await waitForRoomStopFixture { await launcher.attempt != nil }
+            try await launcher.launchWaiting.wait("process launch held before handoff")
             let attempt = try #require(await launcher.attempt)
             #expect(attempt.authority?.roomId == fixture.room.id)
             #expect(attempt.authority?.roomThreadId == fixture.room.threadId)
@@ -169,22 +171,26 @@ struct RoomTurnLaunchTests {
             #expect(attempt.threadId != fixture.room.threadId)
             #expect(!attempt.arguments.contains { $0.contains(prompt) })
 
-            let stop = Task {
+            stop = Task {
                 await round.cancelAndDrain()
                 await engine.recordStopReturned()
             }
-            try await waitForRoomStopFixture { await engine.cancelledThreads == [attempt.threadId] }
+            try await engine.driverCancelReturned.wait("driver cancellation returned while launch was held")
+            #expect(await engine.cancelledThreads == [attempt.threadId])
             #expect(await coordinator.isTurnActive(threadId: attempt.threadId))
             await launcher.releaseLaunch()
-            try await waitForRoomStopFixture { await launcher.exitRequests > 0 }
+            try await launcher.exitWaiting.wait("late process exit wait began")
             #expect(await launcher.cancellations == 1)
             #expect(await launcher.inputWrites == 0)
             #expect(await engine.stopReturned == false)
             #expect(await coordinator.isBotActive(botId: fixture.member))
 
             await launcher.releaseExit()
-            await stop.value
+            try await engine.stopFinished.wait("Room Stop returned after late process exit")
+            await stop?.value
             #expect(await launcher.exitRequests == 1)
+            #expect(await launcher.cancellations == 1)
+            #expect(await engine.cancelledThreads == [attempt.threadId])
             #expect(await launcher.inputWrites == 0)
             #expect(await coordinator.activeTurnCount() == 0)
             #expect(try await fixture.database.loadThread(id: attempt.threadId) == nil)
@@ -192,7 +198,11 @@ struct RoomTurnLaunchTests {
         } catch {
             await launcher.releaseLaunch()
             await launcher.releaseExit()
-            await round.cancelAndDrain()
+            if let stop {
+                await stop.value
+            } else {
+                await round.cancelAndDrain()
+            }
             throw error
         }
     }
@@ -239,7 +249,7 @@ struct RoomTurnLaunchTests {
         }
     }
 
-    @Test("An ACP Room hard stop cannot wait on the advisory cancel frame")
+    @Test("An ACP Room hard stop cannot wait on the advisory cancel frame", .timeLimit(.minutes(1)))
     func acpRoomHardStopDoesNotWriteAdvisoryFrame() async throws {
         let launcher = RegisteredRoomProcessLauncher(family: .acp)
         let engine = RoomStopRunner.acp.make(launcher: launcher)
@@ -249,27 +259,43 @@ struct RoomTurnLaunchTests {
         let events = try await NativeRoomLaunchAuthority.$current.withValue(authority) {
             try await engine.sendTurn(input: .init(threadId: authority.invocationId, botId: "member", prompt: "Fixture"))
         }
+        let stopFinished = RoomStopCheckpoint()
+        var stop: Task<Void, Never>?
         do {
-            try await waitForRoomStopFixture { launcher.firstPrompt.reached }
-            let stop = Task { await engine.cancelTurn(threadId: authority.invocationId) }
-            try await waitForRoomStopFixture { await launcher.hardStops == 1 }
+            try await launcher.firstPrompt.blocked.wait("ACP first prompt blocked on stdin")
+            stop = Task {
+                await engine.cancelTurn(threadId: authority.invocationId)
+                stopFinished.signal()
+            }
+            try await launcher.hardStopDelivered.wait("ACP hard stop delivered while advisory stdin was held")
             #expect(await launcher.advisoryStops == 0)
             authority.lifetime.promptGate.revoke()
             launcher.firstPrompt.makeWritable()
+            try await launcher.promptReturned.wait("blocked ACP prompt write returned")
+            try await launcher.exitWaiting.wait("ACP process exit wait began")
+            #expect(await launcher.promptCancelled)
+            #expect(launcher.firstPrompt.bytesWritten == 0)
             await launcher.releaseExit()
-            await stop.value
-            #expect(await launcher.exitRequests == 1)
+            try await stopFinished.wait("ACP Stop returned after process exit")
+            await stop?.value
             for await _ in events {}
+            #expect(await launcher.hardStops == 1)
+            #expect(await launcher.advisoryStops == 0)
+            #expect(await launcher.exitRequests == 1)
         } catch {
             authority.lifetime.promptGate.revoke()
             launcher.firstPrompt.makeWritable()
             await launcher.releaseExit()
-            await engine.cancelTurn(threadId: authority.invocationId)
+            if let stop {
+                await stop.value
+            } else {
+                await engine.cancelTurn(threadId: authority.invocationId)
+            }
             throw error
         }
     }
 
-    @Test("Stop still drains the exact process after its Room driver releases the handle")
+    @Test("Stop still drains the exact process after its Room driver releases the handle", .timeLimit(.minutes(1)))
     func stopDrainsReleasedProcess() async throws {
         let fixture = try await RoomLaunchFixture()
         defer { fixture.cleanup() }
@@ -278,24 +304,33 @@ struct RoomTurnLaunchTests {
         let engine = ObservedRoomStopRunner(backing)
         let (service, coordinator) = try await roomService(fixture: fixture, engine: engine)
         let round = try await service.send(roomId: fixture.room.id, threadId: fixture.room.threadId, text: "Fixture")
+        var stop: Task<Void, Never>?
         do {
-            try await waitForRoomStopFixture { await backing.didRelease }
+            try await backing.handleReleased.wait("Room driver released its process handle")
             let invocation = try #require(await launcher.invocation)
-            let stop = Task {
+            stop = Task {
                 await round.cancelAndDrain()
                 await engine.recordStopReturned()
             }
-            try await waitForRoomStopFixture { await launcher.exitRequests == 1 }
+            try await engine.driverCancelReturned.wait("released driver returned from cancellation")
+            try await launcher.exitWaiting.wait("released process exit wait began")
             #expect(await engine.cancelledThreads == [invocation])
             #expect(await launcher.hardStops == 1)
             #expect(await engine.stopReturned == false)
             #expect(await coordinator.isBotActive(botId: fixture.member))
             await launcher.releaseExit()
-            await stop.value
+            try await engine.stopFinished.wait("Room Stop returned after the released process exited")
+            await stop?.value
+            #expect(await launcher.exitRequests == 1)
+            #expect(await launcher.hardStops == 1)
             #expect(await coordinator.activeTurnCount() == 0)
         } catch {
             await launcher.releaseExit()
-            await round.cancelAndDrain()
+            if let stop {
+                await stop.value
+            } else {
+                await round.cancelAndDrain()
+            }
             throw error
         }
     }
@@ -413,6 +448,8 @@ enum RoomStopRunner: CaseIterable, Sendable {
 
 private actor ObservedRoomStopRunner: EngineDriver {
     nonisolated let engineId: String
+    nonisolated let driverCancelReturned = RoomStopCheckpoint()
+    nonisolated let stopFinished = RoomStopCheckpoint()
     private let runner: any EngineDriver
     private(set) var cancelledThreads: [String] = []
     private(set) var stopReturned = false
@@ -429,9 +466,13 @@ private actor ObservedRoomStopRunner: EngineDriver {
     func cancelTurn(threadId: String) async {
         await runner.cancelTurn(threadId: threadId)
         cancelledThreads.append(threadId)
+        driverCancelReturned.signal()
     }
 
-    func recordStopReturned() { stopReturned = true }
+    func recordStopReturned() {
+        stopReturned = true
+        stopFinished.signal()
+    }
 }
 
 /// Models a protocol error that has already cleared the runner's handle while
@@ -439,7 +480,7 @@ private actor ObservedRoomStopRunner: EngineDriver {
 private actor RoomDriverThatReleasesItsHandle: EngineDriver {
     nonisolated let engineId = "fixture-early-release"
     private let launcher: RegisteredRoomProcessLauncher
-    private(set) var didRelease = false
+    nonisolated let handleReleased = RoomStopCheckpoint()
     private var output: AsyncStream<TurnEvent>.Continuation?
 
     init(launcher: RegisteredRoomProcessLauncher) { self.launcher = launcher }
@@ -451,7 +492,7 @@ private actor RoomDriverThatReleasesItsHandle: EngineDriver {
         )
         let (stream, continuation) = AsyncStream<TurnEvent>.makeStream()
         output = continuation
-        didRelease = true
+        handleReleased.signal()
         return stream
     }
 
@@ -470,7 +511,6 @@ private final class BlockedRoomPrompt: Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
     let blocked = RoomStopCheckpoint()
 
-    var reached: Bool { state.withLock { $0.reached } }
     var bytesWritten: Int { state.withLock { $0.bytesWritten } }
 
     func makeWritable() {
@@ -543,7 +583,7 @@ private actor RegisteredRoomProcessLauncher: EngineProcessLauncher {
     private(set) var promptCancelled = false
     private var exitReleased = false
     private var exitGates: [CheckedContinuation<Void, Never>] = []
-    private var advisoryGate: CheckedContinuation<Void, Never>?
+    private var advisoryGates: [CheckedContinuation<Void, Never>] = []
 
     init(family: RoomStopRunner) { self.family = family }
 
@@ -583,7 +623,7 @@ private actor RegisteredRoomProcessLauncher: EngineProcessLauncher {
             return
         case "session/cancel":
             advisoryStops += 1
-            if !exitReleased { await withCheckedContinuation { advisoryGate = $0 } }
+            if !exitReleased { await withCheckedContinuation { advisoryGates.append($0) } }
             return
         default: throw RoomStopFixtureError.unexpectedInput
         }
@@ -622,8 +662,8 @@ private actor RegisteredRoomProcessLauncher: EngineProcessLauncher {
         exitReleased = true
         for gate in exitGates { gate.resume() }
         exitGates.removeAll()
-        advisoryGate?.resume()
-        advisoryGate = nil
+        for gate in advisoryGates { gate.resume() }
+        advisoryGates.removeAll()
     }
 }
 
@@ -634,12 +674,14 @@ private actor HeldRoomProcessLauncher: EngineProcessLauncher {
         let authority: NativeRoomLaunchAuthority?
     }
 
+    nonisolated let launchWaiting = RoomStopCheckpoint()
+    nonisolated let exitWaiting = RoomStopCheckpoint()
     private(set) var attempt: Attempt?
     private(set) var inputWrites = 0
     private(set) var cancellations = 0
     private(set) var exitRequests = 0
-    private var launchGate: CheckedContinuation<Void, Never>?
-    private var exitGate: CheckedContinuation<Void, Never>?
+    private var launchGates: [CheckedContinuation<Void, Never>] = []
+    private var exitGates: [CheckedContinuation<Void, Never>] = []
     private var launchReleased = false
     private var exitReleased = false
 
@@ -660,7 +702,12 @@ private actor HeldRoomProcessLauncher: EngineProcessLauncher {
             waitForExit: { await self.waitForExit(); return .cancelled }
         )
         attempt = Attempt(threadId: threadId, arguments: spec.arguments, authority: NativeRoomLaunchAuthority.current)
-        if !launchReleased { await withCheckedContinuation { launchGate = $0 } }
+        if !launchReleased {
+            await withCheckedContinuation {
+                launchGates.append($0)
+                launchWaiting.signal()
+            }
+        }
         return session
     }
 
@@ -669,19 +716,24 @@ private actor HeldRoomProcessLauncher: EngineProcessLauncher {
 
     private func waitForExit() async {
         exitRequests += 1
-        if !exitReleased { await withCheckedContinuation { exitGate = $0 } }
+        if !exitReleased {
+            await withCheckedContinuation {
+                exitGates.append($0)
+                exitWaiting.signal()
+            }
+        }
     }
 
     func releaseLaunch() {
         launchReleased = true
-        launchGate?.resume()
-        launchGate = nil
+        for gate in launchGates { gate.resume() }
+        launchGates.removeAll()
     }
 
     func releaseExit() {
         exitReleased = true
-        exitGate?.resume()
-        exitGate = nil
+        for gate in exitGates { gate.resume() }
+        exitGates.removeAll()
     }
 }
 

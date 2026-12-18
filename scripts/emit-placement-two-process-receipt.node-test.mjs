@@ -21,6 +21,7 @@ import {
   PLACEMENT_TWO_PROCESS_RECEIPT_FILE,
 } from "./emit-placement-two-process-receipt.mjs";
 import { quoteShellSegment, writeFixtureConfig, writeFixtureCredential } from "../server/testing/placement-two-process-config.ts";
+import { writePlacementFixtureFile } from "../server/testing/placement-fixture-file.ts";
 import {
   closeWorkerServer,
   listenOnLoopback,
@@ -134,6 +135,46 @@ test("a shell segment is quoted so a path with a space stays one word", () => {
   assert.equal(quoteShellSegment("/tmp/a b/c"), "'/tmp/a b/c'");
   assert.equal(quoteShellSegment("it's"), "'it'\\''s'");
   assert.equal(quoteShellSegment("plain"), "'plain'");
+});
+
+test("an existence-only reader sees no file before atomic publication and complete JSON afterward", () => {
+  const root = privateDir();
+  const target = join(root, "summary.json");
+  const payload = JSON.stringify({ rows: Array.from({ length: 256 }, (_, index) => ({ index, value: "x".repeat(128) })) });
+  try {
+    writePlacementFixtureFile(target, payload, () => {
+      assert.equal(existsSync(target), false, "the final path appeared before publication");
+      const temporary = readdirSync(root).find((name) => name.startsWith("summary.json.tmp-"));
+      assert.ok(temporary, "the private sibling was not created");
+      assert.equal(readFileSync(join(root, temporary), "utf8"), payload, "the sibling was incomplete before publication");
+      assert.equal(statSync(join(root, temporary)).mode & 0o077, 0, "the temporary file is not owner-only");
+    });
+
+    // This models the fixture reader, which waits for existence and then parses.
+    assert.equal(existsSync(target), true);
+    assert.deepEqual(JSON.parse(readFileSync(target, "utf8")), JSON.parse(payload));
+    assert.deepEqual(readdirSync(root), ["summary.json"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a failed publication cleans its unique sibling and leaves the destination intact", () => {
+  const root = privateDir();
+  const target = join(root, "summary.json");
+  try {
+    assert.throws(() => writePlacementFixtureFile(target, "complete payload", () => {
+      throw new Error("simulated publication failure");
+    }), /simulated publication failure/);
+    assert.equal(existsSync(target), false);
+    assert.deepEqual(readdirSync(root), []);
+    mkdirSync(target);
+    assert.throws(() => writePlacementFixtureFile(target, "cannot replace a directory"));
+    assert.deepEqual(readdirSync(root), ["summary.json"]);
+    assert.equal(statSync(target).isDirectory(), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("the receipt carries the credential as a digest and never as a value", async () => {
@@ -421,6 +462,7 @@ test("the producer and the two child processes read no environment value", () =>
     "scripts/emit-placement-two-process-receipt.mjs",
     "server/testing/placement-controller-child.ts",
     "server/testing/placement-worker-child.ts",
+    "server/testing/placement-fixture-file.ts",
     "server/testing/placement-two-process-config.ts",
     "server/testing/placement-worker-link.ts",
   ]) {

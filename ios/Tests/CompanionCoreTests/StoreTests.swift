@@ -400,6 +400,32 @@ final class StoreTests: XCTestCase {
         XCTAssertNil(state.pendingQueued[threadId])
     }
 
+    func testConversationActionsFollowHostBusyAndTheExactQueue() throws {
+        var state = try hydrated()
+        var bot = try XCTUnwrap(state.bots.first)
+        let threadId = bot.threadId
+        let otherThreadId = "other"
+        bot.busy = true
+        state.apply(.bot(bot))
+        for kind in ["reasoning_text", "assistant_text"] {
+            state.apply(.runtime(RuntimeEvent(
+                type: "content.delta", threadId: threadId, delta: "Working", streamKind: kind
+            )))
+            XCTAssertFalse(state.isConversationActionIdle(for: try XCTUnwrap(state.bot(bot.id))), kind)
+        }
+        state.rememberPendingQueued(threadId: threadId, queueId: "queued", text: "later")
+        state.rememberPendingQueued(threadId: otherThreadId, queueId: "other-queued", text: "elsewhere")
+        bot.busy = false
+        bot.messages = nil
+        state.apply(.bot(bot))
+        XCTAssertFalse(state.isConversationActionIdle(for: try XCTUnwrap(state.bot(bot.id))))
+        state.cancelPendingQueued(threadId: threadId, queueId: "queued")
+
+        // An authoritative idle bot can arrive before a reconnect clears old deltas.
+        XCTAssertEqual(state.streaming[threadId], "Working")
+        XCTAssertTrue(state.isConversationActionIdle(for: try XCTUnwrap(state.bot(bot.id))))
+    }
+
     func testCancelRemovesThePendingChip() throws {
         var state = try hydrated()
         let threadId = try XCTUnwrap(state.bots.first).threadId
