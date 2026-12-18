@@ -73,6 +73,27 @@ final class NativeMessageReplyTests: XCTestCase {
         XCTAssertFalse(reply.isCurrent(bot: bot, state: state))
     }
 
+    func testBusyIsRetryableButNeverAuthorizesTheOriginalReplyOnANewerLeaf() throws {
+        let (bot, initial, source) = try fixture()
+        let reply = try XCTUnwrap(NativeMessageReply.Index(bot: bot, state: initial).target(for: source))
+        var state = initial
+        state.bots[0].busy = true
+        XCTAssertTrue(reply.isWaitingForIdle(in: state))
+        XCTAssertFalse(reply.isCurrent(bot: bot, state: state))
+        state.bots[0].busy = false
+        XCTAssertFalse(reply.isWaitingForIdle(in: state))
+        XCTAssertTrue(reply.isCurrent(bot: bot, state: state))
+        var newer = source
+        newer.id = "new-leaf"
+        newer.at = source.at + 1
+        state.messages[bot.threadId, default: []].append(newer)
+        XCTAssertFalse(reply.isWaitingForIdle(in: state))
+        XCTAssertFalse(reply.isCurrent(bot: bot, state: state))
+        state.bots[0].busy = true
+        state.bots[0].threadId = "other-thread"
+        XCTAssertFalse(reply.isWaitingForIdle(in: state))
+    }
+
     func testBusyOffHiddenArchivedAndUnconfirmedSendsBlockReply() throws {
         let (bot, initial, source) = try fixture()
         let unavailableBots: [(inout Bot) -> Void] = [
