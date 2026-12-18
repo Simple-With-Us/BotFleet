@@ -2683,6 +2683,7 @@ struct MacComposerBar: View {
 
     private var canSend: Bool {
         guard !showsCommands, session.composerTarget == target else { return false }
+        if let newConversationCommand { return newConversationCommand.canSubmit && session.canSubmitMessage }
         if let skillReviewCommand {
             return skillReviewCommand == .review && session.canReviewConversationSkills
         }
@@ -2690,6 +2691,12 @@ struct MacComposerBar: View {
             !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !session.composerDraft(for: target).attachments.isEmpty
         )
+    }
+
+    private var newConversationCommand: MacNewConversationCommand? {
+        guard MacNewConversationCommand.matches(inputText, for: target),
+              let submission = session.composerSubmission(for: target) else { return nil }
+        return session.newConversationCommand(for: submission)
     }
 
     private var skillReviewCommand: MacConversationSkillReview.Command? {
@@ -2710,6 +2717,7 @@ struct MacComposerBar: View {
     }
 
     private var sendLabel: String {
+        if newConversationCommand != nil { return "New Conversation" }
         if skillReviewCommand != nil { return "Review Conversation for Skills" }
         if sideQuestion != nil { return "Ask Side Question" }
         if target.address.host == .nativeThisMac {
@@ -2728,6 +2736,7 @@ struct MacComposerBar: View {
     }
 
     private var sendHelp: String {
+        if let newConversationCommand { return newConversationCommand.hint }
         if skillReviewCommand == .review { return "Open the skill review for this conversation" }
         if skillReviewCommand == .hasArguments { return "Use /refine on its own" }
         if !session.status.isConnected { return "Reconnect to send messages" }
@@ -2760,6 +2769,12 @@ struct MacComposerBar: View {
             return
         }
         guard let submission = session.composerSubmission(for: target) else { return }
+        if let newConversationCommand {
+            guard newConversationCommand.canSubmit, session.canSubmitMessage, busyDelivery == nil else { return }
+            let revision = session.composerNavigationRevision
+            Task { await session.startNewConversation(submission, navigationRevision: revision) }
+            return
+        }
         if let question = sideQuestion {
             Task {
                 if await session.askSideQuestion(question, to: target) {
@@ -2815,6 +2830,28 @@ struct MacComposerBar: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 12)
+            }
+
+            if let newConversationCommand {
+                HStack {
+                    VStack(alignment: .leading) {
+                        if let error = session.newConversationError, error != newConversationCommand.hint {
+                            Text(error)
+                        }
+                        Text(newConversationCommand.hint).foregroundStyle(.secondary)
+                    }
+                    if newConversationCommand != .checking, newConversationCommand != .busy,
+                       newConversationCommand == .unavailable || newConversationCommand == .readFailed ||
+                           newConversationCommand == .empty || session.newConversationError != nil,
+                       let check = session.newConversationCheck {
+                        Button("Check Again") {
+                            Task { await session.checkNewConversation(check, retry: true) }
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                .font(.caption)
+                .padding(.horizontal, 12)
             }
 
             if emptySideQuestion {
@@ -2914,7 +2951,9 @@ struct MacComposerBar: View {
                 backupMenu
 
                 Button(action: { submitComposer() }) {
-                    Image(systemName: session.shouldQueueNativeComposer(for: target) ? "clock.circle.fill" : "arrow.up.circle.fill")
+                    Image(systemName: newConversationCommand == nil
+                        ? (session.shouldQueueNativeComposer(for: target) ? "clock.circle.fill" : "arrow.up.circle.fill")
+                        : "square.and.pencil")
                         .resizable()
                         .frame(width: 28, height: 28)
                         .foregroundStyle(canSend ? Color.accentColor : Color.secondary)
@@ -2923,7 +2962,8 @@ struct MacComposerBar: View {
                 .disabled(!canSend)
                 .keyboardShortcut(.return, modifiers: [.command])
                 .contextMenu {
-                    if canSend, skillReviewCommand == nil, session.canActOnQueuedSends, session.activeRoom == nil {
+                    if canSend, newConversationCommand == nil, skillReviewCommand == nil,
+                       session.canActOnQueuedSends, session.activeRoom == nil {
                         if session.viewedThread == nil {
                             Button {
                                 submitComposer(busyDelivery: .steer)
@@ -2946,6 +2986,9 @@ struct MacComposerBar: View {
         .frame(maxWidth: 804)
         .frame(maxWidth: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
+        .task(id: session.newConversationCheck) {
+            await session.checkNewConversation(session.newConversationCheck)
+        }
     }
 
     private var composerInput: some View {
@@ -2969,10 +3012,16 @@ struct MacComposerBar: View {
                         .onKeyPress(phases: .down) { press in
                             guard press.key == .return else { return .ignored }
                             guard press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
-                            guard returnKey.sendsOnReturn(shiftHeld: press.modifiers.contains(.shift)) else { return .ignored }
-                            guard canSend else { return .ignored }
-                            submitComposer()
-                            return .handled
+                            switch returnKey.action(
+                                shiftHeld: press.modifiers.contains(.shift), canSend: canSend,
+                                newConversation: newConversationCommand != nil
+                            ) {
+                            case .passToEditor: return .ignored
+                            case .consume: return .handled
+                            case .submit:
+                                submitComposer()
+                                return .handled
+                            }
                         }
                         .onChange(of: session.composerFocusToken) { _, _ in
                             inputFocus.wrappedValue = .composer

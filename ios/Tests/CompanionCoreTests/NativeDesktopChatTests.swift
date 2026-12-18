@@ -1091,6 +1091,138 @@ struct NativeDesktopChatTests {
         #expect(await fixture.engine.prompts == ["secondary"])
     }
 
+    @Test("New Thread rejects empty, missing, foreign, and archived source conversations")
+    func newThreadRejectsUnavailableSourceConversations() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let secondary = try await chat.createThread(botId: "bot-a")
+        for threadId in ["thread-b", secondary.threadId] {
+            try await fixture.database.insertMessage(.init(
+                id: "history-" + threadId, threadId: threadId, role: "user", content: "Existing history"
+            ))
+        }
+        // No transcript page for this secondary conversation has been loaded in the window.
+        #expect(try await chat.hasNewConversationHistory(botId: "bot-a", threadId: secondary.threadId))
+        #expect(try await !chat.hasNewConversationHistory(botId: "bot-a", threadId: "thread-a"))
+        await #expect(throws: (any Error).self) {
+            _ = try await chat.hasNewConversationHistory(botId: "bot-a", threadId: "thread-b")
+        }
+        let archived = try await chat.setThreadArchived(
+            botId: "bot-a", threadId: secondary.threadId, expectedArchivedAt: nil, archived: true
+        )
+        let threadsBefore = try await fixture.database.loadThreads()
+        let source = NativeDesktopFleetSource(database: fixture.database)
+
+        for threadId in ["thread-a", "missing-thread", "thread-b", archived.threadId] {
+            await #expect(throws: (any Error).self, "Source conversation \(threadId)") {
+                _ = try await chat.createThread(botId: "bot-a", afterConversation: threadId)
+            }
+        }
+        #expect(try await fixture.database.loadThreads() == threadsBefore)
+        #expect(try await source.botSummary(id: "bot-a")?.tasks == [archived])
+        #expect(try await source.botSummary(id: "bot-b")?.tasks == nil)
+        #expect(await fixture.engine.inputs.isEmpty)
+    }
+
+    @Test("New Thread requires an idle native bot and leaves the old conversation intact")
+    func newThreadRequiresIdleBotAndPreservesSourceConversation() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let secondary = try await chat.createThread(botId: "bot-a")
+        try await fixture.database.insertMessage(.init(
+            id: "source-message", threadId: secondary.threadId, role: "user", content: "Source history"
+        ))
+        let source = NativeDesktopFleetSource(database: fixture.database)
+        let threadsBefore = try await fixture.database.loadThreads()
+        let tasksBefore = try #require(try await source.botSummary(id: "bot-a")?.tasks)
+        let switcher = await fixture.runtime.runtime.engineSwitch
+        try await switcher.beginTurn(botId: "bot-a", callerRuntime: .nativeSwift, turnId: "new-thread-fixture")
+        await #expect(throws: (any Error).self) {
+            _ = try await chat.createThread(botId: "bot-a", afterConversation: secondary.threadId)
+        }
+        #expect(try await fixture.database.loadThreads() == threadsBefore)
+        #expect(try await source.botSummary(id: "bot-a")?.tasks == tasksBefore)
+        await switcher.endTurn(botId: "bot-a", turnId: "new-thread-fixture")
+
+        let created = try await chat.createThread(botId: "bot-a", afterConversation: secondary.threadId)
+        #expect(!threadsBefore.contains { $0.id == created.threadId })
+        #expect(created.title == "New Thread")
+        #expect(try await source.recentTranscript(threadId: created.threadId).messages.isEmpty)
+        #expect(try await source.recentTranscript(threadId: secondary.threadId).messages.map(\.text) == ["Source history"])
+        let bot = try #require(try await source.botSummary(id: "bot-a"))
+        #expect(bot.threadId == "thread-a")
+        #expect(Set(bot.tasks ?? []) == Set(tasksBefore + [created]))
+        #expect(await fixture.engine.inputs.isEmpty)
+    }
+
+    @Test("A racing send waits for the idle conversation transaction", arguments: [false, true])
+    func newThreadReservationDefersNativeDispatch(refuseInsert: Bool) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let switcher = await fixture.runtime.runtime.engineSwitch
+        let gate = NativeMutationFixtureGate()
+        let database = fixture.database
+        try await database.insertMessage(.init(
+            id: "history", threadId: "thread-a", role: "user", content: "Original"
+        ))
+        let claimed: NativeMacQueueRecord?
+        if refuseInsert {
+            _ = try await database.enqueueNativeMacSend(
+                submissionID: UUID(), botId: "bot-a", threadId: "thread-a",
+                text: "waiting message", prompt: "waiting message", attachmentCount: 0, digest: "fixture"
+            )
+            claimed = try #require(try await database.claimNativeMacSend(botId: "bot-a"))
+        } else {
+            claimed = nil
+        }
+        let queuedChat = fixture.runtime.makeDesktopChatService()
+        let reservation = Task {
+            try await switcher.createIdleDesktopConversation(botId: "bot-a") {
+                await gate.wait()
+                let thread = ThreadRecord(id: "new", title: "New", botId: "bot-a", createdAt: 2, updatedAt: 2)
+                try await database.insertAfterIdleConversation(thread, sourceID: "thread-a")
+            }
+        }
+        await gate.waitForEntry()
+        let delivery = Task {
+            if let claimed {
+                for await _ in try await queuedChat.sendFromMacQueue(claimed, authorization: .init()) {}
+            } else {
+                for await _ in try await chat.send(botId: "bot-a", threadId: "thread-a", text: "waiting message") {}
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while await switcher.waitingForDesktopConversation(botId: "bot-a") == 0, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        #expect(await switcher.waitingForDesktopConversation(botId: "bot-a") == 1)
+        #expect(await fixture.engine.inputs.isEmpty)
+        await gate.release()
+        if refuseInsert {
+            await #expect(throws: NativeDesktopBotManagementError.botBusy) { try await reservation.value }
+        } else {
+            try await reservation.value
+        }
+        try await delivery.value
+        #expect(await switcher.waitingForDesktopConversation(botId: "bot-a") == 0)
+        #expect(await fixture.engine.prompts == ["waiting message"])
+        if let claimed {
+            #expect(try await database.loadMessage(id: claimed.entry.id)?.content == "waiting message")
+            #expect(try await database.loadThread(id: "new") == nil)
+        } else {
+            #expect(try await database.loadThread(id: "new")?.botId == "bot-a")
+        }
+    }
+
     @Test("The Mac archives and restores a native conversation across SQLite reopen without activating it")
     func archiveAndRestoreNativeThread() async throws {
         let fixture = try await makeFixture(persistentStore: true)
@@ -1400,7 +1532,7 @@ struct NativeDesktopChatTests {
         await switching.endTurn(botId: "bot-a", turnId: "admitted")
 
         // A second caller cannot acquire ownership during a suspended removal.
-        let gate = NativeDeletionFixtureGate()
+        let gate = NativeMutationFixtureGate()
         let inspection = Task {
             try await switching.deleteDesktopBot(botId: "bot-a") { _ in
                 await gate.wait()
@@ -1721,7 +1853,7 @@ private actor ChatFixtureEngine: EngineDriver {
     }
 }
 
-private actor NativeDeletionFixtureGate {
+private actor NativeMutationFixtureGate {
     private var suspended: CheckedContinuation<Void, Never>?
     private var observer: CheckedContinuation<Void, Never>?
 

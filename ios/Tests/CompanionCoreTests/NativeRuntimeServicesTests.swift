@@ -85,6 +85,69 @@ struct NativeRuntimeServicesTests {
         await runtime.shutdown()
     }
 
+    @Test("A stalled conversation insert releases a timed out direct turn")
+    func desktopConversationAdmissionExpires() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        try await insertBotAndThread(database)
+        let engineSwitch = BotNativeEngineSwitchActor(database: database, conversationAdmissionTimeout: .milliseconds(50))
+        try await switchBotToNative(engineSwitch: engineSwitch)
+        try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") {
+            do {
+                try await engineSwitch.beginTurn(botId: "bot-a", callerRuntime: .nativeSwift, turnId: "blocked")
+                Issue.record("A blocked turn passed a conversation insert")
+            } catch BotEngineSwitchError.transitionInProgress {
+                #expect(await engineSwitch.waitingForDesktopConversation(botId: "bot-a") == 0)
+            }
+        }
+        try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") {}
+    }
+
+    @Test("Desktop creation and restoration defer a wait until it can be claimed")
+    func desktopConversationAdmissionDefersBeforeClaim() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        try await insertBotAndThread(database)
+        let engine = RuntimeServicesFixtureEngine()
+        let engineSwitch = BotNativeEngineSwitchActor(database: database)
+        try await switchBotToNative(engineSwitch: engineSwitch)
+        let runtime = NativeRuntimeServices(
+            database: database,
+            engineCoordinator: EngineCoordinatorActor(drivers: [engine], botFallbackChains: ["bot-a": ["fixture"]]),
+            engineSwitch: engineSwitch,
+            workspaceSource: EmptyRuntimeWorkspaceSource(),
+            processOwnershipSource: EmptyRuntimeProcessSource()
+        )
+        try await runtime.activate()
+        let wait = try await runtime.registerWait(
+            botId: "bot-a", threadId: "thread-a", prompt: "continue", predicate: .botIdle
+        )
+        try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") { () async throws -> Void in
+            let scheduled = try await runtime.tick()
+            #expect(scheduled == [wait.id])
+            await runtime.waitRegistry.waitForDispatches()
+            #expect(await engineSwitch.waitingForDesktopConversation(botId: "bot-a") == 0)
+            #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .pending)
+            #expect(try await database.loadNativeEventWaits().first?.status == .pending)
+            #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id) == false)
+            #expect(await engine.callCount == 0)
+        }
+        try await engineSwitch.updateDesktopThreadArchive(botId: "bot-a", archiving: false) { _ in
+            let scheduled = try await runtime.tick()
+            #expect(scheduled == [wait.id])
+            await runtime.waitRegistry.waitForDispatches()
+            #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .pending)
+            #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id) == false)
+            #expect(await engine.callCount == 0)
+        }
+        #expect(try await runtime.tick() == [wait.id])
+        await runtime.waitRegistry.waitForDispatches()
+        #expect(try await runtime.tick().isEmpty)
+        #expect(try await database.hasNativeEventWaitDispatchClaim(id: wait.id))
+        #expect(await runtime.waitRegistry.wait(id: wait.id)?.status == .completed)
+        #expect(await engine.callCount == 1)
+        try await engineSwitch.createIdleDesktopConversation(botId: "bot-a") {}
+        await runtime.shutdown()
+    }
+
     @Test("An accepted dispatch recovered after restart stays held and is never replayed")
     func acceptedDispatchRecoversHeld() async throws {
         let database = try DatabaseService(path: ":memory:")
