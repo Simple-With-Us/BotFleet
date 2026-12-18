@@ -4,6 +4,61 @@ import Testing
 
 @Suite("Native Turn Cancellation Drain")
 struct NativeTurnCancellationTests {
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func windowStopRevokesPhoneApprovalBeforeReaderCancellation(claimedBeforeStop: Bool) async throws {
+        let database = try DatabaseService(path: ":memory:")
+        let foreground = NativeForegroundChatActivity()
+        let broker = NativeCompanionChat(database: database, foreground: foreground, stop: { _, _ in }, send: { _, _, _, _ in
+            AsyncStream { $0.finish() }
+        })
+        foreground.bindApprovalBroker(broker)
+        let access = NativeWindowApprovalAccess()
+        access.setLinkedDevices(["phone"])
+        let phone = try #require(access.authorization(for: "phone"))
+        await broker.setWindowApprovalAccess(access)
+
+        let driver = WindowApprovalCancellationDriver()
+        let dispatcher = TurnDispatcherActor(maxRetriesPerEngine: 0)
+        let input = TurnInput(threadId: "thread", botId: "bot", prompt: "fixture")
+        let questions = NativeMacPresetQuestions()
+        let scope = NativeCodexPresetScope(questions: questions, threadId: input.threadId, botId: input.botId)
+        let stream = try await NativeCodexPresetScope.$current.withValue(scope) {
+            try await dispatcher.dispatchTurn(input: input, fallbackChain: [driver], origin: .macWindow, foreground: foreground)
+        }
+        let consumer = Task { for await _ in stream {} }
+        defer { consumer.cancel() }
+        var cards = questions.updates.makeAsyncIterator()
+        let card = try #require((await cards.next()) ?? nil)
+        let requestID = card.id.uuidString.lowercased()
+        let claim: Task<Bool, Never>?
+        if claimedBeforeStop {
+            claim = Task {
+                await broker.respondToApproval(
+                    threadId: input.threadId, requestId: requestID, allow: true, authorization: nil, windowAuthorization: phone
+                )
+            }
+            await driver.deliveryGate.waitUntilEntered()
+        } else {
+            claim = nil
+        }
+
+        questions.invalidateWindowApprovals()
+        await driver.deliveryGate.release()
+        #expect(await dispatcher.isTurnActive(threadId: input.threadId))
+        #expect(await driver.cancellationCount == 0)
+        #expect(await broker.respondToApproval(
+            threadId: input.threadId, requestId: requestID, allow: true, authorization: nil, windowAuthorization: phone
+        ) == false)
+        if let claim { #expect(await claim.value == false) }
+        #expect(await driver.deliveries == (claimedBeforeStop ? [false] : []))
+
+        consumer.cancel()
+        try await dispatcher.shutdownAndDrain()
+        await consumer.value
+        #expect(await driver.cancellationCount == 1)
+        #expect(await dispatcher.activeTurnCount() == 0)
+    }
+
     @Test("Foreground Stop keeps the exact admission until driver teardown")
     func foregroundStopDrainsBeforeReusingThread() async throws {
         let gate = CancellationReleaseGate()
@@ -136,6 +191,39 @@ struct NativeTurnCancellationTests {
         try await dispatcher.shutdownAndDrain()
         #expect(await driver.cancellationCount == 2)
         #expect(await dispatcher.activeTurnCount() == 0)
+    }
+}
+
+private actor WindowApprovalCancellationDriver: EngineDriver {
+    nonisolated let engineId = "window-approval"
+    let deliveryGate = CancellationReleaseGate()
+    private var provider: Task<Void, Never>?
+    private var output: AsyncStream<TurnEvent>.Continuation?
+    private(set) var deliveries: [Bool] = []
+    private(set) var cancellationCount = 0
+
+    func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        let turn = try #require(NativeInteractiveApprovalBroker.providerTurn)
+        let (stream, output) = AsyncStream<TurnEvent>.makeStream()
+        self.output = output
+        provider = Task {
+            guard let response = await turn.requestForDelivery(tool: "Fixture Tool", description: "Fixture request") else { return }
+            await deliveryGate.hold()
+            let delivered = await response.write {
+                (try? NativeCodexQuestionWrite.whileValid { true }) ?? false
+            }
+            deliveries.append(delivered)
+            response.recordDelivery(delivered)
+        }
+        return stream
+    }
+
+    func cancelTurn(threadId: String) async {
+        cancellationCount += 1
+        provider?.cancel()
+        await deliveryGate.release()
+        await provider?.value
+        output?.finish()
     }
 }
 

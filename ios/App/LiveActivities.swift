@@ -289,11 +289,17 @@ final class LiveActivityCoordinator {
             }
             let kind = liveActivityKind(update.kind)
             if since[key]?.kind != kind { since[key] = (kind, Date()) }
+            let line: String
+            if let pending, pending.card.isPermission, pending.messageID == "native-approval-\(pending.requestID)" {
+                line = NativeApprovalActivity.permissionPreview(pending.card.subtitle)
+            } else {
+                line = update.line.isEmpty ? (pending?.card.title ?? "") : update.line
+            }
             let content = BotActivityAttributes.ContentState(
                 face: face.rawValue,
                 kind: kind,
                 headline: liveActivityHeadline(bot.name, kind: update.kind),
-                line: update.line.isEmpty ? (pending?.card.title ?? "") : update.line,
+                line: line,
                 requestId: pending?.requestID,
                 // Preserve exact wire choices. The widget removes standing
                 // grants before drawing any buttons.

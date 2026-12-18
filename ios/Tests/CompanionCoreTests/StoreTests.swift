@@ -75,6 +75,77 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(state.hasMore[threadID], false)
     }
 
+    func testNativeFleetSnapshotWithdrawsOnlyMissingPendingBrokerCards() throws {
+        var bot = try XCTUnwrap(try fleet().bots.first)
+        let current = brokerApproval(requestID: "47344bf9-c7a8-493a-b33b-b1b076a50edc", at: 21)
+        let withdrawn = brokerApproval(at: 20)
+        var settled = brokerApproval(requestID: "9fdd8257-c6e9-4434-bd1f-d5fd637150f6", at: 19)
+        settled.card?.answered = "Deny"
+        var savedOptions = brokerApproval(requestID: "saved-approval", at: 18)
+        savedOptions.id = "native-approval-0eec615e-c28a-4b1d-96a1-090531798d11"
+        let oldest = message("older-persisted", at: 1)
+        let newText = message("latest-persisted", at: 30)
+        bot.messages = [oldest, savedOptions, settled, withdrawn, current]
+        bot.hasMore = true
+        var state = CompanionState()
+        state.hydrate(Fleet(bots: [bot], groups: [], usesChronologicalTranscript: true))
+
+        bot.messages = [newText, current]
+        state.hydrate(Fleet(bots: [bot], groups: [], usesChronologicalTranscript: true))
+
+        XCTAssertEqual(state.transcript(forThread: bot.threadId), [oldest, savedOptions, settled, current, newText])
+        XCTAssertEqual(state.hasMore[bot.threadId], true)
+        XCTAssertEqual(state.persistedTranscriptCursor(forThread: bot.threadId), oldest.id)
+    }
+
+    func testOnlyAnAuthoritativeLatestPageCanWithdrawAnObservedPendingCard() {
+        let threadID = "fixture-thread"
+        let otherThreadID = "fixture-sibling"
+        let withdrawn = brokerApproval(at: 20)
+        var settled = brokerApproval(requestID: "47344bf9-c7a8-493a-b33b-b1b076a50edc", at: 21)
+        let newest = brokerApproval(requestID: "9fdd8257-c6e9-4434-bd1f-d5fd637150f6", at: 25)
+        var state = CompanionState()
+        state.hydrate(Fleet(bots: [], groups: [], usesChronologicalTranscript: true))
+        state.apply(.message(threadId: threadID, message: withdrawn))
+        state.apply(.message(threadId: threadID, message: settled))
+        state.apply(.message(threadId: otherThreadID, message: withdrawn))
+        let observed = state.pendingNativeApprovalIDs(forThread: threadID)
+
+        let oldPage = ThreadPage(messages: [message("saved", at: 3)], hasMore: false)
+        state.prepend(oldPage, toThread: threadID)
+        state.merge(oldPage, intoThread: threadID)
+        XCTAssertTrue(state.transcript(forThread: threadID).contains(withdrawn))
+
+        state.apply(.message(threadId: threadID, message: newest))
+        settled.card?.answered = "Allow Once"
+        state.apply(.messagePatch(threadId: threadID, message: settled))
+        state.mergeLatestPage(
+            ThreadPage(messages: [], hasMore: false), intoThread: threadID, pendingNativeApprovals: observed
+        )
+
+        XCTAssertEqual(state.transcript(forThread: threadID), oldPage.messages + [settled, newest])
+        XCTAssertEqual(state.transcript(forThread: otherThreadID), [withdrawn])
+    }
+
+    func testLateLatestPageCannotRestoreAWithdrawnNativeApproval() {
+        let threadID = "fixture-thread"
+        let withdrawn = brokerApproval(at: 20)
+        let persisted = message("still-merge-the-chat", at: 21)
+        var state = CompanionState()
+        state.hydrate(Fleet(bots: [], groups: [], usesChronologicalTranscript: true))
+        state.apply(.message(threadId: threadID, message: withdrawn))
+        let observed = state.pendingNativeApprovalIDs(forThread: threadID)
+        let earlier = state.hydrationToken
+        state.reconcileNativeApprovals(forThread: threadID, observed: observed, latest: [])
+
+        state.mergeLatestPage(
+            ThreadPage(messages: [withdrawn, persisted], hasMore: false), intoThread: threadID,
+            pendingNativeApprovals: observed, approvalsIfUnchangedSince: earlier
+        )
+
+        XCTAssertEqual(state.transcript(forThread: threadID), [persisted])
+    }
+
     func testCursorKeepsNormalRowsWithSimilarIDs() {
         let approval = brokerApproval(at: 10)
         var mismatched = approval

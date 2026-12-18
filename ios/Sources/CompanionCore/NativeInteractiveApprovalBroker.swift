@@ -127,10 +127,12 @@ public actor NativeInteractiveApprovalBroker {
         func requestForDelivery(
             tool: String, description: String, providerGate: NativeApprovalAuthorization? = nil
         ) async -> ProviderResponse<Decision>? {
-            let kind = Request.Kind.approval(
-                tool: NativeInteractiveApprovalBroker.displayText(tool, maximumBytes: 512),
-                description: NativeInteractiveApprovalBroker.displayText(description, maximumBytes: 4_096)
-            )
+            // A permission is a decision about the whole operation. Never ask
+            // for consent using only a prefix, even on the full Mac card.
+            let safeTool = Redact.redactSecretsInText(tool)
+            let safeDescription = Redact.redactSecretsInText(description)
+            guard safeTool.utf8.count <= 512, safeDescription.utf8.count <= 4_096 else { return nil }
+            let kind = Request.Kind.approval(tool: safeTool, description: safeDescription)
             guard let claim = await broker.request(in: self, kind: kind, providerGate: providerGate),
                   case .permission(let decision) = claim.reply else { return nil }
             return ProviderResponse(value: decision, delivery: claim.delivery)
