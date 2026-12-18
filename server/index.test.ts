@@ -4873,8 +4873,17 @@ describe("harness HTTP API", () => {
 
       const replacementText = "Second version of the question";
       expect((await api("POST", `${messages}/${original.id}/edit`, { text: replacementText })).status).toBe(202);
+      const running = await getBot();
+      expect(running.busy).toBe(true);
+      const activeReply = {
+        text: "Reply to the shared beginning", replyToId: ancestor.id,
+        threadId: bot.threadId, expectedReplyLeafId: running.activeLeafId, idempotencyKey: crypto.randomUUID(),
+      };
+      // A refused attempt must not consume this key or queue a second turn.
+      expect((await api("POST", messages, activeReply)).status).toBe(429);
       await stopTurn();
       const before = await transcript();
+      expect(before.filter((row) => row.text === activeReply.text)).toHaveLength(0);
       expect(before).toContainEqual(posted);
       const activeLeafId = (await getBot()).activeLeafId;
       expect(activeLeafId).toBe((await acceptedMessage(replacementText)).id);
@@ -4894,13 +4903,10 @@ describe("harness HTTP API", () => {
       expect(existsSync(fakeClaudeDump)).toBe(false);
 
       expect(bot.supportsScopedReplies).toBe(true);
-      const activeReply = {
-        text: "Reply to the shared beginning", replyToId: ancestor.id,
-        threadId: bot.threadId, expectedReplyLeafId: activeLeafId, idempotencyKey: crypto.randomUUID(),
-      };
+      expect(activeLeafId).toBe(activeReply.expectedReplyLeafId);
       for (const invalid of [
         { replyToId: null }, { expectedReplyLeafId: "" }, { busyDelivery: "steer" },
-        { idempotencyKey: undefined }, { threadId: undefined },
+        { idempotencyKey: undefined }, { threadId: undefined }, { clientNonce: activeReply.idempotencyKey },
       ]) {
         expect((await api("POST", messages, { ...activeReply, ...invalid })).status).toBe(400);
       }
@@ -4913,6 +4919,7 @@ describe("harness HTTP API", () => {
       await stopTurn();
       expect(await acceptedMessage(activeReply.text)).toMatchObject({ replyToId: ancestor.id });
       const confirmed = await transcript();
+      expect(confirmed.filter((row) => row.text === activeReply.text)).toHaveLength(1);
       expect((await api("POST", messages, activeReply)).body).toMatchObject({ ok: true, replayed: true });
       expect((await api("POST", messages, { ...activeReply, text: "Changed after receipt" })).status).toBe(409);
       expect((await api("POST", messages, { ...activeReply, expectedReplyLeafId: posted.id })).status).toBe(409);

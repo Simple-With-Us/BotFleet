@@ -4082,6 +4082,11 @@ function requestBehavior(value: unknown): "allow" | "deny" | "answer" | null {
 /** One HTTP reply, held so an idempotent retry can answer with the first. */
 type RouteReply = { status: number; body: Record<string, unknown> };
 
+function conversationWorkInProgress(bot: BotRecord): boolean {
+  return providerReloadInProgress || checkpointRestoreLeases.has(bot.id)
+    || !!bot.busy || !!activeTurnOwners.current(bot.threadId);
+}
+
 const scopedConversationActions: Parameters<typeof runScopedConversationAction>[0] = {
   store,
   hold(bot, switchOnly) {
@@ -4089,7 +4094,7 @@ const scopedConversationActions: Parameters<typeof runScopedConversationAction>[
     if (runtimeQuiescing || runtimeFencing || updateDrain.active) {
       return { status: 503, body: { error: "BotFleet is quiescing for an update." } };
     }
-    if (providerReloadInProgress || checkpointRestoreLeases.has(bot.id) || bot.busy || activeTurnOwners.current(bot.threadId)) {
+    if (conversationWorkInProgress(bot)) {
       return { status: 409, body: { error: "Wait for the current work to finish before changing conversation versions." } };
     }
     if (!switchOnly && botIsOff(bot)) return { status: 409, body: { error: BOT_OFF_REFUSAL, code: BOT_OFF_CODE } };
@@ -17811,14 +17816,19 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       // An owner-typed message is untouched: it stays attended.
       const relaySourced = fromImessage || fromLinq;
       const clientNonce = relaySourced ? undefined : (scopedReply?.data?.idempotencyKey ?? nonce.data);
+      // A retry can carry the same UUID after the bot settles. Return before
+      // replyOnce caches a refusal. Its delivery closure starts synchronously,
+      // with no suspension between this check and the guarded leaf read.
+      if (scopedReply?.success && (
+        conversationWorkInProgress(bot) || updateDrain.active || runtimeFencing
+        || scopedConversationHasPendingSends(bot, scopedConversationActions.parkedSends())
+      )) {
+        return json(res, 429, { error: "Wait for the conversation to settle, then retry your reply." });
+      }
       const deliver = async (): Promise<RouteReply> => {
         // Resolving inside replyOnce preserves the receipt of a send that
         // already succeeded before the user switched conversation versions.
-        if (scopedReply?.success && (
-          store.activeLeaf(expectedThreadId) !== scopedReply.data.expectedReplyLeafId
-          || bot.busy || providerReloadInProgress || updateDrain.active
-          || scopedConversationHasPendingSends(bot, scopedConversationActions.parkedSends())
-        )) {
+        if (scopedReply?.success && store.activeLeaf(expectedThreadId) !== scopedReply.data.expectedReplyLeafId) {
           return { status: 409, body: { error: "The conversation changed.\u00A0 Select the message again." } };
         }
         const replyTo = resolveReplyTarget(expectedThreadId, body.replyToId);
