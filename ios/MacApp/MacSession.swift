@@ -4397,9 +4397,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             throw APIError.status(code: 409, message: nil)
         }
         if reply.wasAccepted(bot: route.bot, state: state, requestID: requestID, text: text) { return }
-        guard canWriteHostedReply(to: route.bot), reply.isCurrent(bot: route.bot, state: state) else {
-            throw APIError.status(code: 409, message: nil)
-        }
+        try reply.requireSendable(bot: route.bot, state: state, canWrite: canWriteHostedReply(to: route.bot))
         isSending = true
         defer {
             if connectionGeneration == target.generation { isSending = false }

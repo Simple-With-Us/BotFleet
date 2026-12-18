@@ -6423,9 +6423,7 @@ final class Session: ObservableObject {
             throw APIError.status(code: 409, message: nil)
         }
         if destination.reply.wasAccepted(bot: bot, state: state, requestID: requestID, text: text) { return }
-        guard canWriteHostedReply(to: bot), destination.reply.isCurrent(bot: bot, state: state) else {
-            throw APIError.status(code: 409, message: nil)
-        }
+        try destination.reply.requireSendable(bot: bot, state: state, canWrite: canWriteHostedReply(to: bot))
         _ = try await client.sendReply(text: text, to: destination.reply, requestID: requestID)
     }
 

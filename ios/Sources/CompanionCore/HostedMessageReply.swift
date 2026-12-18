@@ -53,6 +53,22 @@ public struct HostedMessageReply: Identifiable, Hashable, Sendable {
         return index.target(for: source) == self
     }
 
+    /// Called only after checking the host, task and any persisted receipt.
+    /// A busy thread can settle without changing its leaf. Every manual retry
+    /// runs the selection checks again before issuing a request.
+    public func requireSendable(bot: Bot, state: CompanionState, canWrite: Bool) throws {
+        guard state.isConversationActionIdle(for: bot) else {
+            throw APIError.status(code: 429, message: nil)
+        }
+        guard canWrite, isCurrent(bot: bot, state: state) else {
+            throw APIError.status(code: 409, message: nil)
+        }
+    }
+
+    static func needsNewSelection(after code: Int) -> Bool {
+        (400...499).contains(code) && ![408, 425, 429].contains(code)
+    }
+
     /// A persisted reply can confirm a lost receipt after the active leaf advances.
     /// The caller must first verify that the original host still owns this state.
     public func wasAccepted(bot: Bot, state: CompanionState, requestID: String, text: String) -> Bool {
