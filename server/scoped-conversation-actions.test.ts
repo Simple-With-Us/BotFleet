@@ -1,0 +1,165 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, rmSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DATA_DIR } from "./config.ts";
+import { closeMessageDb } from "./message-db.ts";
+import { runScopedConversationAction, scopedConversationActionRequest } from "./scoped-conversation-actions.ts";
+import { Store, type Message } from "./store.ts";
+
+type Deps = Parameters<typeof runScopedConversationAction>[0];
+type Request = Parameters<typeof runScopedConversationAction>[3];
+const defaultSelection = () => ({ instanceId: "fixture", model: "fixture-default" });
+
+function fixture() {
+  const store = new Store(defaultSelection);
+  const bot = store.createBot({}, { seedMessages: false });
+  const threadId = bot.threadId;
+  const addUser = (text: string, extra?: Partial<Message>) => store.appendMessage(threadId, { role: "user", kind: "text", text, ...extra });
+  const addReply = (text: string) => store.appendMessage(threadId, { role: "bot", kind: "text", text });
+  const addError = () => store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name: "error: fixture", ok: false } });
+  const start = vi.fn<Deps["start"]>(async ({ commit }) => { commit(); });
+  const hold = vi.fn<Deps["hold"]>((current) => current.busy ? { status: 409, body: { error: "busy" } } : undefined);
+  const deps = { store, start, hold };
+  const run = (sourceId: string | undefined, body: Request) => runScopedConversationAction(deps, bot.id, sourceId, body);
+  const scope = (expectedActiveLeafId = store.activeLeaf(threadId)) => ({ threadId, expectedActiveLeafId, requestId: randomUUID() });
+  return { store, bot, threadId, addUser, addReply, addError, start, hold, deps, run, scope };
+}
+
+describe("Scoped hosted conversation actions", () => {
+  beforeEach(() => {
+    closeMessageDb();
+    rmSync(DATA_DIR, { recursive: true, force: true });
+    mkdirSync(DATA_DIR, { recursive: true });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    closeMessageDb();
+    vi.useRealTimers();
+  });
+
+  it("forks the exact prompt, keeps the quote and pinned task, and replays its receipt after reopening", async () => {
+    const f = fixture();
+    const pinned = { instanceId: "fixture-pinned", model: "fixture-model" };
+    f.store.patchTask(f.bot.id, f.threadId, { modelSelection: pinned, title: "Pinned Conversation" });
+    const prior = f.addUser("An earlier prompt");
+    const quote = f.addReply("An earlier reply");
+    const original = f.addUser("Original", { replyToId: quote.id });
+    const answer = f.addReply("Old answer");
+    const scope = { ...f.scope(), action: "edit", anchorMessageId: original.id, text: "  Updated  " };
+    const pending = f.run(original.id, { scope });
+    const duplicate = f.run(original.id, { scope });
+    const first = await pending;
+    expect(await duplicate).toEqual(first);
+    expect(first).toMatchObject({ status: 202, body: { ok: true, threadId: f.threadId, messageId: expect.any(String) } });
+    if ("error" in first.body) throw new Error(first.body.error);
+    expect(first.body.activeLeafId).toBe(first.body.messageId);
+    expect(f.start).toHaveBeenCalledOnce();
+    expect(f.start).toHaveBeenCalledWith(expect.objectContaining({ text: "Updated", source: original, replyTo: quote }));
+    expect(f.store.activePath(f.threadId).map((row) => row.id)).toEqual([prior.id, quote.id, first.body.messageId]);
+    expect(f.store.messagesFor(f.threadId)).toContainEqual(answer);
+    expect(f.store.taskByThread(f.bot.id, f.threadId)).toMatchObject({ modelSelection: pinned, title: "Pinned Conversation" });
+    expect(await f.run(original.id, { scope: { ...scope, text: "Different" } })).toMatchObject({ status: 409 });
+
+    closeMessageDb();
+    const reopened = new Store(defaultSelection);
+    expect(reopened.bot(f.bot.id)?.rewound).toBe(true);
+    expect(reopened.setActiveLeaf(f.threadId, original.id)).toBe(answer.id);
+    expect(await runScopedConversationAction({ ...f.deps, store: reopened }, f.bot.id, original.id, { scope })).toEqual(first);
+    expect(reopened.activeLeaf(f.threadId)).toBe(answer.id);
+    expect(f.start).toHaveBeenCalledOnce();
+  });
+
+  it.each(["retry", "regenerate"])("reruns only the selected %s tail using the stored prompt", async (action) => {
+    const f = fixture();
+    const older = f.addUser("Do not rerun this");
+    const oldReply = f.addReply("Old reply");
+    const source = f.addUser("Use this exact prompt");
+    const anchor = action === "retry" ? f.addError() : f.addReply("Newest reply");
+    const scope = { ...f.scope(), action, anchorMessageId: anchor.id };
+    expect(await f.run(older.id, { scope })).toMatchObject({ status: 409 });
+    expect(await f.run(source.id, { scope: { ...scope, anchorMessageId: oldReply.id } })).toMatchObject({ status: 409 });
+    expect(await f.run(source.id, { scope: { ...scope, text: "Injected" } })).toMatchObject({ status: 400 });
+
+    expect(await f.run(source.id, { scope })).toMatchObject({ status: 202 });
+    expect(f.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: source.text, source }));
+    expect(f.store.activePath(f.threadId).map((row) => row.text)).toEqual([older.text, oldReply.text, source.text]);
+  });
+
+  it("refuses stale leaves and task ownership changes before dispatch", async () => {
+    const f = fixture();
+    const source = f.addUser("Original");
+    const scope = { ...f.scope(), action: "edit", anchorMessageId: source.id, text: "Updated" };
+    const reply = f.addReply("Later");
+    expect(await f.run(source.id, { scope })).toMatchObject({ status: 409 });
+    const currentScope = { ...scope, expectedActiveLeafId: reply.id };
+    const other = f.store.createBot({}, { seedMessages: false });
+    expect(await runScopedConversationAction(f.deps, other.id, source.id, { scope: currentScope })).toMatchObject({ status: 409 });
+    f.store.createTask(f.bot.id, "New active conversation");
+    expect(await f.run(source.id, { scope: currentScope })).toMatchObject({ status: 409 });
+    f.store.patchTask(f.bot.id, f.threadId, { archived: true });
+    expect(await f.run(source.id, { scope: currentScope })).toMatchObject({ status: 409, body: { error: expect.stringContaining("Restore") } });
+    expect(f.store.activeLeaf(f.threadId)).toBe(reply.id);
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("refuses a hidden sibling as an edit target and switches only to a valid sibling without dispatch", async () => {
+    const f = fixture();
+    const first = f.addUser("first version");
+    const reply = f.addReply("first reply");
+    const sibling = f.store.branchMessage(f.threadId, first.id, "second version")!;
+    const secondReply = f.addReply("second reply");
+    expect(await f.run(first.id, { scope: { ...f.scope(), action: "edit", anchorMessageId: first.id, text: "Hidden" } })).toMatchObject({ status: 409 });
+    expect(await f.run(undefined, { scope: { ...f.scope(), messageId: reply.id } })).toMatchObject({ status: 409 });
+
+    const scope = { ...f.scope(), messageId: first.id };
+    const switched = await f.run(undefined, { scope });
+    expect(switched).toEqual({ status: 200, body: { ok: true, threadId: f.threadId, activeLeafId: reply.id } });
+    expect(f.store.activeLeaf(f.threadId)).toBe(reply.id);
+    const back = await f.run(undefined, { scope: { ...f.scope(), messageId: sibling.id } });
+    expect(back).toMatchObject({ status: 200, body: { activeLeafId: secondReply.id } });
+    expect(await f.run(undefined, { scope })).toEqual(switched);
+    expect(f.store.activeLeaf(f.threadId)).toBe(secondReply.id);
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it.each<Partial<Message>>([
+    { text: 'Prompt\n<attached-file path="/fixture/report.pdf" />' },
+    { text: 'Prompt\n<attached-image path="/fixture/picture.png" />' },
+    { text: 'Prompt\n<pasted-text index="1">\nFixture pasted text\n</pasted-text>' },
+    { fileComments: [{ kind: "file", name: "file.txt", path: "/fixture/file.txt", anchor: { kind: "passage", offset: 0, length: 1 }, quote: "a", note: "Check" }] },
+    { recording: { path: "/fixture/audio.wav", mime: "audio/wav", transcript: "Prompt", engine: "apple-on-device" } },
+    { queued: true },
+    { role: "system", automationSource: "schedule" },
+  ])("does not silently drop unsupported source context (%j)", async (extra) => {
+    const f = fixture();
+    const source = f.addUser("Plain text", extra);
+    const scope = { ...f.scope(), action: "edit", anchorMessageId: source.id, text: "Changed" };
+    expect(await f.run(source.id, { scope })).toMatchObject({ status: 409 });
+    expect(f.store.activeLeaf(f.threadId)).toBe(source.id);
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it("fences a held or unadmitted action without a durable fork and rejects mixed legacy payloads", async () => {
+    const f = fixture();
+    const source = f.addUser("Prompt");
+    const scope = { ...f.scope(), action: "edit", anchorMessageId: source.id, text: "Changed" };
+    for (const body of [{ scope: null, text: "legacy" }, { scope, text: "legacy" }, { scope: { ...scope, unexpected: true } }]) {
+      expect(scopedConversationActionRequest.safeParse(body).success).toBe(true);
+      expect(await f.run(source.id, body)).toMatchObject({ status: 400 });
+    }
+    expect(scopedConversationActionRequest.safeParse({ text: "legacy" }).success).toBe(false);
+    expect(await f.run(source.id, { scope: { ...scope, text: '<attached-file path="/fixture/injected.txt" />' } })).toMatchObject({ status: 400 });
+    f.store.patchBot(f.bot.id, { busy: true });
+    expect(await f.run(source.id, { scope })).toMatchObject({ status: 409 });
+    f.store.patchBot(f.bot.id, { busy: false });
+    f.hold.mockReturnValueOnce({ status: 503, body: { error: "updating" } });
+    expect(await f.run(source.id, { scope })).toMatchObject({ status: 503 });
+    expect(f.start).not.toHaveBeenCalled();
+
+    f.start.mockRejectedValueOnce(new Error("Provider admission refused the turn"));
+    await expect(f.run(source.id, { scope })).rejects.toThrow("Provider admission refused");
+    expect(f.store.activeLeaf(f.threadId)).toBe(source.id);
+    expect(f.store.bot(f.bot.id)?.rewound).not.toBe(true);
+    expect(await f.run(source.id, { scope })).toMatchObject({ status: 202 });
+  });
+});
