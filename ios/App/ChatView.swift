@@ -1240,6 +1240,9 @@ struct ChatView: View {
 
             if let pinned = pinnedMessage {
                 pinnedBanner(pinned)
+                #if DEBUG && targetEnvironment(simulator)
+                    .onAppear { ChatFixture.recordPinnedBannerIfRequested(pinned) }
+                #endif
             }
         }
         .padding(.top, 4)

@@ -211,6 +211,28 @@ if set(checks) != expected or any(value is not True for value in checks.values()
 COMPOSER_REPORT
 }
 
+# The marker comes from the displayed chat banner in a simulator-only preview.
+capture_pinned_reply() {
+  local container marker image attempt
+  require_sim_booted_readonly
+  xcrun simctl terminate "$UDID" "$BUNDLE_ID" 2>/dev/null || true
+  container="$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)"
+  marker="$container/Documents/pinned-banner.ready"
+  image="$ROOT/artifacts/ios-pinned-reply.png"
+  rm -f "$marker" "$image"
+  xcrun simctl launch "$UDID" "$BUNDLE_ID" -store-preview -open-first -chat-fixture -chat-fixture-settled -chat-fixture-pin
+  for (( attempt = 0; attempt < 30; attempt++ )); do
+    [[ -s "$marker" ]] && break
+    sleep 1
+  done
+  grep -Fxq "fixture-pinned-reply" "$marker"
+  sleep 1
+  require_sim_booted_readonly
+  xcrun simctl io "$UDID" screenshot "$image"
+  test -s "$image"
+  swift "$ROOT/scripts/ios-join-preview-captures.swift" "$OUT" "$image" "$OUT"
+}
+
 capture_chat_text_legibility() {
   # BF-2785:  the transcript's three scaled roles, drawn at Medium and Extra
   # Large with the reader's Bold Text setting off and on, measured by the ink
@@ -314,6 +336,7 @@ if [[ ! -f "$BASELINE" ]]; then
   echo "TV-Face iOS baseline missing at $BASELINE — captured fresh screenshot at $OUT for review."
   test -s "$OUT"
   capture_composer_regression
+  capture_pinned_reply
   capture_chat_text_legibility
   capture_chat_keyboard_regression
   exit 0
@@ -449,5 +472,6 @@ print(f"TV-Face screenshot matches baseline {baseline_path}")
 PNG_COMPARE
 
 capture_composer_regression
+capture_pinned_reply
 capture_chat_text_legibility
 capture_chat_keyboard_regression

@@ -3897,12 +3897,9 @@ final class Session: ObservableObject {
     /// sheet can show it there.  No pairing reads as a cancelled tap: the
     /// same silence every other action here gives it.
     @MainActor
-    func applyOrganize(
-        _ patch: BotOrganizePatch, to bot: Bot, whileCurrent: @MainActor () -> Bool = { true }
-    ) async throws -> Bot {
-        guard let client, !patch.isEmpty, whileCurrent() else { throw CancellationError() }
+    func applyOrganize(_ patch: BotOrganizePatch, to bot: Bot) async throws -> Bot {
+        guard let client, !patch.isEmpty else { throw CancellationError() }
         let updated = try await client.organizeBot(id: bot.id, patch: patch)
-        guard whileCurrent() else { throw CancellationError() }
         // A new Chief of Staff demotes the old one in its section.  The
         // harness sends that bot as its own frame too; folding it in now
         // keeps the roster from showing two at once.  A bot deleted while the
@@ -4011,7 +4008,9 @@ final class Session: ObservableObject {
                                                       expectedPinnedMessageId: expectedId)
                     // The ordered native profile frame owns the pin state.
                 case .hosted:
-                    _ = try await applyOrganize(.pinMessage(messageId), to: destination.bot, whileCurrent: stillCurrent)
+                    // Hosted bot frames carry the committed pin. A delayed PATCH response
+                    // can predate a new leaf, a subsequent pin or another profile edit.
+                    _ = try await client.organizeBot(id: bot.id, patch: .pinMessage(messageId))
                 }
                 return stillCurrent()
             } catch {

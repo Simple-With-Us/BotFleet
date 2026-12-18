@@ -29,6 +29,17 @@ import CompanionCore
 
 @MainActor
 enum ChatFixture {
+    #if targetEnvironment(simulator)
+    // Let the screenshot job wait for the real banner instead of guessing when launch has settled.
+    static func recordPinnedBannerIfRequested(_ message: Message) {
+        let arguments = ProcessInfo.processInfo.arguments
+        let flags = ["-store-preview", "-open-first", "-chat-fixture", "-chat-fixture-settled", "-chat-fixture-pin"]
+        guard flags.allSatisfy(arguments.contains), message.id == "fixture-pinned-reply",
+              let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        try? Data(message.id.utf8).write(to: directory.appendingPathComponent("pinned-banner.ready"), options: .atomic)
+    }
+    #endif
+
     static func startIfRequested(_ session: Session) {
         let arguments = ProcessInfo.processInfo.arguments
         guard arguments.contains("-chat-fixture") || arguments.contains("-chat-fixture-code"),
