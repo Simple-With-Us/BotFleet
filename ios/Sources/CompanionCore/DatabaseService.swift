@@ -1715,8 +1715,9 @@ public actor DatabaseService {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         let size = min(max(pageSize, 1), Int(Int32.max) - 1)
         var messages: [MessageRecord] = []
-        var lastRowId = 0
+        var lastRowId: Int64 = 0
         while true {
+            try Task.checkCancellation()
             let sql = "SELECT rowid, id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json FROM messages WHERE thread_id = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -1725,14 +1726,14 @@ public actor DatabaseService {
             defer { sqlite3_finalize(stmt) }
 
             sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 2, Int32(lastRowId))
+            sqlite3_bind_int64(stmt, 2, lastRowId)
             sqlite3_bind_int(stmt, 3, Int32(size))
 
             var page: [MessageRecord] = []
             while true {
                 let step = sqlite3_step(stmt)
                 if step == SQLITE_ROW {
-                    lastRowId = Int(sqlite3_column_int(stmt, 0))
+                    lastRowId = sqlite3_column_int64(stmt, 0)
                     page.append(messageRecord(from: stmt, offset: 1))
                 } else if step == SQLITE_DONE {
                     break
@@ -1947,7 +1948,7 @@ public actor DatabaseService {
     }
 
     func companionTranscriptExportSnapshot(
-        threadId: String, includeMessages: Bool
+        threadId: String, includeMessages: Bool, expectedOwner: MacComposerDestination? = nil
     ) throws -> NativeConversationTranscriptExport.Snapshot? {
         // Keep the owner and every page on the same SQLite snapshot, including
         // when a second connection is updating the fleet.
@@ -1955,6 +1956,14 @@ public actor DatabaseService {
         defer { try? execute(sql: "ROLLBACK;") }
         let owners = try companionConversationOwners(threadIDs: [threadId], forExport: true)
         guard let owner = owners[Data(threadId.utf8)] else { return nil }
+        switch expectedOwner {
+        case .bot(let id):
+            guard owner.botId?.utf8.elementsEqual(id.utf8) == true else { return nil }
+        case .room(let id):
+            guard owner.groupId?.utf8.elementsEqual(id.utf8) == true else { return nil }
+        case nil:
+            break
+        }
         return .init(
             conversation: .init(name: owner.exportTitle ?? owner.name, botName: owner.botId.map { _ in owner.name }),
             records: includeMessages ? try loadAllMessages(forThread: threadId) : []
