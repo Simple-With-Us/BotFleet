@@ -121,7 +121,10 @@ struct NativeEngineRecoveryTests {
             .error(code: "quota_exceeded", message: "Weekly usage limit reached"),
             .completed(stopReason: "error", inputTokens: nil, outputTokens: nil)
         ]])
-        let backup = RecoveryFixtureEngine(id: "grok", turns: [[.textDelta("done"), .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil)]])
+        let backup = RecoveryFixtureEngine(id: "grok", turns: [
+            [.textDelta("done"), .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil)],
+            [.textDelta("next answer"), .completed(stopReason: "end_turn", inputTokens: 25, outputTokens: 2)],
+        ])
         let dispatcher = TurnDispatcherActor(database: database, stallTimeoutSeconds: 1, retryDelaySeconds: 0)
         let coordinator = EngineCoordinatorActor(drivers: [primary, backup], botFallbackChains: ["bot": ["muse", "grok"]], dispatcher: dispatcher)
         for index in 0..<2 {
@@ -138,7 +141,66 @@ struct NativeEngineRecoveryTests {
         let reply = try #require(rows.first { $0.role == "assistant" })
         #expect(reply.content == "done")
         #expect(reply.model == nil)
-        #expect(reply.metadataJSON == nil)
+        #expect(StoredTranscriptMessage(reply).metadata["modelSelection"] == nil)
+        let first = try #require(NativeDesktopFleetSource.message(from: reply)?.replyTiming)
+        #expect(first.attempts == 2)
+        #expect(first.reportedInputTokens == nil)
+        let next = try await database.loadAllMessages(forThread: "t1")
+        let answer = try #require(next.first { $0.role == "assistant" })
+        let second = try #require(NativeDesktopFleetSource.message(from: answer)?.replyTiming)
+        // The primary was on hold and never called during the second turn.
+        #expect(answer.content == "next answer")
+        #expect(second.attempts == 1)
+        #expect(second.reportedInputTokens == 25)
+        #expect(second.reportedOutputTokens == 2)
+    }
+
+    @Test("First visible text stays bound to the accumulated reply across attempts")
+    func firstVisibleTextSurvivesAnotherAttempt() throws {
+        let start = ContinuousClock.now
+        var measurement = NativeReplyMeasurement()
+        measurement.beginAttempt(at: start)
+        measurement.observeText("first", at: start.advanced(by: .milliseconds(50)))
+        measurement.beginAttempt(at: start.advanced(by: .milliseconds(100)))
+        measurement.observeText("second", at: start.advanced(by: .milliseconds(150)))
+        let timing = try #require(measurement.completed(input: nil, output: nil, at: start.advanced(by: .milliseconds(200))))
+        #expect(timing.firstTextMS == 50)
+        #expect(timing.attempts == 2)
+    }
+
+    @Test("A driver that throws before returning a stream does not count as an opened attempt")
+    func failedLaunchDoesNotCountAsAnAttempt() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        let primary = RecoveryLaunchFailure()
+        let backup = RecoveryFixtureEngine(id: "grok", turns: [
+            [.textDelta("started"), .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil)]
+        ])
+        let dispatcher = TurnDispatcherActor(database: database, stallTimeoutSeconds: 1, retryDelaySeconds: 0)
+        let coordinator = EngineCoordinatorActor(drivers: [primary, backup],
+            botFallbackChains: ["bot": [primary.engineId, "grok"]], dispatcher: dispatcher)
+        for await _ in try await coordinator.sendTurn(input: .init(threadId: "t", botId: "bot", prompt: "act")) {}
+        let rows = try await database.loadAllMessages(forThread: "t")
+        let answer = try #require(rows.first { $0.role == "assistant" })
+        #expect(answer.content == "started")
+        #expect(NativeDesktopFleetSource.message(from: answer)?.replyTiming?.attempts == 1)
+    }
+
+    @Test("A successful reply measures from the first provider call and uses only its final usage report")
+    func measuredReplyWithRetry() throws {
+        let start = ContinuousClock.now
+        var measurement = NativeReplyMeasurement()
+        #expect(measurement.completed(input: 1, output: 1, at: start) == nil)
+        measurement.beginAttempt(at: start)
+        measurement.beginAttempt(at: start.advanced(by: .milliseconds(500)))
+        measurement.observeText(" \n\t ", at: start.advanced(by: .milliseconds(510)))
+        measurement.observeText("First", at: start.advanced(by: .milliseconds(750)))
+        measurement.observeText("Second", at: start.advanced(by: .milliseconds(990)))
+        let timing = try #require(measurement.completed(input: 76, output: 12, at: start.advanced(by: .milliseconds(2_060))))
+        #expect(timing.attempts == 2)
+        #expect(timing.elapsedMS == 2_060)
+        #expect(timing.firstTextMS == 750)
+        #expect(timing.reportedInputTokens == 76)
+        #expect(timing.reportedOutputTokens == 12)
     }
 
     @Test("A completed native reply stores the engine and model supplied to the winning driver")
@@ -274,6 +336,14 @@ private actor RecoveryControlledEngine: EngineDriver {
         }
         Issue.record("The old dispatch did not release")
     }
+}
+
+private actor RecoveryLaunchFailure: EngineDriver {
+    nonisolated let engineId = "unavailable"
+    func sendTurn(input: TurnInput) async throws -> AsyncStream<TurnEvent> {
+        throw EngineDriverError.protocolError(code: "missing_thread_id", message: "No thread opened")
+    }
+    func cancelTurn(threadId: String) async {}
 }
 
 private actor RecoveryFixtureEngine: EngineDriver {

@@ -72,6 +72,10 @@ struct NativeDesktopRoomServiceTests {
         }
         #expect(settled.map(\.from?.botId) == ["a", "b"])
         #expect(settled.first?.dispatchedModel == nil)
+        #expect(settled.first?.replyTiming?.attempts == 2)
+        #expect(settled.last?.replyTiming?.attempts == 1)
+        #expect(settled.last?.replyTiming?.firstTextMS != nil)
+        #expect(settled.last?.replyTiming?.reportedOutputTokens == nil)
         #expect(settled.last?.dispatchedModel?.instanceId == fixture.engine.engineId)
         #expect(settled.last?.dispatchedModel?.model == "fixture")
 

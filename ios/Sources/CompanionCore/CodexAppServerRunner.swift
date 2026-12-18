@@ -328,6 +328,7 @@ private actor CodexRpcCoordinator {
     private var offeredPresetDuringTurn = false
     private var verifiedProviderThread = false
     private var turnStartRequestId: Int?
+    private var turnStartAcknowledged = false
     private var providerTurnId: String?
 
     private var nextId: Int = 1
@@ -370,7 +371,7 @@ private actor CodexRpcCoordinator {
         guard !settled else { throw EngineDriverError.protocolError(code: "turn_ended", message: "Codex turn ended") }
         let requestId = nextId
         nextId += 1
-        if questionScope != nil || approvalTurn != nil, method == "turn/start" { turnStartRequestId = requestId }
+        if method == "turn/start" { turnStartRequestId = requestId }
         let payload: [String: Any] = [
             "jsonrpc": "2.0",
             "id": requestId,
@@ -484,13 +485,12 @@ private actor CodexRpcCoordinator {
                 settleWithError(code: codeStr, message: message)
                 cont.resume(throwing: EngineDriverError.protocolError(code: codeStr, message: message))
             } else {
-                let resultDict = (msg["result"] as? [String: Any]) ?? [:]
-                if method == nil, id == turnStartRequestId, CodexPresetWireID(msg["id"]) == .integer(id),
-                   let turn = resultDict["turn"] as? [String: Any],
-                   let turnId = turn["id"] as? String, !turnId.isEmpty, turnId.utf8.count <= 512 {
-                    providerTurnId = turnId
+                let result = msg["result"] as? [String: Any]
+                if msg["method"] == nil, msg["error"] == nil, id == turnStartRequestId,
+                   CodexPresetWireID(msg["id"]) == .integer(id), let result {
+                    recordTurnStartAcknowledgement(result)
                 }
-                cont.resume(returning: resultDict)
+                cont.resume(returning: result ?? [:])
             }
         } else if msg["id"] != nil, let method {
             await handleServerRequest(msg: msg, method: method)
@@ -791,6 +791,42 @@ private actor CodexRpcCoordinator {
         return candidate.utf8.elementsEqual(providerTurnId.utf8)
     }
 
+    private func recordTurnStartAcknowledgement(_ result: [String: Any]) {
+        let turn = result["turn"] as? [String: Any]
+        let nestedId = turn?["id"]
+        let topLevelId = result["turnId"]
+        let nestedTurnId = Self.validProviderId(nestedId)
+        let topLevelTurnId = Self.validProviderId(topLevelId)
+        guard result["turn"] == nil || turn != nil,
+              nestedId == nil || nestedTurnId != nil,
+              topLevelId == nil || topLevelTurnId != nil else { return }
+        if let nestedTurnId, let topLevelTurnId, !nestedTurnId.utf8.elementsEqual(topLevelTurnId.utf8) { return }
+
+        providerTurnId = nestedTurnId ?? topLevelTurnId
+        turnStartAcknowledged = true
+    }
+
+    private static func validProviderId(_ value: Any?) -> String? {
+        guard let id = value as? String, !id.isEmpty, id.utf8.count <= 512,
+              id.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
+        return id
+    }
+
+    private func matchesUsageScope(_ params: [String: Any], completionTurnId: Any? = nil) -> Bool {
+        let threadId = params["threadId"]
+        let turnId = params["turnId"]
+        // Thread identifiers are opaque. Compare their original bytes, including spaces.
+        if let threadId {
+            guard let id = threadId as? String, !id.isEmpty, matchesProviderThread(params) else { return false }
+        }
+        // Legacy servers can report only the thread. Require a confirmed turn ID
+        // when the thread is omitted, and check every identifier the frame supplies.
+        guard turnStartAcknowledged, threadId != nil || turnId != nil || completionTurnId != nil,
+              turnId == nil || matchesProviderTurn(turnId),
+              completionTurnId == nil || matchesProviderTurn(completionTurnId) else { return false }
+        return true
+    }
+
     @discardableResult
     private func sendServerReply(id: Any, key: String, payload: [String: Any]) async -> Bool {
         let response: [String: Any] = ["jsonrpc": "2.0", "id": id, key: payload]
@@ -904,6 +940,7 @@ private actor CodexRpcCoordinator {
             }
 
         case "thread/tokenUsage/updated":
+            guard matchesUsageScope(params) else { return }
             let tokenUsage = params["tokenUsage"] as? [String: Any]
             let usageSource = (tokenUsage?["last"] as? [String: Any]) ?? (tokenUsage?["total"] as? [String: Any])
             if let usageSource {
@@ -918,7 +955,8 @@ private actor CodexRpcCoordinator {
         case "turn/completed":
             let turnObj = (params["turn"] as? [String: Any]) ?? [:]
             let status = (turnObj["status"] as? String) ?? "completed"
-            if let usage = turnObj["usage"] as? [String: Any] {
+            if matchesUsageScope(params, completionTurnId: turnObj["id"]),
+               let usage = turnObj["usage"] as? [String: Any] {
                 if let input = (usage["inputTokens"] as? Int) ?? (usage["input_tokens"] as? Int) {
                     trackedInputTokens = input
                 }

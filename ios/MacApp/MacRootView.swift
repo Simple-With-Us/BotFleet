@@ -2400,6 +2400,10 @@ struct MacMessageBubbleView: View {
                         .padding(.horizontal, 13)
                         .accessibilityLabel("Dispatched Model \(selection.model), Engine Instance \(selection.instanceId)")
                 }
+                if let timing = message.replyTiming {
+                    ReplyTimingView(timing: timing)
+                        .padding(.horizontal, 13)
+                }
                 if let reference = MacSavedRecording(message: message, target: target) {
                     MacSavedRecordingRow(reference: reference)
                         .padding(.horizontal, isUser ? 11 : 13)
