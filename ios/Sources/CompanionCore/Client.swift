@@ -892,6 +892,54 @@ public struct CompanionClient: Sendable {
         )
     }
 
+    /// Fetch the active path in its structured format so the Mac can apply
+    /// the same readable export projection on either host. Raw hosted data
+    /// and the server's filename are never written to disk.
+    public func exportConversation(
+        for target: MacComposerTarget, botName: String?, expectedLeafID: String? = nil,
+        format: NativeConversationTranscriptExport.Format
+    ) async throws -> TranscriptExport {
+        typealias ExportError = NativeConversationTranscriptExport.ExportError
+        let origin: URL
+        switch target.address.host {
+        case .thisMac(let value), .server(_, _, let value): origin = value
+        case .nativeThisMac: throw ExportError.unavailable
+        }
+        guard ConversationImage.isRouteID(target.threadId) else { throw ExportError.unavailable }
+        try Task.checkCancellation()
+        var request = try makeRequest("GET", "/api/threads/\(target.threadId)/export",
+                                      query: [URLQueryItem(name: "format", value: "json")])
+        guard let url = request.url, try HostOrigin(origin.absoluteString).contains(url) else {
+            throw SavedHostError.differentOrigin
+        }
+        request.timeoutInterval = 120
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirectPolicy())
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw SavedHostError.differentOrigin }
+        guard http.statusCode == 200 else { throw ExportError.unavailable }
+        guard http.mimeType == "application/json", http.value(forHTTPHeaderField: "Content-Range") == nil else {
+            throw ExportError.incomplete
+        }
+        let maxBytes = 64 * 1_024 * 1_024
+        guard http.expectedContentLength <= Int64(maxBytes) else { throw ExportError.tooLarge }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < maxBytes else { throw ExportError.tooLarge }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        guard http.expectedContentLength < 0 || http.expectedContentLength == Int64(data.count) else {
+            throw ExportError.incomplete
+        }
+        return try await NativeConversationTranscriptExport.renderHosted(
+            data, threadId: target.threadId, botName: botName, expectedLeafID: expectedLeafID, format: format
+        )
+    }
+
     public func instances() async throws -> [Instance] {
         try await instanceList().instances
     }
@@ -1925,11 +1973,18 @@ public struct CompanionClient: Sendable {
         return data
     }
 
-    private final class NoRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    private final class NoRedirectPolicy: NSObject, URLSessionDataDelegate {
         func urlSession(
             _ session: URLSession, task: URLSessionTask,
             willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
             completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, willCacheResponse proposedResponse: CachedURLResponse,
+            completionHandler: @escaping (CachedURLResponse?) -> Void
         ) {
             completionHandler(nil)
         }

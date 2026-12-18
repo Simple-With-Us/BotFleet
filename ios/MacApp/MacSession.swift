@@ -83,22 +83,28 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             reconcileViewedThreadPick()
             reconcileComposerCapture()
             invalidateSkillReview()
+            invalidateConversationSave()
         }
     }
     @Published public var status: MacConnectionStatus = .disconnected {
-        didSet { invalidateSkillReview() }
+        didSet {
+            invalidateSkillReview()
+            invalidateConversationSave()
+        }
     }
     @Published public var selection: SidebarSelection? {
         didSet {
             reconcileWaitingThreadPin()
             reconcileComposerCapture()
             invalidateSkillReview()
+            invalidateConversationSave()
         }
     }
     @Published public var selectedThreadId: String? {
         didSet {
             reconcileComposerCapture()
             invalidateSkillReview()
+            invalidateConversationSave()
         }
     }
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
@@ -1638,8 +1644,94 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public private(set) var fleetActionNotice: String?
 
     /// True while an export waits on the harness or on the save panel, so
-    /// File's two export rows cannot run at once.
+    /// File's export actions cannot run at once.
     @Published public private(set) var isExporting = false
+    private var conversationSaveTarget: ComposerTarget?
+    private var conversationSaveLeafID: String?
+    private var conversationSaveTask: Task<Void, Never>?
+    #if os(macOS)
+    private var conversationSavePanel: NSSavePanel?
+    #endif
+
+    public var canSaveThisConversation: Bool {
+        !isExporting && savableConversationTarget != nil
+    }
+
+    private var savableConversationTarget: ComposerTarget? {
+        guard let target = composerTarget, status.isConnected,
+              NativeConversationTranscriptExport.isOwned(target, in: state) else { return nil }
+        if target.address.host == .nativeThisMac {
+            return nativeStore != nil && nativeChat != nil ? target : nil
+        }
+        return transcriptHarness(for: target) != nil ? target : nil
+    }
+
+    private func isConversationSaveCurrent(_ target: ComposerTarget) -> Bool {
+        conversationSaveTarget == target && savableConversationTarget == target
+            && currentLeafID(for: target).map { Data($0.utf8) } == conversationSaveLeafID.map { Data($0.utf8) }
+    }
+
+    private func currentLeafID(for target: ComposerTarget) -> String? {
+        guard state.conversationBranchesSupported, let bot = activeBot,
+              bot.threadId.utf8.elementsEqual(target.threadId.utf8) else { return nil }
+        return bot.activeLeafId
+    }
+
+    private func invalidateConversationSave() {
+        guard let target = conversationSaveTarget, !isConversationSaveCurrent(target) else { return }
+        conversationSaveTarget = nil
+        conversationSaveTask?.cancel()
+        #if os(macOS)
+        conversationSavePanel?.cancel(nil)
+        #endif
+    }
+
+    public func saveThisConversation(_ format: NativeConversationTranscriptExport.Format) {
+        guard !isExporting, let target = savableConversationTarget else { return }
+        conversationSaveTarget = target
+        conversationSaveLeafID = currentLeafID(for: target)
+        isExporting = true
+        fleetActionErrorMessage = nil
+        conversationSaveTask = Task { [weak self] in
+            guard let self else { return }
+            await self.saveConversation(target, format: format)
+        }
+    }
+
+    private func saveConversation(_ target: ComposerTarget, format: NativeConversationTranscriptExport.Format) async {
+        defer {
+            conversationSaveTarget = nil
+            conversationSaveLeafID = nil
+            conversationSaveTask = nil
+            isExporting = false
+        }
+        guard !Task.isCancelled, isConversationSaveCurrent(target) else { return }
+        do {
+            let file: TranscriptExport
+            if target.address.host == .nativeThisMac, let nativeStore {
+                file = try await NativeConversationTranscriptExport.export(database: nativeStore, for: target, format: format)
+            } else if let client = transcriptHarness(for: target) {
+                file = try await client.exportConversation(
+                    for: target, botName: activeBot?.name, expectedLeafID: conversationSaveLeafID, format: format
+                )
+            } else {
+                throw NativeConversationTranscriptExport.ExportError.unavailable
+            }
+            guard !Task.isCancelled, isConversationSaveCurrent(target) else { return }
+            let type: UTType = format == .json ? .json : Self.markdownType
+            guard try await save(file.data, name: file.filename, type: type, forConversation: target) else { return }
+            if isConversationSaveCurrent(target) { fleetActionNotice = "Conversation saved." }
+        } catch {
+            guard !Task.isCancelled, isConversationSaveCurrent(target) else { return }
+            if let error = error as? NativeConversationTranscriptExport.ExportError {
+                fleetActionErrorMessage = error.errorDescription
+            } else if error is CocoaError {
+                fleetActionErrorMessage = "The file couldn’t be written.\u{00A0} Choose a writable location and try again."
+            } else {
+                fleetActionErrorMessage = "Couldn’t save this conversation."
+            }
+        }
+    }
 
     /// Whether File's exports can run now.  Both read what this computer
     /// holds, every bot and every conversation.  The harness answers both
@@ -1741,9 +1833,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     /// Asks where to save `contents` and writes it there, as a sheet on the
     /// window while the window is on screen and as a panel of its own
     /// otherwise.  False when the panel was cancelled, which is not a failure.
-    private func save(_ contents: Data, name: String, type: UTType) async throws -> Bool {
+    private func save(
+        _ contents: Data, name: String, type: UTType, forConversation target: ComposerTarget? = nil
+    ) async throws -> Bool {
         #if os(macOS)
+        if let target, Task.isCancelled || !isConversationSaveCurrent(target) { return false }
         let panel = NSSavePanel()
+        if target != nil { conversationSavePanel = panel }
+        defer {
+            if conversationSavePanel === panel { conversationSavePanel = nil }
+        }
         panel.nameFieldStringValue = name
         panel.allowedContentTypes = [type]
         panel.canCreateDirectories = true
@@ -1762,6 +1861,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             }
         }
         guard response == .OK, let url = panel.url else { return false }
+        if let target, Task.isCancelled || !isConversationSaveCurrent(target) { return false }
         try contents.write(to: url, options: .atomic)
         return true
         #else
@@ -2913,6 +3013,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        invalidateConversationSave()
         skillReview = nil
         reconcileComposerCapture()
         applySidebarPreferences(MacSidebarPreferences())
