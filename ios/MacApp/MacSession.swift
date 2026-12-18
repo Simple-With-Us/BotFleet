@@ -4734,12 +4734,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func presentNewBot() {
         guard canManageBots, !isCreatingBot else { return }
-        botEditor = MacBotEditorTarget(generation: connectionGeneration, bot: nil)
+        botEditor = MacBotEditorTarget(generation: connectionGeneration, isNative: nativeChat != nil, bot: nil)
     }
 
     func presentBotSettings(_ bot: Bot) {
         guard canManageBots, let current = state.bots.first(where: { $0.id == bot.id }) else { return }
-        botEditor = MacBotEditorTarget(generation: connectionGeneration, bot: current)
+        botEditor = MacBotEditorTarget(generation: connectionGeneration, isNative: nativeChat != nil, bot: current)
+    }
+
+    func canEditNativeModel(_ target: MacBotEditorTarget) async -> Bool {
+        guard target.isNative, connectionGeneration == target.generation,
+              let nativeChat, let bot = target.bot else { return false }
+        let editable = await nativeChat.canEditModel(botId: bot.id)
+        return editable && connectionGeneration == target.generation && status.isConnected
     }
 
     func confirmDeleteBot(_ bot: Bot) {
@@ -4773,6 +4780,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     func saveBotSettings(_ patch: BotProfilePatch, target: MacBotEditorTarget) async throws {
         try requireBotConnection(target.generation)
+        guard target.isNative == (nativeChat != nil) else { throw MacBotActionError.connectionChanged }
         guard let bot = target.bot, state.bots.contains(where: {
             $0.id.utf8.elementsEqual(bot.id.utf8) && $0.threadId.utf8.elementsEqual(bot.threadId.utf8)
         }) else {

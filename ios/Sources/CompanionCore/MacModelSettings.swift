@@ -9,6 +9,20 @@ import Foundation
 
 /// The rules for one bot's model settings.
 public enum MacModelSettings {
+    /// A native turn uses its registered engine.  A model edit keeps the
+    /// engine, limits and fallbacks already stored on that bot.
+    public static func nativeSelection(_ model: String, from stored: ModelSelection) -> ModelSelection? {
+        let value = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !value.hasPrefix("-"), value.utf8.count <= 256,
+              !value.unicodeScalars.contains(where: {
+                  CharacterSet.controlCharacters.union(.whitespacesAndNewlines).contains($0)
+              }) else { return nil }
+        var result = stored
+        result.model = value
+        if value != stored.model { result.latest = nil }
+        return result
+    }
+
     /// The most fallback models a bot may be given,  the same number the
     /// harness allows (`shared/model-limits.ts`).
     public static let maximumFallbacks = 3

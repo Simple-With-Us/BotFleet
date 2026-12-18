@@ -893,20 +893,25 @@ public actor DatabaseService {
         guard (patch.title?.utf16.count ?? 0) <= 200, (patch.description?.utf16.count ?? 0) <= 4_000 else {
             throw NativeDesktopBotManagementError.profileTooLong
         }
-        // The model the bot runs on is part of what the window may edit, and
-        // the native runtime reads it from the same record, so a bot may
-        // only be given a selection that names an engine and a model.
+        // Changing drivers also changes how credentials are resolved.  The
+        // window can change only the model on the engine already registered.
         if let selection = patch.modelSelection {
-            let instanceId = selection.instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
-            let model = selection.model.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !instanceId.isEmpty, !model.isEmpty else {
+            guard let record = try loadBot(id: id),
+                  let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
+                  bot.id.utf8.elementsEqual(id.utf8),
+                  selection.instanceId.utf8.elementsEqual(bot.modelSelection.instanceId.utf8),
+                  MacModelSettings.nativeSelection(selection.model, from: bot.modelSelection) == selection else {
                 throw NativeDesktopBotManagementError.invalidModelSelection
             }
         }
         let changed = try executeBotMutation("""
             UPDATE bots SET
                 name = COALESCE(json_extract(?2, '$.name'), name),
-                raw_json = json_patch(raw_json, ?2)
+                raw_json = json_patch(
+                    CASE WHEN json_type(?2, '$.modelSelection') = 'object'
+                         THEN json_remove(raw_json, '$.modelSelection.latest')
+                         ELSE raw_json END, ?2
+                )
             WHERE id = ?1 AND json_extract(raw_json, '$.id') = id;
             """, id: id, patch: String(decoding: encoded, as: UTF8.self))
         guard changed == 1 else { throw DatabaseError.notFound }
