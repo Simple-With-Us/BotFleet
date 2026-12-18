@@ -1325,8 +1325,24 @@ public actor DatabaseService {
         return updated
     }
 
-    func updateDesktopBotProfile(id: String, patch: BotProfilePatch) throws {
-        try writeDesktopBotProfile(id: id, patch: patch, paired: false)
+    func updateDesktopBotProfile(
+        id: String, patch: BotProfilePatch, backupEdit: NativeCodexBackupEdit? = nil
+    ) throws {
+        if let backupEdit {
+            // Reserve the writer before comparing the saved list. Updating a
+            // profile and its array must be one all-or-nothing operation.
+            try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                try Task.checkCancellation()
+                try writeDesktopBotProfile(id: id, patch: patch, paired: false, backupEdit: backupEdit)
+                try execute(sql: "COMMIT;")
+            } catch {
+                try? execute(sql: "ROLLBACK;")
+                throw error
+            }
+        } else {
+            try writeDesktopBotProfile(id: id, patch: patch, paired: false)
+        }
         if let record = try? loadBot(id: id),
            let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
            record.id.utf8.elementsEqual(bot.id.utf8) {
@@ -1337,7 +1353,14 @@ public actor DatabaseService {
     /// Apply only the supplied display fields to the current raw record.  Keeping
     /// this as an UPDATE preserves unknown harness settings and cannot recreate
     /// a bot that a concurrent delete has removed.
-    private func writeDesktopBotProfile(id: String, patch: BotProfilePatch, paired: Bool) throws {
+    private func writeDesktopBotProfile(
+        id: String, patch: BotProfilePatch, paired: Bool, backupEdit: NativeCodexBackupEdit? = nil
+    ) throws {
+        if let backupEdit {
+            guard !paired, patch.modelSelection == backupEdit.selection else {
+                throw NativeDesktopBotManagementError.invalidModelSelection
+            }
+        }
         var encoded = try JSONEncoder().encode(patch)
         let fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
         var editable: Set<String> = ["name", "title", "description", "notifications", "avatarCrop"]
@@ -1359,14 +1382,33 @@ public actor DatabaseService {
             guard let record = try loadBot(id: id),
                   let bot = try? JSONDecoder().decode(Bot.self, from: Data(record.rawJSON.utf8)),
                   bot.id.utf8.elementsEqual(id.utf8),
-                  selection.instanceId.utf8.elementsEqual(bot.modelSelection.instanceId.utf8),
-                  MacModelSettings.nativeSelection(selection.model, from: bot.modelSelection) == selection else {
+                  selection.instanceId.utf8.elementsEqual(bot.modelSelection.instanceId.utf8) else {
                 throw NativeDesktopBotManagementError.invalidModelSelection
             }
-            // JSON Merge Patch replaces whole arrays.  Do not round-trip the
-            // stored fallbacks, which may contain fields from a newer server.
             var changes = fields
             var model: [String: Any] = ["model": selection.model]
+            if let backupEdit {
+                guard try backupEdit.matchesStored(bot, thread: record.threadId, rawJSON: record.rawJSON) else {
+                    throw NativeDesktopBotManagementError.invalidModelSelection
+                }
+                try requireWritableDesktopThread(botId: id, threadId: bot.threadId)
+                if let slots = backupEdit.selection.fallbacks {
+                    model["fallbacks"] = slots.map { ["instanceId": $0.instanceId, "model": $0.model] }
+                } else {
+                    model["fallbacks"] = NSNull()
+                }
+            } else {
+                // A primary-only change must leave imported fallback options intact.
+                if NativeCodexBackupEdit.canEdit(bot), let slots = bot.modelSelection.fallbacks, !slots.isEmpty,
+                   NativeCodexBackupEdit.validationMessage(
+                       bot: bot, primaryModel: selection.model, models: slots.map(\.model)
+                   ) != nil {
+                    throw NativeDesktopBotManagementError.invalidModelSelection
+                }
+                guard MacModelSettings.nativeSelection(selection.model, from: bot.modelSelection) == selection else {
+                    throw NativeDesktopBotManagementError.invalidModelSelection
+                }
+            }
             if selection.latest == nil { model["latest"] = NSNull() }
             changes["modelSelection"] = model
             encoded = try JSONSerialization.data(withJSONObject: changes)

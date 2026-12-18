@@ -99,16 +99,26 @@ public actor NativeDesktopChatService {
         self.engineSwitch = engineSwitch
     }
 
-    func updateProfile(botId: String, patch: BotProfilePatch) async throws {
+    func updateProfile(
+        botId: String, patch: BotProfilePatch, backupEdit: NativeCodexBackupEdit? = nil
+    ) async throws {
         // Imported bots can have readable profiles and histories even when their
         // engine has no native driver.  A registered bot keeps its runtime fence.
         guard await executionContext.registeredProfile(forBotId: botId) != nil else {
-            guard patch.modelSelection == nil else { throw NativeDesktopBotManagementError.invalidModelSelection }
+            guard patch.modelSelection == nil, backupEdit == nil else {
+                throw NativeDesktopBotManagementError.invalidModelSelection
+            }
             try await database.updateDesktopBotProfile(id: botId, patch: patch)
             return
         }
         let work = try await beginNativeWork(botId: botId)
         do {
+            if let backupEdit {
+                guard let current = await executionContext.registeredProfile(forBotId: botId),
+                      backupEdit.matches(current), backupEdit.selection == patch.modelSelection else {
+                    throw NativeDesktopBotManagementError.invalidModelSelection
+                }
+            }
             if let selection = patch.modelSelection {
                 guard let engine = MacBotProfileDerivation.matrixEngine(forInstanceId: selection.instanceId) else {
                     throw NativeDesktopBotManagementError.invalidModelSelection
@@ -116,7 +126,7 @@ public actor NativeDesktopChatService {
                 try await executionContext.changeModel(
                     for: botId, engineID: engine.rawValue, to: selection.model
                 ) { [database] in
-                    try await database.updateDesktopBotProfile(id: botId, patch: patch)
+                    try await database.updateDesktopBotProfile(id: botId, patch: patch, backupEdit: backupEdit)
                 }
             } else {
                 try await database.updateDesktopBotProfile(id: botId, patch: patch)

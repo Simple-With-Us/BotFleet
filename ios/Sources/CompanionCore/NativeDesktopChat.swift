@@ -358,9 +358,11 @@ public struct NativeDesktopChat: Sendable {
     }
 
     /// Model edits wait for startup registration before updating the active profile.
-    public func updateProfile(botId: String, patch: BotProfilePatch) async throws -> Bot {
-        if patch.modelSelection != nil { _ = await registration() }
-        try await service.updateProfile(botId: botId, patch: patch)
+    public func updateProfile(
+        botId: String, patch: BotProfilePatch, backupEdit: NativeCodexBackupEdit? = nil
+    ) async throws -> Bot {
+        if patch.modelSelection != nil || backupEdit != nil { _ = await registration() }
+        try await service.updateProfile(botId: botId, patch: patch, backupEdit: backupEdit)
         guard var bot = try await source.snapshot().fleet.bots.first(where: { $0.id == botId }) else {
             throw DatabaseError.notFound
         }

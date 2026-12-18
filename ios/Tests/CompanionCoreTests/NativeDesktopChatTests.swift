@@ -1306,6 +1306,47 @@ struct NativeDesktopChatTests {
         #expect(inputs.first?.modelId == "next-model")
     }
 
+    @Test("Local backup settings require a matching registration and leave ordinary sends on the primary")
+    func localBackupEditorRegistrationAndOrdinarySend() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let raw = Self.botJSON(id: "bot-a", threadId: "thread-a")
+            .replacingOccurrences(of: #""instanceId":"claude","model":"sonnet""#,
+                                  with: #""instanceId":"codex","model":"gpt-6-sol""#)
+        try await fixture.database.upsertBot(StoredBotRecord(
+            id: "bot-a", name: "bot-a", threadId: "thread-a", createdAt: 1, rawJSON: raw
+        ))
+        let bot = try JSONDecoder().decode(Bot.self, from: Data(raw.utf8))
+        let edit = try #require(NativeCodexBackupEdit(
+            bot: bot, primaryModel: "gpt-6.2-sol", models: ["gpt-6-luna"]
+        ))
+        let patch = BotProfilePatch(name: "With backup", modelSelection: edit.selection)
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+            _ = try await chat.updateProfile(botId: bot.id, patch: patch, backupEdit: edit)
+        }
+        let driver = ChatFixtureEngine(engineId: "codex")
+        try await fixture.runtime.registerBot(
+            MacBotExecutionProfile(id: bot.id, threadId: bot.threadId, engineId: "codex", modelId: "gpt-6-sol"),
+            driver: driver
+        )
+        let saved = try await chat.updateProfile(botId: bot.id, patch: patch, backupEdit: edit)
+        #expect(saved.modelSelection == edit.selection)
+        var collision = saved.modelSelection
+        collision.model = "gpt-6-luna"
+        let conflicting = BotProfilePatch(modelSelection: collision)
+        await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+            _ = try await chat.updateProfile(botId: bot.id, patch: conflicting)
+        }
+        await #expect(throws: NativeDesktopBotManagementError.invalidModelSelection) {
+            _ = try await chat.updateProfile(botId: bot.id, patch: patch, backupEdit: edit)
+        }
+        for await _ in try await chat.send(botId: bot.id, threadId: bot.threadId, text: "Which model?") {}
+        let attempts = await driver.inputs
+        #expect(attempts.map(\.modelId) == ["gpt-6.2-sol"])
+    }
+
     @Test func nativeModelEditPreservesStoredLimitsAndClearsFloatingSelection() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
@@ -1629,7 +1670,8 @@ private actor MacBackupFixtureEngine: EngineDriver {
 
 private actor ChatFixtureEngine: EngineDriver {
     static let id = EngineMatrixID.claude.rawValue
-    nonisolated let engineId = ChatFixtureEngine.id
+    nonisolated let engineId: String
+    init(engineId: String = ChatFixtureEngine.id) { self.engineId = engineId }
     private(set) var inputs: [TurnInput] = []
     private(set) var boundPresets: [Bool] = []
     private(set) var cancelledThreads: [String] = []
