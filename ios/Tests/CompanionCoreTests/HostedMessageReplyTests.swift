@@ -115,6 +115,14 @@ final class HostedMessageReplyTests: XCTestCase {
         XCTAssertFalse(reply.preview.contains("sk-test-secret123"))
     }
 
+    func testFormattingCannotHideAnAssignmentFromTheExcerpt() throws {
+        let value = String(repeating: "123", count: 10)
+        let (bot, state, source, _) = try fixture(text: "**API_TOKEN**=" + value)
+        let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))
+        XCTAssertFalse(reply.preview.contains(value))
+        XCTAssertTrue(reply.preview.contains("redacted"))
+    }
+
     func testSendReplyUsesScopedIdempotentWireBody() async throws {
         let (bot, state, source, _) = try fixture()
         let reply = try XCTUnwrap(HostedMessageReply(bot: bot, message: source, state: state))

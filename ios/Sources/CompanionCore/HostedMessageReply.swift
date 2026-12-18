@@ -7,7 +7,6 @@ public struct HostedMessageReply: Identifiable, Hashable, Sendable {
     public let threadID: String
     public let sourceID: String
     public let leafID: String
-    public let preview: String
     public var id: String { [botID, threadID, sourceID, leafID].joined(separator: ":") }
     private let sourceBytes: Data
     private let timestamp: Double
@@ -26,10 +25,16 @@ public struct HostedMessageReply: Identifiable, Hashable, Sendable {
         sourceBytes = Data(text.utf8)
         timestamp = row.at
         role = row.role
+    }
+
+    /// Build the excerpt when the sheet opens, outside the transcript row loop.
+    public var preview: String {
+        let text = String(decoding: sourceBytes, as: UTF8.self)
         // Text(verbatim:) displays plain text, so never interpret links or
         // strip markup after the final redaction. Redact before truncating.
         let redacted = Redact.redactSecretsInText(text)
-        let flattened = redacted.unicodeScalars.split { scalar in
+        let plain = redacted.replacingOccurrences(of: #"\*\*|__|~~|\x60"#, with: "", options: .regularExpression)
+        let flattened = plain.unicodeScalars.split { scalar in
             CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar.properties.generalCategory == .control
                 || (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
         }.map(String.init).joined(separator: " ")
@@ -39,7 +44,7 @@ public struct HostedMessageReply: Identifiable, Hashable, Sendable {
             guard prefix.utf8.count + character.utf8.count <= 480 else { break }
             prefix.append(character)
         }
-        preview = prefix.isEmpty ? "Message" : prefix + (prefix.utf8.count < cleaned.utf8.count ? "…" : "")
+        return prefix.isEmpty ? "Message" : prefix + (prefix.utf8.count < cleaned.utf8.count ? "…" : "")
     }
 
     public func isCurrent(bot: Bot, state: CompanionState) -> Bool {
