@@ -22,6 +22,7 @@ import { VPS_DEFAULT_CPUS, VPS_DEFAULT_MEMORY_GIB } from "./config.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
 import { disableFakeVault, enableFakeVault, fakeVaultAvailable, startFakeInfisicalVault, vaultEnv, type FakeInfisicalVault } from "./testing/fake-infisical-vault.ts";
 import { DOOMED_FAILURE_THRESHOLD } from "./doomed-dispatch.ts";
+import type { RoutineRun } from "./routines.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(SERVER_DIR, "..");
@@ -3820,6 +3821,122 @@ describe("harness HTTP API", () => {
       expect((await api("PATCH", "/api/instances/quota", { enabled: false })).status).toBe(200);
     }
   }, 30_000);
+
+  it("cancels only the routine run selected by an exact current receipt", async () => {
+    const botIds: string[] = [];
+    const routineIds: string[] = [];
+    const runIds: string[] = [];
+    const getRun = async (id: string): Promise<RoutineRun | undefined> => {
+      const listed = await api("GET", "/api/routines");
+      expect(listed.status).toBe(200);
+      // SAFETY: this harness endpoint returns the public routine run rows.
+      return (listed.body.runs as RoutineRun[]).find((run) => run.id === id);
+    };
+    const selectRun = (run: RoutineRun) => {
+      const { id, botId, routineId, createdAt, scheduledFor, runOn, status, threadId, startedAt } = run;
+      return { id, botId, routineId, createdAt, scheduledFor, runOn, status, threadId, startedAt };
+    };
+    const runNow = async (routineId: string): Promise<string> => {
+      const response = await api("POST", `/api/routines/${routineId}/run`, {});
+      expect(response.status).toBe(201);
+      const id: string = response.body.run.id;
+      runIds.push(id);
+      return id;
+    };
+    const isBusy = async (botId: string): Promise<boolean | undefined> => {
+      const { body } = await api("GET", "/api/bots?messages=0");
+      return body.bots.find((bot: { id: string }) => bot.id === botId)?.busy;
+    };
+
+    try {
+      const instances = (await api("GET", "/api/instances")).body.instances;
+      const fixtures: Array<{ botId: string; routineId: string; runId: string }> = [];
+      for (const instanceId of ["claude", "claude2"]) {
+        const instance = instances.find((candidate: { instanceId: string }) => candidate.instanceId === instanceId);
+        const createdBot = await api("POST", "/api/bots");
+        const botId: string = createdBot.body.bot.id;
+        botIds.push(botId);
+        expect((await api("PATCH", `/api/bots/${botId}`, {
+          modelSelection: { instanceId, model: instance.models.default },
+        })).status).toBe(200);
+
+        const prompt = `Hold the selected-run fixture for ${botId}`;
+        const createdRoutine = await api("POST", "/api/routines", {
+          name: "Selected Run Fixture",
+          prompt,
+          botId,
+          runOn: "bot",
+          enabled: false,
+          schedule: { type: "daily", time: "10:00", weekdays: [1] },
+        });
+        expect(createdRoutine.status).toBe(201);
+        const routineId: string = createdRoutine.body.routine.id;
+        routineIds.push(routineId);
+        const runId = await runNow(routineId);
+        await expect.poll(async () => getRun(runId), { timeout: winSettleMs(5_000) }).toMatchObject({
+          status: "running", startedAt: expect.any(Number), threadId: expect.any(String),
+        });
+        // The fake CLI writes the dump after it receives the routine's prompt.
+        await expect.poll(() => {
+          if (!existsSync(fakeClaudeDump)) return false;
+          const dump = JSON.parse(readFileSync(fakeClaudeDump, "utf8"));
+          return JSON.stringify(dump.prompt).includes(prompt);
+        }, { timeout: winSettleMs(5_000) }).toBe(true);
+        fixtures.push({ botId, routineId, runId });
+      }
+
+      const [target, other] = fixtures;
+      const expectedRun = selectRun((await getRun(target.runId))!);
+      const otherRun = selectRun((await getRun(other.runId))!);
+      const targetPath = `/api/routine-runs/${target.runId}/cancel-selected`;
+      for (const malformed of [
+        {},
+        { expectedRun: { ...expectedRun, scheduledFor: undefined } },
+        { expectedRun: { ...expectedRun, finishedAt: Date.now() } },
+        { expectedRun, extra: true },
+        { expectedRun: { ...expectedRun, id: otherRun.id } },
+      ]) {
+        expect((await api("POST", targetPath, malformed)).status).toBe(400);
+      }
+      for (const stale of [
+        { ...expectedRun, startedAt: expectedRun.startedAt! - 1 },
+        { ...expectedRun, threadId: otherRun.threadId },
+        { ...expectedRun, botId: otherRun.botId },
+        { ...expectedRun, routineId: otherRun.routineId },
+        { ...expectedRun, createdAt: expectedRun.createdAt - 1 },
+        { ...expectedRun, scheduledFor: expectedRun.scheduledFor - 1 },
+      ]) {
+        expect((await api("POST", targetPath, { expectedRun: stale })).status).toBe(409);
+      }
+      expect(await getRun(target.runId)).toMatchObject(expectedRun);
+      expect(await isBusy(target.botId)).toBe(true);
+
+      const queuedId = await runNow(target.routineId);
+      const queued = selectRun((await getRun(queuedId))!);
+      expect(queued.status).toBe("queued");
+      const cancelledQueue = await api("POST", `/api/routine-runs/${queuedId}/cancel-selected`, { expectedRun: queued });
+      expect(cancelledQueue.status).toBe(200);
+      expect(cancelledQueue.body.run).toMatchObject({ id: queuedId, status: "cancelled", finishedAt: expect.any(Number) });
+      expect(await getRun(target.runId)).toMatchObject(expectedRun);
+      expect(await isBusy(target.botId)).toBe(true);
+
+      const cancelledTarget = await api("POST", targetPath, { expectedRun });
+      expect(cancelledTarget.status).toBe(200);
+      expect(cancelledTarget.body.run).toMatchObject({ id: target.runId, status: "cancelled", finishedAt: expect.any(Number) });
+      await expect.poll(() => isBusy(target.botId), { timeout: winSettleMs(5_000) }).toBe(false);
+      expect((await api("POST", targetPath, { expectedRun })).status).toBe(409);
+      expect(await getRun(target.runId)).toMatchObject(cancelledTarget.body.run);
+      expect(await getRun(other.runId)).toMatchObject(otherRun);
+      expect(await isBusy(other.botId)).toBe(true);
+    } finally {
+      for (const runId of runIds.reverse()) await api("POST", `/api/routine-runs/${runId}/cancel`);
+      for (const routineId of routineIds) await api("DELETE", `/api/routines/${routineId}`);
+      for (const botId of botIds) {
+        await api("POST", `/api/bots/${botId}/interrupt`, {});
+        await api("DELETE", `/api/bots/${botId}`);
+      }
+    }
+  }, 45_000);
 
   it("keeps routine receipts queued when the primary model is cooling with no viable fallback", async () => {
     expect((await api("PATCH", "/api/instances/quota", { enabled: true })).status).toBe(200);

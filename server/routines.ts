@@ -112,6 +112,28 @@ export type RoutineRunStatus =
   | "cancelled"
   | "missed";
 
+export const selectedRunCancellationSchema = z.strictObject({
+  expectedRun: z.strictObject({
+    id: z.string().regex(/^[\w-]{1,128}$/),
+    botId: z.string().min(1).max(128),
+    routineId: z.string().min(1).max(512),
+    createdAt: z.number().finite(),
+    scheduledFor: z.number().finite(),
+    runOn: z.enum(["bot", "cloud"]),
+    status: z.enum(["queued", "running", "waiting"]),
+    threadId: z.string().min(1).max(512).optional(),
+    startedAt: z.number().finite().optional(),
+  }),
+});
+export type SelectedRunCancellation = z.infer<typeof selectedRunCancellationSchema>;
+
+export function matchesSelectedRun(run: RoutineRun, { expectedRun }: SelectedRunCancellation): boolean {
+  return run.id === expectedRun.id && run.botId === expectedRun.botId && run.routineId === expectedRun.routineId &&
+    run.createdAt === expectedRun.createdAt && run.scheduledFor === expectedRun.scheduledFor &&
+    run.runOn === expectedRun.runOn && run.status === expectedRun.status &&
+    run.threadId === expectedRun.threadId && run.startedAt === expectedRun.startedAt;
+}
+
 export interface Routine {
   id: string;
   name: string;
@@ -1349,6 +1371,40 @@ export class RoutineManager {
       changed = true;
     }
     if (changed) this.save();
+  }
+
+  /** A combined or ambiguous receipt never authorizes cancelling the whole batch. */
+  private individualRun(id: string): RoutineRun | null {
+    if (this.passive) return null;
+    let selected: RoutineRun | undefined;
+    for (const run of this.runs) {
+      if (run.coalescedInto === id) return null;
+      if (run.id !== id) continue;
+      if (selected || run.coalescedInto !== undefined) return null;
+      selected = run;
+    }
+    return selected ?? null;
+  }
+
+  selectedRun(id: string): RoutineRun | null {
+    const run = this.individualRun(id);
+    return run && ["queued", "running", "waiting"].includes(run.status) ? structuredClone(run) : null;
+  }
+
+  cancelSelectedQueuedRun(id: string): RoutineRun | null {
+    const run = this.individualRun(id);
+    if (!run || run.status !== "queued") return null;
+    // Never interrupt the old thread ID a requeued run can still carry.
+    this.markRunCancelled(run);
+    queueMicrotask(() => void this.tick());
+    return structuredClone(run);
+  }
+
+  selectedCancellationReceipt(selection: SelectedRunCancellation): RoutineRun | null {
+    const run = this.individualRun(selection.expectedRun.id);
+    if (!run || run.status !== "cancelled" || run.finishedAt === undefined) return null;
+    return matchesSelectedRun({ ...run, status: selection.expectedRun.status }, selection)
+      ? structuredClone(run) : null;
   }
 
   async cancelRun(id: string): Promise<RoutineRun | null> {

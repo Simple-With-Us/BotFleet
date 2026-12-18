@@ -664,7 +664,10 @@ import type { ToolPolicy } from "./tool-policy.ts";
 import { findRecallCli, recallAvailableForTurn, recallStatus } from "./recall-transport.ts";
 import * as vps from "./vps-computer.ts";
 import { isSharedVpsMode } from "./vps-shared-session.ts";
-import { DEFAULT_WEBHOOK_HOT_DEFER_MS, RoutineManager, type RoutineRun, type RoutineRunOn, type RoutineRunTrigger } from "./routines.ts";
+import {
+  DEFAULT_WEBHOOK_HOT_DEFER_MS, RoutineManager, matchesSelectedRun, selectedRunCancellationSchema,
+  type RoutineRun, type RoutineRunOn, type RoutineRunTrigger,
+} from "./routines.ts";
 import {
   automationRolloverCaps,
   shouldRolloverAutomationThread,
@@ -4228,6 +4231,7 @@ async function interruptBotThread(
   bot: BotRecord,
   threadId: string,
   expectedQueueIds?: readonly string[],
+  expectedRoutineRunId?: string,
 ): Promise<InterruptBotOutcome> {
   const busyGroup = store.groups.find((group) => group.busyBotId === bot.id);
   if ((busyGroup?.threadId ?? bot.inflightThreadId ?? bot.threadId) !== threadId) {
@@ -4263,11 +4267,17 @@ async function interruptBotThread(
     // Cancel only the scheduler receipt attached to the original dispatch.
     // The scheduler does not call the provider in this path.
     const routineRunId = owner?.routineRunId ?? pending?.routineRunId;
+    if (expectedRoutineRunId !== undefined && (busyGroup || routineRunId !== expectedRoutineRunId)) {
+      return { ok: false, status: 409, error: "This routine no longer owns the active turn." };
+    }
     if (routineRunId && routines?.cancelRunForScopedStop(routineRunId, bot.id, threadId)) cancelledRuns = 1;
+    if (expectedRoutineRunId !== undefined && cancelledRuns !== 1) {
+      return { ok: false, status: 409, error: "The selected run is no longer active." };
+    }
     if (owner && !hasSession) owner.stoppedBeforeLaunch = true;
     latchBotStop(bot.id, threadId);
     closeOpenApprovals(threadId);
-    jobHost?.stopThread(bot.id, threadId);
+    if (expectedRoutineRunId === undefined) jobHost?.stopThread(bot.id, threadId);
     if (owner && instance && hasSession) {
       if (activeTurnOwners.forEvent(threadId, instance.instanceId)?.dispatchId !== owner.dispatchId) {
         return { ok: false, status: 409, error: "The running turn changed before it could be stopped." };
@@ -15013,6 +15023,35 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (!owner.success) return json(res, 400, { error: "Send botId and threadId." });
       const result = dropSideQuestion(sideQuestionDeps, sideQuestionEnd[1]!, owner.data);
       return json(res, result.status, result.body);
+    }
+    // A distinct path prevents older hosts from treating a scoped cancel as an unconditional one.
+    const selectedRunPath = path.match(/^\/api\/routine-runs\/([\w-]{1,128})\/cancel-selected$/);
+    if (selectedRunPath && method === "POST") {
+      const body = await readBody(req, 8 * 1024).catch(() => null);
+      const selection = selectedRunCancellationSchema.safeParse(body);
+      if (!selection.success || selection.data.expectedRun.id !== selectedRunPath[1]) {
+        return json(res, 400, { error: "Send the displayed routine run." });
+      }
+      const manager = routines!;
+      const current = manager.selectedRun(selectedRunPath[1]);
+      if (!current || !matchesSelectedRun(current, selection.data)) {
+        return json(res, 409, { error: "The run changed or shares work with another run.\u00A0 Refresh the run history." });
+      }
+      if (current.status === "queued") {
+        const run = manager.cancelSelectedQueuedRun(current.id);
+        return run ? json(res, 200, { run }) : json(res, 409, { error: "The run left the queue." });
+      }
+      const bot = store.bot(current.botId);
+      if (!bot || !current.threadId || current.startedAt === undefined) {
+        return json(res, 409, { error: "The current dispatch could not be identified." });
+      }
+      const outcome = await interruptBotThread(bot, current.threadId, undefined, current.id);
+      if (!outcome.ok) return json(res, outcome.status, { error: outcome.error });
+      if (outcome.refused || !outcome.stopped || outcome.cancelledRuns !== 1) {
+        return json(res, 409, { error: "The host could not confirm the stop.\u00A0 Check the conversation and refresh the run history." });
+      }
+      const run = manager.selectedCancellationReceipt(selection.data);
+      return run ? json(res, 200, { run }) : json(res, 409, { error: "The run changed before the receipt arrived." });
     }
     // Acknowledge the unseen-failure backlog, or just one trigger's share of
     // it when a per-trigger badge is cleared.  A trigger that has been failing
