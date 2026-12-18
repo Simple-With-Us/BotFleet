@@ -460,7 +460,75 @@ final class Session: ObservableObject {
     private var linkedTranscriptTarget: TranscriptTarget?
     private var transcriptExportRosterAuthority: TranscriptAuthority?
 
+    private static let homeChatKey = "companion.widget.homeChat.v1"
+    @Published private(set) var homeChat = WidgetChatDestination(
+        saved: UserDefaults.standard.stringArray(forKey: Session.homeChatKey)
+    )
+
+    private func storeHomeChat(_ next: WidgetChatDestination?) {
+        guard next != homeChat else { return }
+        if let values = next?.saved {
+            UserDefaults.standard.set(values, forKey: Self.homeChatKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.homeChatKey)
+        }
+        homeChat = next
+    }
+
+    private func forgetHomeChat(for pairingID: String) {
+        if homeChat?.matches(local: pairingID, authenticatedDeviceID: nil) == true {
+            storeHomeChat(nil)
+        }
+    }
+
+    struct HomeChatChoice {
+        fileprivate let source: TranscriptTarget
+        fileprivate let destination: WidgetChatDestination
+        fileprivate let previous: WidgetChatDestination?
+        var selected: Bool { previous == destination }
+        var replacesAnotherChat: Bool { previous != nil && !selected }
+    }
+
+    func homeChatChoice(for chat: Chat, threadID: String) -> HomeChatChoice? {
+        guard case .bot(let bot) = chat,
+              let source = transcriptTarget(for: chat, threadID: threadID),
+              let destination = currentHomeChatDestination(source), destination.owns(bot) else { return nil }
+        return HomeChatChoice(source: source, destination: destination, previous: homeChat)
+    }
+
+    func toggleHomeChat(_ choice: HomeChatChoice) {
+        guard choice.previous == homeChat, currentHomeChatDestination(choice.source) == choice.destination else {
+            actionError = "This chat or its computer changed.\u{00A0} Open the chat again to update the widget."
+            return
+        }
+        storeHomeChat(choice.selected ? nil : choice.destination)
+    }
+
+    private func currentHomeChatDestination(_ source: TranscriptTarget) -> WidgetChatDestination? {
+        guard case .bot(let id) = source.owner, isCurrentTranscript(source), status == .live,
+              transcriptExportRosterAuthority == source.route.authority,
+              let bot = state.bot(id), (state.viewingThreadId(forBotId: id) ?? bot.threadId).utf8.elementsEqual(source.threadID.utf8),
+              let destination = WidgetChatDestination(
+                  botID: id, threadID: source.threadID, localPairingID: source.route.authority.pairing.id
+              ), destination.owns(bot) else { return nil }
+        return destination
+    }
+
+    private func openWidgetChat(_ url: URL) {
+        let home = WidgetChatDestination.isHomeURL(url)
+        guard let destination = home ? homeChat : WidgetChatDestination.activity(url) else {
+            actionError = home
+                ? "To choose a chat for the Home Screen, open a bot chat, tap + and choose Use for Widget."
+                : "This widget link can’t identify the original conversation."
+            return
+        }
+        let request = ChatOpenRequest.widget(destination, home: home)
+        guard let (client, context) = beginChatOpen(request) else { return }
+        Task { await resolveChatOpen(request, using: client, context: context) }
+    }
+
     private enum ChatOpenRequest {
+        case widget(WidgetChatDestination, home: Bool)
         case notification(NotificationTarget, expectedMessageID: String?)
         case link(botId: String, threadId: String)
     }
@@ -813,6 +881,7 @@ final class Session: ObservableObject {
         case .unpaired:
             revokeInactiveMacArtwork()
             restorePending = false
+            storeHomeChat(nil)
             hostContacts = hostContacts.retaining([])
         case .waitForKeychain(let saved, let message):
             // Keep the connection and say why.  `.offline` rather than
@@ -1044,6 +1113,7 @@ final class Session: ObservableObject {
         }
 
         try Keychain.save(paired.token, for: stored.id)
+        storeHomeChat(nil)
         hostContacts = hostContacts.retaining([])
         // Write the first-pair education marker before making the connection
         // restorable. If the process stops between these writes, an orphan
@@ -1092,6 +1162,10 @@ final class Session: ObservableObject {
     }
 
     func receiveOpenURL(_ url: URL) {
+        if WidgetChatDestination.isWidgetURL(url) {
+            openWidgetChat(url)
+            return
+        }
         if ChatDeepLink.isActivityApproval(url) {
             guard let approval = ChatDeepLink.parseActivityApproval(url) else {
                 actionError = "This Live Activity can’t identify the pairing and request to open."
@@ -1177,6 +1251,7 @@ final class Session: ObservableObject {
         placementProbe?.cancel()
         placementProbe = nil
         CompanionConnectionStore.saveConnectionData(nil)
+        storeHomeChat(nil)
         hostContacts = hostContacts.retaining([])
         UserDefaults.standard.removeObject(
             forKey: CompanionOnboardingPreferences.pendingNotificationOnboardingKey
@@ -1828,6 +1903,7 @@ final class Session: ObservableObject {
     }
 
     private func forgetServerSendState(for pairingID: String) {
+        forgetHomeChat(for: pairingID)
         bridgeSendGeneration &+= 1
         revokeInactiveMacArtwork()
         hostStateCache.forget(pairingID: pairingID)
@@ -6078,6 +6154,25 @@ final class Session: ObservableObject {
         switch request {
         case .notification(let target, let expectedMessageID):
             await resolveNotification(target, expectedMessageID: expectedMessageID, using: client, context: context)
+        case .widget(let destination, let home):
+            guard !Task.isCancelled, notificationOpenContext == context, status != .unauthorized else { return }
+            do {
+                let deviceID = destination.needsDeviceIdentity ? try await client.liveActivityApprovalPairingId() : nil
+                guard !Task.isCancelled, notificationOpenContext == context else { return }
+                guard destination.matches(local: client.connection.id, authenticatedDeviceID: deviceID),
+                      !home || destination == homeChat else {
+                    actionError = "Open the paired computer that owns this chat or choose a new widget chat."
+                    return
+                }
+                let link = ChatDeepLink.Request(
+                    botId: destination.botID, threadId: destination.threadID, pairingID: client.connection.id
+                )
+                await resolveLinkedTranscript(
+                    link, using: client, context: context, widget: destination, fromHome: home
+                )
+            } catch {
+                if !Task.isCancelled, notificationOpenContext == context { recordActionError(error) }
+            }
         case .link(let botId, let threadId):
             let link = ChatDeepLink.Request(botId: botId, threadId: threadId, pairingID: client.connection.id)
             await resolveLinkedTranscript(link, using: client, context: context)
@@ -6270,7 +6365,8 @@ final class Session: ObservableObject {
 
     private func resolveLinkedTranscript(
         _ link: ChatDeepLink.Request, using client: CompanionClient, context: NotificationOpenContext,
-        approval: NotificationTarget? = nil, expectedMessageID: String? = nil
+        approval: NotificationTarget? = nil, expectedMessageID: String? = nil,
+        widget: WidgetChatDestination? = nil, fromHome: Bool = false
     ) async {
         guard !Task.isCancelled, notificationOpenContext == context, let route = transcriptRoute else { return }
         func isCurrent() -> Bool {
@@ -6279,6 +6375,10 @@ final class Session: ObservableObject {
         func destination() -> ChatDeepLink.Request.Destination? {
             guard transcriptExportRosterAuthority == route.authority,
                   let found = link.resolve(in: state, pairingID: transcriptPairingID) else { return nil }
+            if let widget {
+                guard status != .unauthorized, !fromHome || homeChat == widget,
+                      case .bot(let bot) = found, widget.owns(bot) else { return nil }
+            }
             if let approval {
                 switch found {
                 case .bot(let bot):
@@ -6318,7 +6418,7 @@ final class Session: ObservableObject {
             // A roster update can remove the task or change the execution
             // thread while the conversation page is in flight.
             guard isCurrent() else { return }
-            guard approval == nil || destination() != nil,
+            guard (approval == nil && widget == nil) || destination() != nil,
                   let current = link.open(in: &state, pairingID: transcriptPairingID, retainedPage: page) else {
                 unavailable()
                 return

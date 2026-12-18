@@ -1609,6 +1609,15 @@ struct ChatView: View {
                 ) { showingTasks = true })
             }
         }
+        if let choice = session.homeChatChoice(for: current, threadID: displayedThreadId) {
+            out.append(PlusAction(
+                id: "home-widget", systemImage: choice.selected ? "rectangle.badge.minus" : "rectangle.badge.plus",
+                title: choice.selected ? "Remove From Widget" : "Use for Widget",
+                subtitle: choice.selected ? "Clear the Home Screen chat shortcut"
+                    : choice.replacesAnotherChat ? "Replace the current Home Screen chat shortcut"
+                    : "Open this chat from the Home Screen widget"
+            ) { session.toggleHomeChat(choice) })
+        }
         let exportTarget = displayedThreadId
         let exportRoute = session.transcriptExportRoute
         let exportUnavailable = exportRoute == nil || transcriptShareTask != nil || shareFile != nil
