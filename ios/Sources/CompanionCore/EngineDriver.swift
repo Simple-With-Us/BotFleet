@@ -1315,7 +1315,9 @@ public actor TurnDispatcherActor {
                     }
 
                     if !origin.isQueuedMac && verdict.isFailoverEligible && (engineIndex + 1) < fallbackChain.count
-                        && (input.macBackup == nil || limit != nil) {
+                        && (input.macBackup == nil || (limit != nil && NativeMacModelBackup.canAdvance(
+                            code: err.code, message: err.message
+                        ))) {
                         // Advance to the next fallback engine in the chain.
                         continue engineLoop
                     }
