@@ -224,6 +224,32 @@ struct NativeDesktopRoomServiceTests {
         #expect(await fixture.engine.inputs.map(\.botId) == ["b", "c"])
     }
 
+    @Test("A changed bulletin invalidates prepared sends and only the new lead gets the next message")
+    func roomEditsUpdateTheActualProviderPrompt() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let bots = try await NativeDesktopFleetSource(database: fixture.database).snapshot().fleet.bots
+        let a = try #require(bots.first { $0.id == "a" })
+        let b = try #require(bots.first { $0.id == "b" })
+        let brief = "Check all three invoices."
+        try await fixture.service.changeMembers(room, members: [a, b], bulletin: brief)
+        await #expect(throws: NativeRoomOrganizationError.membershipChanged) {
+            _ = try await fixture.service.send(
+                roomId: room.id, threadId: room.threadId, text: "Stale request",
+                userMessageId: "old-brief", expectedRoom: room
+            )
+        }
+        let changed = try #require(try await fixture.database.loadNativeRoom(id: room.id))
+        try await fixture.service.changeMembers(changed, members: [a, b], responder: .init(kind: "member", botId: "b"))
+        let fresh = try #require(try await fixture.database.loadNativeRoom(id: room.id))
+        _ = try await fixture.send("Review this batch", room: fresh)
+        let inputs = await fixture.engine.inputs
+        #expect(inputs.map(\.botId) == ["b"])
+        #expect(inputs.first?.prompt.contains(brief) == true)
+        #expect(inputs.first?.prompt.contains("Stale request") == false)
+    }
+
     @Test("Edits are refused throughout a phone round, including cancellation cleanup")
     func membershipWaitsForRoomDrain() async throws {
         let fixture = try await Fixture.make(holdEngine: true)

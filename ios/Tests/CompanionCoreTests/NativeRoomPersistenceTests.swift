@@ -406,6 +406,45 @@ struct NativeRoomPersistenceTests {
         #expect(String(cString: sqlite3_column_text(row, 0)) == "retained")
     }
 
+    @Test("Replacing the lead and bulletin commits with membership and preserves exact bytes")
+    func roomLeadAndBulletinShareTheEdit() async throws {
+        let database = try DatabaseService()
+        let room = makeRoom()
+        let bots = try [makeBot(id: "bot-a"), makeBot(id: "bot-b"), makeBot(id: "bot-c")]
+        try await seed(bots, in: database)
+        try await database.insertNativeRoom(room)
+        let original = try #require(try await database.loadNativeRoom(id: room.id))
+        let replacement = GroupResponder(kind: "member", botId: "bot-c")
+        let updated = [bots[0], bots[2]]
+        for invalid in [String(repeating: "🙂", count: 6_001), "bad\0bulletin"] {
+            await #expect(throws: NativeRoomOrganizationError.invalidBulletin) {
+                try await database.changeNativeRoomMembers(original, members: updated, responder: replacement, bulletin: invalid)
+            }
+        }
+        for invalid in [GroupResponder(kind: "member", botId: "bot-b"),
+                        GroupResponder(kind: "everyone", botId: "bot-b"), GroupResponder(kind: "unknown")] {
+            await #expect(throws: NativeRoomOrganizationError.invalidLead) {
+                try await database.changeNativeRoomMembers(original, members: updated, responder: invalid)
+            }
+        }
+        #expect(try await database.loadNativeRoom(id: room.id) == original)
+        let brief = "  Review cafe\u{301}.\nDiscuss next steps.\n"
+        try await database.changeNativeRoomMembers(original, members: updated, responder: replacement, bulletin: brief)
+        let saved = try #require(try await database.loadNativeRoom(id: room.id))
+        #expect(saved.defaultResponder == replacement)
+        #expect(saved.memberIds == ["bot-a", "bot-c"])
+        #expect(saved.bulletin.utf8.elementsEqual(brief.utf8))
+        var stale = saved
+        stale.bulletin = brief.precomposedStringWithCanonicalMapping
+        await #expect(throws: NativeRoomOrganizationError.membershipChanged) {
+            try await database.changeNativeRoomMembers(stale, members: updated, bulletin: "Different note")
+        }
+        try await database.changeNativeRoomMembers(saved, members: updated, responder: .init(kind: "mentions"), bulletin: "")
+        let cleared = try #require(try await database.loadNativeRoom(id: room.id))
+        #expect(cleared.defaultResponder == GroupResponder(kind: "mentions"))
+        #expect(cleared.bulletin.isEmpty)
+    }
+
     @Test("Room membership changes reject stale rosters and a changed first member")
     func nativeRoomMembershipStaleRoster() async throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

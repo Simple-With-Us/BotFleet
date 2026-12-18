@@ -3577,6 +3577,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         state.rooms[index].name = update.name
         state.rooms[index].memberIds = update.memberIds
         state.rooms[index].defaultResponder = update.defaultResponder
+        state.rooms[index].bulletin = update.bulletin
         state.rooms[index].section = update.section
         state.rooms[index].pinnedMessageId = update.pinnedMessageId
     }
@@ -5652,13 +5653,15 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         return !isSending || activeThreadId != room.threadId
     }
 
-    func changeRoomMembers(_ room: Room, members: [Bot], on generation: UUID) async throws {
+    func changeRoomMembers(
+        _ room: Room, members: [Bot], responder: GroupResponder, bulletin: String, on generation: UUID
+    ) async throws {
         try requireBotConnection(generation)
         guard canEditRoomMembers(room), let nativeChat else { throw MacBotActionError.roomUnavailable }
-        try await nativeChat.changeRoomMembers(room, members: members)
-        try requireBotConnection(generation)
+        try await nativeChat.changeRoomMembers(room, members: members, responder: responder, bulletin: bulletin)
+        guard connectionGeneration == generation else { return }
         fleetActionErrorMessage = nil
-        fleetActionNotice = "Updated members of \(room.name)."
+        fleetActionNotice = "Updated Room settings for \(room.name)."
     }
 
     /// The window captures the route when the menu opens, before the editing task runs.
