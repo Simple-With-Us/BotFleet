@@ -5118,10 +5118,68 @@ final class Session: ObservableObject {
         }
     }
 
-    func saveRecordingReview(_ message: Message, threadId: String, correction: String, comment: String) async {
-        guard let client else { return }
-        do { _ = try await client.reviewRecording(threadId: threadId, messageId: message.id, correction: correction, comment: comment) }
-        catch { recordActionError(error) }
+    struct RecordingReviewTarget: Identifiable {
+        let id = UUID()
+        let draft: PhoneRecordingDraft
+        fileprivate let source: TranscriptTarget
+        fileprivate let generation: Int
+    }
+
+    func recordingReviewTarget(for chat: Chat, threadID: String, message: Message) -> RecordingReviewTarget? {
+        guard let source = transcriptTarget(for: chat, threadID: threadID),
+              let draft = PhoneRecordingDraft(threadID: threadID, message: message) else { return nil }
+        return RecordingReviewTarget(draft: draft, source: source, generation: chatRouteGeneration)
+    }
+
+    private func recordingReviewRow(_ target: RecordingReviewTarget) -> Message? {
+        let source = target.source
+        let thread = source.threadID
+        guard target.generation == chatRouteGeneration, status == .live, isCurrentTranscript(source),
+              transcriptExportRosterAuthority == source.route.authority else { return nil }
+        let leaf: String?
+        switch source.owner {
+        case .bot(let id):
+            let bots = state.bots.filter { $0.id.utf8.elementsEqual(id.utf8) }
+            guard bots.count == 1, let bot = bots.first, bot.hidden != true,
+                  bot.threadId.utf8.elementsEqual(thread.utf8), state.viewingThreadId(forBotId: id) == nil,
+                  !state.conversationBranchesSupported || bot.activeLeafId?.isEmpty == false,
+                  bot.tasks?.contains(where: { $0.threadId == thread && $0.archivedAt != nil }) != true
+            else { return nil }
+            leaf = bot.activeLeafId
+        case .room(let id):
+            let rooms = state.rooms.filter { $0.id.utf8.elementsEqual(id.utf8) }
+            guard rooms.count == 1, let room = rooms.first, room.threadId.utf8.elementsEqual(thread.utf8),
+                  room.tasks?.contains(where: { $0.threadId == thread && $0.archivedAt != nil }) != true
+            else { return nil }
+            leaf = nil
+        }
+        let rows = state.transcript(forThread: thread)
+        guard Set(rows.map(\.id)).count == rows.count,
+              let visible = state.confirmedVisibleTranscript(forThread: thread, activeLeafId: leaf) else { return nil }
+        return visible.first { $0.id.utf8.elementsEqual(target.draft.messageID.utf8) }
+    }
+
+    func saveRecordingReview(
+        _ target: RecordingReviewTarget, correction: String, comment: String
+    ) async -> Bool {
+        var draft = target.draft
+        draft.correction = correction
+        draft.comment = comment
+        guard let client, draft.hasChanges, draft.withinLimit,
+              let row = recordingReviewRow(target), draft.matches(row) else { return false }
+        do {
+            let receipt = try await client.reviewRecording(threadId: draft.threadID, messageId: draft.messageID,
+                                                            correction: correction, comment: comment)
+            guard let current = recordingReviewRow(target),
+                  let confirmed = draft.verifiedMessage(from: receipt, current: current) else { return false }
+            state.apply(.messagePatch(threadId: draft.threadID, message: confirmed))
+            return true
+        } catch {
+            if let api = error as? APIError, api.isUnauthorized, isCurrentTranscriptRoute(target.source.route) {
+                status = .unauthorized
+            }
+            return false
+        }
     }
 
     func previewVoice(_ voiceId: String, for bot: Bot) async -> Data? {
