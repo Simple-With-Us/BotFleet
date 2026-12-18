@@ -2362,17 +2362,22 @@ struct MacDetailChatView: View {
 /// expandable strip outright \— the model, the status and the start
 /// date moved to the header, and no fact is shown in two places.
 private struct MacThreadFactsLine: View {
+    @EnvironmentObject private var session: MacSession
     let facts: ThreadChatFacts.Strip
     @State private var showDetails = false
 
     var body: some View {
-        if facts.factsLine != nil || !facts.details.isEmpty {
+        if facts.factsLine != nil || !facts.details.isEmpty || session.conversationStepsTarget != nil {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if let line = facts.factsLine {
                     Text(line)
                         .lineLimit(2)
                 }
                 Spacer(minLength: 8)
+                if let target = session.conversationStepsTarget {
+                    MacConversationStepsButton(target: target, visit: session.composerNavigationRevision)
+                        .id(session.composerNavigationRevision)
+                }
                 if !facts.details.isEmpty {
                     Button("Details") { showDetails = true }
                         .buttonStyle(.borderless)
