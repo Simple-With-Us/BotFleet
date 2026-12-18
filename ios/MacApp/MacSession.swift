@@ -720,6 +720,40 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         targetForComposer(threadId: activeThreadId)
     }
 
+    var hostedJobConversation: ComposerTarget? {
+        guard harnessClient != nil else { return nil }
+        return composerTarget
+    }
+
+    func hostedBackgroundJobs(for conversation: ComposerTarget) -> [JobSnapshot] {
+        guard hostedJobConversation == conversation else { return [] }
+        return (state.jobsByThread[conversation.threadId] ?? []).filter {
+            $0.threadId.utf8.elementsEqual(conversation.threadId.utf8)
+        }
+    }
+
+    func loadHostedJobs(for conversation: ComposerTarget) async {
+        guard !Task.isCancelled, hostedJobConversation == conversation, let client = harnessClient else { return }
+        let previous = state.jobsByThread[conversation.threadId]
+        guard let jobs = try? await client.jobs(followsRedirects: false),
+              !Task.isCancelled, hostedJobConversation == conversation, state.jobsByThread[conversation.threadId] == previous
+        else { return }
+        state.setJobs(jobs.filter {
+            $0.threadId.utf8.elementsEqual(conversation.threadId.utf8)
+        }, forThread: conversation.threadId)
+    }
+
+    func isCurrentJobOutput(_ target: MacJobOutputTarget) -> Bool {
+        target.isCurrent(conversation: hostedJobConversation, jobs: hostedBackgroundJobs(for: target.conversation))
+    }
+
+    func readJobOutput(_ target: MacJobOutputTarget) async throws -> JobOutput? {
+        guard let client = harnessClient else { throw CancellationError() }
+        return try await target.read(whileCurrent: { isCurrentJobOutput(target) }) { id in
+            try await client.jobOutput(id: id, followsRedirects: false)
+        }
+    }
+
     var chatFileConnection: MacChatFileConnection? {
         guard status.isConnected, let composerHost, harnessClient != nil || nativeChat != nil else { return nil }
         return MacChatFileConnection(generation: connectionGeneration, host: composerHost)
@@ -3063,6 +3097,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
     public func disconnect() {
         connectionGeneration = UUID()
+        state.hydrateJobs([])
         invalidateConversationSave()
         skillReview = nil
         reconcileComposerCapture()
