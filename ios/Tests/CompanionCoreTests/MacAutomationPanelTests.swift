@@ -95,4 +95,77 @@ final class MacAutomationPanelTests: XCTestCase {
         XCTAssertTrue(newNative.canPublish(on: native, latest: newNative))
         XCTAssertTrue(hostedRead.canPublish(on: hosted, latest: hostedRead))
     }
+
+    func testSavedRowsCannotMarkHostedRowsLoadedOnTheSameRouteAndGeneration() throws {
+        let generation = UUID()
+        let saved = try XCTUnwrap(MacAutomationPanelTarget(
+            route: .thisMac, generation: generation, hasSelectedNativeStore: true, hasHarness: false
+        ))
+        let harness = try XCTUnwrap(MacAutomationPanelTarget(
+            route: .thisMac, generation: generation, hasSelectedNativeStore: false, hasHarness: true
+        ))
+        var requests = MacAutomationPanelRequests()
+        let savedRead = try XCTUnwrap(requests.beginRead(on: saved))
+        XCTAssertTrue(requests.didLoad(savedRead, on: saved))
+        XCTAssertTrue(requests.hasLoaded(on: saved))
+        XCTAssertFalse(requests.hasLoaded(on: harness))
+        XCTAssertNil(requests.beginMutation(on: saved, rowID: "shared"))
+
+        let harnessRead = try XCTUnwrap(requests.beginRead(on: harness))
+        requests.finishRead(savedRead)
+        XCTAssertFalse(requests.didLoad(savedRead, on: harness))
+        XCTAssertTrue(requests.didLoad(harnessRead, on: harness))
+        XCTAssertTrue(requests.hasLoaded(on: harness))
+        XCTAssertFalse(requests.hasLoaded(on: saved))
+
+        requests = MacAutomationPanelRequests()
+        XCTAssertFalse(requests.hasLoaded(on: harness))
+        XCTAssertFalse(requests.canPublish(harnessRead, on: harness))
+    }
+
+    func testOverlappingMutationsAndDeliveryRefreshReplaceOneStaleListRead() throws {
+        let target = try XCTUnwrap(MacAutomationPanelTarget(
+            route: .thisMac, generation: UUID(), hasSelectedNativeStore: false, hasHarness: true
+        ))
+        var requests = MacAutomationPanelRequests()
+        let stale = try XCTUnwrap(requests.beginRead(on: target))
+        let update = try XCTUnwrap(requests.beginMutation(on: target, rowID: "updated"))
+        let testDelivery = try XCTUnwrap(requests.beginMutation(on: target, rowID: "tested"))
+        XCTAssertNil(requests.beginMutation(on: target, rowID: "updated"))
+        XCTAssertFalse(requests.canPublish(stale, on: target))
+        XCTAssertNil(requests.beginRead(on: target))
+        XCTAssertTrue(requests.canApply(testDelivery, on: target))
+        XCTAssertNil(requests.finishMutation(testDelivery, on: target, refresh: true))
+        XCTAssertTrue(requests.canApply(update, on: target))
+        let refreshed = try XCTUnwrap(requests.finishMutation(update, on: target, refresh: false))
+
+        requests.finishRead(stale)
+        XCTAssertTrue(requests.isReading(on: target))
+        XCTAssertFalse(requests.didLoad(stale, on: target))
+        XCTAssertTrue(requests.didLoad(refreshed, on: target))
+        XCTAssertNil(requests.finishMutation(testDelivery, on: target, refresh: true))
+        requests.finishRead(refreshed)
+        XCTAssertFalse(requests.isReading(on: target))
+    }
+
+    func testCancelledMutationRefreshesItsHostWithoutTakingOverAReplacementPanel() throws {
+        let first = try XCTUnwrap(MacAutomationPanelTarget(
+            route: .thisMac, generation: UUID(), hasSelectedNativeStore: false, hasHarness: true
+        ))
+        let replacement = try XCTUnwrap(MacAutomationPanelTarget(
+            route: .server(id: "replacement", name: "Replacement Server"), generation: UUID(),
+            hasSelectedNativeStore: false, hasHarness: true
+        ))
+        var requests = MacAutomationPanelRequests()
+        let cancelled = try XCTUnwrap(requests.beginMutation(on: first, rowID: "same-row"))
+        let refresh = try XCTUnwrap(requests.finishMutation(cancelled, on: first, refresh: true))
+        XCTAssertFalse(requests.canApply(cancelled, on: first))
+        let late = try XCTUnwrap(requests.beginMutation(on: first, rowID: "same-row"))
+        let latest = try XCTUnwrap(requests.beginRead(on: replacement))
+
+        requests.finishRead(refresh)
+        XCTAssertNil(requests.finishMutation(late, on: replacement, refresh: true))
+        XCTAssertFalse(requests.canApply(late, on: replacement))
+        XCTAssertTrue(requests.canPublish(latest, on: replacement))
+    }
 }

@@ -153,7 +153,6 @@ struct MacResourceTriggerEditorSheet: View {
             defer { isSaving = false }
             do {
                 try await session.saveResourceTrigger(model.input(), target: target)
-                await session.refreshResourceTriggers(after: target)
                 dismiss()
             } catch {
                 failure = error.localizedDescription
@@ -164,7 +163,7 @@ struct MacResourceTriggerEditorSheet: View {
 
 /// Why a resource trigger action could not reach the harness.
 enum MacResourceTriggerActionError: LocalizedError {
-    case unavailable, connectionChanged
+    case unavailable, connectionChanged, rowUnavailable, busy
 
     var errorDescription: String? {
         switch self {
@@ -172,17 +171,20 @@ enum MacResourceTriggerActionError: LocalizedError {
             return "Connect to a BotFleet Server to manage resource triggers."
         case .connectionChanged:
             return "The connection changed.\u{00A0} Open the resource triggers again."
+        case .rowUnavailable:
+            return "This resource trigger is no longer in the list.\u{00A0} Refresh Resource Triggers and try again."
+        case .busy:
+            return "This resource trigger already has an action in progress."
         }
     }
 }
 
 /// What the editor sheet is editing, and the connection it belongs to.
 ///
-/// The generation fences the sheet:  a trigger saved after the window moved
-/// to another host is refused rather than written to the wrong fleet.
+/// The sheet is bound to the exact hosted panel that opened it.
 struct MacResourceTriggerEditorTarget: Identifiable {
     let id = UUID()
-    let generation: UUID
+    let connection: MacAutomationPanelTarget
     var trigger: MacResourceTrigger?
 
     /// The form this sheet opens with.
