@@ -221,7 +221,7 @@ const AUTH_HEADER_QUOTED =
  * against a version of this pattern that tried to tell them apart locally.
  * Asking who opened the quote answers all of them at once, and asking it
  * OUTSIDE the value is what makes the answer available. */
-const AUTH_HEADER_BARE = /\b((?:proxy-)?authorization)(["']?\s*[=:](?!\s*["'])\s*)([A-Za-z][A-Za-z0-9-]{2,}\s+)?([^\r\n]+)/gi;
+const AUTH_HEADER_BARE = /\b((?:proxy-)?authorization)(["']?\s*[=:](?!\s*["'])\s*)([A-Za-z][A-Za-z0-9-]{2,}\s+)?(?=[^\r\n])/gi;
 
 /** The quote wrapping the header, if the header sits inside one — the `"` of
  * a `curl -H "…"` argument, the `'` of its single-quoted twin, or either of
@@ -269,50 +269,36 @@ interface Wrapper {
   backslashes: number;
 }
 
-function wrapperQuoteAt(text: string, index: number): Wrapper | undefined {
-  const lineStart = text.lastIndexOf("\n", index - 1) + 1;
-  let at = index - 1;
-  while (at >= lineStart && /\s/.test(text.charAt(at))) at -= 1; // whitespace apart
-  if (at < lineStart) return undefined;
-  const quote = text.charAt(at);
-  if (quote !== '"' && quote !== "'") return undefined;
-  let backslashes = 0;
-  while (at - 1 - backslashes >= lineStart && text.charAt(at - 1 - backslashes) === "\\") backslashes += 1;
-  // The adjacent quote has to be OPENING one.  A shell word can concatenate a
-  // quoted prefix straight onto the header — `curl "prefix"<header>: …` — and
-  // that quote closes the prefix; cutting the value at the next quote would
-  // leave a stub and hand the credential back.  Counting the ones before it
-  // at the same escape level settles it without parsing anything: an even
-  // count makes this one the odd, opening member of its pair.
-  //
-  // A quote PROTECTED by the opposite quote type is not one of the ones being
-  // counted, though: `echo '"' && curl -H "<header>: …` has a literal `"`
-  // sitting inside `'…'`, and bash never reads a character inside single
-  // quotes as a delimiter at all.  Tallying it as a real toggle throws the
-  // parity off and makes the genuine `-H "` opener that follows look like a
-  // closer instead — the wrapper is lost and redaction runs off the end of
-  // the value.  So this replays the line's quoting one region at a time
-  // rather than counting raw characters: a quote of the OTHER type only ever
-  // opens or closes ITS OWN region and is never tallied; a quote of the
-  // target type only toggles the tally while no other region is already
-  // open, which is exactly what "literal inside the opposite quote" means.
-  let seen = 0;
-  let openQuote: string | undefined;
-  for (let i = lineStart; i < at; i++) {
-    const ch = text.charAt(i);
-    if (ch !== '"' && ch !== "'") continue;
-    let run = 0;
-    while (i - 1 - run >= lineStart && text.charAt(i - 1 - run) === "\\") run += 1;
-    if (run !== backslashes) continue; // a different escaping level; not this pairing at all
-    if (openQuote === undefined) {
-      openQuote = ch; // opens a region of ch's type
-      if (ch === quote) seen += 1;
-    } else if (ch === openQuote) {
-      openQuote = undefined; // closes the region it opened
-      if (ch === quote) seen += 1;
-    } // else: ch is the opposite type while a region is open — a literal, not a toggle
-  }
-  return seen % 2 === 0 ? { quote, backslashes } : undefined;
+/** The bare-header scanner visits wrappers in source order. */
+function wrapperScanner(text: string) {
+  let cursor = 0;
+  let lineStart = 0;
+  // Only the same quote at the same escaping depth closes a region.
+  const opened = new Map<number, string>();
+  return (index: number): Wrapper | undefined => {
+    let at = index - 1;
+    while (at >= cursor && text[at] !== "\n" && /\s/.test(text[at])) at--;
+    if (at < cursor || (text[at] !== '"' && text[at] !== "'")) return undefined;
+    // Scan up to the candidate once, leaving the quote itself for the
+    // next call so a quoted prefix cannot be mistaken for an opener.
+    for (; cursor < at; cursor++) {
+      const ch = text[cursor];
+      if (ch === "\n") {
+        lineStart = cursor + 1;
+        opened.clear();
+      } else if (ch === '"' || ch === "'") {
+        let run = 0;
+        while (cursor - run > lineStart && text[cursor - run - 1] === "\\") run++;
+        const region = opened.get(run);
+        if (region === undefined) opened.set(run, ch);
+        else if (region === ch) opened.delete(run);
+      }
+    }
+    const quote = text[at];
+    let backslashes = 0;
+    while (at - backslashes > lineStart && text[at - backslashes - 1] === "\\") backslashes++;
+    return opened.get(backslashes) === quote ? undefined : { quote, backslashes };
+  };
 }
 
 /** How much of a bare header value is the credential: everything up to the
@@ -824,7 +810,7 @@ const PLACEHOLDER_WORDS = new Set([
  * do the work, not a guess, or "curl failed: Authorization: Bearer password"
  * would read "failed:" as an instruction and exempt a real credential too.
  * Checked only against the FIRST word of the CLAUSE the header sits in —
- * see `hasPlaceholderLeadIn`. */
+ * see `placeholderScanner`. */
 const PLACEHOLDER_LEAD_WORDS = new Set(["use", "set", "send", "add", "include", "provide", "pass", "specify"]);
 
 /** Does the CLAUSE this match sits in open with a recognised instruction
@@ -853,23 +839,24 @@ const PLACEHOLDER_LEAD_WORDS = new Set(["use", "set", "send", "add", "include", 
  * lead-in for prose while refusing it for an actual builtin call — the
  * other lead-in verbs need no such check because none of them doubles as
  * a bash builtin that takes flags this way. */
-function hasPlaceholderLeadIn(before: string): boolean {
+function placeholderScanner(text: string) {
+  let cursor = 0;
   let clauseStart = 0;
-  for (const sep of [";", "&", "|", "\n"]) {
-    const idx = before.lastIndexOf(sep) + 1;
-    if (idx > clauseStart) clauseStart = idx;
-  }
-  const words = before.slice(clauseStart).trim().split(/\s+/);
-  const firstWord = words[0];
-  if (!firstWord) return false;
-  const normalized = firstWord.toLowerCase().replace(/[^a-z]/g, "");
-  if (!PLACEHOLDER_LEAD_WORDS.has(normalized)) return false;
-  if (normalized === "set" && words[1]?.startsWith("-")) return false;
-  return true;
+  return (offset: number): boolean => {
+    for (; cursor < offset; cursor++) {
+      if (";&|\n".includes(text[cursor])) clauseStart = cursor + 1;
+    }
+    const words = text.slice(clauseStart, offset).trimStart().split(/\s+/, 2);
+    const firstWord = words[0];
+    if (!firstWord) return false;
+    const normalized = firstWord.toLowerCase().replace(/[^a-z]/g, "");
+    if (!PLACEHOLDER_LEAD_WORDS.has(normalized)) return false;
+    return normalized !== "set" || !words[1]?.startsWith("-");
+  };
 }
 
 /** `leadIn` says whether an instruction verb ("Use", "Set", …) opens the
- * sentence this value sits in — see `hasPlaceholderLeadIn`.  It gates the
+ * sentence this value sits in — see `placeholderScanner`.  It gates the
  * BARE-noun branch and the FILLER branch (`xxxx`, `****`, `…`) below; the
  * bracketed and prefixed shapes carry their own unambiguous marker in the
  * text itself and need no sentence context to be trusted.  A run of nothing
@@ -1008,80 +995,117 @@ const KEY_VALUE_UNTERMINATED =
  * prefix pass would have looked "already done" and shipped its signature. */
 const WHOLLY_MASKED = /^[\s,;]*(?:«redacted \d+ chars»[\s,;]*)+$/;
 
+interface CredentialSpan {
+  start: number;
+  end: number;
+  /** PEM blocks keep their line layout and count only the trimmed body. */
+  replacement?: string;
+}
+
+/** Collect offsets on the unchanged input so an inner match cannot hide
+ * a larger credential or change its reported length. */
+function maskSpans(text: string, spans: CredentialSpan[]): string {
+  if (!spans.length) return text;
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let i = 0; i < spans.length; i++) {
+    const { start } = spans[i];
+    let { end, replacement } = spans[i];
+    while (i + 1 < spans.length && spans[i + 1].start < end) {
+      const next = spans[++i];
+      if (next.end > end) {
+        end = next.end;
+        replacement = undefined;
+      }
+    }
+    parts.push(text.slice(cursor, start), replacement ?? mask(text.slice(start, end)));
+    cursor = end;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join("");
+}
+
 export function redactSecretsInText(text: string): string {
   if (!text || text.length < 8) return text;
-  let out = text;
-  out = out.replace(PEM_BLOCK, (m, open: string, body: string, close: string) => {
+  const spans: CredentialSpan[] = [];
+  for (const match of text.matchAll(PEM_BLOCK)) {
+    const [, open, body, close] = match;
     const trimmed = body.trim();
-    if (WHOLLY_MASKED.test(trimmed)) return m; // already redacted; keep the reported length
-    if (!trimmed && !close) return open;
-    const masked = mask(trimmed);
-    return close ? `${open}\n${masked}\n${close}` : `${open}\n${masked}`;
-  });
-  // The authorization header goes FIRST, before the prefix pass.  Its value
-  // is a whole credential, and a prefix pass that had already masked one part
-  // of it (SigV4 carries an `AKIA…` access-key id before the signature) would
-  // leave a partly-masked value behind for this pass to trip over.
-  //
-  // Quote-introduced first, bare second.  They cannot both claim the same
-  // header — the bare one refuses a value that opens with a quote — so the
-  // order is only about reading the two rules in the order they are written.
-  // Both keep a value that is WHOLLY masked already, and both decline a value
-  // too short to be a credential rather than masking the prose after a colon.
-  out = out.replace(
-    AUTH_HEADER_QUOTED,
-    (m, key: string, sep: string, quote: string, scheme: string | undefined, value: string, close: string, offset: number, whole: string) => {
-      // A value that ran to the end of the text lost its closing quote to a
-      // clip, and the scheme goes INSIDE the mask on that path alone.  That
-      // is not cosmetic: `KEY_VALUE_UNTERMINATED` still lists `authorization`
-      // and still sees this shape, and only a WHOLLY masked value makes it
-      // stand down — a `Basic «redacted …»` left behind would be masked a
-      // second time and would then report the marker's length instead of the
-      // secret's.  Masking scheme and value together reproduces, byte for
-      // byte, what that pass produced before this one could reach the shape.
-      const body = close ? value : `${scheme ?? ""}${value}`;
-      // scheme is already folded into `body` on the unterminated path — pass
-      // it separately only when it still stands apart from the value
-      if (
-        body.length < minMaskable(scheme) ||
-        WHOLLY_MASKED.test(body) ||
-        isPlaceholder(body, hasPlaceholderLeadIn(whole.slice(0, offset)), close ? scheme : undefined)
-      )
-        return m;
-      const kept = close ? (scheme ?? "") : "";
-      return `${key}${sep}${quote}${kept}${mask(body)}${close}`;
-    },
-  );
-  out = out.replace(
-    AUTH_HEADER_BARE,
-    (m, key: string, sep: string, scheme: string | undefined, value: string, offset: number, whole: string) => {
-      // trailing blanks are the line's, not the credential's, so they stay
-      // outside the mask and out of the length it reports
-      const end = bareValueEnd(value, wrapperQuoteAt(whole, offset));
-      // trailing blanks are the line's, not the credential's, so they stay
-      // outside the mask and out of the length it reports
-      const credential = value.slice(0, end).replace(/[^\S\r\n]+$/, "");
-      if (
-        credential.length < minMaskable(scheme) ||
-        WHOLLY_MASKED.test(credential) ||
-        isPlaceholder(credential, hasPlaceholderLeadIn(whole.slice(0, offset)), scheme)
-      )
-        return m;
-      return `${key}${sep}${scheme ?? ""}${mask(credential)}${value.slice(credential.length)}`;
-    },
-  );
-  for (const re of KEY_PREFIXES) out = out.replace(re, (m) => mask(m));
-  // the same placeholder rule applies to a scheme word standing on its own:
-  // `<scheme> your-api-key` in a routine's instructions is guidance, not a
-  // credential, and this pass reaches persisted bot text too
-  out = out.replace(BEARER, (m, lead: string, tok: string, offset: number, whole: string) =>
-    isPlaceholder(tok, hasPlaceholderLeadIn(whole.slice(0, offset))) ? m : `${lead}${mask(tok)}`,
-  );
-  out = out.replace(KEY_VALUE, (_m, key: string, sep: string, quote: string, value: string) => `${key}${sep}${quote}${mask(value)}${quote}`);
-  out = out.replace(KEY_VALUE_UNTERMINATED, (m, key: string, sep: string, quote: string, value: string) =>
-    WHOLLY_MASKED.test(value) ? m : `${key}${sep}${quote}${mask(value)}`,
-  );
-  return out;
+    if (WHOLLY_MASKED.test(trimmed)) continue;
+    const start = match.index + open.length;
+    const replacement = !trimmed && !close ? "" : `\n${mask(trimmed)}${close ? "\n" : ""}`;
+    spans.push({ start, end: start + body.length, replacement });
+  }
+
+  // An assignment at the end of a wrapped credential can mistake the
+  // closing delimiter for an opening quote and consume unrelated options.
+  let clipped = KEY_VALUE_UNTERMINATED.exec(text);
+  function recordHeader(start: number, end: number, closingQuote?: number) {
+    spans.push({ start, end });
+    if (clipped && clipped.index >= start && clipped.index < end &&
+        closingQuote === clipped.index + clipped[0].length - clipped[4].length - 1) {
+      clipped = null;
+    }
+  }
+
+  const quotedLeadIn = placeholderScanner(text);
+  for (const match of text.matchAll(AUTH_HEADER_QUOTED)) {
+    const [, , , , scheme, value, close] = match;
+    // A clipped value includes the scheme in the same mask on every pass.
+    const body = close ? value : `${scheme ?? ""}${value}`;
+    if (body.length < minMaskable(scheme) || WHOLLY_MASKED.test(body) ||
+        isPlaceholder(body, quotedLeadIn(match.index), close ? scheme : undefined)) continue;
+    const end = match.index + match[0].length - close.length;
+    recordHeader(end - body.length, end, close ? end : undefined);
+  }
+  // Search from the wrapper boundary to include other headers on this line.
+  const bareLeadIn = placeholderScanner(text);
+  const wrapperQuoteAt = wrapperScanner(text);
+  const bare = new RegExp(AUTH_HEADER_BARE);
+  const newline = /[\r\n]/g;
+  let lineEnd = 0;
+  for (let match = bare.exec(text); match; match = bare.exec(text)) {
+    const scheme = match[3];
+    const start = bare.lastIndex;
+    // Find the line end only once even for many wrapped headers.
+    if (start >= lineEnd) {
+      newline.lastIndex = start;
+      lineEnd = newline.exec(text)?.index ?? text.length;
+    }
+    const value = text.slice(start, lineEnd);
+    const boundary = bareValueEnd(value, wrapperQuoteAt(match.index));
+    bare.lastIndex = start + boundary;
+    const credential = value.slice(0, boundary).replace(/[^\S\r\n]+$/, "");
+    if (credential.length < minMaskable(scheme) || WHOLLY_MASKED.test(credential) ||
+        isPlaceholder(credential, bareLeadIn(match.index), scheme)) continue;
+    recordHeader(start, start + credential.length, boundary < value.length ? bare.lastIndex : undefined);
+  }
+
+  for (const pattern of KEY_PREFIXES) {
+    // These expressions are also exposed to independent scanners.
+    pattern.lastIndex = 0;
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+      spans.push({ start: match.index, end: match.index + match[0].length });
+    }
+  }
+  const bearerLeadIn = placeholderScanner(text);
+  for (const match of text.matchAll(BEARER)) {
+    const [, lead, token] = match;
+    if (isPlaceholder(token, bearerLeadIn(match.index))) continue;
+    const start = match.index + lead.length;
+    spans.push({ start, end: start + token.length });
+  }
+  for (const match of text.matchAll(KEY_VALUE)) {
+    const [, , , quote, value] = match;
+    const end = match.index + match[0].length - quote.length;
+    spans.push({ start: end - value.length, end });
+  }
+  if (clipped && !WHOLLY_MASKED.test(clipped[4])) {
+    const end = clipped.index + clipped[0].length;
+    spans.push({ start: end - clipped[4].length, end });
+  }
+  return maskSpans(text, spans);
 }
 
 /** How deep the shared tree walk redacts before it stops trusting the shape.
