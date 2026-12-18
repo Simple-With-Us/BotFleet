@@ -92,6 +92,7 @@ public struct MacRoutineList: Sendable {
     public var isLoading: Bool { pending != nil }
     private var pending: Request?
     private var runIndices: [String: Int] = [:]
+    private var combinedRunIDs: Set<String> = []
 
     public init() {}
 
@@ -100,6 +101,7 @@ public struct MacRoutineList: Sendable {
             rows = nil
             runs = []
             runIndices = [:]
+            combinedRunIDs = []
         }
         self.target = target
         failure = nil
@@ -127,6 +129,7 @@ public struct MacRoutineList: Sendable {
                 if first != second { return first > second }
                 return $0.id.utf8.lexicographicallyPrecedes($1.id.utf8)
             }
+            combinedRunIDs = Set(self.runs.compactMap(\.coalescedInto))
             // A repeated route cannot identify one row for an acknowledgement.
             runIndices = Dictionary(self.runs.enumerated().map { ($0.element.id, $0.offset) },
                                     uniquingKeysWith: { _, _ in -1 })
@@ -149,6 +152,13 @@ public struct MacRoutineList: Sendable {
         rows = .scheduled(Self.sorted(scheduled))
         failure = nil
         pending = nil
+    }
+
+    public func canCancel(_ run: RoutineRun, on target: Target) -> Bool {
+        guard run.canCancel, run.coalescedInto == nil, !combinedRunIDs.contains(run.id),
+              BotOrganize.isMessageId(run.id), run.id.utf8.count <= 128,
+              run.status == "queued" || (run.threadId?.isEmpty == false && run.startedAt != nil) else { return false }
+        return isCurrent(run, on: target)
     }
 
     public func canAcknowledge(_ run: RoutineRun, on target: Target) -> Bool {
@@ -185,7 +195,7 @@ public struct MacRoutineList: Sendable {
         // Swift String equality folds canonically equivalent spellings.
         func strings(_ run: RoutineRun) -> [String?] {
             [run.id, run.routineId, run.routineName, run.prompt, run.botId, run.runOn,
-             run.status, run.triggerSource, run.threadId, run.output, run.error]
+             run.status, run.triggerSource, run.threadId, run.output, run.error, run.coalescedInto]
         }
         return strings(lhs).elementsEqual(strings(rhs)) { left, right in
             switch (left, right) {
