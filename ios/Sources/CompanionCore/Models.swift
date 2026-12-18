@@ -1847,10 +1847,11 @@ public struct NotificationTarget: Equatable, Sendable {
     /// without a network round trip.
     public let kind: String?
     public let approvalPairing: ApprovalPairing?
+    public let approvalMessageID: String?
 
     public init?(
         botId: String?, threadId: String?, requestId: String? = nil, kind: String? = nil,
-        approvalPairing: ApprovalPairing? = nil
+        approvalPairing: ApprovalPairing? = nil, approvalMessageID: String? = nil
     ) {
         guard let botId, let threadId,
               !botId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1861,6 +1862,7 @@ public struct NotificationTarget: Equatable, Sendable {
         self.requestId = requestId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? requestId : nil
         self.kind = kind
         self.approvalPairing = approvalPairing
+        self.approvalMessageID = approvalMessageID
     }
 
     public init?(payload: [String: String]) {
@@ -1891,9 +1893,11 @@ public struct NotificationTarget: Equatable, Sendable {
         let remoteStamp = userInfo["approvalPairingId"]
         let localStamp = userInfo["localPairingId"]
         var pairing: ApprovalPairing?
-        // Scope the verdict to the original bytes. Open and Reply retain
-        // their legacy parsing when the approval tuple cannot be established.
-        if exact(userInfo["kind"]) == "approval", exact(userInfo["botId"]) != nil,
+        // A stamped question can open its originating host. Only a permission
+        // request can be converted into a background approval verdict.
+        if let action = exact(userInfo["kind"]),
+           action == "approval" || (action == "question" && remoteStamp != nil && userInfo["messageId"] != nil),
+           exact(userInfo["botId"]) != nil,
            exact(userInfo["threadId"] ?? nested?["thread-id"]) != nil, exact(userInfo["requestId"]) != nil {
             if localStamp == nil, let remote = exact(remoteStamp), remote.utf8.count <= 256, !remote.hasPrefix("local:") {
                 pairing = .remote(remote)
@@ -1902,12 +1906,18 @@ public struct NotificationTarget: Equatable, Sendable {
                 pairing = .local(local)
             }
         }
+        var messageID: String?
+        if kind == "approval" || kind == "question", (remoteStamp != nil || localStamp != nil),
+           let raw = userInfo["messageId"] {
+            guard pairing != nil, let id = exact(raw), ConversationImage.isRouteID(id) else { return nil }
+            messageID = id
+        }
         return NotificationTarget(
             botId: botId,
             threadId: threadId,
             requestId: requestId,
             kind: kind,
-            approvalPairing: pairing
+            approvalPairing: pairing, approvalMessageID: messageID
         )
     }
 

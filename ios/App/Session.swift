@@ -5755,7 +5755,7 @@ final class Session: ObservableObject {
     // MARK: - Notification navigation
 
     func openNotification(_ target: NotificationTarget, expectedMessageID: String? = nil) async {
-        let request = ChatOpenRequest.notification(target, expectedMessageID: expectedMessageID)
+        let request = ChatOpenRequest.notification(target, expectedMessageID: expectedMessageID ?? target.approvalMessageID)
         guard let (client, context) = beginChatOpen(request) else { return }
         await resolveChatOpen(request, using: client, context: context)
     }
