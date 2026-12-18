@@ -6,11 +6,11 @@ final class PendingQuestionAnswerTests: XCTestCase {
     func testDraftRemainsAvailableUntilDeliveryIsConfirmed() throws {
         var draft = PendingQuestionAnswer.Draft()
         draft.text = "  Keep my answer 🌱  "
-        XCTAssertEqual(draft.begin(), false)
-        XCTAssertNil(draft.begin())
+        XCTAssertTrue(draft.begin())
+        XCTAssertFalse(draft.begin())
         draft.finish(.unconfirmed)
         XCTAssertEqual(draft.text, "  Keep my answer 🌱  ")
-        XCTAssertEqual(draft.begin(), true)
+        XCTAssertTrue(draft.begin())
         draft.finish(.delivered)
         XCTAssertEqual(draft.text, "")
         XCTAssertFalse(draft.canSubmit)
@@ -45,10 +45,15 @@ final class PendingQuestionAnswerTests: XCTestCase {
         XCTAssertTrue(original.isPending(in: [message]))
         XCTAssertFalse(original.isPending(in: [message, sibling]))
         XCTAssertFalse(original.isPending(in: [replacement]))
+        XCTAssertEqual(original.verification(in: [sibling]), .unverified)
+        XCTAssertEqual(original.verification(in: [replacement]), .unverified)
 
         var closed = message
         closed.card?.answered = "An earlier answer"
         XCTAssertFalse(original.isPending(in: [closed]))
+        XCTAssertEqual(original.verification(in: [closed]), .closed)
+        closed.card?.requestId = nil
+        XCTAssertEqual(original.verification(in: [closed]), .unverified)
         var permission = message
         permission.card?.tool = "a tool"
         XCTAssertFalse(original.isPending(in: [permission]))
@@ -57,14 +62,80 @@ final class PendingQuestionAnswerTests: XCTestCase {
     func testClosedOrUnconfirmedQuestionDoesNotClearTheText() {
         var draft = PendingQuestionAnswer.Draft()
         draft.text = "Keep this"
-        XCTAssertEqual(draft.begin(), false)
+        XCTAssertTrue(draft.begin())
         draft.finish(.unconfirmed)
-        XCTAssertEqual(draft.begin(), true)
+        XCTAssertTrue(draft.begin())
+        draft.finish(.unverified)
+        XCTAssertEqual(draft.text, "Keep this")
+        XCTAssertTrue(draft.begin())
         draft.finish(.closed)
         XCTAssertEqual(draft.text, "Keep this")
-        XCTAssertNil(draft.begin())
+        XCTAssertFalse(draft.begin())
     }
 
+    @MainActor
+    func testReusedRequestCannotClaimTheOriginalDraftOrStartAnotherSend() throws {
+        let drafts = PendingQuestionDraftStore<Int>()
+        let message = makeQuestion()
+        var sibling = message
+        sibling.id = "sibling"
+        let originalQuestion = try XCTUnwrap(PendingQuestionAnswer(pairingID: "host", threadID: "thread", message: message))
+        let reusedQuestion = try XCTUnwrap(PendingQuestionAnswer(pairingID: "host", threadID: "thread", message: sibling))
+        let original = PendingQuestionDraftStore<Int>.Key(scope: 1, question: originalQuestion)
+        let reused = PendingQuestionDraftStore<Int>.Key(scope: 1, question: reusedQuestion)
+        let newPairing = PendingQuestionDraftStore<Int>.Key(scope: 2, question: reusedQuestion)
+        drafts.setText("  Keep my answer 🌱  ", for: original)
+        XCTAssertTrue(drafts.hasConflict(for: reused))
+        XCTAssertFalse(drafts.hasConflict(for: newPairing))
+        XCTAssertFalse(drafts.begin(for: reused))
+        drafts.setText("Do not adopt the old request", for: reused)
+        XCTAssertEqual(drafts.draft(for: reused).text, "")
+        XCTAssertTrue(drafts.begin(for: original))
+        drafts.finish(.unverified, for: original)
+        XCTAssertEqual(drafts.draft(for: original).text, "  Keep my answer 🌱  ")
+        drafts.forget(pairingID: "host")
+        XCTAssertEqual(drafts.draft(for: original).text, "")
+    }
+
+    @MainActor
+    func testMissingOrReplacedQuestionAndChangedRouteNeverSend() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PendingQuestionHTTPFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let connection = Connection(name: "Question Fixture", host: "question.invalid", port: 8810)
+        let client = CompanionClient(connection: connection, token: "fixture-only", session: session)
+        let message = makeQuestion()
+        let target = try XCTUnwrap(PendingQuestionAnswer(pairingID: connection.id, threadID: "thread", message: message))
+        func page(_ messages: [Message]) throws -> Data {
+            try JSONEncoder().encode(ThreadPage(messages: messages, hasMore: false))
+        }
+        var sibling = message
+        sibling.id = "sibling"
+        var closed = message
+        closed.card?.dismissed = true
+        PendingQuestionHTTPFixture.reset([
+            .http(Data(), 404), .http(try page([])), .http(try page([sibling])),
+            .http(try page([message, sibling])), .http(try page([closed])), .http(try page([message])),
+        ])
+        let expectedOutcomes: [PendingQuestionAnswer.Draft.Phase] = [
+            .unverified, .unverified, .unverified, .unverified, .closed,
+        ]
+        for expected in expectedOutcomes {
+            let result = try await client.answerPendingQuestion(target, choice: "my answer", isCurrent: { true })
+            XCTAssertEqual(result, expected)
+        }
+        var routeChecks = 0
+        let staleResult = try await client.answerPendingQuestion(target, choice: "my answer") {
+            routeChecks += 1
+            return routeChecks == 1
+        }
+        XCTAssertEqual(staleResult, .unverified)
+        XCTAssertEqual(routeChecks, 2)
+        XCTAssertEqual(PendingQuestionHTTPFixture.requests().map(\.httpMethod), Array(repeating: "GET", count: 6))
+    }
+
+    @MainActor
     func testTransportFailureAndLegacyResponseNeverConfirmOrRepeatAPost() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PendingQuestionHTTPFixture.self]
@@ -77,44 +148,42 @@ final class PendingQuestionAnswerTests: XCTestCase {
         let foreign = try XCTUnwrap(PendingQuestionAnswer(pairingID: "other-pairing", threadID: "thread", message: message))
         let currentPage = try JSONEncoder().encode(ThreadPage(messages: [message], hasMore: false))
         let responses: [PendingQuestionHTTPFixture.Reply] = [
-            .failure,
-            .success(currentPage),
-            .success(Data(#"{"ok":true}"#.utf8)),
-            .success(currentPage),
-            .success(Data(#"{"ok":true,"outcome":"answered"}"#.utf8)),
+            .http(currentPage), .failure,
+            .http(currentPage), .http(Data(#"{"ok":true}"#.utf8)),
+            .http(currentPage), .http(Data(#"{"ok":true,"outcome":"unavailable"}"#.utf8)),
+            .http(currentPage), .http(Data(#"{"ok":true,"outcome":"answered"}"#.utf8)),
         ]
         PendingQuestionHTTPFixture.reset(responses)
 
-        let foreignConfirmed = try await client.answerPendingQuestion(foreign, choice: "private")
-        XCTAssertFalse(foreignConfirmed)
+        let foreignConfirmed = try await client.answerPendingQuestion(foreign, choice: "private", isCurrent: { true })
+        XCTAssertEqual(foreignConfirmed, .unverified)
         XCTAssertTrue(PendingQuestionHTTPFixture.requests().isEmpty)
 
         do {
-            _ = try await client.answerPendingQuestion(target, choice: "my answer")
+            _ = try await client.answerPendingQuestion(target, choice: "my answer", isCurrent: { true })
             XCTFail("The lost response must surface as a transport failure")
         } catch let error as APIError {
             guard case .transport = error else { return XCTFail("Expected a transport failure") }
         }
-        XCTAssertEqual(PendingQuestionHTTPFixture.requests().map(\.httpMethod), ["POST"])
+        XCTAssertEqual(PendingQuestionHTTPFixture.requests().map(\.httpMethod), ["GET", "POST"])
 
-        let pendingBeforeLegacyAnswer = try await client.stillHasPendingQuestion(target)
-        XCTAssertTrue(pendingBeforeLegacyAnswer)
-        let unconfirmed = try await client.answerPendingQuestion(target, choice: "my answer")
-        XCTAssertFalse(unconfirmed)
-        let pending = try await client.stillHasPendingQuestion(target)
-        XCTAssertTrue(pending)
-        let confirmed = try await client.answerPendingQuestion(target, choice: "my answer")
-        XCTAssertTrue(confirmed)
+        let unconfirmed = try await client.answerPendingQuestion(target, choice: "my answer", isCurrent: { true })
+        XCTAssertEqual(unconfirmed, .unconfirmed)
+        XCTAssertEqual(PendingQuestionHTTPFixture.requests().map(\.httpMethod), ["GET", "POST", "GET", "POST"])
+        let unavailable = try await client.answerPendingQuestion(target, choice: "my answer", isCurrent: { true })
+        XCTAssertEqual(unavailable, .unconfirmed)
+        let confirmed = try await client.answerPendingQuestion(target, choice: "my answer", isCurrent: { true })
+        XCTAssertEqual(confirmed, .delivered)
 
         let requests = PendingQuestionHTTPFixture.requests()
-        XCTAssertEqual(requests.map(\.httpMethod), ["POST", "GET", "POST", "GET", "POST"])
-        XCTAssertEqual(requests.map { $0.url?.path }, [
-            "/api/threads/thread/respond", "/api/threads/thread/messages", "/api/threads/thread/respond",
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "POST", "GET", "POST", "GET", "POST", "GET", "POST"])
+        XCTAssertEqual(requests.map { $0.url?.path }, Array(repeating: [
             "/api/threads/thread/messages", "/api/threads/thread/respond",
-        ])
-        let refresh = try XCTUnwrap(requests.dropFirst().first)
+        ], count: 4).flatMap { $0 })
+        let refresh = try XCTUnwrap(requests.first)
         let query = refresh.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }
         XCTAssertEqual(query?.first { $0.name == "around" }?.value, message.id)
+        XCTAssertEqual(query?.first { $0.name == "limit" }?.value, "1")
         XCTAssertEqual(refresh.cachePolicy, .reloadIgnoringLocalCacheData)
     }
 
@@ -130,7 +199,7 @@ final class PendingQuestionAnswerTests: XCTestCase {
 
 private final class PendingQuestionHTTPFixture: URLProtocol {
     enum Reply {
-        case success(Data)
+        case http(Data, Int = 200)
         case failure
     }
 
@@ -156,9 +225,9 @@ private final class PendingQuestionHTTPFixture: URLProtocol {
             return Self.replies.isEmpty ? Reply.failure : Self.replies.removeFirst()
         }
         switch reply {
-        case let .success(data):
+        case let .http(data, status):
             guard let url = request.url, let response = HTTPURLResponse(
-                url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil
+                url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil
             ) else {
                 client?.urlProtocol(self, didFailWithError: URLError(.badURL))
                 return

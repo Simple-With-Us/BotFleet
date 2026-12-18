@@ -2125,9 +2125,9 @@ public struct CompanionClient: Sendable {
         }
     }
 
-    /// Check the exact question from the paired host before a manual retry.
-    public func stillHasPendingQuestion(_ target: PendingQuestionAnswer) async throws -> Bool {
-        guard connection.id.utf8.elementsEqual(target.pairingID) else { return false }
+    /// Absence of the anchor is inconclusive. Only an exact settled row proves closure.
+    private func verifyPendingQuestion(_ target: PendingQuestionAnswer) async throws -> PendingQuestionAnswer.Verification {
+        guard connection.id.utf8.elementsEqual(target.pairingID) else { return .unverified }
         let threadID = String(decoding: target.threadID, as: UTF8.self)
         let messageID = String(decoding: target.messageID, as: UTF8.self)
         var request = try makeRequest("GET", "/api/threads/\(threadID)/messages", query: [
@@ -2136,14 +2136,24 @@ public struct CompanionClient: Sendable {
         ])
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await perform(request, followsRedirects: false)
-        if (response as? HTTPURLResponse)?.statusCode == 404 { return false }
+        if (response as? HTTPURLResponse)?.statusCode == 404 { return .unverified }
         try Self.check(response, data)
-        return target.isPending(in: try JSONDecoder().decode(ThreadPage.self, from: data).messages)
+        return target.verification(in: try JSONDecoder().decode(ThreadPage.self, from: data).messages)
     }
 
-    /// Only a fresh, explicit receipt confirms a typed or preset question answer.
-    public func answerPendingQuestion(_ target: PendingQuestionAnswer, choice: String) async throws -> Bool {
-        guard connection.id.utf8.elementsEqual(target.pairingID) else { return false }
+    /// Reread the exact question, then recheck the caller's route before the single write.
+    @MainActor
+    public func answerPendingQuestion(
+        _ target: PendingQuestionAnswer, choice: String, isCurrent: () -> Bool
+    ) async throws -> PendingQuestionAnswer.Draft.Phase {
+        guard !Task.isCancelled, isCurrent() else { return .unverified }
+        let verification = try await verifyPendingQuestion(target)
+        guard !Task.isCancelled, isCurrent() else { return .unverified }
+        switch verification {
+        case .unverified: return .unverified
+        case .closed: return .closed
+        case .pending: break
+        }
         let threadID = String(decoding: target.threadID, as: UTF8.self)
         let requestID = String(decoding: target.requestID, as: UTF8.self)
         let request = try makeRequest("POST", "/api/threads/\(threadID)/respond", body: [
@@ -2151,8 +2161,9 @@ public struct CompanionClient: Sendable {
         ])
         let (data, response) = try await perform(request, followsRedirects: false)
         try Self.check(response, data)
-        guard let receipt = try? JSONDecoder().decode(LiveActivityApprovalReceipt.self, from: data) else { return false }
-        return LiveActivityApprovalAnswer.answer(choice).confirmed(by: receipt)
+        guard let receipt = try? JSONDecoder().decode(LiveActivityApprovalReceipt.self, from: data),
+              LiveActivityApprovalAnswer.answer(choice).confirmed(by: receipt) else { return .unconfirmed }
+        return .delivered
     }
 
     /// A background answer needs a positive receipt before its card disappears.
