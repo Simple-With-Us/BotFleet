@@ -91,7 +91,7 @@ process.stdin.on("data", (chunk) => {
       continue;
     }
 
-    // response to our own server->client request (approval decision)
+    // response to our own server->client request
     if ((msg.id === 100 || msg.id === 101) && (msg.result !== undefined || msg.error !== undefined)) {
       decision = msg.result ?? { error: msg.error };
       finishTurn();
@@ -266,6 +266,16 @@ process.stdin.on("data", (chunk) => {
                   : 'Allow the agents MCP server to run tool "list_bots"?',
               requestedSchema: { type: "object", properties: {} },
             },
+          });
+        } else if (mode.startsWith("question-")) {
+          const question = {
+            id: "direction", header: "Direction", question: "Where to?",
+            isOther: mode !== "question-preset", isSecret: mode === "question-secret",
+            options: [{ label: "North", description: "Take the northern route" }],
+          };
+          out({
+            jsonrpc: "2.0", id: 101, method: "item/tool/requestUserInput",
+            params: { questions: mode === "question-multiple" ? [question, { ...question, id: "stop" }] : [question] },
           });
         } else if (mode === "approval" || mode === "windows-command") {
           const approvalCommand = mode === "windows-command" ? command : "rm -rf scratch";
