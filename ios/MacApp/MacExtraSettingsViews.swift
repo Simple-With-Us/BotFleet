@@ -35,6 +35,11 @@ struct MacModelsSettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
+                if let client = session.harnessClient {
+                    HostedPlanUsage(client: client, host: session.routineHostLabel)
+                        .id(session.archiveRoute)
+                }
+
                 GroupBox("Local Cost Ledger") {
                     VStack(alignment: .leading, spacing: 8) {
                         if let totals = session.costTotals {
@@ -59,6 +64,84 @@ struct MacModelsSettingsView: View {
         }
         .task {
             await session.refreshCostTotals()
+        }
+    }
+}
+
+/// Keep server allowances separate from the local cost ledger.  Fetch on
+/// demand so opening another Settings tab cannot trigger a provider read.
+private struct HostedPlanUsage: View {
+    let client: CompanionClient
+    let host: String
+    @State private var request: UUID?
+    @State private var groups: [QuotaWindowGroup] = []
+    @State private var notice: String?
+    @State private var checked: Date?
+    @State private var failed = false
+
+    var body: some View {
+        GroupBox("Plan Usage") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(verbatim: host).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if request != nil {
+                        ProgressView().controlSize(.small).accessibilityLabel("Loading Plan Usage")
+                    }
+                    Button(checked == nil && !failed && request == nil ? "Show Plan Usage" : "Refresh") {
+                        failed = false
+                        request = UUID()
+                    }
+                    .disabled(request != nil)
+                }
+                if failed {
+                    Text("Couldn’t load plan usage from this host.").foregroundStyle(.secondary)
+                }
+                if let checked {
+                    Text("Last checked \(checked.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let notice {
+                        Text(notice).font(.callout).foregroundStyle(.secondary)
+                    } else if groups.isEmpty {
+                        Text("No plan allowances reported yet.").foregroundStyle(.secondary)
+                    }
+                    TimelineView(.periodic(from: checked, by: 60)) { context in
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(groups) { group in
+                                Divider()
+                                Text(verbatim: group.title).font(.subheadline.weight(.semibold))
+                                ForEach(group.windows.indices, id: \.self) { index in
+                                    PlanAllowanceRow(
+                                        window: group.windows[index],
+                                        nowMs: context.date.timeIntervalSince1970 * 1000
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: request) {
+            guard let attempt = request else { return }
+            defer { if request == attempt { request = nil } }
+            do {
+                let snapshot = try await client.quotas()
+                guard !Task.isCancelled, request == attempt else { return }
+                let reported = QuotaDisplay.groupedWindows(snapshot.windows)
+                groups = reported
+                notice = QuotaDisplay.localQuotaNotice(
+                    snapshot.localQuota, botFleetWindowCount: reported.reduce(0) { $0 + $1.windows.count }
+                )
+                checked = Date()
+                failed = false
+            } catch {
+                guard !Task.isCancelled, request == attempt else { return }
+                failed = true
+            }
         }
     }
 }
