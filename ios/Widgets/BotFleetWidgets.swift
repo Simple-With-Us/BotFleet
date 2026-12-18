@@ -274,8 +274,14 @@ private struct OrbitingFace: View {
                 ], center: .center))
                 .frame(width: size + 4, height: size + 4)
             if let avatar = context.state.avatar,
+               avatar.pushedMacApproval != true || !context.isStale,
                let still = LiveActivityAvatarCache.image(
-                   for: avatar, botId: context.attributes.botId, threadId: context.attributes.threadId
+                   for: avatar, botId: context.attributes.botId, threadId: context.attributes.threadId,
+                   pushedKey: PushedActivityAvatarKey(
+                       pairingID: context.attributes.approvalPairingId, botID: context.attributes.botId,
+                       threadID: context.attributes.threadId, requestID: context.state.requestId,
+                       messageID: context.state.messageId, isPermission: context.state.isPermission, since: context.state.since
+                   )
                ) {
                 let image = Image(uiImage: still).resizable()
                 switch avatar.crop {

@@ -1367,6 +1367,32 @@ public struct CompanionClient: Sendable {
         return data
     }
 
+    /// Fetch only a generated avatar from an already authenticated, pinned
+    /// approval route. Bound the received bytes even without Content-Length.
+    public func approvalAvatar(path: String) async throws -> Data {
+        guard requiresDirectResponse, Self.validAvatarPath(path) else { throw APIError.badURL }
+        var request = try makeRequest("GET", path)
+        guard let url = request.url, hostOrigin?.contains(url) != false else { throw APIError.badURL }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirectPolicy())
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw APIError.badURL }
+        try Self.check(http, Data())
+        let limit = ChatAttachments.imageMaxBytes
+        guard http.statusCode == 200, http.value(forHTTPHeaderField: "Content-Range") == nil,
+              http.expectedContentLength <= Int64(limit),
+              let mime = http.mimeType, ChatAttachments.isDisplayImageMIME(mime.lowercased()) else { throw APIError.badURL }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw APIError.badURL }
+            if data.count.isMultiple(of: 16_384) { try Task.checkCancellation() }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        return data
+    }
+
     private static func validAvatarPath(_ path: String) -> Bool {
         let prefix = "/api/attachments/"
         guard path.hasPrefix(prefix) else { return false }
@@ -2118,6 +2144,13 @@ public struct CompanionClient: Sendable {
         return await approvalRoute(remoteDeviceID: target.isLocal ? nil : target.pairingID)
     }
 
+    /// The artwork caller distinguishes rejection of saved credentials from
+    /// no matching stamp, so it can revoke the corresponding local stills.
+    public func routeForPushedApprovalArtwork(_ target: LiveActivityApprovalTarget) async throws -> CompanionClient? {
+        guard !target.isLocal else { return nil }
+        return try await authenticatedApprovalRoute(remoteDeviceID: target.pairingID)
+    }
+
     /// Resolve an explicit Open without using the selected host as proof of
     /// ownership. Discovery is read-only and credentials stay with each pairing.
     public static func approvalOpenRoute(deviceID: String, among clients: [CompanionClient]) async -> CompanionClient? {
@@ -2138,6 +2171,10 @@ public struct CompanionClient: Sendable {
     }
 
     private func approvalRoute(remoteDeviceID: String?) async -> CompanionClient? {
+        try? await authenticatedApprovalRoute(remoteDeviceID: remoteDeviceID)
+    }
+
+    private func authenticatedApprovalRoute(remoteDeviceID: String?) async throws -> CompanionClient? {
         let routes = connection.automaticEndpoints.compactMap { endpoint -> Connection? in
             guard let route = connection.dialingOwnRoute(endpoint), let url = route.baseURL,
                   hostOrigin?.contains(url) != false else { return nil }
@@ -2156,7 +2193,7 @@ public struct CompanionClient: Sendable {
         }
         let route = approvalClient(dialing: chosen)
         if let remoteDeviceID {
-            guard let deviceID = try? await route.liveActivityApprovalPairingId(timeout: 2),
+            guard let deviceID = try await route.liveActivityApprovalPairingId(timeout: 2),
                   remoteDeviceID.utf8.elementsEqual(deviceID.utf8)
             else { return nil }
         }
