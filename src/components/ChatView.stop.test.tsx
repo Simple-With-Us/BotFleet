@@ -65,7 +65,13 @@ async function withChat(
     await act(async () => {
       if (options.busySendDefault) {
         currentStore.dispatch({
-          type: "configStatus", config: { ...currentStore.state.config, busySendDefault: options.busySendDefault },
+          type: "configStatus",
+          config: {
+            composio: { configured: false }, box: { configured: false },
+            vps: { configured: false, sshAlias: "" }, rooms: { turnTimeoutMinutes: 60 },
+            localVm: { mode: "shared", maxInstances: 1 },
+            busySendDefault: options.busySendDefault,
+          },
         });
       }
       currentStore.dispatch({ type: "botPatched", bot: { ...bot, inflightThreadId: options.inflight } });
