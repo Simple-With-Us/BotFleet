@@ -253,6 +253,21 @@ public actor NativeDesktopChatService {
                        foreground: foreground)
     }
 
+    func sendFromMacWindow(
+        reply request: NativeMacReplyRequest, foreground: NativeForegroundChatActivity
+    ) async throws -> AsyncStream<TurnEvent> {
+        let authorization = NativeMacQueueAuthorization()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await send(
+                botId: request.reply.botID, threadId: request.reply.threadID, text: request.prompt, roomId: nil,
+                origin: .macReply(request, authorization: authorization), foreground: foreground
+            )
+        } onCancel: {
+            authorization.invalidate()
+        }
+    }
+
     func sendFromMacQueue(
         _ record: NativeMacQueueRecord, authorization: NativeMacQueueAuthorization
     ) async throws -> AsyncStream<TurnEvent> {
@@ -269,7 +284,7 @@ public actor NativeDesktopChatService {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
         func refuseSend(_ error: NativeDesktopChatError) async throws -> Never {
-            if origin.isQueuedMac { throw error }
+            if origin.isQueuedMac || origin.isMacReply { throw error }
             try await refuse(error, on: threadId, botId: botId, roomId: roomId)
         }
         guard let profile = await executionContext.registeredProfile(forBotId: botId) else {
@@ -298,11 +313,10 @@ public actor NativeDesktopChatService {
                 throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
             }
             if origin.isMacWindow {
-                resolvedOrigin = if profile.threadId.utf8.elementsEqual(threadId.utf8),
-                                    await storedMainThreadMatches(threadId, botId: botId) {
-                    .macWindow
-                } else {
-                    .unscoped
+                let storedMain = await storedMainThreadMatches(threadId, botId: botId)
+                if !profile.threadId.utf8.elementsEqual(threadId.utf8) || !storedMain {
+                    guard !origin.isMacReply else { throw NativeDesktopChatError.threadNotOwned(threadId: threadId) }
+                    resolvedOrigin = .unscoped
                 }
             }
         }
@@ -336,7 +350,7 @@ public actor NativeDesktopChatService {
             try await refuseSend(error)
         } catch {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
-            if origin.isQueuedMac { throw error }
+            if origin.isQueuedMac || origin.isMacReply { throw error }
             // A refused receipt cannot add a notice to a conversation that changed owners.
             if case .threadNotOwned? = error as? NativeDesktopChatError { throw error }
             if case .threadArchived? = error as? NativeDesktopChatError { throw error }

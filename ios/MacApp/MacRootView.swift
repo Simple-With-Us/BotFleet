@@ -2250,8 +2250,7 @@ struct MacMessageBubbleView: View {
     var actionContext: MacConversationActionContext?
     /// Runs one conversation action against the harness.
     var onConversationAction: ((MacConversationAction) -> Void)?
-    var hostedReply: HostedMessageReply?
-    var onHostedReply: ((HostedMessageReply) -> Void)?
+    var onReply: (() -> Void)?
 
     @State private var editRequest: MacMessageEditRequest?
     @State private var replyMarkdownDocument: ReplyMarkdownDocument?
@@ -2313,8 +2312,8 @@ struct MacMessageBubbleView: View {
                         in: RoundedRectangle(cornerRadius: isUser ? 10 : 12)
                     )
                     .contextMenu {
-                        if let hostedReply, let onHostedReply {
-                            Button("Reply…", systemImage: "arrowshape.turn.up.left") { onHostedReply(hostedReply) }
+                        if let onReply {
+                            Button("Reply…", systemImage: "arrowshape.turn.up.left", action: onReply)
                         }
                         let raw = shownText
                         let codeBlocks: [(code: String, language: String?)] = renderedBlocks.compactMap { block in
@@ -2380,8 +2379,8 @@ struct MacMessageBubbleView: View {
                         }
                     }
                     .accessibilityActions {
-                        if let hostedReply, let onHostedReply {
-                            Button("Reply…") { onHostedReply(hostedReply) }
+                        if let onReply {
+                            Button("Reply…", action: onReply)
                         }
                         if ReplyMarkdownDocument.canSave(message) {
                             Button("Save as Markdown", action: saveReplyMarkdown)
