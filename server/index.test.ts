@@ -1770,6 +1770,19 @@ describe("harness HTTP API", () => {
     expect(blocked.body.error).toMatch(/waiting on you/i);
   });
 
+  it("refuses scoped room edits for direct messages and rooms waiting on an approval", async () => {
+    const state = (await api("GET", "/api/bots?messages=0")).body;
+    for (const [id, status, supported] of [["test-dm", 400, false], ["test-stranded-room", 409, true]] as const) {
+      const room = state.groups.find((group: { id: string }) => group.id === id);
+      if (supported) expect(room.supportsScopedRoomEdits).toBe(true);
+      else expect(room).not.toHaveProperty("supportsScopedRoomEdits");
+      const result = await api("PATCH", `/api/groups/${id}`, {
+        roomEdit: { threadId: room.threadId, createdAt: room.createdAt, expectedName: room.name, name: "Blocked" },
+      });
+      expect(result.status).toBe(status);
+    }
+  });
+
   it("keeps direct-message channels folderless at the API boundary", async () => {
     const attempted = await api("PATCH", "/api/groups/test-dm", { cwd: home });
     expect(attempted.status).toBe(400);
@@ -1805,6 +1818,65 @@ describe("harness HTTP API", () => {
     } finally {
       await api("DELETE", `/api/groups/${room.id}`);
       await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  });
+
+  it("compares scoped room renames before persisting and broadcasting the update", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const room = (await api("POST", "/api/groups", { name: "Before", memberIds: [bot.id] })).body.group;
+    const path = `/api/groups/${room.id}`;
+    const roomEdit = { threadId: room.threadId, createdAt: room.createdAt, expectedName: "Before", name: "After" };
+    const stream = await openSse(`${BASE}/api/events`);
+    try {
+      expect(room.supportsScopedRoomEdits).toBe(true);
+      expect((await api("PATCH", path, { roomEdit, bulletin: "Mixed patch" })).status).toBe(400);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, name: "Bad\0Name" } })).status).toBe(400);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, createdAt: room.createdAt + 1 } })).status).toBe(409);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, threadId: "stale-thread" } })).status).toBe(409);
+      const accepted = await api("PATCH", path, { roomEdit });
+      expect(accepted.status).toBe(200);
+      expect(accepted.body.group).toMatchObject({ name: "After", defaultResponder: room.defaultResponder });
+      const frame = await stream.until((frame) => frame.kind === "group" && frame.group.id === room.id && frame.group.name === "After");
+      expect(frame.group.supportsScopedRoomEdits).toBe(true);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, name: "Late write" } })).status).toBe(409);
+      const state = (await api("GET", "/api/bots?messages=0")).body;
+      expect(state.groups.find((group: { id: string }) => group.id === room.id)).toMatchObject({ name: "After", bulletin: "" });
+    } finally {
+      stream.close();
+      await api("DELETE", path);
+      await api("DELETE", `/api/bots/${bot.id}`);
+    }
+  });
+
+  it("compares scoped room responder edits against the live roster and rejects unavailable members", async () => {
+    const first = (await api("POST", "/api/bots")).body.bot;
+    const second = (await api("POST", "/api/bots")).body.bot;
+    const room = (await api("POST", "/api/groups", { name: "Routing", memberIds: [first.id, second.id] })).body.group;
+    const path = `/api/groups/${room.id}`;
+    const roomEdit = {
+      threadId: room.threadId,
+      createdAt: room.createdAt,
+      expectedMemberIds: room.memberIds,
+      expectedDefaultResponder: room.defaultResponder,
+      defaultResponder: { kind: "member", botId: second.id },
+    };
+    try {
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, expectedMemberIds: [second.id, first.id] } })).status).toBe(409);
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, defaultResponder: { kind: "member", botId: "missing-bot" } } })).status).toBe(400);
+      expect((await api("PATCH", `/api/bots/${second.id}`, { off: true })).body.bot.off).toBe(true);
+      expect((await api("PATCH", path, { roomEdit })).status).toBe(400);
+      expect((await api("PATCH", `/api/bots/${second.id}`, { off: false, hidden: true })).body.bot.hidden).toBe(true);
+      expect((await api("PATCH", path, { roomEdit })).status).toBe(400);
+      expect((await api("PATCH", `/api/bots/${second.id}`, { hidden: false })).status).toBe(200);
+      const changed = await api("PATCH", path, { roomEdit });
+      expect(changed.status).toBe(200);
+      expect(changed.body.group).toMatchObject({ memberIds: room.memberIds, defaultResponder: roomEdit.defaultResponder });
+      expect((await api("PATCH", path, { roomEdit: { ...roomEdit, defaultResponder: { kind: "everyone" } } })).status).toBe(409);
+      const state = (await api("GET", "/api/bots?messages=0")).body;
+      expect(state.groups.find((group: { id: string }) => group.id === room.id).defaultResponder).toEqual(roomEdit.defaultResponder);
+    } finally {
+      await api("DELETE", path);
+      for (const bot of [first, second]) await api("DELETE", `/api/bots/${bot.id}`);
     }
   });
 
@@ -5802,6 +5874,14 @@ describe("harness HTTP API", () => {
         .toMatchObject({ working: true, workingThreadIds: [room.threadId] });
       expect((await api("POST", `/api/groups/${room.id}/tasks`, { title: "Too soon" })).status).toBe(409);
       expect((await api("PATCH", `/api/groups/${room.id}`, { memberIds: [first.id] })).status).toBe(409);
+      expect((await api("PATCH", `/api/groups/${room.id}`, {
+        roomEdit: {
+          threadId: room.threadId,
+          createdAt: room.createdAt,
+          expectedName: room.name,
+          name: "Too soon",
+        },
+      })).status).toBe(409);
 
       const interrupted = await api("POST", `/api/groups/${room.id}/interrupt`, {
         threadId: room.threadId,
