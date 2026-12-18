@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { bypassCoverageNote } from "../../shared/bypass-coverage.ts";
+import { CODE_FILE_EXTENSIONS } from "../../shared/code-file.ts";
 import { COMPANION_PROFILE_PATCH_FIELDS as sharedProfileFields } from "../../shared/cross-platform-profile-settings.ts";
 import { COMPANION_PROFILE_PATCH_FIELDS, denyReason } from "../src/routes.ts";
 
@@ -39,6 +40,13 @@ function clientRoutes(): Array<{ method: string; path: string }> {
 }
 
 describe("the native client against the allowlist", () => {
+  it("offers the same inert source file extensions as the harness", () => {
+    const declaration = read("ChatAttachments.swift").match(/let sourceExtensions: Set<String> = \[([^\]]+)\]/);
+    expect(declaration).not.toBeNull();
+    const extensions = [...(declaration?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((match) => "." + match[1]);
+    expect(extensions.sort()).toEqual([...CODE_FILE_EXTENSIONS].sort());
+  });
+
   it("finds the routes it is meant to check", () => {
     // A guard that matched nothing would pass forever.
     const routes = clientRoutes();
