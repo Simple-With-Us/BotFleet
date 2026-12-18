@@ -453,7 +453,7 @@ struct CodexAppServerRunnerQuestionTests {
     @Test func aCompletionFromBeforeTheResumedTurnCannotFinishIt() async throws {
         let fixture = CodexPresetFixture()
         var stdin = fixture.stdin.makeAsyncIterator()
-        let (_, events) = try await dispatch(
+        let (engine, events) = try await dispatch(
             fixture, mailbox: NativeMacPresetQuestions(), resume: true, stallTimeout: 5
         )
         defer { fixture.finish() }
@@ -470,6 +470,7 @@ struct CodexAppServerRunnerQuestionTests {
         fixture.complete()
         var received: [TurnEvent] = []
         for await event in events { received.append(event) }
+        #expect(await engine.activeTurnCount() == 0)
         #expect(received.contains(.textDelta("actual answer")))
         #expect(received.filter(\.isTerminal).count == 1)
         guard case .completed = received.last else {
