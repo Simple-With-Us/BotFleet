@@ -67,18 +67,12 @@ public struct NativeFlowchartPreview<Source: View>: View {
             let connector = Color(red: 72 / 255, green: 108 / 255, blue: 134 / 255)
             for edge in chart.edges {
                 let points = edge.points.map { CGPoint(x: $0.x, y: $0.y) }
-                guard points.count > 1, let end = points.last else { continue }
+                guard points.count > 1 else { continue }
                 var path = Path()
                 path.addLines(points)
                 context.stroke(path, with: .color(connector), style: StrokeStyle(lineWidth: 2, lineJoin: .round))
-                let previous = points[points.count - 2]
-                let angle = atan2(end.y - previous.y, end.x - previous.x)
-                let dx = cos(angle), dy = sin(angle)
                 var arrow = Path()
-                arrow.move(to: end)
-                for side: CGFloat in [-4, 4] {
-                    arrow.addLine(to: CGPoint(x: end.x - 8 * dx - side * dy, y: end.y - 8 * dy + side * dx))
-                }
+                arrow.addLines(edge.arrowhead.map { CGPoint(x: $0.x, y: $0.y) })
                 arrow.closeSubpath()
                 context.fill(arrow, with: .color(connector))
             }

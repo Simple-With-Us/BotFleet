@@ -36,7 +36,13 @@ final class NativeFlowchartTests: XCTestCase {
         XCTAssertTrue(diagram.svg.contains("<rect x=\"\(node.x)\" y=\"\(node.y)\" width=\"\(node.width)\" height=\"\(node.height)\" rx=\"9\""))
         XCTAssertTrue(diagram.svg.contains("  Café &amp; &quot;茶&quot; [ok]  </text>"))
         XCTAssertTrue(diagram.svg.contains("Ship&apos;s turn</text>"))
-        for attribute in ["#F8FAFC", "#FFFFFF", "#334155", "#316A99", "#486C86", "font-size=\"14\"", "orient=\"auto\""] {
+        let arrow = diagram.edges[0].arrowhead
+        XCTAssertEqual(arrow.count, 3)
+        XCTAssertEqual(arrow.first, diagram.edges[0].points.last)
+        XCTAssertEqual(arrow[1].x, arrow[0].x - 8)
+        XCTAssertEqual(diagram.svg.components(separatedBy: "<polygon ").count - 1, diagram.edges.count)
+        XCTAssertFalse(diagram.svg.contains("marker-end="))
+        for attribute in ["#F8FAFC", "#FFFFFF", "#334155", "#316A99", "#486C86", "font-size=\"14\""] {
             XCTAssertTrue(diagram.svg.contains(attribute))
         }
         XCTAssertFalse(diagram.svg.contains("<script"))

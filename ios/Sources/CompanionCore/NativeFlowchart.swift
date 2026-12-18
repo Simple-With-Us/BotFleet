@@ -19,6 +19,18 @@ public struct NativeFlowchart: Equatable, Sendable {
     public struct Edge: Equatable, Sendable {
         /// Ordered from the source boundary to the target boundary.
         public let points: [Point]
+
+        /// Explicit polygons also work in viewers that ignore SVG markers.
+        var arrowhead: [Point] {
+            guard points.count > 1, let tip = points.last else { return [] }
+            let previous = points[points.count - 2]
+            if previous.x == tip.x {
+                let y = tip.y + (previous.y < tip.y ? -8 : 8)
+                return [tip, Point(x: tip.x - 4, y: y), Point(x: tip.x + 4, y: y)]
+            }
+            let x = tip.x + (previous.x < tip.x ? -8 : 8)
+            return [tip, Point(x: x, y: tip.y - 4), Point(x: x, y: tip.y + 4)]
+        }
     }
 
     public let width: Double
@@ -49,12 +61,9 @@ public struct NativeFlowchart: Equatable, Sendable {
             """,
             "<title id=\"flowchart-title\">Flowchart</title>",
             "<desc id=\"flowchart-description\">\(Self.xml(accessibilityDescription))</desc>",
-            """
-            <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M 0 0 L 8 4 L 0 8 Z" fill="#486C86"/></marker></defs>
-            """,
             "<rect width=\"\(width)\" height=\"\(height)\" fill=\"#F8FAFC\"/>",
             """
-            <g fill="none" stroke="#486C86" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)">
+            <g fill="none" stroke="#486C86" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             """,
         ]
         lines += edges.map { edge in
@@ -62,6 +71,10 @@ public struct NativeFlowchart: Equatable, Sendable {
             return "<polyline points=\"\(points)\"/>"
         }
         lines.append("</g>")
+        for edge in edges {
+            let points = edge.arrowhead.map { "\($0.x),\($0.y)" }.joined(separator: " ")
+            lines.append("<polygon points=\"\(points)\" fill=\"#486C86\"/>")
+        }
         for node in nodes {
             lines.append("""
             <rect x="\(node.x)" y="\(node.y)" width="\(node.width)" height="\(node.height)" rx="9" fill="#FFFFFF" stroke="#316A99" stroke-width="2"/>
