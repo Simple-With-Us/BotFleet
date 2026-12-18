@@ -111,7 +111,47 @@ final class PlacementWorkerClientTests: XCTestCase {
             await expectFailure(.invalidResponse) {
                 try await client.register(capabilities: [.macos], sample: sample)
             }
+            await expectFailure(.invalidRequest) {
+                try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+            }
         }
+    }
+
+    func testLostReplacementReceiptBlocksHeartbeatUntilReregistered() async throws {
+        let client = try mockedWorker()
+        let controllerId = controllerId
+        defer { PlacementWorkerFixtureProtocol.handler = nil }
+        let first = UUID().uuidString.lowercased()
+        PlacementWorkerFixtureProtocol.handler = { _ in
+            (200, ["controllerId": controllerId, "epoch": 0, "accepted": true, "registrationId": first])
+        }
+        _ = try await client.register(capabilities: [.macos], sample: sample)
+        PlacementWorkerFixtureProtocol.handler = { _ in throw URLError(.timedOut) }
+        await expectFailure(.transport) {
+            try await client.register(capabilities: [.macos], sample: sample)
+        }
+        PlacementWorkerFixtureProtocol.handler = { _ in
+            XCTFail("An uncertain registration cannot send an ordered or legacy heartbeat")
+            throw URLError(.badServerResponse)
+        }
+        await expectFailure(.invalidRequest) {
+            try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+        }
+
+        let replacement = UUID().uuidString.lowercased()
+        PlacementWorkerFixtureProtocol.handler = { _ in
+            (200, ["controllerId": controllerId, "epoch": 0, "accepted": true, "registrationId": replacement])
+        }
+        _ = try await client.register(capabilities: [.macos], sample: sample)
+        PlacementWorkerFixtureProtocol.handler = { request in
+            let body = try PlacementWorkerFixtureProtocol.body(request)
+            let order = try XCTUnwrap(body["order"] as? [String: Any])
+            XCTAssertEqual(order["registrationId"] as? String, replacement)
+            XCTAssertEqual(order["sequence"] as? Int, 1)
+            return (200, ["controllerId": controllerId, "epoch": 0, "pendingStops": []])
+        }
+        let stops = try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+        XCTAssertTrue(stops.isEmpty)
     }
 
     func testNewEpochDiscardsTheOldRegistration() async throws {
