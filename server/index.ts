@@ -3668,6 +3668,7 @@ store.onChange((change) => {
       broadcast({ kind: "message.patch", threadId: change.threadId, message: change.message });
       break;
     case "thread":
+      activeTurnOwners.fenceSettledDispatch(change.threadId);
       broadcast({ kind: "thread", threadId: change.threadId, activeLeafId: change.activeLeafId });
       break;
     case "thread.deleted":
@@ -4045,11 +4046,18 @@ const scopedConversationActions: Parameters<typeof runScopedConversationAction>[
     if (runtimeQuiescing || runtimeFencing || updateDrain.active) {
       return { status: 503, body: { error: "BotFleet is quiescing for an update." } };
     }
-    if (providerReloadInProgress || checkpointRestoreLeases.has(bot.id) || bot.busy) {
+    if (providerReloadInProgress || checkpointRestoreLeases.has(bot.id) || bot.busy || activeTurnOwners.current(bot.threadId)) {
       return { status: 409, body: { error: "Wait for the current work to finish before changing conversation versions." } };
     }
     if (!switchOnly && botIsOff(bot)) return { status: 409, body: { error: BOT_OFF_REFUSAL, code: BOT_OFF_CODE } };
     return undefined;
+  },
+  parkedSends() {
+    if (bootSteerQueueRestored) return undefined;
+    return {
+      journal: unrestoredQueueJournal,
+      hasUpdateCarrier: () => existsSync(join(DATA_DIR, HELD_SENDS_FILE)),
+    };
   },
   start(input) {
     return startTurn(input.botId, input.text, {
