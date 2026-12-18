@@ -2,9 +2,8 @@
 //
 // `skill-fetch.ts` is the network sibling of this file: it turns a GitHub
 // URL into a plain {path, content} list.  This turns a folder on this disk
-// into the same list, so a skill the person already has — the fleet's own
-// `~/.claude/skills/<name>`, a skill they wrote, one a teammate handed them
-// on a USB stick — goes through exactly the same door: `installSkill`
+// into the same list, so a skill the person already has in an unprotected
+// folder goes through exactly the same door: `installSkill`
 // validates it, `scanSkillText` scans it, and it lands DISABLED until a
 // person reads the SKILL.md and turns it on.  Nothing here writes anything
 // or decides anything about trust; storage and policy stay in `skills.ts`.
@@ -12,8 +11,10 @@
 // Caps mirror `skill-fetch.ts` deliberately, including refusing the whole
 // import when a file is over the per-file cap rather than quietly dropping
 // it — a skill missing a reference file it names is worse than no skill.
-import { isAbsolute, join, resolve } from "node:path";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, type Stats } from "node:fs";
+import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, type Stats } from "node:fs";
+
+import { isProtectedPath } from "./tool-policy.ts";
 
 const MAX_FILES = 30;
 /** Same 256KB per-file cap `skill-fetch.ts` and `skills.ts` use. */
@@ -22,6 +23,7 @@ const MAX_FILE_BYTES = 256 * 1024;
  * is for the review screen, not an inventory, so it does not need to be
  * complete for a folder with hundreds of files in it. */
 const MAX_SKIPPED = 50;
+const MAX_LINK_HOPS = 40;
 
 export interface SkillFolderEntry {
   name: string;
@@ -43,9 +45,55 @@ function sameFile(a: Stats, b: Stats): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
+class ProtectedSkillPathError extends Error {}
+
+function checkProtectedPath(path: string): void {
+  if (isProtectedPath(path.split(sep).join("/"))) {
+    throw new ProtectedSkillPathError("choose a skill folder outside protected locations such as hidden or credential directories");
+  }
+}
+
+/** Resolve existing directories one component at a time. Root-owned parent
+ * links such as macOS /var and /tmp are allowed. The selected folder itself
+ * must be a directory entry, and Windows does not report link ownership. */
+function resolveDirectory(path: string, inspect: (path: string) => Stats = lstatSync): string {
+  let current = parse(path).root;
+  const pending = path.slice(current.length).split(sep);
+  let hops = 0;
+  while (pending.length > 0) {
+    const component = pending.shift()!;
+    if (!component || component === ".") continue;
+    if (component === "..") {
+      current = dirname(current);
+      continue;
+    }
+
+    const next = join(current, component);
+    checkProtectedPath(next);
+    const entry = inspect(next);
+    if (entry.isDirectory()) {
+      current = next;
+      continue;
+    }
+    if (!entry.isSymbolicLink() || pending.length === 0 || process.platform === "win32" ||
+        entry.uid !== 0 || ++hops > MAX_LINK_HOPS) {
+      throw new Error("not a regular folder or uses an untrusted link");
+    }
+
+    const target = readlinkSync(next);
+    const root = parse(target).root;
+    if (root) current = root;
+    // Keep `..` in the queue so it is applied to the physical directory after
+    // any links preceding it in the target have been checked.
+    pending.unshift(...target.slice(root.length).split(sep));
+  }
+  return current;
+}
+
 type ReadChunk = (fd: number, buffer: Buffer, offset: number, length: number) => number;
 
 function readMarkdown(file: string, maxBytes: number, checkFolder: () => void, readChunk: ReadChunk): string | null {
+  checkProtectedPath(file);
   checkFolder();
   const listed = lstatSync(file);
   if (!listed.isFile() || listed.nlink !== 1) throw new Error("not a regular single-link markdown file");
@@ -86,16 +134,21 @@ export const nodeSkillFolderReader = {
   list(
     dir: string,
     readChunk: ReadChunk = (fd, buffer, offset, length) => readSync(fd, buffer, offset, length, null),
+    inspect: (path: string) => Stats = lstatSync,
   ): SkillFolderListing {
-    // Remove a trailing slash before lstat. Canonicalizing afterwards keeps
-    // OS directory aliases such as macOS /var from changing under the scan.
+    // Normalize the named path first, including any trailing separator.
     const selected = resolve(dir);
-    const listed = lstatSync(selected);
-    if (!listed.isDirectory()) throw new Error("not a regular folder");
-    const canonical = realpathSync(selected);
+    checkProtectedPath(selected);
+    const resolved = resolveDirectory(selected, inspect);
+    const listed = lstatSync(resolved);
+    const canonical = realpathSync.native(resolved);
+    checkProtectedPath(canonical);
     const checkFolder = () => {
+      if (resolveDirectory(canonical) !== canonical) throw new Error("folder changed while reading");
       const current = lstatSync(canonical);
-      if (!current.isDirectory() || !sameFile(listed, current)) throw new Error("folder changed while reading");
+      if (!listed.isDirectory() || !current.isDirectory() || !sameFile(listed, current)) {
+        throw new Error("folder changed while reading");
+      }
     };
     checkFolder();
     const entries = readdirSync(canonical, { withFileTypes: true }).map((entry) => ({
@@ -131,26 +184,25 @@ export function readSkillFolder(
   let listing: SkillFolderListing;
   try {
     listing = fs.list(dir);
-  } catch {
+  } catch (error) {
+    if (error instanceof ProtectedSkillPathError) return { error: error.message };
     return { error: "that folder could not be read — check it still exists and you can open it" };
   }
 
   const { entries } = listing;
-  const files = entries.filter((entry) => !entry.isDirectory);
-  if (!files.some((entry) => entry.name === "SKILL.md")) {
+  const hasMarkdownName = (name: string) => /\.md$/i.test(name);
+  const isMarkdown = (entry: SkillFolderEntry) => !entry.isDirectory && hasMarkdownName(entry.name);
+  const markdown = entries.filter(isMarkdown);
+  if (!markdown.some((entry) => entry.name === "SKILL.md")) {
     return { error: "no SKILL.md in that folder — choose the skill's own folder, not the folder above it" };
   }
 
-  const hasMarkdownName = (name: string) => /\.md$/i.test(name);
   const names = new Set<string>();
-  for (const { name } of entries) {
-    if (!hasMarkdownName(name)) continue;
+  for (const { name } of markdown) {
     const folded = name.toLowerCase();
     if (names.has(folded)) return { error: `that folder has ambiguous markdown names for ${name}` };
     names.add(folded);
   }
-  const isMarkdown = (entry: SkillFolderEntry) => !entry.isDirectory && hasMarkdownName(entry.name);
-  const markdown = files.filter(isMarkdown);
   if (markdown.length > MAX_FILES) {
     return { error: `that folder has ${markdown.length} markdown files — the import cap is ${MAX_FILES}` };
   }

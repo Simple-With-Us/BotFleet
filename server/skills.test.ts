@@ -171,6 +171,53 @@ describe("install → review → enable lifecycle", () => {
     }
   });
 
+  it("resumes a published folder left by an interrupted manifest commit", () => {
+    const dir = join(skillsDir(bot), "interrupted");
+    const backup = join(skillsDir(bot), ".interrupted-test");
+    const files = [{ path: "SKILL.md", content: SKILL("interrupted") }, { path: "details.md", content: "same" }];
+    const write = vi.spyOn(atomic, "writeFileAtomic").mockImplementationOnce(() => {
+      // Preserve the exact bytes and inodes at the crash boundary.
+      renameSync(dir, backup);
+      throw new Error("interrupted before manifest");
+    });
+    try {
+      expect(() => installSkill(bot, "src", files)).toThrow("interrupted before manifest");
+    } finally {
+      write.mockRestore();
+    }
+    renameSync(backup, dir);
+    const inode = lstatSync(dir).ino;
+    expect(installSkill(bot, "different-source", files)).toEqual({ error: expect.stringContaining("folder already exists") });
+    expect(installSkill(bot, "src", files)).toMatchObject({ name: "interrupted", enabled: false });
+    expect(lstatSync(dir).ino).toBe(inode);
+    expect(readdirSync(dir).sort()).toEqual(["SKILL.md", "details.md"]);
+    expect(listSkills(bot)).toMatchObject([{ name: "interrupted", enabled: false }]);
+  });
+
+  it("preserves an interrupted import if unrelated files or changes appeared", () => {
+    const dir = join(skillsDir(bot), "modified");
+    const backup = join(skillsDir(bot), ".modified-test");
+    const files = [{ path: "SKILL.md", content: SKILL("modified") }, { path: "details.md", content: "same" }];
+    const write = vi.spyOn(atomic, "writeFileAtomic").mockImplementationOnce(() => {
+      renameSync(dir, backup);
+      throw new Error("interrupted before manifest");
+    });
+    try {
+      expect(() => installSkill(bot, "src", files)).toThrow("interrupted before manifest");
+    } finally {
+      write.mockRestore();
+    }
+    renameSync(backup, dir);
+    writeFileSync(join(dir, "details.md"), "edit");
+    expect(installSkill(bot, "src", files)).toEqual({ error: expect.stringContaining("folder already exists") });
+    expect(readFileSync(join(dir, "details.md"), "utf8")).toBe("edit");
+    writeFileSync(join(dir, "details.md"), "same");
+    writeFileSync(join(dir, "unrelated"), "keep");
+    expect(installSkill(bot, "src", files)).toEqual({ error: expect.stringContaining("folder already exists") });
+    expect(readFileSync(join(dir, "unrelated"), "utf8")).toBe("keep");
+    expect(listSkills(bot)).toEqual([]);
+  });
+
   it("does not replace a corrupt manifest with an import", () => {
     mkdirSync(skillsDir(bot), { recursive: true });
     const manifest = join(skillsDir(bot), "skills.json");

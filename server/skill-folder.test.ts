@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, lchownSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
@@ -114,6 +114,17 @@ describe("readSkillFolder", () => {
       });
     }
   });
+
+  it("keeps a markdown-named directory as a placeholder when it differs from a file only by case", () => {
+    expect(readSkillFolder(FOLDER, fakeReader({ "SKILL.md": SKILL_MD, "notes.md": "# Notes" }, ["Notes.md"]))).toEqual({
+      source: FOLDER,
+      files: [
+        { path: "SKILL.md", content: SKILL_MD },
+        { path: "notes.md", content: "# Notes" },
+        { path: "Notes.md/", content: "" },
+      ],
+    });
+  });
 });
 
 function withSkillFolder(run: (folder: string, root: string) => void): void {
@@ -146,6 +157,67 @@ describe("reading a local skill folder", () => {
           { path: "subfolder", content: "" },
         ]),
       });
+    });
+  });
+
+  it.each([".secrets", join(".claude", "skills"), join("library", "launchagents")])(
+    "refuses a named skill folder under %s",
+    (parent) => {
+      withSkillFolder((_, root) => {
+        const protectedFolder = join(root, parent, "skill");
+        mkdirSync(protectedFolder, { recursive: true });
+        writeFileSync(join(protectedFolder, "SKILL.md"), SKILL_MD);
+        expect(readSkillFolder(protectedFolder)).toEqual({ error: expect.stringContaining("protected locations") });
+      });
+    },
+  );
+
+  it("does not read a protected Markdown file inside an allowed skill folder", () => {
+    withSkillFolder((folder) => {
+      writeFileSync(join(folder, ".private.md"), "# Private");
+      expect(readSkillFolder(folder)).toEqual({ error: ".private.md could not be read" });
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("checks existing and protected targets of root-owned parent links", () => {
+    withSkillFolder((_, root) => {
+      const alias = join(realpathSync.native(root), "alias");
+      const selected = join(alias, "skill");
+      const protectedRoot = join(root, ".secrets");
+      const protectedFolder = join(protectedRoot, "skill");
+      mkdirSync(protectedFolder, { recursive: true });
+      writeFileSync(join(protectedFolder, "SKILL.md"), SKILL_MD);
+
+      // Simulate only link ownership and inspect the real targets as an unprivileged user.
+      const reader: SkillFolderReader = {
+        list: (path) => nodeSkillFolderReader.list(path, undefined, (component) => {
+          const entry = lstatSync(component);
+          if (component === alias && entry.isSymbolicLink()) entry.uid = 0;
+          return entry;
+        }),
+      };
+      symlinkSync(".", alias);
+      expect(readSkillFolder(selected, reader)).toMatchObject({
+        source: selected,
+        files: [{ path: "SKILL.md", content: SKILL_MD }],
+      });
+
+      rmSync(alias);
+      symlinkSync(".secrets", alias);
+      expect(readSkillFolder(selected, reader)).toEqual({ error: expect.stringContaining("protected locations") });
+
+      rmSync(alias);
+      symlinkSync("missing", alias);
+      expect(readSkillFolder(selected, reader)).toEqual({ error: expect.stringContaining("folder could not be read") });
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a non-root parent link even when it points to an ordinary folder", () => {
+    withSkillFolder((_, root) => {
+      const alias = join(root, "alias");
+      symlinkSync(".", alias);
+      if (process.getuid?.() === 0) lchownSync(alias, 65534, 65534);
+      expect(readSkillFolder(join(alias, "skill"))).toEqual({ error: expect.stringContaining("folder could not be read") });
     });
   });
 
