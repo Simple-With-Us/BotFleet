@@ -184,7 +184,7 @@ final class ConversationAttachmentTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["alias"])
     }
 
-    func testPDFPreviewRejectsReplacedFileWithoutFollowingItsLinkOnCleanup() throws {
+    func testPDFPreviewRejectsAndPreservesAReplacementLink() throws {
         let root = try makePreviewRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let outside = root.appendingPathComponent("outside.pdf")
@@ -197,7 +197,23 @@ final class ConversationAttachmentTests: XCTestCase {
         XCTAssertNil(preview?.previewURL)
         preview = nil
         XCTAssertEqual(try Data(contentsOf: outside), fixturePDF)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: url.path), outside.path)
+    }
+
+    func testPDFPreviewCleanupPreservesAReplacementWithTheSameModeAndSize() throws {
+        let root = try makePreviewRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let attachment = try XCTUnwrap(file(row()))
+        var preview: MacPDFPreviewFile? = try MacPDFPreviewFile.stage(attachment, bytes: fixturePDF, in: root)
+        let url = try XCTUnwrap(preview?.previewURL)
+        try FileManager.default.removeItem(at: url)
+        var replacement = fixturePDF
+        replacement[replacement.count - 1] = 32
+        try replacement.write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        XCTAssertNil(preview?.previewURL)
+        preview = nil
+        XCTAssertEqual(try Data(contentsOf: url), replacement)
     }
 
     func testPDFPreviewCleanupDoesNotFollowAReplacedDirectory() throws {

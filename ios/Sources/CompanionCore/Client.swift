@@ -2115,6 +2115,29 @@ public struct CompanionClient: Sendable {
     /// the preflight and the single POST, even if its response is lost.
     public func routeForBackgroundApproval(_ target: LiveActivityApprovalTarget) async -> CompanionClient? {
         if target.isLocal, !target.matchesPairing(savedConnectionID: connection.id) { return nil }
+        return await approvalRoute(remoteDeviceID: target.isLocal ? nil : target.pairingID)
+    }
+
+    /// Resolve an explicit Open without using the selected host as proof of
+    /// ownership. Discovery is read-only and credentials stay with each pairing.
+    public static func approvalOpenRoute(deviceID: String, among clients: [CompanionClient]) async -> CompanionClient? {
+        guard !deviceID.isEmpty, !deviceID.hasPrefix("local:"), deviceID.utf8.count <= 256,
+              !deviceID.utf8.contains(0), (1...2).contains(clients.count) else { return nil }
+        return await withTaskGroup(of: CompanionClient?.self) { group in
+            for candidate in clients {
+                group.addTask { await candidate.approvalRoute(remoteDeviceID: deviceID) }
+            }
+            var match: CompanionClient?
+            for await result in group {
+                guard let result else { continue }
+                guard match == nil else { return nil }
+                match = result
+            }
+            return Task.isCancelled ? nil : match
+        }
+    }
+
+    private func approvalRoute(remoteDeviceID: String?) async -> CompanionClient? {
         let routes = connection.automaticEndpoints.compactMap { endpoint -> Connection? in
             guard let route = connection.dialingOwnRoute(endpoint), let url = route.baseURL,
                   hostOrigin?.contains(url) != false else { return nil }
@@ -2132,9 +2155,9 @@ public struct CompanionClient: Sendable {
             chosen = winner.connection
         }
         let route = approvalClient(dialing: chosen)
-        if !target.isLocal {
+        if let remoteDeviceID {
             guard let deviceID = try? await route.liveActivityApprovalPairingId(timeout: 2),
-                  target.matchesPairing(savedConnectionID: chosen.id, authenticatedDeviceID: deviceID)
+                  remoteDeviceID.utf8.elementsEqual(deviceID.utf8)
             else { return nil }
         }
         return Task.isCancelled ? nil : route
