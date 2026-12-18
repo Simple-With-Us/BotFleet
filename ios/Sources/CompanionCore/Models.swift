@@ -276,6 +276,22 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     public var command: MessageCommand? = nil
     /// Optional on older replies and rows that did not come from a model.
     public var modelSelection: DispatchSelection? = nil
+    var replyTimingMetadata: NativeReplyTiming? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, kind, at, text, audio, recording, recordingReview, fileComments, translation
+        case automationSource, card, tool, parentId, replyToId, from, reactions, comm, hasImage, png, mime
+        case queueId, clientNonce, queued, steered, command, modelSelection
+        case replyTimingMetadata = "replyTiming"
+    }
+
+    /// The timing metadata recorded on a completed plain-text bot reply.
+    public var replyTiming: NativeReplyTiming? {
+        guard let replyTimingMetadata, role == .bot, kind == .text, queued != true,
+              card == nil, tool == nil, command == nil,
+              text?.contains(where: { !$0.isWhitespace }) == true else { return nil }
+        return replyTimingMetadata
+    }
 
     public var dispatchedModel: DispatchSelection? {
         guard role == .bot, kind == .text else { return nil }
@@ -290,9 +306,13 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-// Keep Message's synthesized Codable conformance. Only this optional
-// receipt may be malformed without losing the rest of the transcript.
+// Keep Message's synthesized Codable conformance and omit malformed
+// optional receipts while preserving the rest of the transcript.
 private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: NativeReplyTiming.Type, forKey key: Key) throws -> NativeReplyTiming? {
+        try? decode(type, forKey: key)
+    }
+
     func decodeIfPresent(_ type: Message.DispatchSelection.Type, forKey key: Key) throws -> Message.DispatchSelection? {
         try? decode(type, forKey: key)
     }

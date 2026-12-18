@@ -2818,11 +2818,18 @@ struct MessageRow: View {
                     .accessibilityLabel("Dispatched Model \(selection.model), Engine Instance \(selection.instanceId)")
             }
 
-            if message.at > 0 {
-                Text(message.date.formatted(date: .omitted, time: .shortened))
-                    .font(.caption2)
-                    .foregroundStyle(Color.secondary)
-                    .accessibilityHidden(true)
+            if message.at > 0 || message.replyTiming != nil {
+                HStack(spacing: 12) {
+                    if message.at > 0 {
+                        Text(message.date.formatted(date: .omitted, time: .shortened))
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    if let timing = message.replyTiming, !usesInstructionCard {
+                        ReplyTimingView(timing: timing)
+                    }
+                }
             }
 
             if let comm = message.comm {
