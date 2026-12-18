@@ -876,6 +876,39 @@ struct NativeDesktopChatTests {
         #expect(settled.threadId == "thread-a")
     }
 
+    @Test("A saved bot archive rejects old send and queue targets until restore")
+    func botArchiveStopsStaleDispatch() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.register("bot-a", thread: "thread-a")
+        let chat = fixture.chat(registered: ["bot-a"])
+        _ = try await chat.start()
+        let source = NativeDesktopFleetSource(database: fixture.database)
+        let bot = try #require(try await source.botSummary(id: "bot-a"))
+        try await chat.organizeBot(bot, patch: .archive)
+        let archived = NativeDesktopChatError.threadArchived(threadId: bot.threadId)
+        await #expect(throws: archived) {
+            try await chat.requireWritableThread(botId: bot.id, threadId: bot.threadId)
+        }
+        await #expect(throws: archived) {
+            _ = try await fixture.database.enqueueNativeMacSend(
+                submissionID: UUID(), botId: bot.id, threadId: bot.threadId,
+                text: "Stale", prompt: "Stale", attachmentCount: 0, digest: "fixture"
+            )
+        }
+        let claim = try await fixture.database.claimCompanionPrompt(
+            .init(id: "late", threadId: bot.threadId, role: "user", content: "Late"), botId: bot.id, roomId: nil
+        )
+        guard case .conversationUnavailable = claim else {
+            Issue.record("An archived bot accepted a paired send")
+            return
+        }
+        let hidden = try #require(try await source.botSummary(id: bot.id))
+        try await chat.organizeBot(hidden, patch: .restore)
+        try await chat.requireWritableThread(botId: bot.id, threadId: bot.threadId)
+        #expect(await fixture.engine.prompts.isEmpty)
+    }
+
     @Test("The Mac refuses to archive live or waiting work on its native runtime")
     func archiveRefusesActiveAndWaitingWork() async throws {
         let fixture = try await makeFixture()
