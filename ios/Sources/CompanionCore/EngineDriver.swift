@@ -525,16 +525,20 @@ enum NativeTurnOrigin: Sendable {
     case unscoped
     case companion(userMessageId: String, roomId: String? = nil)
     case macWindow
+    case macReply(NativeMacReplyRequest, authorization: NativeMacQueueAuthorization)
     case queuedMac(userMessageId: String, authorization: NativeMacQueueAuthorization)
 
     var isMacWindow: Bool {
-        if case .macWindow = self { return true }
-        return false
+        switch self {
+        case .macWindow, .macReply: true
+        default: false
+        }
     }
 
     var userMessageId: String? {
         switch self {
         case .companion(let id, _), .queuedMac(let id, _): id
+        case .macReply(let request, _): request.messageID
         case .unscoped, .macWindow: nil
         }
     }
@@ -550,6 +554,16 @@ enum NativeTurnOrigin: Sendable {
     }
 
     var isQueuedMac: Bool { queueAuthorization != nil }
+
+    var isMacReply: Bool {
+        if case .macReply = self { return true }
+        return false
+    }
+
+    var admissionAuthorization: NativeMacQueueAuthorization? {
+        if case .macReply(_, let authorization) = self { return authorization }
+        return queueAuthorization
+    }
 }
 
 enum NativeTranscriptOwner: Sendable {
@@ -737,12 +751,12 @@ public actor TurnDispatcherActor {
     func cancelTurn(threadId: String, userMessageId: String) async {
         if let active = activeTurns[threadId],
            active.threadId.utf8.elementsEqual(threadId.utf8),
-           active.origin.userMessageId?.utf8.elementsEqual(userMessageId.utf8) == true {
+           !active.origin.isMacWindow, active.origin.userMessageId?.utf8.elementsEqual(userMessageId.utf8) == true {
             await cancelTurn(threadId: threadId, generation: active.generation)
         } else if let generation = cancellationByThread[threadId],
                   let cancellation = cancellations[generation],
                   cancellation.threadId.utf8.elementsEqual(threadId.utf8),
-                  cancellation.origin.userMessageId?.utf8.elementsEqual(userMessageId.utf8) == true {
+                  !cancellation.origin.isMacWindow, cancellation.origin.userMessageId?.utf8.elementsEqual(userMessageId.utf8) == true {
             await cancelTurn(threadId: threadId, generation: generation)
         }
     }
@@ -784,7 +798,7 @@ public actor TurnDispatcherActor {
         guard let active = activeTurns[threadId], active.generation == generation,
               active.threadId.utf8.elementsEqual(threadId.utf8) else { return nil }
         active.windowApprovalAuthorization?.invalidate()
-        active.origin.queueAuthorization?.invalidate()
+        active.origin.admissionAuthorization?.invalidate()
         active.roomInvocation?.promptGate.revoke()
         let driver = active.currentEngine
         let task = Task { await driver.cancelTurn(threadId: threadId) }
@@ -862,10 +876,18 @@ public actor TurnDispatcherActor {
         turnTools: NativeTurnToolsActor?
     ) throws -> AsyncStream<TurnEvent> {
         try Task.checkCancellation()
-        // Direct conversations retain their existing per-thread concurrency.  A room
-        // speaker and a queued Mac send need exclusive use of their bot.
+        // A selected reply must never fall back to a normal send or a Room.
+        if case .macReply(let request, _) = origin {
+            guard transcriptOwner == .dispatcher, foreground != nil,
+                  request.reply.botID.utf8.elementsEqual(input.botId.utf8),
+                  request.reply.threadID.utf8.elementsEqual(input.threadId.utf8),
+                  request.prompt.utf8.elementsEqual(input.prompt.utf8) else {
+                throw NativeDesktopChatError.threadNotOwned(threadId: input.threadId)
+            }
+        }
+        // A Room speaker, a queued send and a selected reply each need an idle bot.
         func participantConflicts(botId: String, owner: NativeTranscriptOwner, otherOrigin: NativeTurnOrigin) -> Bool {
-            if origin.isQueuedMac || otherOrigin.isQueuedMac {
+            if origin.isQueuedMac || otherOrigin.isQueuedMac || origin.isMacReply || otherOrigin.isMacReply {
                 return botId.utf8.elementsEqual(input.botId.utf8)
             }
             return botId == input.botId && (transcriptOwner == .room || owner == .room)
@@ -891,7 +913,7 @@ public actor TurnDispatcherActor {
         let generation = UUID()
         let foreground = origin.isMacWindow && transcriptOwner == .dispatcher ? foreground : nil
         var presetScope: NativeCodexPresetScope?
-        if transcriptOwner == .dispatcher, origin.userMessageId == nil,
+        if transcriptOwner == .dispatcher, origin.userMessageId == nil || origin.isMacReply,
            var requested = NativeCodexPresetScope.current, requested.generation == nil, requested.matches(input) {
             requested.generation = generation
             presetScope = requested
@@ -1090,21 +1112,27 @@ public actor TurnDispatcherActor {
         let claim: DatabaseService.CompanionPromptClaim
         do {
             guard let database else { throw DatabaseError.openFailed("Native turn store unavailable") }
-            claim = try await database.claimCompanionPrompt(
-                MessageRecord(
-                    id: userMessageId,
-                    threadId: input.threadId,
-                    role: "user",
-                    kind: "text",
-                    content: input.prompt,
-                    createdAt: Date().timeIntervalSince1970,
-                    model: input.modelId
-                ),
-                botId: input.botId, roomId: origin.companionRoomId, nativeMacQueueAuthorization: origin.queueAuthorization
-            )
+            if case .macReply(let request, let authorization) = origin {
+                // Only the driver sees the quote. The receipt and conversation
+                // store the typed text and the verified source reference.
+                claim = try await database.claimNativeMacReply(request, model: input.modelId, authorization: authorization)
+            } else {
+                claim = try await database.claimCompanionPrompt(
+                    MessageRecord(
+                        id: userMessageId,
+                        threadId: input.threadId,
+                        role: "user",
+                        kind: "text",
+                        content: input.prompt,
+                        createdAt: Date().timeIntervalSince1970,
+                        model: input.modelId
+                    ),
+                    botId: input.botId, roomId: origin.companionRoomId, nativeMacQueueAuthorization: origin.queueAuthorization
+                )
+            }
         } catch is CancellationError {
             throw CancellationError()
-        } catch let error as NativeDesktopChatError where origin.isQueuedMac {
+        } catch let error as NativeDesktopChatError where origin.isQueuedMac || origin.isMacReply {
             throw error
         } catch let error as NativeMacQueueError where origin.isQueuedMac {
             throw error
@@ -1253,8 +1281,12 @@ public actor TurnDispatcherActor {
                     // A driver can defer producing events until the stream is consumed.
                     let outcome = try await NativeWindowApprovalAttempt.$current.withValue(windowApprovalAttempt) {
                         let driverStream = try await NativeCodexPresetScope.$current.withValue(presetScope) {
+                            // Committing a Mac reply transfers ownership from the
+                            // draft sheet to the foreground turn. Sheet dismissal
+                            // must never revoke an accepted prompt. Explicit Stop
+                            // cancels this dispatch task and its exact generation.
+                            try Task.checkCancellation()
                             if let authorization = origin.queueAuthorization {
-                                try Task.checkCancellation()
                                 try authorization.whileOpen {}
                             }
                             let started = ContinuousClock.now

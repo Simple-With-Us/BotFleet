@@ -4057,7 +4057,18 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             return storedDraft
         }
         composerDrafts.didSend(submission)
-        guard connectionGeneration == generation, !Task.isCancelled else {
+        await observeNativeTurn(frames, in: target, chat: chat, roomTurn: roomTurn, presetQuestions: presetQuestions)
+        return true
+    }
+
+    private func observeNativeTurn(
+        _ frames: AsyncStream<Frame>, in target: ComposerTarget, chat: NativeDesktopChat,
+        roomTurn: NativeDesktopRoomTurn? = nil, presetQuestions: NativeMacPresetQuestions?,
+        keepAcceptedTurnOnCancellation: Bool = false
+    ) async {
+        let threadId = target.threadId
+        let generation = target.generation
+        guard connectionGeneration == generation, keepAcceptedTurnOnCancellation || !Task.isCancelled else {
             await presetQuestions?.close()
             if let roomTurn {
                 await roomTurn.cancelAndDrain()
@@ -4065,7 +4076,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 let reader = Task { for await _ in frames {} }
                 reader.cancel()
             }
-            return true
+            return
         }
         fleetActionErrorMessage = nil
         let turnId = UUID()
@@ -4131,7 +4142,6 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             if stoppedRoomFrames != nil { self.syncSystemSurfaces() }
         }
         nativeTurns[threadId] = NativeTurn(id: turnId, task: task, isRoom: roomTurn != nil, questions: presetQuestions)
-        return true
     }
 
     /// Stops the window's reader and clears the partial reply immediately.
@@ -4515,6 +4525,78 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     private func canWriteHostedReply(to bot: Bot) -> Bool {
         canSubmitMessage && bot.supportsScopedReplies == true
             && !MacThreadArchive.isArchived(threadId: bot.threadId, of: bot)
+    }
+
+    func nativeReplyIndex(for target: ComposerTarget) -> NativeMessageReply.Index? {
+        guard let bot = writableNativeReplyBot(in: target) else { return nil }
+        return NativeMessageReply.Index(bot: bot, state: state)
+    }
+
+    func isCurrentNativeReply(_ reply: NativeMessageReply, in target: ComposerTarget) -> Bool {
+        guard let bot = writableNativeReplyBot(in: target) else { return false }
+        return reply.isCurrent(bot: bot, state: state)
+    }
+
+    func sendNativeReply(
+        _ text: String, to reply: NativeMessageReply, in target: ComposerTarget, requestID: String
+    ) async throws {
+        try Task.checkCancellation()
+        guard case .bot(let id) = target.destination, reply.botID.utf8.elementsEqual(id.utf8),
+              reply.threadID.utf8.elementsEqual(target.threadId.utf8), let chat = nativeReplyChat(for: target),
+              let request = NativeMacReplyRequest(reply: reply, text: text, requestID: requestID) else {
+            throw APIError.status(code: 409, message: nil)
+        }
+
+        do {
+            let accepted = try await chat.hasStoredNativeMacReply(request)
+            try Task.checkCancellation()
+            guard let currentChat = nativeReplyChat(for: target) else {
+                throw APIError.status(code: 409, message: nil)
+            }
+            if accepted { return }
+            if reply.isWaitingForIdle(in: state) || shouldQueueNativeComposer(for: target) {
+                throw APIError.status(code: 429, message: nil)
+            }
+            guard isCurrentNativeReply(reply, in: target) else {
+                throw APIError.status(code: 409, message: nil)
+            }
+
+            isSending = true
+            defer {
+                if connectionGeneration == target.generation { isSending = false }
+            }
+            let questions = NativeMacPresetQuestions()
+            let frames: AsyncStream<Frame>
+            do {
+                frames = try await currentChat.sendFromMacWindow(reply: request, presetQuestions: questions)
+            } catch {
+                await questions.close()
+                throw error
+            }
+            // Once admitted, the turn belongs to this connection even if the sheet closes.
+            await observeNativeTurn(
+                frames, in: target, chat: currentChat, presetQuestions: questions, keepAcceptedTurnOnCancellation: true
+            )
+        } catch NativeDesktopChatError.turnAlreadyActive, NativeDesktopChatError.runtimeSwitchInProgress {
+            throw APIError.status(code: 429, message: nil)
+        } catch is NativeDesktopChatError {
+            throw APIError.status(code: 409, message: nil)
+        }
+    }
+
+    private func nativeReplyChat(for target: ComposerTarget) -> NativeDesktopChat? {
+        guard !Task.isCancelled, composerTarget == target, target.address.host == .nativeThisMac else { return nil }
+        return nativeReactionChat
+    }
+
+    private func writableNativeReplyBot(in target: ComposerTarget) -> Bot? {
+        guard nativeReplyChat(for: target) != nil, canSubmitMessage,
+              case let .bot(id) = target.destination, let bot = state.bot(id), bot.id.utf8.elementsEqual(id.utf8),
+              bot.threadId.utf8.elementsEqual(target.threadId.utf8),
+              bot.hidden != true, bot.off != true, bot.busy != true, activeNativeTurnThreadId == nil,
+              state.streaming[target.threadId]?.isEmpty != false, state.reasoning[target.threadId]?.isEmpty != false,
+              !nativeQueueUnavailable(for: target), !shouldQueueNativeComposer(for: target) else { return nil }
+        return bot
     }
 
     /// Records a message the host answered with a 202.

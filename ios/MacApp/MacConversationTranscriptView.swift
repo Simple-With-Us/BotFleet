@@ -17,12 +17,17 @@ struct MacConversationTranscriptView: View {
     @State private var loadingPin: Task<Void, Never>?
     @State private var pinContext: PinContext?
     @State private var pinLoadFailed = false
-    @State private var replyRequest: HostedReplyRequest?
+    @State private var replyRequest: ReplyRequest?
 
-    private struct HostedReplyRequest: Identifiable {
+    private enum ReplyTarget {
+        case hosted(HostedMessageReply)
+        case native(NativeMessageReply)
+    }
+
+    private struct ReplyRequest: Identifiable {
+        let id = UUID()
         let composer: MacSession.ComposerTarget
-        let reply: HostedMessageReply
-        var id: String { reply.id }
+        let reply: ReplyTarget
     }
 
     private struct PinContext: Identifiable {
@@ -54,8 +59,15 @@ struct MacConversationTranscriptView: View {
                 MacConversationImageGallery(request: request)
             }
             .sheet(item: $replyRequest) { request in
-                HostedReplySheet(target: request.reply) { text, requestID in
-                    try await session.sendHostedReply(text, to: request.reply, in: request.composer, requestID: requestID)
+                switch request.reply {
+                case .hosted(let reply):
+                    HostedReplySheet(target: reply) { text, requestID in
+                        try await session.sendHostedReply(text, to: reply, in: request.composer, requestID: requestID)
+                    }
+                case .native(let reply):
+                    HostedReplySheet(preview: reply.preview) { text, requestID in
+                        try await session.sendNativeReply(text, to: reply, in: request.composer, requestID: requestID)
+                    }
                 }
             }
             .sheet(item: $pinContext) { context in
@@ -112,7 +124,7 @@ struct MacConversationTranscriptView: View {
                 }
         } else {
             let items = groupActivityRuns(messages)
-            let replyIndex = session.hostedReplyIndex(for: target)
+            let replyTarget = makeReplyLookup()
             let messageIndices = Dictionary(
                 messages.enumerated().map { ($1.id, $0) },
                 uniquingKeysWith: { first, _ in first }
@@ -138,7 +150,7 @@ struct MacConversationTranscriptView: View {
                                     }
                                     transcriptRow(
                                         item,
-                                        replyIndex: replyIndex,
+                                        replyTarget: replyTarget,
                                         messageIndices: messageIndices,
                                         projection: projection,
                                         versionGroups: versionGroups,
@@ -414,7 +426,7 @@ struct MacConversationTranscriptView: View {
     @ViewBuilder
     private func transcriptRow(
         _ item: TranscriptItem,
-        replyIndex: HostedMessageReply.Index?,
+        replyTarget: @escaping (Message) -> ReplyTarget?,
         messageIndices: [String: Int],
         projection: MacConversationProjection,
         versionGroups: MacVersionGroups,
@@ -479,10 +491,8 @@ struct MacConversationTranscriptView: View {
                 onConversationAction: { action in
                     Task { await session.performConversationAction(action, context: context, target: target) }
                 },
-                hostedReply: replyIndex?.target(for: message),
-                onHostedReply: { reply in
-                    guard session.isCurrentHostedReply(reply, in: target) else { return }
-                    replyRequest = HostedReplyRequest(composer: target, reply: reply)
+                makeReplyAction: {
+                    replyTarget(message).map { reply in { openReply(reply) } }
                 }
             )
             let isUser = message.role == .user
@@ -495,6 +505,26 @@ struct MacConversationTranscriptView: View {
                 bubble
             }
         }
+    }
+
+    private func makeReplyLookup() -> (Message) -> ReplyTarget? {
+        if let index = session.nativeReplyIndex(for: target) {
+            return { index.target(for: $0).map(ReplyTarget.native) }
+        }
+        if let index = session.hostedReplyIndex(for: target) {
+            return { index.target(for: $0).map(ReplyTarget.hosted) }
+        }
+        return { _ in nil }
+    }
+
+    private func openReply(_ reply: ReplyTarget) {
+        switch reply {
+        case .hosted(let targetReply):
+            guard session.isCurrentHostedReply(targetReply, in: target) else { return }
+        case .native(let targetReply):
+            guard session.isCurrentNativeReply(targetReply, in: target) else { return }
+        }
+        replyRequest = ReplyRequest(composer: target, reply: reply)
     }
 
     private func replyPreview(_ link: TranscriptReplyLinks.Link, open: @escaping () -> Void) -> some View {
