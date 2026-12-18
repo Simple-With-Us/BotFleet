@@ -28,6 +28,9 @@ private final class ApprovalRouteProtocol: URLProtocol, @unchecked Sendable {
             XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
             XCTAssertLessThanOrEqual(request.timeoutInterval, 2)
             payload = #"{"approvalPairingId":"this-device"}"#
+        case ("server.example", "/api/companion/endpoints"):
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
+            payload = #"{"approvalPairingId":"server-device"}"#
         default:
             XCTFail("Outside the authorized pairing or unexpected route")
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
@@ -43,6 +46,29 @@ private final class ApprovalRouteProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class BackgroundApprovalRouteTests: XCTestCase {
+    func testOpeningRelayedQuestionFindsMacWhenServerSelectedAndRefusesUnknownOrAmbiguousStamp() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ApprovalRouteProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        func pairing(_ name: String, _ url: String) throws -> CompanionClient {
+            let endpoint = try XCTUnwrap(CompanionEndpoint(url: url, kind: .hosted, priority: 0))
+            let saved = Connection(id: name, name: name, host: endpoint.host, port: 443,
+                                   activeEndpoint: endpoint, endpoints: [endpoint], allowedRouteKinds: [.hosted])
+            return CompanionClient(connection: saved, token: "fixture-\(name)", session: session)
+        }
+        let server = try pairing("Linux", "https://server.example")
+        let mac = try pairing("Mac", "https://online.example")
+        let other = try pairing("Other", "https://online.example")
+        let target = await CompanionClient.approvalOpenRoute(deviceID: "this-device", among: [server, mac])
+        XCTAssertEqual(target?.connection.id, "Mac")
+        let unknown = await CompanionClient.approvalOpenRoute(deviceID: "unknown", among: [server, mac])
+        let ambiguous = await CompanionClient.approvalOpenRoute(deviceID: "this-device", among: [other, mac])
+        XCTAssertNil(unknown)
+        XCTAssertNil(ambiguous)
+        XCTAssertEqual(server.connection.id, "Linux")
+    }
+
     func testReadOnlyDiscoveryStaysWithinTheOriginalPairingForLocalAndPushedCards() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ApprovalRouteProtocol.self]

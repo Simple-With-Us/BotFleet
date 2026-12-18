@@ -5703,6 +5703,43 @@ final class Session: ObservableObject {
                 case .local(let savedID):
                     matches = client.connection.id.utf8.elementsEqual(savedID.utf8)
                 case .remote(let deviceID):
+                    if wantsExactCard, let scope = macApprovalLinkScope, let saved = connection,
+                       let server = saved.bridgeConnection, let token, let bridgeToken {
+                        let match = await CompanionClient.approvalOpenRoute(deviceID: deviceID, among: [
+                            CompanionClient(connection: saved, token: token),
+                            CompanionClient(connection: server, token: bridgeToken),
+                        ])
+                        guard isCurrent(), isCurrentMacApprovalLink(scope) else { return }
+                        guard let match else {
+                            actionError = "Couldn’t verify which paired computer sent this request."
+                            return
+                        }
+                        // Only an explicit Open can move the displayed host. Keep
+                        // the saved placement policy and never switch a bot's task.
+                        if match.connection.id != client.connection.id {
+                            guard let endpoint = match.connection.activeEndpoint,
+                                  let next = makeClient(dialing: endpoint),
+                                  next.connection.id == match.connection.id,
+                                  next.connection.baseURL == match.connection.baseURL else {
+                                actionError = "That computer is no longer available on its paired address."
+                                return
+                            }
+                            rotation = CandidateRotation(endpoints: [endpoint] + saved.syncEndpoints.filter { $0.url != endpoint.url })
+                            self.client = next
+                            restartStream()
+                            connect()
+                            let nextContext = notificationOpenContext
+                            notificationRetry = (.notification(target, expectedMessageID: expectedMessageID), nextContext)
+                            defer {
+                                if notificationRetry?.context == nextContext { notificationRetry = nil }
+                            }
+                            let link = ChatDeepLink.Request(botId: target.botId, threadId: target.threadId, pairingID: next.connection.id)
+                            await resolveLinkedTranscript(
+                                link, using: match, context: nextContext, approval: target, expectedMessageID: expectedMessageID
+                            )
+                            return
+                        }
+                    }
                     let authenticated = try await client.liveActivityApprovalPairingId()
                     matches = authenticated?.utf8.elementsEqual(deviceID.utf8) == true
                 }
