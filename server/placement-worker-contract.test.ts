@@ -168,7 +168,7 @@ it("negotiates opt-in heartbeat ordering across the authenticated worker route",
 
 it("applies a preferred-server capacity hold only after the current ordered heartbeat", async () => {
   const controller = { controllerId, epoch: 0 };
-  const wire = { ...controller, version: PLACEMENT_WIRE_VERSION };
+  const wire = { ...controller, version: PLACEMENT_WIRE_VERSION } as const;
   const { service } = await setup(nodeHttpWorkerLink(), {
     serverFirst: {
       macWorkerId: workerId,
@@ -190,8 +190,8 @@ it("applies a preferred-server capacity hold only after the current ordered hear
     ...wire, hostId: workerId, leases: [], sample: { ...sample, at: sample.at + 1 }, admission: { admit: true },
     order: { registrationId: worker.reply.registrationId, sequence: 1 },
   })).toMatchObject({ ok: true });
-  expect(service.assign({ ...wire, hostId: workerId, jobId: "capacity-hold-job" })).toMatchObject({
-    ok: true, reply: { accepted: true, lease: { host: workerId } },
+  expect(service.assign({ ...wire, hostId: workerId })).toMatchObject({
+    ok: true, reply: { accepted: true, lease: { jobId: "capacity-hold-job", host: workerId } },
   });
   expect(service.job("capacity-hold-job")?.placedReason).toBe("server hold: fixture capacity hold");
 });
@@ -295,7 +295,7 @@ it.runIf(process.platform === "darwin" && swiftWorkerTestBundle !== undefined).e
       throw new Error("Use the absolute path to the built CompanionCore XCTest bundle");
     }
     const controller = { controllerId, epoch: 0 };
-    const wire = { ...controller, version: PLACEMENT_WIRE_VERSION };
+    const wire = { ...controller, version: PLACEMENT_WIRE_VERSION } as const;
     const { service, stored, cwd, origin, credential, refusals } = await setup(nodeHttpWorkerLink(), {
       serverFirst: {
         macWorkerId: workerId,
