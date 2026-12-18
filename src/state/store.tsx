@@ -242,7 +242,8 @@ export interface Group {
    * null = each member's own default; absent = not pinned yet */
   pinnedCwd?: string | null;
   /** the one message pinned to the top of this room's transcript */
-  pinnedMessageId?: string;
+  pinnedMessageId?: string | null;
+  supportsScopedMessagePins?: boolean;
   /** sidebar section heading this room is filed under (shared with bots) */
   section?: string;
   /** New user-created rooms remain in setup until Save or Skip. */
@@ -1191,8 +1192,9 @@ export type Action =
   | {
       type: "patchGroup";
       groupId: string;
-      patch: Partial<Pick<Group, "name" | "avatarUrl" | "avatarCrop" | "bulletin" | "memberIds" | "defaultResponder" | "pinnedMessageId" | "section" | "cwd" | "extraCwds">>;
+      patch: Partial<Pick<Group, "name" | "avatarUrl" | "avatarCrop" | "bulletin" | "memberIds" | "defaultResponder" | "section" | "cwd" | "extraCwds">>;
     }
+  | { type: "setGroupMessagePin"; groupId: string; threadId: string; pinnedMessageId: string | null; expectedPinnedMessageId: string | null }
   | { type: "deleteGroup"; groupId: string }
   | { type: "newGroupTask"; groupId: string }
   | { type: "switchGroupTask"; groupId: string; threadId: string }
@@ -1751,7 +1753,17 @@ export function reducer(state: AppState, action: Action): AppState {
     case "groupPatched": {
       const exists = state.groups.some((g) => g.id === action.group.id);
       const groups = exists
-        ? state.groups.map((g) => (g.id === action.group.id ? { ...g, ...action.group, messages: action.group.messages ?? g.messages } : g))
+        ? state.groups.map((g) => {
+            if (g.id !== action.group.id) return g;
+            const switched = action.group.threadId !== undefined && action.group.threadId !== g.threadId;
+            return {
+              ...g,
+              ...action.group,
+              pinnedMessageId: action.group.pinnedMessageId === undefined && !switched
+                ? g.pinnedMessageId : action.group.pinnedMessageId,
+              messages: action.group.messages ?? (switched ? [] : g.messages),
+            };
+          })
         : [{ ...(action.group as Group), messages: action.group.messages ?? [] }, ...state.groups];
       return { ...state, groups };
     }
@@ -2310,6 +2322,7 @@ export function reducer(state: AppState, action: Action): AppState {
     case "newGroupTask":
     case "switchGroupTask":
     case "deleteGroupTask":
+    case "setGroupMessagePin":
       return state;
     case "renameTask":
       return updateBot(state, action.botId, (bot) => ({
@@ -3725,6 +3738,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             if (previous) rawDispatch({ type: "groupPatched", group: previous });
             showError(error);
           });
+          break;
+        }
+        case "setGroupMessagePin": {
+          const { groupId, threadId, pinnedMessageId, expectedPinnedMessageId } = action;
+          const group = stateRef.current.groups.find((candidate) => candidate.id === groupId);
+          if (group?.supportsScopedMessagePins !== true || group.threadId !== threadId
+            || (group.pinnedMessageId ?? null) !== expectedPinnedMessageId) break;
+          // The group frame is authoritative. A failed request has no local pin to roll back.
+          api(`/api/groups/${groupId}/message-pin`, {
+            method: "PATCH",
+            body: JSON.stringify({ threadId, pinnedMessageId, expectedPinnedMessageId }),
+          }).catch(showError);
           break;
         }
         case "deleteGroup":
