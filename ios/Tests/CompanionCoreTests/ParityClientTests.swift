@@ -21,6 +21,7 @@ private final class ParityRequestStub: URLProtocol {
     static let lock = NSLock()
     static var captures: [Capture] = []
     static var statusCode = 200
+    static var responseURL: URL?
     static var responseBody = Data(#"{"ok":true}"#.utf8)
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -40,10 +41,11 @@ private final class ParityRequestStub: URLProtocol {
         ))
         let statusCode = Self.statusCode
         let responseBody = Self.responseBody
+        let responseURL = Self.responseURL ?? request.url!
         Self.lock.unlock()
 
         let response = HTTPURLResponse(
-            url: request.url!,
+            url: responseURL,
             statusCode: statusCode,
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/json"]
@@ -55,10 +57,11 @@ private final class ParityRequestStub: URLProtocol {
 
     override func stopLoading() {}
 
-    static func reset(statusCode: Int = 200, responseBody: String = #"{"ok":true}"#) {
+    static func reset(statusCode: Int = 200, responseBody: String = #"{"ok":true}"#, responseURL: URL? = nil) {
         lock.lock()
         captures = []
         self.statusCode = statusCode
+        self.responseURL = responseURL
         self.responseBody = Data(responseBody.utf8)
         lock.unlock()
     }
@@ -284,6 +287,33 @@ final class ParityClientTests: XCTestCase {
                 XCTFail("Unexpected error \(error)")
             }
         }
+    }
+
+    func testRoutineHistoryAllowsOnlyTheSavedOriginAndAcknowledgementRequiresTheExactRoute() async throws {
+        let pinned = CompanionClient(
+            connection: Connection(name: "Test", host: "127.0.0.1", port: 8810),
+            token: "fixture", session: session, hostOrigin: try HostOrigin("http://127.0.0.1:8810")
+        )
+        let body = #"{"routines":[],"runs":[]}"#
+        let alias = try XCTUnwrap(URL(string: "http://127.0.0.1:8810/new/routines"))
+        ParityRequestStub.reset(responseBody: body, responseURL: alias)
+        _ = try await pinned.hostedRoutines()
+        let foreign = try XCTUnwrap(URL(string: "http://127.0.0.1:8811/api/routines"))
+        ParityRequestStub.reset(responseBody: body, responseURL: foreign)
+        do {
+            _ = try await pinned.hostedRoutines()
+            XCTFail("Accepted routine history from a different host")
+        } catch APIError.transport { }
+        let original = try unseenHostedRun()
+        var receipt = original
+        receipt.seenAt = 12
+        let bulk = try XCTUnwrap(URL(string: "http://127.0.0.1:8810/api/routine-runs/seen"))
+        ParityRequestStub.reset(responseBody: try hostedRunReceipt(receipt), responseURL: bulk)
+        do {
+            _ = try await pinned.acknowledgeHostedRoutineRun(original)
+            XCTFail("Accepted a single acknowledgement from the bulk route")
+        } catch APIError.transport { }
+        XCTAssertEqual(try onlyCapture().path, "/api/routine-runs/run_1/seen")
     }
 
     func testHostedRunAcknowledgementPostsOnlyTheCapturedRun() async throws {

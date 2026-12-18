@@ -193,13 +193,13 @@ final class MacRoutineListTests: XCTestCase {
     func testAcknowledgementReceiptsOnlyChangeSeenAtOnTheExactStillCurrentRow() throws {
         let target = hostedTarget()
         var original = try sampleRun()
-        original.error = "Café"
+        original.botId = "Café"
         var receipt = original
         receipt.seenAt = 12
         var list = loaded(on: target, runs: [original])
 
         var changed = receipt
-        changed.error = "Cafe\u{301}"
+        changed.botId = "Cafe\u{301}"
         XCTAssertFalse(list.recordAcknowledgement(changed, for: original, on: target))
         changed = receipt
         changed.status = "completed"
@@ -216,6 +216,52 @@ final class MacRoutineListTests: XCTestCase {
         XCTAssertTrue(list.recordAcknowledgement(receipt, for: original, on: target))
         XCTAssertEqual(list.runs, [receipt])
         XCTAssertFalse(list.recordAcknowledgement(receipt, for: original, on: target))
+    }
+
+    func testReceiptConfirmsIdentityButDoesNotOverwriteTheDisplayedReport() throws {
+        let target = hostedTarget()
+        var original = try sampleRun()
+        original.error = "Café"
+        var list = loaded(on: target, runs: [original])
+        var receipt = original
+        receipt.error = "Cafe\u{301}"
+        receipt.output = "New report"
+        receipt.seenAt = 12
+        XCTAssertTrue(list.recordAcknowledgement(receipt, for: original, on: target))
+        let updated = try XCTUnwrap(list.runs.first)
+        XCTAssertEqual(updated.seenAt, 12)
+        XCTAssertNil(updated.output)
+        XCTAssertEqual(Array(try XCTUnwrap(updated.error).utf8), Array("Café".utf8))
+    }
+
+    func testDefinitionsOnlyRefreshPreservesHistoryUntilAnExplicitEmptySnapshot() throws {
+        let target = hostedTarget()
+        let run = try sampleRun()
+        var list = loaded(on: target, runs: [run])
+        let first = list.begin(for: target)
+        list.finish(first, current: target, result: .loaded(.scheduled([])))
+        XCTAssertEqual(list.runs, [run])
+        XCTAssertTrue(list.canAcknowledge(run, on: target))
+        let second = list.begin(for: target)
+        list.finish(second, current: target, result: .loaded(.scheduled([])), runs: [])
+        XCTAssertTrue(list.runs.isEmpty)
+        XCTAssertFalse(list.canAcknowledge(run, on: target))
+    }
+
+    func testWaitingRunLinksRequireAUniqueCurrentRowAndTheSameConnection() throws {
+        let target = hostedTarget()
+        let run = try sampleRun(status: "waiting")
+        var list = loaded(on: target, runs: [run])
+        XCTAssertTrue(list.isCurrent(run, on: target))
+        XCTAssertFalse(list.canAcknowledge(run, on: target))
+        XCTAssertFalse(list.isCurrent(run, on: hostedTarget()))
+        var changed = run
+        changed.threadId = "t2"
+        XCTAssertFalse(list.isCurrent(changed, on: target))
+        let request = list.begin(for: target)
+        XCTAssertFalse(list.isCurrent(run, on: target))
+        list.finish(request, current: target, result: .loaded(.scheduled([])), runs: [run, changed])
+        XCTAssertFalse(list.isCurrent(run, on: target))
     }
 
     func testLateAcknowledgementCannotReplaceRefreshedRunHistory() throws {
