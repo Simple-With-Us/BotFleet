@@ -189,7 +189,9 @@ struct NativeCompanionChatInteractionTests {
         let request = try #require(card.requestId)
         #expect(card.isPending && card.isPermission)
         #expect(card.options == ["Allow Once", "Deny"])
-        #expect(await chat.approvalSnapshot().messages[Data(threadID.utf8)] == [opened])
+        let linked = await chat.approvalSnapshot(windowAuthorization: NativeApprovalAuthorization())
+        #expect(linked.messages[Data(threadID.utf8)] == [opened])
+        #expect(linked.windowThreadIDs.isEmpty)
         #expect(await chat.approvalSnapshot().messages[Data(siblingID.utf8)] == nil)
         #expect(!(await chat.respondToApproval(threadId: siblingID, requestId: request, allow: true, authorization: device)))
         #expect(!(await chat.respondToQuestion(threadId: threadID, requestId: request, answer: "Allow Once", authorization: device)))
@@ -201,6 +203,7 @@ struct NativeCompanionChatInteractionTests {
         #expect(settled.id == opened.id)
         #expect(settled.card?.answered == "Deny")
         #expect(await chat.approvalSnapshot().messages[Data(threadID.utf8)] == [settled])
+        #expect(await chat.approvalSnapshot(windowAuthorization: NativeApprovalAuthorization()).windowThreadIDs.isEmpty)
         #expect(try await database.loadMessage(id: settled.id) == nil)
     }
 
