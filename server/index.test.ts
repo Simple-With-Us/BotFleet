@@ -4803,6 +4803,28 @@ describe("harness HTTP API", () => {
     expect(missing.status).toBe(404);
   });
 
+  it("accepts an intentional scoped reply that repeats a recent bot message", async () => {
+    const bot = (await api("POST", "/api/bots")).body.bot;
+    const path = `/api/bots/${bot.id}`;
+    try {
+      const greeting = bot.messages.find((row: { role: string; text?: string }) => row.role === "bot" && row.text);
+      expect(greeting).toBeDefined();
+      expect((await api("PATCH", path, { modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } })).status).toBe(200);
+      const scoped = {
+        text: greeting.text, threadId: bot.threadId, replyToId: greeting.id,
+        expectedReplyLeafId: bot.activeLeafId, idempotencyKey: crypto.randomUUID(),
+      };
+      expect((await api("POST", `${path}/messages`, scoped)).status).toBe(202);
+      const snapshot = await api("GET", `/api/threads/${bot.threadId}/messages?limit=20`);
+      expect(snapshot.body.messages).toContainEqual(expect.objectContaining({
+        role: "user", text: greeting.text.trim(), replyToId: greeting.id, clientNonce: scoped.idempotencyKey,
+      }));
+    } finally {
+      await api("POST", `${path}/interrupt`, {});
+      await api("DELETE", path);
+    }
+  }, winSettleMs(20_000));
+
   it("accepts only active branch reply targets on current and retained bot tasks", async () => {
     const bot = (await api("POST", "/api/bots")).body.bot;
     const path = `/api/bots/${bot.id}`;
@@ -4892,6 +4914,8 @@ describe("harness HTTP API", () => {
       expect(await acceptedMessage(activeReply.text)).toMatchObject({ replyToId: ancestor.id });
       const confirmed = await transcript();
       expect((await api("POST", messages, activeReply)).body).toMatchObject({ ok: true, replayed: true });
+      expect((await api("POST", messages, { ...activeReply, text: "Changed after receipt" })).status).toBe(409);
+      expect((await api("POST", messages, { ...activeReply, expectedReplyLeafId: posted.id })).status).toBe(409);
       expect(await transcript()).toEqual(confirmed);
 
       const task = await api("POST", `${path}/tasks`, { title: "Keep the branched task in history" });
