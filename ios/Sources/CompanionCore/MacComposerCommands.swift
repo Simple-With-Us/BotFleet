@@ -1,5 +1,36 @@
 import Foundation
 
+/// A standalone Mac has no server command parser to handle a typed /new.
+public enum MacNewConversationCommand: Equatable, Sendable {
+    case ready, attachments, unavailable, busy, empty
+
+    public static func matches(_ text: String, for target: MacComposerTarget) -> Bool {
+        guard target.address.host == .nativeThisMac, case .bot = target.destination else { return false }
+        let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.utf8.count == 4 && token.lowercased() == MacComposerCommand.newConversation.alias
+    }
+
+    public static func evaluate(
+        _ submission: MacComposerSubmission, isAvailable: Bool, isBusy: Bool, hasMessages: Bool
+    ) -> Self? {
+        guard matches(submission.text, for: submission.target) else { return nil }
+        guard submission.attachments.isEmpty else { return .attachments }
+        guard isAvailable else { return .unavailable }
+        guard !isBusy else { return .busy }
+        return hasMessages ? .ready : .empty
+    }
+
+    public var hint: String {
+        switch self {
+        case .ready: return "Start a new conversation with this bot and keep the current one in history."
+        case .attachments: return "Remove attachments before starting a new conversation."
+        case .unavailable: return "Choose a connected, writable bot conversation on This Mac."
+        case .busy: return "Wait for this bot and its queued messages to finish first."
+        case .empty: return "This conversation is already empty."
+        }
+    }
+}
+
 public enum MacComposerCommand: String, Identifiable, Sendable {
     case newConversation = "new"
     case find
