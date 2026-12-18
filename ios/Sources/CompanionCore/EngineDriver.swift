@@ -388,6 +388,14 @@ public struct TurnErrorVerdict: Equatable, Sendable {
 /// Matches `server/drivers/retry.ts` semantics: transient transport/rate-limit errors may retry
 /// before output is produced, while model/quota/provider errors advance the fallback chain.
 public enum TurnRetryClassifier {
+    static func classify(
+        code: String, message: String, sawVisibleOutput: Bool, awaitingResume: Bool
+    ) -> TurnErrorVerdict {
+        let verdict = classify(code: code, message: message, sawVisibleOutput: sawVisibleOutput)
+        guard awaitingResume else { return verdict }
+        return TurnErrorVerdict(reason: verdict.reason, isTransient: verdict.isTransient, isFailoverEligible: false)
+    }
+
     public static func classify(code: String, message: String, sawVisibleOutput: Bool) -> TurnErrorVerdict {
         // Once visible output or a tool call has been emitted, automatic retry or failover
         // is forbidden because re-running the prompt would duplicate text or side-effects.
@@ -397,6 +405,11 @@ public enum TurnRetryClassifier {
 
         let lowerCode = code.lowercased()
         let lowerMsg = message.lowercased()
+
+        // A provider that failed to confirm the conversation cannot authorize a different recipient.
+        if lowerCode == "codex_resume_unconfirmed" || lowerCode == "resume_failed" {
+            return TurnErrorVerdict(reason: lowerCode, isTransient: false, isFailoverEligible: false)
+        }
 
         if lowerCode == "cancelled" || lowerCode == "interrupted" {
             return TurnErrorVerdict(reason: "cancelled", isTransient: false, isFailoverEligible: false)
@@ -1242,7 +1255,14 @@ public actor TurnDispatcherActor {
             if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
             let engineInput = engineIndex == 0 ? input : (input.macBackup?.freshAttempt(input) ?? input.forBackupEngine())
             let route = NativeEngineRoute(botId: input.botId, engineId: driver.engineId, modelId: engineInput.modelId)
-            if await recovery.hold(for: route) != nil { continue }
+            // A Codex resume is bound to the original provider until that
+            // provider confirms the saved thread, including watchdog failures.
+            let expectedResume = (driver is CodexAppServerRunner || driver.engineId == "codex")
+                ? engineInput.resumeSessionId : nil
+            if await recovery.hold(for: route) != nil {
+                if expectedResume != nil { break engineLoop }
+                continue
+            }
             updateCurrentEngine(threadId: input.threadId, generation: generation, engine: driver, modelId: engineInput.modelId)
 
             var attempt = 0
@@ -1266,6 +1286,7 @@ public actor TurnDispatcherActor {
                     guard !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation)
                     else { return .aborted }
                 }
+                var unconfirmedResume = expectedResume
                 var sawVisibleOutput = false
                 var terminalError: (code: String, message: String)?
                 var didComplete = false
@@ -1301,6 +1322,10 @@ public actor TurnDispatcherActor {
                             threadId: input.threadId
                         ) { event in
                             guard await self.dispatchIsCurrent(threadId: input.threadId, generation: generation) else { return }
+                            if case .sessionStarted(let sessionID) = event, let expected = unconfirmedResume,
+                               sessionID.utf8.elementsEqual(expected.utf8) {
+                                unconfirmedResume = nil
+                            }
                             if event.producesVisibleOutput {
                                 sawVisibleOutput = true
                             }
@@ -1358,6 +1383,11 @@ public actor TurnDispatcherActor {
 
                 if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
 
+                if unconfirmedResume != nil && terminalError == nil {
+                    terminalError = ("codex_resume_unconfirmed", "The provider did not confirm the requested conversation.")
+                    didComplete = false
+                }
+
                 if let err = terminalError, !didComplete {
                     // The watchdog can stop the event stream just before the
                     // mailbox presents a question. The original attempt still
@@ -1379,10 +1409,14 @@ public actor TurnDispatcherActor {
                     let verdict = TurnRetryClassifier.classify(
                         code: err.code,
                         message: err.message,
-                        sawVisibleOutput: sawVisibleOutput
+                        sawVisibleOutput: sawVisibleOutput,
+                        awaitingResume: unconfirmedResume != nil
                     )
 
-                    if input.macBackup == nil && !origin.isQueuedMac && limit == nil && verdict.isTransient && attempt < maxRetriesPerEngine {
+                    // A watchdog timeout can race a successful write before the session event is read.
+                    // Preserve transient classification but never replay that ambiguous attempt.
+                    if unconfirmedResume == nil && input.macBackup == nil && !origin.isQueuedMac &&
+                        limit == nil && verdict.isTransient && attempt < maxRetriesPerEngine {
                         attempt += 1
                         if retryDelaySeconds > 0 {
                             try? await Task.sleep(nanoseconds: UInt64(retryDelaySeconds * 1_000_000_000))
