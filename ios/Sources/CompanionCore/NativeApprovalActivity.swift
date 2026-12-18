@@ -14,6 +14,30 @@ enum NativeApprovalActivity {
     static func payload(
         bot: Bot, threadID: String, message: Message, deviceID: String, now: Date
     ) -> [String: Any]? {
+        validated(bot: bot, threadID: threadID, message: message, deviceID: deviceID, now: now)?.wire
+    }
+
+    /// Apply identical redaction, choice, identity and byte limits before either transport.
+    static func relayBody(
+        bot: Bot, threadID: String, message: Message, device: CompanionDeviceRecord, now: Date
+    ) -> Data? {
+        guard let grant = device.approvalRelay?.grant(for: device),
+              let issuedAt = Int64(exactly: (now.timeIntervalSince1970 * 1000).rounded(.down)),
+              let start = validated(bot: bot, threadID: threadID, message: message, deviceID: device.id, now: now)?.start
+        else { return nil }
+        let state = start.contentState
+        return try? JSONSerialization.data(withJSONObject: [
+            "macDeviceId": device.id, "grant": grant, "issuedAtMs": issuedAt,
+            "botId": start.attributes.botId, "threadId": start.attributes.threadId,
+            "requestId": state.requestId, "messageId": state.messageId,
+            "name": start.attributes.name, "color": start.attributes.color,
+            "line": state.line, "options": state.options, "isPermission": state.isPermission
+        ])
+    }
+
+    private static func validated(
+        bot: Bot, threadID: String, message: Message, deviceID: String, now: Date
+    ) -> (start: Start, wire: [String: Any])? {
         let task = bot.tasks?.first { $0.threadId.utf8.elementsEqual(threadID.utf8) }
         guard validID(bot.id), validID(threadID), validID(deviceID),
               bot.threadId.utf8.elementsEqual(threadID.utf8) || task != nil,
@@ -49,7 +73,7 @@ enum NativeApprovalActivity {
               // actual bytes, including JSON escaping and repeated display text.
               let wire = try? JSONSerialization.data(withJSONObject: dictionary),
               wire.count <= maximumPayloadBytes else { return nil }
-        return dictionary
+        return (content.aps, dictionary)
     }
 
     private static func validID(_ value: String) -> Bool {

@@ -22,6 +22,8 @@ public struct CompanionDeviceRecord: Codable, Sendable, Equatable, Identifiable 
     public var pushToken: String?
     /// Hex APNs push-to-start token for Live Activities.  Never exposed on `publicDevice`.
     public var liveActivityToken: String?
+    /// Optional for older devices.  Never included in the public device list.
+    var approvalRelay: NativeMacApprovalRelay.Link?
 
     public init(
         id: String,
@@ -151,6 +153,12 @@ public struct CompanionDeviceRegistry: Sendable, Equatable {
         )
         devices.append(record)
         return record
+    }
+
+    mutating func setApprovalRelay(id: String, link: NativeMacApprovalRelay.Link?) -> Bool {
+        guard let index = devices.firstIndex(where: { $0.id == id }) else { return false }
+        devices[index].approvalRelay = link
+        return true
     }
 
     /// Takes a phone's access away.  False when there was no such device —
