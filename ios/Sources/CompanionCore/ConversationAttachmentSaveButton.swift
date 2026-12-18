@@ -24,7 +24,6 @@ public struct ConversationAttachmentSaveButton: View {
     private let load: @MainActor (ConversationAttachmentProgressHandler?) async throws -> Data
     @StateObject private var transfer = ConversationAttachmentTransfer()
     @State private var document: Download?
-    @State private var exporting = false
     @State private var failed = false
 
     public init(
@@ -41,13 +40,17 @@ public struct ConversationAttachmentSaveButton: View {
         let type = UTType(filenameExtension: (file.filename as NSString).pathExtension) ?? .data
         // Check the whole branch only for a running save, not for every
         // idle file button on each transcript refresh.
-        let current = (transfer.phase == .idle && !exporting) || isCurrent()
+        let current = (transfer.phase == .idle && document == nil) || isCurrent()
+        let presenting = Binding(
+            get: { document != nil && current },
+            set: { if !$0 { document = nil } }
+        )
         VStack(alignment: .leading, spacing: 0) {
             if transfer.phase == .idle {
                 Button(action: save) {
                     Label("Save File", systemImage: "square.and.arrow.down")
                 }
-                .disabled(exporting)
+                .disabled(document != nil)
                 .accessibilityLabel("Save \(file.filename)")
             } else {
                 VStack(alignment: .leading, spacing: 6) {
@@ -71,15 +74,12 @@ public struct ConversationAttachmentSaveButton: View {
                 .frame(maxWidth: 260, alignment: .leading)
             }
         }
-        .fileExporter(isPresented: $exporting, document: current ? document : nil, contentType: type,
+        .fileExporter(isPresented: presenting, document: document, contentType: type,
                       defaultFilename: file.filename) { result in
             document = nil
             if isCurrent(), case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
                 failed = true
             }
-        }
-        .onChange(of: exporting) { _, visible in
-            if !visible { document = nil }
         }
         .alert("Couldn’t Save File", isPresented: $failed) {
             Button("OK", role: .cancel) {}
@@ -97,15 +97,15 @@ public struct ConversationAttachmentSaveButton: View {
     }
 
     private func save() {
-        guard !exporting else { return }
+        guard document == nil else { return }
         guard isCurrent() else { failed = true; return }
-        transfer.start(isCurrent: isCurrent, load: load) { result in
+        // Keep only the destination bindings while the loader is suspended.
+        transfer.start(isCurrent: isCurrent, load: load) { [document = $document, failed = $failed] result in
             switch result {
             case .success(let bytes):
-                document = Download(bytes)
-                exporting = true
+                document.wrappedValue = Download(bytes)
             case .failure:
-                failed = true
+                failed.wrappedValue = true
             }
         }
     }
@@ -113,7 +113,6 @@ public struct ConversationAttachmentSaveButton: View {
     private func clear() {
         transfer.cancel()
         document = nil
-        exporting = false
         failed = false
     }
 }

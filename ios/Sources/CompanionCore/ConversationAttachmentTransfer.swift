@@ -17,6 +17,8 @@ final class ConversationAttachmentTransfer: ObservableObject {
     private var activeID: UUID?
     private var task: Task<Void, Never>?
 
+    deinit { task?.cancel() }
+
     @discardableResult
     func start(
         isCurrent: @escaping @MainActor () -> Bool,
@@ -28,8 +30,8 @@ final class ConversationAttachmentTransfer: ObservableObject {
         activeID = id
         phase = .preparing
         let request = Task { @MainActor [weak self] in
-            guard let self, activeID == id else { return }
-            defer { if self.activeID == id { self.reset() } }
+            guard self?.activeID == id else { return }
+            defer { if self?.activeID == id { self?.reset() } }
             guard !Task.isCancelled, isCurrent() else { return }
             let result: Result<Data, Error>
             do {
@@ -45,7 +47,7 @@ final class ConversationAttachmentTransfer: ObservableObject {
             } catch {
                 result = .failure(error)
             }
-            guard activeID == id, !Task.isCancelled, isCurrent() else { return }
+            guard self?.activeID == id, !Task.isCancelled, isCurrent() else { return }
             completion(result)
         }
         task = request

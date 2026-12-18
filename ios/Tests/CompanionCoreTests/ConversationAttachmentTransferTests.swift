@@ -56,6 +56,25 @@ final class ConversationAttachmentTransferTests: XCTestCase {
     }
 
     @MainActor
+    func testReleasingTransferCancelsSuspendedRequestBeforeLoaderReturns() async throws {
+        var transfer: ConversationAttachmentTransfer? = ConversationAttachmentTransfer()
+        weak var released = transfer
+        let load = SuspendedAttachmentLoad()
+        defer { load.finish(.success(Data())) }
+        let task = try XCTUnwrap(transfer?.start(isCurrent: { true }, load: load.load) { _ in
+            XCTFail("A dismissed transfer must never deliver its result")
+        })
+        let started = await load.waitForStart(of: task)
+        XCTAssertTrue(started)
+        transfer = nil
+        XCTAssertNil(released)
+        XCTAssertTrue(task.isCancelled)
+        load.progress?(1, 2)
+        load.finish(.success(Data([1, 2])))
+        await task.value
+    }
+
+    @MainActor
     func testTargetLostDuringLoadSuppressesBothSuccessAndFailure() async throws {
         let outcomes: [Result<Data, AttachmentLoadFailure>] = [.success(Data([1])), .failure(.expected)]
         for outcome in outcomes {
