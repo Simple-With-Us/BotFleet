@@ -151,7 +151,7 @@ public actor CodexAppServerRunner: EngineDriver {
         )
         activeSessions[threadId] = ActiveSession(
             token: sessionToken, session: session,
-            questionCoordinator: questionScope != nil || approvalTurn != nil ? coordinator : nil
+            questionCoordinator: questionScope != nil || approvalTurn != nil || input.resumeSessionId != nil ? coordinator : nil
         )
 
         Task { [weak self] in
@@ -434,13 +434,7 @@ private actor CodexRpcCoordinator {
         invalidateQuestion()
         cancelInteractiveRequests()
         settled = true
-        // A refusal, transport failure or EOF during resume cannot redirect
-        // this prompt to a new conversation or to a backup engine.
-        if pendingResume != nil && code != "cancelled" {
-            continuation.yield(.error(code: "codex_resume_unconfirmed", message: Self.unconfirmedMessage))
-        } else {
-            continuation.yield(.error(code: code, message: message))
-        }
+        continuation.yield(.error(code: code, message: message))
         resumeCompletionWaiters()
     }
 
@@ -491,7 +485,10 @@ private actor CodexRpcCoordinator {
 
         if let id = idValue, (hasResult || hasError) {
             guard let cont = pendingRequests.removeValue(forKey: id) else { return }
-            if let resume = pendingResume, resume.requestID == id {
+            // A well-formed provider refusal uses the ordinary error path below.
+            let explicitFailure = msg["error"] is [String: Any] && !hasResult && msg["method"] == nil
+                && CodexPresetWireID(msg["id"]) == .integer(id)
+            if let resume = pendingResume, resume.requestID == id, !explicitFailure {
                 // Check the exact reply in this actor before waking the waiter.
                 // Otherwise immediate EOF can win the race with a bad receipt.
                 guard !settled, !hasError, msg["method"] == nil,
@@ -544,12 +541,15 @@ private actor CodexRpcCoordinator {
 
     private func handleServerRequest(msg: [String: Any], method: String) async {
         guard !settled else { return }
+        let rawId = msg["id"] ?? 0
         // An unconfirmed conversation has no authority to ask for a decision.
         if pendingResume != nil || (resumedThread && turnStartRequestId == nil) {
+            await sendServerReply(id: rawId, key: "error", payload: [
+                "code": -32602, "message": "The resumed turn has not started."
+            ])
             rejectUnconfirmedResume()
             return
         }
-        let rawId = msg["id"] ?? 0
         if approvalTurn != nil {
             let wireId = CodexPresetWireID(rawId)
             if let wireId, interactiveRequestIDs.contains(wireId) { return }
@@ -892,10 +892,7 @@ private actor CodexRpcCoordinator {
     private func handleNotification(msg: [String: Any], method: String) {
         guard !settled else { return }
         // A previous turn can still send notifications during the resume handshake.
-        if pendingResume != nil || (resumedThread && turnStartRequestId == nil) {
-            if method == "error" { rejectUnconfirmedResume() }
-            return
-        }
+        if (pendingResume != nil || (resumedThread && turnStartRequestId == nil)) && method != "error" { return }
         let params = (msg["params"] as? [String: Any]) ?? [:]
         if method == "serverRequest/resolved" {
             if let wireId = CodexPresetWireID(params["requestId"]),
@@ -1041,6 +1038,7 @@ private actor CodexRpcCoordinator {
             let message = (params["message"] as? String) ?? (errObj?["message"] as? String) ?? "Codex error"
             let code = Self.mapCodexErrorCode(code: errObj?["code"] as? Int, message: message)
             settleWithError(code: code, message: message)
+            failPendingRequests(EngineDriverError.protocolError(code: code, message: message))
 
         default:
             break
