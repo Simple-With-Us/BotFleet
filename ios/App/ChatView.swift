@@ -2612,6 +2612,14 @@ struct MessageRow: View {
         VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 6) {
             content
 
+            if let selection = message.dispatchedModel, !usesInstructionCard {
+                Text("Dispatched Model · \(selection.model) (\(selection.instanceId))")
+                    .font(fonts.transcriptCaption)
+                    .foregroundStyle(Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("Dispatched Model \(selection.model), Engine Instance \(selection.instanceId)")
+            }
+
             if message.at > 0 {
                 Text(message.date.formatted(date: .omitted, time: .shortened))
                     .font(.caption2)

@@ -166,6 +166,30 @@ public struct MessageCommand: Codable, Hashable, Equatable, Sendable {
 }
 
 public struct Message: Codable, Hashable, Identifiable, Sendable {
+    /// The exact model and instance recorded on a completed reply by the harness.
+    public struct DispatchSelection: Codable, Hashable, Sendable {
+        public let instanceId: String
+        public let model: String
+
+        private enum CodingKeys: String, CodingKey { case instanceId, model }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            instanceId = try container.decode(String.self, forKey: .instanceId)
+            model = try container.decode(String.self, forKey: .model)
+            guard [instanceId, model].allSatisfy({ value in
+                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && value.utf8.count <= 512
+                    && value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+            }) else {
+                throw DecodingError.dataCorrupted(.init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "A dispatch selection needs both an instance and a model."
+                ))
+            }
+        }
+    }
+
     public enum Kind: String, Codable, Sendable {
         case text, options, activity, screen
         /// A kind this build has never heard of.
@@ -246,12 +270,27 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     public var steered: Bool? = nil
     /// Set when this row is an engine command, such as compacting the session.
     public var command: MessageCommand? = nil
+    /// Optional on older replies and rows that did not come from a model.
+    public var modelSelection: DispatchSelection? = nil
+
+    public var dispatchedModel: DispatchSelection? {
+        guard role == .bot, kind == .text else { return nil }
+        return modelSelection
+    }
 
     public var date: Date { Date(timeIntervalSince1970: at / 1000) }
 
     public func acknowledgesSend(_ identifier: String) -> Bool {
         role == .user && !identifier.isEmpty
             && (clientNonce == identifier || id == identifier || queueId == identifier)
+    }
+}
+
+// Keep Message's synthesized Codable conformance. Only this optional
+// receipt may be malformed without losing the rest of the transcript.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: Message.DispatchSelection.Type, forKey key: Key) throws -> Message.DispatchSelection? {
+        try? decode(type, forKey: key)
     }
 }
 

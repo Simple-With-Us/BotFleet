@@ -116,12 +116,13 @@ struct NativeEngineRecoveryTests {
 
     @Test("Usage refusal advances once, skips the held route next turn, and uses the backup's own defaults")
     func dispatcherRecovery() async throws {
+        let database = try DatabaseService(path: ":memory:")
         let primary = RecoveryFixtureEngine(id: "muse", turns: [[
             .error(code: "quota_exceeded", message: "Weekly usage limit reached"),
             .completed(stopReason: "error", inputTokens: nil, outputTokens: nil)
         ]])
         let backup = RecoveryFixtureEngine(id: "grok", turns: [[.textDelta("done"), .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil)]])
-        let dispatcher = TurnDispatcherActor(stallTimeoutSeconds: 1, retryDelaySeconds: 0)
+        let dispatcher = TurnDispatcherActor(database: database, stallTimeoutSeconds: 1, retryDelaySeconds: 0)
         let coordinator = EngineCoordinatorActor(drivers: [primary, backup], botFallbackChains: ["bot": ["muse", "grok"]], dispatcher: dispatcher)
         for index in 0..<2 {
             let stream = try await coordinator.sendTurn(input: .init(threadId: "t\(index)", botId: "bot", prompt: "act", modelId: "muse-wonder", resumeSessionId: "muse-session"))
@@ -133,6 +134,32 @@ struct NativeEngineRecoveryTests {
         let inputs = await backup.recordedInputs()
         #expect(inputs.count == 2)
         #expect(inputs.allSatisfy { $0.modelId == nil && $0.resumeSessionId == nil })
+        let rows = try await database.loadAllMessages(forThread: "t0")
+        let reply = try #require(rows.first { $0.role == "assistant" })
+        #expect(reply.content == "done")
+        #expect(reply.model == nil)
+        #expect(reply.metadataJSON == nil)
+    }
+
+    @Test("A completed native reply stores the engine and model supplied to the winning driver")
+    func dispatcherPersistsSuccessfulRoute() async throws {
+        let database = try DatabaseService(path: ":memory:")
+        let primary = RecoveryFixtureEngine(id: "muse", turns: [[
+            .textDelta("done"), .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil),
+        ]])
+        let dispatcher = TurnDispatcherActor(database: database)
+        let stream = try await dispatcher.dispatchTurn(
+            input: .init(threadId: "primary-reply", botId: "bot", prompt: "act", modelId: "muse-wonder"),
+            fallbackChain: [primary]
+        )
+        for await _ in stream {}
+        let rows = try await database.loadAllMessages(forThread: "primary-reply")
+        let prompt = try #require(rows.first { $0.role == "user" })
+        let reply = try #require(rows.first { $0.role == "assistant" })
+        let selection = try #require(StoredTranscriptMessage(reply).metadata["modelSelection"] as? [String: String])
+        #expect(prompt.metadataJSON == nil)
+        #expect(reply.model == "muse-wonder")
+        #expect(selection == ["instanceId": "muse", "model": "muse-wonder"])
     }
 
     @Test("A quota error after a tool never replays the action on a fallback")

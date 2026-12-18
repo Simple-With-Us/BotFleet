@@ -57,11 +57,12 @@ enum ChatFixture {
         }
 
         func add(role: String, kind: String, text: String? = nil,
-                 tool: [String: Any]? = nil, card: [String: Any]? = nil) {
+                 tool: [String: Any]? = nil, card: [String: Any]? = nil,
+                 modelSelection: [String: String]? = nil) {
             let id = "fixture-\(parent ?? "root")-\(role)-\(at)"
             apply(session, message(threadId, id, role: role, kind: kind,
                                    at: step(), parent: parent, text: text,
-                                   tool: tool, card: card))
+                                   tool: tool, card: card, modelSelection: modelSelection))
             parent = id
         }
 
@@ -188,6 +189,9 @@ enum ChatFixture {
         if arguments.contains("-chat-fixture-settled") {
             if firstKeystrokeProbe {
                 add(role: "bot", kind: "text", text: "Transcript Ready")
+            } else if arguments.contains("-chat-fixture-dispatch") {
+                add(role: "bot", kind: "text", text: "The transcript is ready to review.",
+                    modelSelection: ["instanceId": "codex", "model": "gpt-6-luna"])
             }
             setBusy(session, threadId: threadId, busy: false)
             return
@@ -268,13 +272,15 @@ enum ChatFixture {
         parent: String?,
         text: String? = nil,
         tool: [String: Any]? = nil,
-        card: [String: Any]? = nil
+        card: [String: Any]? = nil,
+        modelSelection: [String: String]? = nil
     ) -> Frame? {
         var body: [String: Any] = ["id": id, "role": role, "kind": kind, "at": at]
         if let parent { body["parentId"] = parent }
         if let text { body["text"] = text }
         if let tool { body["tool"] = tool }
         if let card { body["card"] = card }
+        if let modelSelection { body["modelSelection"] = modelSelection }
         return frame(["kind": "message", "threadId": threadId, "message": body])
     }
 
