@@ -1911,10 +1911,14 @@ public actor DatabaseService {
         }
     }
 
+    private struct PromptVisibility: Decodable { let hidden: Bool? }
+
     private func canClaimCompanionPrompt(threadId: String, botId: String, roomId: String?) throws -> Bool {
         guard let thread = try loadThread(id: threadId),
               thread.id.utf8.elementsEqual(threadId.utf8),
-              try containsBot(id: botId) else { return false }
+              let record = try loadBot(id: botId), record.id.utf8.elementsEqual(botId.utf8),
+              let flags = try? JSONDecoder().decode(PromptVisibility.self, from: Data(record.rawJSON.utf8)),
+              flags.hidden != true else { return false }
         if let roomId {
             guard thread.botId == nil,
                   let room = try loadRoom(id: roomId),
@@ -3594,7 +3598,7 @@ public actor DatabaseService {
         }
         let tasks = metadata.tasks ?? []
         guard tasks.allSatisfy({ !$0.threadId.isEmpty && !$0.threadId.utf8.contains(0) }) else { throw notOwned }
-        if tasks.contains(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) && $0.archivedAt != nil }) {
+        if metadata.hidden == true || tasks.contains(where: { $0.threadId.utf8.elementsEqual(threadId.utf8) && $0.archivedAt != nil }) {
             throw NativeDesktopChatError.threadArchived(threadId: threadId)
         }
     }
@@ -3608,8 +3612,9 @@ public actor DatabaseService {
             let archivedAt: Double?
         }
 
-        private enum CodingKeys: String, CodingKey { case id, threadId, tasks }
+        private enum CodingKeys: String, CodingKey { case id, threadId, tasks, hidden }
 
+        let hidden: Bool?
         let id: String?
         let threadId: String?
         let tasks: [Task]?
@@ -3618,6 +3623,7 @@ public actor DatabaseService {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             id = container.contains(.id) ? try container.decode(String.self, forKey: .id) : nil
             threadId = try container.decodeIfPresent(String.self, forKey: .threadId)
+            hidden = try container.decodeIfPresent(Bool.self, forKey: .hidden)
             tasks = try container.decodeIfPresent([Task].self, forKey: .tasks)
         }
     }
