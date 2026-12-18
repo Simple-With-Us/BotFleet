@@ -2595,6 +2595,8 @@ public struct CompanionClient: Sendable {
 
     public func clearBotCompaction(botId: String) async throws {
         try await send(try makeRequest("POST", "/api/bots/\(botId)/compact/clear"))
+    }
+
     /// Stops the captured bot turn so its queue can drain in order.
     public func stopTurnForQueuedMessages(_ target: MacQueuedThreadStopTarget) async throws {
         struct StopReceipt: Decodable {
