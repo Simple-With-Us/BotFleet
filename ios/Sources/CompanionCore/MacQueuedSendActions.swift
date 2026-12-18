@@ -52,6 +52,42 @@ public struct MacQueuedSendTarget: Hashable, Sendable {
     }
 }
 
+/// A read-only view of the draft captured for one hosted queue receipt.
+public struct MacQueuedSendReview: Sendable {
+    private let target: MacQueuedSendTarget
+    private let queuedAt: Double
+    private let clientNonce: Data?
+    private let wireText: String
+    private let rawText: String?
+    private let attachmentIDs: [UUID]
+    private let attachmentNames: [String]
+
+    public var text: String { rawText ?? wireText }
+    public var attachmentDisplayNames: [String] { attachmentNames.map(ChatAttachments.attachmentBasename) }
+
+    public init?(conversation: MacComposerTarget, entry: QueuedSend) {
+        guard let target = MacQueuedSendTarget(conversation: conversation, entry: entry) else { return nil }
+        self.target = target
+        queuedAt = entry.at
+        clientNonce = entry.clientNonce.map { Data($0.utf8) }
+        wireText = entry.text
+        rawText = entry.rawText
+        attachmentIDs = entry.attachments.map(\.id)
+        attachmentNames = entry.attachments.map(\.name)
+    }
+
+    public func isCurrent(whileShowing current: MacComposerTarget?, entries: [QueuedSend]) -> Bool {
+        guard let current, let entry = target.entry(whileShowing: current, in: entries),
+              target.conversation.address.attachmentCopyContext.utf8.elementsEqual(current.address.attachmentCopyContext.utf8),
+              queuedAt == entry.at, clientNonce == entry.clientNonce.map({ Data($0.utf8) }),
+              wireText.utf8.elementsEqual(entry.text.utf8),
+              (rawText == nil) == (entry.rawText == nil),
+              (rawText ?? "").utf8.elementsEqual((entry.rawText ?? "").utf8),
+              attachmentIDs == entry.attachments.map(\.id) else { return false }
+        return attachmentNames.elementsEqual(entry.attachments.map(\.name)) { $0.utf8.elementsEqual($1.utf8) }
+    }
+}
+
 public struct MacQueuedThreadStopTarget: Hashable, Sendable {
     public let conversation: MacComposerTarget
     let queueIDs: [String]

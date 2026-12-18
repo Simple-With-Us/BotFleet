@@ -1504,8 +1504,16 @@ private struct MacNativeQueuedSendsView: View {
 /// One queued line with the actions the host can apply to this exact row.
 struct MacQueuedSendRow: View {
     @EnvironmentObject private var session: MacSession
+    @State private var review: MacQueuedSendReview?
     let entry: QueuedSend
     let conversation: MacSession.ComposerTarget
+
+    private var currentReview: MacQueuedSendReview? {
+        guard let review, session.queuedSendTarget(for: entry, conversation: conversation) != nil,
+              review.isCurrent(whileShowing: session.composerTarget, entries: session.queuedSends(for: conversation))
+        else { return nil }
+        return review
+    }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1521,6 +1529,24 @@ struct MacQueuedSendRow: View {
                 .accessibilityLabel("Waiting in this conversation: \(entry.text)")
 
             if let target = session.queuedSendTarget(for: entry, conversation: conversation) {
+                Button("Review") {
+                    guard let opened = MacQueuedSendReview(conversation: conversation, entry: entry),
+                          opened.isCurrent(whileShowing: session.composerTarget, entries: session.queuedSends(for: conversation))
+                    else { return }
+                    review = opened
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .help("Read the full queued message and its attachment names")
+                .accessibilityLabel("Review Queued Message")
+                .popover(isPresented: Binding(
+                    get: { currentReview != nil },
+                    set: { if !$0 { review = nil } }
+                )) {
+                    if let review = currentReview {
+                        queuedMessageReview(review)
+                    }
+                }
                 ForEach(MacQueuedSendAction.allCases, id: \.rawValue) { action in
                     Button(action.title) {
                         Task { await session.performQueuedSendAction(action, target: target) }
@@ -1535,8 +1561,45 @@ struct MacQueuedSendRow: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
+        .onChange(of: currentReview != nil) { _, isCurrent in
+            if !isCurrent { review = nil }
+        }
     }
 
+    private func queuedMessageReview(_ review: MacQueuedSendReview) -> some View {
+        let names = review.attachmentDisplayNames
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Queued Message")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Done") { self.review = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !review.text.isEmpty {
+                        Text(verbatim: review.text)
+                            .textSelection(.enabled)
+                    }
+                    if !names.isEmpty {
+                        Text("Attachments")
+                            .font(.subheadline)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(names.indices, id: \.self) { index in
+                            Text(verbatim: names[index])
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 320)
+        }
+        .padding(16)
+        .frame(width: 440)
+    }
 }
 
 // MARK: - Detail Chat View
