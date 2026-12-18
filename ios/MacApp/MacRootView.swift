@@ -2690,6 +2690,33 @@ struct MacComposerBar: View {
         }
     }
 
+    @ViewBuilder
+    private var backupMenu: some View {
+        if canSend, let submission = session.composerSubmission(for: target) {
+            let choices = session.availableNativeBackupChoices(for: submission)
+            if let primary = choices.first?.primaryModel {
+                let navigationRevision = session.composerNavigationRevision
+                Menu("Send With Backup") {
+                    Section("Primary Model · \(primary)") {
+                        Text("A backup can run only if the primary is held or limited before any output.")
+                        ForEach(choices, id: \.self) { backup in
+                            Button("Send With \(backup.model)") {
+                                Task {
+                                    await session.sendMessageWithBackup(
+                                        submission, backup: backup, navigationRevision: navigationRevision
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Send this message with a backup model")
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let routeBanner = session.voiceRouteBanner {
@@ -2754,8 +2781,8 @@ struct MacComposerBar: View {
                 .padding(.horizontal, 12)
             }
 
-            if let attachmentError = session.composerDraft(for: target).attachmentError {
-                Text(attachmentError)
+            if let error = session.nativeBackupSendError ?? session.composerDraft(for: target).attachmentError {
+                Text(error)
                     .font(.caption)
                     .foregroundColor(.red)
                     .padding(.horizontal, 12)
@@ -2799,6 +2826,8 @@ struct MacComposerBar: View {
                     .accessibilityLabel("Stop Turn")
                     .help("Stop turn")
                 }
+
+                backupMenu
 
                 Button(action: { submitComposer() }) {
                     Image(systemName: session.shouldQueueNativeComposer(for: target) ? "clock.circle.fill" : "arrow.up.circle.fill")

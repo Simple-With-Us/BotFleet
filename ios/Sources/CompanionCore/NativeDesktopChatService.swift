@@ -257,10 +257,11 @@ public actor NativeDesktopChatService {
     }
 
     func sendFromMacWindow(
-        botId: String, threadId: String, text: String, foreground: NativeForegroundChatActivity
+        botId: String, threadId: String, text: String, foreground: NativeForegroundChatActivity,
+        backup: NativeMacModelBackup? = nil
     ) async throws -> AsyncStream<TurnEvent> {
         try await send(botId: botId, threadId: threadId, text: text, roomId: nil, origin: .macWindow,
-                       foreground: foreground)
+                       foreground: foreground, backup: backup)
     }
 
     func sendFromMacQueue(
@@ -274,7 +275,7 @@ public actor NativeDesktopChatService {
 
     private func send(
         botId: String, threadId: String, text: String, roomId: String?, origin: NativeTurnOrigin,
-        foreground: NativeForegroundChatActivity? = nil
+        foreground: NativeForegroundChatActivity? = nil, backup: NativeMacModelBackup? = nil
     ) async throws -> AsyncStream<TurnEvent> {
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw NativeDesktopChatError.emptyMessage }
@@ -325,7 +326,17 @@ public actor NativeDesktopChatService {
             guard prepared.botId.utf8.elementsEqual(botId.utf8), prepared.threadId.utf8.elementsEqual(threadId.utf8) else {
                 try await refuseSend(.held(.credentialsUnavailable))
             }
-            input = prepared
+            if let backup {
+                let split = ChatAttachments.split(prompt)
+                guard case .macWindow = resolvedOrigin, roomId == nil, foreground != nil,
+                      profile.engineId == "codex", prepared.resumeSessionId == nil,
+                      split.images.isEmpty, split.files.isEmpty, backup.matches(prepared)
+                else { throw NativeDesktopBotManagementError.invalidModelSelection }
+                try await database.requireCurrentBackup(backup)
+                input = prepared.choosingMacBackup(backup)
+            } else {
+                input = prepared
+            }
         }
 
         let turnId: String
@@ -338,6 +349,7 @@ public actor NativeDesktopChatService {
         let upstream: AsyncStream<TurnEvent>
         do {
             if roomId == nil { try await database.requireWritableDesktopThread(botId: botId, threadId: threadId) }
+            if let backup { try await database.requireCurrentBackup(backup) }
             upstream = try await engineCoordinator.sendTurn(input: input, origin: resolvedOrigin, foreground: foreground)
         } catch EngineDriverError.turnAlreadyActive {
             await engineSwitch.endTurn(botId: botId, turnId: turnId)
