@@ -91,14 +91,14 @@ actor NativeCompanionChat {
     typealias Stop = @Sendable (_ threadId: String, _ messageId: String) async -> Void
 
     struct RoomTurns: Sendable {
-        let send: @Sendable (_ roomId: String, _ threadId: String, _ text: String, _ messageId: String)
+        let send: @Sendable (_ room: Room, _ text: String, _ messageId: String)
             async throws -> AsyncStream<Frame>
         let stop: @Sendable (_ roomId: String, _ threadId: String, _ messageId: String) async -> Void
     }
 
     private enum OwnedDestination {
         case bot(StoredBotRecord)
-        case nativeRoom
+        case nativeRoom(Room)
     }
 
     private struct BotAvailability: Decodable {
@@ -444,9 +444,10 @@ actor NativeCompanionChat {
             guard let availability = try? JSONDecoder().decode(BotAvailability.self, from: Data(bot.rawJSON.utf8)),
                   availability.off != true else { throw Failure.unavailable }
             dispatch = { try await self.send(bot.id, threadId, text, messageId) }
-        case .nativeRoom:
-            guard case .room(let roomId, _) = destination, let roomTurns else { throw Failure.unavailable }
-            dispatch = { try await roomTurns.send(roomId, threadId, text, messageId) }
+        case .nativeRoom(let room):
+            // Keep the validated recipients across transcript and interaction setup.
+            guard let roomTurns else { throw Failure.unavailable }
+            dispatch = { try await roomTurns.send(room, text, messageId) }
         }
 
         let key = Data(threadId.utf8)
@@ -512,8 +513,9 @@ actor NativeCompanionChat {
         case .room(let roomId, _):
             guard thread.botId == nil else { throw Failure.missingConversation }
             if let room = try await database.loadNativeRoom(id: roomId) {
-                guard room.threadId.utf8.elementsEqual(threadId.utf8) else { throw Failure.missingConversation }
-                return .nativeRoom
+                guard room.id.utf8.elementsEqual(roomId.utf8),
+                      room.threadId.utf8.elementsEqual(threadId.utf8) else { throw Failure.missingConversation }
+                return .nativeRoom(room)
             }
             if let legacy = try await database.loadLegacyRoom(id: roomId),
                legacy.threadId.utf8.elementsEqual(threadId.utf8) {

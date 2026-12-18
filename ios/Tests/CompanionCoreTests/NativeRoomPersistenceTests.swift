@@ -354,12 +354,174 @@ struct NativeRoomPersistenceTests {
         }
     }
 
+    @Test("Room membership changes preserve unrelated settings and transcript across reopen")
+    func nativeRoomMembershipPersistence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("room-members.sqlite").path
+        let database = try DatabaseService(path: path)
+        let room = makeRoom()
+        let bots = try [makeBot(id: "bot-a"), makeBot(id: "bot-b"), makeBot(id: "bot-c")]
+        try await seed(bots, in: database)
+        try await database.insertNativeRoom(room)
+        let original = try #require(try await database.loadNativeRoom(id: room.id))
+        let message = try await database.saveNativeRoomMessage(userMessage(threadId: room.threadId), roomId: room.id)
+        try await database.setNativeRoomMessagePin(
+            roomId: room.id, threadId: room.threadId, pinnedMessageId: message.id, expectedPinnedMessageId: nil
+        )
+
+        var raw: OpaquePointer?
+        try #require(sqlite3_open_v2(path, &raw, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        try #require(sqlite3_exec(raw, """
+        UPDATE native_rooms SET settings_json = json_set(settings_json, '$.futureRoomSetting', 'retained')
+        WHERE id = 'room-a';
+        """, nil, nil, nil) == SQLITE_OK)
+
+        let changes = await database.nativeRoomSettingsChanges()
+        var events = changes.makeAsyncIterator()
+        try await database.changeNativeRoomMembers(original, members: [bots[1], bots[2]])
+        let changed = try #require(try await database.loadNativeRoom(id: room.id))
+        let event = try #require(await events.next())
+        #expect(event == changed)
+        #expect(changed.memberIds == ["bot-b", "bot-c"])
+        #expect(changed.name == room.name)
+        #expect(changed.defaultResponder == room.defaultResponder)
+        #expect(changed.bulletin == room.bulletin)
+        #expect(changed.cwd == room.cwd)
+        #expect(changed.pinnedMessageId == message.id)
+        #expect(try await database.loadAllMessages(forThread: room.threadId) == [message])
+
+        let reopened = try DatabaseService(path: path)
+        let stored = try #require(try await reopened.loadNativeRoom(id: room.id))
+        #expect(stored == changed)
+        #expect(try await reopened.loadAllMessages(forThread: room.threadId) == [message])
+        var row: OpaquePointer?
+        try #require(sqlite3_prepare_v2(raw,
+            "SELECT json_extract(settings_json, '$.futureRoomSetting') FROM native_rooms WHERE id = 'room-a';",
+            -1, &row, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(row) }
+        try #require(sqlite3_step(row) == SQLITE_ROW)
+        #expect(String(cString: sqlite3_column_text(row, 0)) == "retained")
+    }
+
+    @Test("Room membership changes reject stale rosters and a changed first member")
+    func nativeRoomMembershipStaleRoster() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("room-members.sqlite").path
+        defer { try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: path).deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        let first = try DatabaseService(path: path)
+        let second = try DatabaseService(path: path)
+        let room = makeRoom()
+        let bots = try [makeBot(id: "bot-a"), makeBot(id: "bot-b"), makeBot(id: "bot-c")]
+        try await seed(bots, in: first)
+        try await first.insertNativeRoom(room)
+        let original = try #require(try await first.loadNativeRoom(id: room.id))
+        try await second.changeNativeRoomMembers(original, members: [bots[1], bots[2]])
+        let concurrent = try #require(try await second.loadNativeRoom(id: room.id))
+
+        await #expect(throws: (any Error).self) {
+            try await first.changeNativeRoomMembers(original, members: [bots[1], bots[0]])
+        }
+        await #expect(throws: (any Error).self) {
+            try await first.changeNativeRoomMembers(concurrent, members: [bots[2], bots[1]])
+        }
+        #expect(try await first.loadNativeRoom(id: room.id) == concurrent)
+        #expect(try await second.loadNativeRoom(id: room.id) == concurrent)
+    }
+
+    @Test("Room membership changes reject invalid candidates and byte-mismatched rooms without writes")
+    func nativeRoomMembershipAdmission() async throws {
+        let database = try DatabaseService()
+        let room = makeRoom()
+        let bots = try [
+            makeBot(id: "bot-a"), makeBot(id: "bot-b"), makeBot(id: "bot-c"),
+            makeBot(id: "bot-hidden", hidden: true), makeBot(id: "bot-off", off: true),
+            makeBot(id: "bot-foreign"),
+        ]
+        try await seed(bots, in: database)
+        try await database.upsertThread(.init(id: bots[5].threadId, title: "Other", botId: "other"))
+        try await database.insertNativeRoom(room)
+        let original = try #require(try await database.loadNativeRoom(id: room.id))
+        var emptyIdentifier = bots[2]
+        emptyIdentifier.id = ""
+        var foreignThread = bots[2]
+        foreignThread.threadId = "main-foreign"
+        var staleCreatedAt = bots[2]
+        staleCreatedAt.createdAt += 1
+
+        let invalidSets: [[Bot]] = [
+            [bots[0], bots[2]],
+            [bots[1], bots[1]],
+            [],
+            [bots[1], emptyIdentifier],
+            [bots[1], bots[3]],
+            [bots[1], bots[4]],
+            [bots[1], bots[5]],
+            [bots[1], foreignThread],
+            [bots[1], staleCreatedAt],
+        ]
+        for members in invalidSets {
+            await #expect(throws: (any Error).self) {
+                try await database.changeNativeRoomMembers(original, members: members)
+            }
+            #expect(try await database.loadNativeRoom(id: room.id) == original)
+        }
+
+        var changedID = original
+        changedID.id = "room-a\0tail"
+        var changedThread = original
+        changedThread.threadId = "room-thread\0tail"
+        var changedCreatedAt = original
+        changedCreatedAt.createdAt += 1
+        var reorderedMembers = original
+        reorderedMembers.memberIds.reverse()
+        var changedMemberBytes = original
+        changedMemberBytes.memberIds = ["bot-b", "bot-a\0tail"]
+        var changedResponder = original
+        changedResponder.defaultResponder = GroupResponder(kind: "member", botId: "bot-a")
+        for stale in [changedID, changedThread, changedCreatedAt, reorderedMembers, changedMemberBytes, changedResponder] {
+            await #expect(throws: (any Error).self) {
+                try await database.changeNativeRoomMembers(stale, members: [bots[1], bots[2]])
+            }
+            #expect(try await database.loadNativeRoom(id: room.id) == original)
+        }
+    }
+
     private func makeRoom(id: String = "room-a", threadId: String = "room-thread") -> Room {
         Room(
             id: id, threadId: threadId, name: "Launch Room", memberIds: ["bot-b", "bot-a"],
             defaultResponder: GroupResponder(kind: "member", botId: "bot-b"), bulletin: "Coordinate the launch.",
             unread: false, createdAt: 1_700_000_000_125, cwd: "/fixture/project"
         )
+    }
+
+    private func makeBot(
+        id: String, threadId: String? = nil, createdAt: Double = 1, hidden: Bool = false, off: Bool = false
+    ) throws -> Bot {
+        Bot(
+            id: id, threadId: threadId ?? "main-\(id)", name: id, title: "Fixture", description: "",
+            notifications: false, color: "blue", unread: false,
+            modelSelection: ModelSelection(instanceId: "fixture", model: "fixture"),
+            createdAt: createdAt, hidden: hidden, off: off
+        )
+    }
+
+    private func seed(_ bots: [Bot], in database: DatabaseService) async throws {
+        for bot in bots {
+            let rawJSON = String(decoding: try JSONEncoder().encode(bot), as: UTF8.self)
+            try await database.upsertBot(StoredBotRecord(
+                id: bot.id, name: bot.name, threadId: bot.threadId, createdAt: bot.createdAt, rawJSON: rawJSON
+            ))
+            try await database.upsertThread(ThreadRecord(
+                id: bot.threadId, title: bot.name, botId: bot.id,
+                createdAt: bot.createdAt, updatedAt: bot.createdAt
+            ))
+        }
     }
 
     private func userMessage(threadId: String) -> MessageRecord {

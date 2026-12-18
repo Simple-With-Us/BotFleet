@@ -3575,6 +3575,8 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 && $0.supportsScopedMessagePins == true
         }) else { return }
         state.rooms[index].name = update.name
+        state.rooms[index].memberIds = update.memberIds
+        state.rooms[index].defaultResponder = update.defaultResponder
         state.rooms[index].section = update.section
         state.rooms[index].pinnedMessageId = update.pinnedMessageId
     }
@@ -3943,6 +3945,16 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard isCurrentSend(submission) else { return false }
         let threadId = target.threadId
         let generation = target.generation
+        // Capture the audience at Send, before attachment or transcript I/O.
+        let expectedRoom: Room?
+        if case .room(let id) = target.destination {
+            guard let room = state.rooms.first(where: {
+                $0.id.utf8.elementsEqual(id.utf8) && $0.threadId.utf8.elementsEqual(threadId.utf8)
+            }) else { return false }
+            expectedRoom = room.supportsScopedMessagePins == true ? room : nil
+        } else {
+            expectedRoom = nil
+        }
         isSending = true
         defer {
             if connectionGeneration == generation { isSending = false }
@@ -4008,7 +4020,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                 )
                 roomTurn = nil
             case .room(let roomId):
-                let round = try await chat.sendFromMacWindow(roomId: roomId, threadId: threadId, text: prompt)
+                let round = try await chat.sendFromMacWindow(
+                    roomId: roomId, threadId: threadId, text: prompt, expectedRoom: expectedRoom
+                )
                 frames = round.frames
                 roomTurn = round
             }
@@ -5611,6 +5625,30 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         guard status.isConnected else { return false }
         if isNativeConnection { return nativeChat != nil && room.supportsScopedMessagePins == true }
         return client != nil
+    }
+
+    var roomMemberCandidates: [Bot] {
+        guard hasNativeRooms else { return [] }
+        return state.bots.filter {
+            $0.hidden != true && !$0.isOff && !MacThreadArchive.isArchived(threadId: $0.threadId, of: $0)
+        }
+    }
+
+    func canEditRoomMembers(_ room: Room) -> Bool {
+        guard hasNativeRooms, room.supportsScopedMessagePins == true,
+              let current = state.rooms.first(where: { $0.id.utf8.elementsEqual(room.id.utf8) }),
+              current.supportsScopedMessagePins == true, current.hasSameNativeAudience(as: room),
+              !current.isWorking, nativeTurns[room.threadId] == nil else { return false }
+        return !isSending || activeThreadId != room.threadId
+    }
+
+    func changeRoomMembers(_ room: Room, members: [Bot], on generation: UUID) async throws {
+        try requireBotConnection(generation)
+        guard canEditRoomMembers(room), let nativeChat else { throw MacBotActionError.roomUnavailable }
+        try await nativeChat.changeRoomMembers(room, members: members)
+        try requireBotConnection(generation)
+        fleetActionErrorMessage = nil
+        fleetActionNotice = "Updated members of \(room.name)."
     }
 
     /// The window captures the route when the menu opens, before the editing task runs.

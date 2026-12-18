@@ -350,7 +350,11 @@ struct MacSidebarView: View {
             }
         }
         .sheet(item: $roomEdit) { edit in
-            MacRoomEditSheet(edit: edit)
+            if edit.field == .members {
+                MacRoomMembersSheet(room: edit.room, route: edit.route)
+            } else {
+                MacRoomEditSheet(edit: edit)
+            }
         }
         .task(id: session.status.isConnected) {
             guard session.status.isConnected else { return }
@@ -575,7 +579,7 @@ struct MacThreadMenuActions: View {
 }
 
 private struct MacRoomEdit: Identifiable {
-    enum Field { case name, section }
+    enum Field { case name, section, members }
     let id = UUID()
     let room: Room
     let field: Field
@@ -593,6 +597,12 @@ private struct MacRoomMenuActions: View {
         if session.hasNativeRooms {
             Button("Rename Room…", systemImage: "pencil") {
                 edit = MacRoomEdit(room: room, field: .name, route: route)
+            }
+            if !room.isBotToBot {
+                Button("Edit Members…", systemImage: "person.2") {
+                    edit = MacRoomEdit(room: room, field: .members, route: route)
+                }
+                .disabled(!session.canEditRoomMembers(room))
             }
         }
         Menu {
@@ -640,6 +650,7 @@ private struct MacRoomEditSheet: View {
         switch edit.field {
         case .name: return value != edit.room.name
         case .section: return value != BotOrganize.normalizedSection(edit.room.section)
+        case .members: return false
         }
     }
 
