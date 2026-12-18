@@ -147,7 +147,7 @@ struct MacRoutineEditorSheet: View {
                 model.botId = session.state.bots.first(where: { $0.hidden != true })?.id ?? ""
             }
         }
-        .task { await session.loadRoutineRunAvailability() }
+        .task { await session.loadRoutineRunAvailability(for: target.connection) }
     }
 
     /// Whether the cloud desktop can be chosen:  the harness must have a
@@ -167,7 +167,7 @@ struct MacRoutineEditorSheet: View {
             defer { isSaving = false }
             do {
                 try await session.saveRoutine(model.input(), target: target)
-                await session.loadRoutines()
+                await session.loadRoutines(for: target.connection)
                 dismiss()
             } catch {
                 failure = error.localizedDescription
@@ -196,7 +196,7 @@ enum MacRoutineActionError: LocalizedError {
 /// to another host is refused rather than written to the wrong fleet.
 struct MacRoutineEditorTarget: Identifiable {
     let id = UUID()
-    let generation: UUID
+    let connection: MacRoutineList.Target
     var routine: Routine?
 
     /// The form this sheet opens with.
