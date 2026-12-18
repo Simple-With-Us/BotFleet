@@ -12,6 +12,8 @@ struct MacRoutinesView: View {
 
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
+    @State private var showsHistory = false
+    @State private var acknowledgement: UUID?
     @State private var routineToDelete: ScheduledRow?
     @State private var working: [String: UUID] = [:]
     @State private var notice: String?
@@ -26,8 +28,24 @@ struct MacRoutinesView: View {
                     .font(.headline)
                 Spacer()
                 if let target, target.source == .harness {
-                    Button("New Routine…") { session.presentNewRoutine(on: target) }
-                        .help("Make a new routine for this fleet")
+                    Picker("Show", selection: $showsHistory) {
+                        Text("Routines").tag(false)
+                        Text("Run History").tag(true)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    if showsHistory {
+                        Button("Refresh", systemImage: "arrow.clockwise") {
+                            failure = nil
+                            notice = nil
+                            Task { await session.loadRoutines(for: target) }
+                        }
+                        .disabled(list.isLoading || acknowledgement != nil)
+                    } else {
+                        Button("New Routine…") { session.presentNewRoutine(on: target) }
+                            .help("Make a new routine for this fleet")
+                    }
                 }
             }
 
@@ -39,7 +57,11 @@ struct MacRoutinesView: View {
             }
 
             if let target {
-                listContent(list, on: target)
+                if showsHistory, target.source == .harness {
+                    runHistory(list, on: target)
+                } else {
+                    listContent(list, on: target)
+                }
                 if let failure = list.failure {
                     Label(failure, systemImage: "exclamationmark.circle")
                         .font(.callout)
@@ -78,6 +100,8 @@ struct MacRoutinesView: View {
         .onChange(of: target) { _, _ in
             routineToDelete = nil
             working.removeAll()
+            showsHistory = false
+            acknowledgement = nil
             notice = nil
             failure = nil
         }
@@ -134,6 +158,106 @@ struct MacRoutinesView: View {
                 ProgressView()
                     .controlSize(.small)
                     .accessibilityLabel("Loading Routines")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func runHistory(_ list: MacRoutineList, on target: MacRoutineList.Target) -> some View {
+        if list.isLoading || (list.rows == nil && list.failure == nil) {
+            ProgressView().controlSize(.small).accessibilityLabel("Loading Run History")
+        } else if list.runs.isEmpty {
+            if list.failure == nil { emptyMessage("No runs yet.") }
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    let recentRuns = list.runs.prefix(50)
+                    if list.runs.count > recentRuns.count {
+                        Text("Showing the 50 most recent runs.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(recentRuns.indices, id: \.self) { index in
+                        let run = recentRuns[index]
+                        if index > 0 { Divider() }
+                        runRow(run, list: list, on: target)
+                            .id(run.id)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .id(target.generation)
+            .frame(maxHeight: 320)
+        }
+    }
+
+    private func runRow(_ run: RoutineRun, list: MacRoutineList, on target: MacRoutineList.Target) -> some View {
+        let bot = session.state.bot(run.botId)?.name ?? "Bot Unavailable"
+        let date = Date(timeIntervalSince1970: run.scheduledFor / 1_000)
+        let trigger = run.manual ? "Manual" : (run.triggerSource?.capitalized ?? "Scheduled")
+        let status = run.status == "waiting" ? "Needs You" : run.status.capitalized
+        let location: String = switch RoutineRunLocation(rawValue: run.runOn) {
+        case .bot: session.routineHostLabel
+        case .cloud: "Cloud Desktop"
+        case nil: "Location Unavailable"
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(verbatim: run.routineName).fontWeight(.medium)
+                Spacer()
+                Text(verbatim: status)
+                    .foregroundStyle(run.needsAcknowledgement ? Color.red : Color.secondary)
+                if run.needsAcknowledgement {
+                    Button("Mark Seen") { acknowledge(run, on: target) }
+                        .disabled(acknowledgement != nil || !list.canAcknowledge(run, on: target))
+                        .accessibilityLabel("Mark \(run.routineName) Seen")
+                } else if run.seenAt != nil {
+                    Label("Seen", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                }
+            }
+            Text(verbatim: "\(bot) · \(date.formatted(date: .abbreviated, time: .shortened)) · \(trigger) · \(location)")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            if run.status == "waiting" {
+                Text("This task is waiting for your answer.")
+                    .foregroundStyle(.orange)
+            }
+            if session.canOpenRoutineRunConversation(run, on: target) {
+                Button("Open Conversation", systemImage: "arrow.up.right.square") {
+                    guard session.openRoutineRunConversation(run, on: target) else {
+                        failure = "That conversation is no longer available."
+                        return
+                    }
+                }
+                .buttonStyle(.borderless)
+            }
+            if let error = run.error, !error.isEmpty {
+                Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if let output = run.output, !output.isEmpty {
+                DisclosureGroup("Output") {
+                    Text(verbatim: output).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func acknowledge(_ run: RoutineRun, on target: MacRoutineList.Target) {
+        guard acknowledgement == nil, session.routineListTarget == target else { return }
+        let operation = UUID()
+        acknowledgement = operation
+        failure = nil
+        notice = nil
+        Task {
+            defer { if acknowledgement == operation { acknowledgement = nil } }
+            do {
+                try await session.acknowledgeRoutineRun(run, on: target)
+                guard acknowledgement == operation, session.routineListTarget == target else { return }
+                notice = "Marked \(run.routineName) seen."
+            } catch {
+                guard acknowledgement == operation, session.routineListTarget == target else { return }
+                failure = error.localizedDescription
             }
         }
     }

@@ -1811,6 +1811,17 @@ public struct RoutineRun: Codable, Hashable, Identifiable, Sendable {
         status == "queued" || status == "running" || status == "waiting"
     }
 
+    /// A receipt can contain newer report text.  Only its timestamp applies to this run.
+    func confirmedSeenAt(for original: RoutineRun) -> Double? {
+        guard id.utf8.elementsEqual(original.id.utf8),
+              botId.utf8.elementsEqual(original.botId.utf8),
+              routineId.utf8.elementsEqual(original.routineId.utf8),
+              createdAt == original.createdAt,
+              status.utf8.elementsEqual(original.status.utf8),
+              let seenAt, seenAt.isFinite, seenAt > 0 else { return nil }
+        return seenAt
+    }
+
     /// Failures that raise the badge until someone acknowledges them
     /// (`ROUTINE_ATTENTION_STATUSES` in shared/routine-outcomes.ts), and have
     /// not been yet.
