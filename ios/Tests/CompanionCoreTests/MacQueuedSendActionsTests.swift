@@ -67,6 +67,20 @@ final class MacQueuedSendActionsTests: XCTestCase {
         XCTAssertEqual(MacQueuedSendReview(conversation: current, entry: entry)?.text, entry.text)
     }
 
+    func testHostedRoomReviewIsReadOnlyAndBoundToOneLiveReceipt() throws {
+        let room = try conversation(.room("room-a"))
+        let review = try XCTUnwrap(MacQueuedSendReview(conversation: room, entry: entry))
+        XCTAssertEqual(review.text, entry.text)
+        XCTAssertTrue(review.isCurrent(whileShowing: room, entries: [entry]))
+        XCTAssertNil(MacQueuedSendTarget(conversation: room, entry: entry))
+        XCTAssertFalse(review.isCurrent(whileShowing: try conversation(.bot("room-a")), entries: [entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: try conversation(.room("room-b")), entries: [entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: room, entries: [entry, entry]))
+        XCTAssertFalse(review.isCurrent(whileShowing: room, entries: []))
+        XCTAssertNil(MacQueuedSendReview(conversation: try conversation(.room("room-a"), host: .nativeThisMac), entry: entry))
+        XCTAssertNil(MacQueuedSendReview(conversation: try conversation(.room("")), entry: entry))
+    }
+
     func testReviewRejectsMissingRetiredOrChangedDraft() throws {
         let current = try conversation()
         let queued = QueuedSend(
