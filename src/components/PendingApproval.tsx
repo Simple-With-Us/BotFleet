@@ -143,7 +143,7 @@ export function PendingApprovalActions({
   /** who asked — "always allow" is remembered against them */
   bot?: Bot;
   totalCount?: number;
-  onCancelTurn: () => void;
+  onCancelTurn?: () => void;
   onApproveAll?: () => void;
 }) {
   const { dispatch } = useStore();
@@ -164,7 +164,7 @@ export function PendingApprovalActions({
   const base = "rounded-full px-3.5 py-1.5 text-[13.5px] transition-colors";
   return (
     <div className="flex flex-wrap items-center justify-end gap-2 px-2 py-2">
-      {!isRoutineRequest && (
+      {!isRoutineRequest && onCancelTurn && (
         <button onClick={onCancelTurn} className={cn(base, "text-ink-secondary hover:bg-control hover:text-ink")}>
           Cancel turn
         </button>

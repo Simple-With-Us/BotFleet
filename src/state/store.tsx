@@ -1310,6 +1310,7 @@ export type Action =
   | { type: "computerControl"; botId: string; held: boolean; helpReason: string | null }
   | { type: "setModel"; botId: string; selection: ModelSelection }
   | { type: "interrupt"; botId: string }
+  | { type: "interruptTurn"; botId: string; threadId: string; expectedQueueIds?: readonly string[] }
   | { type: "connected"; value: boolean }
   | { type: "hydrationStarted" }
   | { type: "hydrationReady" }
@@ -1367,6 +1368,16 @@ function archivedSendTarget(state: AppState, botId: string): boolean {
   const bot = state.bots.find((candidate) => candidate.id === botId);
   const threadId = state.selectedId === botId ? state.viewedThreadId ?? bot?.threadId : bot?.threadId;
   return isThreadArchived(bot?.tasks?.find((task) => task.threadId === threadId)?.archivedAt);
+}
+
+export function canStopBotTurn(state: AppState, botId: string, threadId: string): boolean {
+  if (!threadId || state.activeView !== "chat" || state.selectedId !== botId) return false;
+  const bot = state.bots.find((candidate) => candidate.id === botId);
+  if (!bot?.busy || (state.viewedThreadId ?? bot.threadId) !== threadId ||
+      (bot.inflightThreadId ?? bot.threadId) !== threadId) return false;
+  const task = bot.tasks?.find((candidate) => candidate.threadId === threadId);
+  return (threadId === bot.threadId || task !== undefined) &&
+    !isThreadArchived(task?.archivedAt) && !state.groups.some((room) => room.busyBotId === botId);
 }
 
 function bumpEpoch(map: Record<string, number>, id: string): Record<string, number> {
@@ -2631,6 +2642,7 @@ export function reducer(state: AppState, action: Action): AppState {
     case "newBot":
     case "duplicateBot":
     case "interrupt":
+    case "interruptTurn":
     case "createGroup":
     case "sendGroup":
     case "deleteGroup":
@@ -3862,11 +3874,29 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
           break;
         case "interrupt":
+        case "interruptTurn": {
+          const init: RequestInit = { method: "POST" };
+          if (action.type === "interruptTurn") {
+            const current = stateRef.current;
+            if (!canStopBotTurn(current, action.botId, action.threadId)) {
+              showError(new Error("This conversation no longer has the turn you tried to stop."));
+              break;
+            }
+            const { threadId, expectedQueueIds } = action;
+            if (expectedQueueIds !== undefined) {
+              const waiting = new Set(current.pendingQueued[threadId]?.map((entry) => entry.queueId));
+              if (!expectedQueueIds.length || !expectedQueueIds.every((id) => waiting.has(id))) {
+                showError(new Error("The queued messages changed before they could steer this turn."));
+                break;
+              }
+            }
+            init.body = JSON.stringify({ threadId: expectedQueueIds === undefined ? threadId : { id: threadId, expectedQueueIds } });
+          }
           // The server answers `stopped` — whether a live turn was actually
           // reached.  A Stop that silently matched nothing used to look
           // identical to one that worked, which is how a wedged turn could
           // swallow two minutes of presses without a word.
-          api(`/api/bots/${action.botId}/interrupt`, { method: "POST" })
+          api(`/api/bots/${action.botId}/interrupt`, init)
             .then((reply: any) => {
               if (reply && reply.stopped === false) {
                 // Two opposite problems, so they must not share a message: a refusal
@@ -3882,6 +3912,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             })
             .catch(showError);
           break;
+        }
         // tasks: the server answers with the bot AND the live transcript,
         // because switching changes which conversation is on screen
         case "requestNewTask": {
