@@ -621,34 +621,44 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     }
 
     func roomMessagePinTarget(for message: Message, in target: ComposerTarget) -> RoomMessagePinTarget? {
-        guard let room = writableNativePinRoom(for: target), BotOrganize.canPin(message) else { return nil }
+        guard let room = writablePinRoom(for: target), BotOrganize.canPin(message) else { return nil }
         return RoomMessagePinTarget(composer: target, messageID: message.id, expectedPinnedMessageID: room.pinnedMessageId)
     }
 
     func pinnedRoomMessage(in messages: [Message], target: ComposerTarget) -> Message? {
-        guard let room = writableNativePinRoom(for: target) else { return nil }
+        guard let room = writablePinRoom(for: target) else { return nil }
         return BotOrganize.pinnedMessage(id: room.pinnedMessageId, in: messages)
     }
 
     func applyRoomMessagePin(_ action: RoomMessagePinTarget) async {
         let target = action.composer
-        guard let room = writableNativePinRoom(for: target), room.pinnedMessageId == action.expectedPinnedMessageID,
+        guard let room = writablePinRoom(for: target), room.pinnedMessageId == action.expectedPinnedMessageID,
               state.macConversationProjection(for: target.threadId).visible.contains(where: {
                   $0.id.utf8.elementsEqual(action.messageID.utf8) && BotOrganize.canPin($0)
-              }), let nativeChat else { return }
+              }) else { return }
+        let next = action.clearsPin ? nil : action.messageID
         do {
-            try await nativeChat.setRoomMessagePin(
-                roomId: room.id, threadId: target.threadId, pinnedMessageId: action.clearsPin ? nil : action.messageID,
-                expectedPinnedMessageId: action.expectedPinnedMessageID
-            )
-            if writableNativePinRoom(for: target) != nil { conversationActionErrorMessage = nil }
+            if target.address.host == .nativeThisMac, let chat = nativeReactionChat {
+                try await chat.setRoomMessagePin(
+                    roomId: room.id, threadId: target.threadId, pinnedMessageId: next,
+                    expectedPinnedMessageId: action.expectedPinnedMessageID
+                )
+            } else if let client = transcriptHarness(for: target) {
+                try await client.setRoomMessagePin(
+                    id: room.id, threadId: target.threadId, pinnedMessageId: next,
+                    expectedPinnedMessageId: action.expectedPinnedMessageID
+                )
+            } else { return }
+            // Both the native store and the server publish the authoritative Room event.
+            if writablePinRoom(for: target) != nil { conversationActionErrorMessage = nil }
         } catch {
-            if writableNativePinRoom(for: target) != nil { conversationActionErrorMessage = error.localizedDescription }
+            if writablePinRoom(for: target) != nil { conversationActionErrorMessage = error.localizedDescription }
         }
     }
 
-    private func writableNativePinRoom(for target: ComposerTarget) -> Room? {
-        guard !Task.isCancelled, nativeReactionChat != nil, composerTarget == target,
+    private func writablePinRoom(for target: ComposerTarget) -> Room? {
+        guard !Task.isCancelled, composerTarget == target,
+              (target.address.host == .nativeThisMac && nativeReactionChat != nil) || transcriptHarness(for: target) != nil,
               case let .room(id) = target.destination, let room = activeRoom,
               room.id.utf8.elementsEqual(id.utf8), room.threadId.utf8.elementsEqual(target.threadId.utf8),
               room.supportsScopedMessagePins == true else { return nil }
