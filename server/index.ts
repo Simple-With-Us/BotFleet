@@ -1241,6 +1241,19 @@ const TRANSCRIPT_LOG_DIRS = [EVENTS_DIR, NATIVE_DIR, ITEM_IO_DIR] as const;
 // a prompt.  Bounded and fetched lazily (server/item-io-store.ts); the bus
 // files each driver's `io` capture here instead of forwarding it.
 const itemIoStore = new ItemIoStore({ dir: ITEM_IO_DIR });
+
+const ItemIoQuerySchema = z.instanceof(URLSearchParams)
+  // Reject duplicates before converting to an object, which keeps only the last value.
+  .refine((params) => new Set(params.keys()).size === params.size, "item I/O query parameters must occur only once")
+  .transform((params) => Object.fromEntries(params))
+  .pipe(z.strictObject({
+    turnId: z.string().regex(/^[\w.:-]{1,200}$/, "turnId is not valid").optional(),
+    scope: z.literal("turn", { error: "turn scope requires one turnId" }).optional(),
+  }, { error: "invalid item I/O query" }).refine(
+    ({ scope, turnId }) => scope === undefined || turnId !== undefined,
+    "turn scope requires one turnId",
+  ));
+
 // MEMORY.md rides every turn; it is recorded as an injection when it first
 // appears and when it changes (server/context-injection.ts).
 const memoryChangeGate = new MemoryChangeGate();
@@ -19769,14 +19782,10 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 400, { error: "item id is not valid" });
       }
       if (!itemId || itemId.length > ITEM_ID_MAX_LENGTH) return json(res, 400, { error: "item id is not valid" });
-      const turnId = url.searchParams.get("turnId");
-      if (turnId !== null && !/^[\w.:-]{1,200}$/.test(turnId)) return json(res, 400, { error: "turnId is not valid" });
-      const scope = url.searchParams.get("scope");
-      if (scope !== null && (scope !== "turn" || !turnId || url.searchParams.getAll("turnId").length !== 1 ||
-          url.searchParams.getAll("scope").length !== 1)) {
-        return json(res, 400, { error: "turn scope requires one turnId" });
-      }
-      const io = await itemIoStore.read(threadId, itemId, turnId ?? undefined);
+      const query = ItemIoQuerySchema.safeParse(url.searchParams);
+      if (!query.success) return json(res, 400, { error: query.error.issues[0]?.message ?? "invalid item I/O query" });
+      const { turnId, scope } = query.data;
+      const io = await itemIoStore.read(threadId, itemId, turnId);
       if (!io) return json(res, 404, { error: "no input or output was recorded for this step" });
       return json(res, 200, scope === "turn" ? { ...io, threadId, scopedToTurn: true } : io);
     }
