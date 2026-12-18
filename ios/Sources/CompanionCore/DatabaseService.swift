@@ -1969,13 +1969,18 @@ public actor DatabaseService {
     /// share a timestamp, and a page that ends between them would skip one.
     /// `loadMessages(forThread:limit:before:)` pages on the timestamp, so it
     /// cannot be used for this.
-    public func loadAllMessages(forThread threadId: String, pageSize: Int = 500) throws -> [MessageRecord] {
+    public func loadAllMessages(
+        forThread threadId: String, pageSize: Int = 500, maximumRecords: Int? = nil, maximumBytes: Int? = nil
+    ) throws -> [MessageRecord] {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
-        let size = min(max(pageSize, 1), Int(Int32.max) - 1)
+        let pageLimit = min(max(pageSize, 1), Int(Int32.max) - 1)
+        let recordLimit = max(0, maximumRecords ?? Int.max)
+        var remainingBytes = max(0, maximumBytes ?? Int.max)
         var messages: [MessageRecord] = []
         var lastRowId: Int64 = 0
-        while true {
+        while messages.count < recordLimit {
             try Task.checkCancellation()
+            let size = min(pageLimit, recordLimit - messages.count)
             let sql = "SELECT rowid, id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json FROM messages WHERE thread_id = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -1992,6 +1997,22 @@ public actor DatabaseService {
                 let step = sqlite3_step(stmt)
                 if step == SQLITE_ROW {
                     lastRowId = sqlite3_column_int64(stmt, 0)
+                    if maximumBytes != nil {
+                        // Reject oversized text before copying a row into Swift.
+                        // A NUL must never turn a longer identifier into a different parent.
+                        for column: Int32 in [1, 2, 3, 4, 5, 7, 8, 9] {
+                            guard sqlite3_column_type(stmt, column) != SQLITE_NULL else { continue }
+                            guard let text = sqlite3_column_text(stmt, column) else {
+                                throw NativeConversationTranscriptExport.ExportError.incomplete
+                            }
+                            let length = Int(sqlite3_column_bytes(stmt, column))
+                            guard length <= remainingBytes else { throw NativeConversationTranscriptExport.ExportError.tooLarge }
+                            remainingBytes -= length
+                            guard !UnsafeBufferPointer(start: text, count: length).contains(0) else {
+                                throw NativeConversationTranscriptExport.ExportError.incomplete
+                            }
+                        }
+                    }
                     page.append(messageRecord(from: stmt, offset: 1))
                 } else if step == SQLITE_DONE {
                     break
@@ -2206,7 +2227,8 @@ public actor DatabaseService {
     }
 
     func companionTranscriptExportSnapshot(
-        threadId: String, includeMessages: Bool, expectedOwner: MacComposerDestination? = nil
+        threadId: String, includeMessages: Bool, expectedOwner: MacComposerDestination? = nil,
+        maximumRecords: Int? = nil, maximumBytes: Int? = nil
     ) throws -> NativeConversationTranscriptExport.Snapshot? {
         // Keep the owner and every page on the same SQLite snapshot, including
         // when a second connection is updating the fleet.
@@ -2224,7 +2246,9 @@ public actor DatabaseService {
         }
         return .init(
             conversation: .init(name: owner.exportTitle ?? owner.name, botName: owner.botId.map { _ in owner.name }),
-            records: includeMessages ? try loadAllMessages(forThread: threadId) : []
+            records: includeMessages ? try loadAllMessages(
+                forThread: threadId, maximumRecords: maximumRecords, maximumBytes: maximumBytes
+            ) : []
         )
     }
 
