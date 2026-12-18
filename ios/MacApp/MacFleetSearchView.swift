@@ -1,3 +1,4 @@
+import AppKit
 import CompanionCore
 import SwiftUI
 
@@ -6,7 +7,6 @@ struct MacFleetSearchView: View {
 
     @EnvironmentObject private var session: MacSession
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var isSearchFocused: Bool
     @State private var query = ""
     @State private var selection: Choice?
     @State private var response: SearchResponse?
@@ -16,7 +16,12 @@ struct MacFleetSearchView: View {
 
     private enum Choice: Hashable {
         case chat(SidebarSelection)
-        case message(SearchHit)
+        case message(MacFleetSearchOrder.MessageKey)
+    }
+
+    private struct MessageResult: Identifiable {
+        let hit: SearchHit
+        var id: MacFleetSearchOrder.MessageKey { .init(hit) }
     }
 
     private struct SearchResponse {
@@ -37,27 +42,34 @@ struct MacFleetSearchView: View {
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private var chats: [MacSession.FleetSearchChat] {
+    private var chats: [MacFleetSearchOrder.Chat] {
         session.namedFleetChats(matching: term, target: target)
     }
 
-    private var hits: [SearchHit] {
-        guard response?.term == term else { return [] }
-        return response?.hits?.filter { session.ownsFleetSearchHit($0, target: target) } ?? []
+    private var hits: [MessageResult] {
+        guard response?.term.utf8.elementsEqual(term.utf8) == true else { return [] }
+        return (response?.hits ?? []).filter { session.ownsFleetSearchHit($0, target: target) }
+            .map { MessageResult(hit: $0) }
+    }
+
+    private var choices: [Choice] {
+        chats.map { .chat($0.id) } + hits.map { .message($0.id) }
     }
 
     private var openChoice: Choice? {
-        if let selection {
-            switch selection {
-            case .chat(let id) where chats.contains(where: { $0.id == id }):
-                return selection
-            case .message(let hit) where hits.contains(hit):
-                return selection
-            default:
-                break
+        MacFleetSearchOrder.selection(selection, in: choices)
+    }
+
+    private var searchText: Binding<String> {
+        Binding(get: { query }, set: { value in
+            let previousTerm = term
+            query = value
+            if !term.utf8.elementsEqual(previousTerm.utf8) {
+                selection = nil
+                response = nil
+                missingChat = false
             }
-        }
-        return chats.first.map { .chat($0.id) } ?? hits.first.map(Choice.message)
+        })
     }
 
     var body: some View {
@@ -81,12 +93,7 @@ struct MacFleetSearchView: View {
         .onChange(of: session.fleetSearchTarget) { _, current in
             if current != target { dismiss() }
         }
-        .onChange(of: currentTerm) { _, _ in
-            selection = nil
-            missingChat = false
-        }
-        .task { isSearchFocused = true }
-        .task(id: currentTerm) { await search(currentTerm) }
+        .task(id: Data(currentTerm.utf8)) { await search(currentTerm) }
         .task(id: request?.id) {
             if let request { await loadContext(request) }
         }
@@ -109,9 +116,7 @@ struct MacFleetSearchView: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextField("Search Fleet", text: $query, prompt: Text("Search Bots, Rooms, and Messages"))
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isSearchFocused)
+                MacFleetSearchInput(text: searchText, onCommand: handleCommand)
             }
         }
         .padding(12)
@@ -126,13 +131,12 @@ struct MacFleetSearchView: View {
             }
             Spacer()
             Button("Done") { dismiss() }
-                .keyboardShortcut(.cancelAction)
+                .keyboardShortcut(detail == nil ? nil : .cancelAction)
                 .help("Close Fleet Search")
             if detail == nil {
                 Button("Open") {
                     if let openChoice { open(openChoice) }
                 }
-                .keyboardShortcut(.defaultAction)
                 .disabled(openChoice == nil)
                 .help("Open the Selected Search Result")
             } else if case .loaded(let match) = context, session.canOpenFleetSearchMatch(match, target: target) {
@@ -152,36 +156,61 @@ struct MacFleetSearchView: View {
 
     @ViewBuilder
     private var results: some View {
-        if term.isEmpty {
-            notice("Enter a Name or Message Text")
+        let chats = self.chats
+        let hits = self.hits
+        let rows: [Choice] = chats.map { .chat($0.id) } + hits.map { .message($0.id) }
+        if term.isEmpty && chats.isEmpty {
+            notice("No Bots or Rooms to Open")
         } else if chats.isEmpty && hits.isEmpty {
             searchStatus
         } else {
-            List(selection: $selection) {
-                if !chats.isEmpty {
-                    Section("Bots and Rooms") {
-                        ForEach(chats) { chat in
-                            let isRoom: Bool = if case .room = chat.id { true } else { false }
-                            Label(chat.name, systemImage: isRoom ? "person.3" : "bubble.left")
-                                .accessibilityHint(isRoom ? "Open Room" : "Open Bot")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                                .tag(Choice.chat(chat.id))
-                                .onTapGesture(count: 2) { open(.chat(chat.id)) }
+            ScrollViewReader { proxy in
+                List(selection: Binding(get: { MacFleetSearchOrder.selection(selection, in: rows) },
+                                        set: { selection = $0 })) {
+                    if !chats.isEmpty {
+                        Section("Bots and Rooms") {
+                            ForEach(chats) { chat in
+                                let isRoom: Bool = if case .room = chat.id { true } else { false }
+                                let choice = Choice.chat(chat.id)
+                                Label(chat.name, systemImage: isRoom ? "person.3" : "bubble.left")
+                                    .accessibilityHint(isRoom ? "Open Room" : "Open Bot")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                    .tag(choice)
+                                    .id(choice)
+                                    .onTapGesture(count: 2) { open(choice) }
+                            }
+                        }
+                    }
+                    if !term.isEmpty {
+                        Section("Messages") {
+                            if hits.isEmpty {
+                                searchStatus.frame(minHeight: 36)
+                            } else {
+                                ForEach(hits) { result in
+                                    let choice = Choice.message(result.id)
+                                    messageResult(result.hit)
+                                        .tag(choice)
+                                        .id(choice)
+                                        .onTapGesture(count: 2) { open(choice) }
+                                }
+                            }
                         }
                     }
                 }
-                Section("Messages") {
-                    if hits.isEmpty {
-                        searchStatus
-                            .frame(minHeight: 36)
-                    } else {
-                        ForEach(hits) { hit in
-                            messageResult(hit)
-                                .tag(Choice.message(hit))
-                                .onTapGesture(count: 2) { open(.message(hit)) }
-                        }
+                .onChange(of: MacFleetSearchOrder.selection(selection, in: rows), initial: true) { _, current in
+                    if let current { proxy.scrollTo(current, anchor: .center) }
+                }
+                .onKeyPress(phases: [.down, .repeat]) { press in
+                    guard press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else { return .ignored }
+                    switch press.key {
+                    case .upArrow: handleCommand(.previous)
+                    case .downArrow: handleCommand(.next)
+                    case .return: handleCommand(.open)
+                    case .escape: handleCommand(.dismiss)
+                    default: return .ignored
                     }
+                    return .handled
                 }
             }
         }
@@ -193,7 +222,7 @@ struct MacFleetSearchView: View {
             notice("Enter at Least Two Characters to Search Messages")
         } else if term.utf8.count > 512 {
             notice("Shorten the Search Text")
-        } else if response?.term != term {
+        } else if response?.term.utf8.elementsEqual(term.utf8) != true {
             ProgressView("Searching…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if response?.hits == nil {
             notice("Couldn’t Search Messages")
@@ -262,7 +291,7 @@ struct MacFleetSearchView: View {
     }
 
     private func open(_ choice: Choice) {
-        guard detail == nil, session.fleetSearchTarget == target else { return }
+        guard detail == nil, session.fleetSearchTarget == target, choices.contains(choice) else { return }
         switch choice {
         case .chat(let id):
             if session.openFleetSearchChat(id, target: target) {
@@ -270,12 +299,22 @@ struct MacFleetSearchView: View {
             } else {
                 missingChat = true
             }
-        case .message(let hit):
-            guard hits.contains(hit) else { return }
+        case .message(let id):
+            guard let hit = hits.first(where: { $0.id == id })?.hit else { return }
             context = nil
-            isSearchFocused = false
             missingChat = false
             detail = DetailRequest(hit: hit)
+        }
+    }
+
+    private func handleCommand(_ command: MacFleetSearchInput.Command) {
+        guard detail == nil, session.fleetSearchTarget == target else { return }
+        switch command {
+        case .previous: selection = MacFleetSearchOrder.move(selection, in: choices, toward: .previous)
+        case .next: selection = MacFleetSearchOrder.move(selection, in: choices, toward: .next)
+        case .open:
+            if let openChoice { open(openChoice) }
+        case .dismiss: dismiss()
         }
     }
 
@@ -283,11 +322,10 @@ struct MacFleetSearchView: View {
         detail = nil
         context = nil
         missingChat = false
-        isSearchFocused = true
     }
 
     private func search(_ term: String) async {
-        guard !Task.isCancelled, term == self.term, session.fleetSearchTarget == target else { return }
+        guard !Task.isCancelled, term.utf8.elementsEqual(self.term.utf8), session.fleetSearchTarget == target else { return }
         response = nil
         guard term.count >= 2, term.utf8.count <= 512 else { return }
         let hits: [SearchHit]?
@@ -297,7 +335,7 @@ struct MacFleetSearchView: View {
         } catch {
             hits = nil
         }
-        guard !Task.isCancelled, term == self.term, session.fleetSearchTarget == target else { return }
+        guard !Task.isCancelled, term.utf8.elementsEqual(self.term.utf8), session.fleetSearchTarget == target else { return }
         response = SearchResponse(term: term, hits: hits)
     }
 
@@ -321,13 +359,88 @@ struct MacFleetSearchCommand: View {
     @FocusedValue(\.searchFleet) private var searchFleet
 
     var body: some View {
-        Button("Search Fleet…") { searchFleet?() }
-            .keyboardShortcut("f", modifiers: [.command, .shift])
-            .disabled(searchFleet == nil)
-            .help("Search Bot and Room Names and Messages Across This Fleet")
+        Group {
+            Button("Quick Switcher…", action: openSearch)
+                .keyboardShortcut("k", modifiers: [.command])
+                .disabled(searchFleet == nil)
+                .help("Switch to a Bot or Room, or Find a Message")
+            Button("Search Fleet…", action: openSearch)
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(searchFleet == nil)
+                .help("Search Bot and Room Names and Messages Across This Fleet")
+        }
+    }
+
+    private func openSearch() {
+        guard (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
+        searchFleet?()
     }
 }
 
 extension FocusedValues {
     @Entry var searchFleet: (() -> Void)?
+}
+
+/// The AppKit field editor handles editing and input methods. Only plain
+/// navigation commands from that editor move or open palette results.
+private struct MacFleetSearchInput: NSViewRepresentable {
+    enum Command { case previous, next, open, dismiss }
+    @Binding var text: String
+    let onCommand: (Command) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(input: self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = SearchField()
+        field.placeholderString = "Search Bots, Rooms, and Messages"
+        field.setAccessibilityLabel("Search Fleet")
+        field.bezelStyle = .roundedBezel
+        field.maximumNumberOfLines = 1
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.input = self
+        if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+            field.stringValue = text
+        }
+    }
+
+    private final class SearchField: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                window.makeFirstResponder(self)
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var input: MacFleetSearchInput
+
+        init(input: MacFleetSearchInput) { self.input = input }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSTextField { input.text = field.stringValue }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            if let event = NSApp.currentEvent,
+               !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { return false }
+            let command: Command
+            switch selector {
+            case #selector(NSResponder.moveUp(_:)): command = .previous
+            case #selector(NSResponder.moveDown(_:)): command = .next
+            case #selector(NSResponder.insertNewline(_:)): command = .open
+            case #selector(NSResponder.cancelOperation(_:)): command = .dismiss
+            default: return false
+            }
+            input.onCommand(command)
+            return true
+        }
+    }
 }
