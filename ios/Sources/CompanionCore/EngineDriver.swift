@@ -836,7 +836,7 @@ public actor TurnDispatcherActor {
                 scope = nil
             }
             let destination = NativeCompanionChat.Destination(botId: input.botId, threadId: input.threadId)
-            let broker = foreground?.approvalBroker(for: destination, generation: generation)
+            let broker = await self.windowApprovalBroker(for: destination, threadId: input.threadId, generation: generation)
             let windowInteraction: NativeInteractiveApprovalBroker.Turn?
             if let broker, let scope, let windowApprovalAuthorization {
                 windowInteraction = await broker.openWindowInteraction(
@@ -862,7 +862,7 @@ public actor TurnDispatcherActor {
             // Hold the generation's admission until its local and paired cards are retired.
             await scope?.questions.close()
             if let windowInteraction { await broker?.closeWindowInteraction(windowInteraction) }
-            self.finishTurn(threadId: input.threadId, generation: generation, ending: ending)
+            await self.finishTurn(threadId: input.threadId, generation: generation, ending: ending)
             continuation.finish()
         }
 
@@ -892,6 +892,15 @@ public actor TurnDispatcherActor {
         }
 
         return stream
+    }
+
+    // A task with a weak dispatcher capture can start on another executor.
+    // Read the foreground only after admission has registered this generation.
+    private func windowApprovalBroker(
+        for destination: NativeCompanionChat.Destination, threadId: String, generation: UUID
+    ) -> NativeCompanionChat? {
+        guard let active = activeTurns[threadId], active.generation == generation else { return nil }
+        return active.foreground?.approvalBroker(for: destination, generation: generation)
     }
 
     private func updateCurrentEngine(threadId: String, generation: UUID, engine: any EngineDriver, modelId: String?) {
