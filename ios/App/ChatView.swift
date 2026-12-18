@@ -178,15 +178,16 @@ struct ChatView: View {
     /// claim that thread is the one working.
     private var threadFacts: ThreadChatFacts.Strip {
         let task: BotTask?
-        let selection: ModelSelection?
+        let bot: Bot?
         switch current {
-        case let .bot(bot):
-            task = ThreadChatFacts.task(in: bot.tasks, threadId: displayedThreadId)
-            selection = BotConversationModelSelection.selection(for: bot, inThread: displayedThreadId)
+        case let .bot(currentBot):
+            bot = currentBot
+            task = ThreadChatFacts.task(in: currentBot.tasks, threadId: displayedThreadId)
         case let .room(room):
+            bot = nil
             task = ThreadChatFacts.task(in: room.tasks, threadId: displayedThreadId)
-            selection = nil
         }
+        let selection = bot.flatMap { BotConversationModelSelection.selection(for: $0, inThread: displayedThreadId) }
         let engine = selection.flatMap { selection in
             session.instanceDriverKinds[selection.instanceId].map {
                 ProviderMarkRouting.displayName(for: $0, model: selection.model)
@@ -199,12 +200,30 @@ struct ChatView: View {
             ? ThreadChatFacts.turnLabel(streaming: streaming, busy: !viewingOther && current.busy)
             : nil
         let started = ThreadChatFacts.startedDate(of: task)?.formatted(date: .abbreviated, time: .shortened)
+        let hasRoute = session.transcriptTarget(for: current, threadID: displayedThreadId) != nil
+        let sending: ThreadChatFacts.SendAvailability
+        if !canShowComposerForDisplayedThread {
+            sending = .readOnly
+        } else if !hasRoute || session.status != .live || current.isOff {
+            sending = .unavailable
+        } else {
+            sending = .available
+        }
         return ThreadChatFacts.make(
             status: status,
             model: selection?.model,
             engine: engine,
             task: task,
-            startedText: started
+            startedText: started,
+            destinationDetails: ThreadChatFacts.destinationDetails(
+                hostName: hasRoute ? session.dialedChatHostName : nil,
+                chatName: current.name,
+                threadID: displayedThreadId,
+                threadTitle: task?.title,
+                bot: bot,
+                driverKinds: hasRoute ? session.instanceDriverKinds : [:],
+                sending: sending
+            )
         )
     }
 
