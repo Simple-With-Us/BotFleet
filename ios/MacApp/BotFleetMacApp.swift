@@ -199,6 +199,8 @@ struct BotFleetMacApp: App {
             }
 
             CommandMenu("Bot") {
+                MacSidebarBotCommands()
+                Divider()
                 Button("Review Conversation for Skills…", action: session.presentSkillReview)
                     .disabled(!session.canReviewConversationSkills)
                     .help("Open /refine for the current conversation")
@@ -243,10 +245,13 @@ struct BotFleetMacApp: App {
                 .keyboardShortcut("r", modifiers: [.command])
                 .help("Refresh the connection to the fleet shown in this window")
 
+                MacChatsAndThreadsCommand()
                 Button("Routines…") {
+                    guard session.canUseMainWindowKeyboardShortcuts else { return }
                     session.presentRoutines()
                 }
-                .disabled(!session.canListRoutines)
+                .keyboardShortcut("2", modifiers: .command)
+                .disabled(!session.canListRoutines || session.isPresentingRoutines)
                 .help(session.canManageRoutines
                     ? "Manage the routines on this connection"
                     : session.canListRoutines ? "View routines saved on This Mac" : "Connect to view routines")

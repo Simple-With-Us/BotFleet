@@ -110,7 +110,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published private(set) var loadingOlderTranscripts: Set<String> = []
     @Published private(set) var olderTranscriptErrors: [String: String] = [:]
     @Published var isPresentingChatFiles = false
-    @Published var fleetSearchPresentation: FleetSearchTarget?
+    @Published var fleetSearchPresentation: FleetSearchPresentation?
     @Published private var fleetSearchMatch: FleetSearchMatch?
     @Published private var transcriptCardReplies: [TranscriptCardReplyKey: TranscriptCardReplyState] = [:]
     private var historicalImageCache: [String: Data] = [:]
@@ -3265,6 +3265,19 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             )
         }
         updateMainWindowFocusState()
+    }
+
+    var canReturnFromRoutineList: Bool {
+        guard isPresentingRoutines, routineEditor == nil,
+              let sheet = mainWindow?.attachedSheet, NSApp.keyWindow === sheet,
+              sheet.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+        return (sheet.firstResponder as? NSTextView)?.hasMarkedText() != true
+    }
+
+    var canUseMainWindowKeyboardShortcuts: Bool {
+        guard let mainWindow, NSApp.keyWindow === mainWindow,
+              mainWindow.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+        return (mainWindow.firstResponder as? NSTextView)?.hasMarkedText() != true
     }
 
     /// Keeps the coordinator's on-screen flag in step with the window.
@@ -6646,6 +6659,12 @@ extension MacSession {
         var id: UUID { generation }
     }
 
+    struct FleetSearchPresentation: Identifiable {
+        let id = UUID()
+        let target: FleetSearchTarget
+        let isQuickSwitcher: Bool
+    }
+
     struct FleetSearchMatch: Identifiable {
         let id = UUID()
         let target: ComposerTarget
@@ -6663,9 +6682,16 @@ extension MacSession {
         fleetSearchTarget != nil && fleetSearchPresentation == nil && !isPresentingChatFiles
     }
 
-    func presentFleetSearch() {
-        guard canPresentFleetSearch else { return }
-        fleetSearchPresentation = fleetSearchTarget
+    func presentFleetSearch(asQuickSwitcher: Bool = false) {
+        guard canPresentFleetSearch, let target = fleetSearchTarget else { return }
+        fleetSearchPresentation = .init(target: target, isQuickSwitcher: asQuickSwitcher)
+    }
+
+    func selectSidebarBotFromKeyboard(_ id: String, on connection: FleetSearchTarget) {
+        guard canUseMainWindowKeyboardShortcuts, composerVoiceTarget == nil,
+              fleetSearchPresentation == nil,
+              selectedBotId?.utf8.elementsEqual(id.utf8) != true else { return }
+        openFleetSearchChat(.bot(id), target: connection)
     }
 
     func namedFleetChats(matching query: String, target: FleetSearchTarget) -> [MacFleetSearchOrder.Chat] {
