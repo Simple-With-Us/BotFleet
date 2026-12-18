@@ -21,7 +21,10 @@
 // CLI's own file tools — or its native .claude/skills discovery — read
 // them on demand.
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  type BigIntStats, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmdirSync,
+  rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import { NATIVE_SKILL_DIRS } from "../shared/skill-usage.ts";
@@ -330,9 +333,6 @@ export function installSkill(
     }
     throw error;
   }
-  writeFileSync(join(dir, "SKILL.md"), skillMd.content, { mode: 0o600, flag: "wx" });
-  for (const file of markdown) writeFileSync(join(dir, file.name), file.content, { mode: 0o600, flag: "wx" });
-
   const entry: SkillManifestEntry = {
     description: parsed.description,
     enabled: false,
@@ -344,8 +344,46 @@ export function installSkill(
     warnings,
     skippedFiles,
   };
-  manifest[parsed.name] = entry;
-  writeManifest(botId, manifest);
+  const folder = lstatSync(dir, { bigint: true });
+  const created = new Map<string, BigIntStats>();
+  const stillOurs = () => {
+    const current = lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+    return current?.isDirectory() && current.dev === folder.dev && current.ino === folder.ino;
+  };
+  try {
+    for (const file of [{ name: "SKILL.md", content: skillMd.content }, ...markdown]) {
+      if (!stillOurs()) throw new Error("the skill folder changed during import");
+      const path = join(dir, file.name);
+      const fd = openSync(path, "wx", 0o600);
+      try {
+        try {
+          writeFileSync(fd, file.content);
+        } finally {
+          // A short write can leave a partial file even when it throws.
+          created.set(path, fstatSync(fd, { bigint: true }));
+        }
+      } finally {
+        closeSync(fd);
+      }
+    }
+    if (!stillOurs()) throw new Error("the skill folder changed during import");
+    manifest[parsed.name] = entry;
+    writeManifest(botId, manifest);
+  } catch (error) {
+    // Roll back only our own unchanged files.
+    // Leave any new or replaced
+    // contents alone and preserve the original failure if cleanup fails.
+    try {
+      for (const [path, saved] of created) {
+        if (!stillOurs()) break;
+        const now = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        if (now?.isFile() && now.dev === saved.dev && now.ino === saved.ino &&
+            now.ctimeNs === saved.ctimeNs && now.size === saved.size) unlinkSync(path);
+      }
+      if (stillOurs()) rmdirSync(dir);
+    } catch { /* An occupied or inaccessible directory must be preserved. */ }
+    throw error;
+  }
   return skillListing(parsed.name, entry);
 }
 
