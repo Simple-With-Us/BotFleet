@@ -175,6 +175,12 @@ struct BotFleetMacApp: App {
                 Button("Import Bots…") { session.presentTeamImport() }
                     .disabled(!session.canImportBots)
                     .help("Import A Playbook Or Scout A Folder On A Connected BotFleet Server.")
+                Menu("Save This Conversation") {
+                    Button("Markdown…") { session.saveThisConversation(.markdown) }
+                    Button("JSON…") { session.saveThisConversation(.json) }
+                }
+                .disabled(!session.canSaveThisConversation)
+                .help("Save the selected conversation or room as a file")
                 Button("Export All Conversations…") {
                     Task { await session.exportAllConversations() }
                 }
