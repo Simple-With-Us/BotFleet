@@ -4,7 +4,7 @@ import XCTest
 @testable import CompanionCore
 
 final class ConversationImageOriginalTests: XCTestCase {
-    private let name = "6ed0427d-39d9-4bab-9ad5-49a6c38fc624.gif"
+    private let attachmentFilename = "6ed0427d-39d9-4bab-9ad5-49a6c38fc624.gif"
     private let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGN8kCfGwMDAxMDAwMDAAAARpAFoIsjXiAAAAABJRU5ErkJggg=="
 
     private func referenceRow(path: String) -> Message {
@@ -19,7 +19,7 @@ final class ConversationImageOriginalTests: XCTestCase {
             "gif": "R0lGODdhAgACAIEAAOBuFgAAAAAAAAAAACwAAAAAAgACAAAIBgABCAQQEAA7",
             "webp": "UklGRjwAAABXRUJQVlA4IDAAAAAwAgCdASoCAAIAAUAmJaACdLoB+AH4AAYeAAD9xx/7GYgrmvwhf/YOmDLn+GgAAAA=",
         ]
-        let row = referenceRow(path: "/fixture/attachments/\(name)")
+        let row = referenceRow(path: "/fixture/attachments/\(attachmentFilename)")
         let image = try XCTUnwrap(ConversationImage.references(in: row, includesHostedImages: true).first)
         for (fileExtension, encoded) in fixtures {
             let data = try XCTUnwrap(Data(base64Encoded: encoded))
@@ -47,7 +47,7 @@ final class ConversationImageOriginalTests: XCTestCase {
     }
 
     func testExportEligibilityRequiresExactOccurrenceAndActiveAncestry() throws {
-        let path = "/fixture/\u{E9}/attachments/\(name)"
+        let path = "/fixture/\u{E9}/attachments/\(attachmentFilename)"
         let original = referenceRow(path: path)
         let image = try XCTUnwrap(ConversationImage.references(in: original, includesHostedImages: true).first)
         var child = Message(id: "child", role: .user, kind: .text, at: 2)
@@ -60,7 +60,7 @@ final class ConversationImageOriginalTests: XCTestCase {
             XCTAssertFalse(image.isCurrentOriginal(in: state, threadID: "thread", scope: .primary(activeLeafID: leaf)))
         }
 
-        let equivalentPath = "/fixture/e\u{301}/attachments/\(name)"
+        let equivalentPath = "/fixture/e\u{301}/attachments/\(attachmentFilename)"
         XCTAssertEqual(equivalentPath, path)
         XCTAssertFalse(equivalentPath.utf8.elementsEqual(path.utf8))
         state.messages["thread"] = [referenceRow(path: equivalentPath), child]
@@ -80,7 +80,7 @@ final class ConversationImageOriginalTests: XCTestCase {
 
     @MainActor
     func testTransferCannotPresentAnOriginalAfterLeavingItsBranch() async throws {
-        let row = referenceRow(path: "/fixture/attachments/\(name)")
+        let row = referenceRow(path: "/fixture/attachments/\(attachmentFilename)")
         let image = try XCTUnwrap(ConversationImage.references(in: row, includesHostedImages: true).first)
         let data = try XCTUnwrap(Data(base64Encoded: png))
         let sibling = Message(id: "sibling", role: .bot, kind: .text, at: 2)
