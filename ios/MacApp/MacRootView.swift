@@ -7,6 +7,7 @@ import AppKit
 public struct MacRootView: View {
     @EnvironmentObject private var session: MacSession
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var history = MacConversationHistory()
     #if os(macOS)
     @Environment(\.openSettings) private var openSettings
     #endif
@@ -47,8 +48,26 @@ public struct MacRootView: View {
         return { session.presentFleetSearch() }
     }
 
+    private func historyAction(_ direction: MacConversationHistory.Direction) -> (() -> Void)? {
+        guard let current = session.historyTarget,
+              history.destination(direction, from: current, allowing: session.canRevisitConversation) != nil
+        else { return nil }
+        return {
+            guard session.historyTarget == current else { return }
+            var updated = history
+            guard let next = updated.move(direction, from: current, allowing: session.canRevisitConversation),
+                  session.revisitConversation(next) else { return }
+            history = updated
+        }
+    }
+
     public var body: some View {
+        let back = historyAction(.back)
+        let forward = historyAction(.forward)
         navigation
+        .onChange(of: session.historyTarget, initial: true) { _, target in history.visit(target) }
+        .focusedSceneValue(\.previousConversation, back)
+        .focusedSceneValue(\.nextConversation, forward)
         .focusedSceneValue(\.searchFleet, searchFleetAction)
         .sheet(item: $session.fleetSearchPresentation) { target in
             MacFleetSearchView(target: target)
@@ -116,6 +135,14 @@ public struct MacRootView: View {
             session.routeSettingsDeepLink(url)
         }
         .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button("Back", systemImage: "chevron.backward") { back?() }
+                    .disabled(back == nil)
+                    .help("Go back to the previous conversation (⌘[)")
+                Button("Forward", systemImage: "chevron.forward") { forward?() }
+                    .disabled(forward == nil)
+                    .help("Go forward to the next conversation (⌘])")
+            }
             ToolbarItem(placement: .automatic) {
                 Button(
                     session.showCuaViewer ? "Hide Desktop Viewer" : "Show Desktop Viewer",
