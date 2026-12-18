@@ -26,7 +26,9 @@
 // shell, the same one the `bash` tool uses.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { basename, join } from "node:path";
+import { ownCgroupDirectory } from "../host-resources.ts";
 
 const TASKPOLICY = "/usr/sbin/taskpolicy";
 
@@ -46,6 +48,8 @@ export function wrapperScript(useTaskpolicy: boolean): string {
 }
 
 export interface JobSpawnSpec {
+  /** Registry identity, supplied by the supervisor and independent of the job's environment. */
+  jobId?: string;
   command: string;
   cwd: string;
   /** Exactly the job's environment: `modelShellEnv()` + `BOTFLEET_JOB_ID`. */
@@ -58,7 +62,190 @@ export interface JobSpawnSpec {
   shell?: string;
 }
 
-export type JobSpawnResult = { ok: true; child: ChildProcess; pid: number } | { ok: false; error: string };
+export type JobSpawnResult = {
+  ok: true; child: ChildProcess; pid: number; memoryObservation?: DedicatedJobMemoryObservation;
+} | { ok: false; error: string };
+
+/** Identity returned by the trusted manager of a dedicated unit the caller launched. */
+export interface DedicatedJobUnit {
+  mainPid: number;
+  controlGroup: string;
+  invocationId: string;
+}
+
+interface KernelProcess {
+  parentPid: number;
+  start: string;
+  state: string;
+  waitStatus: number;
+}
+
+interface MemoryEvents {
+  limit: number;
+  max: number;
+  oom: number;
+  killed: number;
+}
+
+interface DedicatedMemoryBaseline {
+  unit: DedicatedJobUnit;
+  directory: string;
+  directoryId: string;
+  supervisorGroup: string;
+  wrapperGroup: string;
+  wrapper: KernelProcess;
+  main: KernelProcess;
+  workloadPid: number;
+  workload: KernelProcess;
+  memory: MemoryEvents;
+}
+
+function kernelUInt(raw: string | undefined): number {
+  const value = Number(raw);
+  if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(value)) throw new Error("Invalid kernel counter or process field");
+  return value;
+}
+
+export function parseJobProcessStat(raw: string, pid: number): KernelProcess {
+  const end = raw.lastIndexOf(") ");
+  if (end < 0 || !raw.startsWith(`${pid} (`)) throw new Error("Invalid kernel process record");
+  const fields = raw.slice(end + 2).trim().split(/\s+/);
+  const [state] = fields;
+  const start = fields[19];
+  if (!state || !start || !/^\d+$/.test(start)) throw new Error("Invalid kernel process identity");
+  return { state, start, parentPid: kernelUInt(fields[1]), waitStatus: kernelUInt(fields[49]) };
+}
+
+/** Observe Linux procfs/cgroupfs from the launching supervisor, never from child output. */
+export class DedicatedJobMemoryObservation {
+  private readonly jobId: string;
+  private readonly wrapper: ChildProcess;
+  private readonly unitName: string;
+  private readonly inspectUnit: () => DedicatedJobUnit;
+  readonly #spawnedWrapper: KernelProcess | undefined;
+  #baseline: DedicatedMemoryBaseline | undefined;
+  #confirmed = false;
+
+  constructor(
+    jobId: string,
+    wrapper: ChildProcess,
+    unitName: string,
+    inspectUnit: () => DedicatedJobUnit,
+  ) {
+    this.jobId = jobId;
+    this.wrapper = wrapper;
+    this.unitName = unitName;
+    this.inspectUnit = inspectUnit;
+    try {
+      if (process.platform === "linux" && wrapper.pid) this.#spawnedWrapper = this.processRecord(wrapper.pid);
+    } catch { /* Missing process identity leaves the observation disabled. */ }
+  }
+
+  /** The trusted launcher calls this while the workload is waiting to start. */
+  captureBaseline(): { directory: string; mainPid: number; workloadPid: number } | undefined {
+    if (this.#baseline || !this.#spawnedWrapper || !this.wrapper.pid || this.wrapper.exitCode !== null || this.wrapper.signalCode !== null) return undefined;
+    try {
+      const wrapper = this.processRecord(this.wrapper.pid);
+      const wrapperGroup = this.groupOf(this.wrapper.pid);
+      const supervisorGroup = this.groupOf(process.pid);
+      const unit = this.inspectUnit();
+      const main = this.processRecord(unit.mainPid);
+      const directory = this.unitDirectory(unit);
+      if (wrapper.start !== this.#spawnedWrapper.start || wrapper.parentPid !== process.pid || wrapper.state === "Z" || main.state === "Z"
+        || [supervisorGroup, wrapperGroup].some((group) => group === directory || group.startsWith(`${directory}/`))) return undefined;
+      const directoryId = this.directoryIdentity(directory);
+      const members = this.members(directory);
+      const workloadPid = members.find((pid) => pid !== unit.mainPid);
+      if (members.length !== 2 || !members.includes(unit.mainPid) || workloadPid === undefined) return undefined;
+      const workload = this.processRecord(workloadPid);
+      const memory = this.memoryEvents(directory);
+      if (workload.parentPid !== unit.mainPid || workload.state === "Z" || this.groupOf(workloadPid) !== directory
+        || memory.max !== 0 || memory.oom !== 0 || memory.killed !== 0 || this.directoryIdentity(directory) !== directoryId) return undefined;
+      this.#baseline = { unit, directory, directoryId, supervisorGroup, wrapperGroup, wrapper, main, workloadPid, workload, memory };
+      return { directory, mainPid: unit.mainPid, workloadPid };
+    } catch { return undefined; }
+  }
+
+  /** Sample before the manager collects the unit and before its main process reaps the workload. */
+  captureWorkloadStop(): number | undefined {
+    const baseline = this.#baseline;
+    if (!baseline || !this.wrapper.pid || this.wrapper.exitCode !== null || this.wrapper.signalCode !== null) return undefined;
+    try {
+      const workload = this.processRecord(baseline.workloadPid);
+      if (workload.state !== "Z" || workload.start !== baseline.workload.start || workload.parentPid !== baseline.unit.mainPid) return undefined;
+      // /proc/PID/stat field 52 carries the kernel wait status. SIGKILL has
+      // no core bit and differs from a process choosing to exit with 137.
+      if (workload.waitStatus !== 9) return undefined;
+      const unit = this.inspectUnit();
+      const { directory, directoryId } = baseline;
+      const wrapper = this.processRecord(this.wrapper.pid);
+      const main = this.processRecord(unit.mainPid);
+      if (unit.invocationId !== baseline.unit.invocationId || unit.mainPid !== baseline.unit.mainPid
+        || this.unitDirectory(unit) !== directory || this.directoryIdentity(directory) !== directoryId
+        || wrapper.start !== baseline.wrapper.start || wrapper.parentPid !== process.pid || wrapper.state === "Z"
+        || main.start !== baseline.main.start || main.state === "Z" || this.groupOf(process.pid) !== baseline.supervisorGroup
+        || this.groupOf(this.wrapper.pid) !== baseline.wrapperGroup) return undefined;
+      const members = this.members(directory);
+      if (!members.includes(unit.mainPid) || new Set(members).size !== members.length
+        || members.some((pid) => pid !== unit.mainPid && pid !== baseline.workloadPid)) return undefined;
+      const memory = this.memoryEvents(directory);
+      if (memory.limit !== baseline.memory.limit || memory.max <= baseline.memory.max || memory.oom <= baseline.memory.oom
+        || memory.killed - baseline.memory.killed !== 1 || this.directoryIdentity(directory) !== directoryId) return undefined;
+      this.#confirmed = true;
+      return -workload.waitStatus;
+    } catch { return undefined; }
+  }
+
+  confirms(jobId: string, wrapper: ChildProcess, pid: number): boolean {
+    return this.#confirmed && this.jobId === jobId && this.wrapper === wrapper && this.wrapper.pid === pid;
+  }
+
+  private processRecord(pid: number): KernelProcess {
+    if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("Invalid kernel process ID");
+    return parseJobProcessStat(readFileSync(`/proc/${pid}/stat`, "utf8"), pid);
+  }
+
+  private groupOf(pid: number): string {
+    const directory = ownCgroupDirectory(readFileSync(`/proc/${pid}/cgroup`, "utf8"), readFileSync(`/proc/${pid}/mountinfo`, "utf8"));
+    if (!directory) throw new Error("Missing unified process cgroup");
+    return directory;
+  }
+
+  private unitDirectory(unit: DedicatedJobUnit): string {
+    const directory = this.groupOf(unit.mainPid);
+    const supervisorView = ownCgroupDirectory(`0::${unit.controlGroup}`, readFileSync("/proc/self/mountinfo", "utf8"));
+    if (!/^[\da-f]{32}$/i.test(unit.invocationId) || !directory.startsWith("/sys/fs/cgroup/")
+      || directory !== supervisorView || basename(directory) !== this.unitName || realpathSync(directory) !== directory) {
+      throw new Error("The job does not own this dedicated unit");
+    }
+    return directory;
+  }
+
+  private directoryIdentity(directory: string): string {
+    const stat = lstatSync(directory, { bigint: true });
+    if (!stat.isDirectory()) throw new Error("Missing dedicated cgroup directory");
+    return `${stat.dev}:${stat.ino}`;
+  }
+
+  private members(directory: string): number[] {
+    return readFileSync(join(directory, "cgroup.procs"), "utf8").trim().split(/\s+/).map(kernelUInt);
+  }
+
+  private memoryEvents(directory: string): MemoryEvents {
+    const read = (file: string) => readFileSync(join(directory, file), "utf8").trim();
+    const limit = kernelUInt(read("memory.max"));
+    const counter = (raw: string, name: string) => {
+      const lines = raw.split("\n").map((line) => line.split(/\s+/)).filter(([key]) => key === name);
+      if (lines.length !== 1 || lines[0]?.length !== 2) throw new Error("Missing or ambiguous kernel counter");
+      return kernelUInt(lines[0][1]);
+    };
+    if (limit === 0 || read("cgroup.type") !== "domain" || counter(read("cgroup.stat"), "nr_descendants") !== 0) {
+      throw new Error("The job does not have a dedicated finite memory limit");
+    }
+    const local = read("memory.events.local");
+    return { limit, max: counter(local, "max"), oom: counter(local, "oom"), killed: counter(local, "oom_kill") };
+  }
+}
 
 /** The shell a job's command runs in: the owner's, when it exists, else
  *  `/bin/sh`. */
@@ -70,7 +257,10 @@ export function jobShell(env: NodeJS.ProcessEnv = process.env): string {
 /** Start the job.  Never throws.  The returned child is unref'd: a running
  *  job never holds the harness open, and the registry stops every job on the
  *  way out anyway. */
-export function spawnJobProcess(spec: JobSpawnSpec): JobSpawnResult {
+export function spawnJobProcess(
+  spec: JobSpawnSpec,
+  dedicatedUnit?: { name: string; inspect(): DedicatedJobUnit },
+): JobSpawnResult {
   if (process.platform === "win32") {
     return { ok: false, error: "Background jobs are not available on Windows yet." };
   }
@@ -109,7 +299,11 @@ export function spawnJobProcess(spec: JobSpawnSpec): JobSpawnResult {
       return { ok: false, error: "The job's shell did not start." };
     }
     child.unref();
-    return { ok: true, child, pid: child.pid };
+    const result: JobSpawnResult = { ok: true, child, pid: child.pid };
+    if (dedicatedUnit && spec.jobId && process.platform === "linux") {
+      result.memoryObservation = new DedicatedJobMemoryObservation(spec.jobId, child, dedicatedUnit.name, () => dedicatedUnit.inspect());
+    }
+    return result;
   } catch (error) {
     return { ok: false, error: `Could not start the job: ${error instanceof Error ? error.message : String(error)}` };
   } finally {

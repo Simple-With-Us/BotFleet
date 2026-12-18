@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { readExitFile, spawnJobProcess } from "../server/jobs/runner.ts";
-import { FIXTURE_WORKLOAD, fixtureCgroup, fixtureJobRegistry, observeJobClassification, observeResourceReadback, readCounters, validateLimits, verifyFixtureStop, verifyJobResourceLimits, verifyKernelStop } from "./verify-job-headroom.mjs";
+import { parseJobProcessStat, readExitFile, spawnJobProcess } from "../server/jobs/runner.ts";
+import { FIXTURE_WORKLOAD, fixtureCgroup, fixtureJobRegistry, observeJobClassification, observeResourceReadback, parseUnitIdentity, readCounters, validateLimits, verifyFixtureStop, verifyJobResourceLimits, verifyKernelStop } from "./verify-job-headroom.mjs";
 
 const limits = { "cpu.max": "10000 100000", "memory.max": "100663296", "memory.swap.max": "0", "pids.max": "8" };
 
@@ -79,12 +79,34 @@ test("the CLI prints usage by default and rejects additional arguments", () => {
   }
 });
 
-test("the matching fixture sentinel proves the wrapper exit without assigning a registry status", () => {
-  assert.deepEqual(verifyFixtureStop({ code: 42, signal: null }, 42), {
-    evidence: "local cgroup OOM kill", wrapperExitCode: 42, grandchildSignal: "SIGKILL",
-  });
+test("the matching fixture sentinel verifies only the wrapper exit code", () => {
+  assert.equal(verifyFixtureStop({ code: 42, signal: null }, 42), 42);
   assert.throws(() => verifyFixtureStop({ code: 42, signal: null }, null), /fixture's memory-stop status/);
   assert.throws(() => verifyFixtureStop({ code: null, signal: "SIGKILL" }, 42), /fixture's memory-stop status/);
+});
+
+test("parses the exact manager invocation and kernel wait status", () => {
+  const controlGroup = "/user.slice/fixture.service";
+  const invocationId = "1234567890abcdef1234567890abcdef";
+  const unit = `InvocationID=${invocationId}\nControlGroup=${controlGroup}\nMainPID=51\n`;
+  assert.deepEqual(parseUnitIdentity(unit), { mainPid: 51, controlGroup, invocationId });
+  assert.throws(() => parseUnitIdentity(unit.replace("MainPID=51", "MainPID=0")));
+  assert.throws(() => parseUnitIdentity(unit.replace(`ControlGroup=${controlGroup}`, "MainPID=51")));
+  assert.throws(() => parseUnitIdentity(unit.replace(invocationId, "")));
+
+  const fields = Array(50).fill("0");
+  fields[0] = "Z";
+  fields[1] = "51";
+  fields[19] = "9007199254740993";
+  fields[49] = "9";
+  const format = (tail) => `52 (worker ) with spaces) ${tail.join(" ")}\n`;
+  assert.deepEqual(parseJobProcessStat(format(fields), 52), {
+    state: "Z", parentPid: 51, start: "9007199254740993", waitStatus: 9,
+  });
+  fields[49] = "35072";
+  assert.equal(parseJobProcessStat(format(fields), 52).waitStatus, 35072);
+  assert.throws(() => parseJobProcessStat(format(fields), 53), /process record/);
+  assert.throws(() => parseJobProcessStat(format(fields.slice(0, -1)), 52), /process field/);
 });
 
 test("the actual wrapper and registry do not infer a job-local OOM from exit 42 or 137", { skip: process.platform === "win32" }, async (t) => {
@@ -111,6 +133,51 @@ test("the actual wrapper and registry do not infer a job-local OOM from exit 42 
     assert.throws(() => observeJobClassification(row, "different-job", exitFileCode), /exact job/);
     assert.throws(() => observeJobClassification(row, jobId, null), /exit file/);
   }
+});
+
+test("a failed dedicated observation preserves generic results, an active sibling and owner Stop", { skip: process.platform !== "linux" }, async (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), "bf-headroom-unobserved-"));
+  const registry = fixtureJobRegistry(scratch, (spec) => {
+    const spawned = spawnJobProcess({ ...spec, env: { PATH: "/usr/bin:/bin" }, shell: "/bin/sh" }, {
+      name: "unavailable.service",
+      inspect: () => { throw new Error("This launcher has no dedicated unit"); },
+    });
+    assert.ok(spawned.ok);
+    assert.ok(spawned.memoryObservation);
+    assert.equal(spawned.memoryObservation.captureBaseline(), undefined);
+    assert.equal(spawned.memoryObservation.captureWorkloadStop(), undefined);
+    return spawned;
+  });
+  t.after(async () => {
+    for (const job of registry.running()) await registry.kill(job.id, "system");
+    registry.dispose();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+  const start = (botId, command) => {
+    const result = registry.start({ botId, threadId: "fixture-thread", cwd: scratch, command, onComplete: "none" });
+    assert.ok(result.ok);
+    return result.job.id;
+  };
+  const sibling = start("sibling", "exec sleep 10");
+  const failed = start("allocator", "exit 42");
+  await registry.waitForEnd(failed, 3_000);
+  assert.equal(registry.get(failed).status, "failed");
+  assert.equal(registry.get(failed).killedBy ?? null, null);
+  assert.equal(registry.get(sibling).status, "running");
+
+  const completed = start("allocator", "exit 0");
+  await registry.waitForEnd(completed, 3_000);
+  assert.equal(registry.get(completed).status, "completed");
+  const stopped = await registry.kill(sibling, "owner", "Fixture owner stop");
+  assert.ok(stopped.ok);
+  assert.equal(stopped.job.status, "killed");
+  assert.equal(stopped.job.killedBy, "owner");
+  assert.equal(stopped.job.reason, "Fixture owner stop");
+
+  const reopened = fixtureJobRegistry(scratch, () => { throw new Error("Unexpected restart"); });
+  try {
+    for (const id of [failed, completed, sibling]) assert.deepEqual(reopened.get(id), registry.get(id));
+  } finally { reopened.dispose(); }
 });
 
 test("the production owner responder reports its selected cgroup and rejects companion access", () => {

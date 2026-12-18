@@ -82,7 +82,7 @@ import { redactSecretsInText } from "../redact.ts";
 import { commandLabel, groupAlive, killGroup, signalGroup, startedNear, GROUP_KILL_GRACE_MS } from "../tools/process-group.ts";
 import { modelShellEnv } from "../tools/shell-env.ts";
 import { createHostProbe, DEFAULT_ADMISSION, pressureRefusal, type AdmissionThresholds, type HostProbe } from "./admission.ts";
-import { readExitFile, spawnJobProcess, type JobSpawnResult, type JobSpawnSpec } from "./runner.ts";
+import { DedicatedJobMemoryObservation, readExitFile, spawnJobProcess, type JobSpawnResult, type JobSpawnSpec } from "./runner.ts";
 import { createJobProcessLister, type JobProcessLister } from "./sweep.ts";
 import { PendingCommandSpool, PENDING_COMMAND_MAX_CHARS } from "./pending-spool.ts";
 
@@ -982,6 +982,7 @@ export class JobRegistry {
   private launch(record: JobRecord, command: string, minutes: number, settings: JobsSettings): string | null {
     if (this.passive) return "Background jobs are held by this read-only placement rollback build.";
     const spawned = this.spawnJob({
+      jobId: record.id,
       command,
       cwd: record.cwd,
       env: { ...modelShellEnv(), ...this.deps.launchEnv?.(record.botId, record.threadId), BOTFLEET_JOB_ID: record.id },
@@ -994,7 +995,7 @@ export class JobRegistry {
     record.queuedReason = undefined;
     record.pid = spawned.pid;
     record.spawnedAt = this.now();
-    spawned.child.on("exit", (code, signal) => this.onLeaderExit(record.id, code, signal));
+    spawned.child.on("exit", (code, signal) => this.onLeaderExit(record.id, spawned, code, signal));
     // A spawn that fails after the pid was assigned reports here; the exit
     // event still follows and settles the job.
     spawned.child.on("error", () => undefined);
@@ -1333,9 +1334,9 @@ export class JobRegistry {
 
   // ── settle ────────────────────────────────────────────────────────────
 
-  private onLeaderExit(id: string, code: number | null, signal: NodeJS.Signals | null): void {
+  private onLeaderExit(id: string, spawned: Extract<JobSpawnResult, { ok: true }>, code: number | null, signal: NodeJS.Signals | null): void {
     const record = this.records.get(id);
-    if (!record || !isJobActive(record)) return;
+    if (!record || !isJobActive(record) || record.pid !== spawned.pid) return;
     record.leaderExited = true;
     const written = readExitFile(record.exitPath);
     const status = written ?? code;
@@ -1351,8 +1352,15 @@ export class JobRegistry {
       this.save();
       return;
     }
-    if (record.signal === "SIGXCPU") record.reason = "CPU limit reached";
-    this.finish(record, status === 0 ? "completed" : "failed");
+    const memoryLimit = code !== null && code !== 0 && code === written && signal === null
+      && spawned.memoryObservation instanceof DedicatedJobMemoryObservation
+      && spawned.memoryObservation.confirms(id, spawned.child, spawned.pid);
+    if (memoryLimit) {
+      record.killedBy = "limit";
+      record.reason = "it exceeded its memory limit";
+      record.signal = "SIGKILL";
+    } else if (record.signal === "SIGXCPU") record.reason = "CPU limit reached";
+    this.finish(record, memoryLimit ? "killed" : status === 0 ? "completed" : "failed");
     // Something the command started (`cmd &`) may outlive it.  The job is
     // over, so it goes too — nothing would ever report on it.
     if (record.pid !== null && this.stillOurs(record)) {
