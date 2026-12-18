@@ -1,12 +1,32 @@
 import SwiftUI
 import CompanionCore
 
-/// Compact facts for the conversation on screen. Shared by the iPhone chat
-/// and the Mac window. Figures come from `ThreadChatFacts`; this view does
-/// not invent any.
+/// Compact facts for the conversation on screen, formatted by `ThreadChatFacts`.
 struct ThreadFactsStrip: View {
     let facts: ThreadChatFacts.Strip
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var showDetails = ProcessInfo.processInfo.arguments.contains("-store-preview")
+        && ProcessInfo.processInfo.arguments.contains("-preview-chat-details")
+    #else
     @State private var showDetails = false
+    #endif
+
+    private var detailRows: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(facts.details.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(row.label):")
+                        .foregroundStyle(Color.secondary)
+                        .layoutPriority(1)
+                    Text(row.value)
+                        .foregroundStyle(Color.primary)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
 
     var body: some View {
         if facts.hasContent {
@@ -43,17 +63,11 @@ struct ThreadFactsStrip: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if showDetails && !facts.details.isEmpty {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(facts.details.enumerated()), id: \.offset) { _, row in
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text("\(row.label):")
-                                    .foregroundStyle(Color.secondary)
-                                Text(row.value)
-                                    .foregroundStyle(Color.primary)
-                                    .monospacedDigit()
-                            }
-                        }
+                    ViewThatFits(in: .vertical) {
+                        detailRows.fixedSize(horizontal: false, vertical: true)
+                        ScrollView { detailRows }
                     }
+                    .frame(maxHeight: 180, alignment: .topLeading)
                     .padding(.top, 2)
                 }
             }

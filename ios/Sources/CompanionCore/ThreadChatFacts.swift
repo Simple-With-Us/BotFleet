@@ -15,6 +15,60 @@ public enum ThreadChatFacts {
         }
     }
 
+    public enum SendAvailability: String, Sendable {
+        case available = "This Thread"
+        case readOnly = "Read-Only"
+        case unavailable = "Unavailable"
+    }
+
+    public static func destinationDetails(
+        hostName: String?,
+        chatName: String?,
+        threadID: String?,
+        threadTitle: String?,
+        bot: Bot?,
+        driverKinds: [String: String],
+        usesNativeMacEngine: Bool = false,
+        sending: SendAvailability
+    ) -> [Row] {
+        // A retained task can inherit the saved bot default. Its active
+        // selection describes a turn and may differ from that configuration.
+        let selection = bot.flatMap { bot -> ModelSelection? in
+            guard let threadID else { return nil }
+            if let task = task(in: bot.tasks, threadId: threadID) {
+                return task.modelSelection ?? bot.modelSelection
+            }
+            return threadID.utf8.elementsEqual(bot.threadId.utf8) ? bot.modelSelection : nil
+        }
+        let engine = selection.flatMap { selection -> String? in
+            if usesNativeMacEngine {
+                return MacBotProfileDerivation.matrixEngine(forInstanceId: selection.instanceId)
+                    .map { EngineMatrixRegistry.descriptor(for: $0).displayName }
+            }
+            return cleaned(driverKinds[selection.instanceId]).map { ProviderMarkRouting.displayName(for: $0) }
+        }
+        let fields: [(String, String?)] = [
+            ("Host", safeHostName(hostName)),
+            ("Chat", chatName),
+            ("Thread", threadTitle),
+            ("Thread ID", threadID),
+            ("Send To", sending.rawValue),
+            ("Configured Model", selection?.model),
+            ("Configured Engine", engine)
+        ]
+        return fields.compactMap { label, value in
+            cleaned(value).map { Row(label: label, value: $0) }
+        }
+    }
+
+    private static func safeHostName(_ value: String?) -> String? {
+        // An imported or user-entered name can accidentally contain an
+        // endpoint, including embedded credentials.
+        guard let name = cleaned(value), !name.contains("/"), !name.contains("?"),
+              !name.contains(":"), !name.contains("@") else { return nil }
+        return name
+    }
+
     /// The session chip. Nil when the task has no timing at all.
     public struct SessionStats: Equatable, Sendable {
         public var turns: String
@@ -76,7 +130,7 @@ public enum ThreadChatFacts {
     }
 
     public static func task(in tasks: [BotTask]?, threadId: String) -> BotTask? {
-        tasks?.first { $0.threadId == threadId }
+        tasks?.first { $0.threadId.utf8.elementsEqual(threadId.utf8) }
     }
 
     /// `startedAt` when the payload has one, otherwise `createdAt`. Nil when
@@ -127,7 +181,8 @@ public enum ThreadChatFacts {
         task: BotTask?,
         startedText: String?,
         startedFullText: String? = nil,
-        contextText: String? = nil
+        contextText: String? = nil,
+        destinationDetails: [Row] = []
     ) -> Strip {
         let session = deriveSessionStats(task?.stats, usage: task?.usage)
         let tokens = deriveTokenUsage(task?.usage)
@@ -147,8 +202,8 @@ public enum ThreadChatFacts {
         let tokenPart = tokens.map(tokenLine)
         let summaryParts = [tokenPart, sessionBits.isEmpty ? nil : sessionBits.joined(separator: " · ")].compactMap { $0 }
 
-        var detailRows: [Row] = []
-        if let cleanedModel = cleaned(model), let cleanedEngine = cleaned(engine),
+        var detailRows = destinationDetails
+        if destinationDetails.isEmpty, let cleanedModel = cleaned(model), let cleanedEngine = cleaned(engine),
            cleanedModel.caseInsensitiveCompare(cleanedEngine) != .orderedSame {
             detailRows.append(Row(label: "Engine", value: cleanedEngine))
         }
