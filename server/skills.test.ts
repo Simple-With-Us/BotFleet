@@ -1,8 +1,9 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import * as atomic from "./atomic.ts";
 import { removeTempDir } from "./testing/cleanup.ts";
 import {
   buildSkillsIndex,
@@ -119,6 +120,55 @@ describe("install → review → enable lifecycle", () => {
       .toEqual({ error: expect.stringContaining("folder already exists") });
     expect(readFileSync(note, "utf8")).toBe("keep my notes");
     expect(existsSync(join(dir, "SKILL.md"))).toBe(false);
+  });
+
+  it("cleans up a failed manifest write so the same skill can be imported again", () => {
+    expect(installSkill(bot, "src", [{ path: "SKILL.md", content: SKILL("existing") }]))
+      .toMatchObject({ name: "existing", enabled: false });
+    const files = [
+      { path: "SKILL.md", content: SKILL("retry-skill") },
+      { path: "notes.md", content: "Keep the reference on retry." },
+    ];
+    const dir = join(skillsDir(bot), "retry-skill");
+    const write = vi.spyOn(atomic, "writeFileAtomic").mockImplementationOnce(() => {
+      throw new Error("synthetic manifest write failure");
+    });
+    try {
+      expect(() => installSkill(bot, "src", files)).toThrow("synthetic manifest write failure");
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(existsSync(dir)).toBe(false);
+      expect(listSkills(bot).map((skill) => skill.name)).toEqual(["existing"]);
+
+      expect(installSkill(bot, "src", files)).toMatchObject({ name: "retry-skill", enabled: false });
+      expect(readFileSync(join(dir, "notes.md"), "utf8")).toBe(files[1]!.content);
+      expect(listSkills(bot)).toMatchObject([
+        { name: "existing", enabled: false },
+        { name: "retry-skill", enabled: false },
+      ]);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("preserves a replacement skill directory when the manifest write fails", () => {
+    const dir = join(skillsDir(bot), "replaced-skill");
+    const moved = join(skillsDir(bot), "moved-skill");
+    const marker = join(dir, "marker");
+    const write = vi.spyOn(atomic, "writeFileAtomic").mockImplementationOnce(() => {
+      renameSync(dir, moved);
+      mkdirSync(dir);
+      writeFileSync(marker, "keep this replacement");
+      throw new Error("synthetic manifest write failure");
+    });
+    try {
+      expect(() => installSkill(bot, "src", [{ path: "SKILL.md", content: SKILL("replaced-skill") }]))
+        .toThrow("synthetic manifest write failure");
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(readFileSync(marker, "utf8")).toBe("keep this replacement");
+      expect(listSkills(bot)).toEqual([]);
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it("does not replace a corrupt manifest with an import", () => {
