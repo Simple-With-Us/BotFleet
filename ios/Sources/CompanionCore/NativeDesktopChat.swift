@@ -484,6 +484,12 @@ public struct NativeDesktopChat: Sendable {
         try await database.requireWritableDesktopThread(botId: botId, threadId: threadId)
     }
 
+    public func setRoomMessagePin(roomId: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?) async throws {
+        try await database.setNativeRoomMessagePin(
+            roomId: roomId, threadId: threadId, pinnedMessageId: pinnedMessageId, expectedPinnedMessageId: expectedPinnedMessageId
+        )
+    }
+
     /// Reads an inert attachment of the exact saved message in this host.
     public func messageAttachment(threadId: String, messageId: String, filename: String) async throws -> (data: Data, mime: String)? {
         try await database.messageAttachment(threadId: threadId, messageId: messageId, filename: filename)

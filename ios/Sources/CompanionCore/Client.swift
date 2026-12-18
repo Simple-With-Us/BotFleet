@@ -1449,6 +1449,34 @@ public struct CompanionClient: Sendable {
         ).group
     }
 
+    public func setRoomMessagePin(id: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?) async throws {
+        guard BotOrganize.isMessageId(id), BotOrganize.isMessageId(threadId),
+              pinnedMessageId != nil || expectedPinnedMessageId != nil,
+              [pinnedMessageId, expectedPinnedMessageId].compactMap({ $0 }).allSatisfy(BotOrganize.isMessageId)
+        else { throw APIError.badURL }
+        struct PinUpdate: Encodable {
+            let threadId: String
+            let pinnedMessageId: String?
+            let expectedPinnedMessageId: String?
+
+            private enum CodingKeys: String, CodingKey { case threadId, pinnedMessageId, expectedPinnedMessageId }
+
+            func encode(to encoder: Encoder) throws {
+                var body = encoder.container(keyedBy: CodingKeys.self)
+                try body.encode(threadId, forKey: .threadId)
+                try body.encode(pinnedMessageId, forKey: .pinnedMessageId)
+                try body.encode(expectedPinnedMessageId, forKey: .expectedPinnedMessageId)
+            }
+        }
+        struct PinReceipt: Decodable { let ok: Bool }
+        let body = PinUpdate(threadId: threadId, pinnedMessageId: pinnedMessageId, expectedPinnedMessageId: expectedPinnedMessageId)
+        let receipt = try await send(
+            try makeRequest("PATCH", "/api/groups/\(id)/message-pin", encodedBody: body),
+            as: PinReceipt.self, followsRedirects: false
+        )
+        guard receipt.ok else { throw APIError.transport("The computer didn’t confirm the pin change.") }
+    }
+
     /// Archive, Restore, Pin, Mark As Unread, Make Chief Of Staff, Move To
     /// Section and Pin Message, through the desktop's bot PATCH.  The sidecar
     /// refuses any field `BotOrganizePatch` cannot encode, so nothing else
