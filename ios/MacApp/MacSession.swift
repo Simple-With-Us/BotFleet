@@ -884,7 +884,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
 
         let accepted = await selection.submit(
             current: { self.canStopHostedJobs(selection) },
-            stillRunning: { selection.stillMatches($0, in: self.hostedBackgroundJobs(for: target)) },
+            stillRunning: {
+                selection.stillMatches($0, preflight: fresh, live: self.hostedBackgroundJobs(for: target))
+            },
             send: { try await client.requestHostedJobStop($0) }
         )
         if isCurrentJobVisit(selection) { await loadHostedJobs(for: target) }

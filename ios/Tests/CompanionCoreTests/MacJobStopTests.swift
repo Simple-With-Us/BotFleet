@@ -57,6 +57,34 @@ struct MacJobStopTests {
         #expect(!selection.isCurrent(conversation: target, visit: visit, jobs: [first, changed]))
     }
 
+    @Test func aStatusChangeRetainsTheSameActiveJobOnlyOnTheOriginalLease() throws {
+        let expected = job(1, status: .queued)
+        let selection = try #require(MacJobStopSelection(conversation: conversation(), visit: visit, jobs: [expected]))
+        var running = expected
+        running.status = .running
+        running.queuedReason = nil
+        running.placedReason = "Capacity available"
+        #expect(selection.isCurrent(conversation: conversation(), visit: visit, jobs: [running]))
+        #expect(selection.stillMatches(expected, preflight: [running], live: [expected]))
+        #expect(!selection.stillMatches(expected, preflight: [], live: [expected]))
+        #expect(!selection.stillMatches(expected, preflight: [running], live: []))
+        for status in [JobStatus.stopping, .killed, .completed, .failed, .lost, .unknown] {
+            var ended = running
+            ended.status = status
+            #expect(!selection.stillMatches(expected, preflight: [ended], live: [running]))
+            #expect(!selection.stillMatches(expected, preflight: [running], live: [ended]))
+        }
+        var changed = running
+        changed.epoch = 2
+        #expect(!selection.stillMatches(expected, preflight: [changed], live: [running]))
+        changed = running
+        changed.host = "new-host"
+        #expect(!selection.stillMatches(expected, preflight: [running], live: [changed]))
+        changed = running
+        changed.endedAt = 1234
+        #expect(!selection.stillMatches(expected, in: [changed]))
+    }
+
     @Test @MainActor func submitsOnlyTheConfirmedJobsEvenWhenAnotherJobArrives() async throws {
         let target = conversation()
         let first = job(1), second = job(2), later = job(3)
