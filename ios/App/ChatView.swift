@@ -46,6 +46,12 @@ struct ChatView: View {
     @State private var imagePreview: PhoneConversationImageGallery.Request?
     @State private var documentFeedback: Session.DocumentFeedbackTarget?
     @State private var transcriptShareTask: Task<Void, Never>?
+    @State private var conversationEdit: ConversationEdit?
+    @State private var conversationEditText = ""
+    @State private var conversationEditError: String?
+    @State private var conversationActionTask: Task<Void, Never>?
+    @State private var conversationOperationID: UUID?
+    @State private var lastConversationAttempt: ConversationAttempt?
     @State private var composerFocusAfterPlusDismiss = false
     @State private var composerFocused = false
     @StateObject private var dictation = SpeechDictation()
@@ -458,6 +464,7 @@ struct ChatView: View {
         .onDisappear {
             recordingCapabilityTask?.cancel()
             transcriptShareTask?.cancel()
+            cancelConversationAction()
             isChatVisible = false
             dictation.stop()
             if NotificationCoordinator.shared.viewingThreadId == displayedThreadId {
@@ -551,12 +558,16 @@ struct ChatView: View {
         .sheet(item: $documentFeedback) { target in
             DocumentFeedbackView(target: target)
         }
+        .sheet(item: $conversationEdit) { edit in
+            conversationEditSheet(edit)
+        }
         .sheet(item: $imagePreview) { request in
             PhoneConversationImageGallery(request: request)
         }
         .environment(\.openConversationImage, openImage)
         .onChange(of: session.transcriptTarget(for: current, threadID: displayedThreadId)) { _, _ in
             imagePreview = nil
+            cancelConversationAction()
         }
         .modifier(CloseWhenGone(isGone: chatIsGone, waiting: showingProfile, close: { closeIfGone() }))
     }
@@ -579,6 +590,130 @@ struct ChatView: View {
             return
         }
         documentFeedback = target
+    }
+
+    private struct ConversationEdit: Identifiable {
+        let id = UUID()
+        let target: Session.ConversationActionTarget
+        let messageID: String
+        let originalText: String
+    }
+
+    private struct ConversationAttempt {
+        let target: Session.ConversationActionTarget
+        let action: Session.ConversationAction
+        let requestID = UUID()
+    }
+
+    private func openConversationEdit(_ target: Session.ConversationActionTarget, _ message: Message) {
+        guard isChatVisible, conversationOperationID == nil,
+              session.isCurrentConversationActionTarget(target), let text = message.text else { return }
+        conversationEditText = text
+        conversationEditError = nil
+        conversationEdit = ConversationEdit(target: target, messageID: message.id, originalText: text)
+    }
+
+    private func conversationEditSheet(_ edit: ConversationEdit) -> some View {
+        let isCurrent = session.isCurrentConversationActionTarget(edit.target)
+        let saving = conversationOperationID != nil
+        let validText = edit.target.scoped ? ScopedConversationActions.editedText(conversationEditText) != nil
+            : !conversationEditText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("This creates a new version and continues from there.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $conversationEditText)
+                    .accessibilityLabel("Message")
+                    .disabled(saving)
+                    .padding(4)
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
+                if let error = conversationEditError {
+                    Text(error).font(.footnote).foregroundStyle(.red)
+                } else if !isCurrent && !saving {
+                    Text("The conversation changed.\u{00A0} You can still copy your edit.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else if !validText && !conversationEditText.isEmpty && !saving {
+                    Text("Enter a plain-text message without attachments.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding()
+            .navigationTitle("Edit and Retry")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { conversationEdit = nil }
+                        .disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if saving {
+                        ProgressView().accessibilityLabel("Sending Edit")
+                    } else {
+                        Button("Send") {
+                            let text = conversationEditText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            runConversationAction(.edit(messageID: edit.messageID, originalText: edit.originalText, text: text),
+                                                  in: edit.target, editID: edit.id)
+                        }
+                        .disabled(!isCurrent || !validText)
+                    }
+                }
+            }
+        }
+        .interactiveDismissDisabled(saving)
+    }
+
+    private func runConversationAction(_ action: Session.ConversationAction, in target: Session.ConversationActionTarget) {
+        runConversationAction(action, in: target, editID: nil)
+    }
+
+    private func runConversationAction(
+        _ action: Session.ConversationAction, in target: Session.ConversationActionTarget, editID: UUID?
+    ) {
+        guard isChatVisible, conversationOperationID == nil else { return }
+        guard session.transcriptTarget(for: current, threadID: displayedThreadId) == target.transcript else {
+            if editID != nil { conversationEditError = "The conversation changed.\u{00A0} You can still copy your edit." }
+            return
+        }
+        let attempt: ConversationAttempt
+        if let prior = lastConversationAttempt, prior.target == target, prior.action == action {
+            attempt = prior
+        } else {
+            attempt = ConversationAttempt(target: target, action: action)
+            lastConversationAttempt = attempt
+        }
+        let operation = UUID()
+        conversationOperationID = operation
+        if editID != nil { conversationEditError = nil }
+        conversationActionTask = Task {
+            defer {
+                if conversationOperationID == operation {
+                    conversationOperationID = nil
+                    conversationActionTask = nil
+                }
+            }
+            do {
+                try await session.runConversationAction(action, in: target, requestID: attempt.requestID)
+                guard !Task.isCancelled, conversationOperationID == operation else { return }
+                if let editID, conversationEdit?.id == editID { conversationEdit = nil }
+            } catch {
+                guard !session.isCancellation(error), conversationOperationID == operation else { return }
+                if let editID, conversationEdit?.id == editID {
+                    conversationEditError = error.localizedDescription
+                } else if editID == nil {
+                    session.recordActionError(error)
+                }
+            }
+        }
+    }
+
+    private func cancelConversationAction() {
+        conversationActionTask?.cancel()
+        conversationActionTask = nil
+        conversationOperationID = nil
+        lastConversationAttempt = nil
     }
 
     /// Back to the chat list once the chat is gone.  On iPad the chat is the
@@ -611,6 +746,7 @@ struct ChatView: View {
     /// exceeded the type-check budget on CI.
     private var transcriptColumn: some View {
         let target = session.transcriptTarget(for: current, threadID: displayedThreadId)
+        let actionControls = target.flatMap(session.conversationActionControls(in:))
         let transcript = messages
         let items = groupMessageRuns(transcript)
         let live = liveRow
@@ -682,7 +818,10 @@ struct ChatView: View {
                                         endsRun: endsRun(at: index, in: items, live: live),
                                         threadId: displayedThreadId,
                                         readOnly: viewingOther || displayingArchive,
-                                        openDocument: openDocument
+                                        openDocument: openDocument,
+                                        conversationActions: actionControls,
+                                        onEditConversationMessage: openConversationEdit,
+                                        onConversationAction: runConversationAction
                                     )
                                 case let .run(_, runMessages):
                                     if runMessages.allSatisfy(isFoldableActivity) {
@@ -701,7 +840,10 @@ struct ChatView: View {
                                                     endsRun: msgIndex == runMessages.count - 1 && rowEndsRun,
                                                     threadId: displayedThreadId,
                                                     readOnly: viewingOther || displayingArchive,
-                                                    openDocument: openDocument
+                                                    openDocument: openDocument,
+                                                    conversationActions: actionControls,
+                                                    onEditConversationMessage: openConversationEdit,
+                                                    onConversationAction: runConversationAction
                                                 )
                                             }
                                         }
@@ -2411,6 +2553,9 @@ struct MessageRow: View {
     /// which is not the execution target.
     var readOnly = false
     var openDocument: ((Message, DocumentFeedbackAttachment) -> Void)? = nil
+    var conversationActions: Session.ConversationActionControls? = nil
+    var onEditConversationMessage: ((Session.ConversationActionTarget, Message) -> Void)? = nil
+    var onConversationAction: ((Session.ConversationAction, Session.ConversationActionTarget) -> Void)? = nil
     /// The thread every lookup and action in this row uses.
     private var tid: String { threadId ?? chat.threadId }
     @EnvironmentObject private var session: Session
@@ -2428,8 +2573,6 @@ struct MessageRow: View {
         default: return .standard
         }
     }
-    @State private var editingText = ""
-    @State private var showingEdit = false
     @State private var showingRecordingReview = false
     @State private var recordingCorrection = ""
     @State private var recordingComment = ""
@@ -2443,6 +2586,15 @@ struct MessageRow: View {
 
     private var versions: [Message] {
         session.state.versions(of: message, inThread: tid)
+    }
+
+    private var canEditConversationMessage: Bool {
+        guard let actions = conversationActions else { return false }
+        return actions.target.scoped ? actions.branch?.edit(message.id) != nil : Session.offersLegacyConversationEdit(message)
+    }
+
+    private func canShowVersion(_ destination: Message, actions: Session.ConversationActionControls) -> Bool {
+        actions.isIdle && (!actions.target.scoped || actions.branch?.canSwitchVersion(from: message.id, to: destination) == true)
     }
 
     /// This message is the chat's pinned one.
@@ -2680,25 +2832,29 @@ struct MessageRow: View {
                 }
             }
 
-            if !readOnly, versions.count > 1, let index = versions.firstIndex(where: { $0.id == message.id }),
-               case let .bot(bot) = chat {
+            if !readOnly, let actions = conversationActions, !actions.target.scoped || actions.branch != nil,
+               versions.count > 1, let index = versions.firstIndex(where: { $0.id == message.id }) {
+                let previous = index > 0 ? versions[index - 1] : nil
+                let next = index + 1 < versions.count ? versions[index + 1] : nil
                 HStack(spacing: 8) {
                     Button {
-                        Task { await session.switchVersion(to: versions[index - 1], for: bot) }
+                        guard let previous, canShowVersion(previous, actions: actions) else { return }
+                        onConversationAction?(.version(sourceID: message.id, destinationID: previous.id), actions.target)
                     } label: {
                         Image(systemName: "chevron.left")
                             .accessibilityHidden(true)
                     }
-                    .disabled(index == 0 || bot.busy == true)
+                    .disabled(previous.map { !canShowVersion($0, actions: actions) } ?? true)
                     .accessibilityLabel("Previous Version")
                     Text("\(index + 1) of \(versions.count)")
                     Button {
-                        Task { await session.switchVersion(to: versions[index + 1], for: bot) }
+                        guard let next, canShowVersion(next, actions: actions) else { return }
+                        onConversationAction?(.version(sourceID: message.id, destinationID: next.id), actions.target)
                     } label: {
                         Image(systemName: "chevron.right")
                             .accessibilityHidden(true)
                     }
-                    .disabled(index + 1 >= versions.count || bot.busy == true)
+                    .disabled(next.map { !canShowVersion($0, actions: actions) } ?? true)
                     .accessibilityLabel("Next Version")
                 }
                 .font(.scaled(12, weight: .medium, relativeTo: .caption))
@@ -2749,18 +2905,19 @@ struct MessageRow: View {
                 ForEach(Self.reactionChoices, id: \.self) { emoji in
                     Button(emoji) { Task { await session.react(to: message, in: tid, emoji: emoji) } }
                 }
-                if (message.role == .user ||
-                    (message.role == .system && message.automationSource == "delegation")),
-                   message.kind == .text, message.recording == nil,
-                   WebhookMessageView.parse(message.text) == nil,
-                   ImessageMessageView.parse(message.text) == nil,
-                   case let .bot(bot) = chat {
+                if let actions = conversationActions, canEditConversationMessage {
                     Divider()
-                    Button("Edit and retry", systemImage: "pencil") {
-                        editingText = message.text ?? ""
-                        showingEdit = true
+                    Button("Edit and Retry", systemImage: "pencil") {
+                        onEditConversationMessage?(actions.target, message)
                     }
-                    .disabled(bot.busy == true)
+                    .disabled(!actions.isIdle || actions.isOff)
+                }
+                if let actions = conversationActions, let regenerate = actions.branch?.regenerate,
+                   regenerate.anchorID == message.id {
+                    Button("Regenerate", systemImage: "arrow.clockwise") {
+                        onConversationAction?(.rerun(regenerate), actions.target)
+                    }
+                    .disabled(!actions.isIdle || actions.isOff)
                 }
             }
 
@@ -2802,19 +2959,6 @@ struct MessageRow: View {
                     }
                 }
             }
-        }
-        .alert("Edit and retry", isPresented: $showingEdit) {
-            TextField("Message", text: $editingText)
-            Button("Cancel", role: .cancel) {}
-            if case let .bot(bot) = chat {
-                Button("Send") {
-                    let text = editingText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return }
-                    Task { await session.edit(message, for: bot, text: text) }
-                }
-            }
-        } message: {
-            Text("This creates a new version and continues from there.")
         }
     }
 
@@ -2882,6 +3026,15 @@ struct MessageRow: View {
             CardView(chat: chat, message: message, readOnly: readOnly)
         case .activity:
             ActivityChip(tool: message.tool)
+            if !readOnly, let actions = conversationActions, let retry = actions.branch?.retry,
+               retry.anchorID == message.id {
+                Button("Retry", systemImage: "arrow.clockwise") {
+                    onConversationAction?(.rerun(retry), actions.target)
+                }
+                .font(.scaled(12, weight: .medium, relativeTo: .caption))
+                .buttonStyle(.bordered)
+                .disabled(!actions.isIdle || actions.isOff)
+            }
         case .screen:
             ScreenShot(threadId: tid, message: message)
         case .unknown:
