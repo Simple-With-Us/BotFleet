@@ -175,7 +175,10 @@ struct NativeEngineRecoveryTests {
     @Test("A cancelled old dispatch cannot finish or cancel its replacement on the same thread")
     func dispatchGenerationOwnership() async throws {
         let primary = RecoveryControlledEngine(holdFirstStart: true)
-        let dispatcher = TurnDispatcherActor(stallTimeoutSeconds: 1, retryDelaySeconds: 0)
+        // The replacement is intentionally silent until the old reader retires.
+        // A one-second quiet cutoff could independently cancel that replacement
+        // during scheduler contention, indistinguishable from a stale Stop.
+        let dispatcher = TurnDispatcherActor(retryDelaySeconds: 0)
         let input = TurnInput(threadId: "same-thread", botId: "bot", prompt: "old")
         let oldStream = try await dispatcher.dispatchTurn(input: input, fallbackChain: [primary])
         let oldReader = Task { for await _ in oldStream {} }
@@ -202,6 +205,7 @@ struct NativeEngineRecoveryTests {
         }
         await primary.finish(index: 1)
         await newReader.value
+        #expect(await primary.cancellations == 1)
         #expect(await dispatcher.isTurnActive(threadId: input.threadId) == false)
     }
 }
