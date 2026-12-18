@@ -222,6 +222,7 @@ struct MacBotEditorSheet: View {
                             TextField("Kept Exchanges", text: $contextBudgetValueText)
                         }
                     }
+                }
             }
             .formStyle(.grouped)
             .disabled(isSaving)
