@@ -249,6 +249,65 @@ public struct JobOutputResponse: Decodable, Sendable {
     }
 }
 
+/// The jobs approved in one visit to a conversation.  New arrivals never
+/// enter this list, even if they start while earlier requests are in flight.
+public struct MacJobStopSelection: Identifiable, Sendable {
+    public let id = UUID()
+    public let conversation: MacComposerTarget
+    public let visit: UUID
+    public let jobs: [JobSnapshot]
+
+    public init?(conversation: MacComposerTarget, visit: UUID, jobs: [JobSnapshot]) {
+        guard !jobs.isEmpty, Set(jobs.map(\.id)).count == jobs.count,
+              jobs.allSatisfy({ job in
+                  job.isActive && job.status != .stopping && job.endedAt == nil
+                      && job.startedAt.isFinite && job.startedAt > 0 && !job.botId.isEmpty
+                      && !job.threadId.isEmpty && MacJobOutputTarget(conversation: conversation, job: job) != nil
+              }) else { return nil }
+        self.conversation = conversation
+        self.visit = visit
+        self.jobs = jobs
+    }
+
+    public func isCurrent(conversation: MacComposerTarget?, visit: UUID, jobs live: [JobSnapshot]) -> Bool {
+        guard conversation == self.conversation, visit == self.visit else { return false }
+        let byID = Dictionary(grouping: live, by: \.id)
+        return jobs.allSatisfy { expected in
+            guard let found = byID[expected.id], found.count == 1, let actual = found.first else { return false }
+            return Self.sameJob(expected, actual)
+        }
+    }
+
+    public func stillMatches(_ expected: JobSnapshot, in live: [JobSnapshot]) -> Bool {
+        let matches = live.filter { $0.id == expected.id }
+        return matches.count == 1 && Self.sameJob(expected, matches[0])
+    }
+
+    private static func sameJob(_ expected: JobSnapshot, _ actual: JobSnapshot) -> Bool {
+        // Swift String equality folds canonically equivalent spellings.
+        expected == actual && expected.botId.utf8.elementsEqual(actual.botId.utf8)
+            && expected.threadId.utf8.elementsEqual(actual.threadId.utf8)
+            && expected.label.utf8.elementsEqual(actual.label.utf8)
+            && expected.leaseId.map { Data($0.utf8) } == actual.leaseId.map { Data($0.utf8) }
+            && expected.controllerHostId.map { Data($0.utf8) } == actual.controllerHostId.map { Data($0.utf8) }
+            && expected.host.map { Data($0.utf8) } == actual.host.map { Data($0.utf8) }
+    }
+
+    /// Count acknowledged requests only.  The job stream reports actual exits.
+    @MainActor public func submit(
+        current: () -> Bool, stillRunning: (JobSnapshot) -> Bool,
+        send: (JobSnapshot) async throws -> Void
+    ) async -> Int {
+        var accepted = 0
+        for job in jobs {
+            guard !Task.isCancelled, current(), stillRunning(job) else { break }
+            do { try await send(job) } catch { break }
+            accepted += 1
+        }
+        return accepted
+    }
+}
+
 /// One job selected in a Mac window on a particular hosted connection.
 public struct MacJobOutputTarget: Identifiable, Sendable {
     public let id = UUID()
@@ -257,15 +316,18 @@ public struct MacJobOutputTarget: Identifiable, Sendable {
     public let label: String
     private let botID: String
 
+    public static func validJobID(_ id: String) -> Bool {
+        id.utf8.starts(with: "job_".utf8) && (14...44).contains(id.utf8.count)
+            && id.utf8.dropFirst(4).allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+            }
+    }
+
     public init?(conversation: MacComposerTarget, job: JobSnapshot) {
         if case .bot(let id) = conversation.destination, !id.utf8.elementsEqual(job.botId.utf8) { return nil }
         guard conversation.address.host != .nativeThisMac,
               job.threadId.utf8.elementsEqual(conversation.threadId.utf8),
-              job.id.utf8.starts(with: "job_".utf8),
-              (14...44).contains(job.id.utf8.count),
-              job.id.utf8.dropFirst(4).allSatisfy({
-                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
-              })
+              Self.validJobID(job.id)
         else { return nil }
         self.conversation = conversation
         jobID = job.id

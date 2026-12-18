@@ -1146,28 +1146,12 @@ struct MacThreadListView: View {
                         }
                     }
 
-                    if let jobConversation {
-                        let jobs = session.hostedBackgroundJobs(for: jobConversation)
-                        if !jobs.isEmpty {
-                            Section("Background Jobs") {
-                                ForEach(jobs) { job in
-                                    HStack {
-                                        Circle()
-                                            .fill(job.status == .running ? Color.blue : Color.gray)
-                                            .frame(width: 6, height: 6)
-                                        Text(job.label)
-                                            .font(.subheadline)
-                                        Spacer()
-                                        if let target = MacJobOutputTarget(conversation: jobConversation, job: job) {
-                                            Button("View Output") { jobOutputTarget = target }
-                                                .buttonStyle(.borderless)
-                                                .font(.caption)
-                                                .fixedSize()
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if let jobConversation, !session.hostedBackgroundJobs(for: jobConversation).isEmpty {
+                        MacHostedJobSection(
+                            conversation: jobConversation, visit: session.composerNavigationRevision,
+                            output: $jobOutputTarget
+                        )
+                        .id(session.composerNavigationRevision)
                     }
                 }
                 .listStyle(.inset)
@@ -1200,6 +1184,93 @@ struct MacThreadListView: View {
             set: { jobOutputTarget = $0 }
         )) { target in
             MacJobOutputSheet(target: target)
+        }
+    }
+}
+
+private struct MacHostedJobSection: View {
+    @EnvironmentObject private var session: MacSession
+    let conversation: MacComposerTarget
+    let visit: UUID
+    @Binding var output: MacJobOutputTarget?
+    @State private var confirmation: MacJobStopSelection?
+    @State private var submitting = false
+    @State private var feedback: String?
+
+    private func selection(_ jobs: [JobSnapshot]) -> MacJobStopSelection? {
+        .init(conversation: conversation, visit: visit, jobs: jobs)
+    }
+
+    var body: some View {
+        let jobs = session.hostedBackgroundJobs(for: conversation)
+        let active = jobs.filter { $0.isActive && $0.status != .stopping }
+        Section("Background Jobs") {
+            ForEach(Array(jobs.enumerated()), id: \.offset) { _, job in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: job.label.isEmpty ? job.id : job.label)
+                        .font(.subheadline)
+                        .lineLimit(2)
+                    Text(verbatim: [job.exitChip, job.host].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let reason = job.queuedReason ?? job.placedReason, !reason.isEmpty {
+                        Text(verbatim: reason).font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        if let target = MacJobOutputTarget(conversation: conversation, job: job) {
+                            Button("View Output") { output = target }
+                        }
+                        if let single = selection([job]) {
+                            Button("Stop…", role: .destructive) { confirmation = single }
+                                .accessibilityLabel("Stop \(job.label.isEmpty ? job.id : job.label)")
+                                .disabled(submitting)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 3)
+            }
+            if active.count > 1, let all = selection(active) {
+                Button("Stop All (\(active.count))…", role: .destructive) { confirmation = all }
+                    .buttonStyle(.borderless)
+                    .disabled(submitting)
+            }
+            if submitting {
+                ProgressView("Requesting Stop…").controlSize(.small)
+            } else if let feedback {
+                Text(verbatim: feedback).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .alert(
+            confirmation?.jobs.count == 1 ? "Stop This Job?" : "Stop These Jobs?",
+            isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+            presenting: confirmation
+        ) { request in
+            Button(request.jobs.count == 1 ? "Stop Job" : "Stop All", role: .destructive) {
+                submit(request)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { request in
+            let names = request.jobs.prefix(4).map { $0.label.isEmpty ? $0.id : $0.label }
+            let more = request.jobs.count > names.count ? "\nAnd \(request.jobs.count - names.count) more" : ""
+            Text(verbatim: names.joined(separator: "\n") + more + "\n\nUnsaved work may be lost.")
+        }
+    }
+
+    private func submit(_ request: MacJobStopSelection) {
+        guard !submitting, session.isCurrentJobVisit(request) else { return }
+        submitting = true
+        feedback = nil
+        Task {
+            let count = await session.requestJobStops(request)
+            guard session.isCurrentJobVisit(request) else { return }
+            submitting = false
+            if count == request.jobs.count {
+                feedback = count == 1 ? "Stop requested." : "Stop requested for \(count) jobs."
+            } else {
+                feedback = "Confirmed \(count) of \(request.jobs.count) stop requests.\u{00A0} Check the current jobs before trying again."
+            }
         }
     }
 }

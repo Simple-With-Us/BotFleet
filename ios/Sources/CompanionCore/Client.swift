@@ -2769,7 +2769,9 @@ public struct CompanionClient: Sendable {
     /// Every job the harness knows; the screen sorts for display.  A job the
     /// phone cannot read is left out rather than failing the list.
     public func jobs(followsRedirects: Bool = true) async throws -> [JobSnapshot] {
-        try await send(try makeRequest("GET", "/api/jobs"), as: JobListResponse.self, followsRedirects: followsRedirects).jobs
+        var request = try makeRequest("GET", "/api/jobs")
+        if !followsRedirects { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        return try await send(request, as: JobListResponse.self, followsRedirects: followsRedirects).jobs
     }
 
     /// The newest bytes of one job's log (the harness's default 64 KB).
@@ -2778,6 +2780,33 @@ public struct CompanionClient: Sendable {
         try await send(
             try makeRequest("GET", "/api/jobs/\(id)/output"), as: JobOutputResponse.self, followsRedirects: followsRedirects
         )
+    }
+
+    /// Ask the host once to stop the job shown in the Mac confirmation.
+    /// The receipt acknowledges the request.  The jobs stream reports when the job ends.
+    public func requestHostedJobStop(_ job: JobSnapshot) async throws {
+        struct Receipt: Decodable {
+            struct Identity: Decodable {
+                let id: String
+                let botId: String
+                let threadId: String
+                let startedAt: Double
+            }
+            let job: Identity
+        }
+
+        guard MacJobOutputTarget.validJobID(job.id) else { throw APIError.badURL }
+        let request = try makeRequest("POST", "/api/jobs/\(job.id)/stop", body: [:])
+        let (data, response) = try await perform(request, followsRedirects: false)
+        try Self.check(response, data)
+        guard (response as? HTTPURLResponse)?.statusCode == 202,
+              let acknowledged = (try? JSONDecoder().decode(Receipt.self, from: data))?.job,
+              acknowledged.id.utf8.elementsEqual(job.id.utf8),
+              acknowledged.botId.utf8.elementsEqual(job.botId.utf8),
+              acknowledged.threadId.utf8.elementsEqual(job.threadId.utf8),
+              acknowledged.startedAt == job.startedAt else {
+            throw APIError.transport("The computer couldn’t confirm the request to stop this job.")
+        }
     }
 
     /// The owner's Stop: the job gets SIGTERM, then SIGKILL after five
