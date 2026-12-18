@@ -38,13 +38,14 @@ public actor NativeMacPresetQuestions {
     }
 
     public nonisolated let updates: AsyncStream<NativeCodexPresetQuestion?>
+    nonisolated let windowApprovalAuthorization = NativeApprovalAuthorization()
     private let continuation: AsyncStream<NativeCodexPresetQuestion?>.Continuation
     private let timeLimit: Duration
     private var generation: UUID?
     private var pending: Pending?
     private var validity: NativeCodexQuestionValidity?
     private var presentedAttempt: UUID?
-    private var windowAuthorization: NativeApprovalAuthorization?
+    private var windowApprovalsBound = false
     private var brokerCards: [BrokerCard] = []
     private var closed = false
 
@@ -68,13 +69,14 @@ public actor NativeMacPresetQuestions {
     }
 
     func bindWindowApprovals(generation: UUID, authorization: NativeApprovalAuthorization) -> Bool {
-        guard !closed, self.generation == generation, windowAuthorization == nil else { return false }
-        windowAuthorization = authorization
+        guard !closed, self.generation == generation, !windowApprovalsBound,
+              authorization === windowApprovalAuthorization else { return false }
+        windowApprovalsBound = true
         return true
     }
 
     func present(_ request: NativeInteractiveApprovalBroker.Request, turn: NativeInteractiveApprovalBroker.Turn) {
-        guard !closed, windowAuthorization?.isAuthorized == true, generation == request.generation,
+        guard !closed, windowApprovalsBound, windowApprovalAuthorization.isAuthorized, generation == request.generation,
               let id = UUID(uuidString: request.id), !brokerCards.contains(where: { $0.question.id == id }) else { return }
         let question: NativeCodexPresetQuestion
         switch request.kind {
@@ -148,10 +150,15 @@ public actor NativeMacPresetQuestions {
         }
     }
 
+    /// Blocks new approval claims and claimed writes synchronously at the window's Stop action.
+    public nonisolated func invalidateWindowApprovals() {
+        windowApprovalAuthorization.invalidate()
+    }
+
     public func close() {
         guard !closed else { return }
         closed = true
-        windowAuthorization?.invalidate()
+        invalidateWindowApprovals()
         brokerCards.removeAll()
         // Settle first: settling resumes the reply path, which still needs
         // the validity active to answer the provider; invalidating first

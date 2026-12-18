@@ -271,7 +271,11 @@ struct NativePairedApprovalRouteTests {
             let eventSeq = try #require(eventID.split(separator: ":").last.flatMap { Int($0) })
             // Both the live stream and this replay are buffered before the authorization change.
             let replay = await fixture.server.subscribeSSEFrames(deviceId: deviceID, sinceSeq: hello.seq)
-            let thread = CompanionHTTPRequest(method: "GET", path: "/api/threads/\(Self.threadID)/messages", headers: auth)
+            // The iPhone asks for a page. An unqueried GET selects the
+            // legacy persisted-only DTO with no transient approval cards.
+            let thread = CompanionHTTPRequest(
+                method: "GET", path: "/api/threads/\(Self.threadID)/messages", queryItems: ["limit": "50"], headers: auth
+            )
             let fleet = CompanionHTTPRequest(method: "GET", path: "/api/bots?messages=10", headers: auth)
             let focused = CompanionHTTPRequest(
                 method: "GET", path: thread.path, queryItems: ["around": row.id], headers: auth
@@ -286,7 +290,8 @@ struct NativePairedApprovalRouteTests {
                 #expect(Self.httpWire(snapshot).contains(row.id))
             }
             let ordinarySnapshot = await fixture.server.handleRequest(CompanionHTTPRequest(
-                method: "GET", path: thread.path, headers: ["Authorization": "Bearer \(otherPhone.token)"]
+                method: "GET", path: thread.path, queryItems: thread.queryItems,
+                headers: ["Authorization": "Bearer \(otherPhone.token)"]
             ))
             #expect(ordinarySnapshot.statusCode == 200)
             #expect(!Self.httpWire(ordinarySnapshot).contains(row.id))
@@ -312,6 +317,10 @@ struct NativePairedApprovalRouteTests {
 
             let expected = "\(eventID)\ndata: {\"kind\":\"noop\",\"seq\":\(eventSeq)}\n\n"
             var replayReader = replay.stream.makeAsyncIterator()
+            // The handshake reports the high-water mark, before replaying
+            // any buffered frames with that sequence number or earlier.
+            let replayHello = try #require(await replayReader.next())
+            #expect(Self.render(replayHello, deviceID: deviceID).contains("\"resumed\":true"))
             let liveFrame = try #require(await Self.frame(sequence: eventSeq, from: &liveReader))
             let replayFrame = try #require(await Self.frame(sequence: eventSeq, from: &replayReader))
             for frame in [liveFrame, replayFrame] {
@@ -437,7 +446,7 @@ struct NativePairedApprovalRouteTests {
             let questions = NativeMacPresetQuestions()
             try #require(await questions.bind(generation: generation))
             let turn = try #require(await broker.openWindowInteraction(
-                destination, generation: generation, authorization: NativeApprovalAuthorization(), questions: questions
+                destination, generation: generation, authorization: questions.windowApprovalAuthorization, questions: questions
             ))
             let result = Task {
                 await NativeWindowApprovalAttempt.$current.withValue(NativeWindowApprovalAttempt()) {

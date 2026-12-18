@@ -110,6 +110,31 @@ public struct CompanionState: Sendable {
         transcript(forThread: threadId).first(where: { !$0.isNativeApprovalProjection })?.id
     }
 
+    /// Capture pending projections before an asynchronous native refresh.
+    public func pendingNativeApprovalIDs(forThread threadId: String) -> Set<Data> {
+        guard !supportsConversationBranches else { return [] }
+        return Set(transcript(forThread: threadId).lazy.filter {
+            $0.isNativeApprovalProjection && $0.card?.isPending == true
+        }.map { Data($0.id.utf8) })
+    }
+
+    /// A native latest page includes all current pending cards for this
+    /// thread. Withdraw only projections held before the request began.
+    public mutating func reconcileNativeApprovals(
+        forThread threadId: String, observed: Set<Data>, latest: [Message]
+    ) {
+        guard !supportsConversationBranches, !observed.isEmpty, var existing = messages[threadId] else { return }
+        let current = Set(latest.lazy.filter(\.isNativeApprovalProjection).map { Data($0.id.utf8) })
+        let missing = observed.subtracting(current)
+        let count = existing.count
+        existing.removeAll {
+            $0.isNativeApprovalProjection && $0.card?.isPending == true && missing.contains(Data($0.id.utf8))
+        }
+        guard existing.count != count else { return }
+        messages[threadId] = existing
+        hydrationRevision &+= 1
+    }
+
     /// The active branch of a bot conversation. Rooms and legacy linear
     /// threads return their full transcript.
     public func visibleTranscript(forThread threadId: String) -> [Message] {
@@ -499,15 +524,18 @@ public struct CompanionState: Sendable {
     /// Merge one hydrated page into a thread's held scrollback instead of
     /// discarding pages already paged in.  Overlapping ids take the fresh
     /// copy — the harness may have patched a message since the last
-    /// hydrate — and everything else the phone already held survives,
-    /// oldest pages included.
+    /// hydrate — and the saved scrollback survives, oldest pages included.
     ///
     /// `nil` means the response carried no messages for this thread at all
     /// (a bot/room with nothing loaded yet); never treat that as "empty",
     /// or a payload shape that omits the field would erase scrollback for
     /// no reason.
-    private mutating func mergeHydratedPage(_ page: [Message]?, hasMore newHasMore: Bool?, threadId: String) {
+    private mutating func mergeHydratedPage(
+        _ page: [Message]?, hasMore newHasMore: Bool?, threadId: String, pendingNativeApprovals: Set<Data>? = nil
+    ) {
         guard let page else { return }
+        let observed = pendingNativeApprovals ?? pendingNativeApprovalIDs(forThread: threadId)
+        reconcileNativeApprovals(forThread: threadId, observed: observed, latest: page)
         let existing = messages[threadId] ?? []
         guard !existing.isEmpty else {
             messages[threadId] = page
@@ -603,9 +631,19 @@ public struct CompanionState: Sendable {
     }
 
     /// Refresh the newest window without discarding the scrollback boundary.
-    public mutating func mergeLatestPage(_ page: ThreadPage, intoThread threadId: String) {
+    public mutating func mergeLatestPage(
+        _ page: ThreadPage, intoThread threadId: String,
+        pendingNativeApprovals: Set<Data>? = nil, approvalsIfUnchangedSince token: HydrationToken? = nil
+    ) {
+        let acceptsPending = supportsConversationBranches || token.map { $0 == hydrationToken } != false
+        let rows = acceptsPending ? page.messages : page.messages.filter {
+            !$0.isNativeApprovalProjection || $0.card?.isPending != true
+        }
         hydrationRevision &+= 1
-        mergeHydratedPage(page.messages, hasMore: page.hasMore ?? hasMore[threadId], threadId: threadId)
+        mergeHydratedPage(
+            rows, hasMore: page.hasMore ?? hasMore[threadId], threadId: threadId,
+            pendingNativeApprovals: acceptsPending ? pendingNativeApprovals : []
+        )
         reconcilePendingSends(with: page.messages, threadId: threadId)
     }
 
