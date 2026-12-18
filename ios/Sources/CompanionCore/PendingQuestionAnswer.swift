@@ -92,7 +92,12 @@ public final class PendingQuestionDraftStore<Scope: Hashable>: ObservableObject 
     public func draft(for key: Key) -> PendingQuestionAnswer.Draft { entries[key] ?? .init() }
 
     public func hasConflict(for key: Key) -> Bool {
-        entries.keys.contains { $0.scope == key.scope && $0.question.conflicts(with: key.question) }
+        entries.contains { existingKey, draft in
+            existingKey.scope == key.scope
+                && existingKey.question.conflicts(with: key.question)
+                && (draft.phase == .sending
+                    || (!draft.text.isEmpty && draft.phase != .delivered && draft.phase != .closed))
+        }
     }
 
     public func setText(_ text: String, for key: Key) {

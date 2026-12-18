@@ -98,6 +98,54 @@ final class PendingQuestionAnswerTests: XCTestCase {
     }
 
     @MainActor
+    func testReusedRequestIsAvailableAfterDeliveryButDeliveredCardStaysSuppressed() throws {
+        let drafts = PendingQuestionDraftStore<Int>()
+        let message = makeQuestion()
+        var sibling = message
+        sibling.id = "sibling"
+        let question = try XCTUnwrap(PendingQuestionAnswer(pairingID: "host", threadID: "thread", message: message))
+        let reusedQuestion = try XCTUnwrap(PendingQuestionAnswer(pairingID: "host", threadID: "thread", message: sibling))
+        let delivered = PendingQuestionDraftStore<Int>.Key(scope: 1, question: question)
+        let reused = PendingQuestionDraftStore<Int>.Key(scope: 1, question: reusedQuestion)
+
+        drafts.setText("Answer", for: delivered)
+        XCTAssertTrue(drafts.begin(for: delivered))
+        drafts.finish(.delivered, for: delivered)
+
+        XCTAssertEqual(drafts.draft(for: delivered).text, "")
+        XCTAssertFalse(drafts.draft(for: delivered).canSubmit)
+        XCTAssertFalse(drafts.begin(for: delivered))
+        XCTAssertFalse(drafts.hasConflict(for: reused))
+        drafts.setText("New card answer", for: reused)
+        XCTAssertEqual(drafts.draft(for: reused).text, "New card answer")
+    }
+
+    @MainActor
+    func testEmptyEditingDraftDoesNotConflictButEmptyInFlightSubmissionDoes() throws {
+        let drafts = PendingQuestionDraftStore<Int>()
+        let message = makeQuestion()
+        var sibling = message
+        sibling.id = "sibling"
+        let question = try XCTUnwrap(PendingQuestionAnswer(pairingID: "host", threadID: "thread", message: message))
+        let reusedQuestion = try XCTUnwrap(PendingQuestionAnswer(pairingID: "host", threadID: "thread", message: sibling))
+        let original = PendingQuestionDraftStore<Int>.Key(scope: 1, question: question)
+        let reused = PendingQuestionDraftStore<Int>.Key(scope: 1, question: reusedQuestion)
+
+        drafts.setText("Draft to erase", for: original)
+        drafts.setText("", for: original)
+        XCTAssertFalse(drafts.hasConflict(for: reused))
+        drafts.setText("New question", for: reused)
+        XCTAssertEqual(drafts.draft(for: reused).text, "New question")
+        drafts.setText("", for: reused)
+
+        XCTAssertTrue(drafts.begin(for: original))
+        XCTAssertEqual(drafts.draft(for: original).text, "")
+        XCTAssertTrue(drafts.hasConflict(for: reused))
+        XCTAssertFalse(drafts.begin(for: reused))
+        drafts.finish(.unconfirmed, for: original)
+    }
+
+    @MainActor
     func testMissingOrReplacedQuestionAndChangedRouteNeverSend() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PendingQuestionHTTPFixture.self]
