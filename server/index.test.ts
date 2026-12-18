@@ -4656,12 +4656,15 @@ describe("harness HTTP API", () => {
       const first = await ask("First question");
       expect((await api("POST", `${scopedRoute(first.id)}&expectedQuestionId=${first.id}`, answer)).status).toBe(400);
       expect((await api("POST", `${route}?expectedQuestionId=`, answer)).status).toBe(400);
-      for (const message of [undefined, 7, "   ", { text: "Blue" }]) {
+      for (const message of [undefined, 7, "   ", { text: "Blue" }, "x".repeat(4_097)]) {
         expect((await api("POST", scopedRoute(first.id), { ...answer, message })).status).toBe(400);
       }
       for (const invalid of [{ ...answer, requestId: 7 }, { ...answer, requestId: " " }, { ...answer, allow: true }, [answer]]) {
         expect((await api("POST", scopedRoute(first.id), invalid)).status).toBe(400);
       }
+      const oversized = "x".repeat(4_097);
+      expect((await api("POST", scopedRoute(oversized), answer)).status).toBe(400);
+      expect((await api("POST", scopedRoute(first.id), { ...answer, requestId: oversized })).status).toBe(400);
       expect((await api("POST", scopedRoute(first.id), { ...answer, behavior: "allow" })).status).toBe(400);
       expect((await api("POST", scopedRoute(first.id), { ...answer, requestId: "other-request" })).status).toBe(409);
       expect(await api("POST", scopedRoute(first.id), answer)).toEqual({
@@ -4676,12 +4679,13 @@ describe("harness HTTP API", () => {
       expect((await api("POST", scopedRoute(first.id), answer)).status).toBe(409);
       expect((await api("GET", transcript)).body).toEqual(before);
       expect((await askSummary("Replacement question"))?.card.answered).toBeUndefined();
-      expect(await api("POST", scopedRoute(replacement.id), { ...answer, message: "Green" })).toEqual({
+      const boundary = " " + "x".repeat(4_094) + " ";
+      expect(await api("POST", scopedRoute(replacement.id), { ...answer, message: boundary })).toEqual({
         status: 200, body: { ok: true, outcome: "answered" },
       });
       await expect.poll(() => brokerAnswers).toMatchObject([
         { id: requestId, behavior: "answer", message: "Blue" },
-        { id: requestId, behavior: "answer", message: "Green" },
+        { id: requestId, behavior: "answer", message: boundary },
       ]);
       expect((await api("POST", scopedRoute(replacement.id), answer)).status).toBe(409);
     } finally {
