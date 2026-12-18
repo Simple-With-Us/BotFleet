@@ -265,6 +265,21 @@ private struct NativeRoomSettings: Codable {
     var defaultResponder: GroupResponder
     var bulletin: String
     var cwd: String?
+    var pinnedMessageId: String? = nil
+}
+
+enum NativeRoomMessagePinError: Error, Equatable, LocalizedError {
+    case invalidIDs, roomMissing, wrongThread, pinChanged, messageMissing
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidIDs: return "Choose a message from this Room."
+        case .roomMissing: return "This Room is unavailable."
+        case .wrongThread: return "This Room switched conversations.\u{00A0} Choose the message again."
+        case .pinChanged: return "This conversation’s pin changed.\u{00A0} Choose the message again."
+        case .messageMissing: return "This message is unavailable in the conversation."
+        }
+    }
 }
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -276,6 +291,7 @@ public actor DatabaseService {
     private var db: OpaquePointer?
     private var visibleTranscriptIndex: OpaquePointer?
     private var profileObservers: [UUID: AsyncStream<NativeBotProfile>.Continuation] = [:]
+    private var roomPinObservers: [UUID: AsyncStream<Room>.Continuation] = [:]
     private let databasePath: String
 
     /// Opens the native store.
@@ -1131,13 +1147,121 @@ public actor DatabaseService {
                 rooms.append(Room(
                     id: id, threadId: threadId, name: settings.name, memberIds: settings.memberIds,
                     defaultResponder: settings.defaultResponder, bulletin: settings.bulletin, unread: false,
-                    createdAt: sqlite3_column_double(stmt, 3) * 1000, cwd: settings.cwd
+                    createdAt: sqlite3_column_double(stmt, 3) * 1000, cwd: settings.cwd,
+                    supportsScopedMessagePins: true, pinnedMessageId: settings.pinnedMessageId
                 ))
             case SQLITE_DONE:
                 return rooms
             default:
                 throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
             }
+        }
+    }
+
+    public func nativeRoomMessagePinChanges() -> AsyncStream<Room> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Room>.makeStream(bufferingPolicy: .bufferingNewest(256))
+        roomPinObservers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeRoomPinObserver(id) }
+        }
+        return stream
+    }
+
+    private func removeRoomPinObserver(_ id: UUID) { roomPinObservers.removeValue(forKey: id) }
+
+    func setNativeRoomMessagePin(
+        roomId: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?,
+        authorization: NativeBotProfileAuthorization? = nil
+    ) throws {
+        guard BotOrganize.isMessageId(roomId), BotOrganize.isMessageId(threadId),
+              let selectedId = pinnedMessageId ?? expectedPinnedMessageId,
+              [pinnedMessageId, expectedPinnedMessageId].compactMap({ $0 }).allSatisfy(BotOrganize.isMessageId)
+        else { throw NativeRoomMessagePinError.invalidIDs }
+        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        let saved: Room
+        do {
+            guard var room = try loadNativeRoom(id: roomId), room.id.utf8.elementsEqual(roomId.utf8) else {
+                throw NativeRoomMessagePinError.roomMissing
+            }
+            guard room.threadId.utf8.elementsEqual(threadId.utf8),
+                  let thread = try loadThread(id: threadId), thread.id.utf8.elementsEqual(threadId.utf8),
+                  thread.botId == nil else { throw NativeRoomMessagePinError.wrongThread }
+            guard room.pinnedMessageId == expectedPinnedMessageId else { throw NativeRoomMessagePinError.pinChanged }
+            guard let message = try loadMessage(id: selectedId), message.id.utf8.elementsEqual(selectedId.utf8),
+                  message.threadId.utf8.elementsEqual(threadId.utf8),
+                  let visibleMessage = NativeDesktopFleetSource.message(from: message), BotOrganize.canPin(visibleMessage),
+                  try isOnNativeRoomMessagePath(selectedId, threadId: threadId)
+            else { throw NativeRoomMessagePinError.messageMissing }
+            func commit() throws {
+                try Task.checkCancellation()
+                try writeNativeRoomMessagePin(roomId: roomId, threadId: threadId, pinnedMessageId: pinnedMessageId)
+                try execute(sql: "COMMIT;")
+            }
+            if let authorization { try authorization.perform(commit) } else { try commit() }
+            room.pinnedMessageId = pinnedMessageId
+            saved = room
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+        for continuation in roomPinObservers.values { continuation.yield(saved) }
+    }
+
+    /// Native rooms append to the last inserted row. Follow its parent chain
+    /// within this room so a sibling branch stays outside the pin scope.
+    private func isOnNativeRoomMessagePath(_ id: String, threadId: String) throws -> Bool {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        WITH RECURSIVE head(id) AS (
+            SELECT id FROM messages WHERE thread_id = ?1 ORDER BY rowid DESC LIMIT 1
+        ), ancestors(id) AS (
+            SELECT id FROM head
+            UNION
+            SELECT CASE WHEN json_valid(messages.metadata_json) THEN
+                CASE WHEN json_type(messages.metadata_json, '$.parentId') = 'text'
+                THEN json_extract(messages.metadata_json, '$.parentId') END END
+            FROM ancestors JOIN messages ON messages.id = ancestors.id AND messages.thread_id = ?1
+            WHERE ancestors.id <> ?2
+        )
+        SELECT 1 FROM ancestors WHERE id = ?2 LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    private func writeNativeRoomMessagePin(roomId: String, threadId: String, pinnedMessageId: String?) throws {
+        guard let db else { throw DatabaseError.openFailed("Database connection closed") }
+        let sql = """
+        UPDATE native_rooms SET settings_json = CASE WHEN ?3 IS NULL
+            THEN json_remove(settings_json, '$.pinnedMessageId')
+            ELSE json_set(settings_json, '$.pinnedMessageId', ?3) END
+        WHERE id = ?1 AND thread_id = ?2;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (roomId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if let pinnedMessageId {
+            sqlite3_bind_text(stmt, 3, (pinnedMessageId as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 3)
+        }
+        guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) == 1 else {
+            throw DatabaseError.stepFailed(String(cString: sqlite3_errmsg(db)))
         }
     }
 
@@ -1591,8 +1715,9 @@ public actor DatabaseService {
         guard let db = db else { throw DatabaseError.openFailed("Database connection closed") }
         let size = min(max(pageSize, 1), Int(Int32.max) - 1)
         var messages: [MessageRecord] = []
-        var lastRowId = 0
+        var lastRowId: Int64 = 0
         while true {
+            try Task.checkCancellation()
             let sql = "SELECT rowid, id, thread_id, role, kind, content, created_at, model, active_leaf_id, metadata_json FROM messages WHERE thread_id = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -1601,14 +1726,14 @@ public actor DatabaseService {
             defer { sqlite3_finalize(stmt) }
 
             sqlite3_bind_text(stmt, 1, (threadId as NSString).utf8String, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 2, Int32(lastRowId))
+            sqlite3_bind_int64(stmt, 2, lastRowId)
             sqlite3_bind_int(stmt, 3, Int32(size))
 
             var page: [MessageRecord] = []
             while true {
                 let step = sqlite3_step(stmt)
                 if step == SQLITE_ROW {
-                    lastRowId = Int(sqlite3_column_int(stmt, 0))
+                    lastRowId = sqlite3_column_int64(stmt, 0)
                     page.append(messageRecord(from: stmt, offset: 1))
                 } else if step == SQLITE_DONE {
                     break
@@ -1823,7 +1948,7 @@ public actor DatabaseService {
     }
 
     func companionTranscriptExportSnapshot(
-        threadId: String, includeMessages: Bool
+        threadId: String, includeMessages: Bool, expectedOwner: MacComposerDestination? = nil
     ) throws -> NativeConversationTranscriptExport.Snapshot? {
         // Keep the owner and every page on the same SQLite snapshot, including
         // when a second connection is updating the fleet.
@@ -1831,6 +1956,14 @@ public actor DatabaseService {
         defer { try? execute(sql: "ROLLBACK;") }
         let owners = try companionConversationOwners(threadIDs: [threadId], forExport: true)
         guard let owner = owners[Data(threadId.utf8)] else { return nil }
+        switch expectedOwner {
+        case .bot(let id):
+            guard owner.botId?.utf8.elementsEqual(id.utf8) == true else { return nil }
+        case .room(let id):
+            guard owner.groupId?.utf8.elementsEqual(id.utf8) == true else { return nil }
+        case nil:
+            break
+        }
         return .init(
             conversation: .init(name: owner.exportTitle ?? owner.name, botName: owner.botId.map { _ in owner.name }),
             records: includeMessages ? try loadAllMessages(forThread: threadId) : []

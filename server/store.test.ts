@@ -531,6 +531,27 @@ describe("Store", () => {
     expect(store.branchMessage(bot.threadId, "nope", "x")).toBeNull();
   });
 
+  it("sets room message pins only on the active branch and keeps them across reopen", () => {
+    const store = new Store(selection);
+    const member = store.createBot();
+    const room = store.createGroup("Pin ownership", [member.id]);
+    const { id, threadId } = room;
+    const first = store.appendMessage(threadId, { role: "user", kind: "text", text: "Old branch" });
+    const fork = store.branchMessage(threadId, first.id, "Current branch")!;
+    expect(store.messagesFor(threadId).map((message) => message.id)).toContain(first.id);
+    expect(store.setGroupMessagePin(id, threadId, first.id, null)).toMatchObject({ ok: false, status: 404 });
+    expect(store.setGroupMessagePin(id, threadId, fork.id, null)).toEqual({ ok: true });
+
+    const reopened = new Store(selection);
+    expect(reopened.activeGroupTask(id)?.pinnedMessageId).toBe(fork.id);
+    reopened.setActiveLeaf(threadId, first.id);
+    expect(reopened.setGroupMessagePin(id, threadId, null, fork.id)).toMatchObject({ ok: false, status: 404 });
+    expect(reopened.group(id)?.pinnedMessageId).toBe(fork.id);
+    expect(reopened.setGroupMessagePin(id, threadId, first.id, fork.id)).toEqual({ ok: true });
+    expect(reopened.setGroupMessagePin(id, threadId, null, first.id)).toEqual({ ok: true });
+    expect(new Store(selection).activeGroupTask(id)?.pinnedMessageId).toBeUndefined();
+  });
+
   it("branchMessage keeps a routine's command allowlist, so an edit or retry is still held to it", () => {
     const store = new Store(selection);
     const bot = store.createBot();

@@ -1901,6 +1901,7 @@ struct MacMessageBubbleView: View {
     var onConversationAction: ((MacConversationAction) -> Void)?
 
     @State private var editRequest: MacMessageEditRequest?
+    @State private var replyMarkdownDocument: ReplyMarkdownDocument?
 
     private var threadId: String { target.threadId }
 
@@ -1987,6 +1988,9 @@ struct MacMessageBubbleView: View {
                                     copyToPasteboard(text)
                                 }
                                 .help("Copy the message text")
+                                if ReplyMarkdownDocument.canSave(message) {
+                                    Button("Save as Markdown", systemImage: "square.and.arrow.down", action: saveReplyMarkdown)
+                                }
                             case .copyCodeBlock(let code, _):
                                 Button("Copy Code Block") {
                                     copyToPasteboard(code)
@@ -1997,6 +2001,12 @@ struct MacMessageBubbleView: View {
                                     onQuoteInReply?(raw)
                                 }
                                 .help("Add the message as a quote in your draft")
+                            }
+                        }
+                        if let pin = attachmentSession.roomMessagePinTarget(for: message, in: target) {
+                            Button(pin.clearsPin ? "Unpin Message" : "Pin Message",
+                                   systemImage: pin.clearsPin ? "pin.slash" : "pin") {
+                                Task { await attachmentSession.applyRoomMessagePin(pin) }
                             }
                         }
                         if let actionContext {
@@ -2014,6 +2024,13 @@ struct MacMessageBubbleView: View {
                             )
                         }
                     }
+                    .accessibilityActions {
+                        if ReplyMarkdownDocument.canSave(message) {
+                            Button("Save as Markdown", action: saveReplyMarkdown)
+                        }
+                    }
+                    .replyMarkdownExporter(document: $replyMarkdownDocument)
+                    .onChange(of: target) { _, _ in replyMarkdownDocument = nil }
                 if let reference = MacSavedRecording(message: message, target: target) {
                     MacSavedRecordingRow(reference: reference)
                         .padding(.horizontal, isUser ? 11 : 13)
@@ -2113,6 +2130,11 @@ struct MacMessageBubbleView: View {
             toolName: message.tool?.name,
             toolDuration: duration
         )
+    }
+
+    private func saveReplyMarkdown() {
+        guard replyMarkdownDocument == nil else { return }
+        replyMarkdownDocument = ReplyMarkdownDocument(message: message)
     }
 
     private func copyToPasteboard(_ string: String) {

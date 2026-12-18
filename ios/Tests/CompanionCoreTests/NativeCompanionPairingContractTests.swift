@@ -444,6 +444,104 @@ struct NativeCompanionPairingContractTests {
         #expect(metadata.serverName == PairingFixture.serverName)
     }
 
+    @Test("Native Room pin PATCH is a paired, scoped write and publishes the committed Room", .timeLimit(.minutes(1)))
+    func pairedNativeRoomMessagePins() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        let room = Room(
+            id: "room-a", threadId: "room-thread", name: "Fixture", memberIds: [],
+            defaultResponder: .init(kind: "mentions"), bulletin: "", unread: false, createdAt: 1
+        )
+        try await db.insertNativeRoom(room)
+        try await db.saveNativeRoomMessage(.init(
+            id: "mine", threadId: room.threadId, role: "user", content: "Own message", createdAt: 1
+        ), roomId: room.id)
+        try await db.saveNativeRoomMessage(.init(
+            id: "replacement", threadId: room.threadId, role: "assistant", content: "New reply", createdAt: 2
+        ), roomId: room.id)
+        try await db.upsertThread(.init(id: "foreign-thread", title: "Foreign"))
+        try await db.insertMessage(.init(id: "foreign", threadId: "foreign-thread", role: "user", content: "Foreign message"))
+        var legacy = room
+        legacy.id = "legacy-room"
+        legacy.threadId = "foreign-thread"
+        legacy.supportsScopedMessagePins = true
+        try await db.upsertRoom(.init(
+            id: legacy.id, name: legacy.name, threadId: legacy.threadId, createdAt: 1,
+            rawJSON: String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self)
+        ))
+
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let paired = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let client = harness.client(token: paired.token)
+        let headers = ["Authorization": "Bearer \(paired.token)"]
+        func request(_ body: String, roomID: String = "room-a") -> CompanionHTTPRequest {
+            .init(method: "PATCH", path: "/api/groups/\(roomID)/message-pin", headers: headers, jsonString: body)
+        }
+        let pin = #"{"threadId":"room-thread","pinnedMessageId":"mine","expectedPinnedMessageId":null}"#
+        #expect(await server.handleRequest(request(pin)).statusCode == 404)
+        #expect(try await client.fleet(messages: 0).groups.allSatisfy { $0.supportsScopedMessagePins != true })
+        let broker = NativeCompanionChat(database: db, stop: { _, _ in
+            Issue.record("A pin must never stop a turn")
+        }, send: { _, _, _, _ in
+            Issue.record("A pin must never launch a turn")
+            return AsyncStream { $0.finish() }
+        })
+        #expect(await server.bindPairedChat(broker, for: db))
+        let fleet = try await client.fleet(messages: 1)
+        #expect(fleet.groups.first { $0.id == room.id }?.supportsScopedMessagePins == true)
+        #expect(fleet.groups.first { $0.id == legacy.id }?.supportsScopedMessagePins == nil)
+        #expect(await server.handleRequest(.init(
+            method: "PATCH", path: "/api/groups/room-a/message-pin", jsonString: pin
+        )).statusCode == 401)
+        for invalid in [
+            #"{"threadId":"room-thread","pinnedMessageId":null}"#,
+            #"{"threadId":"room-thread","pinnedMessageId":null,"expectedPinnedMessageId":null}"#,
+            #"{"threadId":"room-thread","pinnedMessageId":"mine","expectedPinnedMessageId":null,"name":"overwrite Room"}"#
+        ] {
+            #expect(await server.handleRequest(request(invalid)).statusCode == 400)
+        }
+        #expect(await server.handleRequest(request(
+            #"{"threadId":"foreign-thread","pinnedMessageId":"foreign","expectedPinnedMessageId":null}"#
+        )).statusCode == 409)
+        #expect(await server.handleRequest(request(
+            #"{"threadId":"room-thread","pinnedMessageId":"foreign","expectedPinnedMessageId":null}"#
+        )).statusCode == 404)
+        #expect(await server.handleRequest(request(
+            #"{"threadId":"foreign-thread","pinnedMessageId":"foreign","expectedPinnedMessageId":null}"#, roomID: legacy.id
+        )).statusCode == 404)
+
+        var frames = await server.subscribeSSE(deviceId: paired.device.id).makeAsyncIterator()
+        _ = await frames.next() // hello
+        func readRoom(_ encoded: String?) throws -> Room {
+            let raw = try #require(encoded)
+            var parser = SSEParser()
+            let event = try #require(raw.components(separatedBy: "\n").compactMap { parser.line($0) }.first)
+            guard case let .room(group) = try JSONDecoder().decode(Frame.self, from: Data(event.data.utf8))
+            else { throw SocketFixtureError.unexpectedFrame }
+            return group
+        }
+        try await client.setRoomMessagePin(id: room.id, threadId: room.threadId, pinnedMessageId: "mine", expectedPinnedMessageId: nil)
+        let pinned = try readRoom(await frames.next())
+        #expect(pinned.threadId == room.threadId)
+        #expect(pinned.pinnedMessageId == "mine")
+        try await db.setNativeRoomMessagePin(
+            roomId: room.id, threadId: room.threadId, pinnedMessageId: "replacement", expectedPinnedMessageId: "mine"
+        )
+        #expect(try readRoom(await frames.next()).pinnedMessageId == "replacement")
+        #expect(await server.handleRequest(request(
+            #"{"threadId":"room-thread","pinnedMessageId":null,"expectedPinnedMessageId":"mine"}"#
+        )).statusCode == 409)
+        try await client.setRoomMessagePin(id: room.id, threadId: room.threadId, pinnedMessageId: nil, expectedPinnedMessageId: "replacement")
+        #expect(try readRoom(await frames.next()).pinnedMessageId == nil)
+        #expect(await server.revokeDevice(id: paired.device.id))
+        #expect(await server.handleRequest(request(pin)).statusCode == 401)
+        #expect(try await db.loadNativeRoom(id: room.id)?.pinnedMessageId == nil)
+    }
+
     @Test("Paired and desktop profile edits preserve a working turn and retained conversation", .timeLimit(.minutes(1)))
     func pairedNativeBotProfile() async throws {
         let db = try DatabaseService(path: ":memory:")

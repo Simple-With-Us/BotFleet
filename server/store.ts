@@ -1554,6 +1554,41 @@ export class Store {
     return group;
   }
 
+  /** Change a pin only while the same conversation and displayed pin still own the action. */
+  setGroupMessagePin(
+    groupId: string, threadId: string, next: string | null, expected: string | null,
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    const group = this.group(groupId);
+    if (!group) return { ok: false, status: 404, error: "no such room" };
+    const task = this.activeGroupTask(groupId);
+    if (group.threadId !== threadId || (!group.dm && task?.threadId !== threadId)) {
+      return { ok: false, status: 409, error: "this room switched conversations — choose the message again" };
+    }
+    const previous = group.pinnedMessageId;
+    if ((previous ?? null) !== expected || (task && (task.pinnedMessageId ?? null) !== expected)) {
+      return { ok: false, status: 409, error: "this conversation’s pin changed — choose the message again" };
+    }
+    const selected = next ?? expected;
+    if (!this.activePath(threadId).some((message) =>
+      message.id === selected && message.kind === "text" && Boolean(message.text?.trim()),
+    )) return { ok: false, status: 404, error: "no such message in this conversation" };
+    if (this.groupsWritesRefused) {
+      logRefusedSave(GROUPS_FILE);
+      return { ok: false, status: 503, error: "room pins cannot be saved right now" };
+    }
+    group.pinnedMessageId = next ?? undefined;
+    if (task) task.pinnedMessageId = next ?? undefined;
+    try {
+      this.saveGroups();
+    } catch (error) {
+      group.pinnedMessageId = previous;
+      if (task) task.pinnedMessageId = previous;
+      throw error;
+    }
+    this.emit({ type: "group", groupId });
+    return { ok: true };
+  }
+
   /** A thread's durable record: DB rows plus any legacy JSON leftovers. */
   private deleteThreadRecord(threadId: string) {
     this.threads.delete(threadId);

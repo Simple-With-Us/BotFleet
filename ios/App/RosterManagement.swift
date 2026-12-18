@@ -114,7 +114,7 @@ struct PinnedMessageBanner: View {
     let chatName: String?
     let tint: Color
     let onJump: () -> Void
-    let onUnpin: () -> Void
+    let onUnpin: (() -> Void)?
 
     private var sender: String { BotOrganize.pinnedSender(message, chatName: chatName) }
     private var text: String { BotOrganize.pinnedText(message) }
@@ -146,15 +146,17 @@ struct PinnedMessageBanner: View {
             .accessibilityLabel("Pinned message from \(sender): \(text)")
             .accessibilityHint("Shows the message in the conversation")
 
-            Button(action: onUnpin) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.secondary)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+            if let onUnpin {
+                Button(action: onUnpin) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Unpin Message")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Unpin Message")
         }
         .padding(.leading, 10)
         .padding(.trailing, 4)

@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Loader2, RefreshCw, Search, TriangleAlert, X } from "lucide-react";
 import { api, CONNECTED_APPS_CHANGED, useStore } from "@/state/store";
 import { cn } from "@/lib/cn";
+import { isCompositionKey } from "@/lib/composition-key";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { productErrorHeadline } from "@/lib/product-error";
 import { readCachedInventory, writeCachedInventory } from "@/lib/connected-apps-cache";
@@ -477,7 +478,7 @@ export function PluginsPanel() {
 
     (dialog?.querySelector<HTMLElement>("input") ?? focusable()[0] ?? dialog)?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isCompositionKey(event)) {
         event.preventDefault();
         dispatch({ type: "togglePlugins", open: false });
         return;

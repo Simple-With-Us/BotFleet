@@ -892,6 +892,54 @@ public struct CompanionClient: Sendable {
         )
     }
 
+    /// Fetch the active path in its structured format so the Mac can apply
+    /// the same readable export projection on either host. Raw hosted data
+    /// and the server's filename are never written to disk.
+    public func exportConversation(
+        for target: MacComposerTarget, botName: String?, expectedLeafID: String? = nil,
+        format: NativeConversationTranscriptExport.Format
+    ) async throws -> TranscriptExport {
+        typealias ExportError = NativeConversationTranscriptExport.ExportError
+        let origin: URL
+        switch target.address.host {
+        case .thisMac(let value), .server(_, _, let value): origin = value
+        case .nativeThisMac: throw ExportError.unavailable
+        }
+        guard ConversationImage.isRouteID(target.threadId) else { throw ExportError.unavailable }
+        try Task.checkCancellation()
+        var request = try makeRequest("GET", "/api/threads/\(target.threadId)/export",
+                                      query: [URLQueryItem(name: "format", value: "json")])
+        guard let url = request.url, try HostOrigin(origin.absoluteString).contains(url) else {
+            throw SavedHostError.differentOrigin
+        }
+        request.timeoutInterval = 120
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        let (bytes, response) = try await session.bytes(for: request, delegate: NoRedirectPolicy())
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, http.url == url else { throw SavedHostError.differentOrigin }
+        guard http.statusCode == 200 else { throw ExportError.unavailable }
+        guard http.mimeType == "application/json", http.value(forHTTPHeaderField: "Content-Range") == nil else {
+            throw ExportError.incomplete
+        }
+        let maxBytes = 64 * 1_024 * 1_024
+        guard http.expectedContentLength <= Int64(maxBytes) else { throw ExportError.tooLarge }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < maxBytes else { throw ExportError.tooLarge }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        guard http.expectedContentLength < 0 || http.expectedContentLength == Int64(data.count) else {
+            throw ExportError.incomplete
+        }
+        return try await NativeConversationTranscriptExport.renderHosted(
+            data, threadId: target.threadId, botName: botName, expectedLeafID: expectedLeafID, format: format
+        )
+    }
+
     public func instances() async throws -> [Instance] {
         try await instanceList().instances
     }
@@ -1449,6 +1497,34 @@ public struct CompanionClient: Sendable {
         ).group
     }
 
+    public func setRoomMessagePin(id: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?) async throws {
+        guard BotOrganize.isMessageId(id), BotOrganize.isMessageId(threadId),
+              pinnedMessageId != nil || expectedPinnedMessageId != nil,
+              [pinnedMessageId, expectedPinnedMessageId].compactMap({ $0 }).allSatisfy(BotOrganize.isMessageId)
+        else { throw APIError.badURL }
+        struct PinUpdate: Encodable {
+            let threadId: String
+            let pinnedMessageId: String?
+            let expectedPinnedMessageId: String?
+
+            private enum CodingKeys: String, CodingKey { case threadId, pinnedMessageId, expectedPinnedMessageId }
+
+            func encode(to encoder: Encoder) throws {
+                var body = encoder.container(keyedBy: CodingKeys.self)
+                try body.encode(threadId, forKey: .threadId)
+                try body.encode(pinnedMessageId, forKey: .pinnedMessageId)
+                try body.encode(expectedPinnedMessageId, forKey: .expectedPinnedMessageId)
+            }
+        }
+        struct PinReceipt: Decodable { let ok: Bool }
+        let body = PinUpdate(threadId: threadId, pinnedMessageId: pinnedMessageId, expectedPinnedMessageId: expectedPinnedMessageId)
+        let receipt = try await send(
+            try makeRequest("PATCH", "/api/groups/\(id)/message-pin", encodedBody: body),
+            as: PinReceipt.self, followsRedirects: false
+        )
+        guard receipt.ok else { throw APIError.transport("The computer didn’t confirm the pin change.") }
+    }
+
     /// Archive, Restore, Pin, Mark As Unread, Make Chief Of Staff, Move To
     /// Section and Pin Message, through the desktop's bot PATCH.  The sidecar
     /// refuses any field `BotOrganizePatch` cannot encode, so nothing else
@@ -1925,11 +2001,18 @@ public struct CompanionClient: Sendable {
         return data
     }
 
-    private final class NoRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    private final class NoRedirectPolicy: NSObject, URLSessionDataDelegate {
         func urlSession(
             _ session: URLSession, task: URLSessionTask,
             willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
             completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, willCacheResponse proposedResponse: CachedURLResponse,
+            completionHandler: @escaping (CachedURLResponse?) -> Void
         ) {
             completionHandler(nil)
         }

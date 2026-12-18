@@ -1,5 +1,7 @@
 # BF-2515 Phase 6 Decommission Gate Audit
 
+**Historical audit, Nov 22, 2026.**  Read the placement counts, inventory status and owner-attended run conditions below as observations from the audit date.  Use [Placement And Ownership Evidence](placement.md) for the current gate and recorded evidence.
+
 Seat MM   audit, Nov 22 2026   read-only   no product change.
 
 Lane `minimax-bf2515-gate-audit`   branch `minimax/bf2515-gate-audit`   branched from `origin/main` at `ccd2a04c7`.   The integration tree at `$FLEET_CODE_ROOT/BotFleet` was not edited, and nothing was pushed, posted to Linear or Zulip, deleted, installed, started or stopped.

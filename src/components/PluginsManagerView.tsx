@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 
 import { cn } from "@/lib/cn";
+import { isCompositionKey } from "@/lib/composition-key";
 import { railAsideClass } from "@/lib/layout-rails";
 import {
   PLUGINS_HELP_URL,
@@ -212,7 +213,7 @@ export function PluginsManagerView({ onClose }: { onClose?: () => void }) {
   useEffect(() => {
     if (!onClose) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isCompositionKey(event)) {
         event.preventDefault();
         onClose();
       }
