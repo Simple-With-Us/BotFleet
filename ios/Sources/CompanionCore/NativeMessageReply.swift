@@ -64,6 +64,7 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
         else { return false }
         return !state.isConversationActionIdle(for: bot) || bot.inflightThreadId != nil
             || state.streaming[threadID]?.isEmpty == false || state.reasoning[threadID]?.isEmpty == false
+            || state.transcript(forThread: threadID).contains { $0.card?.isPending == true }
     }
 
     public func isCurrent(bot: Bot, state: CompanionState) -> Bool {
@@ -121,6 +122,7 @@ public struct NativeMessageReply: Identifiable, Hashable, Sendable {
             var persisted: [String: Message] = [:]
             var latest: Message?
             for row in state.transcript(forThread: threadID) {
+                // A pending card still owns this turn, even if it is only a window projection.
                 guard row.card?.isPending != true else { return }
                 if Self.isWindowProjection(row) { continue }
                 guard row.at.isFinite, ScopedConversationActions.isID(row.id), row.queued != true,

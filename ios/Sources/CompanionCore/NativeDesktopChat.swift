@@ -507,6 +507,8 @@ public struct NativeDesktopChat: Sendable {
             events = try await NativeCodexPresetScope.$current.withValue(scope) {
                 try await service.sendFromMacWindow(reply: request, foreground: runtime.foregroundChat)
             }
+        } catch EngineDriverError.protocolError(code: "invalid_user_message_id", message: _) {
+            throw NativeDesktopChatError.threadNotOwned(threadId: threadId)
         } catch EngineDriverError.protocolError(code: "duplicate_user_message_id", message: _) {
             // A second caller may reach the insert after the first one finished.
             // Acknowledge only the same durable receipt and never run it again.
