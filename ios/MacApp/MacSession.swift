@@ -252,6 +252,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     // Phase 3: Voice, System Integration, Streaming Transcript & Settings Routing
     @Published public var voiceState: MacVoiceCaptureState = .idle
     @Published public var voiceRouteBanner: String?
+    @Published var messagePlaybackSpeed = MessagePlaybackSpeed.load() {
+        didSet { messagePlaybackSpeed.save() }
+    }
     @Published public var activeSettingsSection: MacSettingsSection = .general
     @Published public var allBotsPaused: Bool = false
     /// Published model windows, keyed by instance and model.  Empty until a
