@@ -6,9 +6,28 @@ public enum HostedRoomChange: Sendable {
     case rename(String)
     case responder(GroupResponder)
 
+    // ECMAScript String.trim includes the byte order mark and excludes U+0085.
+    private static let nameBoundary = CharacterSet(
+        charactersIn: "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D} \u{00A0}\u{1680}" +
+            "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}" +
+            "\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
+    )
+
+    public static func trimmedName(_ value: String) -> String {
+        value.trimmingCharacters(in: nameBoundary)
+    }
+
+    private static func validID(_ value: String) -> Bool {
+        value.utf8.count <= 128 && BotOrganize.isMessageId(value)
+    }
+
+    public static func canEdit(in room: Room) -> Bool {
+        isAvailable(in: room) && !room.isWorking && room.roomEditsBlocked != true
+    }
+
     public static func isAvailable(in room: Room) -> Bool {
         room.supportsScopedRoomEdits == true && !room.isBotToBot &&
-            BotOrganize.isMessageId(room.id) && BotOrganize.isMessageId(room.threadId) &&
+            validID(room.id) && validID(room.threadId) &&
             room.createdAt.isFinite
     }
 
@@ -62,19 +81,23 @@ public enum HostedRoomChange: Sendable {
     }
 
     func payload(for room: Room) throws -> Payload {
-        guard Self.isAvailable(in: room), !room.isWorking else {
+        guard Self.canEdit(in: room) else {
             throw APIError.transport("This Room can’t be edited right now.")
         }
         var body = Payload(threadId: room.threadId, createdAt: room.createdAt)
         switch self {
         case .rename(let name):
             guard !name.isEmpty, name.utf16.count <= 100, !name.utf8.contains(0),
-                  name == name.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                  name.utf8.elementsEqual(Self.trimmedName(name).utf8) else {
                 throw APIError.transport("Use a Room name of 1 to 100 characters.")
             }
             body.expectedName = room.name
             body.name = name
         case .responder(let choice):
+            guard room.memberIds.allSatisfy(Self.validID),
+                  room.defaultResponder.botId.map(Self.validID) != false else {
+                throw APIError.transport("Refresh the Room to check its members.")
+            }
             switch (choice.kind, choice.botId) {
             case ("everyone", nil), ("mentions", nil): break
             case ("member", let id?) where room.memberIds.contains(where: { $0.utf8.elementsEqual(id.utf8) }): break
