@@ -1395,7 +1395,25 @@ export class RoutineManager {
     const run = this.individualRun(id);
     if (!run || run.status !== "queued") return null;
     // Never interrupt the old thread ID a requeued run can still carry.
-    this.markRunCancelled(run);
+    return this.commitSelectedCancellation(run);
+  }
+
+  cancelSelectedActiveRun(id: string, botId: string, threadId: string): RoutineRun | null {
+    const run = this.individualRun(id);
+    if (!run || run.botId !== botId || run.threadId !== threadId ||
+        (run.status !== "running" && run.status !== "waiting")) return null;
+    return this.commitSelectedCancellation(run);
+  }
+
+  private commitSelectedCancellation(run: RoutineRun): RoutineRun {
+    if (this.writesRefused) throw new Error("Routine history cannot be saved");
+    const checkInId = run.sentryCheckInId;
+    this.commitMutation(() => {
+      this.setRunCancelled(run);
+      if (checkInId) this.stageCheckInClose(run, checkInId, false);
+    });
+    this.emitRun(run);
+    if (checkInId) this.sendCheckInClose(run, checkInId, false);
     queueMicrotask(() => void this.tick());
     return structuredClone(run);
   }
@@ -1429,11 +1447,15 @@ export class RoutineManager {
     return true;
   }
 
-  private markRunCancelled(run: RoutineRun): void {
+  private setRunCancelled(run: RoutineRun): void {
     this.leaveQueued(run, "cancelled");
     run.outcomeCode = "cancelled";
     run.failurePhase = "lifecycle";
     run.finishedAt = this.now();
+  }
+
+  private markRunCancelled(run: RoutineRun): void {
+    this.setRunCancelled(run);
     this.save();
     this.emitRun(run);
     // The later turn.completed cannot close the check-in: handleRuntimeEvent
@@ -2231,20 +2253,28 @@ export class RoutineManager {
     this.options.onRunFailed?.({ ...run });
   }
 
-  private closeCheckIn(run: RoutineRun, checkInId: string, ok: boolean): void {
-    const canonical = this.runs.find((r) => r.id === run.id) ?? run;
-    canonical.pendingClose = {
+  private stageCheckInClose(run: RoutineRun, checkInId: string, ok: boolean): void {
+    run.pendingClose = {
       status: ok ? "ok" : "error",
-      attempts: canonical.pendingClose?.attempts ?? 0,
+      attempts: run.pendingClose?.attempts ?? 0,
       checkInId,
     };
+  }
+
+  private closeCheckIn(run: RoutineRun, checkInId: string, ok: boolean): void {
+    const canonical = this.runs.find((r) => r.id === run.id) ?? run;
+    this.stageCheckInClose(canonical, checkInId, ok);
     if (run !== canonical) {
       run.pendingClose = canonical.pendingClose;
     }
     this.save();
     this.flushNow();
-    this.options.checkInFinish?.(canonical, checkInId, ok, (delivered) => {
-      this.onCheckInSettled(canonical.id, delivered);
+    this.sendCheckInClose(canonical, checkInId, ok);
+  }
+
+  private sendCheckInClose(run: RoutineRun, checkInId: string, ok: boolean): void {
+    this.options.checkInFinish?.(run, checkInId, ok, (delivered) => {
+      this.onCheckInSettled(run.id, delivered);
     });
   }
 
@@ -2382,6 +2412,7 @@ export class RoutineManager {
       routines: this.routines.map((routine) => ({ ...routine, schedule: { ...routine.schedule } })),
       runs: this.runs.map((run) => ({ ...run, denials: run.denials ? [...run.denials] : undefined })),
       receipts: this.routineRequestReceipts.map((receipt) => ({ ...receipt })),
+      holdBuckets: new Map(this.publishedHoldBuckets),
     };
     try {
       mutate();
@@ -2391,6 +2422,8 @@ export class RoutineManager {
       this.routines = before.routines;
       this.runs = before.runs;
       this.routineRequestReceipts = before.receipts;
+      this.publishedHoldBuckets.clear();
+      for (const [id, bucket] of before.holdBuckets) this.publishedHoldBuckets.set(id, bucket);
       throw error;
     }
   }

@@ -4250,7 +4250,17 @@ async function interruptBotThread(
     if (expectedRoutineRunId !== undefined && (busyGroup || routineRunId !== expectedRoutineRunId)) {
       return { ok: false, status: 409, error: "This routine no longer owns the active turn." };
     }
-    if (routineRunId && routines?.cancelRunForScopedStop(routineRunId, bot.id, threadId)) cancelledRuns = 1;
+    if (expectedRoutineRunId !== undefined) {
+      // The Box adapter can interrupt only an entire computer.
+      // Its acknowledgement
+      // does not establish that the selected prompt alone was stopped.
+      if (hasSession && instance?.driverKind === "boxAgent") {
+        return { ok: false, status: 409, error: "This provider cannot stop one selected run." };
+      }
+      if (routines?.cancelSelectedActiveRun(expectedRoutineRunId, bot.id, threadId)) cancelledRuns = 1;
+    } else if (routineRunId && routines?.cancelRunForScopedStop(routineRunId, bot.id, threadId)) {
+      cancelledRuns = 1;
+    }
     if (expectedRoutineRunId !== undefined && cancelledRuns !== 1) {
       return { ok: false, status: 409, error: "The selected run is no longer active." };
     }
@@ -15004,7 +15014,12 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 409, { error: "The run changed or shares work with another run.\u00A0 Refresh the run history." });
       }
       if (current.status === "queued") {
-        const run = manager.cancelSelectedQueuedRun(current.id);
+        let run;
+        try {
+          run = manager.cancelSelectedQueuedRun(current.id);
+        } catch {
+          return json(res, 503, { error: "The host could not confirm the cancellation.\u00A0 Refresh run history." });
+        }
         return run ? json(res, 200, { run }) : json(res, 409, { error: "The run left the queue." });
       }
       const bot = store.bot(current.botId);
