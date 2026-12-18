@@ -11,6 +11,7 @@ export type ConfirmDialogProps = {
    *  "are you sure".  Sits between Cancel and Confirm. */
   altLabel?: string;
   destructive?: boolean;
+  focusCancel?: boolean;
   busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -26,6 +27,7 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   altLabel,
   destructive = true,
+  focusCancel = false,
   busy = false,
   onCancel,
   onConfirm,
@@ -33,13 +35,14 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const confirmRef = useRef<HTMLButtonElement>(null);
   const altRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   // Escape and the Cancel button mean "leave everything as it is", which is
   // exactly right for a question with a third answer — so the third button is
   // never the Cancel slot.  It gets its own action instead.
   const hasAlt = altLabel !== undefined && onAlt !== undefined;
   // Three ways out means Enter should do the reversible one.  Without an alt
   // this is the confirm button, so every two-button caller is unchanged.
-  const initialFocus = hasAlt ? altRef : confirmRef;
+  const initialFocus = focusCancel ? cancelRef : hasAlt ? altRef : confirmRef;
   // Callers pass an inline `onCancel`, so its identity changes every render.
   // Held in a ref so the key handler always calls the current one while the
   // focus effect below stays keyed to the dialog, not to the callback: this
@@ -88,6 +91,7 @@ export function ConfirmDialog({
         </div>
         <div className="mt-4 flex flex-wrap justify-end gap-2">
           <button
+            ref={cancelRef}
             type="button"
             disabled={busy}
             onClick={onCancel}

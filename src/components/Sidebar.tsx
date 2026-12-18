@@ -69,6 +69,7 @@ import {
 
 import { BotAvatar, InitialsAvatar } from "./Avatar";
 import { BotOffBadge } from "./BotOffBadge";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { MergeAllThreadsDialog } from "./MergeAllThreadsDialog";
 import { ProviderMark } from "./ProviderIcons";
 import { stateForBot } from "@/lib/mascot";
@@ -1757,6 +1758,13 @@ function SectionPicker({
   );
 }
 
+function botArchiveHint(bot: Bot, roster: readonly Bot[]): string | undefined {
+  if (bot.hidden) return "This bot is already archived";
+  if (bot.chiefOfStaff) return "Choose another Chief of Staff first";
+  if (!roster.some((candidate) => candidate.id !== bot.id && !candidate.hidden)) return "Keep at least one active bot";
+  return undefined;
+}
+
 // Exported for tests/e2e/sidebar-menu-hover.visual.spec.ts, which mounts the
 // real menu so a change to the hover fill cannot silently regress.
 export function BotContextMenu({
@@ -1773,9 +1781,17 @@ export function BotContextMenu({
   onMergeAll: (botId: string) => void;
 }) {
   const { state, dispatch } = useStore();
+  const [deleteTarget, setDeleteTarget] = useState<Pick<Bot, "id" | "name" | "createdAt"> | null>(null);
   const bot = state.bots.find((b) => b.id === menu.botId);
+  const currentDeleteTarget = deleteTarget && bot && !bot.hidden && deleteTarget.id === bot.id
+    && deleteTarget.name === bot.name && deleteTarget.createdAt === bot.createdAt ? bot : null;
 
   useEffect(() => {
+    if (deleteTarget && !currentDeleteTarget) onClose();
+  }, [deleteTarget, currentDeleteTarget, onClose]);
+
+  useEffect(() => {
+    if (deleteTarget) return;
     const onDown = (e: MouseEvent) => {
       if (!(e.target instanceof Element) || !e.target.closest("[data-bot-menu]")) onClose();
     };
@@ -1788,20 +1804,43 @@ export function BotContextMenu({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("blur", onClose);
     };
-  }, [onClose]);
+  }, [deleteTarget, onClose]);
 
-  if (!bot) return null;
+  if (deleteTarget) {
+    if (!currentDeleteTarget) return null;
+    const archiveAllowed = botArchiveHint(currentDeleteTarget, state.bots) === undefined;
+    const dismiss = () => {
+      setDeleteTarget(null);
+      onClose();
+    };
+    return createPortal(
+      <ConfirmDialog
+        open
+        title={`Delete ${currentDeleteTarget.name}?`}
+        body={"This permanently deletes the bot, all its conversations, and its workspace.\u00A0 This cannot be undone."}
+        confirmLabel="Delete Permanently"
+        focusCancel
+        onCancel={dismiss}
+        onConfirm={() => {
+          dismiss();
+          dispatch({ type: "deleteBot", botId: currentDeleteTarget.id });
+        }}
+        altLabel={archiveAllowed ? "Archive Instead" : undefined}
+        onAlt={archiveAllowed ? () => {
+          dismiss();
+          onArchive(currentDeleteTarget);
+        } : undefined}
+      />,
+      document.body,
+    );
+  }
+
+  if (!bot || bot.hidden) return null;
   const engine = state.instances.find((instance) => instance.instanceId === bot.modelSelection.instanceId);
   const canCoordinate = engine?.capabilities?.agentsMcp === true;
-  const visibleBotCount = state.bots.filter((candidate) => !candidate.hidden).length;
   const threadCount = bot.tasks?.length ?? 0;
   const hasArchivedThreads = bot.tasks?.some((task) => isThreadArchived(task.archivedAt));
-  const archiveBlocked = Boolean(bot.chiefOfStaff) || visibleBotCount <= 1;
-  const archiveHint = bot.chiefOfStaff
-    ? "Choose another Chief of Staff first"
-    : visibleBotCount <= 1
-      ? "Keep at least one active bot"
-      : undefined;
+  const archiveHint = botArchiveHint(bot, state.bots);
   // keep the menu on-screen near the click
   const top = Math.max(8, Math.min(menu.y, window.innerHeight - 380));
   const left = Math.min(menu.x, window.innerWidth - 240);
@@ -1810,14 +1849,14 @@ export function BotContextMenu({
     icon: React.ReactNode,
     label: string,
     onClick?: () => void,
-    opts?: { danger?: boolean; disabled?: boolean; hint?: string; testId?: string },
+    opts?: { danger?: boolean; disabled?: boolean; hint?: string; testId?: string; opensConfirmation?: boolean },
   ) => (
     <button
       key={label}
       disabled={opts?.disabled}
       onClick={() => {
         onClick?.();
-        onClose();
+        if (!opts?.opensConfirmation) onClose();
       }}
       title={opts?.hint}
       data-testid={opts?.testId}
@@ -1896,13 +1935,15 @@ export function BotContextMenu({
           "Archive",
           () => onArchive(bot),
           {
-            disabled: archiveBlocked,
+            disabled: archiveHint !== undefined,
             hint: archiveHint,
             testId: "bot-menu-item-archive",
           },
         ),
-        item(<Trash2 size={16} />, "Delete", () => dispatch({ type: "deleteBot", botId: bot.id }), {
+        item(<Trash2 size={16} />, "Delete…", () => setDeleteTarget({ id: bot.id, name: bot.name, createdAt: bot.createdAt }), {
           danger: true,
+          opensConfirmation: true,
+          testId: "bot-menu-item-delete",
         }),
       ]}
     </div>
@@ -2663,8 +2704,9 @@ export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void 
   };
 
   const archiveBot = async (bot: Bot) => {
+    const current = state.bots.find((candidate) => candidate.id === bot.id);
+    if (!current || botArchiveHint(current, state.bots)) return;
     const activeBots = state.bots.filter((candidate) => !candidate.hidden);
-    if (bot.chiefOfStaff || activeBots.length <= 1) return;
     setTeamFeedback(null);
     try {
       const response = await api(`/api/bots/${bot.id}`, {

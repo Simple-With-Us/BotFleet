@@ -202,7 +202,10 @@ describe("Settings rail search field", () => {
       const tree = SettingsNav(props({ query, onClearQuery, onEscapeEmpty }));
       const [input] = findAll(tree, (element) => element.type === "input");
       const stopPropagation = vi.fn();
-      (input!.props.onKeyDown as (event: { key: string; stopPropagation: () => void }) => void)({ key: "Escape", stopPropagation });
+      const onKeyDown = input?.props.onKeyDown;
+      if (onKeyDown instanceof Function) {
+        onKeyDown({ key: "Escape", nativeEvent: { isComposing: false, keyCode: 27 }, stopPropagation });
+      }
       expect(stopPropagation).toHaveBeenCalledOnce();
     };
     press("vps");
