@@ -97,6 +97,23 @@ public actor CodexAppServerRunner: EngineDriver {
             throw EngineDriverError.turnAlreadyActive(threadId: input.threadId)
         }
 
+        let requiredModel: String?
+        if input.requiresConfirmedModel {
+            guard input.resumeSessionId == nil else {
+                throw EngineDriverError.protocolError(
+                    code: "backup_resume_unsupported", message: "A Codex backup requires a new provider thread"
+                )
+            }
+            guard let modelId = input.modelId, !modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw EngineDriverError.protocolError(
+                    code: "backup_model_required", message: "A Codex backup requires an explicit model"
+                )
+            }
+            requiredModel = modelId
+        } else {
+            requiredModel = nil
+        }
+
         let spec = Self.buildSpawnSpec(executable: executable, input: input)
         let questionScope = NativeCodexPresetScope.current.flatMap {
             $0.generation != nil && $0.attempt != nil && $0.matches(input) ? $0 : nil
@@ -182,6 +199,11 @@ public actor CodexAppServerRunner: EngineDriver {
                         method: "thread/start",
                         params: startParams
                     )
+                    if let requiredModel, (started["model"] as? String)?.utf8.elementsEqual(requiredModel.utf8) != true {
+                        throw EngineDriverError.protocolError(
+                            code: "backup_model_unconfirmed", message: "Codex did not confirm the requested backup model"
+                        )
+                    }
                     let threadObj = started["thread"] as? [String: Any]
                     guard let id = (threadObj?["id"] as? String) ?? (started["threadId"] as? String), !id.isEmpty else {
                         throw EngineDriverError.protocolError(code: "missing_thread_id", message: "thread/start returned no thread id")
@@ -194,18 +216,14 @@ public actor CodexAppServerRunner: EngineDriver {
                 continuation.yield(.sessionStarted(sessionId: codexThreadId))
 
                 // 3. Kick off the turn and await `turn/completed` notification.
-                _ = try await coordinator.sendRequest(
-                    method: "turn/start",
-                    params: [
-                        "threadId": codexThreadId,
-                        "input": [
-                            [
-                                "type": "text",
-                                "text": input.prompt
-                            ]
-                        ]
-                    ]
-                )
+                var turnParams: [String: Any] = [
+                    "threadId": codexThreadId,
+                    "input": [["type": "text", "text": input.prompt]]
+                ]
+                if let requiredModel {
+                    turnParams["model"] = requiredModel
+                }
+                _ = try await coordinator.sendRequest(method: "turn/start", params: turnParams)
 
                 await coordinator.waitForTurnCompletion()
             } catch let error as EngineDriverError {

@@ -81,7 +81,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var state: CompanionState = CompanionState() {
         didSet {
             reconcileViewedThreadPick()
-            reconcileComposerCapture()
+            reconcileComposerSelection()
             invalidateSkillReview()
             invalidateConversationSave()
         }
@@ -95,14 +95,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var selection: SidebarSelection? {
         didSet {
             reconcileWaitingThreadPin()
-            reconcileComposerCapture()
+            reconcileComposerSelection()
             invalidateSkillReview()
             invalidateConversationSave()
         }
     }
     @Published public var selectedThreadId: String? {
         didSet {
-            reconcileComposerCapture()
+            reconcileComposerSelection()
             invalidateSkillReview()
             invalidateConversationSave()
         }
@@ -142,6 +142,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     @Published public var conversationActionErrorMessage: String?
     @Published private var composerDrafts = MacComposerDrafts()
     private var composerHost: MacComposerHost?
+    private var previousComposerTarget: ComposerTarget?
+    private(set) var composerNavigationRevision = UUID()
+    @Published private(set) var nativeBackupSendError: String?
     private let nativeAttachmentStore: NativeMacChatAttachmentStore
     private var uncertainNativeAttachmentSends: [MacComposerDraftAddress: NativeAttachmentAttempt] = [:]
     @Published public private(set) var host: String = "127.0.0.1"
@@ -927,6 +930,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
     func setComposerText(_ text: String, for target: ComposerTarget) {
         guard composerTarget == target, !text.utf8.elementsEqual(composerDraft(for: target).text.utf8) else { return }
         composerDrafts.update(target, whileCurrent: composerTarget) { $0.text = text }
+        if nativeBackupSendError != nil { nativeBackupSendError = nil }
     }
 
     func composerSubmission(for target: ComposerTarget) -> MacComposerSubmission? {
@@ -1437,8 +1441,14 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         voiceRouteBanner = voiceEngine.routeBanner
     }
 
-    private func reconcileComposerCapture() {
-        guard let target = composerVoiceTarget, target != composerTarget else { return }
+    private func reconcileComposerSelection() {
+        let current = composerTarget
+        if current != previousComposerTarget {
+            previousComposerTarget = current
+            composerNavigationRevision = UUID()
+            if nativeBackupSendError != nil { nativeBackupSendError = nil }
+        }
+        guard let target = composerVoiceTarget, target != current else { return }
         composerCapture = nil
         composerVoiceTarget = nil
         lastDictatedDraft = nil
@@ -3265,7 +3275,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         state.hydrateJobs([])
         invalidateConversationSave()
         skillReview = nil
-        reconcileComposerCapture()
+        reconcileComposerSelection()
         applySidebarPreferences(MacSidebarPreferences())
         busySendDefault = nil
         busySendConfigLoaded = false
@@ -3850,10 +3860,85 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         }
     }
 
+    private struct NativeBackupSend {
+        let choice: NativeMacModelBackup
+        let navigationRevision: UUID
+    }
+
+    func availableNativeBackupChoices(for submission: MacComposerSubmission) -> [NativeMacModelBackup] {
+        guard canSubmitMessage, !isNativeBackupSendBusy(for: submission.target) else { return [] }
+        return nativeBackupChoices(for: submission)
+    }
+
+    private func nativeBackupChoices(for submission: MacComposerSubmission) -> [NativeMacModelBackup] {
+        let target = submission.target
+        guard shownHost == .thisMac, isNativeConnection, nativeChat != nil,
+              status.isConnected, target.address.host == .nativeThisMac, composerTarget == target,
+              !isNativeComposerArchived,
+              submission.matchesDraft(of: composerDrafts.submission(to: target)),
+              case .bot(let botId) = target.destination, let bot = activeBot, !bot.isOff,
+              bot.id.utf8.elementsEqual(botId.utf8), bot.threadId.utf8.elementsEqual(target.threadId.utf8),
+              submission.attachments.isEmpty, uncertainNativeAttachmentSends[target.address] == nil,
+              MacConversationSkillReview.command(in: submission.text) == nil else { return [] }
+        let text = submission.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.lowercased() != SideQuestionCommand.word,
+              SideQuestionCommand.question(in: text) == nil else { return [] }
+        if text.contains("<attached-") {
+            let attachments = ChatAttachments.split(text)
+            guard attachments.images.isEmpty, attachments.files.isEmpty else { return [] }
+        }
+        return NativeMacModelBackup.choices(for: bot, threadID: target.threadId)
+    }
+
+    private func isNativeBackupSendBusy(for target: ComposerTarget) -> Bool {
+        activeBot?.busy == true || activeNativeTurnThreadId != nil || hasActiveTurnOnScreen
+            || shouldQueueNativeComposer(for: target)
+    }
+
+    private func reportNativeBackupSendFailure(_ reason: String) -> Bool {
+        let message = "Could not send with a backup.\u{00A0} \(reason)"
+        if composerTarget != nil {
+            nativeBackupSendError = message
+        } else {
+            fleetActionErrorMessage = message
+        }
+        return false
+    }
+
+    private func canSendNativeBackup(
+        _ backup: NativeBackupSend, for submission: MacComposerSubmission, engineBusy: Bool = false
+    ) -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard backup.navigationRevision == composerNavigationRevision,
+              nativeBackupChoices(for: submission).contains(backup.choice) else {
+            return reportNativeBackupSendFailure("The conversation, draft or available models changed.\u{00A0} Your draft was kept.")
+        }
+        guard !engineBusy, !isNativeBackupSendBusy(for: submission.target) else {
+            return reportNativeBackupSendFailure("Wait for the current or queued turn to finish.\u{00A0} Your draft was kept.")
+        }
+        return true
+    }
+
+    func sendMessageWithBackup(
+        _ submission: MacComposerSubmission, backup: NativeMacModelBackup, navigationRevision: UUID
+    ) async -> Bool {
+        let backupSend = NativeBackupSend(choice: backup, navigationRevision: navigationRevision)
+        guard canSendNativeBackup(backupSend, for: submission) else { return false }
+        guard canSubmitMessage, let nativeChat,
+              composerDrafts.beginSend(submission, whileCurrent: composerTarget) else {
+            return reportNativeBackupSendFailure("Wait for the current send to finish.\u{00A0} Your draft was kept.")
+        }
+        if nativeBackupSendError != nil { nativeBackupSendError = nil }
+        defer { composerDrafts.finishSend(submission) }
+        return await sendNative(submission, chat: nativeChat, backup: backupSend)
+    }
+
     /// Runs one message as a native turn and folds its frames into the
     /// window as they come.  Returns once the turn has started; the reply
     /// keeps streaming after that, like a harness reply does.
-    private func sendNative(_ submission: MacComposerSubmission, chat: NativeDesktopChat) async -> Bool {
+    private func sendNative(
+        _ submission: MacComposerSubmission, chat: NativeDesktopChat, backup: NativeBackupSend? = nil
+    ) async -> Bool {
         let target = submission.target
         guard isCurrentSend(submission) else { return false }
         let threadId = target.threadId
@@ -3863,7 +3948,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             if connectionGeneration == generation { isSending = false }
         }
 
-        if let prior = uncertainNativeAttachmentSends[target.address] {
+        if backup == nil, let prior = uncertainNativeAttachmentSends[target.address] {
             guard let stored = try? await chat.hasStoredAttachmentPrompt(prior.prompt, threadId: threadId) else {
                 composerDrafts.update(target, whileCurrent: composerTarget) {
                     $0.attachmentError = "This Mac couldn’t confirm the prior send.\u{00A0} Your draft is still here."
@@ -3882,16 +3967,24 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
         let attempt: NativeAttachmentAttempt?
         do {
             try await requireNativeWritableThread(target, chat: chat)
-            guard isCurrentSend(submission) else { return false }
-            if submission.attachments.isEmpty {
+            if let backup {
+                let busy = await chat.isBusy(botId: backup.choice.botID)
+                guard canSendNativeBackup(backup, for: submission, engineBusy: busy) else { return false }
+                attempt = nil
+            } else if submission.attachments.isEmpty {
                 attempt = nil
             } else {
+                guard isCurrentSend(submission) else { return false }
                 let batch = try await nativeAttachmentStore.save(submission.attachments)
                 let prompt = ChatAttachments.composeMessage(text: submission.text, attachments: batch.attachments)
                 attempt = NativeAttachmentAttempt(submission: submission, prompt: prompt, batch: batch)
             }
         } catch {
             if !Task.isCancelled {
+                if let backup {
+                    guard canSendNativeBackup(backup, for: submission) else { return false }
+                    return reportNativeBackupSendFailure(error.localizedDescription)
+                }
                 composerDrafts.update(target, whileCurrent: composerTarget) { $0.attachmentError = error.localizedDescription }
             }
             return false
@@ -3910,7 +4003,9 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             case .bot(let botId):
                 let questions = NativeMacPresetQuestions()
                 presetQuestions = questions
-                frames = try await chat.sendFromMacWindow(botId: botId, threadId: threadId, text: prompt, presetQuestions: questions)
+                frames = try await chat.sendFromMacWindow(
+                    botId: botId, threadId: threadId, text: prompt, presetQuestions: questions, backup: backup?.choice
+                )
                 roomTurn = nil
             case .room(let roomId):
                 let round = try await chat.sendFromMacWindow(roomId: roomId, threadId: threadId, text: prompt)
@@ -3935,8 +4030,17 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
                     await nativeAttachmentStore.discard(attempt.batch)
                 }
             }
-            if case .turnAlreadyActive? = error as? NativeDesktopChatError, nativeQueueBotID(for: target) != nil {
-                return await enqueueNativeSend(submission)
+            if backup != nil, !Task.isCancelled,
+               connectionGeneration != generation || composerTarget != target {
+                return reportNativeBackupSendFailure("The conversation changed while starting the message.\u{00A0} Your draft was kept.")
+            }
+            if case .turnAlreadyActive? = error as? NativeDesktopChatError {
+                if backup != nil, connectionGeneration == generation, !Task.isCancelled {
+                    return reportNativeBackupSendFailure("Wait for the current turn to finish.\u{00A0} Your draft was kept.")
+                }
+                if backup == nil, nativeQueueBotID(for: target) != nil {
+                    return await enqueueNativeSend(submission)
+                }
             }
             guard connectionGeneration == generation, !Task.isCancelled else { return storedDraft }
             // A refused send stores a plain line in the conversation.  Show
@@ -3945,6 +4049,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
             guard connectionGeneration == generation, !Task.isCancelled else { return storedDraft }
             for settled in stored { state.apply(settled) }
             if composerTarget == target {
+                if backup != nil { return reportNativeBackupSendFailure(error.localizedDescription) }
                 fleetActionErrorMessage = storedDraft
                     ? "The message was saved, but the reply didn’t start.\u{00A0} \(error.localizedDescription)"
                     : "Could not send the message.\u{00A0} \(error.localizedDescription)"
@@ -4277,6 +4382,7 @@ public final class MacSession: ObservableObject, MacSessionSourceProtocol {
               canSubmitMessage, isCurrentSend(submission),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments,
               composerDrafts.beginSend(submission, whileCurrent: composerTarget) else { return false }
+        if nativeBackupSendError != nil { nativeBackupSendError = nil }
         defer { composerDrafts.finishSend(submission) }
         if target.address.host == .nativeThisMac {
             guard MacWindowConnectionPlan(route: shownHost).allowsNativeChat, let nativeChat else { return false }
