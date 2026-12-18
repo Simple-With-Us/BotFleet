@@ -31,6 +31,7 @@ import {
 import { formatTokens, formatUsd } from "@/lib/usage";
 import {
   api,
+  canStopBotTurn,
   useStore,
   useStreaming,
   formatTime,
@@ -1663,9 +1664,9 @@ export function ChatView({ bot: originalBot, explicitThreadId }: { bot: Bot; exp
           )}
           {/* Background jobs, left of Stop.  Stop ends the turn, never a job. */}
           {!archived && <JobsMenu threadId={bot.threadId} helperCount={helperCount} />}
-          {!archived && bot.busy && (
+          {canStopBotTurn(state, bot.id, bot.threadId) && (
             <button
-              onClick={() => dispatch({ type: "interrupt", botId: bot.id })}
+              onClick={() => dispatch({ type: "interruptTurn", botId: bot.id, threadId: bot.threadId })}
               className={cn(
                 "flex items-center gap-1.5 rounded-full border border-hairline/40 bg-raised/60 px-2.5 py-1 text-[13px] text-ink-secondary hover:bg-raised hover:text-ink",
                 COMPACT_BUBBLE,
