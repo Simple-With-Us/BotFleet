@@ -136,6 +136,7 @@ import { loadHostId } from "./host-id.ts";
 import { createHostResourcesResponder } from "./host-resources.ts";
 import { placementIdentityResponse } from "./placement-identity.ts";
 import { createWorkerRequestBoundary, privateWorkerAuthorizationSource } from "./placement-worker-auth.ts";
+import { HOST_ID_PATTERN } from "../shared/placement.ts";
 import { classifyWorkerRequest } from "../shared/placement-worker-http.mjs";
 import { openRollbackPlacementAuthority, PLACEMENT_ROLLBACK_REFUSAL } from "./placement-readonly.ts";
 import { PlacementLeaseService, placementLeaseRoute, PLACEMENT_LEASE_ACTIONS, type PlacementLeaseAction } from "./placement-leases.ts";
@@ -12956,6 +12957,20 @@ function ttsProviderClaim(body: Record<string, unknown>): TtsProviderClaim {
   return known ? {} : { error: `tts.provider must be one of: ${TTS_PROVIDERS.join(", ")}` };
 }
 
+const jobStopBody = z.object({
+  expectedJob: z.object({
+    id: z.string().regex(JOB_ID_PATTERN),
+    botId: z.string().min(1).max(128),
+    threadId: z.string().min(1).max(128),
+    label: z.string(),
+    startedAt: z.number().finite().positive(),
+    controllerHostId: z.string().regex(HOST_ID_PATTERN).optional(),
+    host: z.string().regex(HOST_ID_PATTERN).optional(),
+    leaseId: z.string().min(1).max(512).optional(),
+    epoch: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  }).strict().optional(),
+}).strict();
+
 function readBody(req: IncomingMessage, maxBytes = 1_000_000): Promise<any> {
   return new Promise((resolve, reject) => {
     // Buffer chunks and decode once: concatenating per-chunk strings
@@ -19555,9 +19570,14 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (m && (method === "GET" || method === "POST")) {
       const jobId = m[1]!;
       if (!JOB_ID_PATTERN.test(jobId)) return json(res, 400, { error: "job id is not valid" });
+      const action = m[2];
+      // Empty bodies and {} are the legacy single-stop request.
+      const stop = method === "POST" && action === "/stop"
+        ? jobStopBody.safeParse(await readBody(req, 16 * 1024))
+        : undefined;
+      if (stop && !stop.success) return json(res, 400, { error: "invalid job stop request" });
       const job = jobRegistry.get(jobId);
       if (!job || !threadIsKnown(job.threadId)) return json(res, 404, { error: "no such job" });
-      const action = m[2];
       if (method === "GET" && action === undefined) return json(res, 200, { job });
       if (method === "GET" && action === "/output") {
         const rawSince = url.searchParams.get("since");
@@ -19572,7 +19592,15 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         }
         return json(res, 200, { job, output: jobRegistry.readForOwner(jobId, { since, limit }) });
       }
-      if (method === "POST" && action === "/stop") {
+      if (stop?.success) {
+        const expected = stop.data.expectedJob;
+        if (expected && (
+          !isJobActive(job) || job.status === "stopping" || job.endedAt !== null ||
+          expected.id !== job.id || expected.botId !== job.botId || expected.threadId !== job.threadId ||
+          expected.label !== job.label || expected.startedAt !== job.startedAt ||
+          expected.controllerHostId !== job.controllerHostId || expected.host !== job.host ||
+          expected.leaseId !== job.leaseId || expected.epoch !== job.epoch
+        )) return json(res, 409, { error: "the job no longer matches the confirmation" });
         if (!isJobActive(job)) return json(res, 409, { error: "the job already ended", job });
         // Older clients treat a 409 as a completed job, so keep a refused stop distinct.
         const decision = await jobRegistry.requestOwnerStop(jobId);
