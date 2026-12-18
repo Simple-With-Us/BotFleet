@@ -4052,9 +4052,9 @@ function closeOpenApprovals(threadId: string): void {
 
 // Preserve the exact request ID and answer bytes after checking that neither is blank.
 const scopedAnswerSchema = z.object({
-  requestId: z.string().refine((value) => value.trim().length > 0),
+  requestId: z.string().max(4_096).refine((value) => value.trim().length > 0),
   behavior: z.literal("answer"),
-  message: z.string().refine((value) => value.trim().length > 0),
+  message: z.string().max(4_096).refine((value) => value.trim().length > 0),
 }).strict();
 
 function requestBehavior(value: unknown): "allow" | "deny" | "answer" | null {
@@ -18158,8 +18158,8 @@ handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (expectedQuestionIds.length > 0) {
         const [expectedQuestionId] = expectedQuestionIds;
         const parsed = scopedAnswerSchema.safeParse(body);
-        if (!parsed.success || expectedQuestionIds.length !== 1 || !expectedQuestionId?.trim()) {
-          return json(res, 400, { error: "a scoped answer requires one question ID, a request ID and an answer" });
+        if (!parsed.success || expectedQuestionIds.length !== 1 || !expectedQuestionId?.trim() || expectedQuestionId.length > 4_096) {
+          return json(res, 400, { error: "a scoped answer requires one question ID, a request ID and an answer, each up to 4096 characters" });
         }
         const { requestId, behavior, message } = parsed.data;
         const stale = { error: "this question is no longer waiting for an answer" };
