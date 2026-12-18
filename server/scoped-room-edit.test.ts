@@ -40,6 +40,15 @@ describe("scoped room edit", () => {
     expect(scopedRoomEditSchema.safeParse(payload).success).toBe(false);
   });
 
+  it("measures both names in the same UTF-16 units as the existing Room editor", () => {
+    const expectedName = "😀".repeat(8_192);
+    const name = "😀".repeat(50);
+    const roomEdit = { ...rename, expectedName, name };
+    expect(scopedRoomEditSchema.safeParse({ roomEdit }).success).toBe(true);
+    expect(scopedRoomEditSchema.safeParse({ roomEdit: { ...roomEdit, name: name + "a" } }).success).toBe(false);
+    expect(scopedRoomEditSchema.safeParse({ roomEdit: { ...roomEdit, expectedName: expectedName + "a" } }).success).toBe(false);
+  });
+
   it("accepts a route identifier at the length limit", () => {
     expect(scopedRoomEditSchema.safeParse({ roomEdit: { ...rename, threadId: "t".repeat(128) } }).success).toBe(true);
   });
