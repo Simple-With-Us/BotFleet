@@ -34,16 +34,17 @@ public struct MacRecordingTranscript: Sendable {
         self.target = target
         let rows = state.transcript(forThread: thread)
         var canWrite = tasks.first?.archivedAt == nil && target.address.host != .nativeThisMac
-        if primary && state.conversationBranchesSupported {
+        if primary && state.conversationBranchesSupported && leaf != nil {
             recordings = ConversationAttachment.TranscriptScope.activeRows(rows, leaf: leaf)
                 .filter { $0.value.recording != nil }
         } else {
-            // Retained conversations and Rooms have no authoritative leaf in
-            // the client model.  Only a single connected path is unambiguous.
-            // Keep playback available when the visible history contains a fork.
+            // Without a leaf, allow playback of a single linear page.  A
+            // named leaf missing from this page must still fail closed.
             if state.conversationBranchesSupported {
+                if primary { canWrite = false }
                 for (previous, row) in zip(rows, rows.dropFirst()) {
                     if row.parentId?.utf8.elementsEqual(previous.id.utf8) != true {
+                        if primary { return nil }
                         canWrite = false
                         break
                     }

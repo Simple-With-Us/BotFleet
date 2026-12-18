@@ -88,8 +88,22 @@ struct MacRecordingEditTests {
         let active = try #require(MacRecordingTranscript(target: target, state: state))
         #expect(active.message(for: clip, editing: true)?.id == row.id)
 
+        bot.activeLeafId = nil
+        state.bots = [bot]
+        #expect(MacRecordingTranscript(target: target, state: state) == nil)
+        state.messages["conversation"] = [root, row]
+        let linear = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(linear.message(for: clip, editing: false)?.id == row.id)
+        #expect(linear.message(for: clip, editing: true) == nil)
+        bot.activeLeafId = "not-in-page"
+        state.bots = [bot]
+        let missing = try #require(MacRecordingTranscript(target: target, state: state))
+        #expect(missing.message(for: clip, editing: false) == nil)
+        #expect(missing.message(for: clip, editing: true) == nil)
+
         bot.threadId = "different"
         state.bots = [bot]
+        state.messages["conversation"] = [root, row, sibling]
         let branched = try #require(MacRecordingTranscript(target: target, state: state))
         #expect(branched.message(for: clip, editing: true) == nil)
         #expect(branched.message(for: clip, editing: false)?.id == row.id)

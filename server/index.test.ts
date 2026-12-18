@@ -8930,6 +8930,7 @@ describe("scoped recording review over HTTP", () => {
     };
     expect(await audio()).toEqual(recordingFixtureBytes);
     expect((await api("PATCH", reviewPath, { recordingEdit: edit, comment: "Mixed body" })).status).toBe(400);
+    expect((await api("PATCH", reviewPath, { recordingEdit: null, comment: "No fallback" })).status).toBe(400);
     expect((await api("PATCH", `${threadPath}/messages/${"x".repeat(129)}/recording-review`, { recordingEdit: edit })).status).toBe(400);
     expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedAt: 43 } })).toEqual(recordingConflict);
     expect(await api("PATCH", reviewPath, { recordingEdit: { ...edit, expectedPath: "/api/attachments/other.wav" } })).toEqual(recordingConflict);
