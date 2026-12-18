@@ -8,7 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { initialState, reducer } from "@/state/store";
 import { workPillLabel } from "../../shared/helpers";
-import { jobEndedBadly, jobExitChip, jobWakeSubtitle, type JobSnapshot } from "../../shared/jobs";
+import { JOB_MEMORY_LIMIT_REASON, jobEndedBadly, jobExitChip, jobStatusLine, jobWakeSubtitle, type JobSnapshot } from "../../shared/jobs";
 import {
   JOB_FAILED_RED_MS,
   JOB_RECENT_MS,
@@ -212,6 +212,32 @@ describe("the jobs dropdown", () => {
     expect(jobExitChip(cpu)).toBe("CPU limit reached");
     // an owner's own Stop needs no explanation
     expect(reasons.match(/data-testid="job-reason"/g)).toHaveLength(2);
+  });
+
+  it("shows a verified memory kill in the menu and the job_output status line", () => {
+    const memory = job({
+      id: "job_01JMEMORY000000000000000",
+      status: "killed",
+      killedBy: "limit",
+      reason: JOB_MEMORY_LIMIT_REASON,
+      signal: "SIGKILL",
+      endedAt: NOW - 1_000,
+    });
+    const html = render({ threadId: "thread-1", jobs: [memory], now: NOW, defaultOpen: true });
+    expect(html).toContain("Memory limit reached");
+    expect(html).not.toContain("Output limit");
+    expect(jobStatusLine(memory, NOW)).toContain("stopped by: memory limit");
+    expect(jobStatusLine(memory, NOW)).not.toContain("output limit");
+
+    const output = { ...memory, reason: "it printed faster than any log is read" };
+    const timeout: JobSnapshot = { ...memory, killedBy: "timeout" };
+    const owner: JobSnapshot = { ...memory, killedBy: "owner" };
+    expect(jobExitChip(output)).toBe("Output limit");
+    expect(jobStatusLine(output, NOW)).toContain("stopped by: output limit");
+    expect(jobExitChip(timeout)).toBe("Timed out");
+    expect(jobStatusLine(timeout, NOW)).toContain("stopped by: timeout");
+    expect(jobExitChip(owner)).toBe("Killed by you");
+    expect(jobStatusLine(owner, NOW)).toContain("stopped by: the owner");
   });
 
   it("names each member's job in a room", () => {

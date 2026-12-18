@@ -60,6 +60,7 @@ import {
   JOB_DEFAULT_MINUTES,
   JOB_FINISHED_MAX_AGE_MS,
   JOB_LOG_MAX_BYTES,
+  JOB_MEMORY_LIMIT_REASON,
   JOB_MODEL_MAX_MINUTES,
   JOB_OWNER_MAX_MINUTES,
   JOB_RECORD_MAX,
@@ -1357,7 +1358,7 @@ export class JobRegistry {
       && spawned.memoryObservation.confirms(id, spawned.child, spawned.pid);
     if (memoryLimit) {
       record.killedBy = "limit";
-      record.reason = "it exceeded its memory limit";
+      record.reason = JOB_MEMORY_LIMIT_REASON;
       record.signal = "SIGKILL";
     } else if (record.signal === "SIGXCPU") record.reason = "CPU limit reached";
     this.finish(record, memoryLimit ? "killed" : status === 0 ? "completed" : "failed");

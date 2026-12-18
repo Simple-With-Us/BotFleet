@@ -9,6 +9,7 @@ import { DEFAULT_ADMISSION } from "../server/jobs/admission.ts";
 import { DEFAULT_JOBS_SETTINGS, JobRegistry } from "../server/jobs/registry.ts";
 import { readExitFile, spawnJobProcess } from "../server/jobs/runner.ts";
 import { createHostResourcesResponder, ownCgroupDirectory } from "../server/host-resources.ts";
+import { JOB_MEMORY_LIMIT_REASON, jobExitChip, jobStatusLine } from "../shared/jobs.ts";
 
 const CGROUP_ROOT = "/sys/fs/cgroup/";
 const CPU_QUOTA_PERCENT = 10;
@@ -382,14 +383,19 @@ async function exercise(signal) {
     const wrapperExitCode = verifyFixtureStop(terminal, exitFileCode);
     const registryClassification = observeJobClassification(registry.get(jobId), jobId, exitFileCode);
     if (registryClassification.status !== "killed" || registryClassification.killedBy !== "limit"
-        || registryClassification.reason !== "it exceeded its memory limit" || registryClassification.signal !== "SIGKILL") {
+        || registryClassification.reason !== JOB_MEMORY_LIMIT_REASON || registryClassification.signal !== "SIGKILL") {
       throw new Error("The registry did not classify the observed job-local memory kill");
     }
     const reopened = fixtureJobRegistry(scratch, () => { throw new Error("The reopened fixture must not start work"); });
     try {
-      const persisted = observeJobClassification(reopened.get(jobId), jobId, exitFileCode);
+      const persistedJob = reopened.get(jobId);
+      const persisted = observeJobClassification(persistedJob, jobId, exitFileCode);
       if (JSON.stringify(persisted) !== JSON.stringify(registryClassification)) {
         throw new Error("The job-local memory classification did not survive reopening the registry");
+      }
+      if (jobExitChip(persistedJob) !== "Memory limit reached"
+        || !jobStatusLine(persistedJob, Date.now()).includes("stopped by: memory limit")) {
+        throw new Error("The reopened job does not display its memory limit stop");
       }
     } finally { reopened.dispose(); }
     await until(() => existsSync(directory) ? undefined : true, { allowTerminal: true });
