@@ -298,23 +298,31 @@ private actor NativeCoordinatorEventWaitQueue: NativeEventWaitQueue {
             return .preClaimInterrupted
         }
 
+        // Use an attempt ID so a competing dispatcher that loses the durable
+        // claim can release only its own reservation.
+        let reservation = UUID().uuidString
+        do {
+            guard try await engineSwitch.reserveScheduledTurn(botId: wait.botId, turnId: reservation) else {
+                return .preClaimInterrupted
+            }
+        } catch {
+            return .held(reason: "Native runtime does not own this bot")
+        }
+        let outcome = await dispatchReservedWait(wait, input: input)
+        await engineSwitch.endTurn(botId: wait.botId, turnId: reservation)
+        return outcome
+    }
+
+    private func dispatchReservedWait(_ wait: NativeEventWait, input: TurnInput) async -> NativeEventWaitQueueResult {
+        guard !isShutdown, !Task.isCancelled, wait.deadlineAt > Date().timeIntervalSince1970 else {
+            return .preClaimInterrupted
+        }
         do {
             guard try await database.claimNativeEventWaitDispatch(wait) else {
                 return .held(reason: "Wait dispatch was already claimed")
             }
-            guard !isShutdown else { return .held(reason: "Native wait dispatcher shut down after acceptance") }
-            do {
-                try await engineSwitch.beginTurn(botId: wait.botId, callerRuntime: .nativeSwift, turnId: wait.id)
-            } catch BotEngineSwitchError.transitionInProgress {
-                return .held(reason: "Native work is still changing for this bot")
-            } catch is CancellationError {
+            guard !isShutdown, !Task.isCancelled else {
                 return .held(reason: "Native wait dispatcher stopped after acceptance")
-            } catch {
-                return .held(reason: "Native runtime does not own this bot")
-            }
-            guard !isShutdown else {
-                await engineSwitch.endTurn(botId: wait.botId, turnId: wait.id)
-                return .held(reason: "Native wait dispatcher shut down before turn start")
             }
             let stream = try await engineCoordinator.sendTurn(
                 input: input
@@ -331,12 +339,10 @@ private actor NativeCoordinatorEventWaitQueue: NativeEventWaitQueue {
                     break
                 }
             }
-            await engineSwitch.endTurn(botId: wait.botId, turnId: wait.id)
             if let failure { return .held(reason: Self.bounded(failure)) }
             guard completed else { return .held(reason: "Native turn ended without completion") }
             return .completed
         } catch {
-            await engineSwitch.endTurn(botId: wait.botId, turnId: wait.id)
             return .held(reason: Self.bounded(error.localizedDescription))
         }
     }

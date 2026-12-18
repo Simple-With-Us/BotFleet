@@ -129,8 +129,8 @@ public actor BotNativeEngineSwitchActor {
     /// Admits a turn only when `callerRuntime` is the current owner for `botId` and no
     /// ownership transition is in progress.  Throws `BotEngineSwitchError.runtimeFenced` otherwise.
     public func beginTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) async throws {
-        // A queue or scheduled wait may already hold a durable claim.  Let
-        // this short insert finish before deciding whether it can dispatch.
+        // A queued send may already hold a durable claim.  Let this short
+        // insert finish before deciding whether it can dispatch.
         if conversationAdmissions[botId] != nil {
             let deadline = ContinuousClock.now.advanced(by: conversationAdmissionTimeout)
             while conversationAdmissions[botId] != nil {
@@ -139,6 +139,18 @@ public actor BotNativeEngineSwitchActor {
                 guard released else { throw BotEngineSwitchError.transitionInProgress(botId: botId) }
             }
         }
+        try admitTurn(botId: botId, callerRuntime: callerRuntime, turnId: turnId)
+    }
+
+    /// A scheduled wait can return to pending before its durable claim.
+    /// Check the insert and reserve the bot in one actor turn without suspending.
+    func reserveScheduledTurn(botId: String, turnId: String) throws -> Bool {
+        guard conversationAdmissions[botId] == nil else { return false }
+        try admitTurn(botId: botId, callerRuntime: .nativeSwift, turnId: turnId)
+        return true
+    }
+
+    private func admitTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) throws {
         if transitioningBots.contains(botId) {
             throw BotEngineSwitchError.transitionInProgress(botId: botId)
         }
