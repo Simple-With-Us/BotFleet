@@ -1522,8 +1522,8 @@ struct NativeCompanionPairingContractTests {
         )
         try await db.insertNativeRoom(room)
         let driver = PairedTurnFixture(database: db)
-        let broker = NativeCompanionChat(database: db, roomTurns: .init(send: { roomId, threadId, text, messageId in
-            try await driver.start(threadId: threadId, roomId: roomId, text: text, messageId: messageId)
+        let broker = NativeCompanionChat(database: db, roomTurns: .init(send: { room, text, messageId in
+            try await driver.start(threadId: room.threadId, roomId: room.id, text: text, messageId: messageId)
         }, stop: { _, threadId, messageId in
             await driver.stop(threadId: threadId, messageId: messageId)
         }), stop: { threadId, messageId in

@@ -263,8 +263,8 @@ public struct NativeDesktopChat: Sendable {
     func makeCompanionChat() -> NativeCompanionChat {
         #if os(macOS)
         let rooms: NativeCompanionChat.RoomTurns? = .init(
-            send: { roomId, threadId, text, messageId in
-                try await sendCompanionRoom(roomId: roomId, threadId: threadId, text: text, messageId: messageId)
+            send: { room, text, messageId in
+                try await sendCompanionRoom(room: room, text: text, messageId: messageId)
             },
             stop: { roomId, threadId, messageId in
                 await runtime.desktopRoomService.stopCompanion(
@@ -293,11 +293,10 @@ public struct NativeDesktopChat: Sendable {
 
     #if os(macOS)
     private func sendCompanionRoom(
-        roomId: String, threadId: String, text: String, messageId: String
+        room: Room, text: String, messageId: String
     ) async throws -> AsyncStream<Frame> {
         _ = await registration()
-        guard let room = try await database.loadNativeRoom(id: roomId),
-              room.id.utf8.elementsEqual(roomId.utf8), room.threadId.utf8.elementsEqual(threadId.utf8) else {
+        guard try await database.loadNativeRoom(id: room.id)?.hasSameNativeAudience(as: room) == true else {
             throw NativeCompanionChat.Failure.missingConversation
         }
         var members: [Bot] = []
@@ -318,7 +317,7 @@ public struct NativeDesktopChat: Sendable {
         }
         guard hasNativeResponder else { throw NativeCompanionChat.Failure.unavailable }
         return try await runtime.desktopRoomService.send(
-            roomId: roomId, threadId: threadId, text: text, userMessageId: messageId
+            roomId: room.id, threadId: room.threadId, text: text, userMessageId: messageId, expectedRoom: room
         ).frames
     }
     #endif
@@ -500,10 +499,16 @@ public struct NativeDesktopChat: Sendable {
         try await runtime.desktopRoomService.send(roomId: roomId, threadId: threadId, text: text)
     }
 
+    public func changeRoomMembers(_ room: Room, members: [Bot]) async throws {
+        try await runtime.desktopRoomService.changeMembers(room, members: members)
+    }
+
     /// Makes this typed Room round visible to the paired iPhone.
-    public func sendFromMacWindow(roomId: String, threadId: String, text: String) async throws -> NativeDesktopRoomTurn {
+    public func sendFromMacWindow(
+        roomId: String, threadId: String, text: String, expectedRoom: Room? = nil
+    ) async throws -> NativeDesktopRoomTurn {
         try await runtime.desktopRoomService.sendFromMacWindow(
-            roomId: roomId, threadId: threadId, text: text, foreground: runtime.foregroundChat
+            roomId: roomId, threadId: threadId, text: text, foreground: runtime.foregroundChat, expectedRoom: expectedRoom
         )
     }
     #endif
