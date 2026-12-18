@@ -456,7 +456,7 @@ struct ChatView: View {
             follow = BottomFollow()
             scrollTracker.reset()
         }
-        .onChange(of: displayedThreadId) { _, _ in
+        .onChange(of: Data(displayedThreadId.utf8)) { _, _ in
             transcriptShareTask?.cancel()
             session.stopDraftVoice(owner: draftVoiceOwner)
         }
@@ -1259,6 +1259,7 @@ struct ChatView: View {
                     }
                 }
                 .font(.footnote.weight(.semibold))
+                readOnlyTranscriptShareMenu
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -1319,10 +1320,33 @@ struct ChatView: View {
                     .font(.scaled(13, weight: .semibold, relativeTo: .footnote))
                     .foregroundStyle(Color.accentColor)
                 }
+                if viewedThreadSendRoute == .readOnly {
+                    readOnlyTranscriptShareMenu
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background(Color.secondary.opacity(0.08))
+        }
+    }
+
+    @ViewBuilder
+    private var readOnlyTranscriptShareMenu: some View {
+        let threadID = displayedThreadId
+        if let route = session.transcriptExportRoute,
+           session.canExportTranscript(threadId: threadID, route: route) {
+            Menu {
+                Button("Share as Markdown") {
+                    shareTranscript(threadID: threadID, format: "markdown", route: route)
+                }
+                Button("Share as JSON") {
+                    shareTranscript(threadID: threadID, format: "json", route: route)
+                }
+            } label: {
+                Label("Share Transcript", systemImage: "square.and.arrow.up")
+                    .font(.footnote.weight(.semibold))
+            }
+            .disabled(transcriptShareTask != nil || shareFile != nil)
         }
     }
 
@@ -3801,11 +3825,13 @@ struct CardView: View {
     /// execution target.
     var readOnly = false
     @EnvironmentObject private var session: Session
-    @State private var answering = false
+    @State private var answeringPermission = false
     @State private var approvingAll = false
-    /// A question card's typed answer, for when the right reply is not one
-    /// of the offered choices — or none were offered.
-    @State private var answerText = ""
+    @State private var questionAnswerTask: Task<Void, Never>?
+
+    private var answering: Bool {
+        message.card?.isPermission == false ? !canAnswerQuestion : answeringPermission
+    }
 
     /// One definition of "the refusal", shared by the button tint and the
     /// choice above so the two cannot drift apart.
@@ -3827,12 +3853,12 @@ struct CardView: View {
     @ViewBuilder
     private func approveAllButton(count: Int) -> some View {
         Button {
-            answering = true
+            answeringPermission = true
             approvingAll = true
             Task {
                 await session.approveAll(chat: chat)
                 approvingAll = false
-                answering = false
+                answeringPermission = false
             }
         } label: {
             Text(ApproveAll.label(count: count))
@@ -3849,14 +3875,21 @@ struct CardView: View {
         .accessibilityHint(ApproveAll.hint)
     }
 
-    /// Every way of answering — a choice button or typed text — goes
-    /// through here, so they all send the same way and share the
-    /// "answer in flight" state that disables the card.
     private func answer(card: OptionCard, choice: String) {
-        answering = true
+        guard !readOnly else { return }
+        if !card.isPermission {
+            guard questionAnswerTask == nil, let target = questionTarget else { return }
+            let routeGeneration = session.chatRouteGeneration
+            questionAnswerTask = Task {
+                defer { questionAnswerTask = nil }
+                await session.answerQuestion(choice, chat: chat, target: target, routeGeneration: routeGeneration)
+            }
+            return
+        }
+        answeringPermission = true
         Task {
             await session.answer(chat: chat, card: card, choice: choice)
-            answering = false
+            answeringPermission = false
         }
     }
 
@@ -3885,18 +3918,19 @@ struct CardView: View {
         }
     }
 
-    private var trimmedAnswerText: String {
-        answerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private var questionTarget: Session.QuestionAnswerTarget? {
+        session.questionAnswerTarget(for: chat, message: message)
     }
 
-    private var canSendAnswerText: Bool {
-        !answering && !trimmedAnswerText.isEmpty
+    private var canAnswerQuestion: Bool {
+        guard questionAnswerTask == nil, let target = questionTarget else { return false }
+        return !session.questionDrafts.hasConflict(for: target) && session.questionDraft(for: target).canSubmit
     }
 
-    private func sendAnswerText(card: OptionCard) {
-        let text = trimmedAnswerText
-        guard !text.isEmpty, !answering else { return }
-        answerText = ""
+    private func sendAnswerText(card: OptionCard, target: Session.QuestionAnswerTarget) {
+        guard canAnswerQuestion, questionTarget == target else { return }
+        let text = session.questionDraft(for: target).text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
         answer(card: card, choice: text)
     }
 
@@ -3904,33 +3938,78 @@ struct CardView: View {
     /// card is pending, so it disappears with the buttons once answered.
     @ViewBuilder
     private func answerField(card: OptionCard) -> some View {
-        HStack(spacing: 8) {
-            TextField("Type an answer", text: $answerText)
-                .font(.subheadline)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.secondary.opacity(0.12))
-                )
-                .submitLabel(.send)
-                .onSubmit { sendAnswerText(card: card) }
-                .disabled(answering)
+        if let target = questionTarget {
+            let draft = session.questionDraft(for: target)
+            let canSend = canAnswerQuestion && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            HStack(spacing: 8) {
+                TextField("Type an answer", text: Binding(
+                    get: { session.questionDraft(for: target).text },
+                    set: { session.setQuestionDraft($0, for: target) }
+                ))
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.secondary.opacity(0.12))
+                    )
+                    .submitLabel(.send)
+                    .onSubmit { sendAnswerText(card: card, target: target) }
+                    .disabled(!canAnswerQuestion)
 
-            Button {
-                sendAnswerText(card: card)
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(canSendAnswerText ? tint : Color.secondary.opacity(0.4))
+                Button {
+                    sendAnswerText(card: card, target: target)
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(canSend ? tint : Color.secondary.opacity(0.4))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel("Send Answer")
             }
-            .buttonStyle(.plain)
-            .disabled(!canSendAnswerText)
-            .accessibilityLabel("Send answer")
+            if session.questionDrafts.hasConflict(for: target) {
+                questionUnavailable("This question changed.\u{00A0} Any answer you typed stays with the original question.")
+            } else if draft.phase == .unverified {
+                questionUnavailable(session.status == .live
+                    ? "The computer couldn’t verify this question.\u{00A0} Your answer is still here."
+                    : "This computer is offline.\u{00A0} Your answer is still here.")
+            } else if draft.phase == .unconfirmed {
+                Text(session.status == .live
+                    ? "The computer hasn’t confirmed delivery.\u{00A0} Your answer is still here."
+                    : "This computer is offline.\u{00A0} Your answer is still here.")
+                    .font(.footnote)
+                    .foregroundStyle(Color.secondary)
+            } else if draft.phase == .closed {
+                Text("This question is no longer open.")
+                    .font(.footnote)
+                    .foregroundStyle(Color.secondary)
+            } else if draft.phase == .delivered {
+                Text("Answer sent.")
+                    .font(.footnote)
+                    .foregroundStyle(Color.secondary)
+            }
+        } else {
+            questionUnavailable("Answers are temporarily unavailable while BotFleet verifies this conversation.")
         }
     }
 
+    private func questionUnavailable(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(Color.secondary)
+    }
+
     var body: some View {
+        if message.card?.isPermission == false {
+            QuestionDraftUpdates(store: session.questionDrafts) { cardBody }
+        } else {
+            cardBody
+        }
+    }
+
+    @ViewBuilder
+    private var cardBody: some View {
         if let card = message.card {
             VStack(alignment: .leading, spacing: 10) {
                 if card.isPending {
@@ -3995,8 +4074,19 @@ struct CardView: View {
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .strokeBorder(card.isPending ? tint : .clear, lineWidth: 1.5)
             }
+            .onChange(of: session.chatRouteGeneration) { _, _ in questionAnswerTask?.cancel() }
+            .onChange(of: questionTarget) { _, _ in questionAnswerTask?.cancel() }
+            .onChange(of: readOnly) { _, _ in questionAnswerTask?.cancel() }
+            .onDisappear { questionAnswerTask?.cancel() }
         }
     }
+}
+
+private struct QuestionDraftUpdates<Content: View>: View {
+    @ObservedObject var store: PendingQuestionDraftStore<Session.SendPairing>
+    @ViewBuilder var content: () -> Content
+
+    var body: some View { content() }
 }
 
 /// A frame of the bot's computer. In the paged shape the pixels are not in

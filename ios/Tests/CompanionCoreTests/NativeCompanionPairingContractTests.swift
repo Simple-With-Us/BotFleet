@@ -1219,6 +1219,21 @@ struct NativeCompanionPairingContractTests {
         #expect(defaultExport.value(forHTTPHeaderField: "Cache-Control")?.contains("no-store") == true)
         #expect(defaultData == markdownExport.data)
 
+        let archivedTask = try await db.setDesktopThreadArchived(
+            botId: "bot-a", threadId: threadId, expectedArchivedAt: nil, archived: true,
+            now: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        #expect(archivedTask.archivedAt != nil)
+        let archivedMarkdown = try await client.export(threadId: threadId, format: "markdown")
+        #expect(archivedMarkdown.filename == markdownExport.filename)
+        #expect(archivedMarkdown.data == markdownExport.data)
+        let archivedJSON = try await client.export(threadId: threadId, format: "json")
+        #expect(archivedJSON.filename == jsonExport.filename)
+        let archivedDocument = try #require(JSONSerialization.jsonObject(with: archivedJSON.data) as? [String: Any])
+        #expect(archivedDocument["threadId"] as? String == threadId)
+        let archivedMessages = try #require(archivedDocument["messages"] as? [[String: Any]])
+        #expect(archivedMessages.compactMap { $0["id"] as? String } == expectedMessages.map(\.id))
+
         let primaryExport = try await client.export(threadId: "thread-a", format: "markdown")
         #expect(primaryExport.filename == "Ava.md")
         let primaryMarkdown = try #require(String(data: primaryExport.data, encoding: .utf8))
