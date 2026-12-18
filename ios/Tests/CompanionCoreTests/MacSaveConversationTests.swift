@@ -7,6 +7,7 @@ final class MacSaveConversationTests: XCTestCase {
         let db = try DatabaseService(path: ":memory:")
         let bot = try fixtureBot()
         try await db.upsertBot(.init(id: bot.id, name: bot.name, threadId: bot.threadId, createdAt: 1, rawJSON: rawBot))
+        try await db.upsertThread(.init(id: bot.threadId, title: "Main", botId: bot.id))
         try await db.upsertThread(.init(id: "secondary", title: "Secondary", botId: bot.id))
         let room = fixtureRoom()
         try await db.insertNativeRoom(room)
