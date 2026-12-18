@@ -329,6 +329,8 @@ private actor CodexRpcCoordinator {
     private var resumedThread = false
     private static let unconfirmedMessage = "The provider did not confirm the requested conversation."
     private var turnStartRequestId: Int?
+    // A matched response can start the turn without providing a usable ID for token counts.
+    private var turnStartResponseReceived = false
     private var turnStartAcknowledged = false
     private var providerTurnId: String?
 
@@ -521,6 +523,7 @@ private actor CodexRpcCoordinator {
                 let result = msg["result"] as? [String: Any]
                 if msg["method"] == nil, msg["error"] == nil, id == turnStartRequestId,
                    CodexPresetWireID(msg["id"]) == .integer(id), let result {
+                    turnStartResponseReceived = true
                     recordTurnStartAcknowledgement(result)
                 }
                 cont.resume(returning: result ?? [:])
@@ -912,7 +915,10 @@ private actor CodexRpcCoordinator {
             invalidateQuestion()
             return
         }
-        if resumedThread && method == "turn/completed" && !turnStartAcknowledged { return }
+        if resumedThread && method == "turn/completed" {
+            guard turnStartResponseReceived,
+                  params["threadId"] == nil || matchesProviderThread(params) else { return }
+        }
         let validateTurn = offeredPresetDuringTurn || ((resumedThread || approvalTurn != nil) && providerTurnId != nil)
         if validateTurn, method == "turn/completed" {
             // A missing identifier is not a mismatch: an older app-server omits
