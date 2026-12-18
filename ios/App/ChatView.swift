@@ -754,10 +754,13 @@ struct ChatView: View {
 
     private func pinnedBanner(_ message: Message) -> some View {
         let chat = current
-        let target = session.transcriptTarget(for: chat, threadID: displayedThreadId)
-        let onUnpin: (() -> Void)? = roomAllowsPin(in: chat, threadID: displayedThreadId) ? {
-            Task { await session.pinMessage(nil, replacing: message.id, in: chat, target: target) }
-        } : nil
+        let onUnpin: (() -> Void)?
+        if !viewingOther, !displayingArchive, BotOrganize.canPin(message),
+           let target = session.messagePinTarget(for: chat, threadID: displayedThreadId) {
+            onUnpin = { Task { await session.pinMessage(nil, replacing: message.id, in: chat, target: target) } }
+        } else {
+            onUnpin = nil
+        }
         return PinnedMessageBanner(
             message: message,
             chatName: current.isBot ? current.name : nil,
@@ -2983,8 +2986,7 @@ struct MessageRow: View {
             if !readOnly && pendingDelivery == nil {
                 // One pin per chat, shown above the transcript.  Pinning another
                 // message replaces it, as on the desktop.
-                if BotOrganize.canPin(message), roomAllowsPin(in: chat, threadID: tid) {
-                    let target = session.transcriptTarget(for: chat, threadID: tid)
+                if BotOrganize.canPin(message), let target = session.messagePinTarget(for: chat, threadID: tid) {
                     let previousPin = chat.pinnedMessageId
                     Button(isPinned ? "Unpin Message" : "Pin Message", systemImage: isPinned ? "pin.slash" : "pin") {
                         let messageId: String? = previousPin == message.id ? nil : message.id
@@ -4074,11 +4076,6 @@ struct ScreenShot: View {
             if let data { image = await decodeImage(data) }
         }
     }
-}
-
-private func roomAllowsPin(in chat: Chat, threadID: String) -> Bool {
-    guard case let .room(room) = chat else { return true }
-    return room.supportsScopedMessagePins == true && room.threadId.utf8.elementsEqual(threadID.utf8)
 }
 
 /// The live reply as a transcript row, shaped like the `MessageRow` it

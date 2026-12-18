@@ -542,6 +542,93 @@ struct NativeCompanionPairingContractTests {
         #expect(try await db.loadNativeRoom(id: room.id)?.pinnedMessageId == nil)
     }
 
+    @Test("Native bot pins require a current pairing, current message and unchanged prior pin", .timeLimit(.minutes(1)))
+    func pairedNativeBotMessagePins() async throws {
+        let db = try DatabaseService(path: ":memory:")
+        try await Self.insertMainBot(into: db)
+        try await db.upsertThread(.init(id: "thread-a", title: "Main", botId: "bot-a"))
+        try await db.upsertThread(.init(id: "other", title: "Retained", botId: "bot-a"))
+        try await db.insertMessage(.init(id: "line", threadId: "thread-a", role: "user", content: "Remember this", createdAt: 1))
+        try await db.insertMessage(.init(id: "reply", threadId: "thread-a", role: "assistant", content: "A reply", createdAt: 2))
+        try await db.insertMessage(.init(id: "foreign", threadId: "other", role: "user", content: "Unrelated", createdAt: 3))
+
+        let server = NativeCompanionServer(database: db, pairingCode: PairingFixture.code)
+        let harness = ClientHarness(server: server)
+        defer { harness.close() }
+        let paired = try await CompanionClient.pair(
+            connection: harness.connection, credential: PairingFixture.code,
+            deviceName: PairingFixture.deviceName, session: harness.session
+        )
+        let client = harness.client(token: paired.token)
+        let headers = ["Authorization": "Bearer \(paired.token)"]
+        let route = "/api/bots/bot-a/message-pin"
+        func request(_ body: String, path: String = "/api/bots/bot-a/message-pin") -> CompanionHTTPRequest {
+            .init(method: "PATCH", path: path, headers: headers, jsonString: body)
+        }
+        let pin = #"{"threadId":"thread-a","pinnedMessageId":"line","expectedPinnedMessageId":null}"#
+        #expect(await server.handleRequest(request(pin)).statusCode == 404)
+        #expect(try await client.fleet(messages: 0).bots.first?.supportsScopedMessagePins == nil)
+        let broker = NativeCompanionChat(database: db, stop: { _, _ in
+            Issue.record("Pinning must never stop a turn")
+        }, send: { _, _, _, _ in
+            Issue.record("Pinning must never start a turn")
+            return AsyncStream { $0.finish() }
+        })
+        #expect(await server.bindPairedChat(broker, for: db))
+        let initial = try await client.fleet(messages: 2)
+        #expect(initial.bots.first?.supportsScopedMessagePins == true)
+        #expect(await server.handleRequest(.init(method: "PATCH", path: route, jsonString: pin)).statusCode == 401)
+        #expect(await server.handleRequest(request(pin, path: "/api/bots/missing/message-pin")).statusCode == 404)
+        for invalid in [
+            #"{"threadId":"thread-a","pinnedMessageId":"line"}"#,
+            #"{"threadId":"thread-a","pinnedMessageId":null,"expectedPinnedMessageId":null}"#,
+            #"{"threadId":"thread-a","pinnedMessageId":"line","expectedPinnedMessageId":null,"name":"Unrelated"}"#
+        ] {
+            #expect(await server.handleRequest(request(invalid)).statusCode == 400)
+        }
+        #expect(await server.handleRequest(request(
+            #"{"threadId":"other","pinnedMessageId":"foreign","expectedPinnedMessageId":null}"#
+        )).statusCode == 409)
+        #expect(await server.handleRequest(request(
+            #"{"threadId":"thread-a","pinnedMessageId":"foreign","expectedPinnedMessageId":null}"#
+        )).statusCode == 404)
+
+        var state = CompanionState()
+        state.hydrate(initial)
+        state.streaming["thread-a"] = "Live reply"
+        var frames = await server.subscribeSSE(deviceId: paired.device.id).makeAsyncIterator()
+        _ = await frames.next() // hello
+        func profileFrame(_ raw: String?) throws -> Frame {
+            let line = try #require(raw)
+            var parser = SSEParser()
+            let event = try #require(line.components(separatedBy: "\n").compactMap { parser.line($0) }.first)
+            let frame = try JSONDecoder().decode(Frame.self, from: Data(event.data.utf8))
+            guard case .runtime(let update) = frame, update.type == RuntimeEvent.nativeBotProfileChanged,
+                  update.nativeBotProfile?.id == "bot-a" else { throw SocketFixtureError.unexpectedFrame }
+            return frame
+        }
+        try await client.setBotMessagePin(id: "bot-a", threadId: "thread-a", pinnedMessageId: "line", expectedPinnedMessageId: nil)
+        state.apply(try profileFrame(await frames.next()))
+        #expect(state.bot("bot-a")?.pinnedMessageId == "line")
+        try await db.setNativeBotMessagePin(
+            botId: "bot-a", threadId: "thread-a", pinnedMessageId: "reply", expectedPinnedMessageId: "line"
+        )
+        state.apply(try profileFrame(await frames.next()))
+        #expect(state.bot("bot-a")?.pinnedMessageId == "reply")
+        #expect(await server.handleRequest(request(
+            #"{"threadId":"thread-a","pinnedMessageId":null,"expectedPinnedMessageId":"line"}"#
+        )).statusCode == 409)
+        #expect(try await client.fleet(messages: 0).bots.first?.pinnedMessageId == "reply")
+        try await client.setBotMessagePin(id: "bot-a", threadId: "thread-a", pinnedMessageId: nil, expectedPinnedMessageId: "reply")
+        state.apply(try profileFrame(await frames.next()))
+        #expect(state.bot("bot-a")?.pinnedMessageId == nil)
+        #expect(state.streaming["thread-a"] == "Live reply")
+        #expect(await server.revokeDevice(id: paired.device.id))
+        #expect(await server.handleRequest(request(pin)).statusCode == 401)
+        let saved = try #require(try await db.loadBot(id: "bot-a"))
+        #expect(try JSONDecoder().decode(Bot.self, from: Data(saved.rawJSON.utf8)).pinnedMessageId == nil)
+    }
+
     @Test("Paired and desktop profile edits preserve a working turn and retained conversation", .timeLimit(.minutes(1)))
     func pairedNativeBotProfile() async throws {
         let db = try DatabaseService(path: ":memory:")

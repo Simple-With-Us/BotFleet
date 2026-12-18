@@ -189,6 +189,15 @@ enum ChatFixture {
             if firstKeystrokeProbe {
                 add(role: "bot", kind: "text", text: "Transcript Ready")
             }
+            if arguments.contains("-chat-fixture-pin") {
+                let id = "fixture-pinned-reply"
+                apply(session, message(threadId, id, role: "bot", kind: "text",
+                                       at: step(), parent: parent, text: "The updated release checklist is ready for review."))
+                session.debugMutateState { state in
+                    guard let index = state.bots.firstIndex(where: { $0.threadId == threadId }) else { return }
+                    state.bots[index].pinnedMessageId = id
+                }
+            }
             setBusy(session, threadId: threadId, busy: false)
             return
         }

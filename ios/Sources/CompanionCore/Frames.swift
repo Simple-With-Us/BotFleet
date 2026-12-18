@@ -67,7 +67,7 @@ public struct RuntimeEvent: Codable, Hashable, Sendable {
     public static let nativeBotProfileChanged = "nativeBotProfile.changed"
 }
 
-/// The saved display fields are independent of a conversation's live state.
+/// Saved display fields and optional pin state, independent of a conversation's live state.
 public struct NativeBotProfile: Codable, Hashable, Sendable {
     public let id: String
     public let threadId: String
@@ -76,6 +76,10 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
     public let description: String
     public let notifications: Bool
     public let avatarCrop: AvatarCrop?
+    /// True carries an authoritative pin, including a nil value when cleared.
+    /// Older profile events leave the current pin untouched.
+    public let includesMessagePin: Bool?
+    public let pinnedMessageId: String?
 
     static func isValidBotId(_ id: String) -> Bool {
         (1...200).contains(id.utf8.count) && id.unicodeScalars.allSatisfy {
@@ -83,7 +87,7 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
         }
     }
 
-    init(bot: Bot) {
+    init(bot: Bot, includesMessagePin: Bool = false) {
         id = bot.id
         threadId = bot.threadId
         name = bot.name
@@ -91,6 +95,8 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
         description = bot.description
         notifications = bot.notifications
         avatarCrop = bot.avatarCrop.flatMap { $0.isNativeProfileChoice ? $0 : nil }
+        self.includesMessagePin = includesMessagePin ? true : nil
+        pinnedMessageId = includesMessagePin ? bot.pinnedMessageId : nil
     }
 
     func applying(to bot: Bot) -> Bot {
@@ -101,6 +107,7 @@ public struct NativeBotProfile: Codable, Hashable, Sendable {
         result.description = description
         result.notifications = notifications
         if let avatarCrop, avatarCrop.isNativeProfileChoice { result.avatarCrop = avatarCrop }
+        if includesMessagePin == true { result.pinnedMessageId = pinnedMessageId }
         return result
     }
 }

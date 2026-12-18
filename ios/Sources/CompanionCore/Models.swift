@@ -632,6 +632,8 @@ public struct Bot: Codable, Hashable, Identifiable, Sendable {
     public var supportsFileComments: Bool? = nil
     /// Advertised by hosted writers that require an exact thread and branch.
     public var supportsScopedConversationActions: Bool? = nil
+    /// Advertised by native writers for the bot's writable main conversation.
+    public var supportsScopedMessagePins: Bool? = nil
     public var messages: [Message]?
     public var activeLeafId: String?
     /// Paged responses only: there is more transcript above what you got.

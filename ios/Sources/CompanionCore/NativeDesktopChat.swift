@@ -490,6 +490,33 @@ public struct NativeDesktopChat: Sendable {
         )
     }
 
+    public func setBotMessagePin(
+        botId: String, threadId: String, pinnedMessageId: String?, expectedPinnedMessageId: String?
+    ) async throws {
+        try await database.setNativeBotMessagePin(
+            botId: botId, threadId: threadId, pinnedMessageId: pinnedMessageId, expectedPinnedMessageId: expectedPinnedMessageId
+        )
+    }
+
+    public func botMessagePinCandidates(botId: String, threadId: String, messageIds: [String]) async throws -> Set<Data> {
+        try await database.nativeBotMessagePinCandidates(botId: botId, threadId: threadId, messageIds: messageIds)
+    }
+
+    public func supportsBotMessagePins(botId: String, threadId: String) async throws -> Bool {
+        guard let bot = try await source.botSummary(id: botId),
+              bot.id.utf8.elementsEqual(botId.utf8), bot.threadId.utf8.elementsEqual(threadId.utf8) else { return false }
+        return bot.supportsScopedMessagePins == true
+    }
+
+    public func botMessagePinContext(
+        botId: String, threadId: String, messageId: String, limit: Int
+    ) async throws -> ThreadPage {
+        try await database.requireNativeBotMessagePin(botId: botId, threadId: threadId, messageId: messageId)
+        let page = try await transcript(threadId: threadId, around: messageId, limit: limit)
+        try await database.requireNativeBotMessagePin(botId: botId, threadId: threadId, messageId: messageId)
+        return page
+    }
+
     /// Reads an inert attachment of the exact saved message in this host.
     public func messageAttachment(threadId: String, messageId: String, filename: String) async throws -> (data: Data, mime: String)? {
         try await database.messageAttachment(threadId: threadId, messageId: messageId, filename: filename)

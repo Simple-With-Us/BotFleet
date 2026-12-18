@@ -299,6 +299,25 @@ public enum BotOrganize {
 
     // MARK: - Pinned message
 
+    public enum BotMessagePinRoute: Equatable {
+        case native
+        case hosted
+    }
+
+    public static func botMessagePinRoute(
+        nativeChatTextOnly: Bool?, supportsConversationBranches: Bool, supportsScopedMessagePins: Bool?
+    ) -> BotMessagePinRoute? {
+        if nativeChatTextOnly == true {
+            return supportsScopedMessagePins == true ? .native : nil
+        }
+        // Read-only native hosts also omit nativeChatTextOnly. Their
+        // chronological transcript keeps them off the hosted PATCH route.
+        if nativeChatTextOnly == false && supportsConversationBranches {
+            return .hosted
+        }
+        return nil
+    }
+
     /// A message the harness will accept as a pin: settled text with an id
     /// of the shape it checks.  A row still waiting to send is drawn from a
     /// local id the harness never stored, so it cannot be pinned.
