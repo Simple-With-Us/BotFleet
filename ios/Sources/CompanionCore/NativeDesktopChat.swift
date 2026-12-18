@@ -323,6 +323,27 @@ public struct NativeDesktopChat: Sendable {
     }
     #endif
 
+    /// Archive affects the roster only.  Never interrupt active work to archive a bot.
+    public func organizeBot(_ bot: Bot, patch: BotOrganizePatch) async throws {
+        guard patch.hidden == true else {
+            _ = try await database.changeNativeBotOrganization(bot, patch: patch)
+            return
+        }
+        let context = runtime.macExecutionContext
+        let coordinator = runtime.runtime.engineCoordinator
+        let database = database
+        try await runtime.runtime.engineSwitch.updateDesktopThreadArchive(botId: bot.id, archiving: true) { owner in
+            if owner != .nativeSwift, await context.registeredProfile(forBotId: bot.id) != nil {
+                throw NativeDesktopChatError.runtimeNotNative(botId: bot.id)
+            }
+            guard await !coordinator.isBotActive(botId: bot.id) else {
+                throw NativeDesktopThreadArchiveError.working
+            }
+            try Task.checkCancellation()
+            _ = try await database.changeNativeBotOrganization(bot, patch: patch)
+        }
+    }
+
     /// Set a reaction on an existing local message without starting a turn.
     public func setReaction(_ request: NativeDesktopReactionRequest) async throws -> Message {
         try await service.setReaction(request)
