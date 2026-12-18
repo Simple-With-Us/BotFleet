@@ -21,6 +21,20 @@ public enum ThreadChatFacts {
         case unavailable = "Unavailable"
     }
 
+    public static func matchesConversation(
+        _ address: MacComposerDraftAddress?, threadID: String, botID: String?, roomID: String?
+    ) -> Bool {
+        guard let address, !threadID.isEmpty else { return false }
+        let destination: MacComposerDestination
+        switch (botID, roomID) {
+        case (let id?, nil): destination = .bot(id)
+        case (nil, let id?): destination = .room(id)
+        default: return false
+        }
+        // The address compares opaque identifiers byte for byte.
+        return address == MacComposerDraftAddress(host: address.host, destination: destination, threadId: threadID)
+    }
+
     /// A known conversation can still lack a route while changing hosts.
     /// Room and bot tasks both carry their own archive state.
     public static func sendAvailability(

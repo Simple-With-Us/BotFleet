@@ -1821,9 +1821,13 @@ struct MacDetailChatView: View {
             return reading.percent.map { "\($0)% context" }
         }()
         let isKnownThread = task != nil || session.activeMainThreadId?.utf8.elementsEqual(threadId.utf8) == true
+        let address = session.composerTarget?.address
+        let matchesDisplayedChat = ThreadChatFacts.matchesConversation(
+            address, threadID: threadId, botID: bot?.id, roomID: room?.id
+        )
         let sending = ThreadChatFacts.sendAvailability(
             task: task, showsComposer: canShowConversationComposer && !session.isNativeComposerArchived,
-            hasRoute: isKnownThread && session.composerTarget != nil,
+            hasRoute: isKnownThread && matchesDisplayedChat,
             connected: session.status.isConnected, isOff: bot?.isOff == true
         )
         return ThreadChatFacts.make(
@@ -1841,7 +1845,7 @@ struct MacDetailChatView: View {
                 threadTitle: task?.title ?? (bot == nil ? nil : conversationTitle),
                 bot: bot,
                 driverKinds: session.status.isConnected ? session.instanceDriverKinds : [:],
-                usesNativeMacEngine: session.composerTarget?.address.host == .nativeThisMac,
+                usesNativeMacEngine: matchesDisplayedChat && address?.host == .nativeThisMac,
                 sending: sending
             )
         )
