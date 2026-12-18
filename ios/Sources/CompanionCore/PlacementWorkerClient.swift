@@ -164,6 +164,13 @@ public actor PlacementWorkerClient: CustomReflectable {
     }
 
     public private(set) var controller: Fence
+    // A registration replaces its predecessor even within the same epoch.
+    // Keep these two exchanges single-flight across URLSession suspension.
+    private var exchangingRegistration = false
+    // A missing receipt after a failed exchange is different from an accepted
+    // registration with a legacy controller that omits the order field.
+    private var registrationUnconfirmed = false
+    private var heartbeatOrder: HeartbeatOrder?
     private let origin: HostOrigin
     private let credentialId: String
     private let secret: RedactedSecret
@@ -231,13 +238,39 @@ public actor PlacementWorkerClient: CustomReflectable {
 
     public func register(capabilities: [Capability], sample: HostCapacitySample) async throws -> Fence {
         try validate(sample)
-        return try await acknowledge(.register, RegisterFields(capabilities: capabilities, sample: WorkerCapacitySample(value: sample)))
+        guard !exchangingRegistration else { throw Failure.invalidRequest }
+        exchangingRegistration = true
+        defer { exchangingRegistration = false }
+        // A lost response can still have replaced the registration at the controller.
+        registrationUnconfirmed = true
+        heartbeatOrder = nil
+        let fields = RegisterFields(capabilities: capabilities, sample: WorkerCapacitySample(value: sample))
+        let reply: Reply<RegisterReply> = try await call(.register, fields)
+        try requireAcceptance(reply)
+        if let id = reply.body.registrationId {
+            guard UUID(uuidString: id)?.uuidString.lowercased() == id else { throw Failure.invalidResponse }
+            heartbeatOrder = HeartbeatOrder(registrationId: id, sequence: 0)
+        }
+        registrationUnconfirmed = false
+        return reply.fence
     }
 
     public func heartbeat(leases: [String], admission: Admission, sample: HostCapacitySample) async throws -> [String] {
         try validate(sample)
-        guard leases.allSatisfy({ !$0.isEmpty }) else { throw Failure.invalidRequest }
-        let request = HeartbeatFields(leases: leases, admission: admission, sample: WorkerCapacitySample(value: sample))
+        guard !exchangingRegistration, !registrationUnconfirmed, leases.allSatisfy({ !$0.isEmpty }) else {
+            throw Failure.invalidRequest
+        }
+        exchangingRegistration = true
+        defer { exchangingRegistration = false }
+        if var order = heartbeatOrder {
+            // Reserve before sending.  A timeout must never reuse a delivered sequence.
+            guard order.sequence < Self.maxWireInteger else { throw Failure.invalidRequest }
+            order.sequence += 1
+            heartbeatOrder = order
+        }
+        let request = HeartbeatFields(
+            leases: leases, admission: admission, sample: WorkerCapacitySample(value: sample), order: heartbeatOrder
+        )
         let reply: Reply<HeartbeatReply> = try await call(.heartbeat, request)
         guard reply.body.pendingStops.allSatisfy({ !$0.isEmpty }), reply.accepted == nil else {
             throw Failure.invalidResponse
@@ -314,12 +347,6 @@ public actor PlacementWorkerClient: CustomReflectable {
         return LeaseFields(jobId: jobId, leaseId: leaseId)
     }
 
-    private func acknowledge(_ intent: Intent, _ fields: some Encodable) async throws -> Fence {
-        let reply: Reply<EmptyFields> = try await call(intent, fields)
-        try requireAcceptance(reply)
-        return reply.fence
-    }
-
     private func requireAcceptance(
         _ reply: Reply<some Decodable>, allowNewerReportFence: Bool = false
     ) throws {
@@ -346,6 +373,7 @@ public actor PlacementWorkerClient: CustomReflectable {
 
     private func adopt(_ fence: Fence) {
         if isAudienceFence(fence), fence.epoch > controller.epoch {
+            heartbeatOrder = nil
             controller = fence
         }
     }
@@ -432,10 +460,28 @@ private extension PlacementWorkerClient {
         var sample: WorkerCapacitySample
     }
 
+    struct RegisterReply: Decodable {
+        let registrationId: String?
+
+        private enum CodingKeys: String, CodingKey { case registrationId }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            // Only an absent receipt indicates a legacy, unordered controller.
+            registrationId = fields.contains(.registrationId) ? try fields.decode(String.self, forKey: .registrationId) : nil
+        }
+    }
+
+    struct HeartbeatOrder: Encodable {
+        let registrationId: String
+        var sequence: Int
+    }
+
     struct HeartbeatFields: Encodable {
         var leases: [String]
         var admission: Admission
         var sample: WorkerCapacitySample
+        var order: HeartbeatOrder?
     }
 
     struct LeaseFields: Encodable {

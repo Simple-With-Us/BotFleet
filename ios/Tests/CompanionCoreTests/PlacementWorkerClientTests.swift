@@ -64,6 +64,124 @@ final class PlacementWorkerClientTests: XCTestCase {
         XCTAssertEqual(fence, Worker.Fence(controllerId: controllerId, epoch: 0))
     }
 
+    func testHeartbeatSequenceBelongsToTheAcknowledgedRegistration() async throws {
+        let client = try mockedWorker()
+        let controllerId = controllerId
+        defer { PlacementWorkerFixtureProtocol.handler = nil }
+        for id in [UUID().uuidString.lowercased(), UUID().uuidString.lowercased(), nil] {
+            PlacementWorkerFixtureProtocol.handler = { _ in
+                var response: [String: Any] = ["controllerId": controllerId, "epoch": 0, "accepted": true]
+                if let id { response["registrationId"] = id }
+                return (200, response)
+            }
+            _ = try await client.register(capabilities: [.macos], sample: sample)
+            for sequence in 1...3 {
+                PlacementWorkerFixtureProtocol.handler = { request in
+                    let body = try PlacementWorkerFixtureProtocol.body(request)
+                    if let id {
+                        let order = try XCTUnwrap(body["order"] as? [String: Any])
+                        XCTAssertEqual(order["registrationId"] as? String, id)
+                        XCTAssertEqual(order["sequence"] as? Int, sequence)
+                    } else {
+                        XCTAssertNil(body["order"])
+                    }
+                    if sequence == 2 { throw URLError(.timedOut) }
+                    return (200, ["controllerId": controllerId, "epoch": 0, "pendingStops": ["lease"]])
+                }
+                if sequence == 2 {
+                    await expectFailure(.transport) {
+                        try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+                    }
+                } else {
+                    let stops = try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+                    XCTAssertEqual(stops, ["lease"])
+                }
+            }
+        }
+    }
+
+    func testMalformedReceiptCannotEnableAnUnorderedRegistration() async throws {
+        let client = try mockedWorker()
+        let controllerId = controllerId
+        defer { PlacementWorkerFixtureProtocol.handler = nil }
+        for invalid in ["bad id", "", NSNull(), 42] as [Any] {
+            PlacementWorkerFixtureProtocol.handler = { _ in
+                (200, ["controllerId": controllerId, "epoch": 0, "accepted": true, "registrationId": invalid])
+            }
+            await expectFailure(.invalidResponse) {
+                try await client.register(capabilities: [.macos], sample: sample)
+            }
+            await expectFailure(.invalidRequest) {
+                try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+            }
+        }
+    }
+
+    func testLostReplacementReceiptBlocksHeartbeatUntilReregistered() async throws {
+        let client = try mockedWorker()
+        let controllerId = controllerId
+        defer { PlacementWorkerFixtureProtocol.handler = nil }
+        let first = UUID().uuidString.lowercased()
+        PlacementWorkerFixtureProtocol.handler = { _ in
+            (200, ["controllerId": controllerId, "epoch": 0, "accepted": true, "registrationId": first])
+        }
+        _ = try await client.register(capabilities: [.macos], sample: sample)
+        PlacementWorkerFixtureProtocol.handler = { _ in throw URLError(.timedOut) }
+        await expectFailure(.transport) {
+            try await client.register(capabilities: [.macos], sample: sample)
+        }
+        PlacementWorkerFixtureProtocol.handler = { _ in
+            XCTFail("An uncertain registration cannot send an ordered or legacy heartbeat")
+            throw URLError(.badServerResponse)
+        }
+        await expectFailure(.invalidRequest) {
+            try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+        }
+
+        let replacement = UUID().uuidString.lowercased()
+        PlacementWorkerFixtureProtocol.handler = { _ in
+            (200, ["controllerId": controllerId, "epoch": 0, "accepted": true, "registrationId": replacement])
+        }
+        _ = try await client.register(capabilities: [.macos], sample: sample)
+        PlacementWorkerFixtureProtocol.handler = { request in
+            let body = try PlacementWorkerFixtureProtocol.body(request)
+            let order = try XCTUnwrap(body["order"] as? [String: Any])
+            XCTAssertEqual(order["registrationId"] as? String, replacement)
+            XCTAssertEqual(order["sequence"] as? Int, 1)
+            return (200, ["controllerId": controllerId, "epoch": 0, "pendingStops": []])
+        }
+        let stops = try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+        XCTAssertTrue(stops.isEmpty)
+    }
+
+    func testNewEpochDiscardsTheOldRegistration() async throws {
+        let client = try mockedWorker()
+        let controllerId = controllerId
+        let id = UUID().uuidString.lowercased()
+        defer { PlacementWorkerFixtureProtocol.handler = nil }
+        PlacementWorkerFixtureProtocol.handler = { _ in
+            (200, ["controllerId": controllerId, "epoch": 0, "accepted": true, "registrationId": id])
+        }
+        _ = try await client.register(capabilities: [.macos], sample: sample)
+        PlacementWorkerFixtureProtocol.handler = { request in
+            let body = try PlacementWorkerFixtureProtocol.body(request)
+            XCTAssertNotNil(body["order"])
+            return (409, ["controllerId": controllerId, "epoch": 1, "error": "new controller"])
+        }
+        await expectFailure(.refused(status: 409)) {
+            try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+        }
+        PlacementWorkerFixtureProtocol.handler = { request in
+            let body = try PlacementWorkerFixtureProtocol.body(request)
+            XCTAssertEqual(body["epoch"] as? Int, 1)
+            XCTAssertNil(body["order"])
+            return (409, ["controllerId": controllerId, "epoch": 1, "error": "register again"])
+        }
+        await expectFailure(.refused(status: 409)) {
+            try await client.heartbeat(leases: [], admission: .init(admit: true), sample: sample)
+        }
+    }
+
     func testConflictAdoptsOnlyNewerFenceForTheEnrolledController() async throws {
         let client = try mockedWorker()
         let controllerId = controllerId
