@@ -221,6 +221,74 @@ describe("usage quota mapping", () => {
   });
 });
 
+describe("remote quota poll skip hints", () => {
+  const instance = {
+    instanceId: "antigravity",
+    driverKind: "antigravityAgent",
+    models: { options: [{ id: "claude-opus-4-6-thinking" }] },
+  };
+  const previous = {
+    ...opus, id: "previous", remainingPercent: 38, status: "available", resetAt: null, skip: false, skipReason: null,
+  };
+  const fresh = { ...previous, id: "fresh", remainingPercent: 72 };
+
+  async function pollTwice(skipModelTypes: unknown[], skipModelIds: string[] = []) {
+    const poller = new UsageQuotaPoller(async () => parseLocalQuotaPayload(null));
+    poller.configure({
+      settings: () => ({ ingestUrl: "https://usage.example.test", readToken: "fixture" }),
+      instances: () => [instance],
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      throw new Error("unexpected fetch in quota fixture");
+    });
+    fetchMock.mockResolvedValueOnce(Response.json({
+      ok: true, generatedAt: "2026-12-18T18:00:00Z", windows: [previous], skipModelTypes: [], skipModelIds: [],
+    }));
+    fetchMock.mockResolvedValueOnce(Response.json({
+      ok: true, generatedAt: "2026-12-18T18:01:00Z", windows: [fresh], skipModelTypes, skipModelIds,
+    }));
+    try {
+      await poller.poll();
+      expect(poller.getWindows()).toMatchObject([previous]);
+      expect(poller.getStatus().lastError).toBeNull();
+      await poller.poll();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      return poller;
+    } finally {
+      fetchMock.mockRestore();
+    }
+  }
+
+  beforeEach(() => { quotaCooldowns.clearWhere(() => true); });
+  afterEach(() => { quotaCooldowns.clearWhere(() => true); });
+
+  it("replaces prior windows on structured skip hints without routing from hints alone", async () => {
+    const poller = await pollTwice([{ instanceId: "antigravity", model: "claude-opus-4-6-thinking" }]);
+    expect(poller.getStatus().lastError).toBeNull();
+    expect(poller.getWindows()).toMatchObject([fresh]);
+    expect(quotaCooldowns.list()).toEqual([]);
+  });
+
+  it("replaces prior windows on legacy string hints", async () => {
+    const poller = await pollTwice(["claude-opus"], ["claude-opus-4-6-thinking"]);
+    expect(poller.getStatus().lastError).toBeNull();
+    expect(poller.getWindows()).toMatchObject([fresh]);
+    expect(quotaCooldowns.list()).toEqual([]);
+  });
+
+  it.each([
+    { instanceId: "antigravity" },
+    { instanceId: "antigravity", model: 42 },
+    { instanceId: " ", model: "claude-opus-4-6-thinking" },
+    { instanceId: "antigravity", model: "" },
+  ])("retains the last good display when skip hint %j is malformed", async (hint) => {
+    const poller = await pollTwice([hint]);
+    expect(poller.getStatus().lastError).toBe("invalid quota-windows payload");
+    expect(poller.getWindows()).toMatchObject([previous]);
+    expect(quotaCooldowns.list()).toEqual([]);
+  });
+});
+
 describe("local subscription caps", () => {
   // Relative to the run, never a pinned date: a fixture whose reset is in the
   // past would stop capping and quietly turn this suite green.

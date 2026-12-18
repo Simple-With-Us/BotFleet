@@ -68,11 +68,19 @@ export type LocalQuotaView = LocalQuotaFreshness & {
   issues: Record<string, string>;
 };
 
+// Usage Monitor sends instance/model records for exhausted Antigravity pools.
+// Older installations supply strings.
+// Routing still derives from the validated windows alone.
+const skipModelTypeSchema = z.union([
+  z.string(),
+  z.object({ instanceId: z.string().trim().min(1), model: z.string().trim().min(1) }),
+]);
+
 export type QuotaWindowsPayload = {
   ok: true;
   generatedAt: string;
   windows: RemoteQuotaWindow[];
-  skipModelTypes: string[];
+  skipModelTypes: Array<z.infer<typeof skipModelTypeSchema>>;
   skipModelIds: string[];
 };
 
@@ -114,7 +122,7 @@ const quotaWindowsPayloadSchema = z.object({
   ok: z.literal(true),
   generatedAt: z.string(),
   windows: z.array(z.unknown()),
-  skipModelTypes: z.array(z.string()).default([]),
+  skipModelTypes: z.array(skipModelTypeSchema).default([]),
   skipModelIds: z.array(z.string()).default([]),
 });
 
