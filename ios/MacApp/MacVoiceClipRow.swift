@@ -58,6 +58,42 @@ final class MacClipPlayer: ObservableObject {
     }
 }
 
+/// Saved annotations are readable even when the audio is no longer available.
+struct MacRecordingDetailsView: View {
+    let details: MacRecordingDetails
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 10) {
+                field("Original Transcript", details.transcript ?? "No speech recognized")
+                if let correction = details.correction { field("Correction", correction) }
+                if let note = details.note { field("Note", note) }
+                if let translation = details.translation {
+                    field(details.language.map { "Translation (\($0))" } ?? "Translation", translation)
+                }
+            }
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+        } label: {
+            Label("Recording Details", systemImage: "text.quote")
+                .font(.callout)
+        }
+    }
+
+    private func field(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(verbatim: value)
+                .font(.body)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 /// Replay the original audio associated with a saved user message.
 struct MacSavedRecordingRow: View {
     let reference: MacSavedRecording
