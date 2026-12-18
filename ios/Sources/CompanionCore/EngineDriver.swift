@@ -21,6 +21,14 @@ public struct TurnInput: Equatable, Sendable, Codable {
     // a paired request or a saved queue entry cannot opt into a backup.
     private(set) var macBackup: NativeMacModelBackup?
     private(set) var requiresConfirmedModel = false
+    // A runtime registration cannot be supplied by a serialized caller.
+    var macCodexRegistration: UUID?
+
+    func continuingMacCodex(_ providerID: String) -> TurnInput {
+        TurnInput(threadId: threadId, botId: botId, prompt: prompt, modelId: modelId,
+                  resumeSessionId: providerID, workingDirectory: workingDirectory,
+                  environment: environment, configOptions: configOptions, toolPreparation: toolPreparation)
+    }
 
     func choosingMacBackup(_ backup: NativeMacModelBackup) -> TurnInput {
         var copy = self
@@ -80,6 +88,7 @@ public struct TurnInput: Equatable, Sendable, Codable {
             configOptions: configOptions, toolPreparation: preparation)
         copy.macBackup = macBackup
         copy.requiresConfirmedModel = requiresConfirmedModel
+        copy.macCodexRegistration = macCodexRegistration
         return copy
     }
 }
@@ -656,6 +665,7 @@ public actor TurnDispatcherActor {
     }
 
     private var activeTurns: [String: ActiveTurnContext] = [:]
+    private var windowCursors: [Data: NativeCodexWindowCursor] = [:]
     private var unsettledTasks: [UUID: Task<Void, Never>] = [:]
     private struct Cancellation {
         let threadId: String
@@ -820,6 +830,7 @@ public actor TurnDispatcherActor {
             transcriptOwner: active.transcriptOwner, foreground: active.foreground, roomInvocation: active.roomInvocation, task: task
         )
         cancellationByThread[threadId] = generation
+        windowCursors.removeValue(forKey: Data(threadId.utf8))
         activeTurns.removeValue(forKey: threadId)
         active.task.cancel()
         return task
@@ -1046,6 +1057,7 @@ public actor TurnDispatcherActor {
     /// Fence admission before cancelling owned turns, then await their persistence and stream settlement.
     public func shutdownAndDrain() async throws {
         isShutdown = true
+        windowCursors.removeAll()
         let turns = Array(activeTurns.values)
         for turn in turns {
             _ = beginCancellation(threadId: turn.threadId, generation: turn.generation)
@@ -1186,6 +1198,10 @@ public actor TurnDispatcherActor {
     ) async -> NativeForegroundChatActivity.Ending {
         var ending: NativeForegroundChatActivity.Ending = .failed
 
+        // Taking a cursor is destructive, including for a phone, queue or failed send.
+        let key = Data(originalInput.threadId.utf8)
+        let previous = windowCursors.removeValue(forKey: key)
+        var savedPromptID: String?
         let input: TurnInput
         if let userMessageId = origin.userMessageId, let (admission, stream) = pendingAdmission {
             do {
@@ -1221,9 +1237,10 @@ public actor TurnDispatcherActor {
                         updatedAt: now
                     )
                 )
+                let promptID = "user-\(UUID().uuidString)"
                 try await database.insertMessage(
                     MessageRecord(
-                        id: "user-\(UUID().uuidString)",
+                        id: promptID,
                         threadId: originalInput.threadId,
                         role: "user",
                         kind: "text",
@@ -1232,6 +1249,7 @@ public actor TurnDispatcherActor {
                         model: originalInput.modelId
                     )
                 )
+                savedPromptID = promptID
             } catch {
                 if requiresDurablePersistence {
                     persistenceFailed = true
@@ -1246,6 +1264,25 @@ public actor TurnDispatcherActor {
             }
         }
 
+        var windowScope: NativeCodexWindowCursor.Scope?
+        var priorReceipt: NativeCodexWindowCursor.Receipt?
+        if case .macWindow = origin, transcriptOwner == .dispatcher, let database, let savedPromptID,
+           activeTurns[input.threadId]?.foreground != nil, fallbackChain.count == 1,
+           let runner = fallbackChain.first as? CodexAppServerRunner, runner.engineId == "codex",
+           let scope = NativeCodexWindowCursor.Scope(input, driver: runner.windowDriverID) {
+            windowScope = scope
+            if let previous, previous.scope == scope {
+                do {
+                    let page = try await database.loadRecentMessages(forThread: input.threadId, limit: 3)
+                    if previous.follows(page.messages, before: savedPromptID) { priorReceipt = previous.receipt }
+                } catch {
+                    await endUnanswered(threadId: input.threadId, code: "codex_resume_unconfirmed",
+                                        message: "The previous reply could not be verified.", continuation: continuation)
+                    return .failed
+                }
+            }
+        }
+
         var accumulatedText = ""
         var buffer = BoundedTurnEventBuffer(capacity: bufferCapacity)
         var lastErrorEvent: TurnEvent?
@@ -1253,7 +1290,8 @@ public actor TurnDispatcherActor {
 
         engineLoop: for (engineIndex, driver) in fallbackChain.enumerated() {
             if Task.isCancelled || !dispatchIsCurrent(threadId: input.threadId, generation: generation) { return .aborted }
-            let engineInput = engineIndex == 0 ? input : (input.macBackup?.freshAttempt(input) ?? input.forBackupEngine())
+            let primary = priorReceipt.map { input.continuingMacCodex($0.providerID) } ?? input
+            let engineInput = engineIndex == 0 ? primary : (input.macBackup?.freshAttempt(input) ?? input.forBackupEngine())
             let route = NativeEngineRoute(botId: input.botId, engineId: driver.engineId, modelId: engineInput.modelId)
             // A Codex resume is bound to the original provider until that
             // provider confirms the saved thread, including watchdog failures.
@@ -1286,6 +1324,7 @@ public actor TurnDispatcherActor {
                     guard !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation)
                     else { return .aborted }
                 }
+                let windowAttempt = windowScope.map { _ in NativeCodexWindowAttempt(previous: priorReceipt) }
                 var unconfirmedResume = expectedResume
                 var sawVisibleOutput = false
                 var terminalError: (code: String, message: String)?
@@ -1311,7 +1350,9 @@ public actor TurnDispatcherActor {
                                 try authorization.whileOpen {}
                             }
                             let started = ContinuousClock.now
-                            let stream = try await driver.sendTurn(input: engineInput)
+                            let stream = try await NativeCodexWindowAttempt.$current.withValue(windowAttempt) {
+                                try await driver.sendTurn(input: engineInput)
+                            }
                             // Count opened streams only. Preserve startup time for a successful open.
                             measurement.beginAttempt(at: started)
                             return stream
@@ -1415,7 +1456,7 @@ public actor TurnDispatcherActor {
 
                     // A watchdog timeout can race a successful write before the session event is read.
                     // Preserve transient classification but never replay that ambiguous attempt.
-                    if unconfirmedResume == nil && input.macBackup == nil && !origin.isQueuedMac &&
+                    if priorReceipt == nil && unconfirmedResume == nil && input.macBackup == nil && !origin.isQueuedMac &&
                         limit == nil && verdict.isTransient && attempt < maxRetriesPerEngine {
                         attempt += 1
                         if retryDelaySeconds > 0 {
@@ -1454,9 +1495,10 @@ public actor TurnDispatcherActor {
                     await recovery.clearSuccessfulQuota(route: route)
                     if transcriptOwner == .dispatcher, let database, !accumulatedText.isEmpty {
                         do {
+                            let replyID = "assistant-\(UUID().uuidString)"
                             try await database.insertMessage(
                                 MessageRecord(
-                                    id: "assistant-\(UUID().uuidString)",
+                                    id: replyID,
                                     threadId: input.threadId,
                                     role: "assistant",
                                     kind: "text",
@@ -1467,6 +1509,16 @@ public actor TurnDispatcherActor {
                                     metadataJSON: try NativeReplyMetadata(route: route, replyTiming: timing).encodedJSON()
                                 )
                             )
+                            if let windowScope, let savedPromptID, let receipt = windowAttempt?.receipt,
+                               !Task.isCancelled, dispatchIsCurrent(threadId: input.threadId, generation: generation) {
+                                if windowCursors.count >= 64, let first = windowCursors.keys.first {
+                                    windowCursors.removeValue(forKey: first)
+                                }
+                                windowCursors[key] = NativeCodexWindowCursor(
+                                    scope: windowScope, receipt: receipt, promptID: savedPromptID,
+                                    prompt: input.prompt, replyID: replyID, reply: accumulatedText
+                                )
+                            }
                         } catch {
                             if requiresDurablePersistence {
                                 ending = .failed
