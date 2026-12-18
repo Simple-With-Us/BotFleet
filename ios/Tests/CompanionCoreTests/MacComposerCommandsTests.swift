@@ -3,6 +3,79 @@ import Testing
 @testable import CompanionCore
 
 struct MacComposerCommandsTests {
+    private func submission(
+        _ text: String = "/new",
+        host: MacComposerHost = .nativeThisMac,
+        destination: MacComposerDestination = .bot("bot"),
+        attachments: [PendingChatAttachment] = []
+    ) -> (MacComposerDrafts, MacComposerTarget, MacComposerSubmission) {
+        let target = MacComposerTarget(
+            generation: UUID(),
+            address: MacComposerDraftAddress(host: host, destination: destination, threadId: "conversation")
+        )
+        var drafts = MacComposerDrafts()
+        drafts.update(target, whileCurrent: target) {
+            $0.text = text
+            $0.attachments = attachments
+        }
+        return (drafts, target, drafts.submission(to: target))
+    }
+
+    private func file(_ name: String) -> PendingChatAttachment {
+        PendingChatAttachment(name: name, mime: "text/plain", data: Data(name.utf8))
+    }
+
+    @Test func newConversationCommandClassifiesComposerState() {
+        let (_, _, ready) = submission("  /NeW  ")
+        #expect(MacNewConversationCommand.evaluate(ready, isAvailable: true, isBusy: false, hasMessages: true) == .ready)
+
+        let (_, _, withAttachment) = submission(attachments: [file("notes.txt")])
+        #expect(MacNewConversationCommand.evaluate(withAttachment, isAvailable: true, isBusy: false, hasMessages: true) == .attachments)
+        #expect(MacNewConversationCommand.evaluate(ready, isAvailable: false, isBusy: false, hasMessages: true) == .unavailable)
+        #expect(MacNewConversationCommand.evaluate(ready, isAvailable: true, isBusy: true, hasMessages: true) == .busy)
+        #expect(MacNewConversationCommand.evaluate(ready, isAvailable: true, isBusy: false, hasMessages: false) == .empty)
+    }
+
+    @Test func newConversationCommandMatchesOnlyTheExactNativeBotCommand() {
+        for text in ["/new please", "/newthing", "say /new", "'/new'", "/new\nmore", "", " /new /new"] {
+            let (_, _, candidate) = submission(text)
+            #expect(MacNewConversationCommand.evaluate(candidate, isAvailable: true, isBusy: false, hasMessages: true) == nil)
+        }
+        let (_, _, room) = submission(destination: .room("bot"))
+        let (_, _, legacyLocal) = submission(host: .thisMac(origin: HostRecord.thisMac.origin.url))
+        let (_, _, remote) = submission(host: .server(
+            recordID: "saved-server", hostID: "server:fixture", origin: URL(string: "https://fleet.example")!
+        ))
+        for candidate in [room, legacyLocal, remote] {
+            #expect(MacNewConversationCommand.evaluate(candidate, isAvailable: true, isBusy: false, hasMessages: true) == nil)
+        }
+    }
+
+    @Test func newCommandRequiresTheCapturedDraftToRemainCurrent() {
+        let (original, target, candidate) = submission()
+        var drafts = original
+        #expect(drafts.isCurrent(candidate, whileCurrent: target))
+        drafts.update(target, whileCurrent: target) { $0.text = "replacement" }
+        drafts.update(target, whileCurrent: target) { $0.text = "/new" }
+        #expect(!drafts.isCurrent(candidate, whileCurrent: target))
+        drafts.didSend(candidate, includeAttachments: false)
+        #expect(drafts[target].text == "/new")
+    }
+
+    @Test func sendingNewCommandWithoutAttachmentsPreservesAChangedDraft() {
+        let (original, target, candidate) = submission()
+        var drafts = original
+        #expect(drafts.beginSend(candidate, whileCurrent: target))
+        #expect(!drafts.beginSend(candidate, whileCurrent: target))
+        drafts.update(target, whileCurrent: target) {
+            $0.text = "newer edit"
+            $0.attachments = [file("keep.txt")]
+        }
+        drafts.didSend(candidate, includeAttachments: false)
+        #expect(drafts[target].text == "newer edit")
+        #expect(drafts[target].attachments.map(\.name) == ["keep.txt"])
+    }
+
     @Test func onlyOffersSupportedActions() {
         let review = MacComposerCommand.available(canCreate: false, canFind: false, canAsk: false, canReview: true)
         #expect(review == [.reviewSkills])
