@@ -8,7 +8,9 @@ const responder = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("everyone") }),
   z.strictObject({ kind: z.literal("mentions") }),
 ]);
-const nameWithoutNul = z.string().refine((value) => !value.includes("\0"));
+// Match the existing Room PATCH and Swift String.utf16 counts, including
+// two code units per supplementary character.
+const roomName = (limit: number) => z.string().refine((value) => value.length <= limit && !value.includes("\0"));
 // Allow longer names from legacy project imports to be replaced while
 // keeping the current limit for new names.
 const MAX_EXPECTED_ROOM_NAME_LENGTH = 16_384;
@@ -17,8 +19,8 @@ export const scopedRoomEditSchema = z.strictObject({
   roomEdit: z.union([
     z.strictObject({
       ...roomIdentity,
-      expectedName: z.string().max(MAX_EXPECTED_ROOM_NAME_LENGTH).pipe(nameWithoutNul),
-      name: nameWithoutNul.pipe(z.string().min(1).max(100).refine((value) => value === value.trim())),
+      expectedName: roomName(MAX_EXPECTED_ROOM_NAME_LENGTH),
+      name: roomName(100).refine((value) => value.length > 0 && value === value.trim()),
     }),
     z.strictObject({
       ...roomIdentity,
