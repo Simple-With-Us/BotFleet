@@ -599,12 +599,46 @@ public enum QuotaDisplay {
     /// "resets in 2h 5m", or "reset unknown".
     public static func resetText(_ window: QuotaWindow, nowMs: Double) -> String {
         guard let iso = window.resetAt, let resetMs = OwnerClock.milliseconds(iso: iso) else { return "reset unknown" }
+        return resetText(at: resetMs, nowMs: nowMs)
+    }
+
+    private static func resetText(at resetMs: Double, nowMs: Double) -> String {
         let countdown = OwnerClock.countdown(untilMs: resetMs, nowMs: nowMs)
         return countdown == "resetting now" ? countdown : "resets in \(countdown)"
     }
 
+    struct AllowanceDetails {
+        let usage: String?
+        let reset: String
+        let localReset: String?
+        let isExhausted: Bool
+    }
+
+    /// Once the reported window ends, its percentage and exhaustion both apply to the previous period.
+    static func allowanceDetails(_ window: QuotaWindow, nowMs: Double) -> AllowanceDetails {
+        let date = parsedResetDate(window)
+        let resetMs = date.map { ($0.timeIntervalSince1970 * 1000).rounded() }
+        let localReset = date.map { formattedResetDate($0, timeZone: .autoupdatingCurrent) }
+        if let resetMs, resetMs <= nowMs {
+            return AllowanceDetails(
+                usage: nil, reset: "Window ended.\u{00A0} Refresh for current usage.",
+                localReset: localReset, isExhausted: false
+            )
+        }
+        return AllowanceDetails(
+            usage: allowanceText(window),
+            reset: resetMs.map { resetText(at: $0, nowMs: nowMs) } ?? "reset unknown",
+            localReset: localReset,
+            isExhausted: window.isExhausted == true
+        )
+    }
+
     /// The absolute reset date in the viewer's time zone, when the provider supplied one.
     public static func resetDateText(_ window: QuotaWindow, timeZone: TimeZone = .autoupdatingCurrent) -> String? {
+        parsedResetDate(window).map { formattedResetDate($0, timeZone: timeZone) }
+    }
+
+    private static func parsedResetDate(_ window: QuotaWindow) -> Date? {
         guard let resetAt = window.resetAt,
               resetAt.range(
                   of: #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})\z"#,
@@ -615,7 +649,13 @@ public enum QuotaDisplay {
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.isLenient = false
         formatter.dateFormat = resetAt.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
-        guard let date = formatter.date(from: resetAt) else { return nil }
+        return formatter.date(from: resetAt)
+    }
+
+    private static func formattedResetDate(_ date: Date, timeZone: TimeZone) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = timeZone
         formatter.dateFormat = "MMM d, yyyy, h:mm a"
         return formatter.string(from: date)

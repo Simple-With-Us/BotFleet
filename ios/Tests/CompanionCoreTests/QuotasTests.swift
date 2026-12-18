@@ -186,6 +186,41 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(allowance(.nan), "not reported")
     }
 
+    func testAllowanceClearsUsageAndExhaustionWhenTheReportedWindowEnds() {
+        let window = QuotaWindow(
+            id: "i", provider: "anthropic", label: "5-hour", remainingPercent: 0,
+            resetAt: "2026-10-09T20:00:00.123Z", isExhausted: true
+        )
+        let resetMs = 1_791_576_000_123.0
+        let future = QuotaDisplay.allowanceDetails(window, nowMs: resetMs - 1)
+        XCTAssertEqual(future.usage, "100% used · 0% remaining")
+        XCTAssertEqual(future.reset, "resets in 1m")
+        XCTAssertTrue(future.isExhausted)
+        XCTAssertNotNil(future.localReset)
+
+        for nowMs in [resetMs, resetMs + 1] {
+            let elapsed = QuotaDisplay.allowanceDetails(window, nowMs: nowMs)
+            XCTAssertNil(elapsed.usage)
+            XCTAssertEqual(elapsed.reset, "Window ended.\u{00A0} Refresh for current usage.")
+            XCTAssertFalse(elapsed.isExhausted)
+            XCTAssertEqual(elapsed.localReset, future.localReset)
+        }
+    }
+
+    func testAllowanceKeepsReportedUsageWhenNoValidResetIsKnown() {
+        for resetAt in [nil, "not a date", "2026-02-30T00:00:00.000Z"] as [String?] {
+            let window = QuotaWindow(
+                id: "i", provider: "anthropic", label: "5-hour", remainingPercent: 0,
+                resetAt: resetAt, isExhausted: true
+            )
+            let allowance = QuotaDisplay.allowanceDetails(window, nowMs: 1_791_576_000_123)
+            XCTAssertEqual(allowance.usage, "100% used · 0% remaining")
+            XCTAssertEqual(allowance.reset, "reset unknown")
+            XCTAssertTrue(allowance.isExhausted)
+            XCTAssertNil(allowance.localReset)
+        }
+    }
+
     func testAllowanceLabelsUseExplicitAntigravityPoolAndPeriod() throws {
         let json = #"{"provider":"google-antigravity","label":"5-hour","modelType":"geminiModels","window":"5h"}"#
         var window = try JSONDecoder().decode(QuotaWindow.self, from: Data(json.utf8))
