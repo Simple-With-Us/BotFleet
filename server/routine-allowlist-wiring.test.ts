@@ -15,14 +15,14 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { removeTempDir, spawnDetached, waitForExit } from "./testing/cleanup.ts";
 import { harnessReady } from "./testing/harness-ready.ts";
+import { freePortBlock } from "./testing/ports.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(SERVER_DIR, "testing", "fake-acp-allowlist-cli.ts");
-const PORT = 28800 + Math.floor(Math.random() * 10_000);
-const BASE = `http://127.0.0.1:${PORT}`;
 const posixOnly = describe.skipIf(process.platform === "win32");
 
-let child: ChildProcess;
+let child: ChildProcess | undefined;
+let base: string;
 let home: string;
 let tool: string;
 let stderr = "";
@@ -39,7 +39,7 @@ interface ApiBody {
 }
 
 const api = async (method: string, path: string, body?: ApiBody): Promise<{ status: number; body: any }> => {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await fetch(`${base}${path}`, {
     method,
     headers: body ? { "content-type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
@@ -121,16 +121,18 @@ posixOnly("a routine with a command allowlist", () => {
         },
       }),
     );
+    const port = await freePortBlock([0, 1]);
+    base = `http://127.0.0.1:${port}`;
     child = spawnDetached(process.execPath, [join(SERVER_DIR, "index.ts")], {
       cwd: join(SERVER_DIR, ".."),
-      env: { HOME: home, USERPROFILE: home, OMB_PORT: String(PORT), PATH: process.env.PATH ?? "", BOTFLEET_FLEET_SEAT_PROMPTS: "1" },
+      env: { HOME: home, USERPROFILE: home, OMB_PORT: String(port), PATH: process.env.PATH ?? "", BOTFLEET_FLEET_SEAT_PROMPTS: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     child.stderr!.on("data", (chunk) => (stderr += chunk));
     const deadline = Date.now() + 20_000;
     for (;;) {
       try {
-        if (await harnessReady(BASE)) break;
+        if (await harnessReady(base)) break;
       } catch {
         /* not up yet */
       }
@@ -140,7 +142,7 @@ posixOnly("a routine with a command allowlist", () => {
   }, 40_000);
 
   afterAll(async () => {
-    await waitForExit(child, { signal: "SIGTERM" });
+    if (child) await waitForExit(child, { signal: "SIGTERM" });
     await removeTempDir(home);
   });
 
