@@ -183,6 +183,107 @@ struct NativeDesktopRoomServiceTests {
         #expect(await fixture.engine.inputs.isEmpty)
     }
 
+    @Test("An edit cannot redirect a prepared phone or Mac send to the new audience")
+    func roomEditsFencePreparedSubmissions() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        try await fixture.addNativeBot(id: "c", name: "Chris")
+        let bots = try await NativeDesktopFleetSource(database: fixture.database).snapshot().fleet.bots
+        let b = try #require(bots.first { $0.id == "b" })
+        let c = try #require(bots.first { $0.id == "c" })
+        #expect(await fixture.service.isAvailableMember(c))
+        var unregistered = c
+        unregistered.id = "unregistered"
+        #expect(await fixture.service.isAvailableMember(unregistered) == false)
+        var wrongThread = c
+        wrongThread.threadId = "other"
+        #expect(await fixture.service.isAvailableMember(wrongThread) == false)
+        var hidden = b
+        hidden.hidden = true
+        var off = c
+        off.off = true
+        let available = await fixture.service.availableMembers([hidden, c, wrongThread, unregistered, off, b])
+        #expect(available.map(\.id) == ["c", "b"])
+        let committed = try await fixture.service.changeMembers(room, members: [b, c])
+        let updated = try #require(try await fixture.database.loadNativeRoom(id: room.id))
+        #expect(committed.hasSameNativeAudience(as: updated))
+        #expect(updated.memberIds == ["b", "c"])
+        await #expect(throws: NativeRoomOrganizationError.membershipChanged) {
+            _ = try await fixture.service.send(
+                roomId: room.id, threadId: room.threadId, text: "Earlier phone draft",
+                userMessageId: "stale-phone", expectedRoom: room
+            )
+        }
+        await #expect(throws: NativeRoomOrganizationError.membershipChanged) {
+            _ = try await fixture.service.sendFromMacWindow(
+                roomId: room.id, threadId: room.threadId, text: "Earlier window draft",
+                foreground: NativeForegroundChatActivity(), expectedRoom: room
+            )
+        }
+        #expect(try await fixture.database.loadAllMessages(forThread: room.threadId).isEmpty)
+        #expect(await fixture.engine.inputs.isEmpty)
+        let fresh = try await fixture.service.send(
+            roomId: room.id, threadId: room.threadId, text: "New message",
+            userMessageId: "fresh-phone", expectedRoom: committed
+        )
+        for await _ in fresh.frames {}
+        #expect(await fixture.engine.inputs.map(\.botId) == ["b", "c"])
+    }
+
+    @Test("A changed bulletin invalidates prepared sends and only the new lead gets the next message")
+    func roomEditsUpdateTheActualProviderPrompt() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let bots = try await NativeDesktopFleetSource(database: fixture.database).snapshot().fleet.bots
+        let a = try #require(bots.first { $0.id == "a" })
+        let b = try #require(bots.first { $0.id == "b" })
+        let brief = "Check all three invoices."
+        try await fixture.service.changeMembers(room, members: [a, b], bulletin: brief)
+        await #expect(throws: NativeRoomOrganizationError.membershipChanged) {
+            _ = try await fixture.service.send(
+                roomId: room.id, threadId: room.threadId, text: "Stale request",
+                userMessageId: "old-brief", expectedRoom: room
+            )
+        }
+        let changed = try #require(try await fixture.database.loadNativeRoom(id: room.id))
+        try await fixture.service.changeMembers(changed, members: [a, b], responder: .init(kind: "member", botId: "b"))
+        let fresh = try #require(try await fixture.database.loadNativeRoom(id: room.id))
+        _ = try await fixture.send("Review this batch", room: fresh)
+        let inputs = await fixture.engine.inputs
+        #expect(inputs.map(\.botId) == ["b"])
+        #expect(inputs.first?.prompt.contains(brief) == true)
+        #expect(inputs.first?.prompt.contains("Stale request") == false)
+    }
+
+    @Test("Edits are refused throughout a phone round, including cancellation cleanup")
+    func membershipWaitsForRoomDrain() async throws {
+        let fixture = try await Fixture.make(holdEngine: true)
+        defer { fixture.clean() }
+        let room = try await fixture.room(.init(kind: "everyone"))
+        let bots = try await NativeDesktopFleetSource(database: fixture.database).snapshot().fleet.bots
+        let b = try #require(bots.first { $0.id == "b" })
+        let turn = try await fixture.service.send(
+            roomId: room.id, threadId: room.threadId, text: "Pause",
+            userMessageId: "held-phone", expectedRoom: room
+        )
+        try await waitUntil { await fixture.engine.inputs.count == 1 }
+        await #expect(throws: NativeRoomOrganizationError.busy) {
+            try await fixture.service.changeMembers(room, members: [b])
+        }
+        await fixture.engine.holdNextCancellation()
+        let drain = Task { await turn.cancelAndDrain() }
+        try await waitUntil { await fixture.engine.cancellationWaiting }
+        await #expect(throws: NativeRoomOrganizationError.busy) {
+            try await fixture.service.changeMembers(room, members: [b])
+        }
+        await fixture.engine.releaseCancellation()
+        await drain.value
+        try await fixture.service.changeMembers(room, members: [b])
+        #expect(try await fixture.database.loadNativeRoom(id: room.id)?.memberIds == ["b"])
+    }
+
     @Test func pairedRoomStopWaitsForExactRoundAndRejectsStaleStops() async throws {
         let fixture = try await Fixture.make(holdEngine: true)
         defer { fixture.clean() }
@@ -482,8 +583,9 @@ struct NativeDesktopRoomServiceTests {
 
         func pairedBroker() -> NativeCompanionChat {
             let service = self.service
-            return NativeCompanionChat(database: database, roomTurns: .init(send: { roomId, threadId, text, messageId in
-                try await service.send(roomId: roomId, threadId: threadId, text: text, userMessageId: messageId).frames
+            return NativeCompanionChat(database: database, roomTurns: .init(send: { room, text, messageId in
+                try await service.send(roomId: room.id, threadId: room.threadId, text: text,
+                                       userMessageId: messageId, expectedRoom: room).frames
             }, stop: { roomId, threadId, messageId in
                 await service.stopCompanion(roomId: roomId, threadId: threadId, userMessageId: messageId)
             }), stop: { _, _ in }) { _, _, _, _ in

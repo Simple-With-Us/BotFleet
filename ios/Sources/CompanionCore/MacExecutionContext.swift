@@ -92,6 +92,12 @@ public actor MacExecutionContext: NativeExecutionContextSource {
         profiles[botId]
     }
 
+    /// Only expose identities for the Room picker, without credentials or launch options.
+    func registeredThreadIDs() -> [Data: Data] {
+        guard !stopped else { return [:] }
+        return Dictionary(uniqueKeysWithValues: profiles.values.map { (Data($0.id.utf8), Data($0.threadId.utf8)) })
+    }
+
     /// Serialize a model write with other editors sharing this runtime.
     /// Existing turns finish with their original input.  Future turns use the
     /// new model only after the store accepts the entire patch.

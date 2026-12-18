@@ -268,6 +268,21 @@ private struct NativeRoomSettings: Codable {
     var cwd: String?
     var section: String? = nil
     var pinnedMessageId: String? = nil
+    var dm: Bool? = nil
+}
+
+extension Room {
+    /// Compare opaque identifiers by their stored bytes, including responder order.
+    /// Renames, pins and section moves do not change who can receive a message.
+    public func hasSameNativeAudience(as other: Room) -> Bool {
+        id.utf8.elementsEqual(other.id.utf8) && threadId.utf8.elementsEqual(other.threadId.utf8)
+            && createdAt == other.createdAt && !isBotToBot && !other.isBotToBot
+            && bulletin.utf8.elementsEqual(other.bulletin.utf8)
+            && memberIds.elementsEqual(other.memberIds) { $0.utf8.elementsEqual($1.utf8) }
+            && defaultResponder.kind == other.defaultResponder.kind
+            && defaultResponder.botId.map { Data($0.utf8) } == other.defaultResponder.botId.map { Data($0.utf8) }
+            && cwd.map { Data($0.utf8) } == other.cwd.map { Data($0.utf8) }
+    }
 }
 
 public enum NativeRoomOrganizationChange: Sendable {
@@ -277,6 +292,7 @@ public enum NativeRoomOrganizationChange: Sendable {
 
 enum NativeRoomOrganizationError: LocalizedError, Equatable {
     case unavailable, wrongThread, nameChanged, sectionChanged, invalidName, invalidSection
+    case membershipChanged, unavailableMember, invalidLead, invalidBulletin, busy
 
     var errorDescription: String? {
         switch self {
@@ -284,6 +300,11 @@ enum NativeRoomOrganizationError: LocalizedError, Equatable {
         case .wrongThread: return "This Room switched conversations.\u{00A0} Open it again."
         case .nameChanged: return "This Room’s name changed.\u{00A0} Open Rename Room again."
         case .sectionChanged: return "This Room’s section changed.\u{00A0} Open Move To Section again."
+        case .membershipChanged: return "This Room changed.\u{00A0} Open Edit Members again."
+        case .unavailableMember: return "Choose one or more available bots on This Mac."
+        case .invalidLead: return "Choose a lead bot who is a member of this Room."
+        case .invalidBulletin: return "Keep the Room bulletin within 12,000 characters."
+        case .busy: return "Wait for the current Room activity to finish and try again."
         case .invalidName: return "Enter a Room name between 1 and 100 characters."
         case .invalidSection: return "Enter a section name between 1 and \(BotOrganize.sectionMaxLength) characters."
         }
@@ -1657,7 +1678,7 @@ public actor DatabaseService {
                 rooms.append(Room(
                     id: id, threadId: threadId, name: settings.name, memberIds: settings.memberIds,
                     defaultResponder: settings.defaultResponder, bulletin: settings.bulletin, unread: false,
-                    createdAt: sqlite3_column_double(stmt, 3) * 1000, section: settings.section, cwd: settings.cwd,
+                    createdAt: sqlite3_column_double(stmt, 3) * 1000, dm: settings.dm, section: settings.section, cwd: settings.cwd,
                     supportsScopedMessagePins: true, pinnedMessageId: settings.pinnedMessageId
                 ))
             case SQLITE_DONE:
@@ -1672,7 +1693,7 @@ public actor DatabaseService {
         nativeRoomSettingsChanges()
     }
 
-    /// Each snapshot includes the current name, section and message pin after commit.
+    /// Each snapshot includes membership, name, section and the message pin after commit.
     public func nativeRoomSettingsChanges() -> AsyncStream<Room> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<Room>.makeStream(bufferingPolicy: .bufferingNewest(256))
@@ -1687,7 +1708,8 @@ public actor DatabaseService {
 
     /// Apply a Mac window edit only if the displayed Room still owns its thread
     /// and the edited field still has the displayed value.
-    func changeNativeRoomOrganization(_ room: Room, change: NativeRoomOrganizationChange) throws {
+    @discardableResult
+    private func editNativeRoom(_ room: Room, apply: (Room) throws -> Void) throws -> Room {
         guard !room.isBotToBot, BotOrganize.isMessageId(room.id), BotOrganize.isMessageId(room.threadId) else {
             throw NativeRoomOrganizationError.unavailable
         }
@@ -1701,6 +1723,23 @@ public actor DatabaseService {
             guard current.threadId.utf8.elementsEqual(room.threadId.utf8), try ownsNativeRoomThread(room.threadId) else {
                 throw NativeRoomOrganizationError.wrongThread
             }
+            try apply(current)
+            guard let updated = try loadNativeRoom(id: room.id) else {
+                throw NativeRoomOrganizationError.unavailable
+            }
+            try Task.checkCancellation()
+            try execute(sql: "COMMIT;")
+            saved = updated
+        } catch {
+            try? execute(sql: "ROLLBACK;")
+            throw error
+        }
+        for continuation in roomSettingsObservers.values { continuation.yield(saved) }
+        return saved
+    }
+
+    func changeNativeRoomOrganization(_ room: Room, change: NativeRoomOrganizationChange) throws {
+        try editNativeRoom(room) { current in
             switch change {
             case .rename(let raw):
                 let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1727,17 +1766,69 @@ public actor DatabaseService {
                     try writeNativeRoomSetting("$.section", value: section, roomId: room.id, threadId: room.threadId)
                 }
             }
-            guard let updated = try loadNativeRoom(id: room.id) else {
-                throw NativeRoomOrganizationError.unavailable
-            }
-            try Task.checkCancellation()
-            try execute(sql: "COMMIT;")
-            saved = updated
-        } catch {
-            try? execute(sql: "ROLLBACK;")
-            throw error
         }
-        for continuation in roomSettingsObservers.values { continuation.yield(saved) }
+    }
+
+    /// The Room service reserves the round while this transaction verifies
+    /// the editor’s original audience and the identities of the selected bots.
+    @discardableResult
+    func changeNativeRoomMembers(
+        _ room: Room, members: [Bot], responder: GroupResponder? = nil, bulletin: String? = nil
+    ) throws -> Room {
+        try editNativeRoom(room) { current in
+            guard current.hasSameNativeAudience(as: room) else {
+                throw NativeRoomOrganizationError.membershipChanged
+            }
+            let ids = members.map(\.id)
+            let selectedIDs = Set(ids.map { Data($0.utf8) })
+            let retained = current.memberIds.filter { selectedIDs.contains(Data($0.utf8)) }
+            guard !ids.isEmpty, selectedIDs.count == ids.count,
+                  ids.starts(with: retained, by: { $0.utf8.elementsEqual($1.utf8) }) else {
+                throw NativeRoomOrganizationError.unavailableMember
+            }
+            let policy = responder ?? current.defaultResponder
+            let brief = bulletin ?? current.bulletin
+            guard brief.utf16.count <= 12_000, !brief.utf8.contains(0) else {
+                throw NativeRoomOrganizationError.invalidBulletin
+            }
+            switch policy.kind {
+            case "member", "agent":
+                guard let lead = policy.botId,
+                      ids.contains(where: { $0.utf8.elementsEqual(lead.utf8) }) else {
+                    throw NativeRoomOrganizationError.invalidLead
+                }
+            case "everyone", "mentions":
+                guard policy.botId == nil else { throw NativeRoomOrganizationError.invalidLead }
+            default: throw NativeRoomOrganizationError.invalidLead
+            }
+            for selected in members {
+                guard BotOrganize.isMessageId(selected.id),
+                      let bot = try nativeBotOrganizationRecords(id: selected.id).first?.bot,
+                      bot.id.utf8.elementsEqual(selected.id.utf8),
+                      bot.threadId.utf8.elementsEqual(selected.threadId.utf8),
+                      bot.createdAt == selected.createdAt, bot.hidden != true, !bot.isOff,
+                      !MacThreadArchive.isArchived(threadId: bot.threadId, of: bot) else {
+                    throw NativeRoomOrganizationError.unavailableMember
+                }
+            }
+            if !current.memberIds.elementsEqual(ids, by: { $0.utf8.elementsEqual($1.utf8) }) {
+                let encoded = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+                try writeNativeRoomSetting("$.memberIds", value: encoded, roomId: room.id, threadId: room.threadId)
+            }
+            if policy.kind != current.defaultResponder.kind
+                || policy.botId.map({ Data($0.utf8) }) != current.defaultResponder.botId.map({ Data($0.utf8) }) {
+                try writeNativeRoomSetting("$.defaultResponder.kind", value: policy.kind, roomId: room.id, threadId: room.threadId)
+                try writeNativeRoomSetting("$.defaultResponder.botId", value: policy.botId, roomId: room.id, threadId: room.threadId)
+            }
+            if !brief.utf8.elementsEqual(current.bulletin.utf8) {
+                try writeNativeRoomSetting("$.bulletin", value: brief, roomId: room.id, threadId: room.threadId)
+            }
+            guard let updated = try loadNativeRoom(id: room.id),
+                  updated.memberIds == ids, updated.defaultResponder == policy,
+                  updated.bulletin.utf8.elementsEqual(brief.utf8) else {
+                throw NativeRoomOrganizationError.membershipChanged
+            }
+        }
     }
 
     private func ownsNativeRoomThread(_ threadId: String) throws -> Bool {
@@ -1849,6 +1940,7 @@ public actor DatabaseService {
         let sql = """
         UPDATE native_rooms SET settings_json = CASE WHEN ?4 IS NULL
             THEN json_remove(settings_json, ?3)
+            WHEN ?3 = '$.memberIds' THEN json_set(settings_json, ?3, json(?4))
             ELSE json_set(settings_json, ?3, ?4) END
         WHERE id = ?1 AND thread_id = ?2;
         """

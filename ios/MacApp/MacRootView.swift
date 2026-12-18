@@ -350,7 +350,11 @@ struct MacSidebarView: View {
             }
         }
         .sheet(item: $roomEdit) { edit in
-            MacRoomEditSheet(edit: edit)
+            if edit.field == .members {
+                MacRoomMembersSheet(room: edit.room, route: edit.route)
+            } else {
+                MacRoomEditSheet(edit: edit)
+            }
         }
         .task(id: session.status.isConnected) {
             guard session.status.isConnected else { return }
@@ -575,7 +579,7 @@ struct MacThreadMenuActions: View {
 }
 
 private struct MacRoomEdit: Identifiable {
-    enum Field { case name, section }
+    enum Field { case name, section, members }
     let id = UUID()
     let room: Room
     let field: Field
@@ -593,6 +597,12 @@ private struct MacRoomMenuActions: View {
         if session.hasNativeRooms {
             Button("Rename Room…", systemImage: "pencil") {
                 edit = MacRoomEdit(room: room, field: .name, route: route)
+            }
+            if !room.isBotToBot {
+                Button("Edit Members…", systemImage: "person.2") {
+                    edit = MacRoomEdit(room: room, field: .members, route: route)
+                }
+                .disabled(!session.canEditRoomMembers(room))
             }
         }
         Menu {
@@ -640,6 +650,7 @@ private struct MacRoomEditSheet: View {
         switch edit.field {
         case .name: return value != edit.room.name
         case .section: return value != BotOrganize.normalizedSection(edit.room.section)
+        case .members: return false
         }
     }
 
@@ -821,6 +832,7 @@ struct MacBotRowView: View {
 struct MacThreadListView: View {
     @EnvironmentObject private var session: MacSession
     @State private var jobOutputTarget: MacJobOutputTarget?
+    @State private var memberEdit: MacRoomEdit?
 
     var body: some View {
         let jobConversation = session.hostedJobConversation
@@ -871,6 +883,17 @@ struct MacThreadListView: View {
                     .help("Open settings or delete \(bot.name)")
                     .accessibilityLabel("Bot Actions for \(bot.name)")
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                } else if let room = session.activeRoom, session.hasNativeRooms,
+                          !room.isBotToBot, room.supportsScopedMessagePins == true {
+                    let route = session.archiveRoute
+                    Button("Edit Members…", systemImage: "person.2") {
+                        memberEdit = MacRoomEdit(room: room, field: .members, route: route)
+                    }
+                    .controlSize(.small)
+                    .disabled(!session.canEditRoomMembers(room))
+                    .help("Edit the members, default responder and shared bulletin for this Room.")
                     .padding(.horizontal, 12)
                     .padding(.bottom, 10)
                 }
@@ -1054,6 +1077,9 @@ struct MacThreadListView: View {
             if let jobConversation { await session.loadHostedJobs(for: jobConversation) }
         }
         .onChange(of: jobConversation) { _, _ in jobOutputTarget = nil }
+        .sheet(item: $memberEdit) { edit in
+            MacRoomMembersSheet(room: edit.room, route: edit.route)
+        }
         .sheet(item: Binding<MacJobOutputTarget?>(
             get: {
                 guard let jobOutputTarget, session.isCurrentJobOutput(jobOutputTarget) else { return nil }
