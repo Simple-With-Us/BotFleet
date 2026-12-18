@@ -37,6 +37,50 @@ final class NativeBotMemoryFilesTests: XCTestCase {
         }
     }
 
+    func testMissingWorkspaceCanBeEditedBeforeTheFirstTurn() throws {
+        try withFixture(createWorkspace: false) { root, workspace in
+            try FileManager.default.removeItem(at: workspace.deletingLastPathComponent())
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            let empty = try files.read()
+            XCTAssertFalse(empty.exists)
+            XCTAssertTrue(try files.save(original: empty, text: "First note").exists)
+            let attributes = try FileManager.default.attributesOfItem(atPath: workspace.path)
+            XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o700)
+        }
+    }
+
+    func testConflictingWriterWinsAtTheCommitBoundary() throws {
+        try withFixture { root, workspace in
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            let main = workspace.appendingPathComponent("MEMORY.md")
+            for value in ["First creator", "Replaced file", "Changed in place"] {
+                let snapshot = try files.read()
+                XCTAssertThrowsError(try files.save(original: snapshot, text: "Edited") {
+                    try Data(value.utf8).write(to: main, options: value == "Changed in place" ? [] : .atomic)
+                })
+                XCTAssertEqual(try files.read().text, value)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: workspace.path), ["MEMORY.md"])
+            }
+        }
+    }
+
+    func testRefreshingTopicsDoesNotOverwriteAnExternalMemoryEdit() throws {
+        try withFixture { root, workspace in
+            let folder = workspace.appendingPathComponent("memory")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let topic = folder.appendingPathComponent("plans.md")
+            let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
+            try Data("Original".utf8).write(to: topic)
+            let original = try files.read()
+            try Data("Changed topic".utf8).write(to: topic)
+            try Data("Changed memory".utf8).write(to: workspace.appendingPathComponent("MEMORY.md"))
+            let refreshed = try original.refreshingTopics(from: files.read())
+            XCTAssertEqual(try files.readTopic(snapshot: refreshed, topic: XCTUnwrap(refreshed.topics.first)), "Changed topic")
+            XCTAssertThrowsError(try files.save(original: refreshed, text: "My draft"))
+            XCTAssertEqual(try files.read().text, "Changed memory")
+        }
+    }
+
     func testAbsentMemoryStartsEmptyAndSavesExactUTF8() throws {
         try withFixture { root, workspace in
             let files = NativeBotMemoryFiles(dataDirectory: root, botID: botID, threadID: threadID)
