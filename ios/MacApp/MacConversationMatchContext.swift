@@ -5,6 +5,7 @@ struct MacConversationMatchContext: View {
     let messages: [Message]
     let matchId: String
     var senderName: String? = nil
+    var highlightsPin = false
 
     @EnvironmentObject private var session: MacSession
     @AccessibilityFocusState private var isMatchFocused: Bool
@@ -17,7 +18,8 @@ struct MacConversationMatchContext: View {
                         let isMatch = message.id.utf8.elementsEqual(matchId.utf8)
                         VStack(alignment: .leading, spacing: 6) {
                             if isMatch {
-                                Label("Matched Message", systemImage: "magnifyingglass")
+                                Label(highlightsPin ? "Pinned Message" : "Matched Message",
+                                      systemImage: highlightsPin ? "pin.fill" : "magnifyingglass")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.tint)
                                     .accessibilityAddTraits(.isHeader)
@@ -69,8 +71,19 @@ struct MacConversationMatchContext: View {
                     if let answer = card.answered { Text(answer).font(.caption).foregroundStyle(.secondary) }
                 }
                 if let text = message.text, !text.isEmpty {
-                    MarkdownText(renderedBlocks: session.transcriptEngine.renderedBlocks(for: message))
-                        .textSelection(.enabled)
+                    if highlightsPin {
+                        let display = ChatAttachments.split(text).display
+                        if display.isEmpty {
+                            Label("Attachment", systemImage: "paperclip")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            MarkdownText(renderedBlocks: session.transcriptEngine.renderedBlocks(for: message, text: display))
+                                .textSelection(.enabled)
+                        }
+                    } else {
+                        MarkdownText(renderedBlocks: session.transcriptEngine.renderedBlocks(for: message))
+                            .textSelection(.enabled)
+                    }
                 }
             }
         }
