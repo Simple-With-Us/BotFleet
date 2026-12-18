@@ -396,6 +396,12 @@ public struct NativeDesktopChat: Sendable {
         try await service.createThread(botId: botId)
     }
 
+    /// Check the same stored source as the final transaction, even before its transcript loads.
+    public func hasNewConversationHistory(botId: String, threadId: String) async throws -> Bool {
+        try await requireWritableThread(botId: botId, threadId: threadId)
+        return try await !database.loadMessages(forThread: threadId, limit: 1).isEmpty
+    }
+
     /// A typed /new starts only from the caller’s idle conversation.
     public func createThread(botId: String, afterConversation sourceThreadId: String) async throws -> BotTask {
         try await service.createThread(botId: botId, afterConversation: sourceThreadId)

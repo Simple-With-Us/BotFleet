@@ -2755,10 +2755,24 @@ struct MacComposerBar: View {
             }
 
             if let newConversationCommand {
-                Text(newConversationCommand == .ready ? (session.newConversationError ?? newConversationCommand.hint) : newConversationCommand.hint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 12)
+                HStack {
+                    VStack(alignment: .leading) {
+                        if let error = session.newConversationError, error != newConversationCommand.hint {
+                            Text(error)
+                        }
+                        Text(newConversationCommand.hint).foregroundStyle(.secondary)
+                    }
+                    if newConversationCommand != .checking,
+                       newConversationCommand == .unavailable || newConversationCommand == .empty || session.newConversationError != nil,
+                       let check = session.newConversationCheck {
+                        Button("Check Again") {
+                            Task { await session.checkNewConversation(check, retry: true) }
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                .font(.caption)
+                .padding(.horizontal, 12)
             }
 
             if emptySideQuestion {
@@ -2893,6 +2907,9 @@ struct MacComposerBar: View {
         .frame(maxWidth: 804)
         .frame(maxWidth: .infinity)
         .background(Color(NSColor.windowBackgroundColor))
+        .task(id: session.newConversationCheck) {
+            await session.checkNewConversation(session.newConversationCheck)
+        }
     }
 
     private var composerInput: some View {

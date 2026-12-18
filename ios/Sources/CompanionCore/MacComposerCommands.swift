@@ -2,7 +2,28 @@ import Foundation
 
 /// A standalone Mac has no server command parser to handle a typed /new.
 public enum MacNewConversationCommand: Equatable, Sendable {
-    case ready, attachments, unavailable, busy, empty
+    case checking, ready, attachments, unavailable, busy, empty
+
+    /// A delayed read must still describe the same visit and exact draft.
+    public struct Check: Equatable, Sendable {
+        public let submission: MacComposerSubmission
+        let navigation: UUID
+        let visibleHistory: Bool
+
+        public init?(submission: MacComposerSubmission, navigation: UUID, visibleHistory: Bool) {
+            guard submission.matchesDraft(of: submission), submission.attachments.isEmpty,
+                  MacNewConversationCommand.matches(submission.text, for: submission.target) else { return nil }
+            self.submission = submission
+            self.navigation = navigation
+            self.visibleHistory = visibleHistory
+        }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.navigation == rhs.navigation && lhs.visibleHistory == rhs.visibleHistory
+                && lhs.submission.target == rhs.submission.target
+                && lhs.submission.matchesDraft(of: rhs.submission)
+        }
+    }
 
     public static func matches(_ text: String, for target: MacComposerTarget) -> Bool {
         guard target.address.host == .nativeThisMac, case .bot = target.destination else { return false }
@@ -11,17 +32,19 @@ public enum MacNewConversationCommand: Equatable, Sendable {
     }
 
     public static func evaluate(
-        _ submission: MacComposerSubmission, isAvailable: Bool, isBusy: Bool, hasMessages: Bool
+        _ submission: MacComposerSubmission, isAvailable: Bool, isBusy: Bool, hasMessages: Bool?
     ) -> Self? {
         guard matches(submission.text, for: submission.target) else { return nil }
         guard submission.attachments.isEmpty else { return .attachments }
         guard isAvailable else { return .unavailable }
         guard !isBusy else { return .busy }
+        guard let hasMessages else { return .checking }
         return hasMessages ? .ready : .empty
     }
 
     public var hint: String {
         switch self {
+        case .checking: return "Checking this conversation…"
         case .ready: return "Start a new conversation with this bot and keep the current one in history."
         case .attachments: return "Remove attachments before starting a new conversation."
         case .unavailable: return "Choose a connected, writable bot conversation on This Mac."

@@ -153,17 +153,11 @@ public actor NativeDesktopChatService {
         if let sourceID {
             let coordinator = engineCoordinator
             let database = database
-            // Use the same exclusive idle window as Archive, across the final store checks.
-            do {
-                try await engineSwitch.updateDesktopThreadArchive(botId: botId, archiving: true) { owner in
-                    guard owner == .nativeSwift else { throw NativeDesktopChatError.runtimeNotNative(botId: botId) }
-                    guard await !coordinator.isNativeMacQueueBotBusy(botId: botId) else {
-                        throw NativeDesktopBotManagementError.botBusy
-                    }
-                    try await database.insertAfterIdleConversation(thread, sourceID: sourceID)
+            try await engineSwitch.createIdleDesktopConversation(botId: botId) {
+                guard await !coordinator.isNativeMacQueueBotBusy(botId: botId) else {
+                    throw NativeDesktopBotManagementError.botBusy
                 }
-            } catch NativeDesktopThreadArchiveError.working {
-                throw NativeDesktopBotManagementError.botBusy
+                try await database.insertAfterIdleConversation(thread, sourceID: sourceID)
             }
             return NativeDesktopFleetSource.task(from: thread)
         }
