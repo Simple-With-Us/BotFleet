@@ -23,6 +23,8 @@ public struct NotificationFrame: Codable, Hashable, Sendable {
     public var requestId: String?
     /// The tool name, display/telemetry only — nothing depends on it.
     public var tool: String?
+    public private(set) var messageId: String?
+    public private(set) var textReply: Bool?
 
     public init(
         kind: String,
@@ -32,7 +34,9 @@ public struct NotificationFrame: Codable, Hashable, Sendable {
         title: String,
         body: String,
         requestId: String? = nil,
-        tool: String? = nil
+        tool: String? = nil,
+        messageId: String? = nil,
+        textReply: Bool? = nil
     ) {
         self.kind = kind
         self.botId = botId
@@ -42,6 +46,38 @@ public struct NotificationFrame: Codable, Hashable, Sendable {
         self.body = body
         self.requestId = requestId
         self.tool = tool
+        self.messageId = messageId
+        self.textReply = textReply
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, botId, botName, threadId, title, body, requestId, tool, messageId, textReply
+    }
+
+    // The local banner derives its pairing from the authenticated stream.
+    private enum WireOnlyKeys: String, CodingKey {
+        case localPairingId, approvalPairingId, aps, isPermission
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let metadata = try decoder.container(keyedBy: WireOnlyKeys.self)
+        let claimsPermission = metadata.contains(.isPermission)
+            && (try? metadata.decode(Bool.self, forKey: .isPermission)) != false
+        let canCarryTextReply = !metadata.contains(.localPairingId) && !metadata.contains(.approvalPairingId)
+            && !metadata.contains(.aps) && !claimsPermission
+        self.init(
+            kind: try container.decode(String.self, forKey: .kind),
+            botId: try container.decode(String.self, forKey: .botId),
+            botName: try container.decode(String.self, forKey: .botName),
+            threadId: try container.decode(String.self, forKey: .threadId),
+            title: try container.decode(String.self, forKey: .title),
+            body: try container.decode(String.self, forKey: .body),
+            requestId: try? container.decode(String.self, forKey: .requestId),
+            tool: try? container.decode(String.self, forKey: .tool),
+            messageId: try? container.decode(String.self, forKey: .messageId),
+            textReply: canCarryTextReply ? (try? container.decode(Bool.self, forKey: .textReply)) : nil
+        )
     }
 
     /// A bot blocked on you, as opposed to one reporting in.

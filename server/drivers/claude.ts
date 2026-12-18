@@ -1606,6 +1606,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
               // carried, so the auto-review step watch leaves it to the card
               itemId: ask.toolUseId,
               requestType: ask.kind,
+              textReply: ask.kind === "question" ? true : undefined,
               tool: ask.tool,
               summary: askSummary(ask),
               paths,

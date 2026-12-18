@@ -241,18 +241,51 @@ test('dispatchHarnessNotification skips foreground SSE devices and sends Live Ac
     assert.equal(JSON.parse(start.body).aps.attributes.approvalPairingId, deviceId);
   }
 
-  for (const [kind, requestId] of [['approval', undefined], ['question', 'req-10'], ['done', 'req-11']]) {
+  const question = {
+    kind: 'question', threadId: 'thread-7', botId: 'bot-1', requestId: 'req-10', messageId: 'card-10',
+    textReply: true, approvalPairingId: 'from-harness',
+  };
+  const count = sent.length;
+  await sender.dispatchHarnessNotification({ notification: question, targets: [targets[1], targets[3]] });
+  for (const [digit, deviceId] of [['3', 'bg-phone'], ['6', 'alert-only-phone']]) {
+    const delivery = sent.slice(count).find((req) => req.path === `/3/device/${digit.repeat(64)}`);
+    assert.ok(delivery);
+    const payload = JSON.parse(delivery.body);
+    assert.equal(payload.aps.category, 'BOTFLEET_QUESTION');
+    assert.equal(payload.approvalPairingId, deviceId);
+    assert.equal(payload.requestId, 'req-10');
+    assert.equal(payload.messageId, 'card-10');
+    assert.equal(payload.textReply, true);
+  }
+
+  for (const notification of [
+    { ...question, kind: 'approval', requestId: undefined },
+    { ...question, messageId: undefined },
+    { ...question, messageId: 'looks/like/a/path' },
+    { ...question, requestId: ' ' },
+    { ...question, requestId: 'é'.repeat(257) },
+    { ...question, textReply: 'true' },
+    { ...question, isPermission: true },
+    { ...question, isPermission: null },
+    { ...question, kind: 'done' },
+  ]) {
     const count = sent.length;
     await sender.dispatchHarnessNotification({
-      notification: { kind, requestId, approvalPairingId: 'from-harness' },
+      notification,
       targets: [targets[3]],
     });
     const deliveries = sent.slice(count);
     assert.equal(deliveries.length, 1);
     const payload = JSON.parse(deliveries[0].body);
-    assert.equal(payload.kind, kind);
-    assert.equal(payload.requestId, requestId);
+    assert.equal(payload.kind, notification.kind);
+    assert.equal(payload.requestId, notification.requestId);
     assert.equal(Object.hasOwn(payload, 'approvalPairingId'), false);
+    assert.equal(Object.hasOwn(payload, 'messageId'), false);
+    assert.equal(Object.hasOwn(payload, 'textReply'), false);
+    if (notification.kind === 'question') {
+      assert.equal(payload.aps.category, 'BOTFLEET_UPDATE');
+      assert.equal(payload.aps['interruption-level'], 'time-sensitive');
+    }
   }
 });
 

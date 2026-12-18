@@ -45,7 +45,46 @@ private final class ApprovalRouteProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+private final class TypedReplyRouteProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(url.host, "origin.example")
+        XCTAssertEqual(url.path, "/api/threads/thread/respond")
+        XCTAssertEqual(url.query, "expectedQuestionId=original-message")
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"ok":true,"outcome":"answered"}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 final class BackgroundApprovalRouteTests: XCTestCase {
+    func testTypedNotificationPostsTheMessageAnchorWithoutReplyTextInTheURL() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TypedReplyRouteProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let endpoint = try XCTUnwrap(CompanionEndpoint(url: "https://origin.example", kind: .hosted, priority: 0))
+        let connection = Connection(id: "original", name: "Original", host: endpoint.host, port: 443,
+                                    activeEndpoint: endpoint, endpoints: [endpoint], allowedRouteKinds: [.hosted])
+        let target = try XCTUnwrap(NotificationTarget.fromRemoteUserInfo([
+            "botId": "bot", "threadId": "thread", "requestId": "request", "kind": "question",
+            "messageId": "original-message", "textReply": true, "approvalPairingId": "this-device"
+        ]))
+        let reply = "Café + green"
+        let addressed = try XCTUnwrap(LiveActivityApprovalTarget(question: target, reply: reply))
+        let client = CompanionClient(connection: connection, token: "fixture", session: session)
+        let delivered = try await client.respondToLiveActivity(addressed, answer: .answer(reply))
+        XCTAssertTrue(delivered)
+    }
+
     func testOpeningRelayedQuestionFindsMacWhenServerSelectedAndRefusesUnknownOrAmbiguousStamp() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ApprovalRouteProtocol.self]

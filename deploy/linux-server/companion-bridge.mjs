@@ -924,7 +924,6 @@ export function pushSenderForDevice({ serverOwnsPairing, macOwnsPairing } = {}) 
 /** Relevance scores by notification kind, mirroring the native provider. */
 const CATEGORY_FOR_KIND = {
   approval: 'BOTFLEET_APPROVAL',
-  question: 'BOTFLEET_QUESTION',
 };
 
 const BLOCKING_KINDS = new Set(['approval', 'question']);
@@ -1004,14 +1003,18 @@ export function isBlockingAlertKind(kind) {
   return BLOCKING_KINDS.has(String(kind ?? ''));
 }
 
+function exactAlertId(id, maxBytes) {
+  return typeof id === 'string' && id.length > 0 && id === id.trim() && !id.includes('\0') && Buffer.byteLength(id) <= maxBytes;
+}
+
 /**
  * Full APNs alert envelope mirroring `companion/src/apns.ts` `apnsPayload`.
  *
- * @param {{title?: string, body?: string, threadId?: string, botId?: string, kind?: string, requestId?: string, tool?: string, seq?: number}} [input]
+ * @param {{title?: string, body?: string, threadId?: string, botId?: string, kind?: string, requestId?: string, messageId?: string, textReply?: boolean, tool?: string, seq?: number}} [input]
  * @param {string} [recipientDeviceId] The paired device selected for delivery.
  * @returns {Record<string, unknown>}
  */
-export function buildBridgeAlertEnvelope({ title, body, threadId, botId, kind, requestId, tool, seq } = {}, recipientDeviceId) {
+export function buildBridgeAlertEnvelope({ title, body, threadId, botId, kind, requestId, messageId, textReply, tool, seq } = {}, recipientDeviceId) {
   const payload = buildBridgeAlertPayload({ title, body, threadId, kind });
   if (isStringValue(threadId) && threadId !== '') payload.threadId = threadId;
   if (isStringValue(botId) && botId !== '') payload.botId = botId;
@@ -1019,6 +1022,14 @@ export function buildBridgeAlertEnvelope({ title, body, threadId, botId, kind, r
   if (isStringValue(requestId) && requestId !== '') payload.requestId = requestId;
   if (kind === 'approval' && payload.requestId && isStringValue(recipientDeviceId) && recipientDeviceId !== '') {
     payload.approvalPairingId = recipientDeviceId;
+  }
+  if (kind === 'question' && textReply === true &&
+      exactAlertId(requestId, 512) && exactAlertId(recipientDeviceId, 256) && !recipientDeviceId.startsWith('local:') &&
+      [threadId, botId, messageId].every((id) => typeof id === 'string' && id.length > 0 && !/[^\w-]/.test(id))) {
+    payload.aps.category = 'BOTFLEET_QUESTION';
+    payload.approvalPairingId = recipientDeviceId;
+    payload.messageId = messageId;
+    payload.textReply = true;
   }
   if (isStringValue(tool) && tool !== '') payload.tool = tool;
   if (Number.isFinite(seq)) payload.seq = seq;

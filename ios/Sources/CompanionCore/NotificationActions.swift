@@ -9,27 +9,45 @@
 import Foundation
 import UserNotifications
 
-/// The three categories a BotFleet notification can carry.  A permission
-/// card gets Approve/Deny/Open; a question is blocking too but has no
-/// verdict for Approve/Deny to send, so it gets Open alone; everything
-/// else gets Open alone as well.
+/// A permission card can offer Approve and Deny. A free-text question can
+/// offer Reply. Every category includes Open.
 public enum NotificationCategoryIdentifier {
     public static let approval = "BOTFLEET_APPROVAL"
     public static let question = "BOTFLEET_QUESTION"
     public static let update = "BOTFLEET_UPDATE"
 
-    /// Which category a notify frame's `kind` should be delivered under.
-    /// `kind` decides this — never `NotificationFrame.isBlocking` — because
-    /// a question is blocking too, but Approve/Deny answer nothing for a
-    /// free-text request.  `isBlocking` still governs `interruptionLevel`
-    /// separately: a question should still break a Focus, it just must
-    /// never offer a verdict it cannot use.
+    /// Preset questions and other kind-only alerts can always be opened.
     public static func forKind(_ kind: String) -> String {
-        switch kind {
-        case "approval": return approval
-        case "question": return question
-        default: return update
+        kind == "approval" ? approval : update
+    }
+
+    /// Keep actionable categories for banners that can identify the exact request.
+    static func forTarget(_ target: NotificationTarget?) -> String {
+        if target?.approvalTarget(approve: true) != nil { return approval }
+        if target?.acceptsTextReply == true { return question }
+        return update
+    }
+}
+
+public extension NotificationFrame {
+    func localBanner(localPairingID: String) -> (userInfo: [AnyHashable: Any], category: String) {
+        var userInfo: [AnyHashable: Any] = ["threadId": threadId, "botId": botId, "kind": kind]
+        if let requestId { userInfo["requestId"] = requestId }
+        if let tool { userInfo["tool"] = tool }
+        if kind == "approval" {
+            userInfo["localPairingId"] = localPairingID
+        } else if kind == "question", textReply == true, let messageId {
+            userInfo["messageId"] = messageId
+            userInfo["textReply"] = true
+            userInfo["localPairingId"] = localPairingID
         }
+        let target = NotificationTarget.fromRemoteUserInfo(userInfo, acceptsLocalPairing: true)
+        if kind == "question", target?.acceptsTextReply != true {
+            userInfo["messageId"] = nil
+            userInfo["textReply"] = nil
+            userInfo["localPairingId"] = nil
+        }
+        return (userInfo, NotificationCategoryIdentifier.forTarget(target))
     }
 }
 
@@ -194,16 +212,11 @@ public extension NotificationTarget {
         case NotificationActionIdentifier.deny:
             return target.map(NotificationActionRoute.deny) ?? .ignore
         case NotificationActionIdentifier.reply:
-            // Relayed preset questions only accept an offered choice. Never
-            // route free text to the currently selected computer instead.
-            if target?.approvalPairing != nil, target?.kind == "question", target?.approvalMessageID != nil { return .ignore }
-            // Empty input is treated as a dismiss: the user opened the
-            // notification, saw the text field, and backed out.  Sending
-            // an empty answer would either fail server-side or land as
-            // a malformed empty choice — both worse than letting it go.
-            let trimmed = textInputBody?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !trimmed.isEmpty else { return .dismiss }
-            return target.map { .reply($0, message: trimmed) } ?? .ignore
+            guard let target, target.acceptsTextReply else { return .ignore }
+            guard let textInputBody,
+                  !textInputBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return .dismiss }
+            return .reply(target, message: textInputBody)
         case NotificationActionIdentifier.open, UNNotificationDefaultActionIdentifier:
             return target.map(NotificationActionRoute.open) ?? .ignore
         case UNNotificationDismissActionIdentifier:

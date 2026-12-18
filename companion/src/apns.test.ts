@@ -213,12 +213,13 @@ describe("deliveryForKind", () => {
     expect(deliveryForKind(undefined).relevanceScore).toBeLessThan(deliveryForKind("done").relevanceScore);
   });
 
-  it("gives a question its own category, so it never offers Approve and Deny", () => {
+  it("offers Reply only for questions with an exact response target", () => {
     // Both kinds are blocking, but a question wants an answer rather than a
     // verdict — sharing the approval category put two meaningless buttons
     // on it, and either one sent a permission verdict for free text.
     expect(deliveryForKind("approval").category).toBe("BOTFLEET_APPROVAL");
-    expect(deliveryForKind("question").category).toBe("BOTFLEET_QUESTION");
+    expect(deliveryForKind("question").category).toBe("BOTFLEET_UPDATE");
+    expect(deliveryForKind("question", true).category).toBe("BOTFLEET_QUESTION");
     expect(deliveryForKind("done").category).toBe("BOTFLEET_UPDATE");
     expect(deliveryForKind("routine-failed").category).toBe("BOTFLEET_UPDATE");
     expect(deliveryForKind("takeover").category).toBe("BOTFLEET_UPDATE");
@@ -259,6 +260,19 @@ describe("apnsPayload", () => {
     const payload = apnsPayload({ title: "Scout", body: "done", kind: "done", threadId: "t1" });
     expect(payload.requestId).toBeUndefined();
     expect(payload.tool).toBeUndefined();
+  });
+
+  it("keeps questions openable when their target IDs are unusable", () => {
+    const alert = {
+      title: "Scout", body: "Which branch?", kind: "question", threadId: "t1", botId: "b1", requestId: "req-7",
+      messageId: "card-7", approvalPairingId: "phone", textReply: true,
+    } as const;
+    for (const changes of [{ messageId: "a/b" }, { requestId: "é".repeat(257) }, { approvalPairingId: "local:phone" }]) {
+      const payload = apnsPayload({ ...alert, ...changes });
+      expect(payload.aps.category).toBe("BOTFLEET_UPDATE");
+      expect(payload).not.toHaveProperty("textReply");
+      expect(payload).not.toHaveProperty("approvalPairingId");
+    }
   });
 
   it("carries the harness frame's sequence, so the phone can drop the replayed twin", () => {
@@ -605,7 +619,7 @@ describe("watchHarnessNotifications", () => {
       notification: { kind, title: "Scout finished", body, threadId: "t1", botId: "b1" },
     })}\n\n`;
 
-  const notifyFrame = (kind: string, identity: { requestId?: string; tool?: string; approvalPairingId?: string } = {}) =>
+  const notifyFrame = (kind: string, identity: { requestId?: string; messageId?: string; textReply?: unknown; tool?: string; approvalPairingId?: string } = {}) =>
     `data: ${JSON.stringify({
       kind: "notify",
       notification: { kind, title: "Scout finished", body: "done", threadId: "t1", botId: "b1", ...identity },
@@ -648,7 +662,7 @@ describe("watchHarnessNotifications", () => {
     expect(forgotten).toEqual(["stale"]);
   });
 
-  it("binds an approval alert to its paired recipient across independent queues", async () => {
+  it("binds each actionable alert to its paired recipient across independent queues", async () => {
     const slow = deferred();
     const targets = [
       { deviceId: "slow-phone", token: "aa".repeat(32) },
@@ -659,7 +673,9 @@ describe("watchHarnessNotifications", () => {
       notifyFrame("approval", { requestId: "req-7", tool: "Bash", approvalPairingId: "from-harness" }),
       notifyFrame("approval", { approvalPairingId: "from-harness" }),
       notifyFrame("question", { requestId: "req-8", approvalPairingId: "from-harness" }),
-      notifyFrame("done", { requestId: "req-9", approvalPairingId: "from-harness" }),
+      notifyFrame("question", { requestId: "req-9", messageId: "card-9", textReply: true, approvalPairingId: "from-harness" }),
+      notifyFrame("question", { requestId: "req-10", messageId: "card-10", textReply: "true", approvalPairingId: "from-harness" }),
+      notifyFrame("done", { requestId: "req-11", messageId: "card-11", textReply: true, approvalPairingId: "from-harness" }),
     ].join("");
     const watch = watchHarnessNotifications({
       harnessPort: 1,
@@ -675,17 +691,26 @@ describe("watchHarnessNotifications", () => {
       },
     });
     try {
-      expect(await waitFor(() => sent.filter(({ token }) => token === targets[1].token).length === 4)).toBe(true);
+      expect(await waitFor(() => sent.filter(({ token }) => token === targets[1].token).length === 6)).toBe(true);
       expect(sent.some(({ token }) => token === targets[0].token)).toBe(false);
       slow.resolve();
-      expect(await waitFor(() => sent.length === 8)).toBe(true);
+      expect(await waitFor(() => sent.length === 12)).toBe(true);
       for (const { deviceId, token } of targets) {
         const payloads = sent.filter((row) => row.token === token).map((row) => row.payload);
         expect(payloads.map(({ kind, requestId }) => [kind, requestId])).toEqual([
-          ["approval", "req-7"], ["approval", undefined], ["question", "req-8"], ["done", "req-9"],
+          ["approval", "req-7"], ["approval", undefined], ["question", "req-8"], ["question", "req-9"],
+          ["question", "req-10"], ["done", "req-11"],
         ]);
         expect(payloads[0]).toMatchObject({ approvalPairingId: deviceId, tool: "Bash" });
-        for (const payload of payloads.slice(1)) expect(payload).not.toHaveProperty("approvalPairingId");
+        expect(payloads[3]).toMatchObject({
+          aps: { category: "BOTFLEET_QUESTION" }, approvalPairingId: deviceId, messageId: "card-9", textReply: true,
+        });
+        for (const payload of [payloads[1], payloads[2], payloads[4], payloads[5]]) {
+          expect(payload).not.toHaveProperty("approvalPairingId");
+          expect(payload).not.toHaveProperty("messageId");
+          expect(payload).not.toHaveProperty("textReply");
+        }
+        expect(payloads[2].aps).toMatchObject({ category: "BOTFLEET_UPDATE", "interruption-level": "time-sensitive" });
         expect(JSON.stringify(payloads[0])).not.toContain(token);
       }
     } finally {
