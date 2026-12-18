@@ -189,7 +189,6 @@ public struct LiveActivityApprovalTarget: Sendable {
     public func answer(fleet: Fleet, messages: [Message]) -> LiveActivityApprovalAnswer? {
         guard let card = currentCard(fleet: fleet, messages: messages) else { return nil }
         if isPermission, (verdict ?? Self.backgroundPermissionAnswer(for: choice)) == .allow,
-           messages.contains(where: { same($0.id, "native-approval-\(requestID)") && $0.card?.requestId == requestID }),
            NativeApprovalActivity.permissionPreview(card.subtitle).hasSuffix("…") {
             return nil
         }
