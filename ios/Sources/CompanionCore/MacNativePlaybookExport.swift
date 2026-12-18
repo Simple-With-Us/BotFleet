@@ -676,10 +676,7 @@ public enum MacNativePlaybookExport {
     static func readRoutines(_ database: DatabaseService) async throws -> [Routine] {
         let records = try await database.loadRoutines()
         let decoder = JSONDecoder()
-        return records.compactMap { record in
-            guard let data = record.rawJSON.data(using: .utf8) else { return nil }
-            return try? decoder.decode(Routine.self, from: data)
-        }
+        return records.compactMap { $0.decodedRoutine(using: decoder) }
     }
 }
 
