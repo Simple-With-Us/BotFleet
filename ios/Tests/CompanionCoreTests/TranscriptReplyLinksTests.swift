@@ -125,6 +125,25 @@ final class TranscriptReplyLinksTests: XCTestCase {
         XCTAssertNil(state.replyLinks(forThread: "thread", visible: visible).link(for: reply))
     }
 
+    func testReconnectRequiresTheSameSourceBytesInTheVisibleAndStoredRows() throws {
+        let question = row("fixture-checklist-request", text: "Can you update the release checklist?")
+        var answer = row("fixture-pinned-reply", text: "Ready", parent: question.id, replyTo: question.id)
+        answer.role = .bot
+        var state = try hostedState(leaf: answer.id)
+        let visible = [question, answer]
+        state.messages["thread"] = visible
+        let link = try XCTUnwrap(state.replyLinks(forThread: "thread", visible: visible).link(for: answer))
+        XCTAssertEqual(link.excerpt, question.text)
+        XCTAssertEqual(link.sourceID, question.id)
+        state.messages["thread"]?[0].text = "A replacement only the host has seen"
+        XCTAssertNil(state.replyLinks(forThread: "thread", visible: visible).link(for: answer))
+
+        var displayed = question
+        displayed.text = "Caf\u{E9}"
+        state.messages["thread"]?[0].text = "Cafe\u{301}"
+        XCTAssertNil(state.replyLinks(forThread: "thread", visible: [displayed, answer]).link(for: answer))
+    }
+
     func testFactoryUsesEarlierRowsForLinearHistoryAndAllowsPagedBranchBoundaries() throws {
         var state = try hostedState(leaf: nil)
         let source = row("source")
