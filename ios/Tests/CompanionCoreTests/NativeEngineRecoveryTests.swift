@@ -121,7 +121,10 @@ struct NativeEngineRecoveryTests {
             .error(code: "quota_exceeded", message: "Weekly usage limit reached"),
             .completed(stopReason: "error", inputTokens: nil, outputTokens: nil)
         ]])
-        let backup = RecoveryFixtureEngine(id: "grok", turns: [[.textDelta("done"), .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil)]])
+        let backup = RecoveryFixtureEngine(id: "grok", turns: [
+            [.textDelta("done"), .completed(stopReason: "end_turn", inputTokens: nil, outputTokens: nil)],
+            [.textDelta("next answer"), .completed(stopReason: "end_turn", inputTokens: 25, outputTokens: 2)],
+        ])
         let dispatcher = TurnDispatcherActor(database: database, stallTimeoutSeconds: 1, retryDelaySeconds: 0)
         let coordinator = EngineCoordinatorActor(drivers: [primary, backup], botFallbackChains: ["bot": ["muse", "grok"]], dispatcher: dispatcher)
         for index in 0..<2 {
@@ -146,7 +149,10 @@ struct NativeEngineRecoveryTests {
         let answer = try #require(next.first { $0.role == "assistant" })
         let second = try #require(NativeDesktopFleetSource.message(from: answer)?.replyTiming)
         // The primary was on hold and never called during the second turn.
+        #expect(answer.content == "next answer")
         #expect(second.attempts == 1)
+        #expect(second.reportedInputTokens == 25)
+        #expect(second.reportedOutputTokens == 2)
     }
 
     @Test("A successful reply measures from the first provider call and uses only its final usage report")
