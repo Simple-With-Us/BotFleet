@@ -3135,10 +3135,16 @@ struct MacComposerBar: View {
                         .onKeyPress(phases: .down) { press in
                             guard press.key == .return else { return .ignored }
                             guard press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
-                            guard returnKey.sendsOnReturn(shiftHeld: press.modifiers.contains(.shift)) else { return .ignored }
-                            guard canSend else { return .ignored }
-                            submitComposer()
-                            return .handled
+                            switch returnKey.action(
+                                shiftHeld: press.modifiers.contains(.shift), canSend: canSend,
+                                newConversation: newConversationCommand != nil
+                            ) {
+                            case .passToEditor: return .ignored
+                            case .consume: return .handled
+                            case .submit:
+                                submitComposer()
+                                return .handled
+                            }
                         }
                         .onChange(of: session.composerFocusToken) { _, _ in
                             inputFocus.wrappedValue = .composer
