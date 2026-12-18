@@ -306,7 +306,7 @@ final class Session: ObservableObject {
     private var hostStateCache = CompanionHostStateCache()
     private var bridgeSendGeneration = 0
     @Published private var rejectedSendDrafts: [SendDestination: [RejectedSendDraft]] = [:]
-    @Published private var questionDrafts: [QuestionAnswerTarget: PendingQuestionAnswer.Draft] = [:]
+    let questionDrafts = PendingQuestionDraftStore<SendPairing>()
     private var queueCancellations: Set<QueueCancellation> = []
 
     private func resetChatCapabilities() {
@@ -450,7 +450,7 @@ final class Session: ObservableObject {
         let request: Int
     }
 
-    fileprivate struct SendPairing: Hashable, Sendable {
+    struct SendPairing: Hashable, Sendable {
         let id: String
         let generation: Int
         let bridgeGeneration: Int?
@@ -1767,7 +1767,7 @@ final class Session: ObservableObject {
         bridgeSendGeneration &+= 1
         hostStateCache.forget(pairingID: pairingID)
         rejectedSendDrafts = rejectedSendDrafts.filter { $0.key.pairing.id != pairingID }
-        questionDrafts = questionDrafts.filter { !$0.key.question.pairingID.elementsEqual(pairingID.utf8) }
+        questionDrafts.forget(pairingID: pairingID)
         if client?.connection.id == pairingID {
             state.pendingQueued.removeAll()
             state.consumedQueueIds.removeAll()
@@ -2802,10 +2802,7 @@ final class Session: ObservableObject {
         return false
     }
 
-    struct QuestionAnswerTarget: Hashable {
-        fileprivate let pairing: SendPairing
-        fileprivate let question: PendingQuestionAnswer
-    }
+    typealias QuestionAnswerTarget = PendingQuestionDraftStore<SendPairing>.Key
 
     private var questionDraftPairing: SendPairing? {
 #if DEBUG
@@ -2826,28 +2823,30 @@ final class Session: ObservableObject {
               let question = PendingQuestionAnswer(
                 pairingID: pairing.id, threadID: chat.threadId, message: message
               ) else { return nil }
-        return QuestionAnswerTarget(pairing: pairing, question: question)
+        return QuestionAnswerTarget(scope: pairing, question: question)
     }
 
     func questionDraft(for target: QuestionAnswerTarget) -> PendingQuestionAnswer.Draft {
-        questionDrafts[target] ?? .init()
+        questionDrafts.draft(for: target)
     }
 
     func setQuestionDraft(_ text: String, for target: QuestionAnswerTarget) {
-        guard holdsSendPairing(target.pairing), questionDraftPairing == target.pairing,
-              transcriptPairingID?.utf8.elementsEqual(target.question.pairingID) == true,
-              questionDraft(for: target).canSubmit else { return }
-        questionDrafts[target, default: .init()].text = text
+        guard holdsSendPairing(target.scope), questionDraftPairing == target.scope,
+              target.scope.id.utf8.elementsEqual(target.question.pairingID) else { return }
+        questionDrafts.setText(text, for: target)
     }
 
-    func answerQuestion(_ choice: String, chat: Chat, target: QuestionAnswerTarget) async {
-        guard let route = transcriptRoute, route.authority.pairing == target.pairing,
+    func answerQuestion(_ choice: String, chat: Chat, target: QuestionAnswerTarget, routeGeneration: Int) async {
+        guard chatRouteGeneration == routeGeneration, let route = transcriptRoute,
+              route.authority.pairing == target.scope,
               let client, client.connection.id.utf8.elementsEqual(target.question.pairingID),
               target.question.threadID.elementsEqual(chat.threadId.utf8),
               !choice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
         func currentPendingQuestion() -> Bool {
-            guard isCurrentTranscriptRoute(route), transcriptExportRosterAuthority == route.authority else { return false }
+            guard chatRouteGeneration == routeGeneration, isCurrentTranscriptRoute(route),
+                  transcriptExportRosterAuthority == route.authority,
+                  !questionDrafts.hasConflict(for: target) else { return false }
             let leaf: String?
             switch chat {
             case .bot(let displayed):
@@ -2868,28 +2867,20 @@ final class Session: ObservableObject {
             return target.question.isPending(in: messages)
         }
 
-        guard currentPendingQuestion(),
-              let needsRefresh = questionDrafts[target, default: .init()].begin() else { return }
-        var outcome: PendingQuestionAnswer.Draft.Phase = .unconfirmed
-        defer { questionDrafts[target]?.finish(outcome) }
+        guard questionDrafts.begin(for: target) else { return }
+        var outcome: PendingQuestionAnswer.Draft.Phase = .unverified
+        defer { questionDrafts.finish(outcome, for: target) }
         guard status == .live else { return }
 
         do {
-            if needsRefresh {
-                let pending = try await client.stillHasPendingQuestion(target.question)
-                guard currentPendingQuestion(), status == .live else { return }
-                guard pending else {
-                    outcome = .closed
-                    return
-                }
-            }
-            if try await client.answerPendingQuestion(target.question, choice: choice) {
-                outcome = .delivered
+            outcome = try await client.answerPendingQuestion(target.question, choice: choice) {
+                self.status == .live && currentPendingQuestion()
             }
         } catch let error as APIError where error.isUnauthorized {
             if isCurrentTranscriptRoute(route) { status = .unauthorized }
         } catch {
-            // The request may have arrived. Keep the answer for a manual retry.
+            // A read or write failed. Keep the answer for a manual retry.
+            outcome = .unconfirmed
         }
     }
 

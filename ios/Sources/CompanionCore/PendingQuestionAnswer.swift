@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Identifies one question within a pairing. Swift String equality normalizes
@@ -20,21 +21,33 @@ public struct PendingQuestionAnswer: Hashable, Sendable {
         self.requestID = Data(requestID.utf8)
     }
 
-    public func isPending(in messages: [Message]) -> Bool {
+    public enum Verification: Equatable, Sendable {
+        case pending, closed, unverified
+    }
+
+    public func verification(in messages: [Message]) -> Verification {
         let matches = messages.filter {
             $0.id.utf8.elementsEqual(messageID) || $0.card?.requestId?.utf8.elementsEqual(requestID) == true
         }
-        guard matches.count == 1, let message = matches.first else { return false }
-        return Self(
-            pairingID: String(decoding: pairingID, as: UTF8.self),
-            threadID: String(decoding: threadID, as: UTF8.self),
-            message: message
-        ) == self
+        guard matches.count == 1, let message = matches.first,
+              message.id.utf8.elementsEqual(messageID), message.role == .bot, message.kind == .options,
+              let card = message.card, !card.isPermission,
+              card.requestId?.utf8.elementsEqual(requestID) == true else { return .unverified }
+        return card.isPending ? .pending : .closed
+    }
+
+    public func isPending(in messages: [Message]) -> Bool {
+        verification(in: messages) == .pending
+    }
+
+    public func conflicts(with other: Self) -> Bool {
+        pairingID == other.pairingID && threadID == other.threadID
+            && requestID == other.requestID && messageID != other.messageID
     }
 
     public struct Draft: Sendable {
         public enum Phase: Equatable, Sendable {
-            case editing, sending, unconfirmed, delivered, closed
+            case editing, sending, unverified, unconfirmed, delivered, closed
         }
 
         public var text = ""
@@ -42,15 +55,13 @@ public struct PendingQuestionAnswer: Hashable, Sendable {
 
         public init() {}
 
-        public var canSubmit: Bool { phase == .editing || phase == .unconfirmed }
+        public var canSubmit: Bool { phase == .editing || phase == .unverified || phase == .unconfirmed }
 
-        /// A later manual attempt must reread the exact request if a write may
-        /// already have been delivered.
-        public mutating func begin() -> Bool? {
-            guard canSubmit else { return nil }
-            let needsRefresh = phase == .unconfirmed
+        @discardableResult
+        public mutating func begin() -> Bool {
+            guard canSubmit else { return false }
             phase = .sending
-            return needsRefresh
+            return true
         }
 
         public mutating func finish(_ phase: Phase) {
@@ -58,5 +69,49 @@ public struct PendingQuestionAnswer: Hashable, Sendable {
             self.phase = phase
             if phase == .delivered { text = "" }
         }
+    }
+}
+
+/// Observed by question cards, independently of the rest of the session.
+@MainActor
+public final class PendingQuestionDraftStore<Scope: Hashable>: ObservableObject {
+    public struct Key: Hashable {
+        public let scope: Scope
+        public let question: PendingQuestionAnswer
+
+        public init(scope: Scope, question: PendingQuestionAnswer) {
+            self.scope = scope
+            self.question = question
+        }
+    }
+
+    @Published private var entries: [Key: PendingQuestionAnswer.Draft] = [:]
+
+    public init() {}
+
+    public func draft(for key: Key) -> PendingQuestionAnswer.Draft { entries[key] ?? .init() }
+
+    public func hasConflict(for key: Key) -> Bool {
+        entries.keys.contains { $0.scope == key.scope && $0.question.conflicts(with: key.question) }
+    }
+
+    public func setText(_ text: String, for key: Key) {
+        guard !hasConflict(for: key), draft(for: key).canSubmit else { return }
+        entries[key, default: .init()].text = text
+    }
+
+    public func begin(for key: Key) -> Bool {
+        guard !hasConflict(for: key) else { return false }
+        return entries[key, default: .init()].begin()
+    }
+
+    public func finish(_ phase: PendingQuestionAnswer.Draft.Phase, for key: Key) {
+        entries[key]?.finish(phase)
+    }
+
+    public func removeAll() { entries.removeAll() }
+
+    public func forget(pairingID: String) {
+        entries = entries.filter { !$0.key.question.pairingID.elementsEqual(pairingID.utf8) }
     }
 }
