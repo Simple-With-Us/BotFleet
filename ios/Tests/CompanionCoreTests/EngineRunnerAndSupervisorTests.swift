@@ -515,6 +515,14 @@ struct EngineRunnerAndSupervisorTests {
         #expect(storedMessages[0].content == "Explain failover behavior.")
         #expect(storedMessages[1].role == "assistant")
         #expect(storedMessages[1].content == "grok reply 1 part A. Part B.")
+        let reply = try #require(NativeDesktopFleetSource.message(from: storedMessages[1]))
+        let timing = try #require(reply.replyTiming)
+        #expect(timing.attempts == 2)
+        let firstText = try #require(timing.firstTextMS)
+        #expect(firstText <= timing.elapsedMS)
+        #expect(timing.reportedInputTokens == 121)
+        #expect(timing.reportedOutputTokens == 26)
+        #expect(NativeDesktopFleetSource.message(from: storedMessages[0])?.replyTiming == nil)
     }
 
     @Test("BoundedTurnEventBuffer coalesces adjacent text deltas under backpressure without dropping tool calls")

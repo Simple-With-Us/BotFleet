@@ -15,12 +15,17 @@ struct NativeRoomLaunchAuthority: Sendable {
 final class NativeRoomInvocationLifetime: Sendable {
     let promptGate = NativeRoomPromptGate()
     private let processes = OSAllocatedUnfairLock(initialState: [UUID: NativeRoomProcess]())
-    private let replyRoute = OSAllocatedUnfairLock<NativeEngineRoute?>(initialState: nil)
+    struct Completion: Sendable {
+        let route: NativeEngineRoute
+        let timing: NativeReplyTiming?
+    }
 
-    var completedRoute: NativeEngineRoute? { replyRoute.withLock { $0 } }
+    private let reply = OSAllocatedUnfairLock<Completion?>(initialState: nil)
 
-    func recordCompletedRoute(_ route: NativeEngineRoute) {
-        replyRoute.withLock { $0 = route }
+    var completion: Completion? { reply.withLock { $0 } }
+
+    func recordCompletedRoute(_ route: NativeEngineRoute, timing: NativeReplyTiming?) {
+        reply.withLock { $0 = Completion(route: route, timing: timing) }
     }
 
     func track(_ session: EngineProcessSession) -> EngineProcessSession {
