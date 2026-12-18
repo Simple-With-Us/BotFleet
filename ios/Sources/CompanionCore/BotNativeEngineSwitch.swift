@@ -97,6 +97,7 @@ public actor BotNativeEngineSwitchActor {
     private var owners: [String: BotRuntimeOwner] = [:]
     private var transitioningBots: Set<String> = []
     private var activeTurnsByBot: [String: Set<String>] = [:]
+    private var conversationAdmissions: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var pendingNativeWritesByBot: [String: [PendingNativeTurnWrite]] = [:]
 
     /// Row ceiling used by the parity verification window.  `DatabaseService`
@@ -115,7 +116,15 @@ public actor BotNativeEngineSwitchActor {
 
     /// Admits a turn only when `callerRuntime` is the current owner for `botId` and no
     /// ownership transition is in progress.  Throws `BotEngineSwitchError.runtimeFenced` otherwise.
-    public func beginTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) throws {
+    public func beginTurn(botId: String, callerRuntime: BotRuntimeOwner, turnId: String) async throws {
+        // A queue or scheduled wait may already hold a durable claim.  Let
+        // this short insert finish before deciding whether it can dispatch.
+        while conversationAdmissions[botId] != nil {
+            await withCheckedContinuation { continuation in
+                conversationAdmissions[botId]?.append(continuation)
+            }
+            try Task.checkCancellation()
+        }
         if transitioningBots.contains(botId) {
             throw BotEngineSwitchError.transitionInProgress(botId: botId)
         }
@@ -136,6 +145,30 @@ public actor BotNativeEngineSwitchActor {
         if activeTurnsByBot[botId]?.isEmpty == true {
             activeTurnsByBot.removeValue(forKey: botId)
         }
+    }
+
+    /// Only a new conversation defers arrivals.  A delete or handback still
+    /// refuses them immediately, since the current owner can disappear.
+    func createIdleDesktopConversation(
+        botId: String, insert: @Sendable () async throws -> Void
+    ) async throws {
+        guard !transitioningBots.contains(botId) else {
+            throw NativeDesktopChatError.runtimeSwitchInProgress(botId: botId)
+        }
+        guard owner(for: botId) == .nativeSwift else { throw NativeDesktopChatError.runtimeNotNative(botId: botId) }
+        guard activeTurnsByBot[botId]?.isEmpty != false else { throw NativeDesktopBotManagementError.botBusy }
+        transitioningBots.insert(botId)
+        conversationAdmissions[botId] = []
+        defer {
+            transitioningBots.remove(botId)
+            for waiter in conversationAdmissions.removeValue(forKey: botId) ?? [] { waiter.resume() }
+        }
+        try Task.checkCancellation()
+        try await insert()
+    }
+
+    func waitingForDesktopConversation(botId: String) -> Int {
+        conversationAdmissions[botId]?.count ?? 0
     }
 
     /// Hold admission across the archive check and SQLite update.  A restore
