@@ -99,7 +99,8 @@ struct MacJobStopTests {
             if snapshot == first { live.append(later) }
         }
 
-        #expect(confirmed == 2)
+        #expect(confirmed.accepted == 2)
+        #expect(confirmed.failure == nil)
         #expect(sent == [first, second])
         #expect(live == [later])
     }
@@ -122,7 +123,8 @@ struct MacJobStopTests {
             }
         }
 
-        #expect(confirmed == 1)
+        #expect(confirmed.accepted == 1)
+        #expect(confirmed.failure == .changed)
         #expect(sent == [first])
     }
 
@@ -137,8 +139,33 @@ struct MacJobStopTests {
             if snapshot == second { throw Refused() }
         }
 
-        #expect(confirmed == 1)
+        #expect(confirmed.accepted == 1)
+        #expect(confirmed.failure == .unconfirmed)
         #expect(attempted == [first, second])
+    }
+
+    @Test @MainActor func preservesTheFirstRefusalAndTheAcknowledgedCount() async throws {
+        let selection = try #require(MacJobStopSelection(
+            conversation: conversation(), visit: visit, jobs: [job(1), job(2), job(3)]
+        ))
+        for status in [409, 422, 504] {
+            var attempts = 0
+            let result = await selection.submit(current: { true }, stillRunning: { _ in true }) { _ in
+                attempts += 1
+                if attempts == 2 { throw APIError.status(code: status, message: "No active placement lease.") }
+            }
+            #expect(attempts == 2)
+            #expect(result.accepted == 1)
+            let feedback = result.feedback(total: 3)
+            #expect(feedback.contains("1 of 3"))
+            switch status {
+            case 409: #expect(result.failure == .changed)
+            case 422:
+                #expect(result.failure == .refused("No active placement lease."))
+                #expect(feedback.contains("No active placement lease."))
+            default: #expect(result.failure == .unconfirmed)
+            }
+        }
     }
 
     @Test @MainActor func stopsWhenTheVisitChangesDuringAConfirmedRequest() async throws {
@@ -153,7 +180,8 @@ struct MacJobStopTests {
             currentVisit = UUID()
         }
 
-        #expect(confirmed == 1)
+        #expect(confirmed.accepted == 1)
+        #expect(confirmed.failure == .changed)
         #expect(sent == [first])
     }
 
@@ -169,7 +197,8 @@ struct MacJobStopTests {
             return (confirmed, sent)
         }
         let (confirmed, sent) = await task.value
-        #expect(confirmed == 1)
+        #expect(confirmed.accepted == 1)
+        #expect(confirmed.failure == .changed)
         #expect(sent == [first])
     }
 

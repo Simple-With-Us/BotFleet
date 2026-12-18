@@ -287,6 +287,44 @@ struct MacJobStopIdentity: Codable, Equatable, Sendable {
     }
 }
 
+/// A stop can be declined after earlier jobs in the same confirmation
+/// were accepted.  Keep both facts without retrying an ambiguous request.
+public struct MacJobStopReport: Sendable {
+    public enum Failure: Equatable, Sendable {
+        case changed
+        case refused(String)
+        case unconfirmed
+    }
+
+    public let accepted: Int
+    public let failure: Failure?
+    public static let stale = MacJobStopReport(accepted: 0, failure: .changed)
+
+    public func feedback(total: Int) -> String {
+        guard let failure else {
+            return accepted == 1 ? "Stop requested." : "Stop requested for \(accepted) jobs."
+        }
+        let count = "Confirmed \(accepted) of \(total) stop requests.\u{00A0} "
+        switch failure {
+        case .changed:
+            return count + "The selection changed.\u{00A0} Check the current jobs."
+        case .refused(let reason):
+            return count + reason
+        case .unconfirmed:
+            return count + "The host didn’t confirm the last request.\u{00A0} Check the current jobs before trying again."
+        }
+    }
+
+    fileprivate static func failure(for error: Error) -> Failure {
+        guard let apiError = error as? APIError, case let .status(code, message) = apiError else { return .unconfirmed }
+        if code == 409 || code == 404 { return .changed }
+        guard code == 422 else { return .unconfirmed }
+        let cleaned = Redact.redactSecretsInText(message ?? "")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return .refused(cleaned.isEmpty ? "The host declined the stop." : String(cleaned.prefix(300)))
+    }
+}
+
 /// The jobs approved in one visit to a conversation.  New arrivals never
 /// enter this list, even if they start while earlier requests are in flight.
 public struct MacJobStopSelection: Identifiable, Sendable {
@@ -334,14 +372,20 @@ public struct MacJobStopSelection: Identifiable, Sendable {
     @MainActor public func submit(
         current: () -> Bool, stillRunning: (JobSnapshot) -> Bool,
         send: (JobSnapshot) async throws -> Void
-    ) async -> Int {
+    ) async -> MacJobStopReport {
         var accepted = 0
         for job in jobs {
-            guard !Task.isCancelled, current(), stillRunning(job) else { break }
-            do { try await send(job) } catch { break }
+            guard !Task.isCancelled, current(), stillRunning(job) else {
+                return MacJobStopReport(accepted: accepted, failure: .changed)
+            }
+            do {
+                try await send(job)
+            } catch {
+                return MacJobStopReport(accepted: accepted, failure: MacJobStopReport.failure(for: error))
+            }
             accepted += 1
         }
-        return accepted
+        return MacJobStopReport(accepted: accepted, failure: nil)
     }
 }
 
