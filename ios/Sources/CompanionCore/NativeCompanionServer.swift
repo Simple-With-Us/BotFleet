@@ -2174,10 +2174,18 @@ public actor NativeCompanionServer {
             SSENotifyFramePayload(kind: "notify", seq: $0, notification: notification)
         }
         if let relay = approvalRelay {
+            // Share failures only within this broadcast. Never treat an earlier
+            // successful probe as authority to disclose a new approval.
+            var unavailable = Set<[String]>()
             for device in deviceRegistry.devices {
                 guard let link = device.approvalRelay,
-                      !sseContinuationById.values.contains(where: { $0.deviceId == device.id }),
-                      let send = await relay.prepare(link) else { continue }
+                      !sseContinuationById.values.contains(where: { $0.deviceId == device.id }) else { continue }
+                let route = [link.recordID, link.hostID, link.gateOrigin, link.bridgeOrigin]
+                guard !unavailable.contains(route) else { continue }
+                guard let send = await relay.prepare(link) else {
+                    unavailable.insert(route)
+                    continue
+                }
                 guard await interactionIsPending(message, threadID: threadID, generation: generation) else { return }
                 guard deviceRegistry.devices.contains(where: {
                     $0.id == device.id && $0.tokenHash == device.tokenHash && $0.approvalRelay == link
@@ -2262,6 +2270,10 @@ public actor NativeCompanionServer {
               let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(fields.keys) == (change.enabled ? ["enabled", "bridgeOrigin", "tokenKind"] : ["enabled"])
         else { return .error(400, "Invalid approval link.") }
+        guard (change.bridgeOrigin?.utf8.count ?? 0) <= 320,
+              (change.tokenKind?.utf8.count ?? 0) <= 16 else {
+            return .error(400, "approval_link_field_too_long")
+        }
 
         func save(_ link: NativeMacApprovalRelay.Link?) -> Bool {
             let before = deviceRegistry

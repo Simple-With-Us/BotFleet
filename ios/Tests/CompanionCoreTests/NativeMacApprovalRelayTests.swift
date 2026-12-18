@@ -93,6 +93,12 @@ struct NativeMacApprovalRelayTests {
         #expect(await first.handleRequest(request(enable, token: "unknown")).statusCode == 401)
         #expect(await first.handleRequest(request(enable)).statusCode == 409)
         try await register(first)
+        for invalid in [enable.replacingOccurrences(of: "companion", with: String(repeating: "a", count: 321)),
+                        enable.replacingOccurrences(of: "alert", with: String(repeating: "a", count: 17))] {
+            let response = await first.handleRequest(request(invalid))
+            #expect(response.statusCode == 400)
+            #expect(response.bodyString.contains("approval_link_field_too_long"))
+        }
         for invalid in [#"{"enabled":1}"#, #"{"enabled":false,"grant":"x"}"#,
                         enable.replacingOccurrences(of: "https://", with: "http://"),
                         enable.replacingOccurrences(of: ".com", with: ".com/other"),
