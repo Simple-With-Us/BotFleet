@@ -326,9 +326,12 @@ public struct NativeDesktopChat: Sendable {
         try await service.setReaction(request)
     }
 
-    public func canEditModel(botId: String) async -> Bool {
+    public func canEditModel(botId: String, instanceID: String) async -> Bool {
+        guard MacModelSettings.canEditNativeModel(instanceID: instanceID),
+              let engine = MacBotProfileDerivation.matrixEngine(forInstanceId: instanceID) else { return false }
         _ = await registration()
-        return await runtime.macExecutionContext.registeredProfile(forBotId: botId) != nil
+        guard let profile = await runtime.macExecutionContext.registeredProfile(forBotId: botId) else { return false }
+        return profile.id.utf8.elementsEqual(botId.utf8) && profile.engineId.utf8.elementsEqual(engine.rawValue.utf8)
     }
 
     /// Model edits wait for startup registration before updating the active profile.

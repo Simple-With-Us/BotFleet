@@ -110,7 +110,12 @@ public actor NativeDesktopChatService {
         let work = try await beginNativeWork(botId: botId)
         do {
             if let selection = patch.modelSelection {
-                try await executionContext.changeModel(for: botId, to: selection.model) { [database] in
+                guard let engine = MacBotProfileDerivation.matrixEngine(forInstanceId: selection.instanceId) else {
+                    throw NativeDesktopBotManagementError.invalidModelSelection
+                }
+                try await executionContext.changeModel(
+                    for: botId, engineID: engine.rawValue, to: selection.model
+                ) { [database] in
                     try await database.updateDesktopBotProfile(id: botId, patch: patch)
                 }
             } else {
