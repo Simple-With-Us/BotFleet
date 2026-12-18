@@ -199,6 +199,7 @@ struct MacSidebarView: View {
 
     var body: some View {
         let groups = session.sidebarGroups
+        let queueSummaries = session.nativeQueueSidebarSummaries
         let displayedSections = groups.filter { $0.id.hasPrefix("section:") }.map(\.title)
         VStack(spacing: 0) {
             List(selection: $session.selection) {
@@ -234,7 +235,8 @@ struct MacSidebarView: View {
                             MacBotRowView(
                                 bot: bot,
                                 pill: pill,
-                                mascotExpression: mascotExpression
+                                mascotExpression: mascotExpression,
+                                queueSummary: queueSummaries[Data(bot.id.utf8)]
                             )
                             .tag(SidebarSelection.bot(bot.id))
                             .contextMenu {
@@ -559,6 +561,7 @@ struct MacBotRowView: View {
     let bot: Bot
     let pill: MacSidebarStatusPill
     let mascotExpression: MacMascotExpression
+    let queueSummary: NativeMacQueueSidebarSummary?
     @EnvironmentObject private var session: MacSession
 
     var body: some View {
@@ -603,9 +606,42 @@ struct MacBotRowView: View {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
+                if let queueSummary,
+                   queueSummary.waiting + queueSummary.active + queueSummary.attention > 0 {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) { queueBadges(queueSummary) }
+                        VStack(alignment: .leading, spacing: 1) { queueBadges(queueSummary) }
+                    }
+                }
             }
         }
         .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func queueBadges(_ summary: NativeMacQueueSidebarSummary) -> some View {
+        if summary.attention > 0 {
+            queueBadge("\(summary.attention) to Review", color: .red,
+                       help: "Queued messages needing review on This Mac, \(summary.attention)")
+        }
+        if summary.waiting > 0 {
+            queueBadge("\(summary.waiting) Waiting", color: .secondary,
+                       help: "Messages waiting to send on This Mac, \(summary.waiting)")
+        }
+        if summary.active > 0 {
+            queueBadge("\(summary.active) Active", color: .orange,
+                       help: "Queued turns claimed or running on This Mac, \(summary.active)")
+        }
+    }
+
+    private func queueBadge(_ title: String, color: Color, help: String) -> some View {
+        Text(title)
+            .font(.caption2)
+            .foregroundColor(color)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .help(help)
+            .accessibilityLabel(help)
     }
 
     private var statusDotColor: Color {
