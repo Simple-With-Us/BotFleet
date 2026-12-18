@@ -224,7 +224,7 @@ public struct NativeMacChatAttachmentStore: Sendable {
             ConversationAttachment(threadID: threadId, message: message, path: $0) != nil
         }) else { return nil }
         try Task.checkCancellation()
-        guard let parent = openMessageFileDirectory() else { return nil }
+        guard let parent = Self.openOwnedDirectory(directory) else { return nil }
         defer { _ = close(parent) }
         let descriptor = name.withCString { openat(parent, $0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
         guard descriptor >= 0 else { return nil }
@@ -241,15 +241,16 @@ public struct NativeMacChatAttachmentStore: Sendable {
     }
 
     /// Walk every directory component without following symbolic links.
-    private func openMessageFileDirectory() -> Int32? {
+    static func openOwnedDirectory(_ directory: URL) -> Int32? {
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         let path = directory.path
         let host = directory.host ?? ""
         guard directory.isFileURL, host.isEmpty || host == "localhost",
               path.hasPrefix("/"), !path.utf8.contains(0), path != "/" else { return nil }
+        var components = path.split(separator: "/")
+        guard !components.contains("."), !components.contains("..") else { return nil }
         var descriptor = open("/", flags)
         guard descriptor >= 0 else { return nil }
-        var components = path.split(separator: "/")
         #if os(macOS)
         // Foundation can spell the system data directory as /var/folders even
         // after resolving a URL. Verify the one system alias, then walk the
@@ -289,7 +290,7 @@ public struct NativeMacChatAttachmentStore: Sendable {
     #endif
 
     private func messageFileDirectoryIsCurrent(_ parent: Int32) -> Bool {
-        guard let current = openMessageFileDirectory() else { return false }
+        guard let current = Self.openOwnedDirectory(directory) else { return false }
         defer { _ = close(current) }
         var opened = stat()
         var named = stat()

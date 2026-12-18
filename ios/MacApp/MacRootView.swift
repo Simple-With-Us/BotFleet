@@ -2098,6 +2098,11 @@ struct MacMessageBubbleView: View {
                             .foregroundStyle(.secondary)
                     }
                     if let file = ConversationAttachment(threadID: threadId, message: message, path: path) {
+                        if file.contentType == "application/pdf" {
+                            MacPDFPreviewButton(file: file, target: target)
+                                .id(file)
+                                .id(target)
+                        }
                         ConversationAttachmentSaveButton(file: file) {
                             try await attachmentSession.downloadAttachment(file, for: target)
                         }
